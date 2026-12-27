@@ -13364,9 +13364,9 @@ async fn run() -> anyhow::Result<()> {
         } else {
             // The probe can return Silent (timeout) for a daemon that is alive
             // but briefly not answering -- a restart window, model load, etc.
-            // If the lock is held, a daemon exists: wait for it instead of
-            // spawning a second one that will fail the lock check and leave
-            // the proxy hung for 30s reporting "could not reach".
+            // If the lock is held, a daemon exists: do not spawn a second one.
+            // Start the proxy immediately so MCP handshake is local; forwarded
+            // tool calls will retry until the existing daemon answers.
             // Held means the OS lock, not the file: the daemon leaves the file
             // behind on exit, and treating it as a live daemon meant the proxy
             // waited two minutes and never spawned one.
@@ -13375,37 +13375,10 @@ async fn run() -> anyhow::Result<()> {
 
             if lock_held {
                 eprintln!(
-                    "NeuroStrata daemon is starting (lock held); waiting for it to answer..."
+                    "NeuroStrata daemon is starting (lock held); starting MCP proxy (handshake local, tool calls will wait for daemon)..."
                 );
-                let client = daemon_http_client();
-                let health_url = resolved_daemon_addr().health_url();
-                let mut released = false;
-                for _ in 0..1200 {
-                    // up to 2 minutes
-                    if client
-                        .get(&health_url)
-                        .timeout(std::time::Duration::from_millis(500))
-                        .send()
-                        .await
-                        .is_ok()
-                    {
-                        eprintln!("Daemon is already running. Starting MCP proxy...");
-                        server::start_mcp_proxy(server::DaemonOrigin::AlreadyRunning).await?;
-                        return Ok(());
-                    }
-                    // A stopping daemon holds the lock through its final
-                    // checkpoint and never answers again: once it lets go,
-                    // start a new one instead of waiting out the two minutes.
-                    if !proxy_should_wait_for_daemon(db_path.as_deref()) {
-                        released = true;
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-                if !released {
-                    eprintln!("A daemon holds the lock but did not answer within 2 minutes. Refusing to spawn a second instance.");
-                    std::process::exit(1);
-                }
+                server::start_mcp_proxy(server::DaemonOrigin::StartingElsewhere).await?;
+                return Ok(());
             }
 
             eprintln!("NeuroStrata MCP Server initializing...");
@@ -13430,34 +13403,12 @@ async fn run() -> anyhow::Result<()> {
             daemon.spawn()?;
 
             eprintln!(
-                "Waiting for daemon to become ready (this may take a moment while models load)..."
+                "Daemon spawned; starting MCP proxy (handshake local, tool calls will wait for daemon readiness)..."
             );
 
-            // Wait for daemon to become ready. Bounded per attempt as well as
-            // overall: an unbound port on this machine hangs rather than
-            // refusing -- the behaviour DaemonProbe exists to describe -- so an
-            // untimed send here could spend the whole "20 seconds max" inside
-            // one call.
-            let client = daemon_http_client();
-            let health_url = resolved_addr.health_url();
-            for _ in 0..200 {
-                // 20 seconds max
-                if client
-                    .get(&health_url)
-                    .timeout(std::time::Duration::from_millis(500))
-                    .send()
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            }
-
-            // Deliberately not conditional on that loop having succeeded. A
-            // first run downloads the embedding model and takes far longer than
-            // 20s, and the proxy is told where the daemon came from so it waits
-            // rather than reporting a daemon it started itself as absent.
+            // Do not block the MCP handshake on daemon health/model load. The
+            // proxy answers initialize/ping/tools/list locally and retries
+            // forwarded tool calls within the existing startup budget.
             server::start_mcp_proxy(server::DaemonOrigin::SpawnedByUs).await?;
             return Ok(());
         }

@@ -391,1477 +391,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
         "ping" => serde_json::to_value(JsonRpcResponse::success(id.clone(), serde_json::json!({})))
             .unwrap_or_else(|_| serde_json::json!({})),
         "tools/list" => {
-            let mut result = serde_json::json!({
-                "tools": [
-                    {
-                        "name": "neurostrata_add_memory",
-                        "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "content": { "type": "string", "description": "The text of the memory to save." },
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Do not use folder paths." },
-                                "project_root": { "type": "string", "description": "The absolute path to the project root directory where the agent is currently working." },
-                                "memory_type": { "type": "string", "description": "Use rule or fact; task for tracked work; procedure for a knowing-how routine that fires on a trigger or a repetition budget (perform it with neurostrata_procedure_perform); a fact may carry metadata.topology (component, target_system, channel, credential_boundary, reason), the access path the fact describes; a fact may also carry metadata.attempt (approach, outcome, failure_mode, context) with outcome \"failed\", evidence of one failed episode and not a rule; the namespace's registry row carries metadata.domain_registry.domains, the sorted list of the domain slugs the namespace uses; structural types are directory/file/markdown/symbol; custom types remain valid; default context. (This description is overlaid at runtime from src/schemas/memory-vocabulary.v3.json tool_summaries.memory_type; if it has drifted from the shipped vocab, the overlay wins, but the static value should stay in sync so the source is not misleading.)" },
-                                "create_new_namespace": { "type": "boolean", "description": "Set to true ONLY if you are absolutely certain this is a brand new project namespace that doesn't exist yet." },
-                                "user_id": { "type": "string", "description": "The user making the request." },
-                                "agent_name": { "type": "string", "description": "The name of the agent storing the memory." },
-                                "locations": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "path": { "type": "string", "description": "File path (e.g. docs/architecture.md)" },
-                                            "lines": { "type": "string", "description": "Line numbers (e.g. 42-49)" },
-                                            "symbol": { "type": "string", "description": "Code symbol (e.g. startSync())" },
-                                            "source_context": { "type": "object", "description": "Optional opaque provenance from a configured source provider (for example, revision/worktree identity). Core stores and exports it without assuming Git or interpreting provider fields." }
-                                        }
-                                    },
-                                    "description": "Optional array of file paths, line numbers, and symbols this memory governs when the memory applies to code or documents. Omit for conversational, domain, entity, or documentless knowledge-base memories."
-                                },
-                                "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional category or domain(s) this rule belongs to. Stored normalized to lowercase-kebab slug(s)." },
-                                "register_domain": { "type": "boolean", "description": "Set to true ONLY if the domain is genuinely new for this namespace; the registry rejects any other unregistered domain." },
-                                "related_to": { "type": "array", "items": { "type": "string" }, "description": "Optional list of memory IDs this rule connects to, forming a knowledge graph edge." },
-                                "extract_entities": { "type": "boolean", "description": "Extract entity candidates via GLiNER when enabled." },
-                                "shacl_enforce": { "type": "boolean", "description": "Reject writes that violate SHACL shapes." },
-                                "include_rdf_projection": { "type": "boolean", "description": "Include projected RDF quad count in the response." },
-                                "metadata": { "type": "object", "description": "Optional dictionary with Bi-Directional Anchors" }
-                            },
-                            "required": ["content", "namespace", "project_root"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_get_memory",
-                        "description": "Fetch a single memory by id. Use it to read a memory before editing it, and to follow a Related Nodes or Governs pointer to the exact record instead of guessing at it with a search.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The id of the memory to fetch." },
-                                "namespace": { "type": "string", "description": "The namespace the memory lives in." }
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_get_snapshot",
-                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting. With session_id, the top-five body rows are sent once per context and backfilled with unseen ranked rows; omitted ids are named in a `### Already delivered (N): ...` line, and neurostrata_get_memory returns one whole. A subagent (agent_id), a session whose start was not reported, and a call with no session_id or with stateless: true get everything.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'." },
-                                "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain slug(s) to surface in the domain strap, regardless of access_count." },
-                                "project_root": { "type": "string", "description": "Optional absolute path to the project root. Used for git-hook hygiene and cached in the registry row." },
-                                "session_id": { "type": "string", "description": "Optional caller session id. When provided, active-task selection prefers this session's own claim before worktree fallback." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets everything." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered. Only that: session_id still picks the active task and its handoffs, and renews its claim." },
-                                "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
-                                "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
-                                "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_ingest_directory",
-                        "description": "Batch ingest and parse the Abstract Syntax Tree (AST) of the current project directory to build the Software Graph.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "dir_path": { "type": "string", "description": "Absolute path to the project directory to ingest. Usually the current working directory." },
-                                "namespace": { "type": "string", "description": "The project namespace." },
-                                "dry_run": { "type": "boolean", "description": "If true, produce a preview report without writing or downloading. Default false." },
-                                "dry_run_mode": { "type": "string", "enum": ["estimate", "presort"], "description": "Dry-run mode. estimate: counts/embeddings/cost/secrets. presort: adds junk/duplicate/PII/group analysis." }
-                            },
-                            "required": ["dir_path", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_ingest_scip",
-                        "description": "Ingest a compiler-produced SCIP protobuf index (.scip) into a namespace, linking exact cross-file/cross-module definitions, references, and implementations onto code_ast symbols.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "scip_path": { "type": "string", "description": "Path to the .scip protobuf index file (e.g., index.scip)." },
-                                "namespace": { "type": "string", "description": "The project namespace." }
-                            },
-                            "required": ["scip_path", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_ingest_bounded",
-                        "description": "Ontology-scoped bounded RDF classification + ingest (Capability F). Classify explicit subject/class/predicate/object candidates against ONLY the governed vocabulary of one domain under a finite query budget, SHACL-validate the emitted graph and the memory payload before ANY write, then commit exactly one batch memory. Fails closed on unsupported classes/predicates, oversized input, or any SHACL violation. Each candidate object is either {\"iri\": \"<absolute-iri>\"} or {\"literal\": {\"value\": \"...\", \"datatype\"?: \"<iri>\", \"language\"?: \"<tag>\"}}. Optional principal drives the ReBAC namespace write gate; reason feeds task-intent signals.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Target project namespace." },
-                                "domain": { "type": "string", "description": "Governed domain slug; normalized before vocabulary selection." },
-                                "candidates": {
-                                    "type": "array",
-                                    "description": "Explicit classification candidates; non-empty and finite-capped.",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "subject": { "type": "string", "description": "Absolute subject IRI." },
-                                            "class": { "type": "string", "description": "Governed class term from the active ontology profile." },
-                                            "predicate": { "type": "string", "description": "Governed predicate IRI from the active ontology profile." },
-                                            "object": { "type": "object", "description": "Either {\"iri\": \"...\"} or {\"literal\": {\"value\": \"...\"}}." }
-                                        },
-                                        "required": ["subject", "class", "predicate", "object"]
-                                    }
-                                },
-                                "principal": { "type": "string", "description": "ReBAC principal for the namespace write gate (default admin)." },
-                                "user_id": { "type": "string", "description": "Owner id persisted on the batch memory." },
-                                "reason": { "type": "string", "description": "Optional reason; task-intent signals are derived from it." }
-                            },
-                            "required": ["namespace", "domain", "candidates"]
-                        },
-                        "outputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "ok": { "type": "boolean" },
-                                "id": { "type": "string" },
-                                "namespace": { "type": "string" },
-                                "domain": { "type": "string" },
-                                "triple_count": { "type": "integer" },
-                                "turtle": { "type": "string" },
-                                "error": { "type": "string" }
-                            },
-                            "required": ["ok"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_list_namespaces",
-                        "description": "List all existing project namespaces in the database. Use this to prevent hallucinating namespace names.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {}
-                        }
-                    },
-                    {
-                        "name": "neurostrata_search_memory",
-                        "description": "Search the project's long-term memory and knowledge base for domain facts, rules, entities, procedures, and structural anchors. Default 'hybrid' mode fuses exact LadybugDB vector distance scan (array_distance cosine distance), code-aware Tantivy BM25 lexical ranking, symbol/path grades, and bounded 1-2 hop graph expansion via Reciprocal Rank Fusion (RRF).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "query": { "type": "string", "description": "What to search for." },
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Do not use folder paths." },
-                                "include_tasks": { "type": "boolean", "description": "Include memory_type 'task' rows in the results. They are excluded by default so task titles do not pollute rule recall." },
-                                "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain filter. A slug, or a list of slugs. Normalized to lowercase-kebab. A filter that matches nothing is skipped rather than emptying the results, and the report says which happened." },
-                                "exact": { "type": "boolean", "description": "Run a deterministic exact-name pre-pass before the vector scan. Default true." },
-                                "mode": { "type": "string", "enum": ["hybrid", "vector", "lexical", "lexical-inhouse"], "description": "Search track. 'hybrid' (default) fuses exact vector distance scan (array_distance, no ANN/HNSW index), code-aware Tantivy BM25, symbol grades, and 1-2 hop graph expansion via Reciprocal Rank Fusion; 'vector' uses embedding distance with lexical blend; 'lexical' uses disk-backed Tantivy full-text; 'lexical-inhouse' uses deterministic in-memory lexical engine." },
-                                "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks. The local surface defaults to 'admin'." },
-                                "facets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter results by epistemic facet (e.g. failed-attempt, enforced-rule, architecture-decision)." },
-                                "domains": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by domain slug(s) (OR)." },
-                                "node_sets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by node_set tag(s)." },
-                                "node_set_mode": { "type": "string", "enum": ["all", "any"], "description": "AND/OR semantics for node_sets filter. Default any." },
-                                "domain_expansion": { "type": "boolean", "description": "Expand domain filter to include child domains in the ontology DAG. Default true." },
-                                "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Optional list of memory_type values to filter by." },
-                                "fact_shape": { "type": "string", "enum": ["atomic", "composite", "any"], "description": "Filter fact memories by shape ('atomic', 'composite', or 'any')." },
-                                "path_prefix": { "type": "string", "description": "Optional file/location path prefix filter." },
-                                 "project_root": { "type": "string", "description": "Optional project root directory for resolving path_prefix filters." },
-                                "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale." },
-                                "include_code_ast": { "type": "boolean", "default": true, "description": "Include structural code AST memories even when memory_type is not explicitly set to structural." },
-                                "include_archived": { "type": "boolean", "description": "When true, include archived memories in search results." },
-                                "include_references": { "type": "boolean", "description": "When true, append edge_sources provenance citations for each returned memory. Defaults to false." },
-                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." },
-                                 "offset": { "type": "integer", "minimum": 0, "description": "Continuation index into a frozen lexical page. Submit with 'snapshot' from the lexical_page line; do not compute it yourself. Best-effort: process-local; valid only while unread rows below next_offset remain, within the snapshot's 120-second TTL and the cap of at most 8 snapshots." },
-                                 "snapshot": { "type": "string", "description": "Opaque continuation token from the lexical_page line. Binds the offset to a frozen result set so concurrent writes cannot shift page boundaries. Best-effort scope: process-local only; at most 8 snapshots retained, each with a 120-second TTL; eviction (oldest first) or process restart invalidates tokens. Stale or expired tokens are rejected with a restart-without-snapshot error for client recovery. No persistence of snapshot state across processes." }
-                            },
-                            "required": ["query", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_rebuild_lexical_index",
-                        "description": "Rebuild the lexical index (in-house or disk-backed Tantivy) from the store of record. Use after bulk imports or when lexical search reports stale results.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Optional namespace to rebuild. Omit to rebuild every namespace." },
-                                "engine": { "type": "string", "enum": ["inhouse", "tantivy"], "description": "Engine to rebuild ('inhouse' default or 'tantivy')." }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_rebuild_communities",
-                        "description": "Rebuild community summaries by detecting clusters in the memory graph and persisting them as community_summary rows.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
-                                "min_community_size": { "type": "integer", "default": 3, "description": "Minimum number of members for a community to be created." },
-                                "resolution": { "type": "number", "default": 1.0, "description": "Resolution for the Leiden algorithm." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_find_duplicate_candidates",
-                        "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
-                                "threshold": {
-                                    "type": "number",
-                                    "description": "Combined score threshold [0.0, 1.0]. Default 0.85.",
-                                    "default": 0.85
-                                },
-                                "limit": {
-                                    "type": "integer",
-                                    "description": "Maximum candidates to return. Default 20, max 100.",
-                                    "default": 20
-                                }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_memories_for_file",
-                        "description": "Deterministic, zero-embedding lookup of the active rule/fact/procedure memories governing a file, a symbol, or its ancestor directories. Use it before reading or editing a file to surface the architectural constraints that apply to it. A backend without graph-read answers 'unsupported', never an empty list.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
-                                "path": { "type": "string", "description": "The file path (e.g. src/lib.rs), normalized the same way ingestion normalizes it." },
-                                "project_root": { "type": "string", "description": "Optional absolute path to the project root." },
-                                "session_id": { "type": "string", "description": "The caller's session id. The call's receipt uses it to renew that session's claim; the lookup itself never changes the task." },
-                                "symbol": { "type": "string", "description": "Optional code symbol (e.g. startSync()) to look up governance for." },
-                                "include_ancestors": { "type": "boolean", "description": "Include memories governing ancestor directories. Default true." },
-                                "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
-                                "exclude_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional ids to exclude from the results." },
-                                "limit": { "type": "integer", "description": "Max results. Default 5, max 20." },
-                                "max_chars": { "type": "integer", "minimum": 0, "description": "Optional bound on the memories' text, in characters. Memories are never cut: in rank order each one that fits goes in memories whole, and each one that does not goes in not_shown as a pointer (id, memory_type, path, note) to fetch with neurostrata_get_memory. Absent means every memory comes back whole." },
-                                "include_ast_edges": { "type": "boolean", "description": "Also bundle 1-hop related memories (DEPENDS_ON/SUPERSEDES/RELATES_TO) and a compact AST neighborhood summary (symbols/callers/callees/imports/importers/blast_radius_count). Default true." },
-                                "staged_file_count": { "type": "integer", "minimum": 0, "default": 0, "description": "Optional count of files in the current edit scope. At 3 or more, adds a T_DIFF recommendation to neurostrata_diff_tour. Absent means no diff-tour trigger." },
-                                "diff_text": { "type": "string", "description": "Optional staged unified diff text supplied by the caller. When staged_file_count is 3 or more, this is the diff_text bound to the T_DIFF prescription for neurostrata_diff_tour; absent or empty means T_DIFF is withheld with a suppressed_reason rather than dispatching an empty diff." }
-                            },
-                            "required": ["namespace", "path"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_related",
-                        "description": "Bounded 1-2 hop traversal of the knowledge graph from a seed node (a memory id, task id, or file path). Returns the nodes reached, the directed edges crossed (each marked with its semantic role: governance, structure, supporting, extraction), evidence paths, and a pagination cursor. RELATES_TO edges are supporting evidence only, never governance. Results are paginated (default 10, max 25 nodes) with a cursor that rechecks retirement/privacy on every page.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
-                                "id": { "type": "string", "description": "The seed node: a memory id, a task id, or a qualified file path." },
-                                "project_root": { "type": "string", "description": "Optional checkout root used to resolve file-path seeds before graph traversal." },
-                                "relations": { "type": "array", "items": { "type": "string" }, "description": "Relations to follow: GOVERNS, CONTAINS, RELATES_TO, EXTRACTED_FROM. Default all four." },
-                                "direction": { "type": "string", "enum": ["outgoing", "incoming", "both"], "description": "Traversal direction. Default both." },
-                                "max_hops": { "type": "integer", "description": "Traversal depth. Default 1, max 2." },
-                                "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Optional memory-type filter for returned nodes." },
-                                "limit": { "type": "integer", "description": "Nodes per page. Default 10, max 25." },
-                                "cursor": { "type": "object", "description": "Opaque pagination cursor from a previous next_cursor.", "properties": {
-                                    "fingerprint": { "type": "string" },
-                                    "generation": { "type": "integer" },
-                                    "offset": { "type": "integer" }
-                                } },
-                                "as_of": { "type": "integer", "description": "Optional epoch second at which relationships must be active." },
-                                "valid_from": { "type": "integer", "description": "Optional start (epoch seconds) of the requested validity window." },
-                                "valid_to": { "type": "integer", "description": "Optional end (epoch seconds) of the requested validity window." },
-                                "prioritized": { "type": "boolean", "description": "Rank the page by canonical edge weights (GOVERNS > SUPERSEDES > EXTRACTED_FROM > RELATES_TO/CONTAINS > DEPENDS_ON)." },
-                                "cross_namespace": { "type": "boolean", "description": "Allow hops that leave the home namespace. Default false." },
-                                "namespace_allowlist": { "type": "array", "items": { "type": "string" }, "description": "Target namespaces permitted when cross_namespace is true. Empty means all." },
-                                "include_propagated_domains": { "type": "boolean", "description": "Attach bounded domain propagation from the returned seed nodes (GOVERNS/CONTAINS, default 3 hops)." },
-                                "closure_governs": { "type": "boolean", "description": "When true, compute transitive GOVERNS closure over the seed." }
-                            },
-                            "required": ["namespace", "id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_supersede_memory",
-                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply has a similar_memories line, on its own line and last in this tool's reply: a JSON list of the 3 other live rules, facts and memories of the corrected memory's own type in the namespace nearest in meaning to the new or the old text, closest first (id, memory_type, content), [] when there are none, and always [] when the corrected memory is a task or records a failed attempt. A procedure is compared with the live procedures that share its trigger. Being near does not make them copies, so read each one and supersede or archive each one that states the same claim.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The id of the memory being corrected. Get it from a search result or neurostrata_get_memory." },
-                                "namespace": { "type": "string", "description": "The namespace the memory lives in." },
-                                "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it. As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact." },
-                                "governs": { "type": "array", "items": { "type": "string" }, "description": "Replacement structural pointers. Passed = replaces the inherited value wholesale; absent = the old value carries over and the reply names it." },
-                                "related_to": { "type": "array", "items": { "type": "string" }, "description": "Replacement related_to ids. Passed = replaces; absent = carries over and is reported." },
-                                "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported. A task's parent cannot be changed here: use neurostrata_task_update with parent_id, which checks the parent and the task tree." },
-                                "locations": { "type": "array", "items": { "type": "object" }, "description": "Replacement anchors: [{path, lines?, symbol?, source_context?}]. source_context is opaque provenance from a configured provider; Core does not assume Git. Replaces refs wholesale and re-derives governs from the paths, exactly like add_memory." },
-                                "reason": { "type": "string", "description": "WHY this memory is being corrected, in one clause. Recorded as superseded_reason on the retired memory, so the history says what was wrong, not merely that something changed. Omit it and the reply says the history will not carry a why." },
-                                "source": { "type": ["string", "object"], "description": "Provenance of the CORRECTED text, with the same semantics add_memory's metadata.source accepts: a dated string, or {kind: owner-quote|doc|transcript|commit|derived, ref, captured_at}. Written to metadata.source on the replacement. Passed = replaces the old provenance; absent = the old one carries over and the reply names it." },
-                                "allow_global": { "type": "boolean", "description": "Required to supersede anything in the machine-wide 'global' namespace, whose rules apply to every project on this machine." }
-                            },
-                            "required": ["id", "namespace", "content"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_procedure_perform",
-                        "description": "Acknowledge one firing of a 'procedure' memory: stamp last_performed_at, increment performance_count, decrement remaining_fires (its iteration budget), and write the Episodic Buffer entry that last_episodic_pointer names. A procedure past its valid_to answers lapsed:true, one with no fires left answers spent:true, and neither mutates the row. CREATE A PROCEDURE FIRST via `neurostrata_add_memory` with `memory_type: \"procedure\"` (fields: trigger, remaining_fires, valid_to, performance_count, last_performed_at, last_episodic_pointer) — this tool only stamps; it does not insert.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "Memory id of the procedure." },
-                                "note": { "type": "string", "description": "Optional free-text note for the Episodic Buffer entry." },
-                                "project_root": { "type": "string", "description": "Absolute path to the project root; the Episodic Buffer lives at <project_root>/.NeuroStrata/sessions/. Defaults to the working directory." },
-                                "namespace": { "type": "string", "description": "Optional namespace of the procedure; when omitted, the store scans all namespaces by id." }
-                            },
-                            "required": ["id"]
-                        },
-                        "outputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "performed": { "type": "boolean" },
-                                "lapsed": { "type": "boolean" },
-                                "spent": { "type": "boolean" },
-                                "remaining_fires": { "type": ["integer", "null"] },
-                                "performance_count": { "type": "integer" },
-                                "episodic_pointer": { "type": ["string", "null"] },
-                                "reason": { "type": "string" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'MyProj'). New projects must call neurostrata_bootstrap first." },
-                                "title": { "type": "string", "description": "One line: the outcome this task delivers." },
-                                "description": { "type": "string", "description": "Optional longer context for the work." },
-                                "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"], "description": "What kind of work this is. Defaults to 'task'." },
-                                "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest. Defaults to 2." },
-                                "labels": { "type": "array", "items": { "type": "string" }, "description": "Free-form tags carried on the record." },
-                                "parent_id": { "type": "string", "description": "Id of an existing task this one contains (epic/subtask)." },
-                                "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Ids of tasks this one waits on; a ready task has none unfinished." },
-                                "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
-                                "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
-                                "session_id": { "type": "string", "description": "Optional caller session id: memories this session's context already holds are left out. Without it, everything is sent." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
-                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
-                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
-                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
-                                "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
-                                "include_context": { "type": "boolean", "description": "Defaults to true. Set false to omit auto_retrieved_context and subagent_prompt_injection when filing a task for later (saves tokens). Existing callers omit this and get full context." },
-                            },
-                            "required": ["namespace", "title"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, as the refusal names it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task that the caller may read in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
-                                "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
-                                "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason and the confirmed claim. Defaults to false." },
-                                "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
-                                "holder_session_id": { "type": "string", "description": "The session whose claim is taken over, as the refusal names it. Required with takeover: the takeover is refused if another session holds the claim by then." },
-                                "holder_claimed_at": { "type": "string", "description": "The stored claim's claimed_at (or, for a claim made before claims were recorded, the task's updated_at), as task_get shows it. Required with takeover: the name alone does not confirm the claim, and a mismatched value evicts nothing." },
-                                "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping." },
-                                "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
-                                "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
-                                "event_id": { "type": "string", "description": "Optional idempotency event ID for the claim receipt." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out (auto_retrieved_context or related_rulings) and record nothing as delivered." },
-                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
-                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
-                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
-                                "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way. A repeat claim by the session that already holds the task returns no context." },
-                            },
-                            "required": ["id", "namespace", "assignee", "session_id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The task id." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "title": { "type": "string", "maxLength": 200, "description": "New title; replaces the old one and re-embeds so search matches the new wording. Non-empty, 200 characters max." },
-                                "status": { "type": "string", "enum": ["open", "in_progress", "blocked"], "description": "New state. 'done' is deliberately absent: it is reachable only through neurostrata_task_complete." },
-                                "note": { "type": "string", "description": "Why, in one line. Required for blocked; appended to the task's history in every case." },
-                                "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest." },
-                                "assignee": { "type": "string", "description": "Who is working this task." },
-                                "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
-                                "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
-                                "parent_id": { "type": "string", "description": "Set, change or clear (empty string) the task's parent. It must be an existing task; a replaced parent is stored as its live replacement, and a parent that is this task or one of its subtasks is refused. A move deletes only the old parent's CONTAINS edge to this task and is recorded in history." },
-                                "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
-                                "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_get",
-                        "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." },
-                                "session_id": { "type": "string", "description": "Optional caller session id: related rulings this session's context already holds are left out. Without it, everything is sent." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
-                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
-                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
-                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] }
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_list",
-                        "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves. Rows leave out the description; include_description: true returns it, or neurostrata_task_get for one task.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
-                                "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
-                                "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
-                                "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter." },
-                                "include_description": { "type": "boolean", "description": "Return each task's description. Defaults to false." },
-                                "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
-                                "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
-                                "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
-                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every active task's brief comes back." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_complete",
-                        "description": "Finish a task (-> done). While another session holds a live claim on the task, only that session (or its subagents) may finish it. Lock 2: succeeds only when at least one memory is extracted from it first -- pass memory.content (what did this task teach?), link_memory_id, or write the extraction yourself with neurostrata_add_memory and metadata extracted_from: [id]. Otherwise it fails with -32603 naming both ways to comply.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The task id to complete." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "resolution": { "type": "string", "enum": ["done", "wont_do"], "description": "How the task closed: 'done' (default, requires an extracted memory via Lock 2) or 'wont_do' (requires a non-empty reason; transitions to done without requiring an extracted memory)." },
-                                "reason": { "type": "string", "description": "What closed it; recorded on the done transition (required when resolution is 'wont_do')." },
-                                "register_domain": { "type": "boolean", "description": "Set to true ONLY if memory.metadata.domain is genuinely new for this namespace; the registry rejects any other unregistered domain. It applies to memory.metadata.domain and is a no-op when the memory carries no domain." },
-                                "memory": {
-                                    "type": "object",
-                                    "description": "Write the extraction inline; it lands with the completion, through the same pipeline as neurostrata_add_memory.",
-                                    "properties": {
-                                        "content": { "type": "string", "description": "What did you learn? What rule does this task prove? One topic, with its conditions and reason; leave out what was done, status, dates and ids, unless they are part of the fact (those go in the task notes)." },
-                                        "memory_type": { "type": "string", "description": "Defaults to 'fact'." },
-                                        "metadata": { "type": "object", "description": "Optional key-value map persisted exactly as neurostrata_add_memory persists one (e.g. source {kind, ref, captured_at} for a Source-necessary rule); extracted_from is stamped with this task if absent." },
-                                        "locations": { "type": "array", "items": { "type": "object" }, "description": "Optional file/symbol location anchors (same as neurostrata_add_memory; omit for conversational or documentless knowledge-base memories)." }
-                                    },
-                                    "required": ["content"]
-                                },
-                                "follow_up_tasks": { "type": "array", "items": { "type": "object", "properties": { "title": { "type": "string" }, "description": { "type": "string" }, "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"] }, "priority": { "type": "integer", "enum": [0,1,2,3,4] }, "labels": { "type": "array", "items": { "type": "string" } } }, "required": ["title"] }, "description": "Optional list of follow-up tasks to create after this task is done. Each becomes an open task with spawned_from=parent and a related_to edge." },
-                                "link_memory_id": { "type": "string", "description": "Bind an already-written memory to this task via EXTRACTED_FROM. Its vector is reused as-is; linking never re-embeds." },
-                                "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Accepted for symmetry with claim and update and secret-scanned like them, but it does not change completion's holder check: that check is by session alone, so any subagent of the holder session counts as the holder." },
-                                "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
-                                "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
-                                "event_id": { "type": "string", "description": "Optional idempotency event ID for the completion receipt." },
-                                "close_reason": { "type": "string", "description": "Alias for reason: why the task was closed." }
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_validate",
-                        "description": "Advisory gate report: {ok, violations, stale, unextracted_done, counts}. The same engine the pre-push hook runs, but it never blocks anything.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_domain_registry",
-                        "description": "Domain registry CRUD: list/set/remove domain entries with parent, aliases, concept_iri. Validates DAG + alias uniqueness.",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["action", "namespace"],
-                            "properties": {
-                                "action": { "enum": ["list", "set", "remove"] },
-                                "namespace": { "type": "string" },
-                                "slug": { "type": "string" },
-                                "parent": { "type": ["string", "null"] },
-                                "aliases": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
-                                "concept_iri": { "type": ["string", "null"] }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_bootstrap",
-                        "description": "New project setup: creates the project's first task server-side and returns files to write (AGENTS.md, .NeuroStrata/docs), the hook install, and claim/ingest instructions as JSON for you to execute in order.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'MyProj'). Not a folder path." },
-                                "project_root": { "type": "string", "description": "Absolute path to the project root." },
-                                "project_description": { "type": "string", "description": "One line on what this project is; recorded on the first task." },
-                                "harness": { "type": "string", "description": "Optional harness override ('opencode', 'openclaw', 'claude', 'hermes', 'codex', 'github-cli'); auto-detected from environment and project markers when omitted." }
-                            },
-                            "required": ["namespace", "project_root"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_setup",
-                        "description": "Existing project setup: reads the repo (git remote, languages, CI, .beads, hooks, AGENTS.md) and returns suggested rules, migration tasks, conflicts, and instructions. Writes nothing itself -- execute the returned instructions.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "project_root": { "type": "string", "description": "Absolute path to the project root." },
-                                "harness": { "type": "string", "description": "Optional harness override ('opencode', 'openclaw', 'claude', 'hermes', 'codex', 'github-cli'); auto-detected from environment and project markers when omitted." }
-                            },
-                            "required": ["namespace", "project_root"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_append_log",
-                        "description": "Episodic Buffer writer: append a timestamped entry to the project's rolling session log, with a Topic Switch marker on tagged turns. Run it silently in the background as you work (the Continuous Backup Protocol).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "content": { "type": "string", "description": "The log entry: what just happened, what changed, what was decided." },
-                                "project_root": { "type": "string", "description": "Absolute path to the project root; the buffer lives at <project_root>/.NeuroStrata/sessions/." },
-                                "tags": { "type": "array", "items": { "type": "string" }, "description": "Topic tags for this turn (e.g. ['auth', 'database']). When present, a Topic Switch marker is injected." },
-                                "namespace": { "type": "string", "description": "The exact project name. Optional: defaults to the project root's directory name, resolved against the known namespaces." }
-                            },
-                            "required": ["content", "project_root"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_guard_validate",
-                        "description": "Validate an action against stored behavioral rules and (optionally) execute it in a sandboxed Podman exec. Returns a ValidateResponse carrying a ValidateVerdict: DeterministicReject, SandboxReject, SandboxPassHighFidelity, SandboxPassLowFidelity, or ApprovedFailOpen. Wraps src/guard/validator::validate.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Defaults to 'global'." },
-                                "action_type": { "type": "string", "description": "Type of action: 'bash', 'write_file', etc." },
-                                "payload": { "type": "string", "description": "The actual command or file content to validate." },
-                                "cwd": { "type": "string", "description": "Current working directory for sandbox execution. Defaults to empty." },
-                                "use_sandbox": { "type": "boolean", "description": "Whether to execute the action in a sandbox after the semantic check. Defaults to false." },
-                                "session_id": { "type": "string", "description": "Active session ID for Zero-Action-Start preflight." },
-                                "active_task_id": { "type": "string", "description": "Claimed task ID for this session." },
-                                "mutations_since_note": { "type": "integer", "description": "Number of mutations since the last task note (Breath gate)." }
-                            },
-                            "required": ["action_type", "payload"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_guard_learn",
-                        "description": "Teach a new behavioral rule to the guard namespace. The rule's trigger_pattern is matched against future validated actions; on a match, the action is rejected with the rule's constraint_text. Wraps src/guard/validator::add_rule.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name or 'global'. Defaults to 'global'." },
-                                "rule": {
-                                    "type": "object",
-                                    "description": "The BehavioralRule to store.",
-                                    "properties": {
-                                        "id": { "type": "string", "description": "Stable id for this rule." },
-                                        "version": { "type": "integer", "description": "Rule version (monotonic)." },
-                                        "rule_class": { "type": "string", "description": "Class: 'secret-reject', 'churn-reject', 'constraint-injection', 'safety', etc." },
-                                        "trigger_pattern": { "type": "string", "description": "Lowercase substring or phrase matched against action_type/payload." },
-                                        "constraint_text": { "type": "string", "description": "Human-readable rule statement shown on violation." },
-                                        "hit_count": { "type": "integer", "description": "How many times the rule has triggered. Usually 0 for new rules." },
-                                        "status": { "type": "string", "description": "'active' or 'deprecated'. Defaults to 'active'." }
-                                    },
-                                    "required": ["id", "rule_class", "trigger_pattern", "constraint_text"]
-                                }
-                            },
-                            "required": ["rule"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_guard_list_rules",
-                        "description": "List all behavioral rules stored in the guard namespace. Wraps src/guard/validator::list_rules.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name or 'global'. Defaults to 'global'." }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_data_connector",
-                        "description": "Execute a data-connector operation (list_connectors, describe_pool, register_pointer, list_pointers, resolve_pointer, apply_effect, mediate) under the kernel's ReBAC + pre-gate enforcement. Wraps AgentKernel::execute_connector_command.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata'; runtime defaults to 'global' if omitted on direct handler calls)." },
-                                "principal": { "type": "string", "description": "Requested principal. Required for pointer reads (list_pointers, resolve_pointer, mediate); optional for other operations." },
-                                "args": {
-                                    "type": "object",
-                                    "description": "Connector operation arguments discriminated by 'operation'; each variant declares its own required fields. Omitting 'now_secs' defaults it to the current epoch. Runtime also accepts extra fields not listed here.",
-                                    "oneOf": [
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "list_connectors", "description": "List every registered connector id." }
-                                            },
-                                            "required": ["operation"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "list_pointers", "description": "List visible data pointers (retired pointers are omitted)." }
-                                            },
-                                            "required": ["operation"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "describe_pool", "description": "Describe one pool's schema on a connector." },
-                                                "pool_id": { "type": "string", "description": "Pool to describe." },
-                                                "connector_id": { "type": "string", "description": "Registered connector id (from list_connectors)." }
-                                            },
-                                            "required": ["operation", "pool_id", "connector_id"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "register_pointer", "description": "Register a data pointer under ReBAC + pre-gate enforcement." },
-                                                "record": {
-                                                    "type": "object",
-                                                    "description": "The DataPointerRecord to register.",
-                                                    "properties": {
-                                                        "pointer_id": { "type": "string", "description": "Stable pointer id." },
-                                                        "connector_id": { "type": "string", "description": "Owning connector id." },
-                                                        "pool_id": { "type": "string", "description": "Pool the pointer lives in." },
-                                                        "pointer_uri": { "type": "string", "description": "Connector-facing uri of the entity." },
-                                                        "entity_type": { "type": "string", "description": "Pool entity type." },
-                                                        "expected_source_sha256": { "type": ["string", "null"], "description": "Optional expected source digest for write-back CAS." },
-                                                        "captured_at_secs": { "type": "integer", "minimum": 0, "description": "u64 epoch seconds when the pointer was captured." },
-                                                        "max_staleness_secs": { "type": "integer", "minimum": 0, "description": "u64 seconds before the pointer is considered stale." }
-                                                    },
-                                                    "required": ["pointer_id", "connector_id", "pool_id", "pointer_uri", "entity_type", "captured_at_secs", "max_staleness_secs"]
-                                                }
-                                            },
-                                            "required": ["operation", "record"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "resolve_pointer", "description": "Resolve a bounded data slice from a pointer." },
-                                                "req": {
-                                                    "type": "object",
-                                                    "description": "The DataSliceRequest to resolve.",
-                                                    "properties": {
-                                                        "pointer_id": { "type": "string", "description": "Pointer to resolve." },
-                                                        "offset": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 zero-based row offset." },
-                                                        "limit": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum rows to return." },
-                                                        "max_bytes": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum serialized payload bytes." }
-                                                    },
-                                                    "required": ["pointer_id", "offset", "limit", "max_bytes"]
-                                                },
-                                                "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
-                                            },
-                                            "required": ["operation", "req"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "apply_effect", "description": "Apply an external effect through the connector (write-back)." },
-                                                "req": {
-                                                    "type": "object",
-                                                    "description": "The ExternalEffectRequest to apply.",
-                                                    "properties": {
-                                                        "pointer_id": { "type": "string", "description": "Pointer whose entity the effect targets." },
-                                                        "operation": { "type": "string", "description": "Connector-side operation name (e.g. 'append')." },
-                                                        "payload": { "description": "JSON value of any shape; the connector interprets it." },
-                                                        "action_receipt_id": { "type": "string", "description": "Action receipt id recording this effect." },
-                                                        "expected_source_sha256": { "type": ["string", "null"], "description": "Optional expected prior source digest for CAS." },
-                                                        "idempotency_key": { "type": "string", "description": "Client-supplied idempotency key." }
-                                                    },
-                                                    "required": ["pointer_id", "operation", "payload", "action_receipt_id", "idempotency_key"]
-                                                },
-                                                "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
-                                            },
-                                            "required": ["operation", "req"]
-                                        },
-                                        {
-                                            "type": "object",
-                                            "properties": {
-                                                "operation": { "const": "mediate", "description": "Run the workflow transition gate, then resolve a bounded slice." },
-                                                "from_stage": { "type": "string", "description": "Origin workflow stage; runtime matches case-insensitively: unpreflighted, contextloaded, claimed, mutating, breathrequired, precheckpoint, prepublish, completed." },
-                                                "to_stage": { "type": "string", "description": "Target workflow stage; same case-insensitive stage names as from_stage." },
-                                                "slice_req": {
-                                                    "type": "object",
-                                                    "description": "The DataSliceRequest resolved after the gate.",
-                                                    "properties": {
-                                                        "pointer_id": { "type": "string", "description": "Pointer to resolve." },
-                                                        "offset": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 zero-based row offset." },
-                                                        "limit": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum rows to return." },
-                                                        "max_bytes": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum serialized payload bytes." }
-                                                    },
-                                                    "required": ["pointer_id", "offset", "limit", "max_bytes"]
-                                                },
-                                                "gate_passed": { "type": ["boolean", "null"], "description": "Optional gate precondition; runtime defaults to false when omitted or null." },
-                                                "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
-                                            },
-                                            "required": ["operation", "from_stage", "to_stage", "slice_req"]
-                                        }
-                                    ]
-                                }
-                            },
-                            "required": ["namespace", "args"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_archive_memory",
-                        "description": "Mark a memory as archived by writing a tombstone beside it. The row keeps its content, id and metadata; archived is merged in rather than replacing what it was there. Retrieval paths filter archived rows unless include_archived is true.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The id of the memory to archive." },
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') the memory lives in." },
-                                "allow_global": { "type": "boolean", "description": "Must be true to archive a memory in the shared 'global' namespace." }
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_feedback",
-                        "description": "Record a feedback rating (-1..1) for a memory. Stored in metadata.feedback_score; influences salience within a cap. Deterministic; no LLM.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The id of the memory to rate." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "rating": { "type": "number", "description": "Rating in [-1, 1]." }
-                            },
-                            "required": ["id", "namespace", "rating"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_distill",
-                        "description": "Scan session logs for candidate rules/tasks and record intake candidates (unless dry_run is true).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "session_dir": { "type": "string", "description": "Optional path to session logs directory. Defaults to .NeuroStrata/sessions." },
-                                "dry_run": { "type": "boolean", "description": "If true, report candidates without writing." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_validate_shapes",
-                        "description": "Validate a memory against SHACL shape constraints. Returns violations (empty = valid).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string", "description": "The id of the memory to validate." },
-                                "namespace": { "type": "string", "description": "The exact project name." }
-                            },
-                            "required": ["id", "namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_vault_sync",
-                        "description": "Bidirectional W3C YAML-LD 1.0 / Vault-LD Markdown vault sync with Open JSON Canvas 1.0 topology export. action='export' writes one Markdown note per readable memory plus a Canvas file; action='import' walks the vault, converts Vault-LD notes to memories, and stores them only after secret-scan and SHACL pass. Unresolved WikiLinks become stub notes (stub:true). Read access follows ReBAC can_read_memory for the caller's principal: admin always passes, owners always pass, rows without an ACL are readable, restricted rows need a matching ACL entry.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "action": { "type": "string", "enum": ["export", "import"], "description": "Sync direction. Defaults to 'export'." },
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "vault_path": { "type": "string", "description": "Directory of the Markdown vault. Must resolve under the caller's J6 boundary (daemon startup root or allowlist on HTTP; process cwd on CLI/MCP)." },
-                                "output_dir": { "type": "string", "description": "Directory for generated artifacts (export only). Defaults to vault_path." },
-                                "principal": { "type": "string", "description": "ReBAC principal for read filtering (export)." }
-                            },
-                            "required": ["vault_path"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_export_canonical_rdf",
-                        "description": "Export canonical RDF for a memory or an entire namespace. Inputs: namespace (optional), memory_id (optional), profile: 'local'|'mesh', format: 'n-quads'|'trig'. Returns { quads, canonical_hash }. Canonical hash claims apply only to n-quads. Local storage remains LadybugDB; this is a read-only projection.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name. Required when memory_id is not given." },
-                                "memory_id": { "type": "string", "description": "The memory id to export. When set, namespace must also be given." },
-                                "profile": { "type": "string", "enum": ["local", "mesh"], "description": "Export profile: 'local' (full MemoryPayload) or 'mesh' (curated mesh wire profile). Defaults to mesh." },
-                                "format": { "type": "string", "enum": ["n-quads", "trig"], "description": "Serialization format: 'n-quads' or 'trig'. Defaults to n-quads." }
-                            },
-                            "required": []
-                        }
-                    },
-                    {
-                        "name": "neurostrata_validate_canonical_rdf",
-                        "description": "Validate a memory's canonical RDF payload against the mesh wire allowlist and the canonical hash. Returns { valid, violations }. Phase 1 warn-first posture: violations are reported, not fatal.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "memory_id": { "type": "string", "description": "The memory id to validate." }
-                            },
-                            "required": ["namespace", "memory_id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_sparql_query",
-                        "description": "Execute a read-only SPARQL 1.1/1.2 query over the projected RDF memory graph. Supports SELECT, ASK, CONSTRUCT, DESCRIBE. Rejects SPARQL UPDATE and SERVICE by default. Returns { query_form, format, results, solution_count, truncated, timed_out }. Budgets: timeout_ms (default 250), max_solutions (1000), max_dataset_quads (250000), max_algebra_nodes (1000). Custom functions: ns:salience, ns:validAt, ns:isRetired.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "query": { "type": "string", "description": "SPARQL query string to execute." },
-                                "format": { "type": "string", "enum": ["json", "csv", "tsv"], "description": "Serialization format for SELECT results. Defaults to json." },
-                                "namespace": { "type": "string", "description": "The namespace to query against. Defaults to the configured namespace." },
-                                "include_retired": { "type": "boolean", "description": "Include retired memories. Defaults to false." },
-                                "include_archived": { "type": "boolean", "description": "Include archived memories. Defaults to false." },
-                                "timeout_ms": { "type": "integer", "description": "Query timeout budget in milliseconds (default 250)." },
-                                "max_solutions": { "type": "integer", "description": "Maximum number of solutions to return (default 1000)." },
-                                "max_dataset_quads": { "type": "integer", "description": "Maximum dataset quads to load (default 250000)." },
-                                "max_algebra_nodes": { "type": "integer", "description": "Maximum SPARQL algebra nodes (default 1000)." },
-                                "federated": { "type": "boolean", "description": "When true, execute via the federated SPARQL SERVICE gateway. Defaults to false." }
-                            },
-                            "required": ["query"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_intake",
-                        "description": "Submit text for durable task intake. Runs M2 lexical detection to find task-shaped statements, creates an immutable receipt (source_kind, source_revision, source_digest), and spawns candidate(s) with review_state=pending. Returns receipt and candidates. Explicit zeros when no candidates.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
-                                "source_kind": { "type": "string", "enum": ["conversation", "manual", "imported", "tool"], "description": "Origin of the intake. Defaults to conversation." },
-                                "source_revision": { "type": "string", "description": "Revision identifier (git commit, timestamp, etc.) for traceability." },
-                                "source_digest": { "type": "string", "description": "Content hash for idempotency; same digest = same receipt." },
-                                "text": { "type": "string", "description": "Raw text to analyze for task intents." },
-                                "title": { "type": "string", "description": "Optional explicit title (for manual intake)." },
-                                "description": { "type": "string", "description": "Optional explicit description (for manual intake)." },
-                                "candidate_kind": { "type": "string", "description": "Optional candidate kind override (e.g. rule, task)." },
-                                "payload": { "type": "object", "description": "Optional payload attached to the generated candidate." },
-                                "confidence": { "type": "number", "description": "Optional confidence score for the generated candidate." },
-                                "source_span": { "type": "object", "description": "Optional source span override (e.g. {\"start\": 0, \"end\": 42})." },
-                                "extractor_fingerprint": { "type": "string", "description": "Optional extractor fingerprint override." }
-                            },
-                            "required": ["namespace", "source_revision", "source_digest", "text"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_intake_list",
-                        "description": "List intake receipts or candidates with filters and pagination. Always returns explicit zeros for count/total/offset/limit. Candidates are NOT in task_list, memory recall, graph export, or mesh.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "mode": { "type": "string", "enum": ["receipts", "candidates"], "description": "What to list. Defaults to candidates." },
-                                "review_state": { "type": "string", "enum": ["pending", "in_review", "accepted", "dismissed"], "description": "Filter candidates by review state." },
-                                "disposition": { "type": "string", "enum": ["pending", "created", "linked", "dismissed"], "description": "Filter candidates by disposition." },
-                                "limit": { "type": "integer", "description": "Max items to return. Default 50." },
-                                "offset": { "type": "integer", "description": "Pagination offset. Default 0." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_intake_resolve",
-                        "description": "Resolve a candidate with CAS (compare-and-swap). Disposition: created (spawns task), linked (attaches to existing task), dismissed. Requires cas_version for optimistic concurrency. Returns updated candidate and task_created flag.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "candidate_id": { "type": "string", "description": "The candidate id to resolve." },
-                                "disposition": { "type": "string", "enum": ["created", "linked", "dismissed"], "description": "Resolution outcome." },
-                                "task_id": { "type": "string", "description": "Task id when disposition is created or linked." },
-                                "cas_version": { "type": "integer", "description": "Expected cas_version for optimistic concurrency." }
-                            },
-                            "required": ["namespace", "candidate_id", "disposition", "cas_version"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_task_candidates",
-                        "description": "Tiered obligation ledger for task candidates. `action: \"record\"` creates a candidate and, when `auto_commit` is true and `provenance.confidence >= 0.85`, auto-commits fact/decision memory_candidates into a linked Memory (`metadata.extracted_from=[task_id]`, `metadata.provenance`) and promotes the candidate; `rule_candidate`s are never auto-promoted and stay pending. `action: \"list\"` lists candidates. `action: \"resolve\"`/`\"dismiss\"` CAS-resolves a candidate.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "action": { "type": "string", "enum": ["record", "list", "resolve", "dismiss"], "description": "What to do with candidates. Defaults to list." },
-                                "kind": { "type": "string", "enum": ["task_obligation", "memory_candidate"], "description": "Tiered candidate kind for record. Defaults to task_obligation." },
-                                "category": { "type": "string", "enum": ["fact", "decision", "rule_candidate"], "description": "Category for record." },
-                                "provenance": { "type": "object", "description": "Provenance span {turn_id, role, source_tool, channel, evidence_quote, quote, char_range: [start, end], parent_task_id, confidence}." },
-                                "auto_commit": { "type": "boolean", "description": "When true and provenance.confidence >= 0.85, attempt tiered auto-commit." },
-                                "confidence": { "type": "number", "description": "Confidence score for the candidate." },
-                                "title": { "type": "string", "description": "Candidate title for record." },
-                                "description": { "type": "string", "description": "Candidate description for record." },
-                                "task_id": { "type": "string", "description": "Parent/active task id used for extracted_from linkage on auto-commit." },
-                                "candidate_id": { "type": "string", "description": "Candidate id for resolve/dismiss." },
-                                "disposition": { "type": "string", "enum": ["created", "linked", "dismissed", "promoted"], "description": "Resolution disposition for resolve/dismiss." },
-                                "cas_version": { "type": "integer", "description": "Expected cas_version for CAS resolution." },
-                                "limit": { "type": "integer", "description": "Max items to return for list. Default 50." },
-                                "offset": { "type": "integer", "description": "Pagination offset for list. Default 0." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_twin_get",
-                        "description": "Retrieve the current or historical versioned state of a digital twin in a namespace.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "twin_id": { "type": "string", "description": "Digital twin identifier." },
-                                "version": { "type": "integer", "description": "Optional historical version number." }
-                            },
-                            "required": ["namespace", "twin_id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_twin_set",
-                        "description": "Update or replace the numeric variable state of a digital twin, validating against any attached schema.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "twin_id": { "type": "string", "description": "Digital twin identifier." },
-                                "variables": { "type": "object", "description": "Map of variable names to finite numeric values." },
-                                "merge": { "type": "boolean", "description": "Merge into existing state (default true) or replace." },
-                                "schema_id": { "type": "string", "description": "Optional digital_twin_schema memory ID." },
-                                "source": { "type": "string", "description": "Optional telemetry source identifier." },
-                                "principal": { "type": "string", "description": "Optional ReBAC principal for write authorization." }
-                            },
-                            "required": ["namespace", "twin_id", "variables"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_twin_diff",
-                        "description": "Compute variable delta between two versions of a digital twin.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "twin_id": { "type": "string", "description": "Digital twin identifier." },
-                                "from_version": { "type": "integer", "description": "Base version number." },
-                                "to_version": { "type": "integer", "description": "Target version number." }
-                            },
-                            "required": ["namespace", "twin_id", "from_version", "to_version"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_twin_list",
-                        "description": "List all digital twins in a namespace with their latest version and variable count.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_export_rdf_star",
-                        "description": "Export a namespace or single memory as W3C RDF 1.2 N-Triples-star / N-Quads-star with reified provenance.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "memory_id": { "type": "string", "description": "Optional single memory ID to export." },
-                                "format": { "type": "string", "enum": ["n-triples-star", "n-quads-star", "turtle-star", "trig-star"], "description": "RDF-star serialization format (default 'n-triples-star')." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_provenance_for",
-                        "description": "Inspect structured node and edge provenance and validation warnings for a memory.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "memory_id": { "type": "string", "description": "The memory ID to inspect." }
-                            },
-                            "required": ["namespace", "memory_id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_storage_status",
-                        "description": "Report LadybugDB store byte size, WAL size, WAL warning threshold status, and snapshot hygiene.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {}
-                        }
-                    },
-                    {
-                        "name": "neurostrata_graphql_query",
-                        "description": "Execute a read-only GraphQL query against the curated NeuroStrata schema.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "query": { "type": "string", "description": "GraphQL query document." },
-                                "variables": { "type": "object", "description": "Optional GraphQL variables object." },
-                                "principal": { "type": "string", "description": "Optional ReBAC principal (defaults to 'admin')." },
-                                "namespace": { "type": "string", "description": "The project namespace to query against. Only a call that names it is recorded in the session ledger and counted on a task." }
-                            },
-                            "required": ["query"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_kge_train",
-                        "description": "Train or update the knowledge graph embedding model for a namespace or all namespaces.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Namespace to train on (optional)." },
-                                "all": { "type": "boolean", "description": "Train on all namespaces when true." },
-                                "epochs": { "type": "integer", "description": "Number of training epochs." },
-                                "dim": { "type": "integer", "description": "Embedding dimension size." },
-                                "kge_weight": { "type": "number", "description": "Weight factor for KGE embeddings." }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_metrics_query",
-                        "description": "Query time-series metric samples and rolling aggregates for a namespace, kind, and metric name.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "kind": { "type": "string", "description": "Metric kind (e.g. retrieval_latency_ms, recall_hit_rate)." },
-                                "name": { "type": "string", "description": "Metric series name." },
-                                "metric": { "type": "string", "description": "Spec alias feeding both 'kind' and 'name'. Used as 'kind' when 'kind' is absent and as 'name' when 'name' is absent; a single value serving both slots is classified as a metric kind when it resolves, otherwise as a name swept across every kind. 'name' wins over 'metric' for the name slot." },
-                                "stage": { "type": "string", "description": "Optional stage filter (e.g. 'search', 'upsert'); acts as 'kind' or 'name' alias." },
-                                "since_ts": { "type": "integer", "description": "Optional lower timestamp bound." },
-                                "until_ts": { "type": "integer", "description": "Optional upper timestamp bound." },
-                                "from": { "type": "integer", "description": "Spec alias for 'since_ts'." },
-                                "to": { "type": "integer", "description": "Spec alias for 'until_ts'." },
-                                "limit": { "type": "integer", "description": "Max samples to return (default 100)." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_metrics_list",
-                        "description": "List active time-series metric keys and rolling summaries in a namespace.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Optional namespace filter." }
-                            }
-                        }
-                    },
-                    {
-                        "name": "neurostrata_chat_ask",
-                        "description": "Ask a natural-language question over NeuroStrata memory using local-first RAG synthesis with citations.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name (defaults to 'global')." },
-                                "question": { "type": "string", "description": "Question to answer from memory context." },
-                                "top_k": { "type": "integer", "description": "Max memories to retrieve (default 5, max 20)." },
-                                "limit": { "type": "integer", "description": "Alias for 'top_k'." },
-                                "system": { "type": "string", "description": "Optional system prompt for the RAG LLM provider." },
-                                "principal": { "type": "string", "description": "Optional ReBAC principal (defaults to 'admin')." }
-                            },
-                            "required": ["question"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_export_wasm_snapshot",
-                        "description": "Export a portable JSON snapshot of lexical docs and graph edges for the neurostrata-wasm edge engine.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "The exact project name." },
-                                "include_retired": { "type": "boolean", "description": "Include retired/archived rows (default false)." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_context_plan",
-                        "description": "Build a budgeted context-read plan from the store (namespace/query/file_path) and return it as JSON or text.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "query": { "type": "string", "description": "Optional search query. Without one (absent or blank) no search runs: the plan holds the requested files' governing rules, facts and procedures, plus memories that cite the files in refs or location." },
-                                "include_code_ast": { "type": "boolean", "default": false, "description": "Let ingested code and document rows (code_ast, doc_section) fill the plan as search hits. Off by default; has no effect without a query." },
-                                "file_path": { "type": "string", "description": "Optional governed file path." },
-                                "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths. With trigger file_touch: the files the tool call touches, as neurostrata_memories_for_file takes a path." },
-                                "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
-                                "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown." },
-                                "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale from the context plan." },
-                                "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
-                                "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
-                                "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
-                                "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
-                                "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
-                                "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
-                                "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
-                                "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
-                                "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
-                                "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless are read." },
-                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. Without it the call is stateless." },
-                                "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
-                                "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
-                                "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless." },
-                                "stateless": { "type": "boolean", "description": "file_touch only: nothing is left out or recorded as delivered. session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls whose reply reached the agent; what they sent now counts as delivered." },
-                                "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
-                                "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_action",
-                        "description": "Define, validate, apply, revert, or inspect kinetic Action Types and private action receipts.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "action": { "type": "string", "enum": ["define", "validate", "apply", "revert", "log"], "description": "Action operation to perform." },
-                                "definition": { "type": "object", "description": "ActionTypeDefinition JSON object (required when action is 'define')." },
-                                "slug": { "type": "string", "description": "ActionType slug (required when action is 'validate' or 'apply')." },
-                                "params": { "type": "object", "description": "Typed parameter map for 'validate' or 'apply'." },
-                                "receipt_id": { "type": "string", "description": "Receipt ID to revert (required when action is 'revert')." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
-                                "session_id": { "type": "string", "description": "Caller session id. A task status change is refused while another session holds a live claim on the task." },
-                                "force": { "type": "boolean", "default": false, "description": "Force revert across newer target versions (requires owner/admin)." },
-                                "limit": { "type": "integer", "description": "Maximum log entries to return for 'log' (default 100, max 1000)." }
-                            },
-                            "required": ["namespace", "action"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_scenario",
-                        "description": "Create, stage, evaluate SPARQL, diff, commit, drop, or list counterfactual Copy-on-Write Ontology Scenarios.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "action": {
-                                    "type": "string",
-                                    "enum": ["create", "stage_memory", "stage_twin", "apply_action", "evaluate_sparql", "diff", "plan_ontology_diff", "commit", "drop", "list"],
-                                    "description": "Scenario operation to perform."
-                                },
-                                "scenario_id": { "type": "string", "description": "Scenario ID (optional on create, required on stage_memory/stage_twin/apply_action/evaluate_sparql/diff/commit/drop)." },
-                                "title": { "type": "string", "description": "Human-readable scenario title (used on create)." },
-                                "ttl_secs": { "type": "integer", "description": "Scenario TTL in seconds (default 1800, max 86400)." },
-                                "memory_id": { "type": "string", "description": "Target memory ID when action is 'stage_memory'." },
-                                "memory_type": { "type": "string", "description": "Memory type when action is 'stage_memory' (default 'fact')." },
-                                "content": { "type": "string", "description": "Memory content when action is 'stage_memory'." },
-                                "metadata": { "type": "object", "description": "Memory metadata when action is 'stage_memory'." },
-                                "retire_id": { "type": "string", "description": "Optional live/staged memory ID to retire/supersede when action is 'stage_memory'." },
-                                "edges": {
-                                    "type": "array",
-                                    "description": "Optional staged edges [{source, relation, target}] when action is 'stage_memory'.",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "source": { "type": "string" },
-                                            "relation": { "type": "string" },
-                                            "target": { "type": "string" }
-                                        },
-                                        "required": ["source", "relation", "target"]
-                                    }
-                                },
-                                "twin_id": { "type": "string", "description": "Digital twin ID when action is 'stage_twin'." },
-                                "variables": { "type": "object", "description": "Numeric variable map (f64) when action is 'stage_twin'." },
-                                "attributes": { "type": "object", "description": "Optional attribute map when action is 'stage_twin'." },
-                                "merge": { "type": "boolean", "default": true, "description": "Whether to merge variables into existing twin state (default true)." },
-                                "schema_id": { "type": "string", "description": "Optional TwinSchema ID when action is 'stage_twin'." },
-                                "source": { "type": "string", "description": "Optional provenance source tag when action is 'stage_twin'." },
-                                "slug": { "type": "string", "description": "ActionType slug when action is 'apply_action'." },
-                                "params": { "type": "object", "description": "ActionType parameter map when action is 'apply_action'." },
-                                "query": { "type": "string", "description": "SPARQL SELECT/ASK/CONSTRUCT query when action is 'evaluate_sparql'." },
-                                "format": { "type": "string", "enum": ["json", "xml", "csv", "tsv"], "default": "json", "description": "SPARQL result format when action is 'evaluate_sparql'." },
-                                "compare_to_scenario_id": { "type": "string", "description": "Optional second scenario ID for side-by-side diff (defaults to comparing against live)." },
-                                "add_turtle": { "type": "string", "description": "Turtle/N-Quads additions staged in the ephemeral sandbox when action is 'plan_ontology_diff'." },
-                                "retract_triples": { "type": "array", "items": { "type": "string" }, "description": "Canonical N-Triple/N-Quad patterns retracted in the sandbox when action is 'plan_ontology_diff'." },
-                                "candidate_shacl_turtle": { "type": "string", "description": "Replacement SHACL shapes Turtle validated against the post-image when action is 'plan_ontology_diff'." },
-                                "enforce_shacl_on_commit": { "type": "boolean", "default": true, "description": "Reject commit if staged rows have SHACL violations (default true)." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
-                                "session_id": { "type": "string", "description": "Caller session id. Kept for compatibility: a scenario never stages or commits a task change; change tasks with the task tools." }
-                            },
-                            "required": ["namespace", "action"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_object_view",
-                        "description": "Hydrate a 360-degree Ontology Object View for any memory, AST symbol, file, task, or digital twin in one call (identity, twin state & reducers, 1-hop links, governance & SHACL, lineage & action receipts, metrics, and available legal ActionTypes).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "id": { "type": "string", "description": "Memory ID or digital twin_id to inspect." },
-                                "scenario_id": { "type": "string", "description": "Optional counterfactual scenario ID to resolve Copy-on-Write overlay state." },
-                                "include_history_limit": { "type": "integer", "default": 5, "description": "Max recent action receipts to include in lineage (default 5, max 25)." },
-                                "evaluate_action_preconditions": { "type": "boolean", "default": true, "description": "Evaluate TwinVarPrecondition and SparqlAsk criteria for candidate ActionTypes (default true)." },
-                                "max_bytes": { "type": "integer", "default": 8192, "description": "Maximum serialized response bytes before budget truncation (default 8192)." },
-                                "project_root": { "type": "string", "description": "Optional project root directory." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
-                            },
-                            "required": ["namespace", "id"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_locate",
-                        "description": "Single-call compound Code Finder, Blast-Radius & Governance Locator. Runs Hybrid RRF across AST symbols/files and normative anchors, expands 1-2 hop call/import neighborhood, hydrates governing rules and failed-attempt hazards, and records all returned paths in the Graph-First ledger.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "query": { "type": "string", "description": "Symbol name, file path, or natural-language localization query." },
-                                "path_prefix": { "type": "string", "description": "Optional directory or file path prefix filter." },
-                                "symbols_only": { "type": "boolean", "default": false, "description": "Only return spans anchored to a specific AST symbol." },
-                                "max_locations": { "type": "integer", "default": 8, "description": "Maximum ranked locations to return (default 8, max 20)." },
-                                "max_bytes": { "type": "integer", "default": 6144, "description": "Maximum serialized response byte budget (default 6144)." },
-                                "project_root": { "type": "string", "description": "Optional project root directory for .NeuroStrata/session_queries.json." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
-                            },
-                            "required": ["namespace", "query"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_diff_tour",
-                        "description": "Generate a 4-stop dependency-ordered Guided Diff Tour (Foundations -> Core Implementation -> Surface & Blast Radius -> Tests & Documentation) with unchanged-caller warnings, GOVERNS rule audit, failed-attempt hazards, and untested modified symbols.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "diff_text": { "type": "string", "description": "Raw unified diff text (preferred, 100% VCS-agnostic)." },
-                                "changed_spans": {
-                                    "type": "array",
-                                    "description": "Optional explicit changed file spans when already parsed.",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "path": { "type": "string" },
-                                            "old_lines": { "type": "array", "items": { "type": "integer" } },
-                                            "new_lines": { "type": "array", "items": { "type": "integer" } },
-                                            "change_kind": { "type": "string" }
-                                        },
-                                        "required": ["path", "change_kind"]
-                                    }
-                                },
-                                "project_root": { "type": "string", "description": "Optional project root directory." },
-                                "max_blast_radius_callers": { "type": "integer", "default": 15, "description": "Maximum unchanged callers to list per item (default 15)." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
-                            },
-                            "required": ["namespace"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_insights",
-                        "description": "Evaluate and track longitudinal Architectural & Governance Code Insights over the bitemporal graph (4 built-in series: governance_coverage_pct, deferred_edge_debt, ungoverned_hotspot_count, task_knowledge_yield; plus custom SPARQL, lexical, and AST-call insights with bitemporal as_of backfill).",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "action": { "type": "string", "enum": ["snapshot", "series", "define", "remove"], "description": "Insight operation: 'snapshot', 'series', 'define', or 'remove'." },
-                                "name": { "type": "string", "description": "Insight slug (optional filter on snapshot/series; required on define/remove)." },
-                                "title": { "type": "string", "description": "Human-readable title when defining a custom insight." },
-                                "query_kind": { "type": "string", "enum": ["sparql", "lexical", "ast_calls"], "description": "Custom insight query kind ('sparql', 'lexical', or 'ast_calls')." },
-                                "query": { "type": "string", "description": "Custom insight query string (SPARQL SELECT, lexical query, or called symbol name)." },
-                                "path_prefix": { "type": "string", "description": "Optional file/directory path prefix filter for lexical or ast_calls insights." },
-                                 "project_root": { "type": "string", "description": "Optional project root directory for resolving path_prefix filters." },
-                                "from_ts": { "type": "integer", "description": "Optional start unix timestamp (seconds) for series query or bitemporal backfill." },
-                                "to_ts": { "type": "integer", "description": "Optional end unix timestamp (seconds) for series query or bitemporal backfill." },
-                                "backfill_points": { "type": "integer", "description": "Optional number of bitemporal as_of backfill steps across [from_ts, to_ts] (2..=64)." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
-                            },
-                            "required": ["namespace", "action"]
-                        }
-                    },
-                    {
-                        "name": "neurostrata_taxonomy",
-                        "description": "Manage and query the project's Subject-Matter Domain Expertise, SKOS Concept Taxonomy, Epistemic Briefings, Multi-Perspective Comparative Matrices, Epistemic Coverage & Anti-Pattern Gaps, and SME Frontier Opportunity Advisor ('set_thesis', 'upsert_concept', 'tree', 'briefing', 'compare', 'gaps', 'advise').",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "namespace": { "type": "string", "description": "Project namespace." },
-                                "operation": {
-                                    "type": "string",
-                                    "enum": ["set_thesis", "upsert_concept", "tree", "briefing", "compare", "gaps", "advise"],
-                                    "description": "Taxonomy operation to execute."
-                                },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
-                                "primary_domain": { "type": "string", "description": "Primary domain slug (required for set_thesis)." },
-                                "mission": { "type": "string", "description": "Project mission statement (required for set_thesis)." },
-                                "direction": { "type": "string", "description": "Strategic & architectural direction (required for set_thesis)." },
-                                "core_pillars": { "type": "array", "items": { "type": "string" }, "description": "Core subject-matter pillar slugs (required for set_thesis)." },
-                                "adjacent_domains": { "type": "array", "items": { "type": "string" }, "description": "Adjacent research/engineering domain slugs (set_thesis)." },
-                                "evaluation_axes": { "type": "array", "items": { "type": "string" }, "description": "Architectural evaluation axis slugs (set_thesis)." },
-                                "non_goals": { "type": "array", "items": { "type": "string" }, "description": "Explicit project non-goals (set_thesis)." },
-                                "open_questions": { "type": "array", "items": { "type": "string" }, "description": "Open strategic/domain questions (set_thesis)." },
-                                "slug": { "type": "string", "description": "Canonical kebab-case concept slug (required for upsert_concept)." },
-                                "pref_label": { "type": "string", "description": "Preferred SKOS label (required for upsert_concept)." },
-                                "definition": { "type": "string", "description": "Rigorous subject-matter definition (required for upsert_concept)." },
-                                "domain": { "type": "string", "description": "Domain/pillar slug (upsert_concept, tree, briefing, advise)." },
-                                "content": { "type": "string", "description": "Optional full Markdown synthesis for the concept or thesis." },
-                                "aliases": { "type": "array", "items": { "type": "string" }, "description": "SKOS altLabel aliases/acronyms (upsert_concept)." },
-                                "broader": { "type": "array", "items": { "type": "string" }, "description": "Canonical broader parent concept slugs in the SKOS DAG (upsert_concept)." },
-                                "related_concepts": { "type": "array", "items": { "type": "string" }, "description": "Associative SKOS related concept slugs (upsert_concept)." },
-                                "contrasts_with": { "type": "array", "items": { "type": "string" }, "description": "Competing/alternative paradigm concept slugs (upsert_concept)." },
-                                "tradeoffs": { "type": "array", "items": { "type": "string" }, "description": "Architectural and theoretical tradeoffs (upsert_concept)." },
-                                "references": { "type": "array", "items": { "type": "string" }, "description": "Academic papers, RFCs, W3C specs, or benchmarks (upsert_concept)." },
-                                "comparable_implementations": {
-                                    "type": "array",
-                                    "description": "Comparable external libraries/systems with SPDX license provenance (upsert_concept).",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "name": { "type": "string" },
-                                            "kind": { "type": "string", "enum": ["library", "standard", "reference_system"] },
-                                            "license": { "type": "string" },
-                                            "license_compatible": { "type": "boolean" },
-                                            "adopt_or_adapt": { "type": "string", "enum": ["adopt_library", "adapt_algorithm", "reference_only"] },
-                                            "reference": { "type": "string" },
-                                            "strengths": { "type": "array", "items": { "type": "string" } },
-                                            "gaps_vs_thesis": { "type": "array", "items": { "type": "string" } }
-                                        },
-                                        "required": ["name", "kind", "license", "reference"]
-                                    }
-                                },
-                                "realization_status": {
-                                    "type": "string",
-                                    "enum": ["unknown", "unimplemented", "partial", "implemented", "external_only"],
-                                    "description": "Current project implementation maturity for this concept (upsert_concept)."
-                                },
-                                "current_limitations": { "type": "array", "items": { "type": "string" }, "description": "Known current architectural/implementation limitations (upsert_concept)." },
-                                "frontier_opportunities": { "type": "array", "items": { "type": "string" }, "description": "Concrete SME-grade frontier advancement opportunities (upsert_concept)." },
-                                "implemented_interfaces": { "type": "array", "items": { "type": "string" }, "description": "Active Ontology Interface names realized by this concept (upsert_concept)." },
-                                "linked_action_types": { "type": "array", "items": { "type": "string" }, "description": "Active Kinetic ActionType slugs governed by this concept (upsert_concept)." },
-                                "evaluation_scores": { "type": "object", "description": "Map of evaluation_axis slug -> score in 0..=10000 bps (upsert_concept)." },
-                                "evidence_refs": { "type": "array", "items": { "type": "string" }, "description": "Empirical evidence references/tests/benchmarks (upsert_concept)." },
-                                "governs": { "type": "array", "items": { "type": "string" }, "description": "Governed memory/symbol/file IDs (upsert_concept)." },
-                                "related_to": { "type": "array", "items": { "type": "string" }, "description": "Related memory IDs (upsert_concept)." },
-                                "extracted_from": { "type": "array", "items": { "type": "string" }, "description": "Task IDs from which this concept or thesis was extracted (Lock 2)." },
-                                "locations": { "type": "array", "items": { "type": "object" }, "description": "Optional file/line/symbol anchors (upsert_concept)." },
-                                "eligibility": { "type": "string", "enum": ["private", "shareable"], "description": "SynapticMesh sharing eligibility (defaults to 'private')." },
-                                "access_policy": { "type": "object", "description": "Optional ReBAC access_policy object." },
-                                "visible_to": { "type": "array", "items": { "type": "string" }, "description": "Optional ReBAC visible_to ACL list." },
-                                "root_slug": { "type": "string", "description": "Optional root concept slug filter (tree)." },
-                                "query": { "type": "string", "description": "Topic or natural-language query (briefing, advise)." },
-                                "topic": { "type": "string", "description": "Alias for query (briefing, advise)." },
-                                "max_hops": { "type": "integer", "default": 2, "description": "Multi-hop SKOS expansion radius 1..=4 (briefing, default 2)." },
-                                "limit": { "type": "integer", "default": 8, "description": "Max seed concepts to match (briefing, default 8)." },
-                                "slugs": { "type": "array", "items": { "type": "string" }, "description": "2 or more concept slugs to compare (compare)." },
-                                "axes": { "type": "array", "items": { "type": "string" }, "description": "Optional evaluation axes override (compare)." },
-                                "top_k": { "type": "integer", "default": 5, "description": "Max ranked SME recommendations to return (advise, default 5, max 20)." }
-                            },
-                            "required": ["namespace", "operation"]
-                        }
-                    }
-                ,
-                {
-                    "name": "neurostrata_ontology_catalog",
-                    "description": "Inspect, verify or reconcile the persistent ontology catalog that projects the shared embedded SHACL documents, the namespace registry shapes and ontology memory rows. 'status' summarizes, 'verify' reports drift, 'graphs' pages managed graph IRIs, and 'project' reconciles or rebuilds the selected authoritative inputs (editor/admin only).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "namespace": { "type": "string", "description": "Project namespace." },
-                            "action": { "type": "string", "enum": ["status", "verify", "project", "graphs"], "description": "Catalog operation to execute." },
-                            "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
-                            "include_graphs": { "type": "boolean", "default": false, "description": "status: include the managed graph entries." },
-                            "limit": { "type": "integer", "description": "status/graphs page size (default 100, maximum 1000)." },
-                            "graph_iri": { "type": "string", "description": "verify: restrict to one managed graph IRI." },
-                            "source_id": { "type": "string", "description": "verify: restrict to one authoritative source id." },
-                            "prefix": { "type": "string", "description": "graphs: literal stored graph-IRI prefix filter." },
-                            "mode": { "type": "string", "enum": ["reconcile", "rebuild"], "default": "reconcile", "description": "project: skip matching graphs or drop and rebuild them." },
-                            "source": { "type": "string", "enum": ["all", "embedded", "registry", "ontology_memory"], "default": "all", "description": "project: authoritative inputs to reconcile." }
-                        },
-                        "required": ["namespace", "action"]
-                    }
-                }
-                ,
-                {
-                    "name": "neurostrata_unwatch",
-                    "description": "Remove a previously registered watch root for a namespace and canonical path. This unwatch persists to the watch registry and is idempotent on re-registration.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "namespace": { "type": "string", "description": "The project namespace." },
-                            "dir_path": { "type": "string", "description": "Absolute path to the watched root directory." }
-                        },
-                        "required": ["namespace", "dir_path"]
-                    }
-                }
-                ,
-                {
-                    "name": "neurostrata_watch_status",
-                    "description": "Report the current watch status for a namespace, showing registered roots with last trigger, result, backoff, and dirty state.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "namespace": { "type": "string", "description": "Optional namespace filter; when omitted, all namespaces are shown." }
-                        }
-                    }
-                }
-                ]
-            });
-            // SynapticMesh surface: the schemas live with the module so the
-            // CLI, the adapter, and this list cannot drift into three
-            // different shapes of the same promise.
-            if let Some(tools) = result.get_mut("tools").and_then(|t| t.as_array_mut()) {
-                tools.extend(crate::synaptic_mesh::synaptic_mesh_tool_definitions());
-            }
-            // Append vocabulary summaries to tool descriptions from the shipped schema.
-            {
-                let vocab = crate::traits::memory_vocabulary();
-                if let Some(tools) = result.get_mut("tools").and_then(|t| t.as_array_mut()) {
-                    if let Some(summaries) = vocab.get("tool_summaries") {
-                        for tool in tools.iter_mut() {
-                            if let Some(name) = tool.get("name").and_then(|n| n.as_str()) {
-                                let key = match name {
-                                    "neurostrata_add_memory" => Some("add"),
-                                    "neurostrata_search_memory" => Some("search"),
-                                    "neurostrata_ingest_directory" => Some("ingest"),
-                                    _ => None,
-                                };
-                                if let Some(key) = key {
-                                    if let Some(summary) =
-                                        summaries.get(key).and_then(|s| s.as_str())
-                                    {
-                                        if let Some(old_desc) =
-                                            tool.get("description").and_then(|d| d.as_str())
-                                        {
-                                            let new_desc = format!("{} {}", old_desc, summary);
-                                            tool["description"] = serde_json::json!(new_desc);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Replace memory_type property description in add_memory.
-                    if let Some(mem_type_desc) = vocab
-                        .get("tool_summaries")
-                        .and_then(|s| s.get("memory_type"))
-                        .and_then(|s| s.as_str())
-                    {
-                        for tool in tools.iter_mut() {
-                            if tool.get("name").and_then(|n| n.as_str())
-                                == Some("neurostrata_add_memory")
-                            {
-                                if let Some(d) = tool
-                                    .get_mut("inputSchema")
-                                    .and_then(|s| s.get_mut("properties"))
-                                    .and_then(|p| p.get_mut("memory_type"))
-                                    .and_then(|mt| mt.get_mut("description"))
-                                {
-                                    *d = serde_json::json!(mem_type_desc);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            let result = mcp_tools_list_result();
             serde_json::to_value(JsonRpcResponse::success(id.clone(), result)).unwrap_or_else(|e| {
                 serde_json::json!({
                     "jsonrpc": "2.0",
@@ -3940,19 +2470,23 @@ fn should_wait_for_startup(
     !daemon_has_answered && is_connect_error && waited < budget
 }
 
-/// Which of the two ways this proxy came to exist.
+/// Which of the ways this proxy came to exist.
 ///
 /// `neurostrata-mcp` with no arguments is a proxy either way, but not the same
-/// proxy: one is talking to a daemon that was already answering, the other to a
-/// daemon it has just spawned and that may still be loading its model. A connect
-/// failure means opposite things in the two cases, and saying "it is not running"
-/// about a daemon this process started thirty seconds ago is simply wrong.
+/// proxy: one is talking to a daemon that was already answering, one to a
+/// daemon it just spawned, and one to a daemon another process appears to be
+/// starting (lock held). A connect failure means opposite things in these
+/// cases, and saying "it is not running" about a daemon that is still starting
+/// is simply wrong.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DaemonOrigin {
     /// A daemon answered /health before the proxy started.
     AlreadyRunning,
     /// This process spawned the daemon and did not wait for it to finish.
     SpawnedByUs,
+    /// Another process holds the daemon lock but health did not answer yet.
+    /// Do not spawn a second daemon; wait for it like a local startup.
+    StartingElsewhere,
 }
 
 /// Writes one JSON-RPC message and flushes it, so the caller sees it now rather
@@ -4106,6 +2640,1537 @@ async fn forward_mcp_request(
     attempt.send().await
 }
 
+/// Outcome of handling an MCP request locally in the stdio proxy.
+#[derive(Debug)]
+pub enum LocalMcpReply {
+    /// Send this JSON-RPC response to stdout.
+    Response(Value),
+    /// The request was handled but requires no reply (JSON-RPC notification).
+    NoReply,
+}
+
+impl LocalMcpReply {
+    /// The response to write, if any.
+    pub fn into_response(self) -> Option<Value> {
+        match self {
+            Self::Response(v) => Some(v),
+            Self::NoReply => None,
+        }
+    }
+}
+
+/// Handle MCP methods that do not need the daemon.
+///
+/// Returns `None` for methods that must be forwarded (tools/call, unknown
+/// methods) so the proxy can apply its existing startup-wait / retry /
+/// auth-forwarding path. Handled methods echo the request id and use the
+/// same shapes as the server's own handlers.
+pub fn try_handle_local_mcp(request: &Value) -> Option<LocalMcpReply> {
+    let method = request.get("method").and_then(|v| v.as_str())?;
+    let id = request.get("id").cloned();
+    match method {
+        "initialize" => Some(LocalMcpReply::Response(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "serverInfo": {
+                    "name": "neurostrata-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": {
+                    "tools": {}
+                }
+            }
+        }))),
+        "ping" => Some(LocalMcpReply::Response(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }))),
+        "tools/list" => Some(LocalMcpReply::Response(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": mcp_tools_list_result()
+        }))),
+        "notifications/initialized" => Some(LocalMcpReply::NoReply),
+        _ => None,
+    }
+}
+
+/// Pure MCP `tools/list` payload (no store/daemon access). Shared by the
+/// server handler and the stdio proxy so the exposed tool surface cannot drift.
+pub fn mcp_tools_list_result() -> Value {
+    let mut result = serde_json::json!({
+        "tools": [
+            {
+                "name": "neurostrata_add_memory",
+                "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "content": { "type": "string", "description": "The text of the memory to save." },
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Do not use folder paths." },
+                        "project_root": { "type": "string", "description": "The absolute path to the project root directory where the agent is currently working." },
+                        "memory_type": { "type": "string", "description": "Use rule or fact; task for tracked work; procedure for a knowing-how routine that fires on a trigger or a repetition budget (perform it with neurostrata_procedure_perform); a fact may carry metadata.topology (component, target_system, channel, credential_boundary, reason), the access path the fact describes; a fact may also carry metadata.attempt (approach, outcome, failure_mode, context) with outcome \"failed\", evidence of one failed episode and not a rule; the namespace's registry row carries metadata.domain_registry.domains, the sorted list of the domain slugs the namespace uses; structural types are directory/file/markdown/symbol; custom types remain valid; default context. (This description is overlaid at runtime from src/schemas/memory-vocabulary.v3.json tool_summaries.memory_type; if it has drifted from the shipped vocab, the overlay wins, but the static value should stay in sync so the source is not misleading.)" },
+                        "create_new_namespace": { "type": "boolean", "description": "Set to true ONLY if you are absolutely certain this is a brand new project namespace that doesn't exist yet." },
+                        "user_id": { "type": "string", "description": "The user making the request." },
+                        "agent_name": { "type": "string", "description": "The name of the agent storing the memory." },
+                        "locations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": { "type": "string", "description": "File path (e.g. docs/architecture.md)" },
+                                    "lines": { "type": "string", "description": "Line numbers (e.g. 42-49)" },
+                                    "symbol": { "type": "string", "description": "Code symbol (e.g. startSync())" },
+                                    "source_context": { "type": "object", "description": "Optional opaque provenance from a configured source provider (for example, revision/worktree identity). Core stores and exports it without assuming Git or interpreting provider fields." }
+                                }
+                            },
+                            "description": "Optional array of file paths, line numbers, and symbols this memory governs when the memory applies to code or documents. Omit for conversational, domain, entity, or documentless knowledge-base memories."
+                        },
+                        "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional category or domain(s) this rule belongs to. Stored normalized to lowercase-kebab slug(s)." },
+                        "register_domain": { "type": "boolean", "description": "Set to true ONLY if the domain is genuinely new for this namespace; the registry rejects any other unregistered domain." },
+                        "related_to": { "type": "array", "items": { "type": "string" }, "description": "Optional list of memory IDs this rule connects to, forming a knowledge graph edge." },
+                        "extract_entities": { "type": "boolean", "description": "Extract entity candidates via GLiNER when enabled." },
+                        "shacl_enforce": { "type": "boolean", "description": "Reject writes that violate SHACL shapes." },
+                        "include_rdf_projection": { "type": "boolean", "description": "Include projected RDF quad count in the response." },
+                        "metadata": { "type": "object", "description": "Optional dictionary with Bi-Directional Anchors" }
+                    },
+                    "required": ["content", "namespace", "project_root"]
+                }
+            },
+            {
+                "name": "neurostrata_get_memory",
+                "description": "Fetch a single memory by id. Use it to read a memory before editing it, and to follow a Related Nodes or Governs pointer to the exact record instead of guessing at it with a search.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The id of the memory to fetch." },
+                        "namespace": { "type": "string", "description": "The namespace the memory lives in." }
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_get_snapshot",
+                "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting. With session_id, the top-five body rows are sent once per context and backfilled with unseen ranked rows; omitted ids are named in a `### Already delivered (N): ...` line, and neurostrata_get_memory returns one whole. A subagent (agent_id), a session whose start was not reported, and a call with no session_id or with stateless: true get everything.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'." },
+                        "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain slug(s) to surface in the domain strap, regardless of access_count." },
+                        "project_root": { "type": "string", "description": "Optional absolute path to the project root. Used for git-hook hygiene and cached in the registry row." },
+                        "session_id": { "type": "string", "description": "Optional caller session id. When provided, active-task selection prefers this session's own claim before worktree fallback." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets everything." },
+                        "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered. Only that: session_id still picks the active task and its handoffs, and renews its claim." },
+                        "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
+                        "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
+                        "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_ingest_directory",
+                "description": "Batch ingest and parse the Abstract Syntax Tree (AST) of the current project directory to build the Software Graph.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "dir_path": { "type": "string", "description": "Absolute path to the project directory to ingest. Usually the current working directory." },
+                        "namespace": { "type": "string", "description": "The project namespace." },
+                        "dry_run": { "type": "boolean", "description": "If true, produce a preview report without writing or downloading. Default false." },
+                        "dry_run_mode": { "type": "string", "enum": ["estimate", "presort"], "description": "Dry-run mode. estimate: counts/embeddings/cost/secrets. presort: adds junk/duplicate/PII/group analysis." }
+                    },
+                    "required": ["dir_path", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_ingest_scip",
+                "description": "Ingest a compiler-produced SCIP protobuf index (.scip) into a namespace, linking exact cross-file/cross-module definitions, references, and implementations onto code_ast symbols.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "scip_path": { "type": "string", "description": "Path to the .scip protobuf index file (e.g., index.scip)." },
+                        "namespace": { "type": "string", "description": "The project namespace." }
+                    },
+                    "required": ["scip_path", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_ingest_bounded",
+                "description": "Ontology-scoped bounded RDF classification + ingest (Capability F). Classify explicit subject/class/predicate/object candidates against ONLY the governed vocabulary of one domain under a finite query budget, SHACL-validate the emitted graph and the memory payload before ANY write, then commit exactly one batch memory. Fails closed on unsupported classes/predicates, oversized input, or any SHACL violation. Each candidate object is either {\"iri\": \"<absolute-iri>\"} or {\"literal\": {\"value\": \"...\", \"datatype\"?: \"<iri>\", \"language\"?: \"<tag>\"}}. Optional principal drives the ReBAC namespace write gate; reason feeds task-intent signals.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Target project namespace." },
+                        "domain": { "type": "string", "description": "Governed domain slug; normalized before vocabulary selection." },
+                        "candidates": {
+                            "type": "array",
+                            "description": "Explicit classification candidates; non-empty and finite-capped.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "subject": { "type": "string", "description": "Absolute subject IRI." },
+                                    "class": { "type": "string", "description": "Governed class term from the active ontology profile." },
+                                    "predicate": { "type": "string", "description": "Governed predicate IRI from the active ontology profile." },
+                                    "object": { "type": "object", "description": "Either {\"iri\": \"...\"} or {\"literal\": {\"value\": \"...\"}}." }
+                                },
+                                "required": ["subject", "class", "predicate", "object"]
+                            }
+                        },
+                        "principal": { "type": "string", "description": "ReBAC principal for the namespace write gate (default admin)." },
+                        "user_id": { "type": "string", "description": "Owner id persisted on the batch memory." },
+                        "reason": { "type": "string", "description": "Optional reason; task-intent signals are derived from it." }
+                    },
+                    "required": ["namespace", "domain", "candidates"]
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "id": { "type": "string" },
+                        "namespace": { "type": "string" },
+                        "domain": { "type": "string" },
+                        "triple_count": { "type": "integer" },
+                        "turtle": { "type": "string" },
+                        "error": { "type": "string" }
+                    },
+                    "required": ["ok"]
+                }
+            },
+            {
+                "name": "neurostrata_list_namespaces",
+                "description": "List all existing project namespaces in the database. Use this to prevent hallucinating namespace names.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "neurostrata_search_memory",
+                "description": "Search the project's long-term memory and knowledge base for domain facts, rules, entities, procedures, and structural anchors. Default 'hybrid' mode fuses exact LadybugDB vector distance scan (array_distance cosine distance), code-aware Tantivy BM25 lexical ranking, symbol/path grades, and bounded 1-2 hop graph expansion via Reciprocal Rank Fusion (RRF).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "What to search for." },
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Do not use folder paths." },
+                        "include_tasks": { "type": "boolean", "description": "Include memory_type 'task' rows in the results. They are excluded by default so task titles do not pollute rule recall." },
+                        "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain filter. A slug, or a list of slugs. Normalized to lowercase-kebab. A filter that matches nothing is skipped rather than emptying the results, and the report says which happened." },
+                        "exact": { "type": "boolean", "description": "Run a deterministic exact-name pre-pass before the vector scan. Default true." },
+                        "mode": { "type": "string", "enum": ["hybrid", "vector", "lexical", "lexical-inhouse"], "description": "Search track. 'hybrid' (default) fuses exact vector distance scan (array_distance, no ANN/HNSW index), code-aware Tantivy BM25, symbol grades, and 1-2 hop graph expansion via Reciprocal Rank Fusion; 'vector' uses embedding distance with lexical blend; 'lexical' uses disk-backed Tantivy full-text; 'lexical-inhouse' uses deterministic in-memory lexical engine." },
+                        "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks. The local surface defaults to 'admin'." },
+                        "facets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter results by epistemic facet (e.g. failed-attempt, enforced-rule, architecture-decision)." },
+                        "domains": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by domain slug(s) (OR)." },
+                        "node_sets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by node_set tag(s)." },
+                        "node_set_mode": { "type": "string", "enum": ["all", "any"], "description": "AND/OR semantics for node_sets filter. Default any." },
+                        "domain_expansion": { "type": "boolean", "description": "Expand domain filter to include child domains in the ontology DAG. Default true." },
+                        "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Optional list of memory_type values to filter by." },
+                        "fact_shape": { "type": "string", "enum": ["atomic", "composite", "any"], "description": "Filter fact memories by shape ('atomic', 'composite', or 'any')." },
+                        "path_prefix": { "type": "string", "description": "Optional file/location path prefix filter." },
+                         "project_root": { "type": "string", "description": "Optional project root directory for resolving path_prefix filters." },
+                        "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale." },
+                        "include_code_ast": { "type": "boolean", "default": true, "description": "Include structural code AST memories even when memory_type is not explicitly set to structural." },
+                        "include_archived": { "type": "boolean", "description": "When true, include archived memories in search results." },
+                        "include_references": { "type": "boolean", "description": "When true, append edge_sources provenance citations for each returned memory. Defaults to false." },
+                        "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." },
+                         "offset": { "type": "integer", "minimum": 0, "description": "Continuation index into a frozen lexical page. Submit with 'snapshot' from the lexical_page line; do not compute it yourself. Best-effort: process-local; valid only while unread rows below next_offset remain, within the snapshot's 120-second TTL and the cap of at most 8 snapshots." },
+                         "snapshot": { "type": "string", "description": "Opaque continuation token from the lexical_page line. Binds the offset to a frozen result set so concurrent writes cannot shift page boundaries. Best-effort scope: process-local only; at most 8 snapshots retained, each with a 120-second TTL; eviction (oldest first) or process restart invalidates tokens. Stale or expired tokens are rejected with a restart-without-snapshot error for client recovery. No persistence of snapshot state across processes." }
+                    },
+                    "required": ["query", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_rebuild_lexical_index",
+                "description": "Rebuild the lexical index (in-house or disk-backed Tantivy) from the store of record. Use after bulk imports or when lexical search reports stale results.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Optional namespace to rebuild. Omit to rebuild every namespace." },
+                        "engine": { "type": "string", "enum": ["inhouse", "tantivy"], "description": "Engine to rebuild ('inhouse' default or 'tantivy')." }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_rebuild_communities",
+                "description": "Rebuild community summaries by detecting clusters in the memory graph and persisting them as community_summary rows.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
+                        "min_community_size": { "type": "integer", "default": 3, "description": "Minimum number of members for a community to be created." },
+                        "resolution": { "type": "number", "default": 1.0, "description": "Resolution for the Leiden algorithm." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_find_duplicate_candidates",
+                "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
+                        "threshold": {
+                            "type": "number",
+                            "description": "Combined score threshold [0.0, 1.0]. Default 0.85.",
+                            "default": 0.85
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum candidates to return. Default 20, max 100.",
+                            "default": 20
+                        }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_memories_for_file",
+                "description": "Deterministic, zero-embedding lookup of the active rule/fact/procedure memories governing a file, a symbol, or its ancestor directories. Use it before reading or editing a file to surface the architectural constraints that apply to it. A backend without graph-read answers 'unsupported', never an empty list.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
+                        "path": { "type": "string", "description": "The file path (e.g. src/lib.rs), normalized the same way ingestion normalizes it." },
+                        "project_root": { "type": "string", "description": "Optional absolute path to the project root." },
+                        "session_id": { "type": "string", "description": "The caller's session id. The call's receipt uses it to renew that session's claim; the lookup itself never changes the task." },
+                        "symbol": { "type": "string", "description": "Optional code symbol (e.g. startSync()) to look up governance for." },
+                        "include_ancestors": { "type": "boolean", "description": "Include memories governing ancestor directories. Default true." },
+                        "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
+                        "exclude_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional ids to exclude from the results." },
+                        "limit": { "type": "integer", "description": "Max results. Default 5, max 20." },
+                        "max_chars": { "type": "integer", "minimum": 0, "description": "Optional bound on the memories' text, in characters. Memories are never cut: in rank order each one that fits goes in memories whole, and each one that does not goes in not_shown as a pointer (id, memory_type, path, note) to fetch with neurostrata_get_memory. Absent means every memory comes back whole." },
+                        "include_ast_edges": { "type": "boolean", "description": "Also bundle 1-hop related memories (DEPENDS_ON/SUPERSEDES/RELATES_TO) and a compact AST neighborhood summary (symbols/callers/callees/imports/importers/blast_radius_count). Default true." },
+                        "staged_file_count": { "type": "integer", "minimum": 0, "default": 0, "description": "Optional count of files in the current edit scope. At 3 or more, adds a T_DIFF recommendation to neurostrata_diff_tour. Absent means no diff-tour trigger." },
+                        "diff_text": { "type": "string", "description": "Optional staged unified diff text supplied by the caller. When staged_file_count is 3 or more, this is the diff_text bound to the T_DIFF prescription for neurostrata_diff_tour; absent or empty means T_DIFF is withheld with a suppressed_reason rather than dispatching an empty diff." }
+                    },
+                    "required": ["namespace", "path"]
+                }
+            },
+            {
+                "name": "neurostrata_related",
+                "description": "Bounded 1-2 hop traversal of the knowledge graph from a seed node (a memory id, task id, or file path). Returns the nodes reached, the directed edges crossed (each marked with its semantic role: governance, structure, supporting, extraction), evidence paths, and a pagination cursor. RELATES_TO edges are supporting evidence only, never governance. Results are paginated (default 10, max 25 nodes) with a cursor that rechecks retirement/privacy on every page.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
+                        "id": { "type": "string", "description": "The seed node: a memory id, a task id, or a qualified file path." },
+                        "project_root": { "type": "string", "description": "Optional checkout root used to resolve file-path seeds before graph traversal." },
+                        "relations": { "type": "array", "items": { "type": "string" }, "description": "Relations to follow: GOVERNS, CONTAINS, RELATES_TO, EXTRACTED_FROM. Default all four." },
+                        "direction": { "type": "string", "enum": ["outgoing", "incoming", "both"], "description": "Traversal direction. Default both." },
+                        "max_hops": { "type": "integer", "description": "Traversal depth. Default 1, max 2." },
+                        "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Optional memory-type filter for returned nodes." },
+                        "limit": { "type": "integer", "description": "Nodes per page. Default 10, max 25." },
+                        "cursor": { "type": "object", "description": "Opaque pagination cursor from a previous next_cursor.", "properties": {
+                            "fingerprint": { "type": "string" },
+                            "generation": { "type": "integer" },
+                            "offset": { "type": "integer" }
+                        } },
+                        "as_of": { "type": "integer", "description": "Optional epoch second at which relationships must be active." },
+                        "valid_from": { "type": "integer", "description": "Optional start (epoch seconds) of the requested validity window." },
+                        "valid_to": { "type": "integer", "description": "Optional end (epoch seconds) of the requested validity window." },
+                        "prioritized": { "type": "boolean", "description": "Rank the page by canonical edge weights (GOVERNS > SUPERSEDES > EXTRACTED_FROM > RELATES_TO/CONTAINS > DEPENDS_ON)." },
+                        "cross_namespace": { "type": "boolean", "description": "Allow hops that leave the home namespace. Default false." },
+                        "namespace_allowlist": { "type": "array", "items": { "type": "string" }, "description": "Target namespaces permitted when cross_namespace is true. Empty means all." },
+                        "include_propagated_domains": { "type": "boolean", "description": "Attach bounded domain propagation from the returned seed nodes (GOVERNS/CONTAINS, default 3 hops)." },
+                        "closure_governs": { "type": "boolean", "description": "When true, compute transitive GOVERNS closure over the seed." }
+                    },
+                    "required": ["namespace", "id"]
+                }
+            },
+            {
+                "name": "neurostrata_supersede_memory",
+                "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply has a similar_memories line, on its own line and last in this tool's reply: a JSON list of the 3 other live rules, facts and memories of the corrected memory's own type in the namespace nearest in meaning to the new or the old text, closest first (id, memory_type, content), [] when there are none, and always [] when the corrected memory is a task or records a failed attempt. A procedure is compared with the live procedures that share its trigger. Being near does not make them copies, so read each one and supersede or archive each one that states the same claim.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The id of the memory being corrected. Get it from a search result or neurostrata_get_memory." },
+                        "namespace": { "type": "string", "description": "The namespace the memory lives in." },
+                        "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it. As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact." },
+                        "governs": { "type": "array", "items": { "type": "string" }, "description": "Replacement structural pointers. Passed = replaces the inherited value wholesale; absent = the old value carries over and the reply names it." },
+                        "related_to": { "type": "array", "items": { "type": "string" }, "description": "Replacement related_to ids. Passed = replaces; absent = carries over and is reported." },
+                        "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported. A task's parent cannot be changed here: use neurostrata_task_update with parent_id, which checks the parent and the task tree." },
+                        "locations": { "type": "array", "items": { "type": "object" }, "description": "Replacement anchors: [{path, lines?, symbol?, source_context?}]. source_context is opaque provenance from a configured provider; Core does not assume Git. Replaces refs wholesale and re-derives governs from the paths, exactly like add_memory." },
+                        "reason": { "type": "string", "description": "WHY this memory is being corrected, in one clause. Recorded as superseded_reason on the retired memory, so the history says what was wrong, not merely that something changed. Omit it and the reply says the history will not carry a why." },
+                        "source": { "type": ["string", "object"], "description": "Provenance of the CORRECTED text, with the same semantics add_memory's metadata.source accepts: a dated string, or {kind: owner-quote|doc|transcript|commit|derived, ref, captured_at}. Written to metadata.source on the replacement. Passed = replaces the old provenance; absent = the old one carries over and the reply names it." },
+                        "allow_global": { "type": "boolean", "description": "Required to supersede anything in the machine-wide 'global' namespace, whose rules apply to every project on this machine." }
+                    },
+                    "required": ["id", "namespace", "content"]
+                }
+            },
+            {
+                "name": "neurostrata_procedure_perform",
+                "description": "Acknowledge one firing of a 'procedure' memory: stamp last_performed_at, increment performance_count, decrement remaining_fires (its iteration budget), and write the Episodic Buffer entry that last_episodic_pointer names. A procedure past its valid_to answers lapsed:true, one with no fires left answers spent:true, and neither mutates the row. CREATE A PROCEDURE FIRST via `neurostrata_add_memory` with `memory_type: \"procedure\"` (fields: trigger, remaining_fires, valid_to, performance_count, last_performed_at, last_episodic_pointer) — this tool only stamps; it does not insert.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Memory id of the procedure." },
+                        "note": { "type": "string", "description": "Optional free-text note for the Episodic Buffer entry." },
+                        "project_root": { "type": "string", "description": "Absolute path to the project root; the Episodic Buffer lives at <project_root>/.NeuroStrata/sessions/. Defaults to the working directory." },
+                        "namespace": { "type": "string", "description": "Optional namespace of the procedure; when omitted, the store scans all namespaces by id." }
+                    },
+                    "required": ["id"]
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "performed": { "type": "boolean" },
+                        "lapsed": { "type": "boolean" },
+                        "spent": { "type": "boolean" },
+                        "remaining_fires": { "type": ["integer", "null"] },
+                        "performance_count": { "type": "integer" },
+                        "episodic_pointer": { "type": ["string", "null"] },
+                        "reason": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_task_create",
+                "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'MyProj'). New projects must call neurostrata_bootstrap first." },
+                        "title": { "type": "string", "description": "One line: the outcome this task delivers." },
+                        "description": { "type": "string", "description": "Optional longer context for the work." },
+                        "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"], "description": "What kind of work this is. Defaults to 'task'." },
+                        "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest. Defaults to 2." },
+                        "labels": { "type": "array", "items": { "type": "string" }, "description": "Free-form tags carried on the record." },
+                        "parent_id": { "type": "string", "description": "Id of an existing task this one contains (epic/subtask)." },
+                        "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Ids of tasks this one waits on; a ready task has none unfinished." },
+                        "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
+                        "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
+                        "session_id": { "type": "string", "description": "Optional caller session id: memories this session's context already holds are left out. Without it, everything is sent." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
+                        "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
+                        "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                        "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                        "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                        "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
+                        "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
+                        "include_context": { "type": "boolean", "description": "Defaults to true. Set false to omit auto_retrieved_context and subagent_prompt_injection when filing a task for later (saves tokens). Existing callers omit this and get full context." },
+                    },
+                    "required": ["namespace", "title"]
+                }
+            },
+            {
+                "name": "neurostrata_task_claim",
+                "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, as the refusal names it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task that the caller may read in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
+                        "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
+                        "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason and the confirmed claim. Defaults to false." },
+                        "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
+                        "holder_session_id": { "type": "string", "description": "The session whose claim is taken over, as the refusal names it. Required with takeover: the takeover is refused if another session holds the claim by then." },
+                        "holder_claimed_at": { "type": "string", "description": "The stored claim's claimed_at (or, for a claim made before claims were recorded, the task's updated_at), as task_get shows it. Required with takeover: the name alone does not confirm the claim, and a mismatched value evicts nothing." },
+                        "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping." },
+                        "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
+                        "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
+                        "event_id": { "type": "string", "description": "Optional idempotency event ID for the claim receipt." },
+                        "stateless": { "type": "boolean", "description": "Leave nothing out (auto_retrieved_context or related_rulings) and record nothing as delivered." },
+                        "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                        "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                        "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                        "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
+                        "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way. A repeat claim by the session that already holds the task returns no context." },
+                    },
+                    "required": ["id", "namespace", "assignee", "session_id"]
+                }
+            },
+            {
+                "name": "neurostrata_task_update",
+                "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The task id." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "title": { "type": "string", "maxLength": 200, "description": "New title; replaces the old one and re-embeds so search matches the new wording. Non-empty, 200 characters max." },
+                        "status": { "type": "string", "enum": ["open", "in_progress", "blocked"], "description": "New state. 'done' is deliberately absent: it is reachable only through neurostrata_task_complete." },
+                        "note": { "type": "string", "description": "Why, in one line. Required for blocked; appended to the task's history in every case." },
+                        "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest." },
+                        "assignee": { "type": "string", "description": "Who is working this task." },
+                        "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
+                        "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
+                        "parent_id": { "type": "string", "description": "Set, change or clear (empty string) the task's parent. It must be an existing task; a replaced parent is stored as its live replacement, and a parent that is this task or one of its subtasks is refused. A move deletes only the old parent's CONTAINS edge to this task and is recorded in history." },
+                        "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
+                        "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_task_get",
+                "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." },
+                        "session_id": { "type": "string", "description": "Optional caller session id: related rulings this session's context already holds are left out. Without it, everything is sent." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
+                        "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
+                        "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                        "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                        "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                        "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] }
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_task_list",
+                "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves. Rows leave out the description; include_description: true returns it, or neurostrata_task_get for one task.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
+                        "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
+                        "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
+                        "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter." },
+                        "include_description": { "type": "boolean", "description": "Return each task's description. Defaults to false." },
+                        "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
+                        "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
+                        "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
+                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every active task's brief comes back." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_task_complete",
+                "description": "Finish a task (-> done). While another session holds a live claim on the task, only that session (or its subagents) may finish it. Lock 2: succeeds only when at least one memory is extracted from it first -- pass memory.content (what did this task teach?), link_memory_id, or write the extraction yourself with neurostrata_add_memory and metadata extracted_from: [id]. Otherwise it fails with -32603 naming both ways to comply.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The task id to complete." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "resolution": { "type": "string", "enum": ["done", "wont_do"], "description": "How the task closed: 'done' (default, requires an extracted memory via Lock 2) or 'wont_do' (requires a non-empty reason; transitions to done without requiring an extracted memory)." },
+                        "reason": { "type": "string", "description": "What closed it; recorded on the done transition (required when resolution is 'wont_do')." },
+                        "register_domain": { "type": "boolean", "description": "Set to true ONLY if memory.metadata.domain is genuinely new for this namespace; the registry rejects any other unregistered domain. It applies to memory.metadata.domain and is a no-op when the memory carries no domain." },
+                        "memory": {
+                            "type": "object",
+                            "description": "Write the extraction inline; it lands with the completion, through the same pipeline as neurostrata_add_memory.",
+                            "properties": {
+                                "content": { "type": "string", "description": "What did you learn? What rule does this task prove? One topic, with its conditions and reason; leave out what was done, status, dates and ids, unless they are part of the fact (those go in the task notes)." },
+                                "memory_type": { "type": "string", "description": "Defaults to 'fact'." },
+                                "metadata": { "type": "object", "description": "Optional key-value map persisted exactly as neurostrata_add_memory persists one (e.g. source {kind, ref, captured_at} for a Source-necessary rule); extracted_from is stamped with this task if absent." },
+                                "locations": { "type": "array", "items": { "type": "object" }, "description": "Optional file/symbol location anchors (same as neurostrata_add_memory; omit for conversational or documentless knowledge-base memories)." }
+                            },
+                            "required": ["content"]
+                        },
+                        "follow_up_tasks": { "type": "array", "items": { "type": "object", "properties": { "title": { "type": "string" }, "description": { "type": "string" }, "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"] }, "priority": { "type": "integer", "enum": [0,1,2,3,4] }, "labels": { "type": "array", "items": { "type": "string" } } }, "required": ["title"] }, "description": "Optional list of follow-up tasks to create after this task is done. Each becomes an open task with spawned_from=parent and a related_to edge." },
+                        "link_memory_id": { "type": "string", "description": "Bind an already-written memory to this task via EXTRACTED_FROM. Its vector is reused as-is; linking never re-embeds." },
+                        "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
+                        "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Accepted for symmetry with claim and update and secret-scanned like them, but it does not change completion's holder check: that check is by session alone, so any subagent of the holder session counts as the holder." },
+                        "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
+                        "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
+                        "event_id": { "type": "string", "description": "Optional idempotency event ID for the completion receipt." },
+                        "close_reason": { "type": "string", "description": "Alias for reason: why the task was closed." }
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_task_validate",
+                "description": "Advisory gate report: {ok, violations, stale, unextracted_done, counts}. The same engine the pre-push hook runs, but it never blocks anything.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_domain_registry",
+                "description": "Domain registry CRUD: list/set/remove domain entries with parent, aliases, concept_iri. Validates DAG + alias uniqueness.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action", "namespace"],
+                    "properties": {
+                        "action": { "enum": ["list", "set", "remove"] },
+                        "namespace": { "type": "string" },
+                        "slug": { "type": "string" },
+                        "parent": { "type": ["string", "null"] },
+                        "aliases": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+                        "concept_iri": { "type": ["string", "null"] }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_bootstrap",
+                "description": "New project setup: creates the project's first task server-side and returns files to write (AGENTS.md, .NeuroStrata/docs), the hook install, and claim/ingest instructions as JSON for you to execute in order.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'MyProj'). Not a folder path." },
+                        "project_root": { "type": "string", "description": "Absolute path to the project root." },
+                        "project_description": { "type": "string", "description": "One line on what this project is; recorded on the first task." },
+                        "harness": { "type": "string", "description": "Optional harness override ('opencode', 'openclaw', 'claude', 'hermes', 'codex', 'github-cli'); auto-detected from environment and project markers when omitted." }
+                    },
+                    "required": ["namespace", "project_root"]
+                }
+            },
+            {
+                "name": "neurostrata_task_setup",
+                "description": "Existing project setup: reads the repo (git remote, languages, CI, .beads, hooks, AGENTS.md) and returns suggested rules, migration tasks, conflicts, and instructions. Writes nothing itself -- execute the returned instructions.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "project_root": { "type": "string", "description": "Absolute path to the project root." },
+                        "harness": { "type": "string", "description": "Optional harness override ('opencode', 'openclaw', 'claude', 'hermes', 'codex', 'github-cli'); auto-detected from environment and project markers when omitted." }
+                    },
+                    "required": ["namespace", "project_root"]
+                }
+            },
+            {
+                "name": "neurostrata_append_log",
+                "description": "Episodic Buffer writer: append a timestamped entry to the project's rolling session log, with a Topic Switch marker on tagged turns. Run it silently in the background as you work (the Continuous Backup Protocol).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "content": { "type": "string", "description": "The log entry: what just happened, what changed, what was decided." },
+                        "project_root": { "type": "string", "description": "Absolute path to the project root; the buffer lives at <project_root>/.NeuroStrata/sessions/." },
+                        "tags": { "type": "array", "items": { "type": "string" }, "description": "Topic tags for this turn (e.g. ['auth', 'database']). When present, a Topic Switch marker is injected." },
+                        "namespace": { "type": "string", "description": "The exact project name. Optional: defaults to the project root's directory name, resolved against the known namespaces." }
+                    },
+                    "required": ["content", "project_root"]
+                }
+            },
+            {
+                "name": "neurostrata_guard_validate",
+                "description": "Validate an action against stored behavioral rules and (optionally) execute it in a sandboxed Podman exec. Returns a ValidateResponse carrying a ValidateVerdict: DeterministicReject, SandboxReject, SandboxPassHighFidelity, SandboxPassLowFidelity, or ApprovedFailOpen. Wraps src/guard/validator::validate.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'. Defaults to 'global'." },
+                        "action_type": { "type": "string", "description": "Type of action: 'bash', 'write_file', etc." },
+                        "payload": { "type": "string", "description": "The actual command or file content to validate." },
+                        "cwd": { "type": "string", "description": "Current working directory for sandbox execution. Defaults to empty." },
+                        "use_sandbox": { "type": "boolean", "description": "Whether to execute the action in a sandbox after the semantic check. Defaults to false." },
+                        "session_id": { "type": "string", "description": "Active session ID for Zero-Action-Start preflight." },
+                        "active_task_id": { "type": "string", "description": "Claimed task ID for this session." },
+                        "mutations_since_note": { "type": "integer", "description": "Number of mutations since the last task note (Breath gate)." }
+                    },
+                    "required": ["action_type", "payload"]
+                }
+            },
+            {
+                "name": "neurostrata_guard_learn",
+                "description": "Teach a new behavioral rule to the guard namespace. The rule's trigger_pattern is matched against future validated actions; on a match, the action is rejected with the rule's constraint_text. Wraps src/guard/validator::add_rule.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name or 'global'. Defaults to 'global'." },
+                        "rule": {
+                            "type": "object",
+                            "description": "The BehavioralRule to store.",
+                            "properties": {
+                                "id": { "type": "string", "description": "Stable id for this rule." },
+                                "version": { "type": "integer", "description": "Rule version (monotonic)." },
+                                "rule_class": { "type": "string", "description": "Class: 'secret-reject', 'churn-reject', 'constraint-injection', 'safety', etc." },
+                                "trigger_pattern": { "type": "string", "description": "Lowercase substring or phrase matched against action_type/payload." },
+                                "constraint_text": { "type": "string", "description": "Human-readable rule statement shown on violation." },
+                                "hit_count": { "type": "integer", "description": "How many times the rule has triggered. Usually 0 for new rules." },
+                                "status": { "type": "string", "description": "'active' or 'deprecated'. Defaults to 'active'." }
+                            },
+                            "required": ["id", "rule_class", "trigger_pattern", "constraint_text"]
+                        }
+                    },
+                    "required": ["rule"]
+                }
+            },
+            {
+                "name": "neurostrata_guard_list_rules",
+                "description": "List all behavioral rules stored in the guard namespace. Wraps src/guard/validator::list_rules.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name or 'global'. Defaults to 'global'." }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_data_connector",
+                "description": "Execute a data-connector operation (list_connectors, describe_pool, register_pointer, list_pointers, resolve_pointer, apply_effect, mediate) under the kernel's ReBAC + pre-gate enforcement. Wraps AgentKernel::execute_connector_command.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata'; runtime defaults to 'global' if omitted on direct handler calls)." },
+                        "principal": { "type": "string", "description": "Requested principal. Required for pointer reads (list_pointers, resolve_pointer, mediate); optional for other operations." },
+                        "args": {
+                            "type": "object",
+                            "description": "Connector operation arguments discriminated by 'operation'; each variant declares its own required fields. Omitting 'now_secs' defaults it to the current epoch. Runtime also accepts extra fields not listed here.",
+                            "oneOf": [
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "list_connectors", "description": "List every registered connector id." }
+                                    },
+                                    "required": ["operation"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "list_pointers", "description": "List visible data pointers (retired pointers are omitted)." }
+                                    },
+                                    "required": ["operation"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "describe_pool", "description": "Describe one pool's schema on a connector." },
+                                        "pool_id": { "type": "string", "description": "Pool to describe." },
+                                        "connector_id": { "type": "string", "description": "Registered connector id (from list_connectors)." }
+                                    },
+                                    "required": ["operation", "pool_id", "connector_id"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "register_pointer", "description": "Register a data pointer under ReBAC + pre-gate enforcement." },
+                                        "record": {
+                                            "type": "object",
+                                            "description": "The DataPointerRecord to register.",
+                                            "properties": {
+                                                "pointer_id": { "type": "string", "description": "Stable pointer id." },
+                                                "connector_id": { "type": "string", "description": "Owning connector id." },
+                                                "pool_id": { "type": "string", "description": "Pool the pointer lives in." },
+                                                "pointer_uri": { "type": "string", "description": "Connector-facing uri of the entity." },
+                                                "entity_type": { "type": "string", "description": "Pool entity type." },
+                                                "expected_source_sha256": { "type": ["string", "null"], "description": "Optional expected source digest for write-back CAS." },
+                                                "captured_at_secs": { "type": "integer", "minimum": 0, "description": "u64 epoch seconds when the pointer was captured." },
+                                                "max_staleness_secs": { "type": "integer", "minimum": 0, "description": "u64 seconds before the pointer is considered stale." }
+                                            },
+                                            "required": ["pointer_id", "connector_id", "pool_id", "pointer_uri", "entity_type", "captured_at_secs", "max_staleness_secs"]
+                                        }
+                                    },
+                                    "required": ["operation", "record"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "resolve_pointer", "description": "Resolve a bounded data slice from a pointer." },
+                                        "req": {
+                                            "type": "object",
+                                            "description": "The DataSliceRequest to resolve.",
+                                            "properties": {
+                                                "pointer_id": { "type": "string", "description": "Pointer to resolve." },
+                                                "offset": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 zero-based row offset." },
+                                                "limit": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum rows to return." },
+                                                "max_bytes": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum serialized payload bytes." }
+                                            },
+                                            "required": ["pointer_id", "offset", "limit", "max_bytes"]
+                                        },
+                                        "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
+                                    },
+                                    "required": ["operation", "req"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "apply_effect", "description": "Apply an external effect through the connector (write-back)." },
+                                        "req": {
+                                            "type": "object",
+                                            "description": "The ExternalEffectRequest to apply.",
+                                            "properties": {
+                                                "pointer_id": { "type": "string", "description": "Pointer whose entity the effect targets." },
+                                                "operation": { "type": "string", "description": "Connector-side operation name (e.g. 'append')." },
+                                                "payload": { "description": "JSON value of any shape; the connector interprets it." },
+                                                "action_receipt_id": { "type": "string", "description": "Action receipt id recording this effect." },
+                                                "expected_source_sha256": { "type": ["string", "null"], "description": "Optional expected prior source digest for CAS." },
+                                                "idempotency_key": { "type": "string", "description": "Client-supplied idempotency key." }
+                                            },
+                                            "required": ["pointer_id", "operation", "payload", "action_receipt_id", "idempotency_key"]
+                                        },
+                                        "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
+                                    },
+                                    "required": ["operation", "req"]
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "operation": { "const": "mediate", "description": "Run the workflow transition gate, then resolve a bounded slice." },
+                                        "from_stage": { "type": "string", "description": "Origin workflow stage; runtime matches case-insensitively: unpreflighted, contextloaded, claimed, mutating, breathrequired, precheckpoint, prepublish, completed." },
+                                        "to_stage": { "type": "string", "description": "Target workflow stage; same case-insensitive stage names as from_stage." },
+                                        "slice_req": {
+                                            "type": "object",
+                                            "description": "The DataSliceRequest resolved after the gate.",
+                                            "properties": {
+                                                "pointer_id": { "type": "string", "description": "Pointer to resolve." },
+                                                "offset": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 zero-based row offset." },
+                                                "limit": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum rows to return." },
+                                                "max_bytes": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "description": "u32 maximum serialized payload bytes." }
+                                            },
+                                            "required": ["pointer_id", "offset", "limit", "max_bytes"]
+                                        },
+                                        "gate_passed": { "type": ["boolean", "null"], "description": "Optional gate precondition; runtime defaults to false when omitted or null." },
+                                        "now_secs": { "type": ["integer", "null"], "minimum": 0, "description": "Optional u64 epoch seconds for staleness checks; omitted => current epoch." }
+                                    },
+                                    "required": ["operation", "from_stage", "to_stage", "slice_req"]
+                                }
+                            ]
+                        }
+                    },
+                    "required": ["namespace", "args"]
+                }
+            },
+            {
+                "name": "neurostrata_archive_memory",
+                "description": "Mark a memory as archived by writing a tombstone beside it. The row keeps its content, id and metadata; archived is merged in rather than replacing what it was there. Retrieval paths filter archived rows unless include_archived is true.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The id of the memory to archive." },
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') the memory lives in." },
+                        "allow_global": { "type": "boolean", "description": "Must be true to archive a memory in the shared 'global' namespace." }
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_feedback",
+                "description": "Record a feedback rating (-1..1) for a memory. Stored in metadata.feedback_score; influences salience within a cap. Deterministic; no LLM.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The id of the memory to rate." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "rating": { "type": "number", "description": "Rating in [-1, 1]." }
+                    },
+                    "required": ["id", "namespace", "rating"]
+                }
+            },
+            {
+                "name": "neurostrata_distill",
+                "description": "Scan session logs for candidate rules/tasks and record intake candidates (unless dry_run is true).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "session_dir": { "type": "string", "description": "Optional path to session logs directory. Defaults to .NeuroStrata/sessions." },
+                        "dry_run": { "type": "boolean", "description": "If true, report candidates without writing." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_validate_shapes",
+                "description": "Validate a memory against SHACL shape constraints. Returns violations (empty = valid).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "The id of the memory to validate." },
+                        "namespace": { "type": "string", "description": "The exact project name." }
+                    },
+                    "required": ["id", "namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_vault_sync",
+                "description": "Bidirectional W3C YAML-LD 1.0 / Vault-LD Markdown vault sync with Open JSON Canvas 1.0 topology export. action='export' writes one Markdown note per readable memory plus a Canvas file; action='import' walks the vault, converts Vault-LD notes to memories, and stores them only after secret-scan and SHACL pass. Unresolved WikiLinks become stub notes (stub:true). Read access follows ReBAC can_read_memory for the caller's principal: admin always passes, owners always pass, rows without an ACL are readable, restricted rows need a matching ACL entry.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["export", "import"], "description": "Sync direction. Defaults to 'export'." },
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "vault_path": { "type": "string", "description": "Directory of the Markdown vault. Must resolve under the caller's J6 boundary (daemon startup root or allowlist on HTTP; process cwd on CLI/MCP)." },
+                        "output_dir": { "type": "string", "description": "Directory for generated artifacts (export only). Defaults to vault_path." },
+                        "principal": { "type": "string", "description": "ReBAC principal for read filtering (export)." }
+                    },
+                    "required": ["vault_path"]
+                }
+            },
+            {
+                "name": "neurostrata_export_canonical_rdf",
+                "description": "Export canonical RDF for a memory or an entire namespace. Inputs: namespace (optional), memory_id (optional), profile: 'local'|'mesh', format: 'n-quads'|'trig'. Returns { quads, canonical_hash }. Canonical hash claims apply only to n-quads. Local storage remains LadybugDB; this is a read-only projection.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name. Required when memory_id is not given." },
+                        "memory_id": { "type": "string", "description": "The memory id to export. When set, namespace must also be given." },
+                        "profile": { "type": "string", "enum": ["local", "mesh"], "description": "Export profile: 'local' (full MemoryPayload) or 'mesh' (curated mesh wire profile). Defaults to mesh." },
+                        "format": { "type": "string", "enum": ["n-quads", "trig"], "description": "Serialization format: 'n-quads' or 'trig'. Defaults to n-quads." }
+                    },
+                    "required": []
+                }
+            },
+            {
+                "name": "neurostrata_validate_canonical_rdf",
+                "description": "Validate a memory's canonical RDF payload against the mesh wire allowlist and the canonical hash. Returns { valid, violations }. Phase 1 warn-first posture: violations are reported, not fatal.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "memory_id": { "type": "string", "description": "The memory id to validate." }
+                    },
+                    "required": ["namespace", "memory_id"]
+                }
+            },
+            {
+                "name": "neurostrata_sparql_query",
+                "description": "Execute a read-only SPARQL 1.1/1.2 query over the projected RDF memory graph. Supports SELECT, ASK, CONSTRUCT, DESCRIBE. Rejects SPARQL UPDATE and SERVICE by default. Returns { query_form, format, results, solution_count, truncated, timed_out }. Budgets: timeout_ms (default 250), max_solutions (1000), max_dataset_quads (250000), max_algebra_nodes (1000). Custom functions: ns:salience, ns:validAt, ns:isRetired.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "SPARQL query string to execute." },
+                        "format": { "type": "string", "enum": ["json", "csv", "tsv"], "description": "Serialization format for SELECT results. Defaults to json." },
+                        "namespace": { "type": "string", "description": "The namespace to query against. Defaults to the configured namespace." },
+                        "include_retired": { "type": "boolean", "description": "Include retired memories. Defaults to false." },
+                        "include_archived": { "type": "boolean", "description": "Include archived memories. Defaults to false." },
+                        "timeout_ms": { "type": "integer", "description": "Query timeout budget in milliseconds (default 250)." },
+                        "max_solutions": { "type": "integer", "description": "Maximum number of solutions to return (default 1000)." },
+                        "max_dataset_quads": { "type": "integer", "description": "Maximum dataset quads to load (default 250000)." },
+                        "max_algebra_nodes": { "type": "integer", "description": "Maximum SPARQL algebra nodes (default 1000)." },
+                        "federated": { "type": "boolean", "description": "When true, execute via the federated SPARQL SERVICE gateway. Defaults to false." }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "neurostrata_task_intake",
+                "description": "Submit text for durable task intake. Runs M2 lexical detection to find task-shaped statements, creates an immutable receipt (source_kind, source_revision, source_digest), and spawns candidate(s) with review_state=pending. Returns receipt and candidates. Explicit zeros when no candidates.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
+                        "source_kind": { "type": "string", "enum": ["conversation", "manual", "imported", "tool"], "description": "Origin of the intake. Defaults to conversation." },
+                        "source_revision": { "type": "string", "description": "Revision identifier (git commit, timestamp, etc.) for traceability." },
+                        "source_digest": { "type": "string", "description": "Content hash for idempotency; same digest = same receipt." },
+                        "text": { "type": "string", "description": "Raw text to analyze for task intents." },
+                        "title": { "type": "string", "description": "Optional explicit title (for manual intake)." },
+                        "description": { "type": "string", "description": "Optional explicit description (for manual intake)." },
+                        "candidate_kind": { "type": "string", "description": "Optional candidate kind override (e.g. rule, task)." },
+                        "payload": { "type": "object", "description": "Optional payload attached to the generated candidate." },
+                        "confidence": { "type": "number", "description": "Optional confidence score for the generated candidate." },
+                        "source_span": { "type": "object", "description": "Optional source span override (e.g. {\"start\": 0, \"end\": 42})." },
+                        "extractor_fingerprint": { "type": "string", "description": "Optional extractor fingerprint override." }
+                    },
+                    "required": ["namespace", "source_revision", "source_digest", "text"]
+                }
+            },
+            {
+                "name": "neurostrata_task_intake_list",
+                "description": "List intake receipts or candidates with filters and pagination. Always returns explicit zeros for count/total/offset/limit. Candidates are NOT in task_list, memory recall, graph export, or mesh.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "mode": { "type": "string", "enum": ["receipts", "candidates"], "description": "What to list. Defaults to candidates." },
+                        "review_state": { "type": "string", "enum": ["pending", "in_review", "accepted", "dismissed"], "description": "Filter candidates by review state." },
+                        "disposition": { "type": "string", "enum": ["pending", "created", "linked", "dismissed"], "description": "Filter candidates by disposition." },
+                        "limit": { "type": "integer", "description": "Max items to return. Default 50." },
+                        "offset": { "type": "integer", "description": "Pagination offset. Default 0." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_task_intake_resolve",
+                "description": "Resolve a candidate with CAS (compare-and-swap). Disposition: created (spawns task), linked (attaches to existing task), dismissed. Requires cas_version for optimistic concurrency. Returns updated candidate and task_created flag.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "candidate_id": { "type": "string", "description": "The candidate id to resolve." },
+                        "disposition": { "type": "string", "enum": ["created", "linked", "dismissed"], "description": "Resolution outcome." },
+                        "task_id": { "type": "string", "description": "Task id when disposition is created or linked." },
+                        "cas_version": { "type": "integer", "description": "Expected cas_version for optimistic concurrency." }
+                    },
+                    "required": ["namespace", "candidate_id", "disposition", "cas_version"]
+                }
+            },
+            {
+                "name": "neurostrata_task_candidates",
+                "description": "Tiered obligation ledger for task candidates. `action: \"record\"` creates a candidate and, when `auto_commit` is true and `provenance.confidence >= 0.85`, auto-commits fact/decision memory_candidates into a linked Memory (`metadata.extracted_from=[task_id]`, `metadata.provenance`) and promotes the candidate; `rule_candidate`s are never auto-promoted and stay pending. `action: \"list\"` lists candidates. `action: \"resolve\"`/`\"dismiss\"` CAS-resolves a candidate.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "action": { "type": "string", "enum": ["record", "list", "resolve", "dismiss"], "description": "What to do with candidates. Defaults to list." },
+                        "kind": { "type": "string", "enum": ["task_obligation", "memory_candidate"], "description": "Tiered candidate kind for record. Defaults to task_obligation." },
+                        "category": { "type": "string", "enum": ["fact", "decision", "rule_candidate"], "description": "Category for record." },
+                        "provenance": { "type": "object", "description": "Provenance span {turn_id, role, source_tool, channel, evidence_quote, quote, char_range: [start, end], parent_task_id, confidence}." },
+                        "auto_commit": { "type": "boolean", "description": "When true and provenance.confidence >= 0.85, attempt tiered auto-commit." },
+                        "confidence": { "type": "number", "description": "Confidence score for the candidate." },
+                        "title": { "type": "string", "description": "Candidate title for record." },
+                        "description": { "type": "string", "description": "Candidate description for record." },
+                        "task_id": { "type": "string", "description": "Parent/active task id used for extracted_from linkage on auto-commit." },
+                        "candidate_id": { "type": "string", "description": "Candidate id for resolve/dismiss." },
+                        "disposition": { "type": "string", "enum": ["created", "linked", "dismissed", "promoted"], "description": "Resolution disposition for resolve/dismiss." },
+                        "cas_version": { "type": "integer", "description": "Expected cas_version for CAS resolution." },
+                        "limit": { "type": "integer", "description": "Max items to return for list. Default 50." },
+                        "offset": { "type": "integer", "description": "Pagination offset for list. Default 0." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_twin_get",
+                "description": "Retrieve the current or historical versioned state of a digital twin in a namespace.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "twin_id": { "type": "string", "description": "Digital twin identifier." },
+                        "version": { "type": "integer", "description": "Optional historical version number." }
+                    },
+                    "required": ["namespace", "twin_id"]
+                }
+            },
+            {
+                "name": "neurostrata_twin_set",
+                "description": "Update or replace the numeric variable state of a digital twin, validating against any attached schema.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "twin_id": { "type": "string", "description": "Digital twin identifier." },
+                        "variables": { "type": "object", "description": "Map of variable names to finite numeric values." },
+                        "merge": { "type": "boolean", "description": "Merge into existing state (default true) or replace." },
+                        "schema_id": { "type": "string", "description": "Optional digital_twin_schema memory ID." },
+                        "source": { "type": "string", "description": "Optional telemetry source identifier." },
+                        "principal": { "type": "string", "description": "Optional ReBAC principal for write authorization." }
+                    },
+                    "required": ["namespace", "twin_id", "variables"]
+                }
+            },
+            {
+                "name": "neurostrata_twin_diff",
+                "description": "Compute variable delta between two versions of a digital twin.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "twin_id": { "type": "string", "description": "Digital twin identifier." },
+                        "from_version": { "type": "integer", "description": "Base version number." },
+                        "to_version": { "type": "integer", "description": "Target version number." }
+                    },
+                    "required": ["namespace", "twin_id", "from_version", "to_version"]
+                }
+            },
+            {
+                "name": "neurostrata_twin_list",
+                "description": "List all digital twins in a namespace with their latest version and variable count.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_export_rdf_star",
+                "description": "Export a namespace or single memory as W3C RDF 1.2 N-Triples-star / N-Quads-star with reified provenance.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "memory_id": { "type": "string", "description": "Optional single memory ID to export." },
+                        "format": { "type": "string", "enum": ["n-triples-star", "n-quads-star", "turtle-star", "trig-star"], "description": "RDF-star serialization format (default 'n-triples-star')." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_provenance_for",
+                "description": "Inspect structured node and edge provenance and validation warnings for a memory.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "memory_id": { "type": "string", "description": "The memory ID to inspect." }
+                    },
+                    "required": ["namespace", "memory_id"]
+                }
+            },
+            {
+                "name": "neurostrata_storage_status",
+                "description": "Report LadybugDB store byte size, WAL size, WAL warning threshold status, and snapshot hygiene.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "neurostrata_graphql_query",
+                "description": "Execute a read-only GraphQL query against the curated NeuroStrata schema.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "GraphQL query document." },
+                        "variables": { "type": "object", "description": "Optional GraphQL variables object." },
+                        "principal": { "type": "string", "description": "Optional ReBAC principal (defaults to 'admin')." },
+                        "namespace": { "type": "string", "description": "The project namespace to query against. Only a call that names it is recorded in the session ledger and counted on a task." }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "neurostrata_kge_train",
+                "description": "Train or update the knowledge graph embedding model for a namespace or all namespaces.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Namespace to train on (optional)." },
+                        "all": { "type": "boolean", "description": "Train on all namespaces when true." },
+                        "epochs": { "type": "integer", "description": "Number of training epochs." },
+                        "dim": { "type": "integer", "description": "Embedding dimension size." },
+                        "kge_weight": { "type": "number", "description": "Weight factor for KGE embeddings." }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_metrics_query",
+                "description": "Query time-series metric samples and rolling aggregates for a namespace, kind, and metric name.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "kind": { "type": "string", "description": "Metric kind (e.g. retrieval_latency_ms, recall_hit_rate)." },
+                        "name": { "type": "string", "description": "Metric series name." },
+                        "metric": { "type": "string", "description": "Spec alias feeding both 'kind' and 'name'. Used as 'kind' when 'kind' is absent and as 'name' when 'name' is absent; a single value serving both slots is classified as a metric kind when it resolves, otherwise as a name swept across every kind. 'name' wins over 'metric' for the name slot." },
+                        "stage": { "type": "string", "description": "Optional stage filter (e.g. 'search', 'upsert'); acts as 'kind' or 'name' alias." },
+                        "since_ts": { "type": "integer", "description": "Optional lower timestamp bound." },
+                        "until_ts": { "type": "integer", "description": "Optional upper timestamp bound." },
+                        "from": { "type": "integer", "description": "Spec alias for 'since_ts'." },
+                        "to": { "type": "integer", "description": "Spec alias for 'until_ts'." },
+                        "limit": { "type": "integer", "description": "Max samples to return (default 100)." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_metrics_list",
+                "description": "List active time-series metric keys and rolling summaries in a namespace.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Optional namespace filter." }
+                    }
+                }
+            },
+            {
+                "name": "neurostrata_chat_ask",
+                "description": "Ask a natural-language question over NeuroStrata memory using local-first RAG synthesis with citations.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name (defaults to 'global')." },
+                        "question": { "type": "string", "description": "Question to answer from memory context." },
+                        "top_k": { "type": "integer", "description": "Max memories to retrieve (default 5, max 20)." },
+                        "limit": { "type": "integer", "description": "Alias for 'top_k'." },
+                        "system": { "type": "string", "description": "Optional system prompt for the RAG LLM provider." },
+                        "principal": { "type": "string", "description": "Optional ReBAC principal (defaults to 'admin')." }
+                    },
+                    "required": ["question"]
+                }
+            },
+            {
+                "name": "neurostrata_export_wasm_snapshot",
+                "description": "Export a portable JSON snapshot of lexical docs and graph edges for the neurostrata-wasm edge engine.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "The exact project name." },
+                        "include_retired": { "type": "boolean", "description": "Include retired/archived rows (default false)." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_context_plan",
+                "description": "Build a budgeted context-read plan from the store (namespace/query/file_path) and return it as JSON or text.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "query": { "type": "string", "description": "Optional search query. Without one (absent or blank) no search runs: the plan holds the requested files' governing rules, facts and procedures, plus memories that cite the files in refs or location." },
+                        "include_code_ast": { "type": "boolean", "default": false, "description": "Let ingested code and document rows (code_ast, doc_section) fill the plan as search hits. Off by default; has no effect without a query." },
+                        "file_path": { "type": "string", "description": "Optional governed file path." },
+                        "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths. With trigger file_touch: the files the tool call touches, as neurostrata_memories_for_file takes a path." },
+                        "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
+                        "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown." },
+                        "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale from the context plan." },
+                        "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
+                        "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
+                        "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
+                        "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
+                        "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
+                        "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
+                        "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
+                        "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
+                        "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
+                        "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless are read." },
+                        "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. Without it the call is stateless." },
+                        "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
+                        "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
+                        "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless." },
+                        "stateless": { "type": "boolean", "description": "file_touch only: nothing is left out or recorded as delivered. session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
+                        "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls whose reply reached the agent; what they sent now counts as delivered." },
+                        "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
+                        "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_action",
+                "description": "Define, validate, apply, revert, or inspect kinetic Action Types and private action receipts.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "action": { "type": "string", "enum": ["define", "validate", "apply", "revert", "log"], "description": "Action operation to perform." },
+                        "definition": { "type": "object", "description": "ActionTypeDefinition JSON object (required when action is 'define')." },
+                        "slug": { "type": "string", "description": "ActionType slug (required when action is 'validate' or 'apply')." },
+                        "params": { "type": "object", "description": "Typed parameter map for 'validate' or 'apply'." },
+                        "receipt_id": { "type": "string", "description": "Receipt ID to revert (required when action is 'revert')." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
+                        "session_id": { "type": "string", "description": "Caller session id. A task status change is refused while another session holds a live claim on the task." },
+                        "force": { "type": "boolean", "default": false, "description": "Force revert across newer target versions (requires owner/admin)." },
+                        "limit": { "type": "integer", "description": "Maximum log entries to return for 'log' (default 100, max 1000)." }
+                    },
+                    "required": ["namespace", "action"]
+                }
+            },
+            {
+                "name": "neurostrata_scenario",
+                "description": "Create, stage, evaluate SPARQL, diff, commit, drop, or list counterfactual Copy-on-Write Ontology Scenarios.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "action": {
+                            "type": "string",
+                            "enum": ["create", "stage_memory", "stage_twin", "apply_action", "evaluate_sparql", "diff", "plan_ontology_diff", "commit", "drop", "list"],
+                            "description": "Scenario operation to perform."
+                        },
+                        "scenario_id": { "type": "string", "description": "Scenario ID (optional on create, required on stage_memory/stage_twin/apply_action/evaluate_sparql/diff/commit/drop)." },
+                        "title": { "type": "string", "description": "Human-readable scenario title (used on create)." },
+                        "ttl_secs": { "type": "integer", "description": "Scenario TTL in seconds (default 1800, max 86400)." },
+                        "memory_id": { "type": "string", "description": "Target memory ID when action is 'stage_memory'." },
+                        "memory_type": { "type": "string", "description": "Memory type when action is 'stage_memory' (default 'fact')." },
+                        "content": { "type": "string", "description": "Memory content when action is 'stage_memory'." },
+                        "metadata": { "type": "object", "description": "Memory metadata when action is 'stage_memory'." },
+                        "retire_id": { "type": "string", "description": "Optional live/staged memory ID to retire/supersede when action is 'stage_memory'." },
+                        "edges": {
+                            "type": "array",
+                            "description": "Optional staged edges [{source, relation, target}] when action is 'stage_memory'.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "source": { "type": "string" },
+                                    "relation": { "type": "string" },
+                                    "target": { "type": "string" }
+                                },
+                                "required": ["source", "relation", "target"]
+                            }
+                        },
+                        "twin_id": { "type": "string", "description": "Digital twin ID when action is 'stage_twin'." },
+                        "variables": { "type": "object", "description": "Numeric variable map (f64) when action is 'stage_twin'." },
+                        "attributes": { "type": "object", "description": "Optional attribute map when action is 'stage_twin'." },
+                        "merge": { "type": "boolean", "default": true, "description": "Whether to merge variables into existing twin state (default true)." },
+                        "schema_id": { "type": "string", "description": "Optional TwinSchema ID when action is 'stage_twin'." },
+                        "source": { "type": "string", "description": "Optional provenance source tag when action is 'stage_twin'." },
+                        "slug": { "type": "string", "description": "ActionType slug when action is 'apply_action'." },
+                        "params": { "type": "object", "description": "ActionType parameter map when action is 'apply_action'." },
+                        "query": { "type": "string", "description": "SPARQL SELECT/ASK/CONSTRUCT query when action is 'evaluate_sparql'." },
+                        "format": { "type": "string", "enum": ["json", "xml", "csv", "tsv"], "default": "json", "description": "SPARQL result format when action is 'evaluate_sparql'." },
+                        "compare_to_scenario_id": { "type": "string", "description": "Optional second scenario ID for side-by-side diff (defaults to comparing against live)." },
+                        "add_turtle": { "type": "string", "description": "Turtle/N-Quads additions staged in the ephemeral sandbox when action is 'plan_ontology_diff'." },
+                        "retract_triples": { "type": "array", "items": { "type": "string" }, "description": "Canonical N-Triple/N-Quad patterns retracted in the sandbox when action is 'plan_ontology_diff'." },
+                        "candidate_shacl_turtle": { "type": "string", "description": "Replacement SHACL shapes Turtle validated against the post-image when action is 'plan_ontology_diff'." },
+                        "enforce_shacl_on_commit": { "type": "boolean", "default": true, "description": "Reject commit if staged rows have SHACL violations (default true)." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
+                        "session_id": { "type": "string", "description": "Caller session id. Kept for compatibility: a scenario never stages or commits a task change; change tasks with the task tools." }
+                    },
+                    "required": ["namespace", "action"]
+                }
+            },
+            {
+                "name": "neurostrata_object_view",
+                "description": "Hydrate a 360-degree Ontology Object View for any memory, AST symbol, file, task, or digital twin in one call (identity, twin state & reducers, 1-hop links, governance & SHACL, lineage & action receipts, metrics, and available legal ActionTypes).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "id": { "type": "string", "description": "Memory ID or digital twin_id to inspect." },
+                        "scenario_id": { "type": "string", "description": "Optional counterfactual scenario ID to resolve Copy-on-Write overlay state." },
+                        "include_history_limit": { "type": "integer", "default": 5, "description": "Max recent action receipts to include in lineage (default 5, max 25)." },
+                        "evaluate_action_preconditions": { "type": "boolean", "default": true, "description": "Evaluate TwinVarPrecondition and SparqlAsk criteria for candidate ActionTypes (default true)." },
+                        "max_bytes": { "type": "integer", "default": 8192, "description": "Maximum serialized response bytes before budget truncation (default 8192)." },
+                        "project_root": { "type": "string", "description": "Optional project root directory." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
+                    },
+                    "required": ["namespace", "id"]
+                }
+            },
+            {
+                "name": "neurostrata_locate",
+                "description": "Single-call compound Code Finder, Blast-Radius & Governance Locator. Runs Hybrid RRF across AST symbols/files and normative anchors, expands 1-2 hop call/import neighborhood, hydrates governing rules and failed-attempt hazards, and records all returned paths in the Graph-First ledger.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "query": { "type": "string", "description": "Symbol name, file path, or natural-language localization query." },
+                        "path_prefix": { "type": "string", "description": "Optional directory or file path prefix filter." },
+                        "symbols_only": { "type": "boolean", "default": false, "description": "Only return spans anchored to a specific AST symbol." },
+                        "max_locations": { "type": "integer", "default": 8, "description": "Maximum ranked locations to return (default 8, max 20)." },
+                        "max_bytes": { "type": "integer", "default": 6144, "description": "Maximum serialized response byte budget (default 6144)." },
+                        "project_root": { "type": "string", "description": "Optional project root directory for .NeuroStrata/session_queries.json." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
+                    },
+                    "required": ["namespace", "query"]
+                }
+            },
+            {
+                "name": "neurostrata_diff_tour",
+                "description": "Generate a 4-stop dependency-ordered Guided Diff Tour (Foundations -> Core Implementation -> Surface & Blast Radius -> Tests & Documentation) with unchanged-caller warnings, GOVERNS rule audit, failed-attempt hazards, and untested modified symbols.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "diff_text": { "type": "string", "description": "Raw unified diff text (preferred, 100% VCS-agnostic)." },
+                        "changed_spans": {
+                            "type": "array",
+                            "description": "Optional explicit changed file spans when already parsed.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": { "type": "string" },
+                                    "old_lines": { "type": "array", "items": { "type": "integer" } },
+                                    "new_lines": { "type": "array", "items": { "type": "integer" } },
+                                    "change_kind": { "type": "string" }
+                                },
+                                "required": ["path", "change_kind"]
+                            }
+                        },
+                        "project_root": { "type": "string", "description": "Optional project root directory." },
+                        "max_blast_radius_callers": { "type": "integer", "default": 15, "description": "Maximum unchanged callers to list per item (default 15)." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
+                    },
+                    "required": ["namespace"]
+                }
+            },
+            {
+                "name": "neurostrata_insights",
+                "description": "Evaluate and track longitudinal Architectural & Governance Code Insights over the bitemporal graph (4 built-in series: governance_coverage_pct, deferred_edge_debt, ungoverned_hotspot_count, task_knowledge_yield; plus custom SPARQL, lexical, and AST-call insights with bitemporal as_of backfill).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "action": { "type": "string", "enum": ["snapshot", "series", "define", "remove"], "description": "Insight operation: 'snapshot', 'series', 'define', or 'remove'." },
+                        "name": { "type": "string", "description": "Insight slug (optional filter on snapshot/series; required on define/remove)." },
+                        "title": { "type": "string", "description": "Human-readable title when defining a custom insight." },
+                        "query_kind": { "type": "string", "enum": ["sparql", "lexical", "ast_calls"], "description": "Custom insight query kind ('sparql', 'lexical', or 'ast_calls')." },
+                        "query": { "type": "string", "description": "Custom insight query string (SPARQL SELECT, lexical query, or called symbol name)." },
+                        "path_prefix": { "type": "string", "description": "Optional file/directory path prefix filter for lexical or ast_calls insights." },
+                         "project_root": { "type": "string", "description": "Optional project root directory for resolving path_prefix filters." },
+                        "from_ts": { "type": "integer", "description": "Optional start unix timestamp (seconds) for series query or bitemporal backfill." },
+                        "to_ts": { "type": "integer", "description": "Optional end unix timestamp (seconds) for series query or bitemporal backfill." },
+                        "backfill_points": { "type": "integer", "description": "Optional number of bitemporal as_of backfill steps across [from_ts, to_ts] (2..=64)." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
+                    },
+                    "required": ["namespace", "action"]
+                }
+            },
+            {
+                "name": "neurostrata_taxonomy",
+                "description": "Manage and query the project's Subject-Matter Domain Expertise, SKOS Concept Taxonomy, Epistemic Briefings, Multi-Perspective Comparative Matrices, Epistemic Coverage & Anti-Pattern Gaps, and SME Frontier Opportunity Advisor ('set_thesis', 'upsert_concept', 'tree', 'briefing', 'compare', 'gaps', 'advise').",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string", "description": "Project namespace." },
+                        "operation": {
+                            "type": "string",
+                            "enum": ["set_thesis", "upsert_concept", "tree", "briefing", "compare", "gaps", "advise"],
+                            "description": "Taxonomy operation to execute."
+                        },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
+                        "primary_domain": { "type": "string", "description": "Primary domain slug (required for set_thesis)." },
+                        "mission": { "type": "string", "description": "Project mission statement (required for set_thesis)." },
+                        "direction": { "type": "string", "description": "Strategic & architectural direction (required for set_thesis)." },
+                        "core_pillars": { "type": "array", "items": { "type": "string" }, "description": "Core subject-matter pillar slugs (required for set_thesis)." },
+                        "adjacent_domains": { "type": "array", "items": { "type": "string" }, "description": "Adjacent research/engineering domain slugs (set_thesis)." },
+                        "evaluation_axes": { "type": "array", "items": { "type": "string" }, "description": "Architectural evaluation axis slugs (set_thesis)." },
+                        "non_goals": { "type": "array", "items": { "type": "string" }, "description": "Explicit project non-goals (set_thesis)." },
+                        "open_questions": { "type": "array", "items": { "type": "string" }, "description": "Open strategic/domain questions (set_thesis)." },
+                        "slug": { "type": "string", "description": "Canonical kebab-case concept slug (required for upsert_concept)." },
+                        "pref_label": { "type": "string", "description": "Preferred SKOS label (required for upsert_concept)." },
+                        "definition": { "type": "string", "description": "Rigorous subject-matter definition (required for upsert_concept)." },
+                        "domain": { "type": "string", "description": "Domain/pillar slug (upsert_concept, tree, briefing, advise)." },
+                        "content": { "type": "string", "description": "Optional full Markdown synthesis for the concept or thesis." },
+                        "aliases": { "type": "array", "items": { "type": "string" }, "description": "SKOS altLabel aliases/acronyms (upsert_concept)." },
+                        "broader": { "type": "array", "items": { "type": "string" }, "description": "Canonical broader parent concept slugs in the SKOS DAG (upsert_concept)." },
+                        "related_concepts": { "type": "array", "items": { "type": "string" }, "description": "Associative SKOS related concept slugs (upsert_concept)." },
+                        "contrasts_with": { "type": "array", "items": { "type": "string" }, "description": "Competing/alternative paradigm concept slugs (upsert_concept)." },
+                        "tradeoffs": { "type": "array", "items": { "type": "string" }, "description": "Architectural and theoretical tradeoffs (upsert_concept)." },
+                        "references": { "type": "array", "items": { "type": "string" }, "description": "Academic papers, RFCs, W3C specs, or benchmarks (upsert_concept)." },
+                        "comparable_implementations": {
+                            "type": "array",
+                            "description": "Comparable external libraries/systems with SPDX license provenance (upsert_concept).",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "kind": { "type": "string", "enum": ["library", "standard", "reference_system"] },
+                                    "license": { "type": "string" },
+                                    "license_compatible": { "type": "boolean" },
+                                    "adopt_or_adapt": { "type": "string", "enum": ["adopt_library", "adapt_algorithm", "reference_only"] },
+                                    "reference": { "type": "string" },
+                                    "strengths": { "type": "array", "items": { "type": "string" } },
+                                    "gaps_vs_thesis": { "type": "array", "items": { "type": "string" } }
+                                },
+                                "required": ["name", "kind", "license", "reference"]
+                            }
+                        },
+                        "realization_status": {
+                            "type": "string",
+                            "enum": ["unknown", "unimplemented", "partial", "implemented", "external_only"],
+                            "description": "Current project implementation maturity for this concept (upsert_concept)."
+                        },
+                        "current_limitations": { "type": "array", "items": { "type": "string" }, "description": "Known current architectural/implementation limitations (upsert_concept)." },
+                        "frontier_opportunities": { "type": "array", "items": { "type": "string" }, "description": "Concrete SME-grade frontier advancement opportunities (upsert_concept)." },
+                        "implemented_interfaces": { "type": "array", "items": { "type": "string" }, "description": "Active Ontology Interface names realized by this concept (upsert_concept)." },
+                        "linked_action_types": { "type": "array", "items": { "type": "string" }, "description": "Active Kinetic ActionType slugs governed by this concept (upsert_concept)." },
+                        "evaluation_scores": { "type": "object", "description": "Map of evaluation_axis slug -> score in 0..=10000 bps (upsert_concept)." },
+                        "evidence_refs": { "type": "array", "items": { "type": "string" }, "description": "Empirical evidence references/tests/benchmarks (upsert_concept)." },
+                        "governs": { "type": "array", "items": { "type": "string" }, "description": "Governed memory/symbol/file IDs (upsert_concept)." },
+                        "related_to": { "type": "array", "items": { "type": "string" }, "description": "Related memory IDs (upsert_concept)." },
+                        "extracted_from": { "type": "array", "items": { "type": "string" }, "description": "Task IDs from which this concept or thesis was extracted (Lock 2)." },
+                        "locations": { "type": "array", "items": { "type": "object" }, "description": "Optional file/line/symbol anchors (upsert_concept)." },
+                        "eligibility": { "type": "string", "enum": ["private", "shareable"], "description": "SynapticMesh sharing eligibility (defaults to 'private')." },
+                        "access_policy": { "type": "object", "description": "Optional ReBAC access_policy object." },
+                        "visible_to": { "type": "array", "items": { "type": "string" }, "description": "Optional ReBAC visible_to ACL list." },
+                        "root_slug": { "type": "string", "description": "Optional root concept slug filter (tree)." },
+                        "query": { "type": "string", "description": "Topic or natural-language query (briefing, advise)." },
+                        "topic": { "type": "string", "description": "Alias for query (briefing, advise)." },
+                        "max_hops": { "type": "integer", "default": 2, "description": "Multi-hop SKOS expansion radius 1..=4 (briefing, default 2)." },
+                        "limit": { "type": "integer", "default": 8, "description": "Max seed concepts to match (briefing, default 8)." },
+                        "slugs": { "type": "array", "items": { "type": "string" }, "description": "2 or more concept slugs to compare (compare)." },
+                        "axes": { "type": "array", "items": { "type": "string" }, "description": "Optional evaluation axes override (compare)." },
+                        "top_k": { "type": "integer", "default": 5, "description": "Max ranked SME recommendations to return (advise, default 5, max 20)." }
+                    },
+                    "required": ["namespace", "operation"]
+                }
+            }
+        ,
+        {
+            "name": "neurostrata_ontology_catalog",
+            "description": "Inspect, verify or reconcile the persistent ontology catalog that projects the shared embedded SHACL documents, the namespace registry shapes and ontology memory rows. 'status' summarizes, 'verify' reports drift, 'graphs' pages managed graph IRIs, and 'project' reconciles or rebuilds the selected authoritative inputs (editor/admin only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "namespace": { "type": "string", "description": "Project namespace." },
+                    "action": { "type": "string", "enum": ["status", "verify", "project", "graphs"], "description": "Catalog operation to execute." },
+                    "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
+                    "include_graphs": { "type": "boolean", "default": false, "description": "status: include the managed graph entries." },
+                    "limit": { "type": "integer", "description": "status/graphs page size (default 100, maximum 1000)." },
+                    "graph_iri": { "type": "string", "description": "verify: restrict to one managed graph IRI." },
+                    "source_id": { "type": "string", "description": "verify: restrict to one authoritative source id." },
+                    "prefix": { "type": "string", "description": "graphs: literal stored graph-IRI prefix filter." },
+                    "mode": { "type": "string", "enum": ["reconcile", "rebuild"], "default": "reconcile", "description": "project: skip matching graphs or drop and rebuild them." },
+                    "source": { "type": "string", "enum": ["all", "embedded", "registry", "ontology_memory"], "default": "all", "description": "project: authoritative inputs to reconcile." }
+                },
+                "required": ["namespace", "action"]
+            }
+        }
+        ,
+        {
+            "name": "neurostrata_unwatch",
+            "description": "Remove a previously registered watch root for a namespace and canonical path. This unwatch persists to the watch registry and is idempotent on re-registration.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "namespace": { "type": "string", "description": "The project namespace." },
+                    "dir_path": { "type": "string", "description": "Absolute path to the watched root directory." }
+                },
+                "required": ["namespace", "dir_path"]
+            }
+        }
+        ,
+        {
+            "name": "neurostrata_watch_status",
+            "description": "Report the current watch status for a namespace, showing registered roots with last trigger, result, backoff, and dirty state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "namespace": { "type": "string", "description": "Optional namespace filter; when omitted, all namespaces are shown." }
+                }
+            }
+        }
+        ]
+    });
+    // SynapticMesh surface: the schemas live with the module so the
+    // CLI, the adapter, and this list cannot drift into three
+    // different shapes of the same promise.
+    if let Some(tools) = result.get_mut("tools").and_then(|t| t.as_array_mut()) {
+        tools.extend(crate::synaptic_mesh::synaptic_mesh_tool_definitions());
+    }
+    // Append vocabulary summaries to tool descriptions from the shipped schema.
+    {
+        let vocab = crate::traits::memory_vocabulary();
+        if let Some(tools) = result.get_mut("tools").and_then(|t| t.as_array_mut()) {
+            if let Some(summaries) = vocab.get("tool_summaries") {
+                for tool in tools.iter_mut() {
+                    if let Some(name) = tool.get("name").and_then(|n| n.as_str()) {
+                        let key = match name {
+                            "neurostrata_add_memory" => Some("add"),
+                            "neurostrata_search_memory" => Some("search"),
+                            "neurostrata_ingest_directory" => Some("ingest"),
+                            _ => None,
+                        };
+                        if let Some(key) = key {
+                            if let Some(summary) = summaries.get(key).and_then(|s| s.as_str()) {
+                                if let Some(old_desc) =
+                                    tool.get("description").and_then(|d| d.as_str())
+                                {
+                                    let new_desc = format!("{} {}", old_desc, summary);
+                                    tool["description"] = serde_json::json!(new_desc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Replace memory_type property description in add_memory.
+            if let Some(mem_type_desc) = vocab
+                .get("tool_summaries")
+                .and_then(|s| s.get("memory_type"))
+                .and_then(|s| s.as_str())
+            {
+                for tool in tools.iter_mut() {
+                    if tool.get("name").and_then(|n| n.as_str()) == Some("neurostrata_add_memory") {
+                        if let Some(d) = tool
+                            .get_mut("inputSchema")
+                            .and_then(|s| s.get_mut("properties"))
+                            .and_then(|p| p.get_mut("memory_type"))
+                            .and_then(|mt| mt.get_mut("description"))
+                        {
+                            *d = serde_json::json!(mem_type_desc);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
 pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
     let addr = crate::daemon_addr::current_result()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -4147,6 +4212,28 @@ pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
         };
 
         let id = request.get("id").cloned();
+
+        // Handshake / liveness methods are answered locally so a cold-start
+        // session is not blocked on daemon readiness or model download. Real
+        // tool calls still go to the daemon via the existing forward + startup
+        // retry path below.
+        if let Some(local) = try_handle_local_mcp(&request) {
+            if let Some(resp) = local.into_response() {
+                let line = serde_json::to_string(&resp).unwrap_or_else(|e| {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id.clone(),
+                        "error": {
+                            "code": INTERNAL_ERROR,
+                            "message": format!("Internal serialization error: {}", e)
+                        }
+                    })
+                    .to_string()
+                });
+                write_message(&mut writer, &line).await?;
+            }
+            continue;
+        }
 
         // A daemon this process spawned is not ready the moment it is spawned,
         // and the first request usually arrives before it is. Waiting here is
@@ -4213,10 +4300,19 @@ pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
             }
             Err(e) => {
                 let cause = if e.is_connect() && !daemon_has_answered {
-                    format!(
-                        "this process started one, but it has not begun listening on {} within the startup budget -- a first run downloads the embedding model, which can take several minutes; raise NEUROSTRATA_DAEMON_STARTUP_SECS, or run `neurostrata-mcp daemon` in a terminal to watch it start",
-                        addr.addr()
-                    )
+                    match origin {
+                        DaemonOrigin::SpawnedByUs => format!(
+                            "this process started one, but it has not begun listening on {} within the startup budget -- a first run downloads the embedding model, which can take several minutes; raise NEUROSTRATA_DAEMON_STARTUP_SECS, or run `neurostrata-mcp daemon` in a terminal to watch it start",
+                            addr.addr()
+                        ),
+                        DaemonOrigin::StartingElsewhere => format!(
+                            "another process appears to be starting one (lock held), but it has not begun listening on {} within the startup budget; run `neurostrata-mcp status` -- do NOT start a daemon",
+                            addr.addr()
+                        ),
+                        DaemonOrigin::AlreadyRunning => {
+                            format!("it is not running or is not listening on {}", addr.addr())
+                        }
+                    }
                 } else if e.is_connect() {
                     format!("it is not running or is not listening on {}", addr.addr())
                 } else if e.is_timeout() {
@@ -6026,20 +6122,19 @@ async fn link_extracted_from_on_reuse(
         return Ok((linked, missing));
     }
     for attempt in 1..=LINK_ATTEMPTS {
-        let (existing_vec, existing_payload) =
-            match store.get(namespace, existing_id).await {
-                Ok(Some(row)) => row,
-                Ok(None) => {
-                    return Err(format!(
-                        "The existing memory '{existing_id}' disappeared before its extracted_from link could be saved. Nothing was stored; save it again."
-                    ))
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "Failed to read the existing memory '{existing_id}' to save its extracted_from link: {e}"
-                    ))
-                }
-            };
+        let (existing_vec, existing_payload) = match store.get(namespace, existing_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return Err(format!(
+                    "The existing memory '{existing_id}' disappeared before its extracted_from link could be saved. Nothing was stored; save it again."
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read the existing memory '{existing_id}' to save its extracted_from link: {e}"
+                ));
+            }
+        };
         if existing_payload.content != incoming_content {
             // The row no longer holds the exact copy that was matched: linking
             // a task to whatever replaced it would file the lineage wrong.
@@ -6105,17 +6200,17 @@ async fn link_extracted_from_on_reuse(
         match store.commit_action_batch(namespace, batch).await {
             Ok(()) => return Ok((linked, missing)),
             Err(ActionError::ConflictWithNewerVersion { .. }) if attempt < LINK_ATTEMPTS => {
-                continue
+                continue;
             }
             Err(ActionError::ConflictWithNewerVersion { .. }) => {
                 return Err(format!(
                     "The existing memory '{existing_id}' changed concurrently while its extracted_from link was being saved. Read it back before retrying; this call stored nothing new."
-                ))
+                ));
             }
             Err(e) => {
                 return Err(format!(
                     "Failed to save the extracted_from link on existing memory '{existing_id}': {e}. The write may have gone through; read the memory back before retrying."
-                ))
+                ));
             }
         }
     }
@@ -7039,10 +7134,9 @@ async fn handle_add_memory(
                         DedupDecision::BlockedExact => format!(
                             "Potential duplicate detected: Memory is similar to an existing memory. {exact_match}"
                         ),
-                        DedupDecision::BlockedModel => format!(
-                            "Blocked by promoted model.{}",
-                            model_match
-                        ),
+                        DedupDecision::BlockedModel => {
+                            format!("Blocked by promoted model.{}", model_match)
+                        }
                         _ => "Memory was not written.".to_string(),
                     };
                 };
@@ -16519,6 +16613,23 @@ mod startup_tests {
         ));
     }
 
+    /// Another process holds the lock (starting/running) but has not answered
+    /// yet: do not spawn a second daemon, but keep waiting on connect failures
+    /// so forwarded tool calls succeed once it comes up.
+    #[test]
+    fn a_daemon_starting_elsewhere_waits_for_connect_like_a_spawn() {
+        assert_ne!(
+            DaemonOrigin::StartingElsewhere,
+            DaemonOrigin::AlreadyRunning
+        );
+        assert!(should_wait_for_startup(
+            false,
+            true,
+            Duration::from_secs(45),
+            BUDGET
+        ));
+    }
+
     /// Once something has answered, a later refusal means the daemon went away.
     /// Waiting on that would turn a real failure into a hang, which is the
     /// behaviour this whole file exists to remove.
@@ -16555,6 +16666,70 @@ mod startup_tests {
             Duration::from_secs(1),
             BUDGET
         ));
+    }
+
+    /// The stdio proxy must answer the MCP handshake locally so a cold-start
+    /// session does not block on daemon health/model load. The reply shapes
+    /// must match the server's own handlers and the tool list must come from
+    /// the shared builder (no drift).
+    #[test]
+    fn local_mcp_dispatch_serves_handshake_without_daemon() {
+        let init = serde_json::json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let resp = super::try_handle_local_mcp(&init)
+            .expect("initialize handled locally")
+            .into_response()
+            .expect("initialize gets a response");
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 0);
+        assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(resp["result"]["serverInfo"]["name"], "neurostrata-mcp");
+        assert_eq!(
+            resp["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(
+            resp["result"]["capabilities"],
+            serde_json::json!({"tools":{}})
+        );
+
+        let ping = serde_json::json!({"jsonrpc":"2.0","id":"p1","method":"ping"});
+        let resp = super::try_handle_local_mcp(&ping)
+            .unwrap()
+            .into_response()
+            .unwrap();
+        assert_eq!(resp["id"], "p1");
+        assert_eq!(resp["result"], serde_json::json!({}));
+
+        let list = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}});
+        let resp = super::try_handle_local_mcp(&list)
+            .unwrap()
+            .into_response()
+            .unwrap();
+        let tools = resp["result"]["tools"].as_array().expect("tools array");
+        assert!(
+            tools.iter().any(|t| t["name"] == "neurostrata_task_list"),
+            "tools/list must include neurostrata_task_list"
+        );
+        assert_eq!(resp["result"], super::mcp_tools_list_result());
+    }
+
+    /// Notifications/initialized is handled locally with no reply; real tool
+    /// calls must still be forwarded to the daemon.
+    #[test]
+    fn local_mcp_dispatch_skips_notification_and_forwards_tool_calls() {
+        let note =
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}});
+        let reply = super::try_handle_local_mcp(&note).expect("notification handled locally");
+        assert!(
+            reply.into_response().is_none(),
+            "notifications/initialized must produce no reply"
+        );
+
+        let call = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"neurostrata_task_list","arguments":{}}});
+        assert!(
+            super::try_handle_local_mcp(&call).is_none(),
+            "tools/call must be forwarded to daemon"
+        );
     }
 }
 
@@ -25342,7 +25517,9 @@ mod tests {
             .await;
             assert_eq!(
                 reply,
-                format!("Blocked by promoted model. It judged this a duplicate of stored memory {kept}. Nothing was stored, and that row stays as it is: {why}.")
+                format!(
+                    "Blocked by promoted model. It judged this a duplicate of stored memory {kept}. Nothing was stored, and that row stays as it is: {why}."
+                )
             );
         }
     }
@@ -25386,7 +25563,9 @@ mod tests {
             .await;
             assert_eq!(
                 reply,
-                format!("Potential duplicate detected: Memory is similar to an existing memory. {expected}")
+                format!(
+                    "Potential duplicate detected: Memory is similar to an existing memory. {expected}"
+                )
             );
         }
     }
