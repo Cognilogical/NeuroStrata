@@ -79,6 +79,27 @@ async fn task_scope_returns_stored_norm_for_every_row() {
 }
 
 #[tokio::test]
+async fn task_scope_orders_by_distance_then_id() {
+    let store = retired_test_store().await;
+    put_task_row(&store, "t-far", vec![0.0, 1.0, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-mid", vec![1.0, 1.0, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-b", vec![1.0, 0.0, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-a", vec![1.0, 0.0, 0.0, 0.0], json!({})).await;
+
+    let page = store
+        .nearest_page_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(20))
+        .await
+        .expect("task lookup answers");
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-a", "t-b", "t-mid", "t-far"]);
+    let distances: Vec<f32> = page.rows.iter().map(|r| r.raw_distance).collect();
+    assert!(
+        distances.windows(2).all(|w| w[0] <= w[1]),
+        "distances ascend: {distances:?}"
+    );
+}
+
+#[tokio::test]
 async fn task_scope_exhaustion_needs_both_conditions() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];
@@ -91,6 +112,15 @@ async fn task_scope_exhaustion_needs_both_conditions() {
         .unwrap();
     assert_eq!(page.rows.len(), 3);
     assert!(page.exhausted, "3 rows, limit 20: nothing was left behind");
+    let page = store
+        .nearest_page_by_raw_distance("probe", v.clone(), task_scope_query(3))
+        .await
+        .unwrap();
+    assert_eq!(page.rows.len(), 3);
+    assert!(
+        page.exhausted,
+        "3 rows, limit 3: the limit was reached on the last row, nothing left"
+    );
 
     for i in 3..21 {
         put_task_row(&store, &format!("t-{i:02}"), v.clone(), json!({})).await;

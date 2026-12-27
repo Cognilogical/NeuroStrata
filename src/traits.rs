@@ -819,13 +819,15 @@ pub trait VectorStore: Send + Sync + AsAny {
     }
 
     /// Exact UTF-8 content lookup over eligible active rows, independent of
-    /// vector rank. Default: empty.
+    /// vector rank. Default: empty; the `Task` scope errors with
+    /// `TASK_LOOKUP_UNSUPPORTED`.
     async fn find_active_exact_content(
         &self,
         _namespace: &str,
         _exact_content: &str,
-        _scope: DedupCandidateScope,
+        scope: DedupCandidateScope,
     ) -> Result<Vec<ExactContentCandidate>> {
+        refuse_task_scope(&scope)?;
         Ok(Vec::new())
     }
 

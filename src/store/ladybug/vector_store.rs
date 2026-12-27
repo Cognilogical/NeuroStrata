@@ -1634,9 +1634,10 @@ fn task_row_still_eligible_in_conn(
         return Ok(None);
     };
     let vec = vector_from_value(&row[0])?;
-    // A row with no embedding has no distance, so the lookup never returns
-    // it; the re-read treats it the same way.
-    if vec.is_empty() {
+    // A row with no embedding, or a non-finite value in it, has no usable
+    // distance, so the lookup never returns it; the re-read treats it the
+    // same way.
+    if vec.is_empty() || !vec.iter().all(|x| x.is_finite()) {
         return Ok(None);
     }
     let content: String = format!("{}", row[1]);
