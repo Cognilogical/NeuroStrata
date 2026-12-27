@@ -185,7 +185,12 @@ test('opencode: a first call that beats the compaction event waits for it', asyn
     assert.doesNotMatch(await context('ses_h'), /AFTER/)
     send('session.compaction.ended', { sessionID: 'ses_h', reason: 'auto' })
     await settle(daemon.reports, 5)
-    system = await context('ses_h')
+    // The daemon has the start; its answer may still be on the way.
+    for (let i = 0; i < 100; i++) {
+      system = await context('ses_h')
+      if (system.includes('AFTER')) break
+      await new Promise((r) => setTimeout(r, 20))
+    }
     assert.match(system, /AFTER 2/)
     assert.doesNotMatch(system, /AFTER 1/)
 
@@ -434,7 +439,8 @@ function queueWatch(daemon, root) {
       const { pending_events } = JSON.parse(readFileSync(file, 'utf8'))
       return (pending_events ?? []).map((e) => e.body.kind)
     } catch {
-      return []
+      // Not an empty queue: the file is missing or can't be read.
+      return undefined
     }
   }
   const until = async (done) => {
@@ -456,19 +462,19 @@ test('opencode: a start queued before a compaction does not bring the old handof
   try {
     oc = await openStreamSession(daemon, root)
     oc.send('session.created', { sessionID: 'ses_h' })
-    await until(() => queued().length === 1)
+    await until(() => queued()?.length === 1)
     await oc.compacting('ses_h')
     oc.send('session.compaction.ended', { sessionID: 'ses_h' })
-    await until(() => queued().length === 3)
+    await until(() => queued()?.length === 3)
     assert.deepEqual(queued(), ['start', 'compact', 'start'])
     // The daemon is back, but does not take the compaction yet.
     state.refuses = (report) => report.kind === 'compact'
     oc.send('session.created', { sessionID: 'ses_o' })
-    await until(() => daemon.reports.length === 1 && queued().length === 3)
+    await until(() => daemon.reports.length === 1 && queued()?.length === 3)
     assert.doesNotMatch(await oc.context('ses_h'), /BEFORE/)
     state.refuses = undefined
     oc.send('session.created', { sessionID: 'ses_p' })
-    await until(() => queued().length === 0)
+    await until(() => queued()?.length === 0)
     assert.match(await oc.context('ses_h'), /AFTER 1/)
   } finally {
     daemon.close()
@@ -492,7 +498,7 @@ test('opencode: a flush begun before a compaction does not bring the old handoff
     oc.send('session.created', { sessionID: 'ses_x' })
     oc.send('session.created', { sessionID: 'ses_h' })
     // The second report stops at the first, which is refused again.
-    await until(() => queued().length === 2 && refused === 2)
+    await until(() => queued()?.length === 2 && refused === 2)
     await new Promise((r) => setTimeout(r, 50))
     // Another call's flush read the queue and waits on ses_x.
     let release
@@ -510,7 +516,7 @@ test('opencode: a flush begun before a compaction does not bring the old handoff
     // The compaction's own sends stop at ses_x, refused as before.
     let seen = 0
     state.refuses = () => ++seen
-    await until(() => queued().length === 4 && seen === 2)
+    await until(() => queued()?.length === 4 && seen === 2)
     state.refuses = (report) => report.kind === 'compact'
     state.holds = undefined
     release()
@@ -546,7 +552,7 @@ test('opencode: overlapping flushes of one compaction keep its new handoff', asy
     oc = await openStreamSession(daemon, root)
     await oc.compacting('ses_h')
     oc.send('session.compaction.ended', { sessionID: 'ses_h' })
-    await until(() => queued().length === 2 && refused === 2)
+    await until(() => queued()?.length === 2 && refused === 2)
     await new Promise((r) => setTimeout(r, 50))
     // Both flushes send the compaction; the second one's answer comes last.
     let release
