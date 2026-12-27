@@ -1576,43 +1576,50 @@ mod plan_tests {
         });
     }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // The base principal comes from the environment.
-    async fn golden_rules_principal_reset_matrix() {
+    #[test]
+    fn golden_rules_principal_reset_matrix() {
+        // The base principal comes from the environment. The lock is taken
+        // before the runtime runs, so no guard is held across an await.
         let _env = crate::rebac::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let base = crate::rebac::current_authenticated_principal();
-        let (alice, bob) = ("alice-gr", "bob-gr");
-        let (_tmp, store) = temp_store().await;
-        pinned(&store, "gr-1", "one").await;
-        let ledger = DeliveredLedger::default();
-        let one = strings(&["gr-1"]);
-        let got = |p: String, r: &str| {
-            let (store, ledger, r) = (store.clone(), ledger.clone(), r.to_string());
-            async move { shown(&call_as(&p, &store, &ledger, tracked(&r)).await) }
-        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let base = crate::rebac::current_authenticated_principal();
+                let (alice, bob) = ("alice-gr", "bob-gr");
+                let (_tmp, store) = temp_store().await;
+                pinned(&store, "gr-1", "one").await;
+                let ledger = DeliveredLedger::default();
+                let one = strings(&["gr-1"]);
+                let got = |p: String, r: &str| {
+                    let (store, ledger, r) = (store.clone(), ledger.clone(), r.to_string());
+                    async move { shown(&call_as(&p, &store, &ledger, tracked(&r)).await) }
+                };
 
-        report_as(&base, &ledger, EpochStart::Startup);
-        assert_eq!(got(base.clone(), "b1").await, one);
-        assert!(got(base.clone(), "b2").await.is_empty(), "base holds it");
-        // Only the reporting scope is tracked: alice is untracked.
-        let untracked = call_as(alice, &store, &ledger, tracked("a0")).await;
-        assert_ok(&untracked, false);
-        assert_eq!(shown(&untracked), one);
+                report_as(&base, &ledger, EpochStart::Startup);
+                assert_eq!(got(base.clone(), "b1").await, one);
+                assert!(got(base.clone(), "b2").await.is_empty(), "base holds it");
+                // Only the reporting scope is tracked: alice is untracked.
+                let untracked = call_as(alice, &store, &ledger, tracked("a0")).await;
+                assert_ok(&untracked, false);
+                assert_eq!(shown(&untracked), one);
 
-        // A named report resets the base principal's scope.
-        report_as(alice, &ledger, EpochStart::Startup);
-        assert_eq!(got(alice.into(), "a1").await, one);
-        assert_eq!(got(base.clone(), "b3").await, one, "named-to-base reset");
-        // Two named principals never reset each other.
-        report_as(bob, &ledger, EpochStart::Startup);
-        assert!(got(alice.into(), "a2").await.is_empty(), "named-to-named");
-        assert_eq!(got(bob.into(), "c1").await, one);
-        // A base report resets every named principal's existing scope.
-        report_as(&base, &ledger, EpochStart::Compact);
-        assert_eq!(got(alice.into(), "a3").await, one, "base-to-named reset");
-        assert_eq!(got(bob.into(), "c2").await, one, "base-to-named reset");
+                // A named report resets the base principal's scope.
+                report_as(alice, &ledger, EpochStart::Startup);
+                assert_eq!(got(alice.into(), "a1").await, one);
+                assert_eq!(got(base.clone(), "b3").await, one, "named-to-base reset");
+                // Two named principals never reset each other.
+                report_as(bob, &ledger, EpochStart::Startup);
+                assert!(got(alice.into(), "a2").await.is_empty(), "named-to-named");
+                assert_eq!(got(bob.into(), "c1").await, one);
+                // A base report resets every named principal's existing scope.
+                report_as(&base, &ledger, EpochStart::Compact);
+                assert_eq!(got(alice.into(), "a3").await, one, "base-to-named reset");
+                assert_eq!(got(bob.into(), "c2").await, one, "base-to-named reset");
+            });
     }
 
     const SECRET_PROJ: &str = "RESTRICTED-PROJECT-RULE";
