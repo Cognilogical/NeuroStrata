@@ -803,15 +803,15 @@ jobs:
       # The impl-span check bounds every top-level impl block in the store
       # root and its area files (M5.0 prep, spec 4.7). It needs no build lane; the self-test
       # rides in the same step.
-      - name: zstd match check self-test
-        shell: bash
-        run: python3 -I scripts/test_check_zstd_match.py
-
       - name: Store impl span check
         shell: bash
         run: |
           python3 -I scripts/test_check_impl_spans.py
           python3 -I scripts/check-impl-spans.py
+
+      - name: zstd match check self-test
+        shell: bash
+        run: python3 -I scripts/test_check_zstd_match.py
 
       # The store test split (#885): the checkers' self-tests, the cfg(test)
       # boundary rules, and the area index, which must match the tree.

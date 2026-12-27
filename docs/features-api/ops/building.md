@@ -473,9 +473,14 @@ and `src/compression` use) builds another. MSVC keeps the first definition of
 each duplicated `ZSTD_` symbol (`warning LNK4006`) and takes the rest from
 `zstd-sys`, so different releases end up mixed in one binary. `Cargo.lock` pins
 `zstd`, `zstd-safe` and `zstd-sys` to the releases that build lbug's zstd, and
-CI runs `scripts/check-zstd-match.py`, which fails when they drift apart. When a
-lbug or zstd bump trips it, pin `zstd-sys` to the `+zstd.<version>` release that
-matches (`cargo update -p zstd-sys --precise <version>`). The LNK4006 warnings
+CI runs `scripts/check-zstd-match.py`, which fails when they drift apart, or
+when a workflow's `LBUG_VERSION` (which picks the prebuilt engine, and so its
+zstd) names a different lbug than `Cargo.lock`. When a lbug or zstd bump trips
+it, pick the `zstd-sys` release `<v>+zstd.<lbug's zstd>`, a `zstd-safe` whose
+`zstd-sys` requirement allows it, and a `zstd` whose `zstd-safe` requirement
+allows that, then pin all three from the top: `cargo update -p zstd --precise
+<a>`, then `zstd-safe`, then `zstd-sys`. Pinning `zstd-sys` alone fails to
+resolve when the `zstd-safe` above it requires a newer one. The LNK4006 warnings
 remain; with matching releases the duplicates are the same code.
 
 **A debug build does not link.** `cargo build` without `--release` compiles the

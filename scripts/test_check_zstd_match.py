@@ -24,6 +24,9 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.root = pathlib.Path(self.tmp.name)
         self.lbug = self.root / "lbug"
         self.zsys = self.root / "zstd-sys"
+        self.repo = self.root / "repo"
+        self.write(self.lbug / "Cargo.toml", '[package]\nname = "lbug"\nversion = "0.24.1"\n\n[dependencies]\nversion_check = "0.9"\n')
+        self.workflow("ci.yml", "0.24.1")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -38,12 +41,18 @@ class CheckZstdMatchTests(unittest.TestCase):
             f"lz4=1.10.0\nzstd={zstd}\nre2=2024\n",
         )
 
+    def workflow(self, name: str, version: str):
+        self.write(
+            self.repo / ".github/workflows" / name,
+            f"jobs:\n  build:\n    env:\n      # LBUG_VERSION pins the engine archive\n      LBUG_VERSION: '{version}'\n",
+        )
+
     def zstd_sys(self, major, minor, release):
         self.write(self.zsys / "zstd/lib/zstd.h", header(major, minor, release))
 
     def run_check(self):
         return subprocess.run(
-            [sys.executable, "-I", str(CHECK), "--lbug-dir", str(self.lbug), "--zstd-sys-dir", str(self.zsys)],
+            [sys.executable, "-I", str(CHECK), "--root", str(self.repo), "--lbug-dir", str(self.lbug), "--zstd-sys-dir", str(self.zsys)],
             capture_output=True,
             text=True,
         )
@@ -72,8 +81,32 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.zstd_sys(1, 5, 7)
         self.assertEqual(self.run_check().returncode, 0)
 
+    def test_manifest_and_header_must_agree(self):
+        self.lbug_versions("1.5.7")
+        self.write(self.lbug / "lbug-src/third_party/zstd/include/zstd.h", header(1, 6, 0))
+        self.zstd_sys(1, 5, 7)
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("versions.txt says zstd 1.5.7 but its zstd.h says 1.6.0", r.stdout)
+
+    def test_workflow_engine_pin_must_match_the_locked_lbug(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.workflow("release.yml", "0.25.0")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("release.yml sets 0.25.0", r.stdout)
+
+    def test_failure_names_the_full_repin_order(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 6, 0)
+        out = self.run_check().stdout
+        self.assertIn("cargo update -p zstd --precise", out)
+        self.assertIn("cargo update -p zstd-safe --precise", out)
+        self.assertIn("cargo update -p zstd-sys --precise <v>+zstd.1.5.7", out)
+
     def test_unreadable_versions_fail(self):
-        self.lbug.mkdir()
+        # lbug holds only its Cargo.toml: no versions.txt, no zstd.h
         self.zstd_sys(1, 5, 7)
         r = self.run_check()
         self.assertEqual(r.returncode, 1)

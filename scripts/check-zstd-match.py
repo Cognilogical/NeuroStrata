@@ -7,7 +7,9 @@ On Windows MSVC keeps the first definition of each duplicated ZSTD_ symbol
 (warning LNK4006) and takes the rest from zstd-sys, so two different zstd
 versions end up mixed in one binary. Keeping both at the same zstd release
 makes the duplicates identical code. This check fails when a lbug or zstd
-bump breaks that, before a mixed binary ships.
+bump breaks that, before a mixed binary ships. It also checks that every
+LBUG_VERSION a workflow sets names the lbug in Cargo.lock, because that
+variable picks the prebuilt engine archive the binary actually links.
 
 Usage:
   check-zstd-match.py                      # resolve both crates via cargo metadata
@@ -33,15 +35,46 @@ def header_version(header: pathlib.Path) -> str | None:
     return None
 
 
-def lbug_zstd(lbug_dir: pathlib.Path) -> str | None:
+def lbug_zstd(lbug_dir: pathlib.Path) -> tuple[str | None, str | None]:
+    """(version, problem): the zstd lbug bundles, from versions.txt and zstd.h.
+
+    Both are read when both exist, and must agree."""
     third_party = lbug_dir / "lbug-src" / "third_party"
+    listed = None
     versions = third_party / "versions.txt"
     if versions.is_file():
         for line in versions.read_text(encoding="utf-8").splitlines():
             key, _, value = line.strip().partition("=")
             if key.strip() == "zstd" and value.strip():
-                return value.strip()
-    return header_version(third_party / "zstd" / "include" / "zstd.h")
+                listed = value.strip()
+    header = header_version(third_party / "zstd" / "include" / "zstd.h")
+    if listed and header and listed != header:
+        return None, f"lbug's versions.txt says zstd {listed} but its zstd.h says {header}"
+    return listed or header, None
+
+
+PACKAGE_VERSION = re.compile(r'^\[package\][^\[]*?^version\s*=\s*"([^"]+)"', re.M | re.S)
+WORKFLOW_PIN = re.compile(r"^\s*LBUG_VERSION:\s*['\"]?([^'\"\s#]+)", re.M)
+
+
+def crate_version(crate_dir: pathlib.Path) -> str | None:
+    manifest = crate_dir / "Cargo.toml"
+    if not manifest.is_file():
+        return None
+    m = PACKAGE_VERSION.search(manifest.read_text(encoding="utf-8"))
+    return m.group(1) if m else None
+
+
+def workflow_pins(root: pathlib.Path) -> list[tuple[str, str]]:
+    """(file, version) for every LBUG_VERSION the workflows set.
+
+    LBUG_VERSION picks the prebuilt engine archive, whose bundled zstd is what
+    the binary links, so it must name the lbug crate in Cargo.lock."""
+    pins = []
+    for wf in sorted((root / ".github" / "workflows").glob("*.y*ml")):
+        for v in WORKFLOW_PIN.findall(wf.read_text(encoding="utf-8")):
+            pins.append((wf.name, v))
+    return pins
 
 
 def zstd_sys_zstd(zstd_sys_dir: pathlib.Path) -> str | None:
@@ -80,8 +113,11 @@ def main() -> int:
     else:
         lbug_dir, zstd_sys_dir = args.lbug_dir, args.zstd_sys_dir
 
-    bundled = lbug_zstd(lbug_dir)
+    bundled, problem = lbug_zstd(lbug_dir)
     built = zstd_sys_zstd(zstd_sys_dir)
+    if problem:
+        print(f"FAIL: {problem}")
+        return 1
     if bundled is None:
         print(f"FAIL: cannot read the zstd version lbug bundles under {lbug_dir}")
         return 1
@@ -91,12 +127,28 @@ def main() -> int:
     if bundled != built:
         print(
             f"FAIL: lbug bundles zstd {bundled} but zstd-sys builds zstd {built}; "
-            "on Windows the binary would mix both. Pin zstd / zstd-safe / zstd-sys in "
-            f"Cargo.lock to the releases that build zstd {bundled} "
-            "(cargo update -p zstd-sys --precise <version>+zstd." + bundled + ")."
+            "on Windows the binary would mix both. Pick the zstd-sys release "
+            f"<v>+zstd.{bundled}, a zstd-safe whose zstd-sys requirement allows it, and a zstd "
+            "whose zstd-safe requirement allows that, then pin all three, top down: "
+            "cargo update -p zstd --precise <a>; cargo update -p zstd-safe --precise <b>; "
+            f"cargo update -p zstd-sys --precise <v>+zstd.{bundled}"
         )
         return 1
-    print(f"zstd-match: OK (lbug and zstd-sys both use zstd {bundled})")
+    lbug_version = crate_version(lbug_dir)
+    if lbug_version is None:
+        print(f"FAIL: cannot read the lbug crate version under {lbug_dir}")
+        return 1
+    stray = [f"{f} sets {v}" for f, v in workflow_pins(args.root) if v != lbug_version]
+    if stray:
+        print(
+            f"FAIL: LBUG_VERSION picks the prebuilt engine, but Cargo.lock has lbug {lbug_version}: "
+            + "; ".join(stray)
+        )
+        return 1
+    print(
+        f"zstd-match: OK (lbug {lbug_version} and zstd-sys both use zstd {bundled}; "
+        f"{len(workflow_pins(args.root))} workflow LBUG_VERSION pins match)"
+    )
     return 0
 
 
