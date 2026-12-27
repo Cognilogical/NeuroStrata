@@ -152,6 +152,26 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("config.toml sets LBUG_PRECOMPILED_RUN_ID", r.stdout)
 
+    def test_a_second_engine_value_fails(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        cases = {
+            ".github/workflows/nightly.yml": "jobs:\n  w:\n    env: {LBUG_VERSION: '0.25.0'}\n",
+            "scripts/build.sh": "#!/bin/sh\nexport LBUG_VERSION=0.25.0\ncargo build\n",
+            "scripts/build.ps1": "$env:LBUG_VERSION = '0.25.0'\n& cargo build\n",
+        }
+        for rel, text in cases.items():
+            self.write(self.repo / rel, text)
+            r = self.run_check()
+            self.assertEqual(r.returncode, 1, rel)
+            self.assertIn(f"{pathlib.Path(rel).name} sets 0.25.0", r.stdout)
+            (self.repo / rel).unlink()
+
+    def test_a_matching_second_value_passes(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.assertEqual(self.run_check().returncode, 0)
+
     def test_a_library_dir_in_a_workflow_fails(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)

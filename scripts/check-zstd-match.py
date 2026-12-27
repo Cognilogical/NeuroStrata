@@ -95,9 +95,31 @@ def cargo_config_pin(root: pathlib.Path) -> tuple[str | None, str | None]:
     return entry["value"], None
 
 
+# A second LBUG_VERSION value: YAML `KEY: v`, shell `KEY=v`, PowerShell `$env:KEY = 'v'`.
+SECOND_PIN = re.compile(r"""(?:^|[\s{,:])['"]?LBUG_VERSION['"]?\s*[:=]\s*['"]?([^'",}\s#]+)""")
+
+
+def pinned_files(root: pathlib.Path) -> list[pathlib.Path]:
+    """Files that run builds: the workflows and the repo's build scripts."""
+    files = sorted((root / ".github" / "workflows").glob("*.y*ml"))
+    files += [p for p in (root / "scripts" / "build.sh", root / "scripts" / "build.ps1") if p.is_file()]
+    return files
+
+
+def second_pins(root: pathlib.Path, pin: str) -> list[str]:
+    """Any LBUG_VERSION set outside .cargo/config.toml with another value."""
+    hits = []
+    for f in pinned_files(root):
+        for line in f.read_text(encoding="utf-8").splitlines():
+            for v in SECOND_PIN.findall(line.split("#", 1)[0]):
+                if v != pin:
+                    hits.append(f"{f.name} sets {v}")
+    return hits
+
+
 def run_id_workflows(root: pathlib.Path) -> list[str]:
     hits = []
-    for wf in sorted((root / ".github" / "workflows").glob("*.y*ml")):
+    for wf in pinned_files(root):
         for line in wf.read_text(encoding="utf-8").splitlines():
             m = RUN_ID.search(line.split("#", 1)[0])
             if m:
@@ -176,6 +198,13 @@ def main() -> int:
         print(
             f"FAIL: .cargo/config.toml pins the engine to lbug {pin}, but Cargo.lock has lbug "
             f"{lbug_version}; move LBUG_VERSION with the lbug crate"
+        )
+        return 1
+    seconds = second_pins(args.root, pin)
+    if seconds:
+        print(
+            f"FAIL: .cargo/config.toml is the one engine pin (lbug {pin}); a second value "
+            "elsewhere would disagree with it: " + "; ".join(seconds)
         )
         return 1
     run_ids = run_id_workflows(args.root)
