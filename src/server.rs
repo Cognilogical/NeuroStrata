@@ -1503,15 +1503,15 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
                                 "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
                                 "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
-                                "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless are read. \"golden_rules\": the Golden Rules (the global rules and the project's pinned rules) this context does not hold yet, each whole, as JSON data: golden_rules (id, memory_type, text, delivery_key) in rank order; not_shown, the id of each owed rule left out because it did not fit (read it whole with neurostrata_get_memory); give_backs_applied; and trigger. Only rules without access restrictions are returned. It shares the delivery record of neurostrata_task_claim, neurostrata_task_create and file_touch, so a rule one of them sent this context is not sent again. namespace is required (no default to global). Only trigger, namespace, session_id, agent_id, request_id, pending, settled, forget_request, stateless, give_back_only and max_bytes are read; a value of the wrong kind refuses the call with nothing applied. A JSON-RPC notification (no id) reads, applies and records nothing." },
-                                "session_id": { "type": "string", "description": "file_touch and golden_rules: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. Without it the call is stateless. golden_rules: rules this session's context already holds are left out and not listed; a session whose start or compaction the daemon was not told about is untracked (every call gets the same first batch and nothing is recorded); a blank one is untracked too." },
+                                "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless are read. \"golden_rules\": the Golden Rules (the global rules and the project's pinned rules) this context does not hold yet, each whole, as JSON data: golden_rules (id, memory_type, text, delivery_key) in rank order; not_shown, the id of each owed rule left out because it did not fit (read it whole with neurostrata_get_memory and the request's namespace; a global rule is not found there, so read it with namespace \"global\"); give_backs_applied; and trigger. Rules are those the request's principal may read, as on neurostrata_task_claim. A tracked call shares the delivery record of neurostrata_task_claim and neurostrata_task_create both ways: a rule one of them sent this context is not sent again here, and the other way round. A rule sent here is also left out of a later file_touch and a later snapshot's body, but a rule file_touch or a snapshot sent is still owed here (they record no metadata key). namespace is required (no default to global). Only trigger, namespace, session_id, agent_id, request_id, pending, settled, forget_request, stateless, give_back_only and max_bytes are read; a value of the wrong kind refuses the call with nothing applied. A JSON-RPC notification (no id) reads, applies and records nothing." },
+                                "session_id": { "type": "string", "description": "file_touch and golden_rules: the caller's session; without it the call is stateless. file_touch: the daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now; the reply names the epoch in context_epoch. golden_rules: rules this session's context already holds are left out and not listed; a session whose start or compaction the daemon was not told about is untracked (every call gets the same first batch and nothing is recorded); a blank one is untracked too." },
                                 "agent_id": { "type": "string", "description": "file_touch and golden_rules: a subagent's id. file_touch: a subagent has its own context, so its own delivered set. golden_rules: a subagent's call is untracked (it gets the rules, nothing is recorded); a blank or non-string one is refused." },
                                 "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
                                 "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless. golden_rules: the same, and pending is checked before stateless, so pending without request_id is refused even when stateless." },
                                 "stateless": { "type": "boolean", "description": "file_touch and golden_rules: nothing is left out or recorded as delivered. file_touch: session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch and golden_rules: request_id values of pending calls whose reply reached the agent; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch and golden_rules: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments. golden_rules: required when pending is true, stateless or not; this id and every settled and forget_request entry is trimmed of spaces and tabs and must then be non-blank printable ASCII of at most 128 bytes, with at most 64 entries per array." },
-                                "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." },
+                                "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session and refuses the record of a call still in flight, a recovery path when a caller lost a request_id." },
                                 "give_back_only": { "type": "boolean", "default": false, "description": "golden_rules only: apply settled and forget_request, then return an empty reply without reading or recording any rule." }
                             },
                             "required": ["namespace"]
@@ -39796,6 +39796,36 @@ mod context_plan_tests {
             "{}",
             text("pending")
         );
+        // The reply holds the rules the principal may read, as claim's does.
+        assert!(
+            trigger.contains("the request's principal may read")
+                && !trigger.contains("without access restrictions"),
+            "{trigger}"
+        );
+        // Only the directions that hold: file touch and snapshot record no
+        // metadata key, so their rules stay owed here.
+        assert!(
+            trigger.contains("still owed here") && !trigger.contains("and file_touch,"),
+            "{trigger}"
+        );
+        assert!(trigger.contains("namespace \"global\""), "{trigger}");
+        // already_delivered and context_epoch are file_touch's alone: not in
+        // the shared sentence, not in the golden_rules one.
+        let session = text("session_id");
+        let shared = session
+            .split("file_touch and golden_rules: ")
+            .nth(1)
+            .and_then(|rest| rest.split(" file_touch: ").next())
+            .unwrap_or_default();
+        let golden_part = session.rsplit(" golden_rules: ").next().unwrap_or_default();
+        for part in [shared, golden_part] {
+            assert!(
+                !part.is_empty()
+                    && !part.contains("already_delivered")
+                    && !part.contains("context_epoch"),
+                "{session}"
+            );
+        }
         assert_eq!(props["give_back_only"]["type"], json!("boolean"), "{props}");
         assert_eq!(props["give_back_only"]["default"], json!(false), "{props}");
         assert!(text("give_back_only").contains("golden_rules"), "{props}");

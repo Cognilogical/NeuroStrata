@@ -1166,18 +1166,17 @@ mod plan_tests {
         assert_eq!(entry["text"], json!(text));
     }
 
+    /// `not_shown` carries ids only, for a project rule and a global rule
+    /// alike: the caller reads one with neurostrata_get_memory in the
+    /// request's namespace, or in "global" for a global rule.
     #[tokio::test]
-    #[ignore = "needs collector source namespace (#162)"]
-    async fn golden_rules_not_shown_names_namespace() {
+    async fn golden_rules_not_shown_ids_only() {
         let (_tmp, store) = temp_store().await;
         pinned(&store, "gr-1", &sized("a", 6000)).await;
         pinned(&store, "gr-2", &sized("b", 6000)).await;
         global_rule(&store, "g-1", &sized("RULE: g", 6000)).await;
         let reply = call(&store, &DeliveredLedger::default(), json!({})).await;
-        assert_eq!(
-            reply["not_shown"],
-            json!([{"id": "gr-2", "namespace": NS}, {"id": "g-1", "namespace": "global"}])
-        );
+        assert_eq!(reply["not_shown"], json!([{"id": "gr-2"}, {"id": "g-1"}]));
     }
 
     #[tokio::test]
@@ -1342,6 +1341,30 @@ mod plan_tests {
             .expect("memories");
         assert!(memories.iter().all(|m| m["id"] != "gr-1"), "{touched}");
         assert_eq!(touched["already_delivered"], json!(["gr-1"]), "{touched}");
+    }
+
+    /// File touch records only a rule's text key, not the metadata key the
+    /// trigger checks, so a rule file touch sent is still owed here.
+    #[tokio::test]
+    async fn golden_rules_after_file_touch_still_owed() {
+        let (_tmp, store) = temp_store().await;
+        put(
+            &store,
+            NS,
+            "gr-1",
+            "rule",
+            "line one\nline two",
+            governed_meta(),
+        )
+        .await;
+        let ledger = started();
+        let touched = touch(&store, &ledger, json!({"session_id": "s1"})).await;
+        let memories = touched["files"][0]["memories"]
+            .as_array()
+            .expect("memories");
+        assert!(memories.iter().any(|m| m["id"] == "gr-1"), "{touched}");
+        let one = strings(&["gr-1"]);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r1")).await), one);
     }
 
     async fn create_task(
