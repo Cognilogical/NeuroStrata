@@ -1116,10 +1116,10 @@ fn a_same_id_rule_whose_read_fails_never_hides_one_that_reads() {
 fn one_failed_session_file_read_never_clears_a_live_claim() {
     with_store(|base, root| async move {
         let id = create_task(&base, NS, "claim kept through a failed read", 2).await;
-        let sid = "ses-transient";
+        let (sid, agent) = ("ses-transient", "agent-transient");
         handle_task_claim(
             json!({
-                "namespace": NS, "id": id, "assignee": "agent-transient",
+                "namespace": NS, "id": id, "assignee": agent,
                 "session_id": sid, "worktree": root.path().to_string_lossy()
             }),
             base.clone(),
