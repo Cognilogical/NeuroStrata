@@ -2722,11 +2722,11 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]'
  *  the pending queue is answered after its frame went out. */
 const startHandoffsToShow = new Map<string, string>()
 
-/** How often a session's handoffs became history while a queued report was
- *  out, by session id: a report answered after that neither brings old ones
- *  back nor drops the new ones. Kept only while one is out. */
+/** How often a session's handoffs became history while the queue was being
+ *  sent, by session id: a queued report answered after that neither brings
+ *  old ones back nor drops the new ones. Kept only while a flush runs. */
 const startHandoffsDropped = new Map<string, number>()
-let queuedReportsOut = 0
+let flushesRunning = 0
 
 /** Keeps the handoffs a delivered start named until its session is shown
  *  them; after a compaction or an end they are history. */
@@ -2736,7 +2736,7 @@ function rememberStartHandoffs(
 ): void {
   if (body.kind !== 'start') {
     startHandoffsToShow.delete(body.session_id)
-    if (queuedReportsOut > 0)
+    if (flushesRunning > 0)
       startHandoffsDropped.set(
         body.session_id,
         (startHandoffsDropped.get(body.session_id) ?? 0) + 1
@@ -3533,7 +3533,21 @@ export class NeuroStrataMCPClient {
     projectRoot: string,
     excludeId?: string
   ): Promise<boolean> {
+    flushesRunning++
+    try {
+      return await this.sendPendingSessionEvents(projectRoot, excludeId)
+    } finally {
+      if (--flushesRunning === 0) startHandoffsDropped.clear()
+    }
+  }
+
+  private async sendPendingSessionEvents(
+    projectRoot: string,
+    excludeId?: string
+  ): Promise<boolean> {
     const now = Date.now()
+    // The counts when the queue was read, plus what this flush itself adds.
+    const dropped = new Map(startHandoffsDropped)
     const binding = sessionEventAuthBinding(this.endpoint, this.token)
     const owned = (e: PendingSessionEvent): boolean =>
       sessionEventOwned(e, binding, !this.token)
@@ -3575,16 +3589,7 @@ export class NeuroStrataMCPClient {
         dropPendingSessionEvent(projectRoot, e.id, at, owned)
         continue
       }
-      const dropped = startHandoffsDropped.get(e.body.session_id)
-      queuedReportsOut++
-      let result: SessionEventResult
-      let current: boolean
-      try {
-        result = await this.postSessionEvent(body)
-        current = dropped === startHandoffsDropped.get(e.body.session_id)
-      } finally {
-        if (--queuedReportsOut === 0) startHandoffsDropped.clear()
-      }
+      const result = await this.postSessionEvent(body)
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
         return false
@@ -3601,7 +3606,15 @@ export class NeuroStrataMCPClient {
               later.body.kind !== 'start' &&
               later.body.session_id === e.body.session_id
           )
-      if (current && !superseded) rememberStartHandoffs(e.body, result)
+      const session = e.body.session_id
+      if (
+        superseded ||
+        dropped.get(session) !== startHandoffsDropped.get(session)
+      )
+        continue
+      rememberStartHandoffs(e.body, result)
+      if (e.body.kind !== 'start')
+        dropped.set(session, (dropped.get(session) ?? 0) + 1)
     }
     return true
   }

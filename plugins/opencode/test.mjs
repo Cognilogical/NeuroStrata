@@ -1686,6 +1686,7 @@ async function handoffDaemon({ delay = 0, state = { delay } } = {}) {
         reports.push(report)
         if (state.hang) return
         named = note
+        await state.holds?.(report)
         if (state.delay) await new Promise((r) => setTimeout(r, state.delay))
         if (report.kind === 'compact')
           note = `handoff (compact): AFTER ${++compactions}`
@@ -2183,16 +2184,12 @@ for (const outcome of ['ended', 'failed'])
     }
   })
 
-test('opencode: a start queued before a compaction does not bring the old handoff back', async () => {
-  const state = { delay: 0, refuses: () => true }
-  const daemon = await handoffDaemon({ state })
-  const root = canonicalTempDir('ns-opencode-compact-queued-')
-  mkdirSync(join(root, '.git'))
-  mkdirSync(join(root, '.NeuroStrata'))
-  const stateFile = join(root, '.NeuroStrata', 'active_session.json')
+/** The kinds of the reports queued in `root`, and a wait for a condition. */
+function queueWatch(daemon, root) {
+  const file = join(root, '.NeuroStrata', 'active_session.json')
   const queued = () => {
     try {
-      const { pending_events } = JSON.parse(readFileSync(stateFile, 'utf8'))
+      const { pending_events } = JSON.parse(readFileSync(file, 'utf8'))
       return (pending_events ?? []).map((e) => e.body.kind)
     } catch {
       return []
@@ -2203,6 +2200,16 @@ test('opencode: a start queued before a compaction does not bring the old handof
       await new Promise((r) => setTimeout(r, 20))
     assert.ok(done(), JSON.stringify([queued(), daemon.reports]))
   }
+  return { queued, until }
+}
+
+test('opencode: a start queued before a compaction does not bring the old handoff back', async () => {
+  const state = { delay: 0, refuses: () => true }
+  const daemon = await handoffDaemon({ state })
+  const root = canonicalTempDir('ns-opencode-compact-queued-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const { queued, until } = queueWatch(daemon, root)
   let oc
   try {
     oc = await openStreamSession(daemon, root)
@@ -2221,6 +2228,53 @@ test('opencode: a start queued before a compaction does not bring the old handof
     oc.send('session.created', { sessionID: 'ses_p' })
     await until(() => queued().length === 0)
     assert.match(await oc.context('ses_h'), /AFTER 1/)
+  } finally {
+    daemon.close()
+    await oc?.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a flush begun before a compaction does not bring the old handoff back', async () => {
+  let refused = 0
+  const state = { delay: 0, refuses: () => ++refused }
+  const daemon = await handoffDaemon({ state })
+  const root = canonicalTempDir('ns-opencode-compact-flush-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const { queued, until } = queueWatch(daemon, root)
+  let oc
+  try {
+    oc = await openStreamSession(daemon, root)
+    oc.send('session.created', { sessionID: 'ses_x' })
+    oc.send('session.created', { sessionID: 'ses_h' })
+    // The second report stops at the first, which is refused again.
+    await until(() => queued().length === 2 && refused === 2)
+    await new Promise((r) => setTimeout(r, 50))
+    // Another call's flush read the queue and waits on ses_x.
+    let release
+    const held = new Promise((r) => (release = r))
+    state.refuses = undefined
+    state.holds = () => held
+    const flush = new NeuroStrataMCPClient({
+      endpoint: daemon.endpoint,
+      token: 't'
+    }).flushSessionEvents(root)
+    await until(() => daemon.reports.length === 1)
+    state.refuses = () => true
+    await oc.compacting('ses_h')
+    oc.send('session.compaction.ended', { sessionID: 'ses_h' })
+    await until(() => queued().length === 4)
+    state.refuses = (report) => report.kind === 'compact'
+    state.holds = undefined
+    release()
+    assert.equal(await flush, true)
+    assert.deepEqual(
+      daemon.reports.map((r) => r.session_id),
+      ['ses_x', 'ses_h']
+    )
+    assert.doesNotMatch(await oc.context('ses_h'), /BEFORE/)
   } finally {
     daemon.close()
     await oc?.close()
