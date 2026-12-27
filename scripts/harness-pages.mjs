@@ -307,8 +307,9 @@ const VARYING = [
     () => 'id'
   ],
   [/\b(?:toolu|ses|prt|msg|call|thread)_[A-Za-z0-9]{8,}\b/g, () => 'id'],
-  // Codex lists its running shell sessions by number.
-  [/(?<=<command_sessions>[^<]*)\b\d+\b/g, () => 'session'],
+  // Codex lists its running shell sessions by number: each number inside
+  // the block, not one already in a placeholder.
+  [/<command_sessions>[^<]*/g, () => 'session', /(?<![#\d])\d+/g],
   [
     /\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?/g,
     () => 'time'
@@ -319,18 +320,21 @@ const VARYING = [
 /** `text` with each varying value replaced by its placeholder. */
 export function normalize(text, placeholders) {
   let out = String(text)
-  for (const [pattern, kindOf] of VARYING)
-    out = out.replace(pattern, (v) => {
-      if (/^[a-z]+#\d+$/.test(v)) return v
-      if (!placeholders.has(v)) {
-        const kind = kindOf(v)
-        const n = [...placeholders.values()].filter((p) =>
-          p.startsWith(kind + '#')
-        ).length
-        placeholders.set(v, `${kind}#${n + 1}`)
-      }
-      return placeholders.get(v)
-    })
+  const swap = (kindOf) => (v) => {
+    if (/^[a-z]+#\d+$/.test(v)) return v
+    if (!placeholders.has(v)) {
+      const kind = kindOf(v)
+      const n = [...placeholders.values()].filter((p) =>
+        p.startsWith(kind + '#')
+      ).length
+      placeholders.set(v, `${kind}#${n + 1}`)
+    }
+    return placeholders.get(v)
+  }
+  for (const [pattern, kindOf, inside] of VARYING)
+    out = out.replace(pattern, (v) =>
+      inside ? v.replace(inside, swap(kindOf)) : swap(kindOf)(v)
+    )
   return out
 }
 

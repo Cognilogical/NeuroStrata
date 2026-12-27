@@ -853,6 +853,31 @@ test('a Codex command session number gets a placeholder', async () => {
     normalize(tag(87481), new Map()),
     normalize(tag(1775), new Map())
   )
+  // Callers pass JSON text, where a newline before the number is `\n`.
+  const json = (n) =>
+    JSON.stringify({ text: `<command_sessions>\n${n}</command_sessions>` })
+  assert.equal(
+    normalize(json(87481), new Map()),
+    normalize(json(1775), new Map())
+  )
+})
+
+test('a placeholder inside a command session block is kept', async () => {
+  const { normalize } = await import('./harness-pages.mjs')
+  assert.equal(
+    normalize(
+      '<command_sessions>toolu_ABCDEFGH12 5</command_sessions>',
+      new Map()
+    ),
+    '<command_sessions>id#1 session#1</command_sessions>'
+  )
+})
+
+test('long numeric text with no command session block stays fast', async () => {
+  const { normalize } = await import('./harness-pages.mjs')
+  const start = Date.now()
+  normalize('1 '.repeat(200000), new Map())
+  assert.ok(Date.now() - start < 1000)
 })
 
 test('real request shapes', () => {
