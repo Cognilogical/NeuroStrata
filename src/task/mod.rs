@@ -343,7 +343,8 @@ fn ruling_query(note: &str) -> String {
 /// The note's sentences, trimmed and non-empty, as the ruling search reads
 /// them. Lines are joined into logical lines first: a line continues the
 /// one before when it starts in lower case after a line that did not end a
-/// sentence and is not already a ruling, or when the line before ends right
+/// sentence, and neither line reads as a ruling on its own, or when the line
+/// before ends right
 /// at a marker that needs an object ("Owner wants", "No need to"). A ruling
 /// wrapped mid-clause after its object began ("Owner wants to require" /
 /// "CI checks") keeps only its first line. Each logical line is split at `.`,
@@ -357,6 +358,10 @@ fn note_sentences(note: &str) -> Vec<&str> {
     let mut lines: Vec<(usize, usize, usize)> = Vec::new();
     let mut paragraph = 0;
     let mut blank_before = true;
+    // The previous physical line and whether it reads as a ruling: each line
+    // is scanned once, so a long note costs time linear in its length.
+    let mut prev_line = "";
+    let mut prev_is_ruling = false;
     let mut offset = 0;
     for line in note.split_inclusive('\n') {
         let start = offset;
@@ -369,19 +374,21 @@ fn note_sentences(note: &str) -> Vec<&str> {
             blank_before = true;
             continue;
         }
+        let is_ruling = !crate::task::intent::detect_ruling_signals(text).is_empty();
         let joins = !blank_before
-            && lines.last().is_some_and(|&(s, e, _)| {
-                let prev = note[s..e].trim_end();
-                (text.starts_with(|c: char| c.is_lowercase())
-                    && !prev.ends_with(['.', '!', '?', ';', ':'])
-                    && crate::task::intent::detect_ruling_signals(prev).is_empty())
-                    || ends_at_open_marker(prev)
-            });
+            && !lines.is_empty()
+            && ((text.starts_with(|c: char| c.is_lowercase())
+                && !prev_line.ends_with(['.', '!', '?', ';', ':'])
+                && !prev_is_ruling
+                && !is_ruling)
+                || ends_at_open_marker(prev_line));
         match lines.last_mut() {
             Some(last) if joins => last.1 = offset,
             _ => lines.push((start, offset, paragraph)),
         }
         blank_before = false;
+        prev_line = text;
+        prev_is_ruling = is_ruling;
     }
     let mut out = Vec::new();
     let mut k = 0;

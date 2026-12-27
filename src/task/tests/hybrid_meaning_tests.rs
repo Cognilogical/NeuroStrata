@@ -471,6 +471,29 @@ fn ruling_query_leaves_out_the_line_after_a_complete_short_ruling() {
     assert!(!ends_at_open_marker("Still undecided on"));
 }
 
+/// A lower-case ruling line does not take in the status line before it.
+#[test]
+fn ruling_query_keeps_a_lower_case_ruling_line_on_its_own() {
+    assert_eq!(
+        ruling_query("Database migration completed\nowner wants signed releases"),
+        "owner wants signed releases"
+    );
+}
+
+/// A long note of joined lower-case lines is read in linear time.
+#[test]
+fn note_sentences_reads_a_long_joined_note_quickly() {
+    let note = format!("{}Owner OK", "progress\n".repeat(20_000));
+    let started = std::time::Instant::now();
+    let query = ruling_query(&note);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(query.contains("Owner OK"), "{query}");
+}
+
 /// A version or an id inside a sentence does not end it.
 #[test]
 fn note_sentences_do_not_split_inside_versions() {
