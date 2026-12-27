@@ -2,6 +2,8 @@
 //! run: a failure, or a skip because checkpoints are latched off.
 
 use crate::store::ladybug::checkpoint::is_checkpoint_skip;
+use crate::store::ladybug::{checkpoint_skip_reason, checkpoint_unflushed_note};
+use crate::traits::VectorStore;
 use crate::util::stderr_line;
 use std::time::Duration;
 
@@ -26,18 +28,17 @@ impl PeriodicNotes {
         self.skip_noted = false;
     }
 
-    /// A checkpoint returned an error: note it and return how long to wait.
-    /// `skip_reason` is the message the next checkpoint's skip would give,
-    /// when it will be skipped. `unflushed_note` is non-empty while a forced
-    /// commit is known to be outside the WAL.
+    /// A checkpoint of `store` returned an error: note it and return how long
+    /// to wait. The latch is read from the store itself: whether the next
+    /// checkpoint will be skipped, and whether a forced commit is known to be
+    /// outside the WAL.
     ///
     /// A latch skip is not a failure: nothing was attempted, and the latch
     /// printed its warning. It is noted once and keeps the normal interval.
     pub(crate) fn failed(
         &mut self,
         e: &anyhow::Error,
-        skip_reason: Option<&str>,
-        unflushed_note: &str,
+        store: &dyn VectorStore,
         interval: Duration,
         backoff: fn(u32) -> Duration,
     ) -> Duration {
@@ -50,6 +51,8 @@ impl PeriodicNotes {
             }
             return interval;
         }
+        let skip_reason = checkpoint_skip_reason(store);
+        let unflushed_note = checkpoint_unflushed_note(store);
         self.failures += 1;
         // Say it once, then only occasionally: a busy database can refuse the
         // quiet moment for a while, and a warning per attempt would bury the
@@ -57,11 +60,11 @@ impl PeriodicNotes {
         if self.failures == 1 {
             stderr_line(format_args!(
                 "{}",
-                first_failure_line(e, skip_reason, unflushed_note)
+                first_failure_line(e, skip_reason.as_deref(), unflushed_note)
             ));
         } else if self.failures.is_multiple_of(10) {
             stderr_line(format_args!(
-                "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {e}",
+                "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {e}.{unflushed_note}",
                 self.failures
             ));
         }
@@ -90,11 +93,44 @@ fn first_failure_line(
     }
 }
 
+/// The shutdown loop's answer to a failed final checkpoint of `store`: the
+/// error to stop with, or `None` to wait `wait` and try again. A skip, or a
+/// failure after which checkpoints are skipped, stops at once; so does a
+/// failure past `past_deadline`. Every line carries the note for a forced
+/// commit known to be outside the WAL.
+pub(crate) fn final_failure(
+    e: &anyhow::Error,
+    store: &dyn VectorStore,
+    failures: u32,
+    wait: Duration,
+    past_deadline: bool,
+) -> Option<anyhow::Error> {
+    if let Some(stop) =
+        final_skip(e).or_else(|| final_stopped(e, checkpoint_skip_reason(store).as_deref()))
+    {
+        return Some(stop);
+    }
+    let note = checkpoint_unflushed_note(store);
+    if past_deadline {
+        stderr_line(format_args!(
+            "ERROR: final checkpoint failed {failures} time(s), recent writes may be lost: {e}.{note}"
+        ));
+        return Some(anyhow::anyhow!(
+            "final checkpoint failed after {failures} attempt(s): {e}.{note}"
+        ));
+    }
+    stderr_line(format_args!(
+        "Final checkpoint refused (attempt {failures}), retrying in {}s: {e}.{note}",
+        wait.as_secs()
+    ));
+    None
+}
+
 /// The final checkpoint failed and checkpoints are now stopped: a retry would
 /// only be skipped, so the error to return now. `reason` is the message the
 /// skip would give (the recovery, and any changes a restart may lose), and it
 /// is passed on whole. `None` when a retry can run.
-pub(crate) fn final_stopped(e: &anyhow::Error, reason: Option<&str>) -> Option<anyhow::Error> {
+fn final_stopped(e: &anyhow::Error, reason: Option<&str>) -> Option<anyhow::Error> {
     let reason = reason?;
     stderr_line(format_args!(
         "ERROR: final checkpoint failed and checkpoints are stopped, so it is not retried: {e}. {reason}"
@@ -107,7 +143,7 @@ pub(crate) fn final_stopped(e: &anyhow::Error, reason: Option<&str>) -> Option<a
 /// The final checkpoint was skipped because checkpoints are latched off:
 /// every retry would be skipped the same way, so the error to return now.
 /// `None` for any other error, which is retried.
-pub(crate) fn final_skip(e: &anyhow::Error) -> Option<anyhow::Error> {
+fn final_skip(e: &anyhow::Error) -> Option<anyhow::Error> {
     if !is_checkpoint_skip(e) {
         return None;
     }
@@ -139,15 +175,18 @@ mod tests {
     /// many come in a row; a real failure is counted and backs off.
     #[test]
     fn a_skip_is_not_a_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            crate::store::LadybugStore::for_testing(root.path().join("ladybug.db"), 4).unwrap();
         let mut notes = PeriodicNotes::default();
         for _ in 0..25 {
-            assert_eq!(notes.failed(&skip(), None, "", INTERVAL, backoff), INTERVAL);
+            assert_eq!(notes.failed(&skip(), &store, INTERVAL, backoff), INTERVAL);
         }
         assert_eq!(notes.failures, 0);
         assert!(notes.skip_noted);
 
         let busy = anyhow::anyhow!("the database is busy");
-        assert_eq!(notes.failed(&busy, None, "", INTERVAL, backoff), backoff(1));
+        assert_eq!(notes.failed(&busy, &store, INTERVAL, backoff), backoff(1));
         assert_eq!(notes.failures, 1);
 
         notes.succeeded();

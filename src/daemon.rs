@@ -5,7 +5,6 @@ use crate::events::{
     ThalamicBus,
 };
 use crate::judgment::DeduplicationChecker;
-use crate::store::ladybug::{checkpoint_skip_reason, checkpoint_unflushed_note};
 use crate::traits::{Embedder, VectorStore};
 use axum::{
     extract::{Query, State},
@@ -1740,12 +1739,9 @@ pub(crate) async fn start_daemon_on(
                     wait = CHECKPOINT_INTERVAL;
                 }
                 Err(e) => {
-                    let reason = checkpoint_skip_reason(periodic_store.as_ref());
-                    let unflushed = checkpoint_unflushed_note(periodic_store.as_ref());
                     wait = notes.failed(
                         &e,
-                        reason.as_deref(),
-                        unflushed,
+                        periodic_store.as_ref(),
                         CHECKPOINT_INTERVAL,
                         checkpoint_backoff,
                     );
@@ -1756,7 +1752,7 @@ pub(crate) async fn start_daemon_on(
     let periodic = tokio::spawn(crate::store::ladybug::in_background("checkpoint", periodic));
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    eprintln!("NeuroStrata Daemon listening on {bind_addr}");
+    crate::util::stderr_line(format_args!("NeuroStrata Daemon listening on {bind_addr}"));
     let cause = Arc::new(Mutex::new(ShutdownCause::Requested));
     let recorded_cause = cause.clone();
     let serve_result = axum::serve(listener, app)
@@ -1784,9 +1780,9 @@ pub(crate) async fn start_daemon_on(
     // had rebuilt or relinked it. The periodic checkpoint keeps running
     // meanwhile, and is stopped only once the walk is done.
     if !ingests.wait_idle(ingest_wait_budget(cause)).await {
-        eprintln!(
+        crate::util::stderr_line(format_args!(
             "WARNING: an ingest was still running when the daemon had to stop, so its namespace may be only partly rebuilt. Ingest it again."
-        );
+        ));
     }
 
     let _ = stop_periodic.send(true);
@@ -1815,33 +1811,19 @@ pub(crate) async fn start_daemon_on(
                 return Ok(());
             }
             Err(e) => {
-                let reason = checkpoint_skip_reason(vector_store.as_ref());
-                if let Some(stop) = checkpoint_notes::final_skip(&e)
-                    .or_else(|| checkpoint_notes::final_stopped(&e, reason.as_deref()))
-                {
+                failures += 1;
+                let wait = checkpoint_backoff(failures);
+                let past_deadline = tokio::time::Instant::now() + wait > deadline;
+                if let Some(stop) = checkpoint_notes::final_failure(
+                    &e,
+                    vector_store.as_ref(),
+                    failures,
+                    wait,
+                    past_deadline,
+                ) {
                     drop(vector_store);
                     return Err(stop);
                 }
-                failures += 1;
-                let wait = checkpoint_backoff(failures);
-                if tokio::time::Instant::now() + wait > deadline {
-                    crate::util::stderr_line(format_args!(
-                        "ERROR: final checkpoint failed {} time(s), recent writes may be lost: {}",
-                        failures, e
-                    ));
-                    drop(vector_store);
-                    return Err(anyhow::anyhow!(
-                        "final checkpoint failed after {} attempt(s): {}",
-                        failures,
-                        e
-                    ));
-                }
-                crate::util::stderr_line(format_args!(
-                    "Final checkpoint refused (attempt {}), retrying in {}s: {}",
-                    failures,
-                    wait.as_secs(),
-                    e
-                ));
                 tokio::time::sleep(wait).await;
             }
         }
@@ -2706,7 +2688,7 @@ async fn shutdown_signal(rx: oneshot::Receiver<()>) -> ShutdownCause {
         if let Err(e) = tokio::signal::ctrl_c().await {
             tracing::warn!("ctrl_c signal listener failed: {e}");
         }
-        eprintln!("Received Ctrl-C, shutting down.");
+        crate::util::stderr_line(format_args!("Received Ctrl-C, shutting down."));
     };
 
     #[cfg(windows)]
@@ -2730,8 +2712,8 @@ async fn shutdown_signal(rx: oneshot::Receiver<()>) -> ShutdownCause {
             }
         };
         tokio::select! {
-            _ = close.recv() => eprintln!("Console is closing, shutting down."),
-            _ = shutdown.recv() => eprintln!("System is shutting down."),
+            _ = close.recv() => crate::util::stderr_line(format_args!("Console is closing, shutting down.")),
+            _ = shutdown.recv() => crate::util::stderr_line(format_args!("System is shutting down.")),
         }
         ShutdownCause::ConsoleClosing
     };
@@ -2749,7 +2731,7 @@ async fn shutdown_signal(rx: oneshot::Receiver<()>) -> ShutdownCause {
                 }
             };
         term.recv().await;
-        eprintln!("Received SIGTERM, shutting down.");
+        crate::util::stderr_line(format_args!("Received SIGTERM, shutting down."));
         ShutdownCause::Requested
     };
 
@@ -2757,7 +2739,7 @@ async fn shutdown_signal(rx: oneshot::Receiver<()>) -> ShutdownCause {
         _ = ctrl_c => ShutdownCause::Requested,
         cause = os_signal => cause,
         _ = rx => {
-            eprintln!("Shutdown requested over HTTP.");
+            crate::util::stderr_line(format_args!("Shutdown requested over HTTP."));
             ShutdownCause::Requested
         }
     }

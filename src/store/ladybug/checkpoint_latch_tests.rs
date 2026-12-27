@@ -868,6 +868,50 @@ async fn the_skip_reason_follows_the_latch_through_the_store_trait() {
     assert!(storage.contains("may lose them"), "{storage}");
 }
 
+/// The shutdown loop's decision, run against a real store: a failure after
+/// which checkpoints are skipped stops at once with the skip's message, and
+/// every other line carries the note for a forced commit outside the WAL.
+#[tokio::test]
+async fn the_final_checkpoint_decision_reads_the_store() {
+    use crate::daemon::checkpoint_notes::final_failure;
+    use std::time::Duration;
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let result: Result<()> = store
+        .with_conn(|_| Err(forced_post_commit_error(DISK_FULL)))
+        .await;
+    assert!(
+        result.is_err(),
+        "a forced commit outside the WAL, not latched"
+    );
+    let busy = anyhow::anyhow!("timeout waiting for active transactions");
+    let wait = Duration::from_secs(1);
+    assert!(
+        final_failure(&busy, &store, 1, wait, false).is_none(),
+        "not latched and before the deadline: retried"
+    );
+    let gave_up = final_failure(&busy, &store, 3, wait, true)
+        .expect("past the deadline it stops")
+        .to_string();
+    assert!(gave_up.contains("may lose them"), "{gave_up}");
+
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            stop_checkpoints_after_failure(conn, &latch, &anyhow::anyhow!(DISK_FULL), true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let stopped = final_failure(&anyhow::anyhow!(DISK_FULL), &store, 1, wait, false)
+        .expect("a latched store stops at once")
+        .to_string();
+    assert!(stopped.contains("stopped checkpoints"), "{stopped}");
+    assert!(stopped.contains("may lose them"), "{stopped}");
+}
+
 /// Without a failed forced commit the storage messages carry no such note,
 /// and a successful checkpoint clears the mark.
 #[tokio::test]
@@ -934,18 +978,30 @@ async fn stderr_child_latches_a_store() {
     }
     assert!(wal_len(&path) > 0, "the latched close left the WAL");
     let reopened = LadybugStore::for_testing(&path, 4).expect("the WAL replays");
-    drop(reopened);
-    // The daemon's checkpoint warnings write to the same stderr.
+    // The daemon's checkpoint warnings write to the same stderr: first on the
+    // reopened store, which is not latched, then on one latched here.
     {
-        use crate::daemon::checkpoint_notes::{final_stopped, PeriodicNotes};
+        use crate::daemon::checkpoint_notes::{final_failure, PeriodicNotes};
         use std::time::Duration;
-        let err = anyhow::anyhow!(DISK_FULL);
-        let reason = "checkpoint skipped: test reason";
+        let busy = anyhow::anyhow!("timeout waiting for active transactions");
         let backoff: fn(u32) -> Duration = |_| Duration::from_secs(1);
-        PeriodicNotes::default().failed(&err, Some(reason), "", Duration::from_secs(60), backoff);
-        PeriodicNotes::default().failed(&err, None, "", Duration::from_secs(60), backoff);
-        assert!(final_stopped(&err, Some(reason)).is_some());
+        let minute = Duration::from_secs(60);
+        PeriodicNotes::default().failed(&busy, &reopened, minute, backoff);
+        assert!(final_failure(&busy, &reopened, 1, minute, false).is_none());
+
+        let latch = reopened.checkpoints.clone();
+        reopened
+            .with_conn(move |conn| {
+                stop_checkpoints_after_failure(conn, &latch, &anyhow::anyhow!(DISK_FULL), true);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let disk = anyhow::anyhow!(DISK_FULL);
+        PeriodicNotes::default().failed(&disk, &reopened, minute, backoff);
+        assert!(final_failure(&disk, &reopened, 1, minute, false).is_some());
     }
+    drop(reopened);
     if mode == "eprintln" {
         eprintln!("this write fails, and eprintln! panics");
     }
@@ -987,6 +1043,7 @@ fn latch_warnings_survive_a_full_disk_behind_stderr() {
         "the last shutdown was not clean",
         "WARNING: checkpoint failed and checkpoints are stopped",
         "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying",
+        "Final checkpoint refused (attempt 1), retrying",
         "ERROR: final checkpoint failed and checkpoints are stopped",
     ] {
         assert!(

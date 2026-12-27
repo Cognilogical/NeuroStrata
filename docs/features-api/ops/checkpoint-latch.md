@@ -116,8 +116,11 @@ absent, and a status payload written before they existed still parses.
 
 ## 4. Recovery
 
-1. Note the warning/status, then stop the process. The WAL is intact; the next
-   open replays it.
+1. Note the warning/status. If a warning says a COPY FROM or CREATE INDEX
+   committed while its checkpoint failed, save a copy of the store directory
+   before stopping: lbug kept those changes out of the WAL, so the replay may
+   not bring them back. Then stop the process. Everything else is in the WAL,
+   and the next open replays it.
 2. For a storage error: free disk space if the disk is full, then restart. If
    the failure is a damaged store rather than a full disk, keep the WAL and see
    [`wal-recovery.md`](wal-recovery.md).
