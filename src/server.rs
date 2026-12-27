@@ -15184,16 +15184,20 @@ async fn handle_search_memory(
                     None => slugs.iter().cloned().collect(),
                 }
             });
+        // The store checks the reader too; this second check holds for a
+        // store that leaves `principal` unread, as chat's does.
         let reply_keeps = |r: &crate::traits::SearchResult| {
-            unexpanded.as_ref().is_none_or(|asked| {
-                crate::domain::domain_keys(&r.payload.metadata)
-                    .iter()
-                    .any(|k| asked.contains(k))
-            }) && reply_filters.keeps(
-                &r.payload.memory_type,
-                &r.payload.metadata,
-                &r.payload.location,
-            )
+            crate::rebac::can_read_memory(&principal, &r.payload.user_id, &r.payload.metadata)
+                && unexpanded.as_ref().is_none_or(|asked| {
+                    crate::domain::domain_keys(&r.payload.metadata)
+                        .iter()
+                        .any(|k| asked.contains(k))
+                })
+                && reply_filters.keeps(
+                    &r.payload.memory_type,
+                    &r.payload.metadata,
+                    &r.payload.location,
+                )
         };
         results.retain(|r| reply_keeps(r));
         // In-house lexical blend: merge the lexical candidate set into the vector

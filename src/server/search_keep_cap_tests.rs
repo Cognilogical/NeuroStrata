@@ -201,6 +201,55 @@ fn a_dropped_direct_match_still_leads_to_the_rule_that_governs_it() {
     });
 }
 
+/// Hybrid search for rules, limit 10, so 10 rows seed graph expansion. Nine
+/// facts, then `governed-fact`, lie closer than five rules; 1,100 more facts
+/// keep `governing-rule` (which governs `governed-fact`) off the page. The
+/// rules the reply keeps rank where the page ranked them (11 to 15), not 1 to
+/// 5, so the ten closest facts are the seeds and the governing rule is found.
+#[test]
+fn kept_rows_rank_with_dropped_seeds_on_one_scale() {
+    block_on(async {
+        let ns = "probe";
+        let (store, tilt) = store_and_tilt(ns).await;
+        let mut fact = payload(NO_KEYWORD);
+        fact.memory_type = "fact".to_string();
+        // An ordinary write first records the store's embedding identity.
+        store
+            .upsert(ns, "governed-fact", tilt(0.02), fact.clone())
+            .await
+            .unwrap();
+        lb(&store)
+            .create_rows_for_test(ns, "closer-fact", 9, &tilt(0.0), &fact)
+            .await
+            .unwrap();
+        lb(&store)
+            .create_rows_for_test(ns, "near-rule", 5, &tilt(0.1), &payload(NO_KEYWORD))
+            .await
+            .unwrap();
+        lb(&store)
+            .create_rows_for_test(ns, "filler-fact", 1100, &tilt(0.2), &fact)
+            .await
+            .unwrap();
+        let mut rule = payload(NO_KEYWORD);
+        rule.metadata = serde_json::json!({ "governs": ["governed-fact"] });
+        store
+            .upsert(ns, "governing-rule", tilt(0.5), rule)
+            .await
+            .unwrap();
+        for principal in ["admin", "bob"] {
+            let args = serde_json::json!({
+                "namespace": ns,
+                "query": QUERY,
+                "mode": "hybrid",
+                "limit": 10,
+                "memory_types": ["rule"],
+            });
+            let reply = search_as(principal, &store, args).await;
+            assert!(reply.contains("governing-rule"), "{principal}: {reply}");
+        }
+    });
+}
+
 /// Vector mode, `auth` without child domains: the keyword blend must not
 /// bring back a `tls` rule the vector filter left out.
 #[test]

@@ -334,3 +334,37 @@ fn rows_the_type_filter_drops_do_not_stop_a_widened_scan() {
             }
         });
 }
+
+/// A store that leaves `principal` unread hands bob a row only alice may
+/// read; the handler's own read check keeps it out of every mode's reply,
+/// while alice still sees it.
+#[test]
+fn the_handler_drops_rows_a_store_hands_back_unread() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a runtime");
+    runtime.block_on(async {
+        let ns = "probe";
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.set_search_ignores_reader(true);
+        let store: Arc<dyn VectorStore> = mock;
+        let vector = StubEmbedder.embed(QUERY).await.unwrap();
+        store
+            .upsert(ns, "hidden-rule", vector.clone(), restricted(QUERY))
+            .await
+            .unwrap();
+        store
+            .upsert(ns, "open-rule", vector, payload(QUERY))
+            .await
+            .unwrap();
+        for mode in ["hybrid", "vector"] {
+            let args = serde_json::json!({ "namespace": ns, "query": QUERY, "mode": mode });
+            let bob = search_as("bob", &store, args.clone()).await;
+            assert!(bob.contains("open-rule"), "{mode}: {bob}");
+            assert!(!bob.contains("hidden-rule"), "{mode}: {bob}");
+            let alice = search_as("alice", &store, args).await;
+            assert!(alice.contains("hidden-rule"), "{mode}: {alice}");
+        }
+    });
+}

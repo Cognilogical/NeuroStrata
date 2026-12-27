@@ -44,6 +44,9 @@ pub struct MockStore {
     rows: Mutex<Vec<Row>>,
     /// Toggle to make search/search_with_domain return an error.
     search_fails: Mutex<bool>,
+    /// Toggle to make `search_with_domain` leave `principal` unread, like a
+    /// store that does not check the reader.
+    search_ignores_reader: Mutex<bool>,
     /// Toggle to make `get` return an error.
     get_fails: Mutex<bool>,
     /// `get_many` fails when asked for exactly these namespaces, in order.
@@ -107,6 +110,7 @@ impl MockStore {
         Self {
             rows: Mutex::new(Vec::new()),
             search_fails: Mutex::new(false),
+            search_ignores_reader: Mutex::new(false),
             get_fails: Mutex::new(false),
             get_many_fails_for: Mutex::new(None),
             list_failure: Mutex::new(None),
@@ -278,6 +282,11 @@ impl MockStore {
         ));
     }
 
+    /// Configure whether `search_with_domain` leaves `principal` unread.
+    pub(crate) fn set_search_ignores_reader(&self, ignores: bool) {
+        *self.search_ignores_reader.lock().expect("mock store lock") = ignores;
+    }
+
     /// Configure whether `search` and `search_with_domain` should fail.
     /// Used by tests to exercise error paths.
     pub(crate) fn set_search_fails(&self, fails: bool) {
@@ -395,8 +404,10 @@ impl VectorStore for MockStore {
         let mut filtered_primaries = Vec::new();
 
         // Like a real store, rows the principal may not read take no slot.
+        let ignores_reader = *self.search_ignores_reader.lock().expect("mock store lock");
         let readable = |r: &&Row| {
-            crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+            ignores_reader
+                || crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
         };
         for r in rows
             .iter()

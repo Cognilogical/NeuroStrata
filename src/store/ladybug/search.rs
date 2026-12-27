@@ -1140,6 +1140,7 @@ pub(super) async fn search_inner_with_prefilter(
             } else {
                 seeds.filtered
             };
+            let seed_page_len = seed_pool.len();
             let seed_vec_rank: HashMap<String, usize> = seed_pool
                 .iter()
                 .enumerate()
@@ -1243,9 +1244,22 @@ pub(super) async fn search_inner_with_prefilter(
             let mut seen: HashSet<String> =
                 all_primaries_with_exact.iter().map(|r| r.id.clone()).collect();
             seed_only.retain(|(_, r)| seen.insert(r.id.clone()));
+            // Kept rows rank where the page ranked them, as the dropped seeds
+            // do, so both share one scale when expansion seeds are picked.
+            // Rows found by widening past that page rank after it.
+            let page_vec_rank: HashMap<String, usize> = all_primaries_with_exact
+                .iter()
+                .filter_map(|r| {
+                    let rank = seed_vec_rank.get(&r.id).copied().or_else(|| {
+                        vec_rank_by_id.get(&r.id).map(|(vr, _)| seed_page_len + vr)
+                    })?;
+                    Some((r.id.clone(), rank))
+                })
+                .collect();
             Ok((
                 all_primaries_with_exact,
                 seed_only,
+                page_vec_rank,
                 lost_a_hit,
                 vec_rank_by_id,
                 lex_rank_by_id,
@@ -1263,6 +1277,7 @@ pub(super) async fn search_inner_with_prefilter(
             let (
                 all_primaries_with_exact,
                 seed_only,
+                page_vec_rank,
                 lost_a_hit,
                 vec_rank_by_id,
                 lex_rank_by_id,
@@ -1336,13 +1351,12 @@ pub(super) async fn search_inner_with_prefilter(
                     .iter()
                     .enumerate()
                     .map(|(idx, r)| {
-                        let best_r =
-                            match (vec_rank_by_id.get(&r.id), lex_rank_by_id.get(&r.id)) {
-                                (Some((vr, _)), Some((lr, _))) => (*vr).min(*lr),
-                                (Some((vr, _)), None) => *vr,
-                                (None, Some((lr, _))) => *lr,
-                                (None, None) => idx + 1,
-                            };
+                        let best_r = match (page_vec_rank.get(&r.id), lex_rank_by_id.get(&r.id)) {
+                            (Some(vr), Some((lr, _))) => (*vr).min(*lr),
+                            (Some(vr), None) => *vr,
+                            (None, Some((lr, _))) => *lr,
+                            (None, None) => idx + 1,
+                        };
                         (r.id.clone(), best_r)
                     })
                     .chain(seed_only.iter().map(|r| (r.id.clone(), seed_rank_by_id[&r.id])))

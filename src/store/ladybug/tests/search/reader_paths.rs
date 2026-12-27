@@ -132,7 +132,12 @@ async fn a_sibling_path_through_an_unreadable_task_is_not_shown() {
 async fn an_unreadable_graph_neighbor_is_not_shown() {
     let store = retired_test_store().await;
     store
-        .upsert("probe", "hidden-neighbor", vec![0.0; 4], restricted("fact"))
+        .upsert(
+            "probe",
+            "hidden-neighbor",
+            vec![0.0, 0.0, 0.0, 1.0],
+            restricted("fact"),
+        )
         .await
         .unwrap();
     let seed = retired_test_payload(
@@ -146,13 +151,21 @@ async fn an_unreadable_graph_neighbor_is_not_shown() {
         .unwrap();
     let query = vec![0.9, 0.1, 0.1, 0.1];
 
-    let alice = search_as(&store, "alice", query.clone(), 5).await;
-    assert!(
-        alice.results.iter().any(|r| r.id == "hidden-neighbor"),
-        "{:?}",
-        alice.results
-    );
-    let bob = search_as(&store, "bob", query, 5).await;
+    // With limit 1 the seed is the only direct match: alice reaches the
+    // neighbor through the seed's link, so bob's miss below is the
+    // expansion's read check at work.
+    let alice = search_as(&store, "alice", query.clone(), 1).await;
+    let reached = alice.results.iter().any(|r| {
+        r.id == "hidden-neighbor"
+            && r.evidence.iter().flatten().any(|e| {
+                e.kind == crate::traits::EvidenceKind::OneHop
+                    && e.path
+                        .iter()
+                        .any(|edge| edge.source == "seed" || edge.target == "seed")
+            })
+    });
+    assert!(reached, "{:?}", alice.results);
+    let bob = search_as(&store, "bob", query, 1).await;
     assert!(
         bob.results.iter().any(|r| r.id == "seed"),
         "{:?}",
