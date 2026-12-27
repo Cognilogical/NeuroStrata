@@ -129,10 +129,11 @@ pub struct StorageStatus {
     pub wal_age_secs: Option<u64>,
     /// Whether this process stopped checkpointing because one ran out of
     /// buffer pool (#211) or failed with a storage or IO error. While set, the
-    /// engine's `auto_checkpoint` and `force_checkpoint_on_close` are off on
-    /// the shared database config, so writes stay in the write-ahead log until
-    /// a later checkpoint succeeds or the process restarts. Defaults to `false`
-    /// so older clients deserialize the status unchanged.
+    /// engine's `auto_checkpoint` and `force_checkpoint_on_close` are turned
+    /// off on the shared database config (if a `CALL` to do so fails, stderr
+    /// says the engine may keep retrying), so writes stay in the write-ahead
+    /// log until a later checkpoint succeeds or the process restarts. Defaults
+    /// to `false` so older clients deserialize the status unchanged.
     #[serde(default)]
     pub checkpoints_stopped: bool,
     /// Checkpoints skipped because `checkpoints_stopped` was set (#211). A

@@ -912,3 +912,35 @@ fn latch_warnings_survive_a_full_disk_behind_stderr() {
         "eprintln! did not fail: /dev/full is not breaking stderr, so nothing was tested"
     );
 }
+
+/// A forced post-commit checkpoint that ran out of pool also leaves its commit
+/// out of the WAL. When the one probe then fails with a storage error, the
+/// storage skip error still carries the note.
+#[tokio::test]
+async fn a_forced_pool_failure_keeps_the_note_after_the_probe_fails() {
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let result: Result<()> = store
+        .with_conn(|_| Err(forced_post_commit_error(&pool_error().to_string())))
+        .await;
+    assert!(result.is_err());
+    assert!(store.checkpoints.has_unflushed_forced_commit());
+    assert!(
+        store.checkpoints.take_probe(),
+        "the probe is armed, then spent here"
+    );
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            stop_checkpoints_after_failure(conn, &latch, &anyhow::anyhow!(DISK_FULL), true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    use crate::traits::VectorStore;
+    let skip = store.checkpoint().await.expect_err("skipped").to_string();
+    assert!(skip.contains("storage error"), "{skip}");
+    assert!(skip.contains("COPY FROM or CREATE INDEX"), "{skip}");
+}

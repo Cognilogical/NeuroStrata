@@ -36,17 +36,18 @@ pub(super) struct CheckpointLatch {
     /// recovery.
     cause: Arc<std::sync::atomic::AtomicU8>,
     /// Set when the engine's forced post-commit checkpoint (COPY FROM, CREATE
-    /// INDEX) failed with a storage error: lbug keeps that commit out of the
-    /// WAL, so only a later successful CHECKPOINT keeps it. Cleared when one
-    /// succeeds. The storage warnings read it, since restart is then not safe.
+    /// INDEX) failed with a pool or storage error: lbug keeps that commit out
+    /// of the WAL, so only a later successful CHECKPOINT keeps it. Cleared when
+    /// one of ours succeeds. The latch messages read it, since a restart may
+    /// then lose the commit.
     unflushed_forced_commit: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Added to the storage-latch messages while [`CheckpointLatch::has_unflushed_forced_commit`].
 const UNFLUSHED_FORCED_COMMIT_NOTE: &str =
-    " A COPY FROM or CREATE INDEX in this process committed while its checkpoint failed; lbug \
-     keeps those changes out of the WAL, and no checkpoint runs again before a restart, so a \
-     restart may lose them. Save a copy of the store directory first. See \
+    " A COPY FROM or CREATE INDEX in this process committed while its checkpoint failed. Unless \
+     the engine checkpointed since, lbug kept those changes out of the WAL, so a restart may lose \
+     them. Save a copy of the store directory first. See \
      docs/features-api/ops/checkpoint-latch.md.";
 
 impl CheckpointLatch {
@@ -97,14 +98,15 @@ impl CheckpointLatch {
                  disk is full. See docs/features-api/ops/checkpoint-latch.md.",
                 self.unflushed_note()
             ),
-            _ => {
+            _ => format!(
+                "{}{}",
                 "WARNING: closing with checkpoints stopped after a buffer-pool failure. The writes \
                  stay in the write-ahead log, so the next open replays them and reports an unclean \
                  shutdown. That report is expected here: restart with a larger pool \
                  (NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes; 0 lets the engine size \
-                 it) and the log is checkpointed. See docs/features-api/ops/checkpoint-latch.md."
-                    .to_string()
-            }
+                 it) and the log is checkpointed. See docs/features-api/ops/checkpoint-latch.md.",
+                self.unflushed_note()
+            ),
         }
     }
 
@@ -119,9 +121,11 @@ impl CheckpointLatch {
                  full, and restart.{}",
                 self.unflushed_note()
             ),
-            _ => "checkpoint skipped: an earlier one ran out of buffer pool and a retry would \
-                 grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_BYTES and restart"
-                .to_string(),
+            _ => format!(
+                "checkpoint skipped: an earlier one ran out of buffer pool and a retry would \
+                 grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_BYTES and restart.{}",
+                self.unflushed_note()
+            ),
         }
     }
 
@@ -286,7 +290,7 @@ pub(super) fn stop_checkpoints_after_failure(
         return;
     };
     let post_commit = is_post_commit_checkpoint_failure(&text);
-    if !explicit && post_commit && kind == LatchingFailure::Storage {
+    if !explicit && post_commit {
         latch
             .unflushed_forced_commit
             .store(true, std::sync::atomic::Ordering::Release);
@@ -330,7 +334,8 @@ fn warn_latched(latch: &CheckpointLatch, kind: LatchingFailure, text: &str) {
              writes still reach the write-ahead log, which is why storage status now reports \
              checkpoints_stopped and counts skipped checkpoints in checkpoint_skips. Raise \
              NEUROSTRATA_BUFFER_POOL_BYTES (or store.buffer_pool_bytes; 0 lets the engine size it) \
-             and restart to checkpoint them. See docs/features-api/ops/checkpoint-latch.md."
+             and restart to checkpoint them. See docs/features-api/ops/checkpoint-latch.md.{}",
+            latch.unflushed_note()
         )),
         LatchingFailure::Storage => crate::util::stderr_line(format_args!(
             "WARNING: a checkpoint failed with a storage error: {text}. Each failed attempt grows \
