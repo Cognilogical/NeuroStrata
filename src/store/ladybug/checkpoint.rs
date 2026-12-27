@@ -157,6 +157,17 @@ impl CheckpointLatch {
         let before = self
             .cause
             .fetch_max(code, std::sync::atomic::Ordering::AcqRel);
+        // The probe is armed before the latch is set, so a checkpoint that
+        // sees the latch (a shutdown reading it before admission) also sees
+        // the probe. Engaging runs under the connection lock, so no other
+        // engage races this one.
+        let already = self.stopped.load(std::sync::atomic::Ordering::Acquire);
+        if !already {
+            self.probe.store(
+                !explicit && kind == LatchingFailure::PoolFull,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         if self.stopped.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return if code > before {
                 Engaged::Promoted
@@ -164,10 +175,6 @@ impl CheckpointLatch {
                 Engaged::Unchanged
             };
         }
-        self.probe.store(
-            !explicit && kind == LatchingFailure::PoolFull,
-            std::sync::atomic::Ordering::Release,
-        );
         crate::storage::snapshot::record_checkpoints_stopped(self.store_path(), true);
         Engaged::New
     }
@@ -365,8 +372,9 @@ fn warn_latched(latch: &CheckpointLatch, kind: LatchingFailure, text: &str) {
         LatchingFailure::Storage => crate::util::stderr_line(format_args!(
             "WARNING: a checkpoint failed with a storage error: {text}. Each failed attempt grows \
              ladybug.db and its shadow file, so checkpoints are off until one succeeds or the \
-             process restarts; writes still reach the write-ahead log, and storage status reports \
-             checkpoints_stopped. Do not delete the WAL. Free disk space if the disk is full, then \
+             process restarts; writes still reach the write-ahead log unless the engine now refuses \
+             them (then only a restart helps), and storage status reports checkpoints_stopped. Do \
+             not delete the WAL. Free disk space if the disk is full, then \
              restart. See docs/features-api/ops/checkpoint-latch.md.{}",
             latch.unflushed_note()
         )),
