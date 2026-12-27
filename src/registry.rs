@@ -1144,12 +1144,13 @@ pub async fn write_doctor_state(
 /// keys and other row fields kept), under the row lock with a fresh read.
 /// Returns the doctor_state as it was before, `Ok(None)` when there is no row
 /// (left missing), or `Err` naming a failed read or write, so a caller can
-/// report that the state was not recorded.
+/// report that the state was not recorded. A failed write still carries the
+/// state the read found, so a caller compares against what was there.
 pub async fn merge_doctor_state_fields(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     fields: serde_json::Map<String, Value>,
-) -> Result<Option<Value>, String> {
+) -> Result<Option<Value>, DoctorStateMergeError> {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
     let (registry_id, vector, mut payload) =
         match find_stored_registry_row(store.as_ref(), namespace).await {
@@ -1157,7 +1158,10 @@ pub async fn merge_doctor_state_fields(
             Ok(None) => return Ok(None),
             Err(e) => {
                 tracing::warn!("registry row read failed for '{namespace}': {e}");
-                return Err(format!("the registry row could not be read: {e}"));
+                return Err(DoctorStateMergeError {
+                    previous: None,
+                    error: format!("the registry row could not be read: {e}"),
+                });
             }
         };
     let previous = payload
@@ -1175,9 +1179,22 @@ pub async fn merge_doctor_state_fields(
     }
     if let Err(e) = store.upsert(namespace, &registry_id, vector, payload).await {
         tracing::warn!("failed to persist doctor_state into {namespace}::{registry_id}: {e}");
-        return Err(format!("the registry row could not be written: {e}"));
+        return Err(DoctorStateMergeError {
+            previous: Some(previous),
+            error: format!("the registry row could not be written: {e}"),
+        });
     }
     Ok(Some(previous))
+}
+
+/// Why [`merge_doctor_state_fields`] did not record the fields.
+#[derive(Debug, PartialEq)]
+pub struct DoctorStateMergeError {
+    /// The doctor_state the read found (`Value::Null` when the row had
+    /// none); `None` when the row could not be read.
+    pub previous: Option<Value>,
+    /// The failed read or write.
+    pub error: String,
 }
 
 /// The `project_root` cached on the namespace's active registry row by

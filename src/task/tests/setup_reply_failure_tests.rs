@@ -100,6 +100,35 @@ fn task_setup_reports_a_failed_registry_write_of_setup_state() {
     );
 }
 
+/// A failed registry write still compares against the state the read found:
+/// wires an earlier setup recorded are not listed as new again.
+#[test]
+fn task_setup_failed_state_write_keeps_the_earlier_lifecycle_baseline() {
+    let failed = setup_reply(
+        |inner| async move {
+            crate::registry::cache_project_root(&inner, Some(&emb()), "webproj", "/example/old")
+                .await;
+            let (_, _, seeded) = record_setup_doctor_state(&inner, "webproj").await;
+            assert_eq!(seeded, json!({ "recorded": true }));
+            Arc::new(FaultStore {
+                fail_doctor_state_upsert: true,
+                ..FaultStore::new(inner)
+            }) as Arc<dyn VectorStore>
+        },
+        emb(),
+    );
+    assert_eq!(failed["setup_state"]["recorded"], json!(false), "{failed}");
+    assert_eq!(
+        failed["lifecycle_delta"],
+        json!({
+            "new_automatic_wires": [],
+            "new_reminder_wires": [],
+            "new_fires_on_triggers": [],
+        }),
+        "{failed}"
+    );
+}
+
 #[test]
 fn task_setup_marks_a_suggestion_whose_embedding_failed() {
     let ok = setup_reply(|store| async move { store }, emb());

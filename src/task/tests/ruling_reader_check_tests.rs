@@ -476,6 +476,61 @@ fn task_setup_keeps_first_round_rows_when_a_wider_round_fails() {
     assert!(error.contains("injected search failure"), "{bob}");
 }
 
+/// A full page of unreadable rows at the search bound is not a clean empty
+/// comparison: a readable overlapping rule past the bound was never read, so
+/// the suggestion says the comparison is incomplete and why.
+#[test]
+fn task_setup_marks_a_search_that_hit_its_bound_unchecked() {
+    let _env_guard = crate::daemon::project_root_env_test_lock_blocking();
+    let root = suggested_rule_root();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let bob = runtime.block_on(async {
+        let store = store_with_namespace("webproj").await;
+        let q = StubEmbedder.embed(JS_SUGGESTED_RULE).await.unwrap();
+        // Exactly the bound's worth of exact matches bob may not read.
+        for i in 0..768 {
+            store
+                .upsert(
+                    "webproj",
+                    &format!("restricted-{i:03}"),
+                    q.clone(),
+                    setup_rule_payload(
+                        JS_SUGGESTED_RULE,
+                        json!({ "pinned": true, "visible_to": ["alice"] }),
+                    ),
+                )
+                .await
+                .expect("seed restricted rule");
+        }
+        store
+            .upsert(
+                "webproj",
+                "readable-past-bound",
+                vec![q[0] + 500.0, q[1], q[2], q[3]],
+                setup_rule_payload("Readable project rule past the bound.", json!({})),
+            )
+            .await
+            .expect("seed readable rule");
+        setup_reply_for_reader(&store, &root, "bob").await
+    });
+    std::fs::remove_dir_all(&root).ok();
+
+    let (similar, _) = suggested_rule_page(&bob);
+    assert_eq!(similar, Vec::<Value>::new(), "{bob}");
+    let suggestion = bob["suggested_rules"]
+        .as_array()
+        .expect("suggested rules")
+        .iter()
+        .find(|r| r["content"].as_str() == Some(JS_SUGGESTED_RULE))
+        .expect("the suggestion");
+    assert_eq!(suggestion["similarity_checked"], json!(false), "{bob}");
+    let error = suggestion["similarity_error"].as_str().unwrap_or_default();
+    assert!(error.contains("hit its bound"), "{bob}");
+}
+
 /// Visibility can be restricted while the update runs, so the re-read judges
 /// the row it just read, not the version the search saw: a row restricted
 /// after the search is not named for the non-reader, and the listed reader

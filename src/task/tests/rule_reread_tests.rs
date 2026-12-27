@@ -563,6 +563,189 @@ fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
     });
 }
 
+/// The closing notice must be the one the writer renders for the rules left
+/// out: a file that leaves a rule out with no notice, or ends in a notice
+/// with the wrong form, count or ids, or a notice when none is left out,
+/// does not say which rules it holds. The rendered forms are accepted.
+#[test]
+fn a_malformed_closing_notice_does_not_say_which_rules() {
+    with_store(|base, root| async move {
+        put_rule(&base, "global", "g-a", "rule a", json!({})).await;
+        put_rule(&base, "global", "g-b", "rule b", json!({})).await;
+        let collected = collect(&base).await;
+        refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
+        let written = stored_session(root.path());
+        let line_a = written["golden_rules"][0].clone();
+        let line_b = written["golden_rules"][1].clone();
+        let entry =
+            |id: &str, line: Value| json!({ "namespace": "global", "id": id, "line": line });
+        let b_named = json!([entry("g-a", json!(0)), entry("g-b", Value::Null)]);
+        let both_shown = json!([entry("g-a", json!(0)), entry("g-b", json!(1))]);
+        let says = |lines: Value, sources: &Value| {
+            let mut file = written.clone();
+            file["golden_rules"] = lines;
+            file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = sources.clone();
+            rule_reread::says_which_rules(file.as_object().unwrap())
+        };
+        let mut accepted: Vec<String> = Vec::new();
+        for (lines, sources) in [
+            (json!([line_a]), &b_named),
+            (json!([line_a, "(+ anything"]), &b_named),
+            (json!([line_a, "(+1 more Golden Rules)"]), &b_named),
+            (
+                json!([
+                    line_a,
+                    "(+2 more Golden Rules: call neurostrata_get_snapshot)"
+                ]),
+                &b_named,
+            ),
+            (
+                json!([
+                    line_a,
+                    "(+1 more Golden Rules: ids g-x; call neurostrata_get_snapshot)"
+                ]),
+                &b_named,
+            ),
+            (
+                json!([
+                    line_a,
+                    "(+1 more Golden Rules: ids g-b, ...; call neurostrata_get_snapshot)"
+                ]),
+                &b_named,
+            ),
+            (
+                json!([
+                    line_a,
+                    line_b,
+                    "(+1 more Golden Rules: call neurostrata_get_snapshot)"
+                ]),
+                &both_shown,
+            ),
+        ] {
+            if says(lines.clone(), sources) {
+                accepted.push(lines.to_string());
+            }
+        }
+        assert!(accepted.is_empty(), "accepted: {accepted:#?}");
+        for notice in [
+            "(+1 more Golden Rules: call neurostrata_get_snapshot)",
+            "(+1 more Golden Rules: ids g-b; call neurostrata_get_snapshot)",
+        ] {
+            assert!(says(json!([line_a, notice]), &b_named), "{notice}");
+        }
+        let three = json!([
+            entry("g-a", Value::Null),
+            entry("g-b", Value::Null),
+            entry("g-c", Value::Null),
+        ]);
+        assert!(says(
+            json!(["(+3 more Golden Rules: ids g-a, ...; call neurostrata_get_snapshot)"]),
+            &three
+        ));
+        assert!(!says(
+            json!(["(+3 more Golden Rules: ids g-b, ...; call neurostrata_get_snapshot)"]),
+            &three
+        ));
+    });
+}
+
+/// Kept rule lines that filled the budget with no handoff note still fit
+/// beside a longer one: whole lines move from the end into the count-only
+/// notice, never cut, and the file still says which rules it holds.
+#[test]
+fn kept_rule_lines_make_room_for_a_longer_handoff_note() {
+    with_store(|base, root| async move {
+        let long = "x".repeat(300);
+        for i in 0..12 {
+            put_rule(
+                &base,
+                "global",
+                &format!("g-{i:02}"),
+                &format!("{i:02} {long}"),
+                json!({}),
+            )
+            .await;
+        }
+        let collected = collect(&base).await;
+        refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
+        let before = stored_session(root.path());
+        let lines_before = before["golden_rules"].as_array().unwrap().clone();
+        assert_eq!(lines_before.len(), 12, "every rule fits alone: {before}");
+        let used: usize = lines_before
+            .iter()
+            .map(|l| l.as_str().unwrap().len() + 1)
+            .sum();
+        assert!(
+            used + 500 > crate::task::SESSION_START_SECTION_MAX_BYTES,
+            "the rules fill the budget: {used}"
+        );
+
+        let id = create_task(&base, NS, "the work", 2).await;
+        let (sid, agent) = ("ses-handoff", "agent-handoff");
+        handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "assignee": agent,
+                "session_id": sid, "worktree": root.path().to_string_lossy()
+            }),
+            base.clone(),
+        )
+        .await;
+        // The refresh re-reads the claimed row, so the note is stored on it.
+        let (vector, mut payload) = base.get(NS, &id).await.unwrap().unwrap();
+        let note = format!("handoff: {}", "n".repeat(900));
+        payload.metadata["task"]["history"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "from": "in_progress", "to": "in_progress", "note": note }));
+        base.upsert(NS, &id, vector, payload.clone()).await.unwrap();
+        let faulty = failing_get_in(&base, "global");
+        refresh_active_session_file(
+            &faulty,
+            root.path(),
+            NS,
+            &collected,
+            Some((&id, &payload)),
+            None,
+        )
+        .await;
+
+        let after = stored_session(root.path());
+        let handoff = after["handoff_note"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the handoff note: {after}"));
+        assert!(handoff.starts_with("handoff: nnn"), "{after}");
+        let lines = after["golden_rules"].as_array().unwrap();
+        let total = handoff.len()
+            + 1
+            + lines
+                .iter()
+                .map(|l| l.as_str().unwrap().len() + 1)
+                .sum::<usize>();
+        assert!(
+            total <= crate::task::SESSION_START_SECTION_MAX_BYTES,
+            "{total}: {after}"
+        );
+        let moved = after[rule_reread::GOLDEN_RULE_SOURCES_KEY]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["line"].is_null())
+            .count();
+        assert!(moved >= 1, "{after}");
+        assert_eq!(lines.len(), 12 - moved + 1, "{after}");
+        assert_eq!(lines[..12 - moved], lines_before[..12 - moved], "{after}");
+        assert_eq!(
+            lines.last().unwrap(),
+            &json!(format!(
+                "(+{moved} more Golden Rules: call neurostrata_get_snapshot)"
+            )),
+            "{after}"
+        );
+        assert_sources_match(&after);
+        assert!(rule_reread::says_which_rules(after.as_object().unwrap()));
+    });
+}
+
 /// A file whose list ends in the notice keeps its named lines and the notice
 /// as written on a failed `global` read. A working project read that drops a
 /// rule only named in the notice turns it into the count-only form for the

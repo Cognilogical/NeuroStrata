@@ -8,8 +8,8 @@
 //! no longer public Golden Rules. Nothing collected is added and no line is
 //! rewritten, so a rule nothing has checked never reaches the file.
 
-use super::golden_rules_short_notice;
 use super::{golden_rule_candidates_public, golden_rule_line, golden_rules_among_public};
+use super::{golden_rules_ids_notice, golden_rules_short_notice};
 use crate::traits::{SearchResult, VectorStore};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -161,12 +161,64 @@ impl WrittenRules {
     }
 }
 
+/// Fit kept rule fields beside a handoff note into `room` bytes (each line
+/// charged its newline): whole rule lines move from the end into the
+/// count-only notice, their sources set to `line: null`, until the total
+/// fits. A line is never cut (rule daae1465), and lines that fit stay as
+/// written.
+pub(super) fn fit_kept_lines(lines: &mut Vec<Value>, sources: &mut [Value], room: usize) {
+    let size = |lines: &[Value]| -> usize {
+        lines
+            .iter()
+            .map(|line| line.as_str().map_or(0, str::len) + 1)
+            .sum()
+    };
+    if size(lines) <= room {
+        return;
+    }
+    let mut rule_lines = sources.iter().filter(|s| !s["line"].is_null()).count();
+    loop {
+        let named = sources.iter().filter(|s| s["line"].is_null()).count();
+        let notice = (named > 0).then(|| golden_rules_short_notice(named));
+        let total = size(&lines[..rule_lines]) + notice.as_ref().map_or(0, |n| n.len() + 1);
+        if total <= room || rule_lines == 0 {
+            lines.truncate(rule_lines);
+            lines.extend(notice.map(Value::from));
+            return;
+        }
+        rule_lines -= 1;
+        for source in sources.iter_mut() {
+            if source["line"].as_u64() == Some(rule_lines as u64) {
+                source["line"] = Value::Null;
+            }
+        }
+    }
+}
+
+/// Whether `line` is the closing notice exactly as rendered for the rules
+/// `named` left out, in order: the count-only form, or the count with the
+/// first ids, ", ..." marking any not listed.
+fn is_rendered_notice(line: &str, named: &[&str]) -> bool {
+    let n = named.len();
+    if n == 0 {
+        return false;
+    }
+    if line == golden_rules_short_notice(n) {
+        return true;
+    }
+    (1..=n).any(|k| {
+        let more = if k < n { ", ..." } else { "" };
+        line == golden_rules_ids_notice(n, &format!("{}{more}", named[..k].join(", ")))
+    })
+}
+
 /// The rules a session file says its `golden_rules` list holds. `None` when
 /// it does not say: the key or the list is missing or malformed; an entry has
 /// a blank namespace or id, names a rule twice, or claims a line that does
-/// not exist, another entry's line, or a line that is not its rule's; or a
-/// line no entry claims is anything but a closing notice that names at
-/// least one left-out rule.
+/// not exist, another entry's line, or a line that is not its rule's; or the
+/// lines no entry claims are not exactly a closing notice, rendered for the
+/// count and ids of the rules left out, when a rule is left out, and none
+/// when no rule is.
 fn written_rules(file: &Map<String, Value>) -> Option<WrittenRules> {
     let lines: Vec<String> = file
         .get("golden_rules")?
@@ -215,13 +267,14 @@ fn written_rules(file: &Map<String, Value>) -> Option<WrittenRules> {
         }
     }
     let unclaimed: Vec<usize> = (0..lines.len()).filter(|&i| !claimed[i]).collect();
+    let named: Vec<&str> = sources
+        .iter()
+        .filter(|s| s.line.is_none())
+        .map(|s| s.id.as_str())
+        .collect();
     let notice = match unclaimed.as_slice() {
-        [] => None,
-        [last]
-            if *last + 1 == lines.len()
-                && lines[*last].starts_with("(+")
-                && sources.iter().any(|s| s.line.is_none()) =>
-        {
+        [] if named.is_empty() => None,
+        [last] if *last + 1 == lines.len() && is_rendered_notice(&lines[*last], &named) => {
             Some(*last)
         }
         _ => return None,

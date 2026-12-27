@@ -826,9 +826,7 @@ fn golden_rules_dropped_notice(dropped_ids: &[String], max_bytes: usize) -> Stri
         return String::new();
     }
     let short = golden_rules_short_notice(dropped);
-    let with_ids = |ids: &str| {
-        format!("(+{dropped} more Golden Rules: ids {ids}; call neurostrata_get_snapshot)")
-    };
+    let with_ids = |ids: &str| golden_rules_ids_notice(dropped, ids);
     // The whole list first: a list that fits exactly is never shortened just
     // because a shorter prefix plus ", ..." would be longer than it.
     let full = with_ids(&dropped_ids.join(", "));
@@ -863,14 +861,16 @@ fn golden_rules_short_notice(dropped: usize) -> String {
     format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
 }
 
+/// The notice for `dropped` rules left out, listing `ids` (all of them, or a
+/// prefix ending in ", ...").
+fn golden_rules_ids_notice(dropped: usize, ids: &str) -> String {
+    format!("(+{dropped} more Golden Rules: ids {ids}; call neurostrata_get_snapshot)")
+}
+
 /// The notice naming every id left out: the room session-start packing sets
 /// aside once a rule is left out.
 fn golden_rules_full_notice(dropped_ids: &[String]) -> String {
-    format!(
-        "(+{} more Golden Rules: ids {}; call neurostrata_get_snapshot)",
-        dropped_ids.len(),
-        dropped_ids.join(", ")
-    )
+    golden_rules_ids_notice(dropped_ids.len(), &dropped_ids.join(", "))
 }
 
 /// One whole Golden Rule as the session file's `golden_rules` list shows it.
@@ -4031,6 +4031,7 @@ fn persist_session_file_classified(
         RuleFields::Kept { .. } | RuleFields::AsTheFileHas => Vec::new(),
     };
     let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), &plain_rules);
+    let handoff_bytes = handoff_note.as_ref().map_or(0, |note| note.len() + 1);
     match handoff_note {
         Some(note) => {
             active.insert("handoff_note".to_string(), json!(note));
@@ -4047,7 +4048,17 @@ fn persist_session_file_classified(
             );
             active.insert("golden_rules".to_string(), json!(golden_strings));
         }
-        RuleFields::Kept { lines, sources } => {
+        RuleFields::Kept {
+            mut lines,
+            mut sources,
+        } => {
+            // Kept lines were sized beside the old handoff note; beside this
+            // one, whole rules move into the count-only notice until it fits.
+            rule_reread::fit_kept_lines(
+                &mut lines,
+                &mut sources,
+                SESSION_START_SECTION_MAX_BYTES.saturating_sub(handoff_bytes),
+            );
             active.insert("golden_rules".to_string(), Value::Array(lines));
             active.insert(
                 rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(),
@@ -14413,7 +14424,8 @@ fn setup_plugins(
 /// doctor_state (a locked merge, so a concurrent root or domain write is
 /// kept) and returns the ones recorded before, plus the reply's
 /// `setup_state`: `{"recorded": true}`, or `{"recorded": false, "error"}`
-/// when there is no registry row or it could not be read or written.
+/// when there is no registry row or it could not be read or written. A failed
+/// write still returns what the read found; nothing only for a failed read.
 async fn record_setup_doctor_state(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -14437,7 +14449,12 @@ async fn record_setup_doctor_state(
                     "error": format!("namespace '{namespace}' has no registry row"),
                 }),
             ),
-            Err(e) => (Value::Null, json!({ "recorded": false, "error": e })),
+            // A failed write still compares against the state the read
+            // found, so the delta does not list every wire as new.
+            Err(e) => (
+                e.previous.unwrap_or(Value::Null),
+                json!({ "recorded": false, "error": e.error }),
+            ),
         };
     let strings = |key: &str| -> Vec<String> {
         previous
@@ -16468,6 +16485,17 @@ pub async fn handle_task_setup(
                         if similar.len() >= TASK_SETUP_SIMILAR_LIMIT {
                             break;
                         }
+                    }
+                    // A full page at the bound may hide readable rows past
+                    // it, so a short list there is not a clean comparison.
+                    if similar.len() < TASK_SETUP_SIMILAR_LIMIT
+                        && fetch >= max_fetch
+                        && hit_count >= fetch
+                    {
+                        similarity_error = Some(format!(
+                            "the similarity search hit its bound of {max_fetch} rows with fewer than {TASK_SETUP_SIMILAR_LIMIT} readable; rows past it were not compared"
+                        ));
+                        break;
                     }
                     if similar.len() >= TASK_SETUP_SIMILAR_LIMIT
                         || fetch >= max_fetch
