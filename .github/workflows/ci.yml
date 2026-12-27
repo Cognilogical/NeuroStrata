@@ -23,11 +23,6 @@ jobs:
   build:
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    env:
-      # LBUG_VERSION pins the engine archive the lbug build script
-      # downloads; keep it equal to the lbug crate version in Cargo.toml
-      # and move it whenever that version changes.
-      LBUG_VERSION: '0.24.1'
     strategy:
       fail-fast: false
       matrix:
@@ -206,11 +201,6 @@ jobs:
   test-shards:
     name: test (ubuntu, shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    env:
-      # LBUG_VERSION pins the engine archive the lbug build script
-      # downloads; keep it equal to the lbug crate version in Cargo.toml
-      # and move it whenever that version changes.
-      LBUG_VERSION: '0.24.1'
     strategy:
       matrix:
         shard: [1, 2, 3, 4]
@@ -328,11 +318,6 @@ jobs:
   formal:
     name: formal (ubuntu)
     runs-on: ubuntu-latest
-    env:
-      # LBUG_VERSION pins the engine archive the lbug build script
-      # downloads; keep it equal to the lbug crate version in Cargo.toml
-      # and move it whenever that version changes.
-      LBUG_VERSION: '0.24.1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -435,11 +420,6 @@ jobs:
   capability-ledger:
     name: capability-ledger
     runs-on: ubuntu-latest
-    env:
-      # LBUG_VERSION pins the engine archive the lbug build script
-      # downloads; keep it equal to the lbug crate version in Cargo.toml
-      # and move it whenever that version changes.
-      LBUG_VERSION: '0.24.1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -500,11 +480,6 @@ jobs:
   staged-production:
     name: staged-production
     runs-on: ubuntu-latest
-    env:
-      # LBUG_VERSION pins the engine archive the lbug build script
-      # downloads; keep it equal to the lbug crate version in Cargo.toml
-      # and move it whenever that version changes.
-      LBUG_VERSION: '0.24.1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -564,11 +539,6 @@ jobs:
   remediation-evals:
     name: remediation-evals
     runs-on: ubuntu-latest
-    env:
-      # LBUG_VERSION pins the engine archive the lbug build script
-      # downloads; keep it equal to the lbug crate version in Cargo.toml
-      # and move it whenever that version changes.
-      LBUG_VERSION: '0.24.1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -627,8 +597,6 @@ jobs:
   test-report:
     name: test (${{ matrix.os }}, report-only)
     runs-on: ${{ matrix.os }}
-    env:
-      LBUG_VERSION: '0.24.1'
     strategy:
       fail-fast: false
       matrix:
