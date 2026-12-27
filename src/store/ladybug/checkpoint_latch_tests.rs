@@ -906,7 +906,8 @@ const STDERR_CHILD: &str = "NEUROSTRATA_TEST_STDERR_CHILD";
 /// The child half: with stderr on a full device, latch a store on a storage
 /// error and close it dirty (the latch warning and the close warning go to
 /// stderr), then open it again, which finds the WAL left behind and prints the
-/// unclean-shutdown and WAL-recovery lines. As the control, `eprintln!` in the
+/// unclean-shutdown and WAL-recovery lines; the daemon's periodic and final
+/// checkpoint warnings follow. As the control, `eprintln!` in the
 /// same place panics. Does nothing unless the parent set [`STDERR_CHILD`].
 #[tokio::test]
 async fn stderr_child_latches_a_store() {
@@ -934,6 +935,17 @@ async fn stderr_child_latches_a_store() {
     assert!(wal_len(&path) > 0, "the latched close left the WAL");
     let reopened = LadybugStore::for_testing(&path, 4).expect("the WAL replays");
     drop(reopened);
+    // The daemon's checkpoint warnings write to the same stderr.
+    {
+        use crate::daemon::checkpoint_notes::{final_stopped, PeriodicNotes};
+        use std::time::Duration;
+        let err = anyhow::anyhow!(DISK_FULL);
+        let reason = "checkpoint skipped: test reason";
+        let backoff: fn(u32) -> Duration = |_| Duration::from_secs(1);
+        PeriodicNotes::default().failed(&err, Some(reason), Duration::from_secs(60), backoff);
+        PeriodicNotes::default().failed(&err, None, Duration::from_secs(60), backoff);
+        assert!(final_stopped(&err, Some(reason)).is_some());
+    }
     if mode == "eprintln" {
         eprintln!("this write fails, and eprintln! panics");
     }
@@ -973,6 +985,9 @@ fn latch_warnings_survive_a_full_disk_behind_stderr() {
         "a checkpoint failed with a storage error",
         "closing with checkpoints stopped",
         "the last shutdown was not clean",
+        "checkpoint failed and checkpoints are stopped",
+        "Retrying",
+        "final checkpoint failed and checkpoints are stopped",
     ] {
         assert!(
             printed.contains(line),

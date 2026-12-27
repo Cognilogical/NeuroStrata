@@ -359,7 +359,7 @@ async fn store_caller_middleware(
     crate::store::ladybug::with_store_caller(tag, None, next.run(req)).await
 }
 
-mod checkpoint_notes;
+pub(crate) mod checkpoint_notes;
 
 #[cfg(test)]
 mod store_caller_middleware_tests {
@@ -1740,8 +1740,13 @@ pub(crate) async fn start_daemon_on(
                     wait = CHECKPOINT_INTERVAL;
                 }
                 Err(e) => {
-                    let stopped = checkpoint_skip_reason(periodic_store.as_ref()).is_some();
-                    wait = notes.failed(&e, stopped, CHECKPOINT_INTERVAL, checkpoint_backoff);
+                    let reason = checkpoint_skip_reason(periodic_store.as_ref());
+                    wait = notes.failed(
+                        &e,
+                        reason.as_deref(),
+                        CHECKPOINT_INTERVAL,
+                        checkpoint_backoff,
+                    );
                 }
             }
         }

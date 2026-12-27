@@ -8,14 +8,14 @@ use std::time::Duration;
 /// The periodic loop's running count of failures, and whether it has noted
 /// that checkpoints are skipped.
 #[derive(Default)]
-pub(super) struct PeriodicNotes {
+pub(crate) struct PeriodicNotes {
     failures: u32,
     skip_noted: bool,
 }
 
 impl PeriodicNotes {
     /// A checkpoint succeeded: say so if earlier ones failed, and start over.
-    pub(super) fn succeeded(&mut self) {
+    pub(crate) fn succeeded(&mut self) {
         if self.failures > 0 {
             stderr_line(format_args!(
                 "Checkpoint succeeded after {} failed attempts; those writes are on disk now.",
@@ -27,14 +27,15 @@ impl PeriodicNotes {
     }
 
     /// A checkpoint returned an error: note it and return how long to wait.
-    /// `stopped` says whether the next checkpoint will be skipped.
+    /// `skip_reason` is the message the next checkpoint's skip would give,
+    /// when it will be skipped.
     ///
     /// A latch skip is not a failure: nothing was attempted, and the latch
     /// printed its warning. It is noted once and keeps the normal interval.
-    pub(super) fn failed(
+    pub(crate) fn failed(
         &mut self,
         e: &anyhow::Error,
-        stopped: bool,
+        skip_reason: Option<&str>,
         interval: Duration,
         backoff: fn(u32) -> Duration,
     ) -> Duration {
@@ -52,7 +53,7 @@ impl PeriodicNotes {
         // quiet moment for a while, and a warning per attempt would bury the
         // log without adding anything.
         if self.failures == 1 {
-            stderr_line(format_args!("{}", first_failure_line(e, stopped)));
+            stderr_line(format_args!("{}", first_failure_line(e, skip_reason)));
         } else if self.failures.is_multiple_of(10) {
             stderr_line(format_args!(
                 "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {e}",
@@ -64,12 +65,11 @@ impl PeriodicNotes {
 }
 
 /// The warning for the first failure in a row. When the next checkpoint will
-/// be skipped, it must not promise a retry.
-fn first_failure_line(e: &anyhow::Error, stopped: bool) -> String {
-    if stopped {
-        format!(
-            "WARNING: checkpoint failed, so recent writes stay in the log, and checkpoints are stopped (see the warning above): {e}"
-        )
+/// be skipped, it must not promise a retry, and it passes on the skip's own
+/// message: the recovery, and any changes a restart may lose.
+fn first_failure_line(e: &anyhow::Error, skip_reason: Option<&str>) -> String {
+    if let Some(reason) = skip_reason {
+        format!("WARNING: checkpoint failed and checkpoints are stopped: {e}. {reason}")
     } else {
         format!(
             "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {e}"
@@ -81,7 +81,7 @@ fn first_failure_line(e: &anyhow::Error, stopped: bool) -> String {
 /// only be skipped, so the error to return now. `reason` is the message the
 /// skip would give (the recovery, and any changes a restart may lose), and it
 /// is passed on whole. `None` when a retry can run.
-pub(super) fn final_stopped(e: &anyhow::Error, reason: Option<&str>) -> Option<anyhow::Error> {
+pub(crate) fn final_stopped(e: &anyhow::Error, reason: Option<&str>) -> Option<anyhow::Error> {
     let reason = reason?;
     stderr_line(format_args!(
         "ERROR: final checkpoint failed and checkpoints are stopped, so it is not retried: {e}. {reason}"
@@ -94,7 +94,7 @@ pub(super) fn final_stopped(e: &anyhow::Error, reason: Option<&str>) -> Option<a
 /// The final checkpoint was skipped because checkpoints are latched off:
 /// every retry would be skipped the same way, so the error to return now.
 /// `None` for any other error, which is retried.
-pub(super) fn final_skip(e: &anyhow::Error) -> Option<anyhow::Error> {
+pub(crate) fn final_skip(e: &anyhow::Error) -> Option<anyhow::Error> {
     if !is_checkpoint_skip(e) {
         return None;
     }
@@ -128,13 +128,13 @@ mod tests {
     fn a_skip_is_not_a_failure() {
         let mut notes = PeriodicNotes::default();
         for _ in 0..25 {
-            assert_eq!(notes.failed(&skip(), false, INTERVAL, backoff), INTERVAL);
+            assert_eq!(notes.failed(&skip(), None, INTERVAL, backoff), INTERVAL);
         }
         assert_eq!(notes.failures, 0);
         assert!(notes.skip_noted);
 
         let busy = anyhow::anyhow!("the database is busy");
-        assert_eq!(notes.failed(&busy, false, INTERVAL, backoff), backoff(1));
+        assert_eq!(notes.failed(&busy, None, INTERVAL, backoff), backoff(1));
         assert_eq!(notes.failures, 1);
 
         notes.succeeded();
@@ -147,15 +147,21 @@ mod tests {
     #[test]
     fn a_failure_that_stops_checkpoints_does_not_promise_a_retry() {
         let io = anyhow::anyhow!("IO exception: No space left on device");
-        let stopped = first_failure_line(&io, true);
+        let reason = "checkpoint skipped: free disk space and restart. A restart may lose them.";
+        let stopped = first_failure_line(&io, Some(reason));
         assert!(!stopped.contains("Retrying"), "{stopped}");
         assert!(stopped.contains("checkpoints are stopped"), "{stopped}");
+        assert!(
+            stopped.contains(reason),
+            "the skip's message is passed on: {stopped}"
+        );
+        assert!(!stopped.contains("stay in the log"), "{stopped}");
         // A probe that timed out: no latching text, but the latch stays set.
         let timeout = anyhow::anyhow!("timeout waiting for active transactions");
-        assert!(!first_failure_line(&timeout, true).contains("Retrying"));
+        assert!(!first_failure_line(&timeout, Some(reason)).contains("Retrying"));
         // Latching text in a wrapped error that never reached the latch.
         let wrapped = io.context("opening a connection");
-        assert!(first_failure_line(&wrapped, false).contains("Retrying"));
+        assert!(first_failure_line(&wrapped, None).contains("Retrying"));
     }
 
     /// At shutdown a failure that stopped checkpoints ends the wait at once.
