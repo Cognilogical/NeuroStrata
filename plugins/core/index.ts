@@ -3595,6 +3595,7 @@ export class NeuroStrataMCPClient {
           .slice(pending.indexOf(e) + 1)
           .some(
             (later) =>
+              owned(later) &&
               later.body.kind !== 'start' &&
               later.body.session_id === e.body.session_id
           )

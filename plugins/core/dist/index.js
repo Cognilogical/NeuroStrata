@@ -2950,7 +2950,8 @@ export class NeuroStrataMCPClient {
             const superseded = e.body.kind === 'start' &&
                 pending
                     .slice(pending.indexOf(e) + 1)
-                    .some((later) => later.body.kind !== 'start' &&
+                    .some((later) => owned(later) &&
+                    later.body.kind !== 'start' &&
                     later.body.session_id === e.body.session_id);
             if (!superseded)
                 rememberStartHandoffs(e.body, result, e.at);
