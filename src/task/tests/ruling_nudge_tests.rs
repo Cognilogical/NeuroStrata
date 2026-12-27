@@ -743,7 +743,7 @@ async fn ruling_nudge_embeds_only_the_ruling_clause() {
     let texts = seen.lock().expect("recording lock").clone();
     assert_eq!(texts.len(), 1);
     assert!(
-        texts[0].chars().count() < RULING_NOTE_MAX_CHARS,
+        texts[0].chars().count() <= RULING_NOTE_MAX_CHARS,
         "{:?}",
         texts[0]
     );

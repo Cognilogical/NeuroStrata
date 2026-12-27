@@ -313,15 +313,66 @@ async fn ruling_nudge_names_the_close_rule_and_drops_the_far_one() {
     assert_eq!(ids, vec!["close-rule"], "{ids:?}");
 }
 
-/// The search runs on the ruling clause, not on the rest of a status note.
+/// The search runs on the ruling sentence, not on the rest of a status note.
 #[test]
 fn ruling_query_is_the_ruling_clause_alone() {
     let note = "HANDOFF 15:52Z. Pool ok, gate 32, main e642c2e0a unchanged. Fork CI green. \
                 The owner said keep the board in one file.";
+    assert_eq!(
+        ruling_query(note),
+        "The owner said keep the board in one file."
+    );
+}
+
+/// The whole sentence is searched, so a subject before the marker stays.
+#[test]
+fn ruling_query_keeps_the_subject_before_the_marker() {
+    let note = "Pool ok. Release notes stay in one file, the owner said.";
+    assert_eq!(
+        ruling_query(note),
+        "Release notes stay in one file, the owner said."
+    );
+}
+
+/// Status sentences after the ruling on the same line are left out.
+#[test]
+fn ruling_query_leaves_out_status_after_the_ruling() {
+    let note = "The owner said keep the board in one file. HANDOFF 15:52Z. Pool ok, gate 32.";
+    assert_eq!(
+        ruling_query(note),
+        "The owner said keep the board in one file."
+    );
+}
+
+/// Every sentence that reads as a ruling is searched, also a second one
+/// with the same marker.
+#[test]
+fn ruling_query_keeps_a_second_ruling_with_the_same_marker() {
+    let note = "Owner said thanks.\nOwner said retain the audit index.";
     let query = ruling_query(note);
-    assert!(query.contains("keep the board in one file"), "{query}");
-    assert!(!query.contains("HANDOFF"), "{query}");
-    assert!(!query.contains("gate 32"), "{query}");
+    assert!(
+        query.contains("Owner said retain the audit index."),
+        "{query}"
+    );
+}
+
+/// Many ruling sentences together stay within the embed input cap.
+#[test]
+fn ruling_query_is_capped() {
+    let note = (0..20)
+        .map(|i| format!("Owner said rule {i} {}", "x".repeat(150)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(ruling_query(&note).chars().count() <= RULING_NOTE_MAX_CHARS);
+}
+
+/// A version or an id inside a sentence does not end it.
+#[test]
+fn note_sentences_do_not_split_inside_versions() {
+    assert_eq!(
+        note_sentences("Owner said use 0.24.1 now. Pool ok"),
+        vec!["Owner said use 0.24.1 now.", "Pool ok"]
+    );
 }
 
 /// A store that cannot measure embedding distance names nothing, even for a

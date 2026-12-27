@@ -292,23 +292,73 @@ fn capped_note(note: &str) -> &str {
     }
 }
 
-/// What the ruling search embeds and matches: the detected ruling clauses
-/// alone, not the whole note. A long status note covers many topics, and
-/// searching all of it named rows that matched those topics, not the ruling
-/// (neurostrata-9s2a). A note with no detected clause falls back to the
-/// capped note.
+/// What the ruling search embeds and matches: each sentence of the note that
+/// reads as a ruling on its own, whole (so "X, the owner said." keeps X), in
+/// note order, capped at [`RULING_NOTE_MAX_CHARS`]. The rest of the note is
+/// left out: a long status note covers many topics, and searching all of it
+/// named rows that matched those topics, not the ruling (neurostrata-9s2a).
+/// A note with no such sentence falls back to the capped note.
 fn ruling_query(note: &str) -> String {
-    let mut clauses: Vec<String> = Vec::new();
-    for sig in crate::task::intent::detect_ruling_signals(note) {
-        if !clauses.contains(&sig.excerpt) {
-            clauses.push(sig.excerpt);
+    let mut query = String::new();
+    for sentence in note_sentences(note) {
+        let Some(sig) = crate::task::intent::detect_ruling_signals(sentence)
+            .into_iter()
+            .next()
+        else {
+            continue;
+        };
+        // A sentence longer than the cap starts at its ruling marker, so
+        // the cap never cuts the ruling off.
+        let sentence = if sentence.chars().count() > RULING_NOTE_MAX_CHARS {
+            sentence.get(sig.start..).unwrap_or(sentence)
+        } else {
+            sentence
+        };
+        if !query.is_empty() {
+            query.push('\n');
+        }
+        query.push_str(sentence);
+    }
+    if query.is_empty() {
+        return capped_ruling_note(note);
+    }
+    match query.char_indices().nth(RULING_NOTE_MAX_CHARS) {
+        Some((idx, _)) => query[..idx].to_string(),
+        None => query,
+    }
+}
+
+/// The note's sentences, trimmed and non-empty: a sentence ends at a line
+/// break, or at `.`, `!`, `?` or `;` followed by whitespace or the end, so an
+/// id such as `e642c2e0a.` mid-line or a version such as `0.24.1` does not
+/// split one.
+fn note_sentences(note: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = note.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let end = match c {
+            '\n' => Some(i),
+            '.' | '!' | '?' | ';' => match chars.peek() {
+                None => Some(i + c.len_utf8()),
+                Some((_, next)) if next.is_whitespace() => Some(i + c.len_utf8()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(end) = end {
+            let sentence = note[start..end].trim();
+            if !sentence.is_empty() {
+                out.push(sentence);
+            }
+            start = end;
         }
     }
-    if clauses.is_empty() {
-        capped_ruling_note(note)
-    } else {
-        clauses.join("\n")
+    let rest = note[start..].trim();
+    if !rest.is_empty() {
+        out.push(rest);
     }
+    out
 }
 
 /// Bounded note for ruling search/embed: keeps the 2000-char cap but ensures a
@@ -424,7 +474,7 @@ async fn ruling_search_round(
     }
 }
 
-/// The cosine distance from the ruling clause to each hit `nameable` accepts,
+/// The cosine distance from the ruling clauses to each listed row,
 /// read from the stored embeddings (the hybrid score is a fused rank, not a
 /// distance). A row with no distance is beyond the floor, so a store that
 /// cannot measure distance names nothing: an unmeasured row is never named
@@ -432,16 +482,10 @@ async fn ruling_search_round(
 async fn ruling_distances(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-    hits: &[SearchResult],
-    nameable: &impl Fn(&SearchResult) -> bool,
+    ids: Vec<String>,
     vector: &[f32],
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<HashMap<String, f32>> {
-    let ids: Vec<String> = hits
-        .iter()
-        .filter(|r| nameable(r))
-        .map(|r| r.id.clone())
-        .collect();
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -553,10 +597,23 @@ async fn rules_a_ruling_may_change(
         let nameable = |r: &SearchResult| {
             ruling_may_name(&r.payload, now) && reader_may_see(principal, &r.payload)
         };
-        let distances = match ruling_distances(
-            store, namespace, &hits, &nameable, &vector, deadline,
-        )
-        .await
+        // The round's closest row by meaning, of any type: the hybrid page
+        // always keeps the closest rows by meaning, so when even this one is
+        // beyond the floor no row of the namespace is within it.
+        let closest = hits
+            .iter()
+            .filter_map(|r| crate::traits::meaning_rank(&r.evidence).map(|rank| (rank, &r.id)))
+            .min()
+            .map(|(_, id)| id.clone());
+        let mut measured: Vec<String> = hits
+            .iter()
+            .filter(|r| nameable(r))
+            .map(|r| r.id.clone())
+            .collect();
+        if let Some(id) = closest.as_ref().filter(|id| !measured.contains(id)) {
+            measured.push(id.clone());
+        }
+        let distances = match ruling_distances(store, namespace, measured, &vector, deadline).await
         {
             Ok(d) => d,
             Err(e) if found.is_empty() => return Err(e),
@@ -614,10 +671,16 @@ async fn rules_a_ruling_may_change(
         // exhaustion -- a backend may cap a page below the requested limit
         // while later rows exist -- so only a round with nothing new (or the
         // widest fetch) ends the loop.
-        // A round whose nameable rows are all beyond the distance floor ends
-        // the search too: a wider page adds rows that rank lower still.
+        // A round whose closest row by meaning is beyond the floor ends the
+        // search too: a wider page only adds rows further away. Without
+        // meaning ranks (no hybrid search), a round whose nameable rows are
+        // all beyond the floor ends it.
+        let nothing_closer = match &closest {
+            Some(id) => !distances.get(id).is_some_and(|&x| x <= RULING_MAX_DISTANCE),
+            None => nameable_in_round > 0 && eligible_in_round == 0,
+        };
         if found.len() >= RULING_RELATED_LIMIT * 4
-            || (nameable_in_round > 0 && eligible_in_round == 0)
+            || nothing_closer
             || hit_count <= previous_hits
             || fetch >= RULING_SEARCH_FETCH_MAX
         {
