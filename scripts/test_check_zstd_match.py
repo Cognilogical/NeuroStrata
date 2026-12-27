@@ -175,11 +175,16 @@ class CheckZstdMatchTests(unittest.TestCase):
                 self.assertIn(pathlib.Path(rel).name, r.stdout)
                 (self.repo / rel).unlink()
 
-    def test_escaped_quotes_do_not_hide_an_override(self):
+    def test_quoting_cannot_hide_an_override(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)
-        self.write(self.repo / ".github/workflows/w.yml", '      - run: echo "a\\"#"; export LBUG_VERSION=0.25.0\n')
-        self.assertEqual(self.run_check().returncode, 1)
+        for text in [
+            '      - run: echo "a\\"#"; export LBUG_VERSION=0.25.0\n',
+            "      - run: echo 'it''s #'; $env:LBUG_VERSION = '0.25.0'\n",
+            '      - run: echo "`"#"; $env:LBUG_VERSION = "0.25.0"\n',
+        ]:
+            self.write(self.repo / ".github/workflows/w.yml", text)
+            self.assertEqual(self.run_check().returncode, 1, text)
 
     def test_a_system_zstd_is_rejected(self):
         self.lbug_versions("1.5.7")
@@ -193,6 +198,20 @@ class CheckZstdMatchTests(unittest.TestCase):
         )
         self.assertEqual(self.run_check().returncode, 1)
 
+    def test_non_vendored_zstd_sys_features(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        def run(features):
+            return subprocess.run(
+                [sys.executable, "-I", str(CHECK), "--root", str(self.repo), "--lbug-dir", str(self.lbug),
+                 "--zstd-sys-dir", str(self.zsys), "--zstd-sys-features", features],
+                capture_output=True, text=True,
+            ).returncode
+        self.assertEqual(run("legacy,zdict_builder"), 0)
+        self.assertEqual(run("legacy,pkg-config"), 1)
+        self.assertEqual(run("rust-backend"), 1)
+        self.assertEqual(run("pkg-config,vendored"), 0, "vendored wins over pkg-config")
+
     def test_a_lowercase_or_duplicate_config_key_fails(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)
@@ -203,14 +222,11 @@ class CheckZstdMatchTests(unittest.TestCase):
             )
             self.assertEqual(self.run_check().returncode, 1, extra)
 
-    def test_a_run_id_named_in_a_comment_passes(self):
+    def test_a_mention_in_a_comment_also_fails(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)
-        self.write(
-            self.repo / ".github/workflows/ci.yml",
-            "jobs:\n  b:\n    steps:\n      - run: cargo build --locked # never set LBUG_PRECOMPILED_RUN_ID: here\n",
-        )
-        self.assertEqual(self.run_check().returncode, 0)
+        self.write(self.repo / ".github/workflows/ci.yml", "      - run: cargo build  # LBUG_VERSION comes from .cargo/config.toml\n")
+        self.assertEqual(self.run_check().returncode, 1)
 
     def test_failure_names_the_full_repin_order(self):
         self.lbug_versions("1.5.7")

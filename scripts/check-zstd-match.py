@@ -73,8 +73,9 @@ OTHER_ARCHIVE = (
     "LBUG_SOURCE_DIR",
     "LBUG_GITHUB_REPOSITORY",
 )
-# .cargo/config.toml is the one place these are set, so outside comments the
-# workflows and build scripts may not name them at all. A mention, not an
+# .cargo/config.toml is the one place these are set, so the workflows and build
+# scripts may not name them at all, comments included: no quoting or comment
+# syntax can then hide one. A mention, not an
 # assignment form, is what counts: env names are case-insensitive on Windows
 # and Cargo, YAML, shell and PowerShell each have several ways to set one.
 # ZSTD_SYS_USE_PKG_CONFIG makes zstd-sys link a system zstd instead of the
@@ -87,24 +88,6 @@ MENTION = re.compile(
 NON_VENDORED_FEATURES = {"pkg-config", "rust-backend"}
 
 
-def code_part(line: str) -> str:
-    """The line without a trailing comment: `#` at the start or after
-    whitespace, outside quotes (YAML, shell and PowerShell agree on that)."""
-    quote = None
-    escaped = False
-    for i, c in enumerate(line):
-        if escaped:
-            escaped = False
-        elif c == "\\" and quote != "'":
-            escaped = True
-        elif quote:
-            if c == quote:
-                quote = None
-        elif c in "'\"":
-            quote = c
-        elif c == "#" and (i == 0 or line[i - 1].isspace()):
-            return line[:i]
-    return line
 
 
 def crate_version(crate_dir: pathlib.Path) -> str | None:
@@ -151,7 +134,7 @@ def mentions(root: pathlib.Path) -> list[str]:
     hits = []
     for f in pinned_files(root):
         for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
-            for name in MENTION.findall(code_part(line)):
+            for name in MENTION.findall(line):
                 hits.append(f"{f.name}:{n} names {name}")
     return hits
 
@@ -191,6 +174,7 @@ def main() -> int:
     ap.add_argument("--root", default=".", type=pathlib.Path)
     ap.add_argument("--lbug-dir", type=pathlib.Path)
     ap.add_argument("--zstd-sys-dir", type=pathlib.Path)
+    ap.add_argument("--zstd-sys-features", help="comma-separated; overrides cargo metadata (for tests)")
     args = ap.parse_args()
 
     if (args.lbug_dir is None) != (args.zstd_sys_dir is None):
@@ -200,7 +184,10 @@ def main() -> int:
         lbug_dir, zstd_sys_dir, features = from_metadata(args.root)
     else:
         lbug_dir, zstd_sys_dir = args.lbug_dir, args.zstd_sys_dir
-    skipped = sorted(features & NON_VENDORED_FEATURES)
+    if args.zstd_sys_features is not None:
+        features = set(filter(None, args.zstd_sys_features.split(",")))
+    # pkg-config only applies without `vendored` (zstd-sys build.rs).
+    skipped = sorted(f for f in features & NON_VENDORED_FEATURES if not (f == "pkg-config" and "vendored" in features))
     if skipped:
         print(f"FAIL: zstd-sys is built with {', '.join(skipped)}, which skips the vendored zstd this check reads")
         return 1
