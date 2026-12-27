@@ -846,6 +846,15 @@ test('long hashes get a placeholder', async () => {
   )
 })
 
+test('a Codex command session number gets a placeholder', async () => {
+  const { normalize } = await import('./harness-pages.mjs')
+  const tag = (n) => `<command_sessions>running ${n}</command_sessions>`
+  assert.equal(
+    normalize(tag(87481), new Map()),
+    normalize(tag(1775), new Map())
+  )
+})
+
 test('real request shapes', () => {
   const dir = path.join(
     path.dirname(fileURLToPath(import.meta.url)),

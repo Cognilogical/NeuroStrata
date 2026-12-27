@@ -307,6 +307,8 @@ const VARYING = [
     () => 'id'
   ],
   [/\b(?:toolu|ses|prt|msg|call|thread)_[A-Za-z0-9]{8,}\b/g, () => 'id'],
+  // Codex lists its running shell sessions by number.
+  [/(?<=<command_sessions>[^<]*)\b\d+\b/g, () => 'session'],
   [
     /\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?/g,
     () => 'time'
