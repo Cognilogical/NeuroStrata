@@ -74,7 +74,7 @@ impl RereadRules {
                 proj_rows,
             ));
         }
-        let Some(written) = existing.and_then(written_rules) else {
+        let Some(written) = existing.and_then(|file| written_rules(file, &self.namespace)) else {
             return RuleFields::AsTheFileHas;
         };
         // The one qualify test, without the duplicate drop: a kept line is
@@ -208,12 +208,14 @@ fn is_rendered_notice(line: &str, named: &[&str]) -> bool {
 
 /// The rules a session file says its `golden_rules` list holds. `None` when
 /// it does not say: the key or the list is missing or malformed; an entry has
-/// a blank namespace or id, names a rule twice, or claims a line that does
+/// a blank namespace or id, names a namespace other than `global` and
+/// `namespace` (no read would ever recheck it), names a rule twice, or claims
+/// a line that does
 /// not exist, another entry's line, or a line that is not its rule's; or the
 /// lines no entry claims are not exactly a closing notice, rendered for the
 /// count and ids of the rules left out, when a rule is left out, and none
 /// when no rule is.
-fn written_rules(file: &Map<String, Value>) -> Option<WrittenRules> {
+fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRules> {
     let lines: Vec<String> = file
         .get("golden_rules")?
         .as_array()?
@@ -237,7 +239,7 @@ fn written_rules(file: &Map<String, Value>) -> Option<WrittenRules> {
                 v => Some(usize::try_from(v.as_u64()?).ok()?),
             };
             Some(WrittenSource {
-                namespace: text("namespace")?,
+                namespace: text("namespace").filter(|ns| ns == "global" || ns == namespace)?,
                 id: text("id")?,
                 line,
             })
@@ -282,8 +284,8 @@ fn written_rules(file: &Map<String, Value>) -> Option<WrittenRules> {
 
 /// Whether a session file says which rules its `golden_rules` list holds.
 #[cfg(test)]
-pub(super) fn says_which_rules(file: &Map<String, Value>) -> bool {
-    written_rules(file).is_some()
+pub(super) fn says_which_rules(file: &Map<String, Value>, namespace: &str) -> bool {
+    written_rules(file, namespace).is_some()
 }
 
 /// The [`GOLDEN_RULE_SOURCES_KEY`] value for `rules`, written as `lines`:

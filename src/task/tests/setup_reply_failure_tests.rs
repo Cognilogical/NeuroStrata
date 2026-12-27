@@ -27,6 +27,8 @@ where
     // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
     // set; sibling tests set it under this lock.
     let _env_guard = crate::daemon::project_root_env_test_lock_blocking();
+    // Setup writes skills and patches agents under HOME: never the real one.
+    let _home = crate::rebac::tests::HomeGuard::empty();
     let root = std::env::temp_dir().join(format!("ns-setup-fail-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
     std::fs::write(root.join("package.json"), "{}").unwrap();
@@ -295,4 +297,77 @@ fn task_setup_state_names_a_failed_registry_read() {
         error.contains("could not be read") && error.contains("injected get failure"),
         "{state}"
     );
+}
+
+/// The store refuses to create a task whose content starts with `prefix`.
+fn failing_task_write(
+    prefix: &'static str,
+) -> impl FnOnce(
+    Arc<dyn VectorStore>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<dyn VectorStore>>>> {
+    move |inner| {
+        Box::pin(async move {
+            Arc::new(FaultStore {
+                fail_upsert_content_prefix: Some(prefix.to_string()),
+                ..FaultStore::new(inner)
+            }) as Arc<dyn VectorStore>
+        })
+    }
+}
+
+/// A failed legacy-hook task goes into `setup_errors`, and setup still
+/// creates the beads task after it.
+#[test]
+fn task_setup_carries_on_when_the_legacy_hook_task_fails() {
+    let failed = setup_reply_in(
+        legacy_hook_and_beads,
+        failing_task_write("Replace the legacy"),
+        emb(),
+    );
+    let errors = failed["setup_errors"].as_array().expect("setup_errors");
+    assert_eq!(errors.len(), 1, "{failed}");
+    assert_eq!(errors[0]["step"], json!("legacy_hook_task"), "{failed}");
+    let created = failed["tasks_created"].as_array().expect("tasks_created");
+    assert_eq!(created.len(), 1, "{failed}");
+    assert!(
+        created[0]["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("Migrate ")),
+        "{failed}"
+    );
+    assert_eq!(
+        failed["setup_state"],
+        json!({ "recorded": true }),
+        "{failed}"
+    );
+}
+
+/// In a project without git, a failed gate-point task goes into
+/// `setup_errors` and the rest of the reply stays.
+#[test]
+fn task_setup_carries_on_when_the_gate_point_task_fails() {
+    let no_git = |root: &std::path::Path| std::fs::remove_dir_all(root.join(".git")).unwrap();
+    let ok = setup_reply_in(no_git, |store| async move { store }, emb());
+    assert!(
+        ok["tasks_created"]
+            .as_array()
+            .expect("tasks_created")
+            .iter()
+            .any(|t| t["title"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Identify and wire"))),
+        "{ok}"
+    );
+
+    let failed = setup_reply_in(no_git, failing_task_write("Identify and wire"), emb());
+    let errors = failed["setup_errors"].as_array().expect("setup_errors");
+    assert_eq!(errors.len(), 1, "{failed}");
+    assert_eq!(errors[0]["step"], json!("gate_point_task"), "{failed}");
+    assert_eq!(
+        failed["setup_state"],
+        json!({ "recorded": true }),
+        "{failed}"
+    );
+    assert!(failed["root_marker"].is_object(), "{failed}");
+    assert!(failed["harness_plugins"].is_object(), "{failed}");
 }

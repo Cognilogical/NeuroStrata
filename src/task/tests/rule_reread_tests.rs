@@ -484,7 +484,8 @@ fn a_failed_reread_keeps_the_text_the_file_holds() {
 /// A session file whose `golden_rule_sources` does not say which rules its
 /// `golden_rules` list holds keeps both fields byte for byte on a failed
 /// read: a line no entry claims, two entries on one line, a rule named
-/// twice, a line out of range or another rule's line, a blank id, an entry
+/// twice, a line out of range or another rule's line, a blank id, a
+/// namespace outside `global` and the project, an entry
 /// with no `line`, or entries in the older text-carrying shape.
 #[test]
 fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
@@ -501,7 +502,10 @@ fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
                 { "namespace": "global", "id": "g-b", "line": 1 },
             ])
         );
-        assert!(rule_reread::says_which_rules(written.as_object().unwrap()));
+        assert!(rule_reread::says_which_rules(
+            written.as_object().unwrap(),
+            NS
+        ));
         let entry =
             |ns: &str, id: &str, line: Value| json!({ "namespace": ns, "id": id, "line": line });
         let faulty = failing_get_in(&base, "global");
@@ -533,6 +537,10 @@ fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
                 entry("global", "g-b", json!(1))
             ]),
             json!([entry("", "g-a", json!(0)), entry("global", "g-b", json!(1))]),
+            json!([
+                entry("OtherProj", "g-a", json!(0)),
+                entry("global", "g-b", json!(1))
+            ]),
             json!([{ "namespace": "global", "id": "g-a" }, entry("global", "g-b", json!(1))]),
             json!([
                 entry("global", "g-a", json!(0)),
@@ -546,7 +554,7 @@ fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
         ] {
             let mut file = written.clone();
             file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = sources.clone();
-            if rule_reread::says_which_rules(file.as_object().unwrap()) {
+            if rule_reread::says_which_rules(file.as_object().unwrap(), NS) {
                 accepted.push(sources.to_string());
             }
             std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
@@ -585,7 +593,7 @@ fn a_malformed_closing_notice_does_not_say_which_rules() {
             let mut file = written.clone();
             file["golden_rules"] = lines;
             file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = sources.clone();
-            rule_reread::says_which_rules(file.as_object().unwrap())
+            rule_reread::says_which_rules(file.as_object().unwrap(), NS)
         };
         let mut accepted: Vec<String> = Vec::new();
         for (lines, sources) in [
@@ -742,7 +750,10 @@ fn kept_rule_lines_make_room_for_a_longer_handoff_note() {
             "{after}"
         );
         assert_sources_match(&after);
-        assert!(rule_reread::says_which_rules(after.as_object().unwrap()));
+        assert!(rule_reread::says_which_rules(
+            after.as_object().unwrap(),
+            NS
+        ));
     });
 }
 
