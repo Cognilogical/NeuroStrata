@@ -791,6 +791,43 @@ async fn an_unreadable_verify_key_keeps_the_proof() {
     assert_eq!(reply["skipped"], Value::Null, "{reply}");
 }
 
+/// The daemon's own proof stamped ahead of the clock (the clock went back
+/// after it was written) is no evidence either way: a refresh keeps it as
+/// it is instead of dropping it for good, so it verifies again once the
+/// clock catches up.
+#[tokio::test]
+async fn a_proof_stamped_ahead_of_the_clock_is_kept() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    claim_for_worktree(&f, "ses-a", &wt).await;
+    let path = active_session_path(f.repo.path());
+    let canonical = super::super::super::session_attestation_canonical_root(f.repo.path());
+    let ahead = chrono::Utc::now().timestamp() + 600;
+    let att = super::super::super::session_attestation_at(NS, "ses-a", &canonical, ahead).unwrap();
+    let mut file = session_file(f.repo.path());
+    file["sessions"]["ses-a"] = json!({ "attestation": att, "updated_at": 1, "proof": true });
+    std::fs::write(&path, file.to_string()).unwrap();
+    let root = std::path::PathBuf::from(f.root());
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    let file = session_file(f.repo.path());
+    assert_eq!(
+        file["sessions"]["ses-a"]["attestation"],
+        json!(att),
+        "{file}"
+    );
+    // A forged MAC with the same future stamp is still dropped.
+    let mut file = session_file(f.repo.path());
+    let forged = format!("{ahead}.{}", "0".repeat(64));
+    file["sessions"]["ses-a"] = json!({ "attestation": forged, "updated_at": 1, "proof": true });
+    std::fs::write(&path, file.to_string()).unwrap();
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    let file = session_file(f.repo.path());
+    assert!(
+        file.get("sessions").and_then(|m| m.get("ses-a")).is_none(),
+        "{file}"
+    );
+}
+
 /// A repeat claim writes the proof again when it is gone.
 #[cfg(test)]
 #[tokio::test]

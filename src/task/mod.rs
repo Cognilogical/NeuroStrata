@@ -3605,12 +3605,14 @@ pub(super) fn verify_session_attestation_at(
 }
 
 /// Whether `presented` is a MAC this daemon minted for the namespace, session
-/// and root, at any age (a far-future stamp still fails). Authentic is not
+/// and root, at any age. Authentic is not
 /// fresh: only [`verify_session_attestation`] authorizes a report. A refresh
 /// uses this to renew the daemon's own taskless proof past its TTL while the
 /// session holds a claim, as it renews an entry that names a held task.
-/// `None` when the verify key cannot be read: no evidence either way. The key
-/// is read once, so a failed read is never mistaken for a forged MAC.
+/// `None` when the verify key cannot be read, or when the MAC is the daemon's
+/// but stamped more than a minute ahead of the clock (the clock went back):
+/// no evidence either way. The key is read once, so a failed read is never
+/// mistaken for a forged MAC.
 pub(super) fn session_attestation_authentic(
     namespace: &str,
     session: &str,
@@ -3624,14 +3626,17 @@ pub(super) fn session_attestation_authentic(
     let Ok(issued_at) = issued_at.parse::<i64>() else {
         return Some(false);
     };
-    if issued_at > chrono::Utc::now().timestamp().saturating_add(60) {
+    let expected = session_attestation_tag(&key, namespace, session, canonical_root, issued_at);
+    if !constant_time_eq(expected.as_bytes(), presented.trim().as_bytes()) {
         return Some(false);
     }
-    let expected = session_attestation_tag(&key, namespace, session, canonical_root, issued_at);
-    Some(constant_time_eq(
-        expected.as_bytes(),
-        presented.trim().as_bytes(),
-    ))
+    // A MAC this daemon minted with a stamp ahead of the clock means the
+    // clock went back: no evidence either way until it catches up, so the
+    // entry is kept as it is rather than dropped for good.
+    if issued_at > chrono::Utc::now().timestamp().saturating_add(60) {
+        return None;
+    }
+    Some(true)
 }
 
 pub(super) fn verify_session_attestation(
