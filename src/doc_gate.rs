@@ -261,6 +261,263 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
     std::fs::read_to_string(root.join(rel_path)).unwrap_or_default()
 }
 
+/// A test file: under a `tests/` directory, or named `*_test.rs` / `tests.rs`.
+fn is_test_path(rel_path: &str) -> bool {
+    let parts: Vec<&str> = rel_path.split(['/', '\\']).collect();
+    let (name, dirs) = parts.split_last().expect("split yields one part");
+    dirs.contains(&"tests") || name.ends_with("_test.rs") || *name == "tests.rs"
+}
+
+/// `text` with comments and string/char literals blanked to spaces (newlines
+/// kept, so line numbers hold). `None` when a literal or comment never ends.
+fn mask_rust_literals(text: &str) -> Option<Vec<char>> {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = c.clone();
+    let blank = |out: &mut Vec<char>, from: usize, to: usize| {
+        for ch in &mut out[from..to] {
+            if *ch != '\n' {
+                *ch = ' ';
+            }
+        }
+    };
+    let ident = |i: usize| i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '_');
+    let mut i = 0;
+    while i < c.len() {
+        let start = i;
+        if c[i] == '/' && c.get(i + 1) == Some(&'/') {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+            let mut depth = 0usize;
+            loop {
+                match (c.get(i), c.get(i + 1)) {
+                    (Some('/'), Some('*')) => (depth, i) = (depth + 1, i + 2),
+                    (Some('*'), Some('/')) => (depth, i) = (depth - 1, i + 2),
+                    (Some(_), _) => i += 1,
+                    (None, _) => return None,
+                }
+                if depth == 0 {
+                    break;
+                }
+            }
+        } else if c[i] == 'r'
+            && (!ident(i) || (c[i - 1] == 'b' && !ident(i - 1)))
+            && matches!(c.get(i + 1), Some('"') | Some('#'))
+        {
+            let mut j = i + 1;
+            while c.get(j) == Some(&'#') {
+                j += 1;
+            }
+            if c.get(j) != Some(&'"') {
+                i += 1;
+                continue;
+            }
+            let hashes = j - i - 1;
+            i = j + 1;
+            loop {
+                if i >= c.len() {
+                    return None;
+                }
+                if c[i] == '"' && (1..=hashes).all(|k| c.get(i + k) == Some(&'#')) {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+        } else if c[i] == '"' {
+            i += 1;
+            loop {
+                match c.get(i) {
+                    Some('\\') => i += 2,
+                    Some('"') => break,
+                    Some(_) => i += 1,
+                    None => return None,
+                }
+            }
+            i += 1;
+        } else if c[i] == '\'' {
+            if c.get(i + 1) == Some(&'\\') {
+                // Past the quote, backslash and escaped char (which may be `'`).
+                i += 3;
+                while i < c.len() && c[i] != '\'' {
+                    i += 1;
+                }
+                if i >= c.len() {
+                    return None;
+                }
+                i += 1;
+            } else if c.get(i + 2) == Some(&'\'') {
+                i += 3;
+            } else {
+                // A lifetime or label, not a literal.
+                i += 1;
+                continue;
+            }
+        } else {
+            i += 1;
+            continue;
+        }
+        blank(&mut out, start, i.min(c.len()));
+    }
+    Some(out)
+}
+
+/// 1-based inclusive line ranges inside `#[cfg(test)]` items: from the line
+/// after the attribute to the item's closing `}` (or `;`). The attribute
+/// line itself is never inside a range. `None` when braces do not match.
+fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
+    const ATTR: &str = "#[cfg(test)]";
+    let masked = mask_rust_literals(text)?;
+    let line_of = |idx: usize| 1 + masked[..idx].iter().filter(|&&ch| ch == '\n').count();
+    let attr: Vec<char> = ATTR.chars().collect();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i + attr.len() <= masked.len() {
+        if masked[i..i + attr.len()] != attr[..] {
+            i += 1;
+            continue;
+        }
+        let attr_line = line_of(i);
+        let mut j = i + attr.len();
+        while j < masked.len() && masked[j] != '{' && masked[j] != ';' {
+            j += 1;
+        }
+        if j >= masked.len() {
+            return None;
+        }
+        if masked[j] == '{' {
+            let mut depth = 0usize;
+            loop {
+                match masked.get(j) {
+                    Some('{') => depth += 1,
+                    Some('}') => depth -= 1,
+                    Some(_) => {}
+                    None => return None,
+                }
+                if depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+        }
+        let mut end_line = line_of(j);
+        // Code after the closing token on its line is not the test item's.
+        let rest_of_line = masked[j + 1..].iter().take_while(|&&ch| ch != '\n');
+        if rest_of_line.clone().any(|ch| !ch.is_whitespace()) {
+            end_line -= 1;
+        }
+        if end_line > attr_line {
+            ranges.push((attr_line + 1, end_line));
+        }
+        i = j + 1;
+    }
+    Some(ranges)
+}
+
+/// Whether every change to `rel_path` in the branch's range (its base
+/// against the working tree) is test-only, so it does not count as a touch
+/// of the public surface (task neurostrata-yayj). Anything that cannot be
+/// classified for sure counts as a real change.
+fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
+    if is_test_path(rel_path) {
+        return true;
+    }
+    if !rel_path.ends_with(".rs") {
+        return false;
+    }
+    let Some(range) = crate::workflow::connector::committed_diff_range(root) else {
+        return false;
+    };
+    let Some(base) = range.split("..").next().filter(|b| !b.is_empty()) else {
+        return false;
+    };
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let diff_args = [
+        "diff",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        base,
+        "--",
+        rel_path,
+    ];
+    let Some(diff) = git(&diff_args) else {
+        return false;
+    };
+    // (start, count) of removed old-side and added new-side lines per hunk.
+    let parse = |spec: &str| -> Option<(usize, usize)> {
+        let (start, count) = spec.split_once(',').unwrap_or((spec, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    let mut hunks = Vec::new();
+    for line in diff.lines() {
+        if line.starts_with("Binary files") || line.starts_with("GIT binary patch") {
+            return false;
+        }
+        let Some(header) = line.strip_prefix("@@ ") else {
+            continue;
+        };
+        let mut fields = header.split(' ');
+        let old = fields
+            .next()
+            .and_then(|f| f.strip_prefix('-'))
+            .and_then(parse);
+        let new = fields
+            .next()
+            .and_then(|f| f.strip_prefix('+'))
+            .and_then(parse);
+        let (Some(old), Some(new)) = (old, new) else {
+            return false;
+        };
+        hunks.push((old, new));
+    }
+    if hunks.is_empty() {
+        return false;
+    }
+    let covered = |ranges: &[(usize, usize)], (start, count): (usize, usize)| {
+        count == 0
+            || ranges
+                .iter()
+                .any(|&(a, b)| a <= start && start + count - 1 <= b)
+    };
+    let old_ranges = if hunks.iter().any(|(old, _)| old.1 > 0) {
+        match git(&["show", &format!("{base}:{rel_path}")])
+            .as_deref()
+            .and_then(cfg_test_line_ranges)
+        {
+            Some(r) => r,
+            None => return false,
+        }
+    } else {
+        Vec::new()
+    };
+    let new_ranges = if hunks.iter().any(|(_, new)| new.1 > 0) {
+        match std::fs::read_to_string(root.join(rel_path))
+            .ok()
+            .as_deref()
+            .and_then(cfg_test_line_ranges)
+        {
+            Some(r) => r,
+            None => return false,
+        }
+    } else {
+        Vec::new()
+    };
+    hunks
+        .iter()
+        .all(|&(old, new)| covered(&old_ranges, old) && covered(&new_ranges, new))
+}
+
 pub fn evaluate_doc_gate(
     root: &Path,
     changed_paths_override: Option<Vec<String>>,
@@ -533,6 +790,7 @@ pub fn evaluate_doc_gate(
             rule.watch_paths
                 .iter()
                 .any(|wp| cp == wp || cp.starts_with(wp))
+                && !change_is_test_only(root, cp)
         });
         let doc_changed = changed_paths.iter().any(|cp| cp == &rule.target_doc);
         if watched && !doc_changed {
@@ -1035,6 +1293,75 @@ mod tests {
             "unexpected violations: {:?}",
             report.violations
         );
+    }
+
+    const SERVER_WITH_TESTS: &str = "fn v1() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        let s = \"}\";\n        assert_eq!(s.len(), 1);\n    }\n}\n";
+
+    /// The fixture with a `#[cfg(test)]` module in `src/server.rs`, pinned
+    /// as the new `origin/main` baseline.
+    fn co_change_fixture_with_test_module(root: &Path) {
+        co_change_fixture(root);
+        std::fs::write(root.join("src").join("server.rs"), SERVER_WITH_TESTS).unwrap();
+        run_git(root, &["commit", "-q", "-am", "add tests"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+
+    #[test]
+    fn a_change_only_inside_a_test_module_needs_no_doc_update() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture_with_test_module(root);
+        let changed =
+            SERVER_WITH_TESTS.replace("assert_eq!(s.len(), 1);", "assert!(!s.is_empty());");
+        std::fs::write(root.join("src").join("server.rs"), changed).unwrap();
+        run_git(root, &["commit", "-q", "-am", "test-only change"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(report.changed_paths.iter().any(|p| p == "src/server.rs"));
+        assert!(
+            report.passed,
+            "a test-only change must not need a doc update: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_change_outside_the_test_module_still_needs_a_doc_update() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture_with_test_module(root);
+        let changed = SERVER_WITH_TESTS
+            .replace("fn v1() {}", "fn v2() {}")
+            .replace("assert_eq!(s.len(), 1);", "assert!(!s.is_empty());");
+        std::fs::write(root.join("src").join("server.rs"), changed).unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface and test change"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report.violations.iter().any(|v| {
+                v.kind == "surface_changed_without_doc_update" && v.rule_id == "test-rule-1"
+            }),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn test_file_paths_are_recognized() {
+        assert!(is_test_path("tests/doc_gate.rs"));
+        assert!(is_test_path("src/foo/tests/mod.rs"));
+        assert!(is_test_path("src/foo_test.rs"));
+        assert!(is_test_path("src/foo/tests.rs"));
+        assert!(!is_test_path("src/server.rs"));
+        assert!(!is_test_path("src/tests_helper.rs"));
+        assert!(!is_test_path("tests"));
+    }
+
+    #[test]
+    fn test_item_lines_skip_braces_in_strings_and_comments() {
+        let text = "fn a() {}\n#[cfg(test)]\nmod t {\n    // }\n    const S: &str = \"}\";\n    const C: char = '}';\n}\nfn b() {}\n";
+        assert_eq!(cfg_test_line_ranges(text), Some(vec![(3, 7)]));
+        assert_eq!(cfg_test_line_ranges("#[cfg(test)]\nmod t {\n"), None);
     }
 
     #[test]

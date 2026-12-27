@@ -399,6 +399,7 @@ neurostrata-mcp doc-gate [--root <path>] [--json]
 - **Exit `0`:** All tiers pass; required files present; no prohibited substrings.
 - **Exit `1`:** Manifest violation (missing required files, prohibited substrings, surface-diff failures).
 - `--json`: Machine-readable report for CI integration.
+- A watched file counts as touched for `require_co_change_on_touch` only when its change is more than test code: a test file (under `tests/`, `*_test.rs`, `tests.rs`), or a `.rs` change whose every changed line lies inside a `#[cfg(test)]` item, needs no doc update; anything the gate cannot classify for sure still counts (task neurostrata-yayj).
 
 #### Poisoned-lock policy
 
