@@ -11018,7 +11018,9 @@ export async function sessionContextHandler(
   config: ResolvedConfig
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
-  await awaitPendingStartReport(sessionId)
+  if (sessionId && pendingStartReports.has(sessionId)) {
+    await awaitPendingStartReport(sessionId)
+  }
   injectStartHandoffs(event, sessionId)
   if (
     sessionId &&

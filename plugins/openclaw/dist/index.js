@@ -9221,7 +9221,9 @@ export function resetAllSessionEpochs() {
  */
 export async function sessionContextHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
-    await awaitPendingStartReport(sessionId);
+    if (sessionId && pendingStartReports.has(sessionId)) {
+        await awaitPendingStartReport(sessionId);
+    }
     injectStartHandoffs(event, sessionId);
     if (sessionId &&
         sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config)))
