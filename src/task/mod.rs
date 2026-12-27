@@ -11781,10 +11781,9 @@ async fn task_list_with_warnings(
 
     // Enhancement 1: stateless plugins (cli-hook.mjs, resumed sessions) resolve
     // the active task's id + subagent_prompt_injection in one task_list call.
-    // For InProgress tasks: if cached subagent_prompt_injection starts with the
-    // standard header "### NeuroStrata Task & Graph Context", ALWAYS recompute
-    // via build_task_graph_context (so archived rules / new rules are reflected).
-    // If cached does NOT start with that header (synthetic test fixture), keep it.
+    // Every InProgress row's block is rebuilt via build_task_graph_context, so
+    // archived and new rules are reflected. A stored block is never passed on
+    // as is, header or not: an imported or old one may carry stale rules (g81j).
     //
     // The Golden Rules are read once for the whole listing, not once per row:
     // every block in one reply then describes the same rule snapshot, and the
@@ -11798,25 +11797,6 @@ async fn task_list_with_warnings(
     };
     for (i, m) in tasks.iter().enumerate() {
         if include_prompt_injection && gate::task_status(m) == Status::InProgress {
-            let expected_goal = format!("| Goal: {}\n", m.payload.content);
-            let cached = m
-                .payload
-                .metadata
-                .get("task")
-                .and_then(|t| t.get("subagent_prompt_injection"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty() && s.contains(&expected_goal));
-            let should_recompute = cached
-                .map(|s| s.starts_with("### NeuroStrata Task & Graph Context"))
-                .unwrap_or(true);
-            if let Some(cached_str) = cached {
-                if !should_recompute {
-                    if let Some(obj) = summaries[i].as_object_mut() {
-                        obj.insert("subagent_prompt_injection".to_string(), json!(cached_str));
-                    }
-                    continue;
-                }
-            }
             let vector = load_task(&store, &namespace, &m.id)
                 .await
                 .map(|(_task, vec)| vec)
