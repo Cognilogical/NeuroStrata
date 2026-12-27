@@ -6,10 +6,6 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ## [Unreleased]
 
-### Added
-
-- **`neurostrata_context_plan` `golden_rules` trigger (`src/context/golden_rules.rs`, `src/task/mod.rs`, `src/server.rs`, `docs/features-api/mcp-and-http-api.md`, task neurostrata-phv1).** A new `trigger` value, no new tool or HTTP route, returns the Golden Rules the calling context does not hold yet, each whole and never cut, as JSON data (`golden_rules` with `id`, `memory_type`, `text`, `delivery_key`; `not_shown`; `give_backs_applied`; a `trigger` echo on every reply). A tracked session shares the delivery record of `neurostrata_task_claim`, `neurostrata_task_create` and file touch, so a rule one of them sent is not sent again in the same epoch; untracked callers (stateless, subagent, unreported session) get claim's first batch. Claim's selection walk, held check and presentation are shared helpers, and claim's and create's replies and recorded keys are unchanged. Adds `give_back_only` and a hard `max_bytes` (1-6,500, charging id + text + 8) for hook adapters; ids are validated as trimmed printable ASCII of at most 128 bytes, at most 64 per array. Only rules without access restrictions are returned until the access-aware collector lands (h0bf, #162). No plugin calls it yet.
-
 ### Changed
 
 - **Harness plugins preserve whole tool results (#811).** Read, grep, glob, view, and cat results now reach the agent whole, exact repeats included; only the bounded working-set frame carries read metadata. The six adapters and core publish patch releases (`1.14.4` / `0.1.1`). `dehydrateToolOutput`, `dehydrateRepeatedReadOutput`, `TOOL_GC_INLINE_THRESHOLD_BYTES`, `TOOL_GC_HEAD_BYTES`, and `TOOL_GC_TAIL_BYTES` remain deprecated for one compatibility release and never shorten output; `runWorkingSetToolCycle` retains `replacementText: null` and `dehydrated: false`. Read records use one session-file-locked mutation, preserving concurrent frame updates.
