@@ -1577,12 +1577,24 @@ test('opencode: the hook reports a compaction once the stream has closed, also w
 
 test('an opencode session sees the handoffs its start reply names', async () => {
   const note = 'handoff (end, 2026-12-08T10:00:00Z): status in_progress.'
+  let releaseStart
+  const startGate = new Promise((resolve) => {
+    releaseStart = resolve
+  })
+  let markStartSeen
+  const startSeenGate = new Promise((resolve) => {
+    markStartSeen = resolve
+  })
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (c) => (body += c))
-    req.on('end', () => {
+    req.on('end', async () => {
       const call = sessionReportCall(body)
       const start = call?.report?.kind === 'start'
+      if (start) {
+        markStartSeen()
+        await startGate
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
         call
@@ -1606,7 +1618,6 @@ test('an opencode session sees the handoffs its start reply names', async () => 
   try {
     const here = { directory: root }
     const sessionHooks = new Map()
-    let started = false
     await plugin.setup({
       directory: root,
       session: { hook: (name, fn) => sessionHooks.set(name, fn) },
@@ -1619,21 +1630,18 @@ test('an opencode session sees the handoffs its start reply names', async () => 
               type: 'session.created',
               data: { sessionID: 'ses_h', location: here }
             }
-            started = true
           }
         })
       }
     })
-    // The watcher does not wait on a report, so the handoffs land once the
-    // start's answer is in, after the stream moved on.
-    let system = '[]'
-    for (let i = 0; i < 100; i++) {
-      const event = { sessionID: 'ses_h', system: [], messages: [] }
-      await sessionHooks.get('context')(event)
-      system = JSON.stringify(event.system)
-      if (started && system.includes('task-h')) break
-      await new Promise((r) => setTimeout(r, 20))
-    }
+    // The start report is delayed in flight; the FIRST context call must await
+    // it and see the handoff immediately (no polling loop).
+    await startSeenGate
+    const event = { sessionID: 'ses_h', system: [], messages: [] }
+    const contextCall = sessionHooks.get('context')(event)
+    releaseStart()
+    await contextCall
+    const system = JSON.stringify(event.system)
     assert.match(system, /\[NeuroStrata Handoffs\]/)
     assert.ok(system.includes('task-h') && system.includes(note), system)
     // Another session's context carries none of them.

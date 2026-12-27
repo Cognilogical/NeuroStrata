@@ -2702,6 +2702,38 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]'
  *  the pending queue is answered after its frame went out. */
 const startHandoffsToShow = new Map<string, string>()
 
+/** In-flight start reports per session so the first context hook can wait for
+ *  the start handoffs instead of polling. */
+const pendingStartReports = new Map<string, Promise<void>>()
+
+function trackPendingStartReport(sessionId: string, work: Promise<void>): void {
+  pendingStartReports.set(sessionId, work)
+  void work.finally(() => {
+    if (pendingStartReports.get(sessionId) === work)
+      pendingStartReports.delete(sessionId)
+  })
+}
+
+async function awaitPendingStartReport(
+  sessionId: string | undefined,
+  timeoutMs = 2000
+): Promise<void> {
+  if (!sessionId) return
+  const pending = pendingStartReports.get(sessionId)
+  if (!pending) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      pending,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+      })
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 /** Keeps the handoffs a delivered start named until its session is shown
  *  them. */
 function rememberStartHandoffs(
@@ -10634,6 +10666,7 @@ export function resetState(): void {
 export function resetClientForTesting(): void {
   mcpClient = undefined
   startHandoffsToShow.clear()
+  pendingStartReports.clear()
   openCodeSessionsHere.clear()
   openCodeChildrenElsewhere.clear()
   pluginCtx = null
@@ -10984,6 +11017,7 @@ export async function sessionContextHandler(
   config: ResolvedConfig
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
+  await awaitPendingStartReport(sessionId)
   injectStartHandoffs(event, sessionId)
   if (
     sessionId &&
@@ -13187,6 +13221,8 @@ export function openCodeSessionReport(
       unresolvedSessionLookups.delete(session)
       if (!elsewhere && sessionParents.delete(session))
         keepSessionParent(folder, session, null)
+      startHandoffsToShow.delete(session)
+      pendingStartReports.delete(session)
       if (elsewhere || notReported) {
         openCodeSessionsHere.delete(session)
         return undefined
@@ -13227,10 +13263,15 @@ export async function watchOpenCodeSessions(
       if (!body || !client) continue
       sending = sending
         .then(async () => {
-          const result = await client.sendSessionEvent(body, folder)
-          // After a compaction or an end the handoffs are history.
-          if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
-          rememberStartHandoffs(body, result)
+          const work = (async () => {
+            const result = await client.sendSessionEvent(body, folder)
+            // Non-start reports must not clear start handoffs that have not
+            // yet been shown; once-only display is handled by take/inject.
+            rememberStartHandoffs(body, result)
+          })()
+          if (body.kind === 'start')
+            trackPendingStartReport(body.session_id, work)
+          await work
         })
         .catch((err) => {
           console.error('neurostrata: session event report failed:', err)

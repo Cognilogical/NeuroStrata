@@ -5799,11 +5799,14 @@ pub(crate) async fn refresh_active_session_file(
 /// After a note is saved on `task`: refresh each session file whose top level
 /// names it, so the next session start shows that note. A file that names
 /// another task, or an earlier holder of this one, is left as it is.
+/// `session_hint` matches an ended-claim case where the task no longer carries
+/// the session id but the session file still does.
 async fn refresh_handoff_after_note(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task: &Task,
     roots: &[std::path::PathBuf],
+    session_hint: Option<&str>,
 ) {
     let registry_root = match registry_project_root(store, namespace).await {
         Ok(r) => r,
@@ -5824,7 +5827,12 @@ async fn refresh_handoff_after_note(
         })
         .filter(|root| {
             session_file_task_id(root).is_some_and(|(named, session)| {
-                named == task.id && file_names_current_claim(session.as_deref(), task)
+                named == task.id
+                    && (file_names_current_claim(session.as_deref(), task)
+                        || session
+                            .as_deref()
+                            .zip(session_hint)
+                            .is_some_and(|(file, hint)| file == hint))
             })
         })
         .collect();
@@ -11087,7 +11095,7 @@ pub async fn handle_task_update(
             }
         }
     } else if note.is_some() && task.status() == Status::InProgress {
-        refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
+        refresh_handoff_after_note(&store, &namespace, &task, &session_roots, None).await;
     }
     drop(_claim_guard);
     let event_id = arg_str(&args, "event_id")

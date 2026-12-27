@@ -91,6 +91,90 @@ async fn a_handoff_excerpt_renders_as_inert_quoted_data() {
     );
 }
 
+/// A handoff note saved on compact must refresh the session file so the next
+/// session start sees it (the file is the on-disk handoff the hooks read).
+#[tokio::test]
+async fn compact_handoff_refreshes_session_file_handoff_note() {
+    let f = fixture().await;
+    seed(&f.store, "t-note", ("ses-a", None), &f.root(), NOW).await;
+    // The session file names this task/session but carries a stale handoff note.
+    // Compact writes a lifecycle handoff note; refresh must rewrite the file so the
+    // stale note does not survive (latest non-automatic note is now none).
+    let session_path = f.repo.path().join(".NeuroStrata/active_session.json");
+    std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &session_path,
+        json!({
+            "task_id": "t-note",
+            "session_id": "ses-a",
+            "namespace": NS,
+            "handoff_note": "stale note from before compact"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut ev = event("compact", "ses-a", &f.root());
+    ev["reason"] = json!("manual");
+    ev["excerpt"] = json!("Wrote the parser");
+    send(&f, "admin", ev, NOW + 5).await;
+
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+    assert_ne!(
+        file.get("handoff_note").and_then(|v| v.as_str()),
+        Some("stale note from before compact"),
+        "session file stale handoff note was not refreshed after compact: {file}"
+    );
+    // The file was rewritten for this task (refresh ran), not left untouched.
+    assert_eq!(file.get("task_id").and_then(|v| v.as_str()), Some("t-note"));
+}
+
+/// An end handoff save must also refresh the session file.
+#[tokio::test]
+async fn end_handoff_refreshes_session_file_handoff_note() {
+    let f = fixture().await;
+    seed(&f.store, "t-note-end", ("ses-a", None), &f.root(), NOW).await;
+    let session_path = f.repo.path().join(".NeuroStrata/active_session.json");
+    std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &session_path,
+        json!({
+            "task_id": "t-note-end",
+            "session_id": "ses-a",
+            "namespace": NS,
+            "handoff_note": "stale note from before end"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut ev = event("end", "ses-a", &f.root());
+    ev["reason"] = json!("ended");
+    ev["excerpt"] = json!("Finished the parser");
+    send(&f, "admin", ev, NOW + 5).await;
+    let task = task_of(&f.store, "t-note-end").await;
+    let last = notes(&task).pop().unwrap_or_default();
+    assert!(
+        last.starts_with("handoff ("),
+        "end should have written handoff note, got: {last}"
+    );
+
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+    assert_ne!(
+        file.get("handoff_note").and_then(|v| v.as_str()),
+        Some("stale note from before end"),
+        "session file stale handoff note was not refreshed after end: {file}"
+    );
+    // End refreshes the file (stale note gone). The ended claim is no longer the
+    // active top-level task, so task_id may be cleared by the refresh.
+    assert!(
+        file.get("updated_at").is_some() || file.get("sessions").is_some(),
+        "session file should have been rewritten by refresh: {file}"
+    );
+}
+
 /// A report sent again (a lost answer, an `error` reply after part of it landed,
 /// two runners flushing one queue) writes its handoff once: for a
 /// compaction, which keeps the claim, and for the end of a claim that was

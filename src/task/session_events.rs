@@ -1671,10 +1671,21 @@ async fn note_session_tasks(
         }
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
-        if let Err(e) = save_task(w.store, w.namespace, &task.id, vector, task.payload).await {
+        let payload = task.payload.clone();
+        if let Err(e) = save_task(w.store, w.namespace, &task.id, vector, payload).await {
             tracing::warn!("session {session}: handoff on {} not saved: {e}", task.id);
             w.did.failed.push(format!("{}: {e}", task.id));
             continue;
+        }
+        if write_handoff {
+            super::refresh_handoff_after_note(
+                w.store,
+                w.namespace,
+                &task,
+                &[w.root.to_path_buf()],
+                Some(session),
+            )
+            .await;
         }
         if !write_handoff && !ending {
             // Only the event id was recorded: nothing to report.
