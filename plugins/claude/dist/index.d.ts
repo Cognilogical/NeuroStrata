@@ -958,6 +958,8 @@ export declare function isCodeExecTool(name: string): boolean;
 export declare function isZeroActionExemptShellPayload(actionType: string, payloadOrCommand: string): boolean;
 export interface CodeModeInspection {
     id?: string;
+    completedId?: string;
+    completedIds: string[];
     sessionId?: string;
     note?: string;
     taskClaimed?: boolean;
@@ -1171,7 +1173,7 @@ export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | '
  * promptInjectionState tells a caller that asked for the block whether it is
  * safe to launch a subagent.
  */
-export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean, sessionId?: string | null): Promise<{
+export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean, sessionId?: string | null, worktree?: string | null, fallbackToActiveTask?: boolean): Promise<{
     taskId: string | null;
     sessionId: string | null;
     promptInjection: string | null;

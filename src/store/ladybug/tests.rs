@@ -30956,9 +30956,14 @@ fn strip_cfg_test_range(
                 if !strip_opaque_macros {
                     out.extend_from_slice(&bytes[i..macro_end]);
                 }
-                i = macro_end;
-                continue;
+            } else {
+                // Allowlisted macro invocation: preserve invocation bytes verbatim in both
+                // projections instead of descending into argument tokens that may contain
+                // #[cfg(test)] misinterpreted as real cfg attributes.
+                out.extend_from_slice(&bytes[i..macro_end]);
             }
+            i = macro_end;
+            continue;
         }
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             if let Some(ident_end) = rust_ident_end(bytes, i) {
@@ -35522,6 +35527,18 @@ fn wal_recovery_negative_census_preserves_macro_arguments() {
         .expect_err("module-tree negative census must fail on macro-hidden open");
     let _ = std::fs::remove_dir_all(&tree);
     assert!(tree_error.contains("every production open"), "{tree_error}");
+}
+
+#[test]
+fn local_macro_pattern_allowlisted_vec_preserves_open() {
+    let valid_wal = wal_recovery_source_fixture();
+    let modules = vec![(
+        "ladybug.rs".to_string(),
+        format!("{valid_wal}\nfn extra() {{ vec!(#[cfg(test)] Database::new(path, config)); }}\n"),
+    )];
+    let error = check_wal_recovery_modules_contract(&modules)
+        .expect_err("allowlisted macro arguments must stay visible in the negative census");
+    assert!(error.contains("every production open"), "{error}");
 }
 
 #[test]
