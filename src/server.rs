@@ -14747,7 +14747,7 @@ async fn handle_search_memory(
     }
     // domains filter (OR) - thread into search_with_domain? Store filters by domains already via `domain` param.
     // For now, merge domains into the existing `domains` variable handling below.
-    let reply_filters = std::sync::Arc::new(crate::search::ReplyFilters {
+    let reply_filters = std::sync::Arc::new(crate::domain::ReplyFilters {
         facets: facets_filter,
         node_sets: node_sets_filter,
         node_sets_all: node_set_mode == "all",

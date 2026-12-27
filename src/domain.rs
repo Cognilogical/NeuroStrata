@@ -2219,3 +2219,44 @@ pub fn canonical_entity_slug(raw: &str) -> String {
     }
     out
 }
+
+/// The filters a search reply applies to the store's rows: facets, node sets
+/// and the [`crate::search::SearchFilters`]. The handler drops rows with
+/// it, and the store counts with it the rows a scan widened past unreadable
+/// rows has kept, so both agree on what the reply can show.
+#[derive(Debug, Clone, Default)]
+pub struct ReplyFilters {
+    pub facets: Vec<String>,
+    pub node_sets: Vec<String>,
+    /// Every listed node set must match, not just one.
+    pub node_sets_all: bool,
+    pub filters: crate::search::SearchFilters,
+}
+
+impl ReplyFilters {
+    pub fn keeps(&self, memory_type: &str, metadata: &Value, location: &str) -> bool {
+        if !self.facets.is_empty() {
+            let facets = compute_facets(memory_type, metadata);
+            if !self.facets.iter().all(|f| facets.contains(f)) {
+                return false;
+            }
+        }
+        if !self.node_sets.is_empty() {
+            let sets: Vec<&str> = match metadata.get("node_set") {
+                Some(Value::String(s)) => vec![s.as_str()],
+                Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            let has = |f: &String| sets.contains(&f.as_str());
+            let keep = if self.node_sets_all {
+                self.node_sets.iter().all(has)
+            } else {
+                self.node_sets.iter().any(has)
+            };
+            if !keep {
+                return false;
+            }
+        }
+        crate::search::passes_filters(memory_type, metadata, location, &self.filters)
+    }
+}

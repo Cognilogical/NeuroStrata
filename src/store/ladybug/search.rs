@@ -295,7 +295,7 @@ pub(super) struct SearchInnerRequest<'a> {
     /// See [`HybridDomainSearchRequest::shown`].
     pub(super) shown: Option<usize>,
     /// See [`HybridDomainSearchRequest::keeps`].
-    pub(super) keeps: Option<std::sync::Arc<crate::search::ReplyFilters>>,
+    pub(super) keeps: Option<std::sync::Arc<crate::domain::ReplyFilters>>,
 }
 
 /// Whether a search may return task rows and archived rows.
@@ -1998,7 +1998,7 @@ pub struct HybridDomainSearchRequest<'a> {
     pub shown: Option<usize>,
     /// The filters the caller applies to the returned rows. A widened scan
     /// counts only rows that pass them; it does not apply them itself.
-    pub keeps: Option<std::sync::Arc<crate::search::ReplyFilters>>,
+    pub keeps: Option<std::sync::Arc<crate::domain::ReplyFilters>>,
 }
 
 /// Memory types written with a zero vector. They describe where something
