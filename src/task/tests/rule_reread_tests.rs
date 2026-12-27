@@ -574,6 +574,21 @@ fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
             "accepted as saying which rules: {accepted:#?}; rule fields changed: {changed:#?}"
         );
 
+        // One id named in two namespaces, each with a line of its own: the
+        // writer keeps one rule per id, so this file was not written by it.
+        let mut twins = written.clone();
+        twins["golden_rules"] = json!(["[rule] g-a: ALWAYS: rule a", "[rule] g-a: ALWAYS: rule a"]);
+        twins[rule_reread::GOLDEN_RULE_SOURCES_KEY] =
+            json!([entry("global", "g-a", json!(0)), entry(NS, "g-a", json!(1))]);
+        assert!(!rule_reread::says_which_rules(
+            twins.as_object().unwrap(),
+            NS
+        ));
+        std::fs::write(&path, serde_json::to_vec_pretty(&twins).unwrap()).unwrap();
+        let before = rule_fields(root.path());
+        refresh_active_session_file(&faulty, root.path(), NS, &collected, None, None).await;
+        assert_eq!(rule_fields(root.path()), before);
+
         // Well-formed sources over a line not in the `[type] id: text` shape.
         for broken in ["broken] g-a: rule a", "[] g-a: rule a", "[a b] g-a: rule a"] {
             let mut file = written.clone();
@@ -1091,5 +1106,49 @@ fn a_same_id_rule_whose_read_fails_never_hides_one_that_reads() {
         let rules = file_rules(root.path());
         assert!(rules.contains("project twin"), "{rules}");
         assert!(!rules.contains("global twin"), "{rules}");
+    });
+}
+
+/// A refresh after a note, with the file naming a live claim: one read of the
+/// file that fails, whichever read it is, never clears the claim or its
+/// attestation. A refresh whose read fails writes nothing.
+#[test]
+fn one_failed_session_file_read_never_clears_a_live_claim() {
+    with_store(|base, root| async move {
+        let id = create_task(&base, NS, "claim kept through a failed read", 2).await;
+        let sid = "ses-transient";
+        handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "assignee": "agent-transient",
+                "session_id": sid, "worktree": root.path().to_string_lossy()
+            }),
+            base.clone(),
+        )
+        .await;
+        let path = session_events::active_session_path(root.path());
+        let written = stored_session(root.path());
+        assert_eq!(written["task_id"], json!(id), "{written}");
+        assert!(written["session_attestation"].is_string(), "{written}");
+        let collected = collect(&base).await;
+        for nth in 0..8 {
+            *super::super::FAILING_SESSION_READ_AT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), nth));
+            refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
+            *super::super::FAILING_SESSION_READ_AT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            let file = stored_session(root.path());
+            assert_eq!(file["task_id"], json!(id), "read {nth}: {file}");
+            assert_eq!(
+                file["sessions"][sid]["task_id"],
+                json!(id),
+                "read {nth}: {file}"
+            );
+            assert!(
+                file["session_attestation"].is_string(),
+                "read {nth}: {file}"
+            );
+        }
     });
 }

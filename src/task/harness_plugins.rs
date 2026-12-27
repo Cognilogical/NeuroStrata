@@ -1464,7 +1464,13 @@ fn exclude_local_file(project_root: &Path, rel: &str) {
         }
     }
     let anchored = format!("/{rel}");
-    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    // An exclude file that is there but cannot be read is left alone:
+    // writing over it would erase the user's own lines.
+    let existing = match std::fs::read_to_string(&exclude) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
     if existing
         .lines()
         .any(|line| line.trim() == anchored || line.trim() == rel)
@@ -2866,21 +2872,43 @@ fn sync_skills_and_agent_rules(
     }
 
     // 3. Idempotently propagate subagent_prompt_injection + Graph-First rule to existing agent .md definitions
+    // Each folder with the root its path is checked from. In the project no
+    // folder on the way, nor the agent file, may be a symlink, so a checkout
+    // cannot point setup at files outside it. Home folders are the user's
+    // own (often symlinked dotfiles): only the agent file itself is checked.
     let mut agent_dirs = vec![
-        project_root.join(".agents/agents"),
-        project_root.join(".opencode/agents"),
-        project_root.join(".claude/agents"),
+        (
+            project_root.to_path_buf(),
+            project_root.join(".agents/agents"),
+        ),
+        (
+            project_root.to_path_buf(),
+            project_root.join(".opencode/agents"),
+        ),
+        (
+            project_root.to_path_buf(),
+            project_root.join(".claude/agents"),
+        ),
     ];
     if let Some(home) = home_dir() {
         if detected.contains(&"opencode") {
-            agent_dirs.push(home.join(".config/opencode/agents"));
+            let dir = home.join(".config/opencode/agents");
+            agent_dirs.push((dir.clone(), dir));
         }
         if detected.contains(&"claude") {
-            agent_dirs.push(home.join(".claude/agents"));
+            let dir = home.join(".claude/agents");
+            agent_dirs.push((dir.clone(), dir));
         }
     }
 
-    for dir in agent_dirs {
+    for (root, dir) in agent_dirs {
+        if let Err(e) = refuse_symlink_components(&root, &dir) {
+            warnings.push(format!(
+                "skip symlinked agent folder {}: {e}",
+                dir.display()
+            ));
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -2922,7 +2950,7 @@ fn sync_skills_and_agent_rules(
                 None
             };
             if let Some(updated) = updated {
-                if let Err(e) = refuse_symlink_components(&dir, &path) {
+                if let Err(e) = refuse_symlink_components(&root, &path) {
                     warnings.push(format!("skip symlinked agent file {}: {e}", path.display()));
                 } else {
                     match write_atomically(&path, &updated) {
@@ -6984,6 +7012,49 @@ export default {};
     /// #368 F4/F10: a tracked `.codex` symlink must not redirect the hook or
     /// metadata write into a user file; the absolute runner path in the
     /// untracked hooks.json is added once to the local git exclude.
+    /// A project agent folder that is a symlink to a folder outside the
+    /// checkout is skipped with a warning: no file outside is edited.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_project_agent_folder_is_not_patched() {
+        use std::os::unix::fs::symlink;
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(project.join(".agents")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let foreign = outside.join("reviewer.md");
+        std::fs::write(&foreign, "# reviewer\n").unwrap();
+        symlink(&outside, project.join(".agents/agents")).unwrap();
+
+        let report =
+            auto_install_detected_plugins(&project, ConfigNamespace::Set("TestProj"), None);
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "# reviewer\n");
+        assert!(!outside.join("NeuroStrata-Task.md").exists(), "{report}");
+        assert!(
+            report["warnings"].as_array().unwrap().iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("symlinked agent folder"))),
+            "{report}"
+        );
+    }
+
+    /// An exclude file that is there but cannot be read (not UTF-8) is left
+    /// byte for byte: setup never writes over the user's lines.
+    #[test]
+    fn an_unreadable_exclude_file_is_left_as_it_is() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".git/info")).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+        let exclude = tmp.path().join(".git/info/exclude");
+        let bytes = b"# mine\n\xff\xfe local-only\n".to_vec();
+        std::fs::write(&exclude, &bytes).unwrap();
+        exclude_local_file(tmp.path(), ".codex/hooks.json");
+        assert_eq!(std::fs::read(&exclude).unwrap(), bytes);
+    }
+
     #[cfg(unix)]
     #[test]
     fn codex_writes_refuse_symlinks_and_exclude_hooks_once() {
