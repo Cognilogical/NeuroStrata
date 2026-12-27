@@ -1179,6 +1179,18 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// Get a specific memory by its ID, returning its vector and payload
     async fn get(&self, namespace: &str, id: &str) -> Result<Option<(Vec<f32>, MemoryPayload)>>;
 
+    /// The cosine distance (1 - cosine similarity) from `vector` to the stored
+    /// embedding of each listed row in `namespace`; a row with no usable
+    /// embedding is left out. `None` when this store cannot measure it.
+    async fn embedding_cosine_distances(
+        &self,
+        _namespace: &str,
+        _ids: &[String],
+        _vector: &[f32],
+    ) -> Result<Option<HashMap<String, f32>>> {
+        Ok(None)
+    }
+
     /// The payloads of the rows in `namespaces` whose id is in `ids`, without
     /// their vectors; ids with no row are left out. The default reads them one
     /// by one; a store that can answer in one query should override it.

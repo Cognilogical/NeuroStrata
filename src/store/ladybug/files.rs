@@ -1368,6 +1368,38 @@ impl LadybugStore {
         ids: &[String],
         vector: &[f32],
     ) -> Result<HashMap<String, f32>> {
+        self.embedding_measures(namespace, ids, vector, "array_distance", |d| {
+            (d.is_finite() && d >= 0.0).then_some(d as f32)
+        })
+        .await
+    }
+
+    /// The cosine distance (1 - cosine similarity) from `vector` to the
+    /// stored embedding of each listed memory: lower is closer, and unlike
+    /// [`Self::embedding_distances`] it does not depend on the vectors being
+    /// normalized. Same bounds and identity check.
+    pub async fn embedding_cosine_distances(
+        &self,
+        namespace: &str,
+        ids: &[String],
+        vector: &[f32],
+    ) -> Result<HashMap<String, f32>> {
+        self.embedding_measures(namespace, ids, vector, "array_cosine_similarity", |s| {
+            s.is_finite().then(|| (1.0 - s).clamp(0.0, 2.0) as f32)
+        })
+        .await
+    }
+
+    /// One engine array function from `vector` to each listed memory's
+    /// embedding, turned into a distance by `to_distance` (`None` drops it).
+    async fn embedding_measures(
+        &self,
+        namespace: &str,
+        ids: &[String],
+        vector: &[f32],
+        function: &'static str,
+        to_distance: fn(f64) -> Option<f32>,
+    ) -> Result<HashMap<String, f32>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1375,7 +1407,7 @@ impl LadybugStore {
         // so this read refuses the same way vector search does.
         self.check_data_bearing_identity()?;
         let query = format!(
-            "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id IN [{}] RETURN m.id, array_distance(m.embedding, {})",
+            "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id IN [{}] RETURN m.id, {function}(m.embedding, {})",
             escape_ladybug_string(namespace),
             ids.iter()
                 .map(|id| format!("'{}'", escape_ladybug_string(id)))
@@ -1387,10 +1419,13 @@ impl LadybugStore {
             let mut distances: HashMap<String, f32> = HashMap::new();
             for row in conn.query(&query)? {
                 let row = row.row_result()?;
-                let distance = match &row[1] {
-                    lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => *f,
-                    lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => *d as f32,
+                let raw = match &row[1] {
+                    lbug::Value::Float(f) => *f as f64,
+                    lbug::Value::Double(d) => *d,
                     _ => continue,
+                };
+                let Some(distance) = to_distance(raw) else {
+                    continue;
                 };
                 let id = format!("{}", row[0]);
                 let best = distances.entry(id).or_insert(distance);

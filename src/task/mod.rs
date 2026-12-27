@@ -246,6 +246,11 @@ const RULING_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const RULING_REREAD_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 /// Max note chars used for embed/lexical search input.
 const RULING_NOTE_MAX_CHARS: usize = 2000;
+/// The largest cosine distance between the ruling clause and a stored row
+/// that still lets the nudge name the row. Without it the nudge always named
+/// three rows, however unrelated (neurostrata-9s2a); naming none is right
+/// when nothing is close.
+const RULING_MAX_DISTANCE: f32 = 0.285;
 /// Characters of each named memory shown in the nudge.
 const RULING_RULE_PREVIEW_CHARS: usize = 120;
 /// Candidate ids one re-read call carries: a failed chunk loses only its own
@@ -284,6 +289,25 @@ fn capped_note(note: &str) -> &str {
     match note.char_indices().nth(RULING_NOTE_MAX_CHARS) {
         Some((idx, _)) => &note[..idx],
         None => note,
+    }
+}
+
+/// What the ruling search embeds and matches: the detected ruling clauses
+/// alone, not the whole note. A long status note covers many topics, and
+/// searching all of it named rows that matched those topics, not the ruling
+/// (neurostrata-9s2a). A note with no detected clause falls back to the
+/// capped note.
+fn ruling_query(note: &str) -> String {
+    let mut clauses: Vec<String> = Vec::new();
+    for sig in crate::task::intent::detect_ruling_signals(note) {
+        if !clauses.contains(&sig.excerpt) {
+            clauses.push(sig.excerpt);
+        }
+    }
+    if clauses.is_empty() {
+        capped_ruling_note(note)
+    } else {
+        clauses.join("\n")
     }
 }
 
@@ -400,11 +424,51 @@ async fn ruling_search_round(
     }
 }
 
+/// The cosine distance from the ruling clause to each hit `nameable` accepts,
+/// read from the stored embeddings (the hybrid score is a fused rank, not a
+/// distance). A row with no distance is beyond the floor, so a store that
+/// cannot measure distance names nothing: an unmeasured row is never named
+/// as related.
+async fn ruling_distances(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    hits: &[SearchResult],
+    nameable: &impl Fn(&SearchResult) -> bool,
+    vector: &[f32],
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<HashMap<String, f32>> {
+    let ids: Vec<String> = hits
+        .iter()
+        .filter(|r| nameable(r))
+        .map(|r| r.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let store2 = Arc::clone(store);
+    let ns = namespace.to_string();
+    let vector = vector.to_vec();
+    let mut handle = tokio::spawn(crate::store::ladybug::as_current_caller(async move {
+        store2.embedding_cosine_distances(&ns, &ids, &vector).await
+    }));
+    match tokio::time::timeout_at(deadline, &mut handle).await {
+        Ok(Ok(result)) => result.map(Option::unwrap_or_default),
+        Ok(Err(e)) => Err(anyhow::anyhow!(
+            "measuring the rule distances panicked: {e}"
+        )),
+        Err(_) => {
+            handle.abort();
+            anyhow::bail!("measuring the rule distances timed out")
+        }
+    }
+}
+
 /// The rows a ruling note may change: up to four times
-/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note.
+/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the ruling clauses
+/// ([`ruling_query`]), each within [`RULING_MAX_DISTANCE`] of them.
 /// F0453 contract: when hybrid search is unavailable, this falls back to a
-/// vector-only search (no hybrid/domain ranking), so related-row ordering may
-/// differ from the Ladybug hybrid path.
+/// vector-only search, and as that backend cannot measure distance it names
+/// nothing ([`ruling_distances`]).
 /// that [`ruling_may_name`] accepts, in the search's own order, de-duplicated
 /// across widening rounds. The surplus lets the re-read backfill rows a
 /// candidate lost after the search. A row the caller may not read is dropped
@@ -421,7 +485,7 @@ async fn rules_a_ruling_may_change(
     principal: Option<&str>,
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<Vec<RulingRelated>> {
-    let note = capped_ruling_note(note);
+    let note = ruling_query(note);
     let emb2 = Arc::clone(emb);
     let note_owned = note.clone();
     let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });
@@ -486,18 +550,38 @@ async fn rules_a_ruling_may_change(
         };
         let hit_count = hits.len();
         let now = chrono::Utc::now().timestamp();
+        let nameable = |r: &SearchResult| {
+            ruling_may_name(&r.payload, now) && reader_may_see(principal, &r.payload)
+        };
+        let distances = match ruling_distances(
+            store, namespace, &hits, &nameable, &vector, deadline,
+        )
+        .await
+        {
+            Ok(d) => d,
+            Err(e) if found.is_empty() => return Err(e),
+            Err(e) => {
+                tracing::warn!(error = %e, "ruling nudge: measuring a later round failed; keeping earlier rows");
+                break;
+            }
+        };
+        // A row is close enough when its distance is within the floor.
+        let close = |r: &SearchResult| {
+            distances
+                .get(&r.id)
+                .is_some_and(|&x| x <= RULING_MAX_DISTANCE)
+        };
         // The closest rows by meaning that may be named come first, as in a
         // search page, so the three-row nudge does not drop them by score.
         let mut hits = hits;
-        crate::traits::put_meaning_kept_first(&mut hits, |r| {
-            ruling_may_name(&r.payload, now) && reader_may_see(principal, &r.payload)
-        });
+        let nameable_in_round = hits.iter().filter(|r| nameable(r)).count();
+        crate::traits::put_meaning_kept_first(&mut hits, |r| nameable(r) && close(r));
         // The round's kept rows lead the eligible rows; the cap waits until
         // both are taken so a full list never drops the second one.
         let mut eligible_in_round = 0usize;
         for r in hits {
             let rank = crate::traits::meaning_rank(&r.evidence);
-            if !ruling_may_name(&r.payload, now) || !reader_may_see(principal, &r.payload) {
+            if !nameable(&r) || !close(&r) {
                 continue;
             }
             eligible_in_round += 1;
@@ -530,7 +614,10 @@ async fn rules_a_ruling_may_change(
         // exhaustion -- a backend may cap a page below the requested limit
         // while later rows exist -- so only a round with nothing new (or the
         // widest fetch) ends the loop.
+        // A round whose nameable rows are all beyond the distance floor ends
+        // the search too: a wider page adds rows that rank lower still.
         if found.len() >= RULING_RELATED_LIMIT * 4
+            || (nameable_in_round > 0 && eligible_in_round == 0)
             || hit_count <= previous_hits
             || fetch >= RULING_SEARCH_FETCH_MAX
         {

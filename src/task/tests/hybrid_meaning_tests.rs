@@ -232,3 +232,132 @@ async fn task_context_evidence_has_no_ranking_derivations() {
     );
     assert!(text.contains("\"vector\""), "{text}");
 }
+
+/// Rules that share the note's words but lie beyond the distance floor are
+/// not named: the nudge names nothing rather than three unrelated rows
+/// (neurostrata-9s2a).
+#[tokio::test]
+async fn ruling_nudge_names_no_rule_beyond_the_distance_floor() {
+    let store = temp_store().await;
+    store.init("MyProj").await.expect("create the schema");
+    let note = "Owner: no need to wait for fork CI; builds are slow";
+    let q = StubEmbedder.embed(&ruling_query(note)).await.unwrap();
+    for i in 0..6 {
+        seed_vector_row(
+            &store,
+            "MyProj",
+            &format!("far-rule-{i}"),
+            "rule",
+            &format!("wait for fork CI because builds are slow, case {i}"),
+            tilted_from(&q, 1.4 + 0.01 * i as f32),
+        )
+        .await;
+    }
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
+    assert!(
+        rows.is_empty(),
+        "{:?}",
+        rows.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+    let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
+    let nudge = nudge.as_str().expect("a nudge");
+    assert!(!nudge.contains("This may change"), "{nudge}");
+}
+
+/// A rule within the floor is named and one beyond it is not, even when the
+/// far one also matches the note's words.
+#[tokio::test]
+async fn ruling_nudge_names_the_close_rule_and_drops_the_far_one() {
+    let store = temp_store().await;
+    store.init("MyProj").await.expect("create the schema");
+    let note = "Owner: no need to wait for fork CI; builds are slow";
+    let q = StubEmbedder.embed(&ruling_query(note)).await.unwrap();
+    seed_vector_row(
+        &store,
+        "MyProj",
+        "close-rule",
+        "rule",
+        "Ship releases only after a second review.",
+        tilted_from(&q, 0.3),
+    )
+    .await;
+    seed_vector_row(
+        &store,
+        "MyProj",
+        "far-rule",
+        "rule",
+        "wait for fork CI because builds are slow",
+        tilted_from(&q, 1.4),
+    )
+    .await;
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["close-rule"], "{ids:?}");
+}
+
+/// The search runs on the ruling clause, not on the rest of a status note.
+#[test]
+fn ruling_query_is_the_ruling_clause_alone() {
+    let note = "HANDOFF 15:52Z. Pool ok, gate 32, main e642c2e0a unchanged. Fork CI green. \
+                The owner said keep the board in one file.";
+    let query = ruling_query(note);
+    assert!(query.contains("keep the board in one file"), "{query}");
+    assert!(!query.contains("HANDOFF"), "{query}");
+    assert!(!query.contains("gate 32"), "{query}");
+}
+
+/// A store that cannot measure embedding distance names nothing, even for a
+/// rule its search returns: an unmeasured row is never named as related.
+#[tokio::test]
+async fn ruling_nudge_names_nothing_without_a_distance_measure() {
+    let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+    let note = "Owner: no need to wait for fork CI; builds are slow";
+    let q = StubEmbedder.embed(&ruling_query(note)).await.unwrap();
+    seed_vector_row(
+        &store,
+        "MyProj",
+        "same-rule",
+        "rule",
+        "wait for fork CI because builds are slow",
+        q.clone(),
+    )
+    .await;
+    let hits = store.search("MyProj", q, 20, false, false).await.unwrap();
+    assert!(
+        hits.iter().any(|r| r.id == "same-rule"),
+        "the mock search returns the rule"
+    );
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
+    assert!(
+        rows.is_empty(),
+        "{:?}",
+        rows.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+}

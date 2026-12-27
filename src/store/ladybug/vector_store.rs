@@ -1261,6 +1261,17 @@ impl VectorStore for LadybugStore {
         self.get_row(namespace, id, false).await
     }
 
+    async fn embedding_cosine_distances(
+        &self,
+        namespace: &str,
+        ids: &[String],
+        vector: &[f32],
+    ) -> Result<Option<HashMap<String, f32>>> {
+        LadybugStore::embedding_cosine_distances(self, namespace, ids, vector)
+            .await
+            .map(Some)
+    }
+
     async fn get_many(
         &self,
         namespaces: &[&str],

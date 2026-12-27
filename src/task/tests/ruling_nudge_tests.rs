@@ -720,8 +720,10 @@ impl Embedder for RecordingEmbedder {
     }
 }
 
+/// The embedder gets the ruling clauses alone, bounded, never the rest of a
+/// long note (neurostrata-9s2a).
 #[tokio::test]
-async fn ruling_nudge_caps_embed_input_at_2000_chars() {
+async fn ruling_nudge_embeds_only_the_ruling_clause() {
     let store = store_with_namespace("MyProj").await;
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorder: Arc<dyn Embedder> = Arc::new(RecordingEmbedder {
@@ -740,7 +742,11 @@ async fn ruling_nudge_caps_embed_input_at_2000_chars() {
     .expect("a ruling note");
     let texts = seen.lock().expect("recording lock").clone();
     assert_eq!(texts.len(), 1);
-    assert_eq!(texts[0].chars().count(), RULING_NOTE_MAX_CHARS);
+    assert!(
+        texts[0].chars().count() < RULING_NOTE_MAX_CHARS,
+        "{:?}",
+        texts[0]
+    );
     assert!(
         texts[0].contains("Owner: no need to wait"),
         "embed input must keep the ruling clause: {:?}",
@@ -767,7 +773,11 @@ async fn ruling_nudge_caps_embed_input_at_2000_chars() {
     .expect("a ruling note");
     let texts = seen.lock().expect("recording lock").clone();
     assert_eq!(texts.len(), 1);
-    assert_eq!(texts[0].chars().count(), RULING_NOTE_MAX_CHARS);
+    assert!(
+        !texts[0].contains("éééé"),
+        "the prefix is not a ruling: {:?}",
+        texts[0]
+    );
     assert!(
         texts[0].contains("Decided to retain the index."),
         "embed input must include the late ruling clause: {:?}",
@@ -1288,6 +1298,27 @@ impl VectorStore for HeldTurnSearchStore {
         limit: usize,
     ) -> anyhow::Result<Vec<SearchResult>> {
         self.inner.list_marked_registry_rows(namespace, limit).await
+    }
+    /// Canned rows are not stored, so the double measures them as the same
+    /// text as the query; other rows go to the inner store.
+    async fn embedding_cosine_distances(
+        &self,
+        namespace: &str,
+        ids: &[String],
+        vector: &[f32],
+    ) -> anyhow::Result<Option<HashMap<String, f32>>> {
+        if let Some(canned) = &self.canned_search {
+            return Ok(Some(
+                canned
+                    .iter()
+                    .filter(|r| ids.contains(&r.id))
+                    .map(|r| (r.id.clone(), 0.0))
+                    .collect(),
+            ));
+        }
+        self.inner
+            .embedding_cosine_distances(namespace, ids, vector)
+            .await
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
