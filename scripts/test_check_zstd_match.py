@@ -27,7 +27,7 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.repo = self.root / "repo"
         self.write(self.lbug / "Cargo.toml", '[package]\nname = "lbug"\nversion = "0.24.1"\n\n[dependencies]\nversion_check = "0.9"\n')
         self.cargo_config('{ value = "0.24.1", force = true }')
-        self.workflow("ci.yml", "0.24.1")
+        self.write(self.repo / ".github/workflows/ci.yml", "jobs:\n  build:\n    steps:\n      - run: cargo build --locked\n")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -152,63 +152,44 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("config.toml sets LBUG_PRECOMPILED_RUN_ID", r.stdout)
 
-    def test_a_second_engine_value_fails(self):
+    def test_any_engine_variable_outside_the_config_fails(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)
         cases = {
-            ".github/workflows/nightly.yml": "jobs:\n  w:\n    env: {LBUG_VERSION: '0.25.0'}\n",
-            "scripts/build.sh": "#!/bin/sh\nexport LBUG_VERSION=0.25.0\ncargo build\n",
-            "scripts/build.ps1": "$env:LBUG_VERSION = '0.25.0'\n& cargo build\n",
+            ".github/workflows/w.yml": [
+                "    env:\n      LBUG_VERSION: '0.24.1'\n",
+                "    env: {LBUG_VERSION: '0.25.0'}\n",
+                "    env:\n      lbug_version: '0.25.0'\n",
+                "      - run: cargo build --config 'env.LBUG_VERSION={value=\"0.25.0\",force=true}'\n",
+                "      - run: cargo build --config env.LBUG_VERSION.value=0.25.0 --config env.LBUG_VERSION.force=true\n",
+                "      - run: echo 'a#b'; export LBUG_PRECOMPILED_RUN_ID=1\n",
+                "      LBUG_SOURCE_DIR: /src/lbug\n",
+                "      LBUG_GITHUB_REPOSITORY: someone/fork\n",
+            ],
+            "scripts/build.sh": ["export LBUG_LIBRARY_DIR=/opt/lbug\n", "LBUG_VERSION=0.25.0 cargo build\n"],
+            "scripts/build.ps1": [
+                "$env:LBUG_PRECOMPILED_RUN_ID = '1'\n",
+                "Set-Item Env:LBUG_VERSION '0.25.0'\n",
+                "[Environment]::SetEnvironmentVariable('LBUG_VERSION', '0.25.0')\n",
+            ],
         }
-        for rel, text in cases.items():
-            self.write(self.repo / rel, text)
-            r = self.run_check()
-            self.assertEqual(r.returncode, 1, rel)
-            self.assertIn(f"{pathlib.Path(rel).name} sets 0.25.0", r.stdout)
-            (self.repo / rel).unlink()
+        for rel, texts in cases.items():
+            for text in texts:
+                self.write(self.repo / rel, text)
+                r = self.run_check()
+                self.assertEqual(r.returncode, 1, text)
+                self.assertIn(pathlib.Path(rel).name, r.stdout)
+                (self.repo / rel).unlink()
 
-    def test_a_matching_second_value_passes(self):
+    def test_a_lowercase_or_duplicate_config_key_fails(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)
-        self.assertEqual(self.run_check().returncode, 0)
-
-    def test_a_library_dir_in_a_workflow_fails(self):
-        self.lbug_versions("1.5.7")
-        self.zstd_sys(1, 5, 7)
-        self.write(self.repo / ".github/workflows/ci.yml", "env:\n  LBUG_LIBRARY_DIR: /opt/lbug\n")
-        r = self.run_check()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("LBUG_LIBRARY_DIR in ci.yml", r.stdout)
-
-    def test_powershell_and_other_source_overrides_fail(self):
-        self.lbug_versions("1.5.7")
-        self.zstd_sys(1, 5, 7)
-        for line in [
-            "      - run: $env:LBUG_PRECOMPILED_RUN_ID = '1'",
-            "      LBUG_SOURCE_DIR: /src/lbug",
-            "      LBUG_GITHUB_REPOSITORY: someone/fork",
-        ]:
-            self.write(self.repo / ".github/workflows/win.yml", "jobs:\n  w:\n    steps:\n" + line + "\n")
-            r = self.run_check()
-            self.assertEqual(r.returncode, 1, line)
-            self.assertIn("win.yml", r.stdout)
-
-    def test_more_override_forms(self):
-        self.lbug_versions("1.5.7")
-        self.zstd_sys(1, 5, 7)
-        bad = {
-            ".github/workflows/w.yml": "    steps:\n      - run: cargo build --config 'env.LBUG_VERSION={value=\"0.25.0\",force=true}'\n",
-            ".github/workflows/x.yml": "    env:\n      lbug_version: '0.25.0'\n",
-            ".github/workflows/y.yml": "      - run: echo 'a#b'; export LBUG_PRECOMPILED_RUN_ID=1\n",
-            "scripts/build.sh": "export LBUG_LIBRARY_DIR=/opt/lbug\n",
-            "scripts/build.ps1": "$env:LBUG_PRECOMPILED_RUN_ID = '1'\n",
-        }
-        for rel, text in bad.items():
-            self.write(self.repo / rel, text)
-            self.assertEqual(self.run_check().returncode, 1, rel)
-            (self.repo / rel).unlink()
-        self.write(self.repo / "scripts/build.sh", 'if [ "$LBUG_VERSION" == "x" ]; then :; fi\n')
-        self.assertEqual(self.run_check().returncode, 0, "a comparison is not an assignment")
+        for extra in ['lbug_precompiled_run_id = "1"', 'lbug_version = "0.25.0"']:
+            self.write(
+                self.repo / ".cargo/config.toml",
+                f'[env]\nLBUG_VERSION = {{ value = "0.24.1", force = true }}\n{extra}\n',
+            )
+            self.assertEqual(self.run_check().returncode, 1, extra)
 
     def test_a_run_id_named_in_a_comment_passes(self):
         self.lbug_versions("1.5.7")

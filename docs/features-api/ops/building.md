@@ -487,13 +487,14 @@ can resolve a newer lbug than the pin; CI's `--locked` builds
 and the check below keep the two equal.
 
 CI runs `scripts/check-zstd-match.py`, which fails when lbug's zstd and
-`zstd-sys`'s differ, when the config pin names another lbug than `Cargo.lock`,
-when a workflow or `scripts/build.sh` / `scripts/build.ps1` sets a different
-`LBUG_VERSION` (the config is the one value),
-or when the config, a workflow or a build script sets `LBUG_PRECOMPILED_RUN_ID` or
-`LBUG_LIBRARY_DIR`, `LBUG_SOURCE_DIR` or `LBUG_GITHUB_REPOSITORY`, which pick
-another archive or source tree. A source build
-(`LBUG_BUILD_FROM_SOURCE`) compiles the same bundled zstd, so it is allowed. When a lbug or zstd bump trips
+`zstd-sys`'s differ or when the config pin names another lbug than `Cargo.lock`.
+Because the config is the one place the engine is chosen, it also fails when a
+workflow, `scripts/build.sh` or `scripts/build.ps1` names `LBUG_VERSION` at all,
+or any of `LBUG_PRECOMPILED_RUN_ID`, `LBUG_LIBRARY_DIR`, `LBUG_SOURCE_DIR` and
+`LBUG_GITHUB_REPOSITORY`, which pick another archive or source tree (in any
+case, outside comments), and when the config sets one of those. A plain source
+build (`LBUG_BUILD_FROM_SOURCE`) compiles the same bundled zstd, so it is
+allowed. When a lbug or zstd bump trips
 it, pick the `zstd-sys` release `<v>+zstd.<lbug's zstd>`, a `zstd-safe` whose
 `zstd-sys` requirement allows it, and a `zstd` whose `zstd-safe` requirement
 allows that, then pin all three from the top: `cargo update -p zstd --precise

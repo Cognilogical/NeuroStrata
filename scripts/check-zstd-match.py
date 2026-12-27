@@ -10,9 +10,9 @@ makes the duplicates identical code. This check fails when a lbug or zstd
 bump breaks that, before a mixed binary ships. LBUG_VERSION picks the prebuilt
 engine archive the binary actually links, so it also checks the one pin every
 build uses: .cargo/config.toml's forced [env] LBUG_VERSION, which must name the
-lbug in Cargo.lock. No workflow or build script may set a second LBUG_VERSION,
-and neither they nor the config may set the lbug variables that pick another
-archive or source tree (OTHER_ARCHIVE below).
+lbug in Cargo.lock. Workflows and build scripts may not name LBUG_VERSION or
+the lbug variables that pick another archive or source tree (OTHER_ARCHIVE
+below), and the config may not set those either.
 
 Usage:
   check-zstd-match.py                      # resolve both crates via cargo metadata
@@ -72,11 +72,11 @@ OTHER_ARCHIVE = (
     "LBUG_SOURCE_DIR",
     "LBUG_GITHUB_REPOSITORY",
 )
-# Assignments in YAML (`KEY:`), shell (`KEY=`), PowerShell (`$env:KEY =`) and
-# workflow expressions; a word boundary, not a list of prefixes.
-RUN_ID = re.compile(
-    r"""\b(""" + "|".join(OTHER_ARCHIVE) + r""")\b['"]?\s*(?:[:]|=(?!=))""", re.IGNORECASE
-)
+# .cargo/config.toml is the one place these are set, so outside comments the
+# workflows and build scripts may not name them at all. A mention, not an
+# assignment form, is what counts: env names are case-insensitive on Windows
+# and Cargo, YAML, shell and PowerShell each have several ways to set one.
+MENTION = re.compile(r"\b(" + "|".join(("LBUG_VERSION",) + OTHER_ARCHIVE) + r")\b", re.IGNORECASE)
 
 
 def code_part(line: str) -> str:
@@ -108,9 +108,14 @@ def cargo_config_pin(root: pathlib.Path) -> tuple[str | None, str | None]:
     if not config.is_file():
         return None, f"{config} is missing"
     env = tomllib.loads(config.read_text(encoding="utf-8")).get("env", {})
+    keys = {}
+    for k in env:
+        keys.setdefault(k.upper(), []).append(k)
     for name in OTHER_ARCHIVE:
-        if name in env:
-            return None, f".cargo/config.toml sets {name}, which links another engine archive"
+        if name in keys:
+            return None, f".cargo/config.toml sets {keys[name][0]}, which links another engine archive"
+    if keys.get("LBUG_VERSION", ["LBUG_VERSION"]) != ["LBUG_VERSION"]:
+        return None, ".cargo/config.toml must set LBUG_VERSION once, under that exact name"
     entry = env.get("LBUG_VERSION")
     if not isinstance(entry, dict) or not entry.get("force") or not isinstance(entry.get("value"), str):
         return None, (
@@ -121,12 +126,6 @@ def cargo_config_pin(root: pathlib.Path) -> tuple[str | None, str | None]:
 
 
 # A second LBUG_VERSION value: YAML `KEY: v`, shell `KEY=v`, PowerShell `$env:KEY = 'v'`.
-# Windows environment names are case-insensitive; `env.` covers `--config env.KEY=...`.
-SECOND_PIN = re.compile(
-    r"""\bLBUG_VERSION\b['"]?\s*(?:[:]|=(?!=))\s*['"]?([^'",}\s#]+)""", re.IGNORECASE
-)
-
-
 def pinned_files(root: pathlib.Path) -> list[pathlib.Path]:
     """Files that run builds: the workflows and the repo's build scripts."""
     files = sorted((root / ".github" / "workflows").glob("*.y*ml"))
@@ -134,24 +133,13 @@ def pinned_files(root: pathlib.Path) -> list[pathlib.Path]:
     return files
 
 
-def second_pins(root: pathlib.Path, pin: str) -> list[str]:
-    """Any LBUG_VERSION set outside .cargo/config.toml with another value."""
+def mentions(root: pathlib.Path) -> list[str]:
+    """Each place a workflow or build script names an engine variable."""
     hits = []
     for f in pinned_files(root):
-        for line in f.read_text(encoding="utf-8").splitlines():
-            for v in SECOND_PIN.findall(code_part(line)):
-                if v.upper() != pin.upper():
-                    hits.append(f"{f.name} sets {v}")
-    return hits
-
-
-def run_id_workflows(root: pathlib.Path) -> list[str]:
-    hits = []
-    for wf in pinned_files(root):
-        for line in wf.read_text(encoding="utf-8").splitlines():
-            m = RUN_ID.search(code_part(line))
-            if m:
-                hits.append(f"{m.group(1)} in {wf.name}")
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            for name in MENTION.findall(code_part(line)):
+                hits.append(f"{f.name}:{n} names {name}")
     return hits
 
 
@@ -228,16 +216,12 @@ def main() -> int:
             f"{lbug_version}; move LBUG_VERSION with the lbug crate"
         )
         return 1
-    seconds = second_pins(args.root, pin)
-    if seconds:
+    named = mentions(args.root)
+    if named:
         print(
-            f"FAIL: .cargo/config.toml is the one engine pin (lbug {pin}); a second value "
-            "elsewhere would disagree with it: " + "; ".join(seconds)
+            f"FAIL: .cargo/config.toml is the one place the engine is chosen (lbug {pin}); "
+            "workflows and build scripts must not set lbug's engine variables: " + "; ".join(named)
         )
-        return 1
-    run_ids = run_id_workflows(args.root)
-    if run_ids:
-        print(f"FAIL: these link another engine archive than LBUG_VERSION names: {', '.join(run_ids)}")
         return 1
     print(f"zstd-match: OK (lbug {lbug_version}, engine pinned in .cargo/config.toml; zstd {bundled} on both sides)")
     return 0
