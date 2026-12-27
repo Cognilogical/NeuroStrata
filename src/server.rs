@@ -15559,50 +15559,68 @@ pub(crate) async fn lookup_effective_row(
 }
 
 pub(crate) async fn resolve_namespace(store: &Arc<dyn VectorStore>, requested: &str) -> String {
-    match store.list_namespaces().await {
-        Ok(existing) => {
-            // An exact name always wins. Only when nothing matches exactly does
-            // case decide, so a caller naming a namespace that really exists is
-            // never redirected to a differently-cased neighbour.
-            if existing.iter().any(|known| known == requested) {
-                return requested.to_string();
-            }
-            let mut candidates: Vec<String> = existing
-                .into_iter()
-                .filter(|known| known.eq_ignore_ascii_case(requested))
-                .collect();
+    // A namespace that cannot be verified is used as given: refusing the
+    // write would be worse than writing it where the caller asked.
+    resolve_namespace_reads(store, requested, false)
+        .await
+        .unwrap_or_else(|_| requested.to_string())
+}
 
-            match candidates.len() {
-                0 => requested.to_string(),
-                1 => candidates.remove(0),
-                _ => {
-                    // Two spellings already exist. Row order is not a decision,
-                    // so take the fuller namespace and say what was passed over.
-                    candidates.sort();
-                    let mut best = candidates[0].clone();
-                    let mut best_len = 0usize;
-                    for candidate in &candidates {
-                        let held = store
-                            .list(candidate, None, None)
-                            .await
-                            .map(|m| m.len())
-                            .unwrap_or(0);
-                        if held > best_len {
-                            best_len = held;
-                            best = candidate.clone();
-                        }
-                    }
-                    eprintln!(
-                        "WARNING: '{}' matches {:?}; using '{}', which holds the most memories. Merge them with: neurostrata-mcp move <from> <id> <to>",
-                        requested, candidates, best
-                    );
-                    best
+/// [`resolve_namespace`] that fails on any catalog or candidate read error
+/// instead of guessing, for a reply that must not be built from a namespace
+/// it could not verify (the `golden_rules` trigger).
+pub(crate) async fn try_resolve_namespace(
+    store: &Arc<dyn VectorStore>,
+    requested: &str,
+) -> anyhow::Result<String> {
+    resolve_namespace_reads(store, requested, true).await
+}
+
+/// With `strict`, a failed candidate read is an error; without it, the
+/// candidate counts as empty.
+async fn resolve_namespace_reads(
+    store: &Arc<dyn VectorStore>,
+    requested: &str,
+    strict: bool,
+) -> anyhow::Result<String> {
+    let existing = store.list_namespaces().await?;
+    // An exact name always wins. Only when nothing matches exactly does
+    // case decide, so a caller naming a namespace that really exists is
+    // never redirected to a differently-cased neighbour.
+    if existing.iter().any(|known| known == requested) {
+        return Ok(requested.to_string());
+    }
+    let mut candidates: Vec<String> = existing
+        .into_iter()
+        .filter(|known| known.eq_ignore_ascii_case(requested))
+        .collect();
+
+    match candidates.len() {
+        0 => Ok(requested.to_string()),
+        1 => Ok(candidates.remove(0)),
+        _ => {
+            // Two spellings already exist. Row order is not a decision,
+            // so take the fuller namespace and say what was passed over.
+            candidates.sort();
+            let mut best = candidates[0].clone();
+            let mut best_len = 0usize;
+            for candidate in &candidates {
+                let held = match store.list(candidate, None, None).await {
+                    Ok(m) => m.len(),
+                    Err(e) if strict => return Err(e),
+                    Err(_) => 0,
+                };
+                if held > best_len {
+                    best_len = held;
+                    best = candidate.clone();
                 }
             }
+            eprintln!(
+                "WARNING: '{}' matches {:?}; using '{}', which holds the most memories. Merge them with: neurostrata-mcp move <from> <id> <to>",
+                requested, candidates, best
+            );
+            Ok(best)
         }
-        // A namespace that cannot be verified is used as given: refusing the
-        // write would be worse than writing it where the caller asked.
-        Err(_) => requested.to_string(),
     }
 }
 

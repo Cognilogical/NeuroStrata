@@ -196,7 +196,14 @@ pub async fn golden_rules_plan(
     if golden.give_back_only {
         return plan_reply(Vec::new(), Vec::new(), applied);
     }
-    let namespace = crate::server::resolve_namespace(store, &golden.namespace).await;
+    // A failed catalog or candidate read is an error, never a guess.
+    let namespace = match crate::server::try_resolve_namespace(store, &golden.namespace).await {
+        Ok(ns) => ns,
+        Err(e) => {
+            tracing::warn!(operation = "golden_rules", error = %e, "could not resolve namespace");
+            return plan_error("Golden Rules could not be read", applied);
+        }
+    };
     // Claim's principal and claim's access check: a restricted rule reaches
     // exactly the principals claim serves it to. The error is logged, never
     // returned, so it cannot carry a restricted rule's id or text.
@@ -1816,6 +1823,9 @@ mod plan_tests {
         assert!(!reply.to_string().contains("SECRET"));
     }
 
+    /// A failed catalog or candidate read during namespace resolution
+    /// answers the fixed error and records nothing: never a selection from
+    /// a guessed namespace.
     #[tokio::test]
     async fn golden_rules_resolution_fallbacks() {
         let (_tmp, inner) = temp_store().await;
@@ -1828,33 +1838,49 @@ mod plan_tests {
         put(&inner, "Ab", "ab-1", "rule", "Ab one", pin.clone()).await;
         put(&inner, "aB", "aB-1", "rule", "aB one", pin).await;
         put(&inner, "aB", "aB-2", "fact", "aB extra", json!({})).await;
-        let ledger = DeliveredLedger::default();
+        let failed = json!({
+            "ok": false,
+            "error": "Golden Rules could not be read",
+            "give_backs_applied": true,
+            "trigger": "golden_rules"
+        });
+        let ab_scope = SessionScope::new("ab", "s1", None);
 
-        // Catalog failure: the caller's spelling is kept, so a case variant
-        // reads an empty project and gets only the global rules.
-        let mut fs = FailStore::wrap(inner.clone());
-        fs.fail_namespaces = true;
-        let store: Arc<dyn VectorStore> = Arc::new(fs);
-        let reply = call(&store, &ledger, json!({"namespace": NS.to_uppercase()})).await;
-        assert_eq!(shown(&reply), strings(&["g-1"]));
+        // Catalog failure, for an exact spelling and a case variant.
+        for namespace in [NS.to_string(), NS.to_uppercase()] {
+            let ledger = started();
+            let mut fs = FailStore::wrap(inner.clone());
+            fs.fail_namespaces = true;
+            let store: Arc<dyn VectorStore> = Arc::new(fs);
+            let args = merged(tracked("r1"), json!({"namespace": namespace}));
+            assert_eq!(call(&store, &ledger, args).await, failed, "{namespace}");
+            let next = call(&inner, &ledger, tracked("r2")).await;
+            assert_eq!(shown(&next), strings(&["gr-1", "g-1"]), "{namespace}");
+        }
 
-        // aB holds more and wins; with its read failing, Ab wins.
-        let reply = call(&inner, &ledger, json!({"namespace": "ab"})).await;
+        // aB holds more and wins; any failed candidate read is an error.
+        let reply = call(
+            &inner,
+            &DeliveredLedger::default(),
+            json!({"namespace": "ab"}),
+        )
+        .await;
         assert_eq!(shown(&reply), strings(&["aB-1", "g-1"]));
-        let fs = FailStore::wrap(inner.clone());
-        fs.fail_list.lock().unwrap().insert("aB".to_string());
-        let store: Arc<dyn VectorStore> = Arc::new(fs);
-        let reply = call(&store, &ledger, json!({"namespace": "ab"})).await;
-        assert_eq!(shown(&reply), strings(&["ab-1", "g-1"]));
-        // Every candidate read fails: the lexicographically first ("Ab") wins.
-        let fs = FailStore::wrap(inner.clone());
-        fs.fail_list
-            .lock()
-            .unwrap()
-            .extend(["aB".to_string(), "Ab".to_string()]);
-        let store: Arc<dyn VectorStore> = Arc::new(fs);
-        let reply = call(&store, &ledger, json!({"namespace": "ab"})).await;
-        assert_eq!(shown(&reply), strings(&["ab-1", "g-1"]));
+        for failing in [vec!["aB"], vec!["aB", "Ab"]] {
+            let ledger = DeliveredLedger::default();
+            ledger.begin_session_epoch(&ab_scope, EpochStart::Startup);
+            let fs = FailStore::wrap(inner.clone());
+            fs.fail_list
+                .lock()
+                .unwrap()
+                .extend(failing.iter().map(|n| n.to_string()));
+            let store: Arc<dyn VectorStore> = Arc::new(fs);
+            let args = merged(tracked("r1"), json!({"namespace": "ab"}));
+            assert_eq!(call(&store, &ledger, args).await, failed, "{failing:?}");
+            let args = merged(tracked("r2"), json!({"namespace": "ab"}));
+            let next = call(&inner, &ledger, args).await;
+            assert_eq!(shown(&next), strings(&["aB-1", "g-1"]), "{failing:?}");
+        }
     }
 
     #[tokio::test]
