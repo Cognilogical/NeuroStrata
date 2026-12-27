@@ -942,8 +942,8 @@ async fn stderr_child_latches_a_store() {
         let err = anyhow::anyhow!(DISK_FULL);
         let reason = "checkpoint skipped: test reason";
         let backoff: fn(u32) -> Duration = |_| Duration::from_secs(1);
-        PeriodicNotes::default().failed(&err, Some(reason), Duration::from_secs(60), backoff);
-        PeriodicNotes::default().failed(&err, None, Duration::from_secs(60), backoff);
+        PeriodicNotes::default().failed(&err, Some(reason), "", Duration::from_secs(60), backoff);
+        PeriodicNotes::default().failed(&err, None, "", Duration::from_secs(60), backoff);
         assert!(final_stopped(&err, Some(reason)).is_some());
     }
     if mode == "eprintln" {
@@ -985,9 +985,9 @@ fn latch_warnings_survive_a_full_disk_behind_stderr() {
         "a checkpoint failed with a storage error",
         "closing with checkpoints stopped",
         "the last shutdown was not clean",
-        "checkpoint failed and checkpoints are stopped",
-        "Retrying",
-        "final checkpoint failed and checkpoints are stopped",
+        "WARNING: checkpoint failed and checkpoints are stopped",
+        "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying",
+        "ERROR: final checkpoint failed and checkpoints are stopped",
     ] {
         assert!(
             printed.contains(line),

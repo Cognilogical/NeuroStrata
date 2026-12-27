@@ -28,7 +28,8 @@ impl PeriodicNotes {
 
     /// A checkpoint returned an error: note it and return how long to wait.
     /// `skip_reason` is the message the next checkpoint's skip would give,
-    /// when it will be skipped.
+    /// when it will be skipped. `unflushed_note` is non-empty while a forced
+    /// commit is known to be outside the WAL.
     ///
     /// A latch skip is not a failure: nothing was attempted, and the latch
     /// printed its warning. It is noted once and keeps the normal interval.
@@ -36,6 +37,7 @@ impl PeriodicNotes {
         &mut self,
         e: &anyhow::Error,
         skip_reason: Option<&str>,
+        unflushed_note: &str,
         interval: Duration,
         backoff: fn(u32) -> Duration,
     ) -> Duration {
@@ -53,7 +55,10 @@ impl PeriodicNotes {
         // quiet moment for a while, and a warning per attempt would bury the
         // log without adding anything.
         if self.failures == 1 {
-            stderr_line(format_args!("{}", first_failure_line(e, skip_reason)));
+            stderr_line(format_args!(
+                "{}",
+                first_failure_line(e, skip_reason, unflushed_note)
+            ));
         } else if self.failures.is_multiple_of(10) {
             stderr_line(format_args!(
                 "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {e}",
@@ -66,10 +71,18 @@ impl PeriodicNotes {
 
 /// The warning for the first failure in a row. When the next checkpoint will
 /// be skipped, it must not promise a retry, and it passes on the skip's own
-/// message: the recovery, and any changes a restart may lose.
-fn first_failure_line(e: &anyhow::Error, skip_reason: Option<&str>) -> String {
+/// message: the recovery, and any changes a restart may lose. While a forced
+/// commit is outside the WAL, the retry line does not say recent writes are
+/// in the log, and carries that note instead.
+fn first_failure_line(
+    e: &anyhow::Error,
+    skip_reason: Option<&str>,
+    unflushed_note: &str,
+) -> String {
     if let Some(reason) = skip_reason {
         format!("WARNING: checkpoint failed and checkpoints are stopped: {e}. {reason}")
+    } else if !unflushed_note.is_empty() {
+        format!("WARNING: checkpoint failed. Retrying: {e}.{unflushed_note}")
     } else {
         format!(
             "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {e}"
@@ -128,13 +141,13 @@ mod tests {
     fn a_skip_is_not_a_failure() {
         let mut notes = PeriodicNotes::default();
         for _ in 0..25 {
-            assert_eq!(notes.failed(&skip(), None, INTERVAL, backoff), INTERVAL);
+            assert_eq!(notes.failed(&skip(), None, "", INTERVAL, backoff), INTERVAL);
         }
         assert_eq!(notes.failures, 0);
         assert!(notes.skip_noted);
 
         let busy = anyhow::anyhow!("the database is busy");
-        assert_eq!(notes.failed(&busy, None, INTERVAL, backoff), backoff(1));
+        assert_eq!(notes.failed(&busy, None, "", INTERVAL, backoff), backoff(1));
         assert_eq!(notes.failures, 1);
 
         notes.succeeded();
@@ -148,7 +161,7 @@ mod tests {
     fn a_failure_that_stops_checkpoints_does_not_promise_a_retry() {
         let io = anyhow::anyhow!("IO exception: No space left on device");
         let reason = "checkpoint skipped: free disk space and restart. A restart may lose them.";
-        let stopped = first_failure_line(&io, Some(reason));
+        let stopped = first_failure_line(&io, Some(reason), "");
         assert!(!stopped.contains("Retrying"), "{stopped}");
         assert!(stopped.contains("checkpoints are stopped"), "{stopped}");
         assert!(
@@ -158,10 +171,19 @@ mod tests {
         assert!(!stopped.contains("stay in the log"), "{stopped}");
         // A probe that timed out: no latching text, but the latch stays set.
         let timeout = anyhow::anyhow!("timeout waiting for active transactions");
-        assert!(!first_failure_line(&timeout, Some(reason)).contains("Retrying"));
+        assert!(!first_failure_line(&timeout, Some(reason), "").contains("Retrying"));
         // Latching text in a wrapped error that never reached the latch.
         let wrapped = io.context("opening a connection");
-        assert!(first_failure_line(&wrapped, None).contains("Retrying"));
+        let retry = first_failure_line(&wrapped, None, "");
+        assert!(retry.contains("Retrying"), "{retry}");
+        assert!(retry.contains("stay in the log"), "{retry}");
+        // A retry while a forced commit is outside the WAL names that loss
+        // and does not say recent writes are in the log.
+        let note = " A COPY FROM committed outside the WAL; a restart may lose it.";
+        let unsafe_retry = first_failure_line(&timeout, None, note);
+        assert!(unsafe_retry.contains("Retrying"), "{unsafe_retry}");
+        assert!(unsafe_retry.contains(note), "{unsafe_retry}");
+        assert!(!unsafe_retry.contains("stay in the log"), "{unsafe_retry}");
     }
 
     /// At shutdown a failure that stopped checkpoints ends the wait at once.

@@ -5,7 +5,7 @@ use crate::events::{
     ThalamicBus,
 };
 use crate::judgment::DeduplicationChecker;
-use crate::store::ladybug::checkpoint_skip_reason;
+use crate::store::ladybug::{checkpoint_skip_reason, checkpoint_unflushed_note};
 use crate::traits::{Embedder, VectorStore};
 use axum::{
     extract::{Query, State},
@@ -1741,9 +1741,11 @@ pub(crate) async fn start_daemon_on(
                 }
                 Err(e) => {
                     let reason = checkpoint_skip_reason(periodic_store.as_ref());
+                    let unflushed = checkpoint_unflushed_note(periodic_store.as_ref());
                     wait = notes.failed(
                         &e,
                         reason.as_deref(),
+                        unflushed,
                         CHECKPOINT_INTERVAL,
                         checkpoint_backoff,
                     );

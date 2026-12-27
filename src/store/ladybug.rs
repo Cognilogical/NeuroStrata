@@ -384,6 +384,15 @@ pub(crate) fn checkpoint_skip_reason(store: &dyn crate::traits::VectorStore) -> 
         .filter(|s| s.checkpoints.next_skips())
         .map(|s| s.checkpoints.skip_message())
 }
+
+/// The note a checkpoint warning must carry while a forced commit of this
+/// store is known to be outside the WAL (a restart may lose it); empty
+/// otherwise, and for a store that is not a `LadybugStore`.
+pub(crate) fn checkpoint_unflushed_note(store: &dyn crate::traits::VectorStore) -> &'static str {
+    crate::traits::VectorStore::as_any(store)
+        .downcast_ref::<LadybugStore>()
+        .map_or("", |s| s.checkpoints.unflushed_note())
+}
 mod edges;
 mod export;
 mod files;

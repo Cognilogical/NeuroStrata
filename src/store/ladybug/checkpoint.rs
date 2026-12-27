@@ -79,7 +79,7 @@ impl CheckpointLatch {
     }
 
     /// The storage note, when it applies.
-    fn unflushed_note(&self) -> &'static str {
+    pub(super) fn unflushed_note(&self) -> &'static str {
         if self.has_unflushed_forced_commit() {
             UNFLUSHED_FORCED_COMMIT_NOTE
         } else {
