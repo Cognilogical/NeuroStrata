@@ -569,7 +569,7 @@ pub(crate) mod tests {
         pub(crate) fn empty() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let home = dir.path().to_path_buf();
-            let real_home = dirs::home_dir();
+            let real_home = crate::util::home_dir();
             let prev_home = std::env::var_os("HOME");
             let prev_userprofile = std::env::var_os("USERPROFILE");
             std::env::set_var("HOME", &home);
@@ -602,7 +602,7 @@ pub(crate) mod tests {
                 "USERPROFILE must resolve to the isolated test home"
             );
             assert_eq!(
-                dirs::home_dir().as_deref(),
+                crate::util::home_dir().as_deref(),
                 Some(self.home.as_path()),
                 "home resolution must not read the real user home"
             );
@@ -616,14 +616,21 @@ pub(crate) mod tests {
         }
         pub(crate) fn with_default_principal(principal: &str) -> Self {
             let g = Self::empty();
-            let cfg_dir = g.home.join(".config").join("neurostrata");
-            std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
-            std::fs::write(
-                cfg_dir.join("config.json"),
-                format!(r#"{{"default_principal":"{}"}}"#, principal),
-            )
-            .expect("write config");
+            g.publish_default_principal(principal);
             g
+        }
+        pub(crate) fn publish_default_principal(&self, principal: &str) {
+            self.publish_config(&format!(r#"{{"default_principal":"{}"}}"#, principal));
+        }
+        /// Write the user config beside its final name and rename it into
+        /// place: a store opening in another test must never read it half
+        /// written.
+        pub(crate) fn publish_config(&self, contents: &str) {
+            let cfg_dir = self.home.join(".config").join("neurostrata");
+            std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
+            let staged = cfg_dir.join("config.json.tmp");
+            std::fs::write(&staged, contents).expect("write config");
+            std::fs::rename(&staged, cfg_dir.join("config.json")).expect("publish config");
         }
     }
     impl Drop for HomeGuard {
@@ -649,12 +656,7 @@ pub(crate) mod tests {
         let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
         assert_eq!(current_authenticated_principal(), "first-principal");
-        let cfg = home
-            .home()
-            .join(".config")
-            .join("neurostrata")
-            .join("config.json");
-        std::fs::write(&cfg, r#"{"default_principal":"second-principal"}"#).unwrap();
+        home.publish_default_principal("second-principal");
         assert_eq!(current_authenticated_principal(), "second-principal");
         home.assert_isolated();
     }

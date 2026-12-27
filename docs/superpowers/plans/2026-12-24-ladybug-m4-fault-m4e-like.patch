@@ -1,0 +1,11 @@
+--- a/src/store/ladybug.rs
++++ b/src/store/ladybug.rs
+@@ -13891,7 +13891,7 @@
+             };
+
+             let query = format!(
+-                "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.content = '{}' {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata",
++                "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.content LIKE '{}' {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata",
+                 safe_ns, safe_content, type_filter
+             );
+             let result = conn.query(&query)?;

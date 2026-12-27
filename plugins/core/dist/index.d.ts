@@ -15,6 +15,8 @@
  *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / enrichAndInjectSubagentPrompt
  *  - Enhancement 5: shared core architecture across all harness plugins
  */
+import { isFindDeniedArg, isZeroActionExemptShellPayload } from './shell_exempt.js';
+export { isFindDeniedArg, isZeroActionExemptShellPayload };
 export declare const DEFAULT_ENDPOINT = "http://127.0.0.1:34343/mcp";
 export declare const DEFAULT_TOKEN_FILE = "daemon.token";
 export declare const REQUIRED_TOOLS: string[];
@@ -224,7 +226,7 @@ export declare function addSessionWorktree(toolName: string, args: Record<string
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
- * completion attributes its receipt, and a lookup credits the caller's task.
+ * completion attributes its receipt; a lookup records its ledger row and its receipt can renew a claim.
  * A subagent's call also gets the harness's `agent_id` (the daemon's holder
  * check counts it as its session's); without one the call is the session's
  * own, so an agent_id the agent made up is dropped. An OpenCode subagent runs
@@ -306,7 +308,8 @@ export declare function buildToolsListRequest(id: number): JsonRpcRequest;
 export declare function extractToolText(result: unknown): string;
 export declare function extractToolNames(result: unknown): string[];
 export type SessionEventKind = 'start' | 'end' | 'compact';
-/** One lifecycle report for the daemon's `POST /session/event`. */
+/** One lifecycle report, sent to the daemon as the `report` argument of the
+ *  plugin-only MCP tool `neurostrata_session_report`. */
 export interface SessionEventBody {
     namespace: string;
     session_id: string;
@@ -321,20 +324,21 @@ export interface SessionEventBody {
     occurred_at?: string;
     /** Only the daemon's recall epoch starts over; nothing else is applied. */
     recall_only?: boolean;
+    /** The report's identity, the same on every send of it: once its
+     *  occurred_at is too old for the daemon to trust, an end resent after a
+     *  revival is still known as the end already applied, not a new one. */
+    event_id?: string;
 }
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
 /** Reports kept for a retry, oldest dropped first. */
 export declare const SESSION_EVENT_PENDING_MAX = 10;
-/** A report older than this no longer describes the session; it is dropped. */
+/** End/compact TTL: below daemon OCCURRED_AT_SKEW_SECS (300s) minus 10s margin. */
 export declare const SESSION_EVENT_PENDING_TTL_MS: number;
-/** How far a queued report's stamp may lie ahead of the reader's clock and
- *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
- *  order, or a small clock step, must not drop a live report — but a
- *  far-future stamp is not live, occupies no slot, and never pairs. */
+/** Start TTL: start is trusted longer and opens a recall epoch, so keep 10m. */
+export declare const SESSION_EVENT_START_PENDING_TTL_MS: number;
+/** Future skew allowed before a queued stamp is treated as not live. */
 export declare const SESSION_EVENT_FUTURE_SKEW_MS: number;
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
-export declare function sessionEventEndpoint(endpoint: string): string;
 /** A handoff note the daemon shows a starting session. */
 export interface SessionHandoff {
     task_id?: string;
@@ -367,17 +371,15 @@ export declare class NeuroStrataMCPClient {
     private readonly token;
     private readonly timeoutMs;
     private requestId;
-    /** Project folder whose pending lifecycle reports go out before the next
-     *  call; set once a report could not be delivered. */
+    /** Project folder with pending lifecycle reports to flush before next call. */
     private pendingRoot;
-    /** Lifecycle reports that empty the context, sent but not answered yet. */
+    /** Lifecycle reports that empty context, sent but not answered yet. */
     private reportsInFlight;
-    /** The daemon's context epoch last seen per bounded session key. The
-     *  epoch is the daemon's generation counter, not this process's guess:
+    /** Daemon context epoch last seen per bounded session key.
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
-     *  may have lost (F0373). Empty after a restart, so the first touch
-     *  re-derives it from the daemon's reply instead of trusting memory. */
+     *  may have lost (F0373). Empty after a restart: the first touch then
+     *  sends no known_epoch and adopts the epoch from the daemon's reply. */
     private contextEpochs;
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
@@ -390,49 +392,36 @@ export declare class NeuroStrataMCPClient {
     });
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
+    /** Flush queued reports for watched folder; false if any remain. */
+    flushWatchedSessionEvents(): Promise<boolean>;
     callTool(name: string, args: unknown): Promise<string>;
-    /**
-     * POSTs one lifecycle report. Never throws: a daemon that is down or hung
-     * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
-     * older daemon without the route gives `{ok: false, status: 404}`.
-     */
+    /** Send one lifecycle report as MCP tool call; never throws. */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
-    /**
-     * Whether the daemon may not know yet that the context was emptied: a
-     * report is still queued after a retry, or one is in flight. A file
-     * touch is then sent stateless, so nothing is held back on the strength
-     * of the old epoch.
-     */
+    /** True when a context-emptying report is queued/in flight, so epoch is unsure. */
     recallEpochUnsure(): Promise<boolean>;
     /** The daemon's context epoch this process last saw for a session, if
-     *  any. Unknown after a restart: the first touch sends 0 as known_epoch,
-     *  which no real epoch equals, so the daemon re-sends everything once and
-     *  its reply re-derives the value (F0373). */
+     *  any. Unknown after a restart: the touch then sends no known_epoch and
+     *  its reply gives the value (F0373). */
     knownContextEpoch(key: string): number | undefined;
     /** Adopts the daemon's epoch from a file-touch reply. */
     noteContextEpoch(key: string, epoch: unknown): void;
+    /** One report, one request: a JSON-RPC `tools/call` with the body under
+     *  `arguments.report`, posted to the endpoint every tool call uses. Not
+     *  through callTool, which flushes pending reports first. One abort
+     *  covers the headers and the body. */
     private postSessionEventOnce;
-    /**
-     * Sends a lifecycle report after any earlier ones still pending for
-     * `projectRoot`, keeping order. The report is persisted before it is
-     * posted so a hook killed mid-request leaves it in `pending_events` for
-     * the next start to flush. Once the daemon answers, the exact queued
-     * entry is removed (including a non-retriable answer such as 404 from an
-     * older daemon); only a retriable failure keeps it queued. When the
-     * queue is at its cap, earlier reports go out first so persisting this
-     * one cannot evict a report the daemon can take now. A queue still full
-     * of reports bound to another endpoint or token lets this one sit over
-     * the cap rather than evicting them. When an earlier report
-     * finds the daemon still away, this one stays queued without a second
-     * request, so a hook waits for one timeout at most.
-     */
+    /** Send report after queued ones; persist before post, drop only on non-retriable answer. */
     sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
-     * from the file once the daemon answers it. Returns false when the daemon
-     * is away; that report and the later ones stay. Two runners may send the
-     * same report: the daemon applies a replay as a no-op (an end finds the
-     * claim already ended, a start finds it already moved).
+     * from the file once the daemon answers it. Returns false when a report
+     * is still retriable (see sessionEventRetriable); that report and the
+     * later ones stay. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
+     * a flush of several reports can take longer. A report is not resent
+     * once the daemon answered it 2xx, except for a reply `error` or an older
+     * daemon, because the daemon may have applied it; but two runners can
+     * still send the same report, and a replay is not always a no-op (a
+     * repeated start, compact or clear starts the recall epoch over again).
      *
      * `excludeId` skips one entry that the caller is already sending, so the
      * same report is not posted twice in one call while still letting earlier
@@ -566,6 +555,9 @@ export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
  *  WORKING_SET_SUMMARY_MAX_BYTES but is a separate budget: changing the cap on
  *  a rule's text must not silently resize the id manifest (or the reverse). */
 export declare const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512;
+/** A Golden Rule node keeps its whole text (rule 7760cf16): this bound only
+ *  guards the state file; a rule over it is refused, never cut. */
+export declare const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES: number;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
 export declare const WORKING_SET_FRAME_CLOSE = "[NeuroStrata End Active Context]";
 /** What the frame limit leaves once 1,024 bytes are kept for the task header
@@ -672,8 +664,9 @@ export interface WorkingSetState {
     session_id: string;
     epoch: number;
     turn_seq: number;
-    /** Rotation cursor for the deferred Golden Rule window. It is separate from
-     *  the turn clock so tool calls rotate rules without aging the working set. */
+    /** Retired rotation counter, kept so older session files still load. The
+     *  deferred Golden Rule window now follows the delivered rules mark
+     *  (`golden_injected_fingerprint`); nothing reads or advances this. */
     rule_window_seq: number;
     active_turn_id: string | null;
     recent_event_ids: string[];
@@ -713,6 +706,9 @@ export interface ActiveSessionState {
     [key: string]: unknown;
 }
 export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promise<WorkingSetNode | WorkingSetStub | null>;
+/** Test seam: how many working-set hashes have been taken so far, so a test
+ *  measures the cursor search in hashes rather than in wall-clock time. */
+export declare function wsShaCallsForTesting(): number;
 /** Internal seams for the working-set tests in `test.mjs`. */
 export declare const __workingSetTest: {
     projectId(projectRoot: string): string | null;
@@ -784,9 +780,16 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
  * result itself always reaches the agent whole.
  */
 export declare function recordReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<void>;
-/** Render one bounded, marker-safe frame; state nodes are never demoted here. */
+/** Render one bounded, marker-safe frame; state nodes are never demoted here.
+ *
+ *  `rulesSent` is the Golden Rule mark the caller has verified as delivered
+ *  (its MAC checked, see `wsTrustedRulesMark`); it picks the next window of
+ *  rules that do not fit. Leave it out, or pass '' at a session start, and
+ *  the window starts at the list head.
+ */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
     omitGoldenRules?: boolean;
+    rulesSent?: string;
 }): {
     text: string;
     usedBytes: number;
@@ -794,15 +797,43 @@ export declare function renderWorkingSetFrame(state: WorkingSetState, activeSess
     goldenFingerprint: string;
     /** Which Golden Rule rendering arm produced the frame: a test-visible
      *  marker so a branch is asserted, never inferred from its output. */
-    goldenBranch: 'none' | 'full' | 'shortened' | 'manifest' | 'suppressed';
+    goldenBranch: 'none' | 'full' | 'partial';
 };
-/** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
+/** One Golden Rule as a frame sees it. `id` is the frame id; `key` is the
+ *  memory id the rule's text names (the session file writes a rule as
+ *  `[<type>] <memory id>: <text>`), which a Not Shown line lists and which
+ *  the session file's left-out ids name. */
+type WsGoldenRuleRef = {
+    id: string;
+    summary: string;
+    key?: string;
+};
+/** One window of Golden Rules: the text a frame carries for them and the
+ *  mark the injection gate records once it is delivered. */
+export interface WsRuleWindow {
+    body: string;
+    fingerprint: string;
+    branch: 'none' | 'full' | 'partial';
+    /** Index of the window's first rule. */
+    start: number;
+    /** How many rules it shows whole, from `start` on, wrapping. */
+    shown: number;
+}
+export declare function wsDecideRuleWindow(input: {
+    rules: WsGoldenRuleRef[];
+    unresolved: string[];
+    unnamed: number;
+    sent: string;
+    room: number;
+}): WsRuleWindow;
+/** Test seam: the window of rules a frame with `room` bytes for them gets. */
+export declare function renderRuleWindowForTesting(state: WorkingSetState, activeSession: Record<string, unknown>, room: number, sent?: string): WsRuleWindow;
+/** Tier 0: immortal Golden Rules only; whole, in list order, no byte cap (byte-identical prefix for prompt cache). */
 export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
     text: string;
     usedBytes: number;
     fingerprint: string;
     goldenFingerprint: string;
-    /** Some rules are only named, so the full set was not delivered. */
     rulesLeftOut: boolean;
 };
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
@@ -922,6 +953,19 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: Worki
     subagent?: boolean;
 }): Promise<string>;
 /**
+ * Record that an adapter delivered a turn-boundary frame (Hermes, OpenClaw
+ * `onTurnEnd`): its Golden Rule mark is what moves the window of rules that
+ * do not fit, so without it every turn would show the same window.
+ *
+ * With `wrapAtRest` (hosts that report no compaction or clear, so a rule may
+ * leave the context unseen), the last window's mark is recorded as one that
+ * names no window, so the next frame starts again at the list head instead
+ * of resting on the last window for the rest of the session.
+ */
+export declare function recordWorkingSetFrameDelivered(scope: WorkingSetScope, goldenFingerprint: string | undefined, options?: {
+    wrapAtRest?: boolean;
+}): Promise<void>;
+/**
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
@@ -937,14 +981,10 @@ export declare function isSubagentTool(name: string): boolean;
  */
 export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
-/**
- * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirection
- * and chains containing any mutating segment fail closed.
- */
-export declare function isZeroActionExemptShellPayload(actionType: string, payloadOrCommand: string): boolean;
 export interface CodeModeInspection {
     id?: string;
+    completedId?: string;
+    completedIds: string[];
     sessionId?: string;
     note?: string;
     taskClaimed?: boolean;
@@ -1076,8 +1116,10 @@ export declare function prefetchMemoriesForFiles(namespace: string, filePaths: s
     agentId?: string | null;
     /** A harness that reports no context reset: every call is stateless. */
     stateless?: boolean;
-    /** The guard may still deny the call (a mutating tool): what it sends
-     *  keeps no other touch from sending it until it is confirmed. */
+    /** Held until confirmed: what it sends counts as delivered only once the
+     *  caller settles it (the guard allowed the call and the agent got the
+     *  reply). Until then it keeps no other touch from sending the same
+     *  memories. */
     pending?: boolean;
 }): Promise<FileRecall[]>;
 /**
@@ -1093,11 +1135,18 @@ export declare function prefetchMemoriesForFile(namespace: string, filePath: str
 /** The recall block of a file touch: one section per file with snippets. */
 export declare function formatFileTouchRecallBlocks(recalls: FileRecall[]): string;
 type RecallRef = Pick<FileRecall, 'path' | 'request'>;
+/** Called by a per-hook runner before it handles its one event; `false`
+ *  turns it back off (tests). */
+export declare function deferHookReplyConfirmation(on?: boolean): void;
+/** Runs the confirmations held back for this process, once. The argument
+ *  is accepted for callers that pass the reply; it is not needed. */
+export declare function hookReplyWritten(_reply?: unknown): Promise<void>;
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled on daemon
- * (local map only as fallback when daemon call fails).
+ * re-inject them. A pending touch (every session touch: the guard may deny an edit, and a
+ * reply may not reach the agent) is settled on the daemon (local map only as
+ * fallback when the daemon call fails).
  */
 export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): Promise<void>;
 /**
@@ -1149,7 +1198,7 @@ export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | '
  * promptInjectionState tells a caller that asked for the block whether it is
  * safe to launch a subagent.
  */
-export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean, sessionId?: string | null): Promise<{
+export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean, sessionId?: string | null, worktree?: string | null, fallbackToActiveTask?: boolean): Promise<{
     taskId: string | null;
     sessionId: string | null;
     promptInjection: string | null;
@@ -1339,13 +1388,13 @@ export declare function writeSessionHandoff(event: Record<string, unknown>, env?
  * reply, whose `handoffs` the start frame shows. Never throws.
  */
 export declare function reportSessionStart(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
-export declare function openCodeSessionReport(event: unknown, folder: string, notOurs: Set<string>): SessionEventBody | undefined;
+export declare function openCodeSessionReport(event: unknown, folder: string, notOurs: Set<string>, sessionDir?: string): SessionEventBody | undefined;
 /**
  * Reads OpenCode's event stream (`ctx.event.subscribe()` returns an async
  * iterable) for the life of the plugin and reports each mapped event. A
  * stream that ends or fails stops the reports, never the plugin.
  */
-export declare function watchOpenCodeSessions(stream: unknown, folder: string): Promise<void>;
+export declare function watchOpenCodeSessions(stream: unknown, folder: string, sessionDir?: string): Promise<void>;
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and
  * PreCompact report the handoff; SessionStart reports the start and returns

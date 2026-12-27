@@ -124,30 +124,53 @@ fn a_legacy_megabyte_env_value_is_rejected_and_never_sets_the_pool() {
 /// The env-reading wrapper itself is under test here, not only the pure
 /// `_at` helper: if `reject_legacy_pool_env` stopped reading
 /// `NEUROSTRATA_BUFFER_POOL_MB` or stopped forwarding its value, the
-/// assertions below fail. Serialized and scoped: the variable is
-/// process-wide, so the previous value is restored before the lock is
-/// released.
+/// assertions below fail.
 #[test]
 fn the_legacy_env_lookup_itself_rejects_a_set_megabyte_value() {
-    static LEGACY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _serial = LEGACY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let previous = std::env::var("NEUROSTRATA_BUFFER_POOL_MB").ok();
-    std::env::remove_var("NEUROSTRATA_BUFFER_POOL_MB");
-    assert!(
-        crate::config::reject_legacy_pool_env().is_ok(),
-        "an unset legacy variable is not an error"
-    );
-    std::env::set_var("NEUROSTRATA_BUFFER_POOL_MB", "768");
-    let err = crate::config::reject_legacy_pool_env()
-        .expect_err("the real env lookup must reject a set megabyte value");
-    assert!(
-        err.to_string()
-            .contains("NEUROSTRATA_BUFFER_POOL_BYTES=805306368"),
-        "{err}"
-    );
-    match previous {
-        Some(value) => std::env::set_var("NEUROSTRATA_BUFFER_POOL_MB", value),
-        None => std::env::remove_var("NEUROSTRATA_BUFFER_POOL_MB"),
+    // The variable is process-wide and every store open checks it, so it is
+    // set only in child copies of this test binary, never in this process.
+    const CHILD: &str = "NEUROSTRATA_TEST_LEGACY_ENV_CHILD";
+    match std::env::var(CHILD).as_deref() {
+        Ok("unset") => {
+            assert!(
+                crate::config::reject_legacy_pool_env().is_ok(),
+                "an unset legacy variable is not an error"
+            );
+            return;
+        }
+        Ok("set") => {
+            let err = crate::config::reject_legacy_pool_env()
+                .expect_err("the real env lookup must reject a set megabyte value");
+            assert!(
+                err.to_string()
+                    .contains("NEUROSTRATA_BUFFER_POOL_BYTES=805306368"),
+                "{err}"
+            );
+            return;
+        }
+        _ => {}
+    }
+    let exe = std::env::current_exe().expect("the test binary");
+    for mode in ["unset", "set"] {
+        let mut child = std::process::Command::new(&exe);
+        child
+            .args([
+                "--exact",
+                "store::ladybug::store_limits_tests::the_legacy_env_lookup_itself_rejects_a_set_megabyte_value",
+                "--test-threads=1",
+            ])
+            .env(CHILD, mode)
+            .env_remove("NEUROSTRATA_BUFFER_POOL_MB");
+        if mode == "set" {
+            child.env("NEUROSTRATA_BUFFER_POOL_MB", "768");
+        }
+        let out = child.output().expect("run the child test");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "the {mode} child must run this test and pass: {said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
 
@@ -172,4 +195,48 @@ fn with_limits_on_installs_the_backstop_and_pool_in_the_engine_config() {
         shown.contains(&format!("buffer_pool_size: Some({})", 512 * MIB)),
         "the engine must receive the resolved pool: {shown}"
     );
+}
+
+/// Only a config file that is not there means defaults. A config that reads
+/// gives its limits, and any other read failure (bad JSON, a folder where the
+/// file should be) refuses the open.
+#[test]
+fn only_a_missing_config_file_means_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    assert_eq!(store_limits_from(&path), (None, None), "missing file");
+
+    std::fs::write(
+        &path,
+        r#"{"db_path":"test.db","store":{"buffer_pool_bytes":536870912,"max_db_bytes":1073741824}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        store_limits_from(&path),
+        (Some(512 * MIB), Some(1024 * MIB)),
+        "readable config"
+    );
+
+    std::fs::write(&path, b"{ not json").unwrap();
+    let malformed = refusal(|| store_limits_from(&path));
+    assert!(
+        malformed.contains("could not read") && malformed.contains("line 1"),
+        "a malformed config must refuse as unparsable: {malformed}"
+    );
+
+    let folder = refusal(|| store_limits_from(dir.path()));
+    assert!(
+        folder.contains("could not read") && folder.contains("Could not read config"),
+        "a folder at the config path must refuse as unreadable: {folder}"
+    );
+}
+
+/// The panic message of `f`, which must panic.
+fn refusal(f: impl FnOnce() -> (Option<u64>, Option<u64>) + std::panic::UnwindSafe) -> String {
+    let payload = std::panic::catch_unwind(f).expect_err("the store open must refuse");
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
 }

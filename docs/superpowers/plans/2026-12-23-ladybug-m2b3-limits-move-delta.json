@@ -1,0 +1,326 @@
+{
+  "additions": [
+    {
+      "key": "mod:store::ladybug::limits",
+      "hash": "e55cffc81a5ad8cfe85239d944a3ae9513645a9eed79bc884f51b80b2760fc46"
+    },
+    {
+      "key": "use:store::ladybug::import#20",
+      "hash": "24e5f72e5e7fa469362eb97bbff7954288f722873c3e9eae27b903a0202f1a36"
+    },
+    {
+      "key": "use:store::ladybug::import#21",
+      "hash": "408b0f2b6aca3a114356441e654a9bb77a1331f746e8b78f71ba9fb415276283"
+    },
+    {
+      "key": "use:store::ladybug::limits::import#1",
+      "hash": "0da9171dd7ce9842353f9a0da669826c67e0a041ba873a786980b4f0be80f824"
+    },
+    {
+      "key": "use:store::ladybug::limits::import#2",
+      "hash": "565e2fe49f1a4d518131c82caf23ca393cde056caa7f03ed245fc22c7cc88f4e"
+    },
+    {
+      "key": "use:store::ladybug::limits::import#3",
+      "hash": "f343d6bac5bdb802c903ea961ead82e900e9fd2a413c271d231004471354625f"
+    },
+    {
+      "key": "use:store::ladybug::limits::import#4",
+      "hash": "6c0a7fc4b93649e94b23528e1211e7f627ed94b8eac5363c5223302f41708752"
+    },
+    {
+      "key": "use:store::ladybug::limits::import#5",
+      "hash": "a6fa496a9853273eb3751ca8c12a3738f234136333b846af2f0ecb1ccdbc54b1"
+    },
+    {
+      "key": "use:store::ladybug::limits::import#6",
+      "hash": "bead6277284234642983d7e10fbfe255967dee5ee65ec92a0c986c855de77ae5"
+    },
+    {
+      "key": "use:store::ladybug::limits::import#7",
+      "hash": "1e764acbb2ea281bd3ba5507e8eb20436206261fe3aab3e8d4d7889e513d0fbe"
+    }
+  ],
+  "changes": [
+    {
+      "from_key": "const:store::ladybug::EDGE_ROW_OVERHEAD_BYTES",
+      "to_key": "const:store::ladybug::limits::EDGE_ROW_OVERHEAD_BYTES",
+      "from_hash": "4cd5a4a475d8588c479d26d58aa5d5693cbcdfea1069573e7666ac9711a56704",
+      "to_hash": "77117971bb913b1c27282e3471ca7d41a85abbb4c0005ee56b63335485f30a99",
+      "reason": "visibility only: pub(super) so the estimate tests in the store root count the edge allowance (src/store/ladybug/tests.rs:3124,3459,3714)"
+    },
+    {
+      "from_key": "const:store::ladybug::ENGINE_MIN_DB_BYTES",
+      "to_key": "const:store::ladybug::limits::ENGINE_MIN_DB_BYTES",
+      "from_hash": "b2cce41575340455ef29b06999975627c5f11e869e0ef3cc55b4020530c34959",
+      "to_hash": "d07d9e24576a45eb30d63f93f083ea856e9c5bb043f594ee5b44b3ae84673228",
+      "reason": "visibility only: pub(super) so the size-cap tests in the store root read the engine floor (src/store/ladybug/tests.rs:2695,2927,2938)"
+    },
+    {
+      "from_key": "const:store::ladybug::MAX_CAP_LOCK_WAIT",
+      "to_key": "const:store::ladybug::limits::MAX_CAP_LOCK_WAIT",
+      "from_hash": "d793b0805732943b44d5c0d2cda0ce31e992112024e3b2fa7815f13e009a9418",
+      "to_hash": "f6fdb4b91d9a600e1d78d9b7def8a41b2447c98dad32464aa5a93f27a337d283",
+      "reason": "visibility only: pub(super) so the cap-lock tests in the store root read the ceiling (src/store/ladybug/tests.rs:3216)"
+    },
+    {
+      "from_key": "const:store::ladybug::MAX_POWER_OF_TWO_U64",
+      "to_key": "const:store::ladybug::limits::MAX_POWER_OF_TWO_U64",
+      "from_hash": "0c9b41755268cbf90cce28c740bf141e757bf65ceb2b0c7ade6b5fca91415b21",
+      "to_hash": "5001a3fa25187ceb2e4c49886cb696cf04dcf6fea244b5ada2bc544344cedd1f",
+      "reason": "visibility only: pub(super) so the size-cap tests in the store root read the saturation bound (src/store/ladybug/tests.rs:2707,2712)"
+    },
+    {
+      "from_key": "const:store::ladybug::MAX_WRITE_BUDGET_SECS",
+      "to_key": "const:store::ladybug::limits::MAX_WRITE_BUDGET_SECS",
+      "from_hash": "76736630440275b91662b36114e2e8efa5a7da07c30a3aa09563e22fb621dde7",
+      "to_hash": "6ab5eb200b0775b3ed34bade7e3e4ae5109e8956244969d8ca65607714efdc6c",
+      "reason": "visibility only: pub(super) so the write-budget tests in the store root read the ceiling (src/store/ladybug/tests.rs:3212)"
+    },
+    {
+      "from_key": "const:store::ladybug::ROW_OVERHEAD_BYTES",
+      "to_key": "const:store::ladybug::limits::ROW_OVERHEAD_BYTES",
+      "from_hash": "eb4cace0c7591a8818c8760991701989306f4f3e87811eaa76417c16a1291198",
+      "to_hash": "a218cf4fb8afcf857d92e9bc8b5f6ba9ca1896dd29850d705a330d5e80a508b9",
+      "reason": "visibility only: pub(super) so the root row-size estimate site keeps counting the page allowance (src/store/ladybug.rs:22275)"
+    },
+    {
+      "from_key": "fn:store::ladybug::acquire_cap_lock_exclusive",
+      "to_key": "fn:store::ladybug::limits::acquire_cap_lock_exclusive",
+      "from_hash": "49a6def45e3106330a67ea8744bff90aa98189921e3cd3761302e01bceb472c5",
+      "to_hash": "286f984705d9e13887d710b592f175b31beab60238cc3520cdf0dbd4ba9e5717",
+      "reason": "visibility only: pub(super) so the write admission path in the root takes the cross-process cap lock (src/store/ladybug.rs:7350)"
+    },
+    {
+      "from_key": "fn:store::ladybug::cap_lock_path_for",
+      "to_key": "fn:store::ladybug::limits::cap_lock_path_for",
+      "from_hash": "cca5a71fd87ead980cd9962055b8463a2657fa2b260f380f8e3e922ea4d62a44",
+      "to_hash": "e8a30a4500264ad786c0ae2b73faee0f50c90cb53c70730a853dd4667aa715dd",
+      "reason": "visibility only: pub(super) so the write admission path in the root names the sidecar lock (src/store/ladybug.rs:7286)"
+    },
+    {
+      "from_key": "fn:store::ladybug::compute_cap_lock_deadline",
+      "to_key": "fn:store::ladybug::limits::compute_cap_lock_deadline",
+      "from_hash": "981c42dd16d591e67617a62c48bdb7508d035d93b282c8e8fef4ca3dfc3538da",
+      "to_hash": "af35a6d051042ffa396b8120397ed90d79e533331f8c7bda6b1e801db739bc86",
+      "reason": "visibility only: pub(super) so the write admission path in the root anchors the cap-lock deadline (src/store/ladybug.rs:7321)"
+    },
+    {
+      "from_key": "fn:store::ladybug::current_store_bytes_at",
+      "to_key": "fn:store::ladybug::limits::current_store_bytes_at",
+      "from_hash": "803366517b1a25ef0aefa6603986ea857eeb9246cb1ba126de7db94d7419c951",
+      "to_hash": "cc5cdc67efea2c757ee3f034cb143d1b258f91343a1a8ec0d1ee8892fe575d9b",
+      "reason": "visibility only: pub(super) so the open, maintenance and admission paths in the root read the footprint (src/store/ladybug.rs:2617,2633,12000)"
+    },
+    {
+      "from_key": "fn:store::ladybug::edge_provenance_entry",
+      "to_key": "fn:store::ladybug::limits::edge_provenance_entry",
+      "from_hash": "fe973ab954ff1b04f5192b6bb4f958fc4738a063865c128581d7bcd30369fcf8",
+      "to_hash": "c6af1ae10d170add83bb994acdd22f2d93ba2e9583046a2efcfb0dc00163dd9e",
+      "reason": "visibility only: pub(super) so the root upsert, action-row and relink writers build the same edge_sources entry (src/store/ladybug.rs:20471,21856,22167)"
+    },
+    {
+      "from_key": "fn:store::ladybug::engine_config_for",
+      "to_key": "fn:store::ladybug::limits::engine_config_for",
+      "from_hash": "9bfcea643fb4400b801b945aca4fd46a5f4c133cc61f4943c66949230ac5ef23",
+      "to_hash": "10e753e95088ad1a087ebaa8df2f922dc4f730f3b6a6d492e9c846f60eeec3ac",
+      "reason": "visibility only: pub(super) so the config tests in the store root build an explicit-limits engine config (src/store/ladybug/tests.rs:2616,2864,2896,2945)"
+    },
+    {
+      "from_key": "fn:store::ladybug::estimate_action_write_bytes",
+      "to_key": "fn:store::ladybug::limits::estimate_action_write_bytes",
+      "from_hash": "027e5e1b76a7940bc9df997fed3515eab887fff38aecf7f85be1d0c4d92db62e",
+      "to_hash": "e5db3a555dbb39e25ad09c651e1ad370a3c973a160959117c218991eeb981bfa",
+      "reason": "visibility only: pub(super) so the root action-batch admission keeps its estimate (src/store/ladybug.rs:29882)"
+    },
+    {
+      "from_key": "fn:store::ladybug::estimate_bulk_delete_bytes",
+      "to_key": "fn:store::ladybug::limits::estimate_bulk_delete_bytes",
+      "from_hash": "1882626ea1cdff0154b5a566292f074b296a7901e3609ece637d7a8e5883a861",
+      "to_hash": "fb0e350ae70ea096386c3130d5c20790a48536a6f86bfab1a071e8be8eb8c2e3",
+      "reason": "visibility only: pub(super) so the root bulk delete and maintenance paths keep their estimates (src/store/ladybug.rs:10701,21182,22490)"
+    },
+    {
+      "from_key": "fn:store::ladybug::estimate_edge_pairs_bytes",
+      "to_key": "fn:store::ladybug::limits::estimate_edge_pairs_bytes",
+      "from_hash": "3407e571e62506f064ff16c43fd58bcefcdf1a1b667a5b8f4700d23e4ea9d51b",
+      "to_hash": "2b2d2da875a4877526153bc5702e2bab9588b6786ebad87993781c0e89a04f76",
+      "reason": "visibility only: pub(super) so the root relink path keeps its estimate (src/store/ladybug.rs:22259)"
+    },
+    {
+      "from_key": "fn:store::ladybug::estimate_edge_targets_bytes",
+      "to_key": "fn:store::ladybug::limits::estimate_edge_targets_bytes",
+      "from_hash": "cff0ae5ff3811209dfb6b7186dd90b1a0b03fd116af113b8c3a21d0435426c23",
+      "to_hash": "8887b251812733a157dbf56f65e6d2c4113148e8a2d38a3707b7729f2b71d2d4",
+      "reason": "visibility only: pub(super) so the root relink and rebind paths keep their estimates (src/store/ladybug.rs:21745,21779)"
+    },
+    {
+      "from_key": "fn:store::ladybug::estimate_field_row_bytes",
+      "to_key": "fn:store::ladybug::limits::estimate_field_row_bytes",
+      "from_hash": "1f23b666378f5f0f3ded22ed02860b618556c98db092486707c3e9dcd106102a",
+      "to_hash": "a600b98b94efc94883c7b1f8a2f234262343770490f07df3ce8d1aa945ea7594",
+      "reason": "visibility only: pub(super) so the root row writes keep their estimates (src/store/ladybug.rs:6857,12552,20683)"
+    },
+    {
+      "from_key": "fn:store::ladybug::estimate_maintenance_wal_bytes",
+      "to_key": "fn:store::ladybug::limits::estimate_maintenance_wal_bytes",
+      "from_hash": "eed46c5deca9c72fed78e9bed94db812fa61c9633f9da1ca34da3d6b7e552427",
+      "to_hash": "8b15586f7e03e678112eeeb74768a4eafceb74160515c510bd854bf015d450c2",
+      "reason": "visibility only: pub(super) so the root maintenance and backfill writes keep their estimates (src/store/ladybug.rs:10868,10914,11536)"
+    },
+    {
+      "from_key": "fn:store::ladybug::estimate_memory_write_bytes",
+      "to_key": "fn:store::ladybug::limits::estimate_memory_write_bytes",
+      "from_hash": "58d94c347dd883d77477a204f2467b0db5b8e422f12a6b449c61ba2456737da9",
+      "to_hash": "5b6a8336e65a3f2f6c6154ebc2e34d75d1aa46ede17c013155499af5e9203fc0",
+      "reason": "visibility only: pub(super) so the root vector write admission keeps its row estimate (src/store/ladybug.rs:18333)"
+    },
+    {
+      "from_key": "fn:store::ladybug::estimate_stub_row_bytes",
+      "to_key": "fn:store::ladybug::limits::estimate_stub_row_bytes",
+      "from_hash": "2c3d63250840bfdad3d82529048e73ec47a29c93a07c73b6a38a6671d0d6809f",
+      "to_hash": "ba0fde43e7682327a2f540d4aa689a6971ba096e5d53b8089759834ee55802ff",
+      "reason": "visibility only: pub(super) so the estimate tests in the store root size a governs stub (src/store/ladybug/tests.rs:3106)"
+    },
+    {
+      "from_key": "fn:store::ladybug::estimate_upsert_write_bytes",
+      "to_key": "fn:store::ladybug::limits::estimate_upsert_write_bytes",
+      "from_hash": "510a59c1db5ef77575c869bcfac02616a88fdf9298cb5aa496bd6e92895da4cf",
+      "to_hash": "490232801d67d24b9cf7a897ca35bcd98e739d49136ed184848a055fd23c7a83",
+      "reason": "visibility only: pub(super) so the root vector write admission keeps its upsert estimate (src/store/ladybug.rs:19812)"
+    },
+    {
+      "from_key": "fn:store::ladybug::explain_engine_error",
+      "to_key": "fn:store::ladybug::limits::explain_engine_error",
+      "from_hash": "6b09dab9c39818bbc1c2686678fda7b1f2a8ba2a689ace84c9df0f4acb526001",
+      "to_hash": "3245f65b93c5fb8f05c935a15fc123e16508666645d5db79920824ca1c1e50c5",
+      "reason": "visibility only: pub(super) so the root write and search paths can explain an engine error (src/store/ladybug.rs:7513,7633,25265)"
+    },
+    {
+      "from_key": "fn:store::ladybug::measure_store_bytes_at",
+      "to_key": "fn:store::ladybug::limits::measure_store_bytes_at",
+      "from_hash": "cb7e32c7abd11f2749ecf5197869703d4b6c073390fdb38bcc1b00ef0e6c1bc8",
+      "to_hash": "98be1dbef9b58912c22267e93871c79415f22997cea2c7416d066d5250bef9ac",
+      "reason": "visibility only: pub(super) so the write admission path in the root fails closed on an unmeasurable store (src/store/ladybug.rs:7388)"
+    },
+    {
+      "from_key": "fn:store::ladybug::migration_write_budget",
+      "to_key": "fn:store::ladybug::limits::migration_write_budget",
+      "from_hash": "3ab9187c40978f84a737ade801fb2bcff2df5d26c39c31d8c5f72a47ef73fe75",
+      "to_hash": "52884aa14f132aaec4d3d0858ae3428fc82bf250c10605d611b05c575eeb7432",
+      "reason": "visibility only: pub(super) so the root migration write paths use the migration budget (src/store/ladybug.rs:7200,7220,7242)"
+    },
+    {
+      "from_key": "fn:store::ladybug::parse_write_queue_wait_ms",
+      "to_key": "fn:store::ladybug::limits::parse_write_queue_wait_ms",
+      "from_hash": "e180436abb37b7b8254e3c107dd5b99e3e41bf89ee687ecc0859e35c1677242f",
+      "to_hash": "aed1ffcbc292c5871cba1e20c31329a4347bc68acaa3f7e010dd28bac9f32bf9",
+      "reason": "visibility only: pub(super) so the queue-wait tests in the store root exercise every shape (src/store/ladybug/tests.rs:9357)"
+    },
+    {
+      "from_key": "fn:store::ladybug::resolve_store_limits",
+      "to_key": "fn:store::ladybug::limits::resolve_store_limits",
+      "from_hash": "79a4ea553ba252b903befb2efe4b812398a105ee7054d7b193a898e2d3f5c780",
+      "to_hash": "35d128bf4875ab3d23d450eb8bbba5ead580fc8cff1840a437d7a7c74bce9026",
+      "reason": "visibility only: pub(super) so the store-limits tests in the store root exercise the resolution policy (src/store/ladybug/store_limits_tests.rs:6,11,22,30)"
+    },
+    {
+      "from_key": "fn:store::ladybug::resolved_store_limits",
+      "to_key": "fn:store::ladybug::limits::resolved_store_limits",
+      "from_hash": "4fdedcd039921b3dc38d8b827214f453353301e2fb379db5b1540256264d73de",
+      "to_hash": "b116c076ecfc59536c340a8ebbe7f8dc9aa356af0aae74081e19e37040d42376",
+      "reason": "visibility only: pub(super) so the store-open path in the root resolves the byte limits (src/store/ladybug.rs:5687)"
+    },
+    {
+      "from_key": "fn:store::ladybug::size_cap_backstop",
+      "to_key": "fn:store::ladybug::limits::size_cap_backstop",
+      "from_hash": "78c1a9ed5118e9fa854956bd4e0fe8955a8a365a7d8ad1e8a911dab0660e11cc",
+      "to_hash": "52bc27a22b62b8f5937457ba895b786e8c2d45c4aa356534e74e957b3f4d1330",
+      "reason": "visibility only: pub(super) so the size-cap tests in the store root exercise the backstop (src/store/ladybug/tests.rs:2679,2684,2689)"
+    },
+    {
+      "from_key": "fn:store::ladybug::store_full_error",
+      "to_key": "fn:store::ladybug::limits::store_full_error",
+      "from_hash": "fd80fcd514d358dd06d7ae98a27337ce0ee36d2e89c8b198d2aac4baedb5547e",
+      "to_hash": "a6b8ff326719cc312be15d75ccfd7b7fdfc44b669716364cc952420555e5ab8c",
+      "reason": "visibility only: pub(super) so the write admission path in the root refuses an over-cap write (src/store/ladybug.rs:7403)"
+    },
+    {
+      "from_key": "fn:store::ladybug::verifying_config",
+      "to_key": "fn:store::ladybug::limits::verifying_config",
+      "from_hash": "66fafcbdb4f8bca41e5487d7b3488ad5c965ef1b311bf1543996be9ee2ae4c49",
+      "to_hash": "66f09a967e4687d5d2ad9e947355c5f75c90f19ac01602d22bbcb52c2a4b1899",
+      "reason": "visibility only: pub(super) so the open path in the root names the verifying config (src/store/ladybug.rs:3959)"
+    },
+    {
+      "from_key": "fn:store::ladybug::verifying_config_for",
+      "to_key": "fn:store::ladybug::limits::verifying_config_for",
+      "from_hash": "ca378b148105891e9427bd17d4342fedb18335db09fd7eb8c10ad495b83d3f48",
+      "to_hash": "9926f3aa84db6e4ffb6379cc6d8d22c5a06037e112f770d79c9f71b7d45b96ca",
+      "reason": "visibility only: pub(super) so the open paths in the root name the production config (src/store/ladybug.rs:3966,5669)"
+    },
+    {
+      "from_key": "fn:store::ladybug::with_limits_on",
+      "to_key": "fn:store::ladybug::limits::with_limits_on",
+      "from_hash": "33ccf2e47619a130a00f40bfcb1fc6f6aeb530fc80ee70f3da6001f98ae21d9c",
+      "to_hash": "634910a8994dca195e1dbdbc6774053978c8bdc21f32fad83b40fe514d14c6d9",
+      "reason": "visibility only: pub(super) so the limits tests in the store root apply limits to a SystemConfig (src/store/ladybug/store_limits_tests.rs:163)"
+    },
+    {
+      "from_key": "fn:store::ladybug::with_store_limits_at",
+      "to_key": "fn:store::ladybug::limits::with_store_limits_at",
+      "from_hash": "0af02e6bddabc1e3ad4f961060d85165d5aefc7d5b92d38128c2932ed4a18247",
+      "to_hash": "2426b5e813eeef20b15c3077bc7e4a0982bea96949a7a17bd78f68533871225f",
+      "reason": "visibility only: pub(super) so the WAL header and replay config builders in the root apply the resolved limits (src/store/ladybug.rs:2613,2629)"
+    },
+    {
+      "from_key": "fn:store::ladybug::would_exceed_cap",
+      "to_key": "fn:store::ladybug::limits::would_exceed_cap",
+      "from_hash": "18d505c8f1857a469af0779da9a055170194684a41c809918e1398ec4692682f",
+      "to_hash": "a705b84742db594de337834e56bf6b4847159b7262937dcc7ae024dc36a4c09a",
+      "reason": "visibility only: pub(super) so the write admission path in the root applies the cap (src/store/ladybug.rs:7400)"
+    },
+    {
+      "from_key": "fn:store::ladybug::write_queue_wait_budget",
+      "to_key": "fn:store::ladybug::limits::write_queue_wait_budget",
+      "from_hash": "c6a53d9c2b82f79e4d81689f0c9e2196370621c44d7e767eb825c401fd8e3977",
+      "to_hash": "da6070f592ac8c7850db78f78724264e7659670b6f0aa3d99c399e32bcbebfcf",
+      "reason": "visibility only: pub(super) so the root write path bounds the queue wait (src/store/ladybug.rs:7297)"
+    },
+    {
+      "from_key": "fn:store::ladybug::write_timeout",
+      "to_key": "fn:store::ladybug::limits::write_timeout",
+      "from_hash": "ec5a8a5726b0e889abadcdbce85607736de9c72649067e0c95fd71b1a0158152",
+      "to_hash": "b9ae9e127d0a1742d7ff5710c14feaa9335f1b3b58358e57e5c0b2991057ddc1",
+      "reason": "visibility only: pub(super) so the root read and write paths use the configured budget (src/store/ladybug.rs:6359,6375,6687,22935)"
+    },
+    {
+      "from_key": "fn:store::ladybug::write_turn_budget",
+      "to_key": "fn:store::ladybug::limits::write_turn_budget",
+      "from_hash": "680560a53a443b598bb7b79864abef15cc53747b82874bd1f4015504e42ce554",
+      "to_hash": "78de636300420f9ab07895f029fd1c914a71dbd982a570ad9185c23c2d48caf7",
+      "reason": "visibility only: pub(super) so the root write paths take the turn on the ordinary budget (src/store/ladybug.rs:7154,7171,7194,21597)"
+    },
+    {
+      "from_key": "impl:store::ladybug::Dirty::mark,is_set,take",
+      "to_key": "impl:store::ladybug::limits::Dirty::mark,is_set,take",
+      "from_hash": "f4343a2f77d8607e08ea7a3b161533214d5cae210be1a4901438caaa192d55e4",
+      "to_hash": "5b31fa320547183532c81c6b308293a61264597be0040cc4e14bfff3dcb17b12",
+      "reason": "visibility only: pub(super) on mark, is_set and take, the three methods the store root calls on the checkpoint flag (src/store/ladybug.rs:4329,12581,19333,21642,21690,28266)"
+    },
+    {
+      "from_key": "struct:store::ladybug::Dirty",
+      "to_key": "struct:store::ladybug::limits::Dirty",
+      "from_hash": "9c62a6a1fd21c5c9ecd414d1ec860595d6f776d05b1390c68cbda62f7e1b917b",
+      "to_hash": "fb8e50de410b2684efc71c6265b652fb72330d4626ddba10f11d9a2bedf2b545",
+      "reason": "visibility only: pub(super) so LadybugStore can hold the checkpoint flag (src/store/ladybug.rs:2070) and the write paths clone it into the blocking task (src/store/ladybug.rs:7456,29030)"
+    },
+    {
+      "from_key": "struct:store::ladybug::MarkDirtyOnDrop",
+      "to_key": "struct:store::ladybug::limits::MarkDirtyOnDrop",
+      "from_hash": "5feff489a34a30814b83ef05e7700e1823f1ef1c5871543b0f8f8684f4053b1f",
+      "to_hash": "bad426fef3055bd56028f5fd85039aa4f9a52769d79cc9d3bb9dd80febb1484c",
+      "reason": "visibility only: pub(super) on the struct and on the dirty field so the write paths in the store root build the guard with a struct literal (src/store/ladybug.rs:7506,28212)"
+    }
+  ]
+}

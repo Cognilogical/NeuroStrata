@@ -124,16 +124,24 @@ const INSTANCE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_milli
 
 /// Take the outbox instance lock, waiting at most [`INSTANCE_LOCK_TIMEOUT`].
 fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
+    lock_instance_within(lock, INSTANCE_LOCK_TIMEOUT)
+}
+
+/// Take the outbox instance lock, waiting at most `timeout`.
+fn lock_instance_within(
+    lock: &std::fs::File,
+    timeout: std::time::Duration,
+) -> Result<(), EventOutboxError> {
     use fs2::FileExt;
-    let deadline = std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT;
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         match lock.try_lock_exclusive() {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(e) if crate::util::is_lock_contention(&e) => {
                 if std::time::Instant::now() >= deadline {
                     return Err(EventOutboxError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        format!("outbox advisory lock: still held after {INSTANCE_LOCK_TIMEOUT:?}"),
+                        format!("outbox advisory lock: still held after {timeout:?}"),
                     )));
                 }
                 std::thread::sleep(INSTANCE_LOCK_RETRY);
@@ -587,7 +595,7 @@ trait AppendTarget: Write {
     fn file_len(&self) -> std::io::Result<u64>;
     /// Flush the file's data to storage (`File::sync_data`).
     fn sync(&self) -> std::io::Result<()>;
-    /// Truncate the file to `len` (`File::set_len`): the rollback itself.
+    /// Truncate the file to `len`: the rollback itself.
     fn truncate_to(&self, len: u64) -> std::io::Result<()>;
 }
 
@@ -601,7 +609,7 @@ impl AppendTarget for File {
     }
 
     fn truncate_to(&self, len: u64) -> std::io::Result<()> {
-        self.set_len(len)
+        crate::util::truncate_open_file(self, len)
     }
 }
 
@@ -1749,6 +1757,45 @@ mod tests {
         assert_eq!(reopened.pending(EventClass::Mesh)[0].seq, s2);
     }
 
+    /// A lock that is released before the deadline is taken: the caller
+    /// waits for it instead of failing at once. The deadline here is long, so
+    /// a slow runner cannot turn the wait into a timeout.
+    #[test]
+    fn a_lock_released_before_the_deadline_is_taken() {
+        let dir = scratch("lock-released");
+        let open_lock = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+                .expect("lock file")
+        };
+        let holder = open_lock();
+        fs2::FileExt::lock_exclusive(&holder).expect("hold the instance lock");
+        let waiter = open_lock();
+        let contended = fs2::FileExt::try_lock_exclusive(&waiter)
+            .expect_err("a second handle meets the held lock");
+        assert!(crate::util::is_lock_contention(&contended), "{contended}");
+        // Long enough that the caller is waiting when it ends, far inside the
+        // 60 s deadline below.
+        let hold = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            fs2::FileExt::unlock(&holder).expect("release the lock");
+        });
+        lock_instance_within(&waiter, std::time::Duration::from_secs(60))
+            .expect("the lock is taken once it is released");
+        assert!(
+            started.elapsed() >= hold,
+            "the caller waited for the holder: {:?}",
+            started.elapsed()
+        );
+        releaser.join().expect("the releaser");
+    }
+
     /// A held instance lock must fail the caller after the bounded wait, not
     /// hang it: open is the first place a wedged holder would be met.
     #[test]
@@ -1770,6 +1817,11 @@ mod tests {
         assert!(
             matches!(err, EventOutboxError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
             "the timeout is a clear error: {err:?}"
+        );
+        assert!(
+            started.elapsed() >= INSTANCE_LOCK_TIMEOUT,
+            "the caller waited for the lock before giving up: {:?}",
+            started.elapsed()
         );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
@@ -1925,7 +1977,7 @@ mod tests {
             if self.rollback_fails {
                 return Err(std::io::Error::other("simulated rollback failure"));
             }
-            self.file.set_len(len)
+            AppendTarget::truncate_to(&self.file, len)
         }
     }
 

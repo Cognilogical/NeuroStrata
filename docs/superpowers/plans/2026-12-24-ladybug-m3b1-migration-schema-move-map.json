@@ -1,0 +1,23 @@
+{
+  "renames": {
+    "fn:store::ladybug::drop_and_recreate_memory_schema": "fn:store::ladybug::migration::catalog::drop_and_recreate_memory_schema",
+    "fn:store::ladybug::inspect_memory_columns": "fn:store::ladybug::migration::schema::inspect_memory_columns",
+    "fn:store::ladybug::inspect_memory_embedding_and_count": "fn:store::ladybug::migration::catalog::inspect_memory_embedding_and_count",
+    "fn:store::ladybug::legacy_primary_key_error": "fn:store::ladybug::migration::schema::legacy_primary_key_error",
+    "fn:store::ladybug::memory_table_ddl": "fn:store::ladybug::migration::schema::memory_table_ddl",
+    "fn:store::ladybug::migration_report_needs_retry": "fn:store::ladybug::migration::schema::migration_report_needs_retry",
+    "fn:store::ladybug::migration_value_string": "fn:store::ladybug::migration::schema::migration_value_string",
+    "fn:store::ladybug::needs_primary_key_rebuild": "fn:store::ladybug::migration::schema::needs_primary_key_rebuild",
+    "fn:store::ladybug::reconcile_empty_locked_unknown_width": "fn:store::ladybug::migration::catalog::reconcile_empty_locked_unknown_width",
+    "fn:store::ladybug::reconcile_pristine_embedding_width": "fn:store::ladybug::migration::catalog::reconcile_pristine_embedding_width",
+    "fn:store::ladybug::store_has_real_vector": "fn:store::ladybug::migration::catalog::store_has_real_vector",
+    "impl:store::ladybug::LegacyPrimaryKeyMigrationError::new": "impl:store::ladybug::migration::schema::LegacyPrimaryKeyMigrationError::new",
+    "impl:store::ladybug::MemoryCatalogFacts::physical_width,row_count": "impl:store::ladybug::migration::catalog::MemoryCatalogFacts::physical_width,row_count",
+    "impl:store::ladybug::std :: error :: Error for LegacyPrimaryKeyMigrationError::": "impl:store::ladybug::migration::schema::std :: error :: Error for LegacyPrimaryKeyMigrationError::",
+    "impl:store::ladybug::std :: fmt :: Display for LegacyPrimaryKeyMigrationError::fmt": "impl:store::ladybug::migration::schema::std :: fmt :: Display for LegacyPrimaryKeyMigrationError::fmt",
+    "struct:store::ladybug::ColumnInfo": "struct:store::ladybug::migration::schema::ColumnInfo",
+    "struct:store::ladybug::LegacyPrimaryKeyMigrationError": "struct:store::ladybug::migration::schema::LegacyPrimaryKeyMigrationError",
+    "struct:store::ladybug::MemoryCatalogFacts": "struct:store::ladybug::migration::catalog::MemoryCatalogFacts",
+    "struct:store::ladybug::MigrationReport": "struct:store::ladybug::migration::schema::MigrationReport"
+  }
+}

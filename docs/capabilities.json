@@ -230,9 +230,9 @@
           "symbol": "note_session_tasks"
         },
         {
-          "kind": "http_route",
-          "file": "src/daemon.rs",
-          "symbol": "/session/event"
+          "kind": "mcp_tool",
+          "file": "src/server.rs",
+          "symbol": "neurostrata_session_report"
         }
       ],
       "write_path": [
@@ -252,7 +252,7 @@
       "witness": {
         "runner": "rust-bin",
         "target": "neurostrata-mcp",
-        "test": "task::session_events::tests::only_the_task_worked_on_gets_the_handoff"
+        "test": "task::session_events::tests::handoff_note_tests::only_the_task_worked_on_gets_the_handoff"
       },
       "persistence": null,
       "mutation": {

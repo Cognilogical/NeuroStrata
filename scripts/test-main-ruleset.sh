@@ -27,7 +27,7 @@ expect_fail() {
     echo "FAIL ($name): expected non-zero exit code, got 0" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$out" | grep -Fq "$expected_substr"; then
+  if ! grep -Fq -- "$expected_substr" <<<"$out"; then
     echo "FAIL ($name): output did not contain '$expected_substr': $out" >&2
     exit 1
   fi
@@ -45,6 +45,10 @@ expect_fail "missing-last-push-approval" \
 expect_fail "missing-gate-receipt-check" \
   '(.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks) |= map(select(.context != "gate-receipt"))' \
   "required_status_checks must require 'gate-receipt'"
+
+expect_fail "missing-source-size-ratchet-check" \
+  '(.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks) |= map(select(.context != "source-size-ratchet"))' \
+  "required_status_checks must require 'source-size-ratchet'"
 
 expect_fail "extra-bypass-actors" \
   '.bypass_actors += [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]' \

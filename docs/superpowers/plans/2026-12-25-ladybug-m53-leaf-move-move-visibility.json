@@ -1,0 +1,44 @@
+{
+  "const:store::ladybug::normative::NORMATIVE_MEMORY_TYPES": {
+    "NORMATIVE_MEMORY_TYPES": "pub(super)"
+  },
+  "fn:store::ladybug::normative::normative_slot_limit": {
+    "normative_slot_limit": "pub(super)"
+  },
+  "fn:store::ladybug::normative::reserve_normative_slots": {
+    "reserve_normative_slots": "pub(super)"
+  },
+  "fn:store::ladybug::rows::bare_id_of": {
+    "bare_id_of": "pub(super)"
+  },
+  "fn:store::ladybug::rows::cypher_float_array": {
+    "cypher_float_array": "pub(super)"
+  },
+  "fn:store::ladybug::rows::is_valid_relation_name": {
+    "is_valid_relation_name": "pub(super)"
+  },
+  "fn:store::ladybug::rows::known_id_namespace": {
+    "known_id_namespace": "pub(super)"
+  },
+  "fn:store::ladybug::rows::known_path_candidate": {
+    "known_path_candidate": "pub(super)"
+  },
+  "fn:store::ladybug::rows::norm_path": {
+    "norm_path": "pub(super)"
+  },
+  "fn:store::ladybug::rows::parse_metadata_or_warn": {
+    "parse_metadata_or_warn": "pub(super)"
+  },
+  "fn:store::ladybug::rows::publication_version_of": {
+    "publication_version_of": "pub(super)"
+  },
+  "fn:store::ladybug::rows::reject_embedded_namespace": {
+    "reject_embedded_namespace": "pub(super)"
+  },
+  "fn:store::ladybug::rows::reject_quarantine_namespace": {
+    "reject_quarantine_namespace": "pub(super)"
+  },
+  "fn:store::ladybug::rows::row_flag_true": {
+    "row_flag_true": "pub(super)"
+  }
+}

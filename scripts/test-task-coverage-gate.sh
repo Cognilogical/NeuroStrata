@@ -88,4 +88,59 @@ if ! bash32_gate "$compat_clean"; then
     exit 1
 fi
 
+# The fallback range holds for any of the usual default branch names. The work
+# item sits one commit below HEAD, so a HEAD~1 fallback would miss it.
+for branch in main master develop; do
+    repo="$TMP/default-$branch"
+    new_repo "$repo"
+    git -C "$repo" update-ref -d refs/remotes/origin/main
+    git -C "$repo" update-ref "refs/remotes/origin/$branch" HEAD
+    printf 'TODO: added below the tip on %s\n' "$branch" >> "$repo/old.md"
+    git -C "$repo" commit -q -am 'work item'
+    git -C "$repo" commit -q --allow-empty -m 'tip'
+    set +e
+    branch_output=$(cd "$repo" && bash "$GATE" 2>&1)
+    branch_status=$?
+    set -e
+    if [ "$branch_status" -eq 0 ] || ! grep -q "TODO: added below the tip on $branch" <<< "$branch_output"; then
+        printf 'FAIL: origin/%s must bound the range\n%s\n' "$branch" "$branch_output" >&2
+        exit 1
+    fi
+done
+
+# The Lean gate opens on the shell classifier too. The pre-existing proof debt
+# sits below origin/main, so only src/formal_kernel_shell.rs is in the range:
+# without the classifier in the watch list the gate never looks and exits 0.
+classifier_repo() {
+    local repo="$1" proof="$2"
+    new_repo "$repo"
+    mkdir -p "$repo/proofs/NeuroStrata"
+    printf 'theorem t : True := %s\n' "$proof" > "$repo/proofs/NeuroStrata/ShellExemption.lean"
+    git -C "$repo" add -A
+    git -C "$repo" commit -q -m 'legacy proof'
+    git -C "$repo" update-ref refs/remotes/origin/main HEAD
+    mkdir -p "$repo/src"
+    printf 'pub fn classify() {}\n' > "$repo/src/formal_kernel_shell.rs"
+    git -C "$repo" add -A
+    git -C "$repo" commit -q -m 'classifier change only'
+}
+
+kernel_repo="$TMP/kernel-classifier"
+classifier_repo "$kernel_repo" 'sorry'
+set +e
+kernel_output=$(cd "$kernel_repo" && bash "$GATE" 2>&1)
+kernel_status=$?
+set -e
+if [ "$kernel_status" -eq 0 ] || ! grep -q 'forbidden sorry/axiom' <<< "$kernel_output"; then
+    printf 'FAIL: a classifier-only change must open the Lean gate\n%s\n' "$kernel_output" >&2
+    exit 1
+fi
+
+clean_kernel_repo="$TMP/kernel-classifier-clean"
+classifier_repo "$clean_kernel_repo" 'trivial'
+if ! (cd "$clean_kernel_repo" && bash "$GATE"); then
+    echo 'FAIL: a classifier change with intact proofs must pass' >&2
+    exit 1
+fi
+
 echo 'task-coverage-gate tests passed'

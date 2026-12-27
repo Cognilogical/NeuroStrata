@@ -1,0 +1,81 @@
+{
+  "const:store::ladybug::migration::codec::NAMESPACE_RECOVERY_CHUNK_PREFIX": {
+    "NAMESPACE_RECOVERY_CHUNK_PREFIX": "pub"
+  },
+  "const:store::ladybug::migration::codec::REBUILD_COMMIT_SENTINEL": {
+    "REBUILD_COMMIT_SENTINEL": "pub"
+  },
+  "const:store::ladybug::migration::namespace_recovery::NAMESPACE_RECOVERY_CHUNK_MAX_BYTES": {
+    "NAMESPACE_RECOVERY_CHUNK_MAX_BYTES": "pub(in crate::store::ladybug)"
+  },
+  "const:store::ladybug::migration::namespace_recovery::NAMESPACE_RECOVERY_OWNER_TOKEN": {
+    "NAMESPACE_RECOVERY_OWNER_TOKEN": "pub(in crate::store::ladybug)"
+  },
+  "const:store::ladybug::migration::namespace_recovery::NAMESPACE_RECOVERY_SENTINEL_ID": {
+    "NAMESPACE_RECOVERY_SENTINEL_ID": "pub(in crate::store::ladybug)"
+  },
+  "const:store::ladybug::migration::namespace_recovery::NAMESPACE_RECOVERY_STATE_TABLE": {
+    "NAMESPACE_RECOVERY_STATE_TABLE": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::codec::namespace_recovery_chunk_index": {
+    "namespace_recovery_chunk_index": "pub"
+  },
+  "fn:store::ladybug::migration::codec::validate_rebuild_ledger_row": {
+    "validate_rebuild_ledger_row": "pub"
+  },
+  "fn:store::ladybug::migration::namespace::legacy_alias_exists": {
+    "legacy_alias_exists": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::namespace::logical_path_in_namespace": {
+    "logical_path_in_namespace": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::namespace::migrate_null_namespaces": {
+    "migrate_null_namespaces": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::namespace::quarantined_superseded_row_exists": {
+    "quarantined_superseded_row_exists": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::namespace::row_is_foreign_surface": {
+    "row_is_foreign_surface": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::namespace::row_is_protected": {
+    "row_is_protected": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::namespace::row_is_qualified_identity": {
+    "row_is_qualified_identity": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::namespace::row_logical_path": {
+    "row_logical_path": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::namespace::superseded_metadata": {
+    "superseded_metadata": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::namespace_recovery::namespace_recovery_chunk_payloads": {
+    "namespace_recovery_chunk_payloads": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::namespace_recovery::namespace_recovery_evidence": {
+    "namespace_recovery_evidence": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::namespace_recovery::set_namespace_recovery_state": {
+    "set_namespace_recovery_state": "pub(in crate::store::ladybug)"
+  },
+  "impl:store::ladybug::migration::codec::NamespaceRecoveryHeader::from_payload": {
+    "from_payload": "pub"
+  },
+  "impl:store::ladybug::migration::namespace_recovery::NamespaceRecoveryEvidence::to_payload": {
+    "to_payload": "pub(in crate::store::ladybug)"
+  },
+  "struct:store::ladybug::migration::codec::NamespaceRecoveryHeader": {
+    "NamespaceRecoveryHeader": "pub",
+    "has_namespace_column": "pub",
+    "pristine_legacy_store": "pub",
+    "saw_scoped_row": "pub"
+  },
+  "struct:store::ladybug::migration::namespace_recovery::NamespaceRecoveryEvidence": {
+    "NamespaceRecoveryEvidence": "pub(in crate::store::ladybug)",
+    "eligible_ids": "pub(in crate::store::ladybug)",
+    "has_namespace_column": "pub(in crate::store::ladybug)",
+    "pristine_legacy_store": "pub(in crate::store::ladybug)",
+    "saw_scoped_row": "pub(in crate::store::ladybug)"
+  }
+}

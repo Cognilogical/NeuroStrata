@@ -392,6 +392,10 @@ fn preserve_wal_pair_refuses_a_symlinked_side() {
 fn preserve_unclean_wal_prunes_stale_artifacts_even_with_no_wal() {
     // Delta vs. the pre-#207 helper: it returned before pruning when the
     // active WAL was missing, so stale artifacts outlived every open.
+    // The retention count is read here and again inside preserve_wal_pair;
+    // the locks keep other tests from changing it in between.
+    let _env_guard = super::tests::RETENTION_ENV_LOCK.blocking_lock();
+    let _home_lock = crate::test_support::env_test_lock();
     let root = fixture("stale");
     let db = root.join("stale.lbug");
     std::fs::write(&db, b"db").unwrap();

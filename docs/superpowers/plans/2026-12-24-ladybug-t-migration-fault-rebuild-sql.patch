@@ -1,0 +1,12 @@
+diff --git a/src/store/ladybug.rs b/src/store/ladybug.rs
+--- a/src/store/ladybug.rs
++++ b/src/store/ladybug.rs
+@@ -14749,7 +14749,7 @@
+     // Build the replacement under scratch names. Nothing here can affect the
+     // source tables: a failure simply leaves the legacy store as it was.
+     let ddl = format!(
+-        "CREATE NODE TABLE {REBUILD_NODE_TABLE} ({}, PRIMARY KEY (id))",
++        "CREATE NODE TABLE {REBUILD_NODE_TABLE} ({}, rebuild_probe STRING, PRIMARY KEY (id))",
+         columns
+             .iter()
+             .map(|(name, ty)| format!("{name} {ty}"))

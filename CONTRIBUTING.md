@@ -38,6 +38,7 @@ Follow strict **Red → Green → Refactor** (`test-driven-development` and `ver
 - **Data Formats**: Prefer strict JSON and JSON Schema over YAML or TOML for configuration and wire payloads.
 - **Database & Daemon Safety**: LadybugDB is a shared local store; never run destructive drop/delete operations against the live database directory, and never let tests clobber a live `~/.config/neurostrata/daemon.token` (tests must either use an isolated temp config/token path or serialize access with a mutex guard that snapshots and restores any pre-existing `daemon.token`).
 - **Pull Request Workflow**: Keep PRs focused, link the governing issue (`Closes #...`), include contract specs/plans under `docs/superpowers/` when applicable, and ensure CI (`ci.yml`) and pre-push gates pass cleanly.
+- **File layout**: place and size files by [`docs/features-api/production-file-taxonomy-layout.md`](docs/features-api/production-file-taxonomy-layout.md).
 
 ## 5. Contributing Guide
 

@@ -1,0 +1,24 @@
+{
+  "renames": {
+    "const:store::ladybug::NORMATIVE_MEMORY_TYPES": "const:store::ladybug::normative::NORMATIVE_MEMORY_TYPES",
+    "const:store::ladybug::QUARANTINE_NAMESPACE": "const:store::ladybug::rows::QUARANTINE_NAMESPACE",
+    "fn:store::ladybug::bare_id_of": "fn:store::ladybug::rows::bare_id_of",
+    "fn:store::ladybug::cypher_float_array": "fn:store::ladybug::rows::cypher_float_array",
+    "fn:store::ladybug::escape_ladybug_string": "fn:store::ladybug::rows::escape_ladybug_string",
+    "fn:store::ladybug::extract_row_updated_at_epoch": "fn:store::ladybug::rows::extract_row_updated_at_epoch",
+    "fn:store::ladybug::is_valid_relation_name": "fn:store::ladybug::rows::is_valid_relation_name",
+    "fn:store::ladybug::known_id_namespace": "fn:store::ladybug::rows::known_id_namespace",
+    "fn:store::ladybug::known_path_candidate": "fn:store::ladybug::rows::known_path_candidate",
+    "fn:store::ladybug::norm_path": "fn:store::ladybug::rows::norm_path",
+    "fn:store::ladybug::normative_slot_limit": "fn:store::ladybug::normative::normative_slot_limit",
+    "fn:store::ladybug::parse_metadata_or_warn": "fn:store::ladybug::rows::parse_metadata_or_warn",
+    "fn:store::ladybug::publication_version_of": "fn:store::ladybug::rows::publication_version_of",
+    "fn:store::ladybug::reject_embedded_namespace": "fn:store::ladybug::rows::reject_embedded_namespace",
+    "fn:store::ladybug::reject_quarantine_namespace": "fn:store::ladybug::rows::reject_quarantine_namespace",
+    "fn:store::ladybug::reserve_normative_slots": "fn:store::ladybug::normative::reserve_normative_slots",
+    "fn:store::ladybug::row_flag_true": "fn:store::ladybug::rows::row_flag_true",
+    "impl:store::ladybug::< E > RowResult for std :: result :: Result < Vec < lbug :: Value > , E > where E : std :: error :: Error + Send + Sync + ' static ,::row_result": "impl:store::ladybug::rows::< E > RowResult for std :: result :: Result < Vec < lbug :: Value > , E > where E : std :: error :: Error + Send + Sync + ' static ,::row_result",
+    "impl:store::ladybug::RowResult for Vec < lbug :: Value >::row_result": "impl:store::ladybug::rows::RowResult for Vec < lbug :: Value >::row_result",
+    "trait:store::ladybug::RowResult": "trait:store::ladybug::rows::RowResult"
+  }
+}

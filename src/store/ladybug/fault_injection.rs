@@ -45,6 +45,9 @@ pub enum Fault {
     /// beside a fully recovered store (PR #485 review,
     /// `PRRT_kwDOSGVZFM69QU9h`).
     NamespaceRecoveryBeforeComplete,
+    /// The primary-key rebuild fails after its renames, inside the swap, so
+    /// only `RenameLog::rollback` can put the original tables back.
+    RebuildAfterSwap,
     /// The rebuild ledger's existence probe fails with a real error.
     RebuildLedgerProbe,
     /// An incident edge table's `table_info` probe fails while reading the

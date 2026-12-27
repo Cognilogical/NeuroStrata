@@ -1,0 +1,62 @@
+{
+  "const:store::ladybug::migration::legacy_alias::ALIAS_MIGRATION_OWNER_TOKEN": {
+    "ALIAS_MIGRATION_OWNER_TOKEN": "pub(in crate::store::ladybug)"
+  },
+  "const:store::ladybug::migration::legacy_alias::ALIAS_MIGRATION_SENTINEL_ID": {
+    "ALIAS_MIGRATION_SENTINEL_ID": "pub(in crate::store::ladybug)"
+  },
+  "const:store::ladybug::migration::legacy_alias::ALIAS_MIGRATION_STATE_TABLE": {
+    "ALIAS_MIGRATION_STATE_TABLE": "pub(in crate::store::ladybug)"
+  },
+  "const:store::ladybug::migration::rebuild::LEGACY_NODE_TABLE": {
+    "LEGACY_NODE_TABLE": "pub(in crate::store::ladybug)"
+  },
+  "const:store::ladybug::migration::rebuild::REBUILD_STATE_TABLE": {
+    "REBUILD_STATE_TABLE": "pub(in crate::store::ladybug)"
+  },
+  "enum:store::ladybug::migration::legacy_alias::StagingMarkerState": {
+    "StagingMarkerState": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::legacy_alias::alias_migration_complete": {
+    "alias_migration_complete": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::legacy_alias::exact_prefixed_bare_row": {
+    "exact_prefixed_bare_row": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::legacy_alias::generation_is_closed": {
+    "generation_is_closed": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::legacy_alias::legacy_alias_in_conn": {
+    "legacy_alias_in_conn": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::legacy_alias::legacy_alias_in_conn_for_upsert": {
+    "legacy_alias_in_conn_for_upsert": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::legacy_alias::migrate_legacy_id_aliases": {
+    "migrate_legacy_id_aliases": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::legacy_alias::read_legacy_alias_pairs": {
+    "read_legacy_alias_pairs": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::legacy_alias::retire_legacy_alias": {
+    "retire_legacy_alias": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::legacy_alias::staging_marker_state": {
+    "staging_marker_state": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::rebuild::derived_legacy_id": {
+    "derived_legacy_id": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::rebuild::has_pending_rebuild_artifacts": {
+    "has_pending_rebuild_artifacts": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::rebuild::legacy_rel_table": {
+    "legacy_rel_table": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::rebuild::rebuild_memory_table_with_id_key": {
+    "rebuild_memory_table_with_id_key": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::rebuild::recover_interrupted_rebuild": {
+    "recover_interrupted_rebuild": "pub(in crate::store::ladybug)"
+  }
+}

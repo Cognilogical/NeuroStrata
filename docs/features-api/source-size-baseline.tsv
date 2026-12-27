@@ -1,0 +1,40 @@
+# Source-file size baseline; see docs/superpowers/specs/2026-12-25-source-size-ratchet-design.md.
+# One path<TAB>lines row per tracked source file that was at or over 3,000 lines when listed,
+# sorted by path. Each row is a cap, not the current size: the file may not exceed it. Rows were
+# raised by 50% (rounded down) with the move to the 4,500-line ceiling, to absorb Rust 2024
+# rustfmt growth. A pull request still cannot raise a row.
+crates/ontobug/src/ladybug.rs	6642
+plugins/core/index.ts	19938
+plugins/core/test.mjs	32685
+scripts/smoke-test.mjs	4663
+scripts/test_verify_store_split.py	15033
+scripts/verify-store-split.py	7309
+src/daemon.rs	12148
+src/events/bus.rs	5772
+src/formal_kernel.rs	7414
+src/graphql/mod.rs	4830
+src/ingest_watch.rs	9115
+src/judgment/laya_onnx.rs	9088
+src/kernel/mod.rs	7014
+src/main.rs	24271
+src/parser/ingest.rs	14053
+src/paths.rs	4686
+src/rdf/action.rs	15258
+src/rdf/ontology.rs	5737
+src/rdf/reasoning.rs	14697
+src/rdf/scenario.rs	5103
+src/rdf/taxonomy.rs	21829
+src/registry.rs	5406
+src/root_marker.rs	6123
+src/server.rs	62449
+src/store/wal_accounting.rs	4735
+src/synaptic_mesh/import.rs	12355
+src/synaptic_mesh/worker.rs	5743
+src/task/claim.rs	5010
+src/task/harness_plugins.rs	12652
+src/task/mod.rs	74931
+src/task/session_events.rs	9081
+src/vault_ld/vault_sync.rs	10281
+tests/lean_parity_test.rs	4506
+tests/raw_distance_contract.rs	10056
+tests/recall_exact_identifier.rs	11367

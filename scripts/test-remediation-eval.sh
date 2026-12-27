@@ -22,6 +22,96 @@ tool_dir() {
   done
 }
 
+# BEGIN name-check cases (no cargo work)
+# --check-names lists each registry command's own tests instead of running
+# them. The fake commands print a listing, or the ignored listing when asked.
+fake_list="$tmp/fake-list.sh"
+cat > "$fake_list" <<'SH'
+#!/usr/bin/env bash
+set -eu
+listed=$1 ignored=$2
+shift 2
+case " $* " in
+  *" --list "*) ;;
+  *) exit 9 ;;
+esac
+file=$listed
+case " $* " in *" --ignored "*) file=$ignored ;; esac
+[ ! -f "$file" ] || cat "$file"
+SH
+printf 'm::a: test\nm::b: test\n\n2 tests, 0 benchmarks\n' > "$tmp/names.listed"
+printf 'm::b: test\n\n1 test, 0 benchmarks\n' > "$tmp/names.ignored"
+: > "$tmp/names.empty"
+# name_registry <file> <suite json>
+name_registry() {
+  jq -n --argjson s "$2" '{version:1, suites:{case:$s}}' > "$1"
+}
+check_names() {
+  EVAL_REGISTRY="$1" bash "$root/scripts/remediation-eval.sh" --check-names >"$tmp/names.out" 2>&1
+}
+names_case() {
+  local label=$1 want=$2 listed=$3 ignored=$4 tests=$5 status=0
+  name_registry "$tmp/names-$label.json" "$(jq -n --arg c "bash $fake_list $listed $ignored -- --test-threads=1" \
+    --argjson t "$tests" '{commands:[$c], tests:$t, thresholds:{ignored:0}}')"
+  check_names "$tmp/names-$label.json" || status=$?
+  [ "$status" -eq "$want" ] || fail "check-names $label: exit $status, want $want: $(cat "$tmp/names.out")"
+}
+names_case present 0 "$tmp/names.listed" "$tmp/names.empty" '["m::a","m::b"]'
+names_case absent 1 "$tmp/names.listed" "$tmp/names.empty" '["m::a","m::gone"]'
+grep -q 'm::gone' "$tmp/names.out" || fail "check-names did not name the missing test"
+names_case ignored 1 "$tmp/names.listed" "$tmp/names.ignored" '["m::a","m::b"]'
+names_case nothing-listed 1 "$tmp/names.empty" "$tmp/names.empty" '["m::a"]'
+names_case only-ignored 1 "$tmp/names.ignored" "$tmp/names.ignored" '["m::a"]'
+names_case no-names 1 "$tmp/names.listed" "$tmp/names.empty" '[]'
+name_registry "$tmp/names-failing.json" '{"commands":["false -- --test-threads=1"],"tests":["m::a"]}'
+check_names "$tmp/names-failing.json" && fail "check-names passed a command that failed"
+# A registry the gate cannot read must fail, not check nothing.
+bad_registry() {
+  printf '%s' "$2" > "$tmp/names-bad-$1.json"
+  check_names "$tmp/names-bad-$1.json" && fail "check-names passed the $1 registry"
+  return 0
+}
+bad_registry not-json '{not json'
+bad_registry no-suites '{"version":1,"suites":{}}'
+bad_registry missing-suites '{"version":1}'
+bad_registry string-tests "$(jq -n --arg c "bash $fake_list $tmp/names.listed $tmp/names.empty -- -q" \
+  '{version:1,suites:{case:{commands:[$c],tests:"m::a"}}}')"
+bad_registry no-commands '{"version":1,"suites":{"case":{"commands":[],"tests":[]}}}'
+printf 'n::c: test\n' > "$tmp/names.second"
+name_registry "$tmp/names-two.json" "$(jq -n \
+  --arg a "bash $fake_list $tmp/names.listed $tmp/names.empty -- --test-threads=1" \
+  --arg b "bash $fake_list $tmp/names.second $tmp/names.empty" \
+  '{commands:[$a,$b], tests:["m::a","n::c"]}')"
+check_names "$tmp/names-two.json" || fail "check-names did not take the union of a suite's commands: $(cat "$tmp/names.out")"
+# END name-check cases
+
+# BEGIN split-ok cases (no cargo work)
+# Native engine output can land between a test's name and its `ok`, which
+# then arrives on a line of its own. Each fixture command prints such a log.
+split_suite() {
+  local suite=$1
+  shift
+  local script='printf "%s\n"' line
+  for line in "$@"; do script+=" '$line'"; done
+  script+=" 'test result: ok. 1 passed; 0 failed; 0 ignored;'"
+  jq -n --arg s "$suite" --arg c "$script" \
+    '{version:1, suites:{($s):{commands:[$c], tests:["m::split"], thresholds:{ignored:0}}}}' \
+    > "$tmp/split-$suite.json"
+}
+run_split() {
+  EVAL_REGISTRY="$tmp/split-$1.json" EVAL_ALLOW_DIRTY=1 \
+    bash "$root/scripts/remediation-eval.sh" "$1" >/dev/null 2>&1
+}
+split_suite split-ok 'test m::split ... Warning: one' 'Warning: two' 'ok'
+run_split split-ok || fail "an ok split from its test name by engine output was missed"
+split_suite next-test-ok 'test m::split ... Warning: one' 'test m::other ... ok' 'ok'
+run_split next-test-ok && fail "another test's ok was credited to a split name"
+split_suite never-ok 'test m::split ... Warning: one' 'Warning: ok'
+run_split never-ok && fail "a split name with no ok line passed"
+split_suite ignored 'test m::split ... ignored' 'ok'
+run_split ignored && fail "an ignored test was credited with a later ok"
+# END split-ok cases
+
 cat > "$tmp/registry.json" <<'JSON'
 {
   "version": 1,
@@ -420,5 +510,20 @@ r5_status=0
   bash "$root/scripts/remediation-eval.sh" clean-pass --json "$f2_repo/tracked-receipt.json" >/dev/null 2>&1) || r5_status=$?
 [ "$r5_status" -eq 2 ] || fail "R5: tracked receipt file was not refused (exit $r5_status)"
 [ -f "$f2_repo/tracked-receipt.json" ] || fail "R5: tracked receipt file was deleted"
+
+# libtest must apply filters, --exact and --skip to --list, or --check-names
+# would credit a test its command never runs.
+list_case() {
+  local label=$1 want=$2 args=$3 status=0
+  name_registry "$tmp/real-$label.json" "$(jq -n --arg c "cargo test --locked --bin neurostrata-mcp $args" \
+    '{commands:[$c], tests:["retention::gate::tests::budget_verified_ok"]}')"
+  check_names "$tmp/real-$label.json" || status=$?
+  [ "$status" -eq "$want" ] || fail "check-names real $label: exit $status, want $want: $(cat "$tmp/names.out")"
+}
+list_case filter 0 'budget_verified_ok -- --test-threads=1'
+list_case mistyped 1 'budget_verified_okk -- --test-threads=1'
+list_case exact 0 'retention::gate::tests::budget_verified_ok -- --exact --test-threads=1'
+list_case exact-partial 1 'budget_verified_ok -- --exact --test-threads=1'
+list_case skipped 1 'budget_verified -- --skip budget_verified_ok --test-threads=1'
 
 echo "remediation-eval self-test: PASS"

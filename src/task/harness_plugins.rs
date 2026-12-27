@@ -45,6 +45,9 @@ const GITHUB_CLI_CLI_HOOK_RUNNER_MJS: &str = include_str!("../../plugins/github-
 // `../../core/dist/index.js` imports resolve on disk under
 // `.NeuroStrata/plugins/core/dist/index.js`.
 const CORE_INDEX_JS: &str = include_str!("../../plugins/core/dist/index.js");
+// `dist/index.js` imports this sibling by name, so the installed core bundle
+// is unloadable without it (`ERR_MODULE_NOT_FOUND`).
+const CORE_SHELL_EXEMPT_JS: &str = include_str!("../../plugins/core/dist/shell_exempt.js");
 const CORE_PKG_JSON: &str = include_str!("../../plugins/core/package.json");
 
 const CLI_HOOK_RUNNER_MJS: &str = r#"#!/usr/bin/env node
@@ -60,9 +63,11 @@ const RUNNER_DIR = dirname(fileURLToPath(import.meta.url));
 const HARNESS = basename(RUNNER_DIR);
 let currentEvent = null;
 
+// Rejects when the write fails, so a reply that was not written is never
+// confirmed (hookReplyWritten runs only after a successful write).
 const writeStdout = (text) =>
-  new Promise((resolve) => {
-    process.stdout.write(text, () => resolve());
+  new Promise((resolve, reject) => {
+    process.stdout.write(text, (err) => (err ? reject(err) : resolve()));
   });
 
 function eventName(event) {
@@ -234,8 +239,11 @@ async function main() {
     // override the one in .NeuroStrata/neurostrata-plugin.json.
     const namespace = process.env.NEUROSTRATA_NAMESPACE;
     const envConfig = namespace ? { namespace } : {};
-    await init({ config: { ...envConfig, ...config }, projectDir });
+    // One process per event: skip the capability probe (see initialize).
+    await init({ config: { ...envConfig, ...config }, perEventProcess: true, projectDir });
   }
+  // One event per process: confirm file memory only once the reply is out.
+  mod.deferHookReplyConfirmation?.();
   const handler =
     mod.handleHookEvent ??
     plugin?.handleHookEvent ??
@@ -251,6 +259,8 @@ async function main() {
     const out =
       name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
     await writeStdout(JSON.stringify(out));
+    // The reply is out: its file memory now counts as delivered.
+    await mod.hookReplyWritten?.();
     return;
   }
   if (["PreToolUse", "Stop", "SubagentStop", "SubagentStart"].includes(name)) {
@@ -263,6 +273,7 @@ async function main() {
       const out =
         name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
       await writeStdout(JSON.stringify(out));
+      await mod.hookReplyWritten?.();
       return;
     }
     if (name === "Stop" && typeof event.transcript === "string") {
@@ -2684,20 +2695,13 @@ pub fn auto_install_detected_plugins(
         let core_dist = core_dir.join("dist");
         match std::fs::create_dir_all(&core_dist) {
             Ok(()) => {
-                let core_index = core_dist.join("index.js");
-                let core_pkg = core_dir.join("package.json");
-                note_write(
-                    &core_index,
-                    CORE_INDEX_JS,
-                    "write core bundle",
-                    &mut warnings,
-                );
-                note_write(
-                    &core_pkg,
-                    CORE_PKG_JSON,
-                    "write core package",
-                    &mut warnings,
-                );
+                for (path, content) in [
+                    (core_dist.join("index.js"), CORE_INDEX_JS),
+                    (core_dist.join("shell_exempt.js"), CORE_SHELL_EXEMPT_JS),
+                    (core_dir.join("package.json"), CORE_PKG_JSON),
+                ] {
+                    note_write(&path, content, "write core plugin file", &mut warnings);
+                }
             }
             Err(e) => warnings.push(format!(
                 "create core plugin dir {}: {e}",
@@ -5655,15 +5659,15 @@ mod tests {
         );
         assert_eq!(report["active_harness"], json!("opencode"));
 
-        // Core plugin-core bundle must be present so relative imports resolve.
-        assert!(tmp
-            .path()
-            .join(".NeuroStrata/plugins/core/dist/index.js")
-            .exists());
-        assert!(tmp
-            .path()
-            .join(".NeuroStrata/plugins/core/package.json")
-            .exists());
+        // Core plugin-core bundle must be present so relative imports resolve —
+        // `dist/index.js` imports its `shell_exempt.js` sibling by name.
+        for rel in [
+            ".NeuroStrata/plugins/core/dist/index.js",
+            ".NeuroStrata/plugins/core/dist/shell_exempt.js",
+            ".NeuroStrata/plugins/core/package.json",
+        ] {
+            assert!(tmp.path().join(rel).exists(), "{rel}");
+        }
         // Opencode bundle + hook runner.
         assert!(tmp
             .path()
@@ -5984,6 +5988,42 @@ mod tests {
         assert!(CLI_HOOK_RUNNER_MJS.contains("function codexProcessId()"));
         assert!(CLI_HOOK_RUNNER_MJS.contains("NEUROSTRATA_HARNESS_PID: codexProcessId()"));
         assert!(CLI_HOOK_RUNNER_MJS.contains("HARNESS === \"codex\""));
+    }
+
+    /// The daemon has no `/session/event` route (238a): every embedded
+    /// bundle and runner reports sessions through `/mcp`, so none may still
+    /// name the route, and each bundle names the MCP tool it uses instead.
+    #[test]
+    fn embedded_plugin_bundles_do_not_name_the_session_event_route() {
+        for (name, bundle) in [
+            ("core", CORE_INDEX_JS),
+            ("opencode", OPENCODE_INDEX_JS),
+            ("openclaw", OPENCLAW_INDEX_JS),
+            ("claude", CLAUDE_INDEX_JS),
+            ("hermes", HERMES_INDEX_JS),
+            ("codex", CODEX_INDEX_JS),
+            ("github-cli", GITHUB_CLI_INDEX_JS),
+        ] {
+            assert!(
+                !bundle.contains("/session/event"),
+                "{name} bundle still names /session/event"
+            );
+            assert!(
+                bundle.contains("neurostrata_session_report"),
+                "{name} bundle does not send neurostrata_session_report"
+            );
+        }
+        for (name, runner) in [
+            ("embedded", CLI_HOOK_RUNNER_MJS),
+            ("claude", CLAUDE_CLI_HOOK_RUNNER_MJS),
+            ("codex", CODEX_CLI_HOOK_RUNNER_MJS),
+            ("github-cli", GITHUB_CLI_CLI_HOOK_RUNNER_MJS),
+        ] {
+            assert!(
+                !runner.contains("/session/event"),
+                "{name} runner still names /session/event"
+            );
+        }
     }
 
     /// F0416: execute the embedded runner against a fixture; fails if routing breaks.

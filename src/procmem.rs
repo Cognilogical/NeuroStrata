@@ -336,7 +336,7 @@ fn threshold_mb() -> u64 {
 }
 
 fn log_path() -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = crate::util::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".config")
         .join("neurostrata")
         .join("memory-growth.log")
@@ -749,7 +749,7 @@ impl Drop for CallGuard {
             if let Err(e) = append(
                 &log_path,
                 &line(
-                    &self.tool.as_deref().unwrap_or(""),
+                    self.tool.as_deref().unwrap_or(""),
                     self.namespace.as_deref(),
                     self.before,
                     after,

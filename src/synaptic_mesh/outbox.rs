@@ -268,6 +268,24 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Run `write` on an append handle. If it fails, cut the file back to its
+/// earlier length, so a retry starts at a clean boundary instead of relying on
+/// the repair before the next append.
+fn write_or_undo(
+    file: &mut std::fs::File,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let prior_len = file.metadata()?.len();
+    let outcome = write(file);
+    if outcome.is_err() {
+        if let Err(undo) = crate::util::truncate_open_file(file, prior_len) {
+            tracing::error!("mesh outbox: a failed append could not be undone: {undo}");
+        }
+        let _ = file.sync_all();
+    }
+    outcome
+}
+
 fn open_private_append(path: &Path) -> Result<std::fs::File, String> {
     reject_unsafe_path(path, false)?;
     let mut options = std::fs::OpenOptions::new();
@@ -431,20 +449,11 @@ impl Outbox {
             );
         }
         let mut file = open_private_append(&wal)?;
-        let prior_len = file
-            .metadata()
-            .map_err(|e| format!("outbox WAL metadata failed: {e}"))?
-            .len();
-        if let Err(error) = file
-            .write_all(line.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
-            // Roll back the partial line so a retry starts at a clean boundary
-            // instead of relying on this truncate-on-next-append repair.
-            let _ = file.set_len(prior_len);
-            let _ = file.sync_all();
-            return Err(format!("outbox WAL append failed: {error}"));
-        }
+        write_or_undo(&mut file, |file| {
+            file.write_all(line.as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|e| format!("outbox WAL append failed: {e}"))?;
         Ok(())
     }
 
@@ -750,6 +759,24 @@ mod tests {
             epoch: 1,
             bus_seq: None,
             bus_key: None,
+        }
+    }
+
+    /// A write that stops halfway, and a sync that fails after the whole line
+    /// landed, both leave the file as it was.
+    #[test]
+    fn a_failed_append_leaves_the_wal_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join(OUTBOX_FILE_NAME);
+        std::fs::write(&wal, b"kept\n").unwrap();
+        for landed in [&b"half a li"[..], &b"whole line\n"[..]] {
+            let mut file = open_private_append(&wal).unwrap();
+            write_or_undo(&mut file, |file| {
+                file.write_all(landed)?;
+                Err(std::io::Error::other("simulated write or sync failure"))
+            })
+            .expect_err("the failure is reported");
+            assert_eq!(std::fs::read(&wal).unwrap(), b"kept\n");
         }
     }
 

@@ -3,7 +3,7 @@ members = ["crates/neurostrata-wasm", "crates/ontobug"]
 
 [package]
 name = "neurostrata-mcp"
-version = "1.19.1"
+version = "1.20.0"
 edition = "2021"
 
 [[bin]]
@@ -104,7 +104,7 @@ tree-sitter-java = "0.23.5"
 regex = "1.13"
 tempfile = "3.14"
 cxx = "=1.0.205"
-lbug = "0.23.1"
+lbug = "0.24.1"
 arc-swap = "1"
 axum = "0.8"
 reqwest = { version = "0.13", features = ["json", "blocking"] }
@@ -161,6 +161,9 @@ tower = { version = "0.5", features = ["util"] }
 # `start_paused` gives bracket timing tests an exact virtual clock, so a
 # no-sleep assertion is deterministic instead of a wall-clock ceiling.
 tokio = { version = "1.53", features = ["test-util"] }
+# Property tests for the pure identity helpers; already in Cargo.lock as a
+# transitive dependency, so the lock diff is this one edge.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 # Canonicalize the nightly verification cfg name used by the formal-kernel
 # `cfg(kani)` gates: register it as a known cfg instead of blanket-allowing.

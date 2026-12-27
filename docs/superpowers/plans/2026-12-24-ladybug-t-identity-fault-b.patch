@@ -1,0 +1,10 @@
+diff --git a/src/store/ladybug.rs b/src/store/ladybug.rs
+index 11819ceb..bc0bf176 100644
+--- a/src/store/ladybug.rs
++++ b/src/store/ladybug.rs
+@@ -17094,5 +17094,4 @@ impl VectorStore for LadybugStore {
+             // may have skipped the audit. The call is idempotent and skips
+             // itself once a completed result exists, so retry it here.
+-            self.audit_row_identity_at_init().await;
+             return Ok(());
+         }

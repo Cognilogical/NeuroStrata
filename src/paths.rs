@@ -55,6 +55,18 @@ impl AbsPath {
     }
 }
 
+/// Whether `text` (an engine's error message, say) names `path`. On Windows
+/// either separator matches: the engine prints `C:/x` for a file opened as
+/// `C:\x`. Elsewhere `\` is an ordinary character in a name.
+pub(crate) fn text_names_path(text: &str, path: &Path) -> bool {
+    let path = path.display().to_string();
+    if cfg!(windows) {
+        text.replace('\\', "/").contains(&path.replace('\\', "/"))
+    } else {
+        text.contains(&path)
+    }
+}
+
 /// Parse `raw` as an absolute path of either platform, or `None` when it is
 /// relative. `.` and `..` components are resolved lexically; a `..` at the
 /// top stays at the top, as the operating system reads it.

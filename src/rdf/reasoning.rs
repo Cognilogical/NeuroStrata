@@ -4170,7 +4170,7 @@ impl ReasoningAdapter {
         max_inferred_triples: usize,
         profile: ReasoningProfile,
     ) -> Result<MaterializationCertificate, ReasoningMaterializeError> {
-        self.materialize_owl2_rl_with_proofs_with_audit_budget(
+        self.materialize_owl2_rl_with_proofs_bounded(
             base_triples,
             namespace,
             max_inferred_triples,
@@ -4179,15 +4179,41 @@ impl ReasoningAdapter {
         )
     }
 
-    /// Test/diagnostic variant of [`Self::materialize_owl2_rl_with_proofs`] that
-    /// allows overriding the greedy prefix-selector audit-work budget.
+    /// Test-only seam for the greedy prefix-selector audit-work budget.
     ///
-    /// `max_audit_work_override` is in audit-step units (one candidate audit per
-    /// unit). `None` preserves the production default sized by
-    /// [`ReasoningLimits::max_audit_work_per_inferred`] and
-    /// [`ReasoningLimits::min_audit_work`]:
-    /// `max_inferred_triples.saturating_mul(256).max(4096)`.
-    pub fn materialize_owl2_rl_with_proofs_with_audit_budget(
+    /// Compiled under `cfg(test)` only: production code has no way to pass an
+    /// override, tiny or otherwise, and always runs the default budget through
+    /// [`Self::materialize_owl2_rl_with_proofs`].
+    ///
+    /// Contract for `max_audit_work_override` (audit-step units, one candidate
+    /// audit per unit):
+    /// - `None` preserves the production default sized by
+    ///   [`ReasoningLimits::max_audit_work_per_inferred`] and
+    ///   [`ReasoningLimits::min_audit_work`]:
+    ///   `max_inferred_triples.saturating_mul(256).max(4096)`.
+    /// - `Some(0)` is normalized to that same default: a zero budget can never
+    ///   certify a triple and would silently mark every closure truncated.
+    /// - `Some(n)` for `n > 0` is honored verbatim so bounded-work tests can
+    ///   force exhaustion.
+    #[cfg(test)]
+    fn materialize_owl2_rl_with_proofs_with_audit_budget(
+        &self,
+        base_triples: &[oxrdf::Triple],
+        namespace: &str,
+        max_inferred_triples: usize,
+        profile: ReasoningProfile,
+        max_audit_work_override: Option<usize>,
+    ) -> Result<MaterializationCertificate, ReasoningMaterializeError> {
+        self.materialize_owl2_rl_with_proofs_bounded(
+            base_triples,
+            namespace,
+            max_inferred_triples,
+            profile,
+            max_audit_work_override.filter(|budget| *budget > 0),
+        )
+    }
+
+    fn materialize_owl2_rl_with_proofs_bounded(
         &self,
         base_triples: &[oxrdf::Triple],
         namespace: &str,
@@ -9700,6 +9726,73 @@ mod tests {
         assert_ne!(
             actual, mutated,
             "mutated premise count must fail comparison"
+        );
+    }
+
+    #[test]
+    fn audit_budget_override_zero_is_normalized_to_production_default() {
+        // Contract: a zero audit-work override can never certify a triple and
+        // would silently mark every closure truncated, so it is normalized to
+        // the production default. The small candidate set below keeps the
+        // default budget far from exhaustion, while a literal budget of 1 is
+        // guaranteed to exhaust: the two cases discriminate normalization from
+        // a literal zero.
+        let n: usize = 8;
+        let p = oxrdf::NamedNode::new_unchecked("http://ex.org/p");
+        let rdf_type =
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+        let owl_sym =
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#SymmetricProperty");
+        let mut base: Vec<oxrdf::Triple> = Vec::with_capacity(n + 1);
+        base.push(oxrdf::Triple::new(p.clone(), rdf_type, owl_sym));
+        for i in 0..n {
+            base.push(oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/s{i}")),
+                p.clone(),
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/o{i}")),
+            ));
+        }
+        let adapter = ReasoningAdapter::new();
+        let normalized = adapter
+            .materialize_owl2_rl_with_proofs_with_audit_budget(
+                &base,
+                "urn:test:zero-budget",
+                4,
+                ReasoningProfile::OwlRl,
+                Some(0),
+            )
+            .expect("zero override must be normalized, not fail");
+        let default = adapter
+            .materialize_owl2_rl_with_proofs(
+                &base,
+                "urn:test:zero-budget",
+                4,
+                ReasoningProfile::OwlRl,
+            )
+            .expect("default materialization");
+        assert!(normalized.truncated, "small cap must truncate the closure");
+        assert!(
+            !normalized.audit_work_budget_exhausted,
+            "Some(0) must normalize to the production default, not exhaust immediately"
+        );
+        assert_eq!(
+            normalized.inferred_triples, default.inferred_triples,
+            "normalized zero override must match the production default exactly"
+        );
+        assert!(!normalized.inferred_triples.is_empty());
+
+        let literal_one = adapter
+            .materialize_owl2_rl_with_proofs_with_audit_budget(
+                &base,
+                "urn:test:zero-budget",
+                4,
+                ReasoningProfile::OwlRl,
+                Some(1),
+            )
+            .expect("positive override is honored");
+        assert!(
+            literal_one.audit_work_budget_exhausted,
+            "a literal budget of 1 must exhaust, proving positive overrides still apply"
         );
     }
 }

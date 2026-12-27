@@ -1,0 +1,11 @@
+--- a/src/store/ladybug.rs
++++ b/src/store/ladybug.rs
+@@ -15717,7 +15717,7 @@
+                 // Crash barriers live on the CAS path too: it is the path
+                 // production ingest uses, so the fixture must exercise it.
+                 #[cfg(test)]
+-                publication_phase_barrier("precommit", target);
++
+                 if let Some(row) = conn.query(&conditional)?.next().map(|r| r.row_result()).transpose()? {
+                     let version = publication_version_of(&row[1]);
+                     conn.query(&clear_staging)?;
