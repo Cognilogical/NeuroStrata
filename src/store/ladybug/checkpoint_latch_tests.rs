@@ -168,8 +168,9 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
 /// poisoned lock is recovered: a panic elsewhere is not a reason to hide
 /// this assertion.
 pub(super) async fn counter_lock() -> tokio::sync::MutexGuard<'static, ()> {
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    LOCK.lock().await
+    crate::storage::snapshot::CHECKPOINT_COUNTER_LOCK
+        .lock()
+        .await
 }
 
 /// What the engine says when a standalone CHECKPOINT cannot fit.

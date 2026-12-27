@@ -366,6 +366,12 @@ fn recorded_checkpoint_latch(store_path: &Path) -> CheckpointLatchStatus {
     guard.get(store_path).copied().unwrap_or_default()
 }
 
+/// Held by every test that fails a checkpoint or reads the process-global
+/// failure count, so they don't run beside each other.
+#[cfg(test)]
+pub(crate) static CHECKPOINT_COUNTER_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 /// Record a finished checkpoint. Called from the store's checkpoint path so
 /// `compute_storage_status` reports real hygiene data instead of constants.
 ///
@@ -1181,6 +1187,7 @@ mod tests {
     /// existed still deserializes (they carry serde defaults).
     #[test]
     fn storage_status_reports_the_checkpoint_latch() {
+        let _guard = CHECKPOINT_COUNTER_LOCK.blocking_lock();
         let dir = temp_dir("checkpoint-latch-status");
         let store = dir.join("s.lbug");
         fs::write(&store, b"db").unwrap();
