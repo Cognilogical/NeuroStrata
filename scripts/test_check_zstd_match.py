@@ -180,6 +180,19 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("LBUG_LIBRARY_DIR in ci.yml", r.stdout)
 
+    def test_powershell_and_other_source_overrides_fail(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        for line in [
+            "      - run: $env:LBUG_PRECOMPILED_RUN_ID = '1'",
+            "      LBUG_SOURCE_DIR: /src/lbug",
+            "      LBUG_GITHUB_REPOSITORY: someone/fork",
+        ]:
+            self.write(self.repo / ".github/workflows/win.yml", "jobs:\n  w:\n    steps:\n" + line + "\n")
+            r = self.run_check()
+            self.assertEqual(r.returncode, 1, line)
+            self.assertIn("win.yml", r.stdout)
+
     def test_a_run_id_named_in_a_comment_passes(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)

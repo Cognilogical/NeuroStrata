@@ -482,8 +482,8 @@ crate. Cargo reads that file from the directory it runs in and its parents, so
 run cargo from inside the checkout: `--manifest-path` from elsewhere skips it,
 and lbug fetches the newest engine. A higher-priority Cargo config (such as a
 `--config` table on the command line) can still override it; a `--config
-env.LBUG_VERSION="..."` string conflicts with it. An unlocked build
-(`--no-locked`) can resolve a newer lbug than the pin; CI's `--locked` builds
+env.LBUG_VERSION="..."` string conflicts with it. A build without `--locked`
+can resolve a newer lbug than the pin; CI's `--locked` builds
 and the check below keep the two equal.
 
 CI runs `scripts/check-zstd-match.py`, which fails when lbug's zstd and
@@ -491,7 +491,8 @@ CI runs `scripts/check-zstd-match.py`, which fails when lbug's zstd and
 when a workflow or `scripts/build.sh` / `scripts/build.ps1` sets a different
 `LBUG_VERSION` (the config is the one value),
 or when the config or a workflow sets `LBUG_PRECOMPILED_RUN_ID` or
-`LBUG_LIBRARY_DIR`, which link another archive. A source build
+`LBUG_LIBRARY_DIR`, `LBUG_SOURCE_DIR` or `LBUG_GITHUB_REPOSITORY`, which pick
+another archive or source tree. A source build
 (`LBUG_BUILD_FROM_SOURCE`) compiles the same bundled zstd, so it is allowed. When a lbug or zstd bump trips
 it, pick the `zstd-sys` release `<v>+zstd.<lbug's zstd>`, a `zstd-safe` whose
 `zstd-sys` requirement allows it, and a `zstd` whose `zstd-safe` requirement

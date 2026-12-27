@@ -10,8 +10,9 @@ makes the duplicates identical code. This check fails when a lbug or zstd
 bump breaks that, before a mixed binary ships. LBUG_VERSION picks the prebuilt
 engine archive the binary actually links, so it also checks the one pin every
 build uses: .cargo/config.toml's forced [env] LBUG_VERSION, which must name the
-lbug in Cargo.lock. No workflow may set LBUG_PRECOMPILED_RUN_ID, which would
-link another archive.
+lbug in Cargo.lock. No workflow or build script may set a second LBUG_VERSION,
+and neither they nor the config may set the lbug variables that pick another
+archive or source tree (OTHER_ARCHIVE below).
 
 Usage:
   check-zstd-match.py                      # resolve both crates via cargo metadata
@@ -62,11 +63,18 @@ def lbug_zstd(lbug_dir: pathlib.Path) -> tuple[str | None, str | None]:
 
 PACKAGE_VERSION = re.compile(r'^\[package\][^\[]*?^version\s*=\s*"([^"]+)"', re.M | re.S)
 # An assignment, not a mention: `KEY:` in YAML or `KEY =` in TOML.
-# Variables that make lbug link an archive other than the release LBUG_VERSION
-# names. A source build (LBUG_BUILD_FROM_SOURCE) compiles the zstd this check
-# reads, so it is allowed.
-OTHER_ARCHIVE = ("LBUG_PRECOMPILED_RUN_ID", "LBUG_LIBRARY_DIR")
-RUN_ID = re.compile(r"""(?:^|[\s{,])['"]?(""" + "|".join(OTHER_ARCHIVE) + r""")['"]?\s*[:=]""")
+# lbug variables that make it link an archive or build a source tree other than
+# the release LBUG_VERSION names. A plain source build (LBUG_BUILD_FROM_SOURCE)
+# compiles the crate's own lbug-src, whose zstd this check reads, so it is allowed.
+OTHER_ARCHIVE = (
+    "LBUG_PRECOMPILED_RUN_ID",
+    "LBUG_LIBRARY_DIR",
+    "LBUG_SOURCE_DIR",
+    "LBUG_GITHUB_REPOSITORY",
+)
+# Assignments in YAML (`KEY:`), shell (`KEY=`), PowerShell (`$env:KEY =`) and
+# workflow expressions; a word boundary, not a list of prefixes.
+RUN_ID = re.compile(r"""\b(""" + "|".join(OTHER_ARCHIVE) + r""")\b['"]?\s*[:=]""")
 
 
 def crate_version(crate_dir: pathlib.Path) -> str | None:
