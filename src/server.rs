@@ -2698,7 +2698,7 @@ pub fn try_handle_local_mcp(request: &Value) -> Option<LocalMcpReply> {
     }
 }
 
-/// Pure MCP `tools/list` payload (no store/daemon access). Shared by the
+/// Builds the MCP `tools/list` payload without store/daemon I/O. Shared by the
 /// server handler and the stdio proxy so the exposed tool surface cannot drift.
 pub fn mcp_tools_list_result() -> Value {
     let mut result = serde_json::json!({
@@ -6122,19 +6122,20 @@ async fn link_extracted_from_on_reuse(
         return Ok((linked, missing));
     }
     for attempt in 1..=LINK_ATTEMPTS {
-        let (existing_vec, existing_payload) = match store.get(namespace, existing_id).await {
-            Ok(Some(row)) => row,
-            Ok(None) => {
-                return Err(format!(
-                    "The existing memory '{existing_id}' disappeared before its extracted_from link could be saved. Nothing was stored; save it again."
-                ));
-            }
-            Err(e) => {
-                return Err(format!(
-                    "Failed to read the existing memory '{existing_id}' to save its extracted_from link: {e}"
-                ));
-            }
-        };
+        let (existing_vec, existing_payload) =
+            match store.get(namespace, existing_id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    return Err(format!(
+                        "The existing memory '{existing_id}' disappeared before its extracted_from link could be saved. Nothing was stored; save it again."
+                    ))
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to read the existing memory '{existing_id}' to save its extracted_from link: {e}"
+                    ))
+                }
+            };
         if existing_payload.content != incoming_content {
             // The row no longer holds the exact copy that was matched: linking
             // a task to whatever replaced it would file the lineage wrong.
@@ -6200,17 +6201,17 @@ async fn link_extracted_from_on_reuse(
         match store.commit_action_batch(namespace, batch).await {
             Ok(()) => return Ok((linked, missing)),
             Err(ActionError::ConflictWithNewerVersion { .. }) if attempt < LINK_ATTEMPTS => {
-                continue;
+                continue
             }
             Err(ActionError::ConflictWithNewerVersion { .. }) => {
                 return Err(format!(
                     "The existing memory '{existing_id}' changed concurrently while its extracted_from link was being saved. Read it back before retrying; this call stored nothing new."
-                ));
+                ))
             }
             Err(e) => {
                 return Err(format!(
                     "Failed to save the extracted_from link on existing memory '{existing_id}': {e}. The write may have gone through; read the memory back before retrying."
-                ));
+                ))
             }
         }
     }
@@ -7134,9 +7135,10 @@ async fn handle_add_memory(
                         DedupDecision::BlockedExact => format!(
                             "Potential duplicate detected: Memory is similar to an existing memory. {exact_match}"
                         ),
-                        DedupDecision::BlockedModel => {
-                            format!("Blocked by promoted model.{}", model_match)
-                        }
+                        DedupDecision::BlockedModel => format!(
+                            "Blocked by promoted model.{}",
+                            model_match
+                        ),
                         _ => "Memory was not written.".to_string(),
                     };
                 };
@@ -18609,6 +18611,34 @@ mod tests {
         );
     }
 
+    /// Task 3: a real tool call must NOT be handled locally; it must still be
+    /// forwarded to the daemon (and return the daemon's response).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_forwards_tools_call_to_daemon() {
+        let _lock = token_file_test_lock();
+        let _guard = TokenFileGuard::new();
+        let _expected = crate::daemon::load_or_create_daemon_token();
+
+        let request = serde_json::json!({
+            "jsonrpc":"2.0","id":9,"method":"tools/call",
+            "params":{"name":"neurostrata_task_list","arguments":{"namespace":"NeuroStrata"}}
+        });
+        assert!(
+            super::try_handle_local_mcp(&request).is_none(),
+            "tools/call must not be answered locally"
+        );
+
+        let (addr, stub) = spawn_recording_stub(1);
+        let client = proxy_client();
+        let url = format!("http://{addr}/mcp");
+        let resp = forward_mcp_request(&client, &url, &request).await.unwrap();
+        assert!(resp.status().is_success());
+        let body: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        assert_eq!(body["id"], 1);
+        let auths = stub.join().unwrap();
+        assert_eq!(auths.len(), 1, "tool call must reach the daemon once");
+    }
+
     /// The startup race: the proxy can start
     /// before the daemon has created its token file (model load can
     /// outlast the readiness poll), so a client that snapshots the
@@ -25517,9 +25547,7 @@ mod tests {
             .await;
             assert_eq!(
                 reply,
-                format!(
-                    "Blocked by promoted model. It judged this a duplicate of stored memory {kept}. Nothing was stored, and that row stays as it is: {why}."
-                )
+                format!("Blocked by promoted model. It judged this a duplicate of stored memory {kept}. Nothing was stored, and that row stays as it is: {why}.")
             );
         }
     }
@@ -25563,9 +25591,7 @@ mod tests {
             .await;
             assert_eq!(
                 reply,
-                format!(
-                    "Potential duplicate detected: Memory is similar to an existing memory. {expected}"
-                )
+                format!("Potential duplicate detected: Memory is similar to an existing memory. {expected}")
             );
         }
     }

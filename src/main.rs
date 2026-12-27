@@ -2744,6 +2744,49 @@ fn proxy_should_wait_for_daemon(db_path: Option<&str>) -> bool {
     db_path.is_some_and(|p| daemon_holds_lock(std::path::Path::new(p)))
 }
 
+/// What the lock-held background monitor should do on one poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockHeldRecoveryAction {
+    /// Daemon answered health; nothing to do.
+    Stop,
+    /// Lock still held and daemon not healthy yet; keep waiting.
+    Wait,
+    /// Lock released while daemon is not healthy; safe to spawn a replacement.
+    SpawnReplacement,
+}
+
+/// Pure decision for the lock-held proxy monitor: preserves no-duplicate-daemon
+/// guarantee by only allowing spawn when the lock is no longer held.
+fn lock_held_recovery_action(lock_held: bool, health_ok: bool) -> LockHeldRecoveryAction {
+    if health_ok {
+        LockHeldRecoveryAction::Stop
+    } else if lock_held {
+        LockHeldRecoveryAction::Wait
+    } else {
+        LockHeldRecoveryAction::SpawnReplacement
+    }
+}
+
+fn spawn_detached_daemon(resolved_addr: &crate::daemon_addr::DaemonAddr) -> anyhow::Result<()> {
+    let exe =
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("neurostrata-mcp"));
+    let mut daemon = std::process::Command::new(exe);
+    daemon
+        .arg("daemon")
+        .arg("--addr")
+        .arg(resolved_addr.addr())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // The daemon is shared by every session: it must never inherit the
+    // starting session's identity from the environment, or every other
+    // session's claim is refused (or any id passes). Identity travels
+    // per call instead (#433 point 1, #517).
+    crate::task::strip_host_session_env(&mut daemon);
+    daemon.spawn()?;
+    Ok(())
+}
+
 /// Whether a store is already present at `db_path`.
 ///
 /// `Path::exists` follows symlinks, so a dangling store symlink would read as
@@ -7172,6 +7215,26 @@ mod tests {
             "free again once the command ends"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lock_held_recovery_decision_preserves_no_duplicate_spawn() {
+        assert_eq!(
+            super::lock_held_recovery_action(true, false),
+            super::LockHeldRecoveryAction::Wait
+        );
+        assert_eq!(
+            super::lock_held_recovery_action(false, false),
+            super::LockHeldRecoveryAction::SpawnReplacement
+        );
+        assert_eq!(
+            super::lock_held_recovery_action(true, true),
+            super::LockHeldRecoveryAction::Stop
+        );
+        assert_eq!(
+            super::lock_held_recovery_action(false, true),
+            super::LockHeldRecoveryAction::Stop
+        );
     }
 
     #[test]
@@ -13377,6 +13440,40 @@ async fn run() -> anyhow::Result<()> {
                 eprintln!(
                     "NeuroStrata daemon is starting (lock held); starting MCP proxy (handshake local, tool calls will wait for daemon)..."
                 );
+                let monitor_db_path = db_path.clone();
+                let monitor_addr = resolved_daemon_addr();
+                tokio::spawn(async move {
+                    let client = daemon_http_client();
+                    let health_url = monitor_addr.health_url();
+                    for _ in 0..1200 {
+                        // up to 2 minutes
+                        let health_ok = client
+                            .get(&health_url)
+                            .timeout(std::time::Duration::from_millis(500))
+                            .send()
+                            .await
+                            .is_ok();
+                        let lock_held_now =
+                            proxy_should_wait_for_daemon(monitor_db_path.as_deref());
+                        match lock_held_recovery_action(lock_held_now, health_ok) {
+                            LockHeldRecoveryAction::Stop => return,
+                            LockHeldRecoveryAction::Wait => {}
+                            LockHeldRecoveryAction::SpawnReplacement => {
+                                eprintln!(
+                                    "Held daemon lock released before health answered; spawning replacement daemon..."
+                                );
+                                if let Err(e) = spawn_detached_daemon(&monitor_addr) {
+                                    eprintln!("Failed to spawn replacement daemon: {e}");
+                                }
+                                return;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    eprintln!(
+                        "A daemon holds the lock but did not answer within 2 minutes; not spawning a second instance."
+                    );
+                });
                 server::start_mcp_proxy(server::DaemonOrigin::StartingElsewhere).await?;
                 return Ok(());
             }
@@ -13384,23 +13481,8 @@ async fn run() -> anyhow::Result<()> {
             eprintln!("NeuroStrata MCP Server initializing...");
 
             // Spawn the daemon as a detached process
-            let exe = std::env::current_exe()
-                .unwrap_or_else(|_| std::path::PathBuf::from("neurostrata-mcp"));
             let resolved_addr = resolved_daemon_addr();
-            let mut daemon = std::process::Command::new(exe);
-            daemon
-                .arg("daemon")
-                .arg("--addr")
-                .arg(resolved_addr.addr())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            // The daemon is shared by every session: it must never inherit the
-            // starting session's identity from the environment, or every other
-            // session's claim is refused (or any id passes). Identity travels
-            // per call instead (#433 point 1, #517).
-            crate::task::strip_host_session_env(&mut daemon);
-            daemon.spawn()?;
+            spawn_detached_daemon(&resolved_addr)?;
 
             eprintln!(
                 "Daemon spawned; starting MCP proxy (handshake local, tool calls will wait for daemon readiness)..."
