@@ -1650,3 +1650,31 @@ async fn ruling_nudge_keeps_widening_for_a_non_unit_embedder() {
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["close-rule"], "{ids:?}");
 }
+
+/// A closest row that could not be measured proves nothing: the search goes
+/// on and names a close rule from the wider round.
+#[tokio::test]
+async fn ruling_nudge_keeps_widening_when_the_closest_row_is_unmeasured() {
+    let inner = store_with_namespace("MyProj").await;
+    let mut canned = vec![ranked("vanished", "decision", 1)];
+    let mut distances = vec![("close-rule", 0.05f32)];
+    let far: Vec<String> = (0..RULING_SEARCH_FETCH - 1)
+        .map(|i| format!("far-rule-{i}"))
+        .collect();
+    for (i, id) in far.iter().enumerate() {
+        canned.push(ranked(id, "rule", 10 + i));
+        distances.push((id.as_str(), 0.9));
+    }
+    canned.push(ranked("close-rule", "rule", 2));
+    let double = HeldTurnSearchStore::new(inner, false, false)
+        .with_canned_search(canned)
+        .with_canned_distances(&distances);
+    let store: Arc<dyn VectorStore> = Arc::new(double);
+    let emb: Arc<dyn Embedder> = Arc::new(UnitEmbedder);
+    let note = "Owner: no need to wait for fork CI; builds are slow";
+    let rows = ruling_candidates(&emb, &store, "MyProj", Some(note), None, ruling_deadline())
+        .await
+        .expect("a ruling note");
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["close-rule"], "{ids:?}");
+}

@@ -464,6 +464,10 @@ fn ruling_query_leaves_out_the_line_after_a_complete_short_ruling() {
         ruling_query("Owner OK\nRebased on main, CI 4412 failed"),
         "Owner OK"
     );
+    assert_eq!(
+        ruling_query("Owner OK\nrebased database migration, CI failed"),
+        "Owner OK"
+    );
     assert!(!ends_at_open_marker("Still undecided on"));
 }
 

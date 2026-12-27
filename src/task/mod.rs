@@ -343,8 +343,10 @@ fn ruling_query(note: &str) -> String {
 /// The note's sentences, trimmed and non-empty, as the ruling search reads
 /// them. Lines are joined into logical lines first: a line continues the
 /// one before when it starts in lower case after a line that did not end a
-/// sentence, or when the line before ends right at a marker that needs an
-/// object ("Owner wants", "No need to"). Each logical line is split at `.`,
+/// sentence and is not already a ruling, or when the line before ends right
+/// at a marker that needs an object ("Owner wants", "No need to"). A ruling
+/// wrapped mid-clause after its object began ("Owner wants to require" /
+/// "CI checks") keeps only its first line. Each logical line is split at `.`,
 /// `!`, `?` or `;` followed by whitespace, except after an abbreviation that
 /// does not end a sentence there, so a version such as `0.24.1` does not
 /// split one. A sentence that reads as a ruling and ends in `:` takes the
@@ -371,7 +373,8 @@ fn note_sentences(note: &str) -> Vec<&str> {
             && lines.last().is_some_and(|&(s, e, _)| {
                 let prev = note[s..e].trim_end();
                 (text.starts_with(|c: char| c.is_lowercase())
-                    && !prev.ends_with(['.', '!', '?', ';', ':']))
+                    && !prev.ends_with(['.', '!', '?', ';', ':'])
+                    && crate::task::intent::detect_ruling_signals(prev).is_empty())
                     || ends_at_open_marker(prev)
             });
         match lines.last_mut() {
@@ -743,7 +746,6 @@ async fn rules_a_ruling_may_change(
         // The closest rows by meaning that may be named come first, as in a
         // search page, so the three-row nudge does not drop them by score.
         let mut hits = hits;
-        let nameable_in_round = hits.iter().filter(|r| nameable(r)).count();
         crate::traits::put_meaning_kept_first(&mut hits, |r| nameable(r) && close(r));
         // The round's kept rows lead the eligible rows; the cap waits until
         // both are taken so a full list never drops the second one.
@@ -783,18 +785,18 @@ async fn rules_a_ruling_may_change(
         // exhaustion -- a backend may cap a page below the requested limit
         // while later rows exist -- so only a round with nothing new (or the
         // widest fetch) ends the loop.
-        // A round whose closest row by meaning is beyond the floor ends the
-        // search too: a wider page only adds rows further away. Without
-        // meaning ranks (no hybrid search), a round whose nameable rows are
-        // all beyond the floor ends it.
+        // A round whose closest row by meaning is measured beyond the floor
+        // ends the search too: a wider page only adds rows further away.
         // Meaning rank orders rows by straight-line distance, which matches
         // cosine order only for unit-length vectors (one store holds one
-        // model, so rows share the query's length). Other embedders get no
-        // early stop.
+        // model, so rows share the query's length). Other embedders, a round
+        // without meaning ranks (no hybrid search) and a closest row that
+        // could not be measured get no early stop.
         let nothing_closer = unit_query
             && closest
                 .as_ref()
-                .is_some_and(|id| !distances.get(id).is_some_and(|&x| x <= RULING_MAX_DISTANCE));
+                .and_then(|id| distances.get(id))
+                .is_some_and(|&x| x > RULING_MAX_DISTANCE);
         if found.len() >= RULING_RELATED_LIMIT * 4
             || nothing_closer
             || hit_count <= previous_hits
