@@ -2722,10 +2722,11 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]'
  *  the pending queue is answered after its frame went out. */
 const startHandoffsToShow = new Map<string, string>()
 
-/** How often a session's handoffs became history, by session id: a queued
- *  report answered after that neither brings old ones back nor drops the
- *  new ones. */
+/** How often a session's handoffs became history while a queued report was
+ *  out, by session id: a report answered after that neither brings old ones
+ *  back nor drops the new ones. Kept only while one is out. */
 const startHandoffsDropped = new Map<string, number>()
+let queuedReportsOut = 0
 
 /** Keeps the handoffs a delivered start named until its session is shown
  *  them; after a compaction or an end they are history. */
@@ -2735,10 +2736,11 @@ function rememberStartHandoffs(
 ): void {
   if (body.kind !== 'start') {
     startHandoffsToShow.delete(body.session_id)
-    startHandoffsDropped.set(
-      body.session_id,
-      (startHandoffsDropped.get(body.session_id) ?? 0) + 1
-    )
+    if (queuedReportsOut > 0)
+      startHandoffsDropped.set(
+        body.session_id,
+        (startHandoffsDropped.get(body.session_id) ?? 0) + 1
+      )
     return
   }
   if (!result.ok) return
@@ -2748,10 +2750,10 @@ function rememberStartHandoffs(
 
 /** OpenCode: compactions being reported, by session id, until the start sent
  *  after each is answered. Until then the handoffs held may be old and are
- *  not shown. `waited`: a context waited for it as long as one may. */
+ *  not shown. `wait`: the one time-limited wait its contexts share. */
 const compactionReports = new Map<
   string,
-  { report: Promise<unknown>; waited: boolean }
+  { report: Promise<unknown>; wait?: Promise<void> }
 >()
 
 /** OpenCode: compactions whose outcome the stream has not told yet, by
@@ -2763,7 +2765,7 @@ const expectedCompactions = new Map<
 
 /** Makes a session's next context wait for `report`. */
 function holdContextFor(sessionId: string, report: Promise<unknown>): void {
-  compactionReports.set(sessionId, { report, waited: false })
+  compactionReports.set(sessionId, { report })
   const done = () => {
     if (compactionReports.get(sessionId)?.report === report)
       compactionReports.delete(sessionId)
@@ -2809,16 +2811,18 @@ function trackCompactionReport(
  *  the time both may take; a late answer shows on a later call. */
 async function awaitCompactionReport(sessionId: string): Promise<void> {
   const held = compactionReports.get(sessionId)
-  if (!held || held.waited) return
-  let timer: ReturnType<typeof setTimeout> | undefined
-  await Promise.race([
-    held.report.catch(() => undefined),
-    new Promise((resolve) => {
-      timer = setTimeout(resolve, 2 * SESSION_EVENT_TIMEOUT_MS)
-    })
-  ])
-  clearTimeout(timer)
-  held.waited = true
+  if (!held) return
+  held.wait ??= (async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      held.report.catch(() => undefined),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, 2 * SESSION_EVENT_TIMEOUT_MS)
+      })
+    ])
+    clearTimeout(timer)
+  })()
+  await held.wait
 }
 
 /**
@@ -3572,14 +3576,32 @@ export class NeuroStrataMCPClient {
         continue
       }
       const dropped = startHandoffsDropped.get(e.body.session_id)
-      const result = await this.postSessionEvent(body)
+      queuedReportsOut++
+      let result: SessionEventResult
+      let current: boolean
+      try {
+        result = await this.postSessionEvent(body)
+        current = dropped === startHandoffsDropped.get(e.body.session_id)
+      } finally {
+        if (--queuedReportsOut === 0) startHandoffsDropped.clear()
+      }
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
         return false
       }
       dropPendingSessionEvent(projectRoot, e.id, now, owned)
-      if (dropped === startHandoffsDropped.get(e.body.session_id))
-        rememberStartHandoffs(e.body, result)
+      // A start with the session's compaction or end queued behind it names
+      // handoffs that are history already.
+      const superseded =
+        e.body.kind === 'start' &&
+        pending
+          .slice(pending.indexOf(e) + 1)
+          .some(
+            (later) =>
+              later.body.kind !== 'start' &&
+              later.body.session_id === e.body.session_id
+          )
+      if (current && !superseded) rememberStartHandoffs(e.body, result)
     }
     return true
   }

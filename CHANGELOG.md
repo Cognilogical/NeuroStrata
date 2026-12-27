@@ -4,6 +4,12 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **OpenCode agents get their handoff back after a compaction (`plugins/core/index.ts`, #1049).** The OpenCode plugin now reports a session start with reason `compact` after each compaction of a top-level session, as Claude Code does. The next model call waits for the reply, 3 seconds at most, and shows the new handoff note; the old one is no longer shown. A memory sent between the two reports can be sent once more.
+
 ## [1.20.0] - 2026-12-27
 
 ## Upgrade Notes

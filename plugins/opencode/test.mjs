@@ -1677,6 +1677,11 @@ async function handoffDaemon({ delay = 0, state = { delay } } = {}) {
       const call = sessionReportCall(body)
       const report = call?.report
       let named
+      if (report && state.refuses?.(report)) {
+        res.writeHead(503)
+        res.end()
+        return
+      }
       if (report) {
         reports.push(report)
         if (state.hang) return
@@ -2177,6 +2182,76 @@ for (const outcome of ['ended', 'failed'])
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+test('opencode: a start queued before a compaction does not bring the old handoff back', async () => {
+  const state = { delay: 0, refuses: () => true }
+  const daemon = await handoffDaemon({ state })
+  const root = canonicalTempDir('ns-opencode-compact-queued-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const stateFile = join(root, '.NeuroStrata', 'active_session.json')
+  const queued = () => {
+    try {
+      const { pending_events } = JSON.parse(readFileSync(stateFile, 'utf8'))
+      return (pending_events ?? []).map((e) => e.body.kind)
+    } catch {
+      return []
+    }
+  }
+  const until = async (done) => {
+    for (let i = 0; i < 200 && !done(); i++)
+      await new Promise((r) => setTimeout(r, 20))
+    assert.ok(done(), JSON.stringify([queued(), daemon.reports]))
+  }
+  let oc
+  try {
+    oc = await openStreamSession(daemon, root)
+    oc.send('session.created', { sessionID: 'ses_h' })
+    await until(() => queued().length === 1)
+    await oc.compacting('ses_h')
+    oc.send('session.compaction.ended', { sessionID: 'ses_h' })
+    await until(() => queued().length === 3)
+    assert.deepEqual(queued(), ['start', 'compact', 'start'])
+    // The daemon is back, but does not take the compaction yet.
+    state.refuses = (report) => report.kind === 'compact'
+    oc.send('session.created', { sessionID: 'ses_o' })
+    await until(() => daemon.reports.length === 1 && queued().length === 3)
+    assert.doesNotMatch(await oc.context('ses_h'), /BEFORE/)
+    state.refuses = undefined
+    oc.send('session.created', { sessionID: 'ses_p' })
+    await until(() => queued().length === 0)
+    assert.match(await oc.context('ses_h'), /AFTER 1/)
+  } finally {
+    daemon.close()
+    await oc?.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: calls that wait for the same compaction share one time limit', async () => {
+  const state = { delay: 0 }
+  const daemon = await handoffDaemon({ state })
+  const root = canonicalTempDir('ns-opencode-compact-shared-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  let oc
+  try {
+    oc = await openStreamSession(daemon, root)
+    await oc.compacting('ses_h')
+    const began = Date.now()
+    const first = oc.context('ses_h')
+    await new Promise((r) => setTimeout(r, 1500))
+    await Promise.all([first, oc.context('ses_h')])
+    const took = Date.now() - began
+    assert.ok(took >= 2900 && took < 4000, `waited ${took} ms`)
+  } finally {
+    daemon.close()
+    await oc?.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 test('opencode: an event that comes during the wait does not hold up a second call', async () => {
   const daemon = await handoffDaemon({ state: { hang: true } })
