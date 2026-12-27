@@ -270,11 +270,10 @@ struct RulingRelated {
     meaning_rank: Option<usize>,
 }
 
-/// Whether the nudge quotes a named row whole. The nudge names only rules
-/// and facts ([`ruling_may_name`]): every rule is quoted whole, and so is a
-/// fact that counts as a Golden Rule ([`qualifies_as_golden_rule`]: a pinned
-/// fact, or in `global` a fact whose text starts with `RULE:`, `RULE (` or
-/// `Project Rule:`). Other facts keep the preview.
+/// Whether the nudge or task_setup quotes a row whole: every `rule` row, and
+/// any active row that counts as a Golden Rule ([`qualifies_as_golden_rule`]:
+/// pinned, or in `global` a `guard_rule` or a row whose text starts with
+/// `RULE:`, `RULE (` or `Project Rule:`). Other rows keep the preview.
 fn ruling_quotes_whole(namespace: &str, payload: &MemoryPayload) -> bool {
     payload.memory_type == "rule" || qualifies_as_golden_rule(namespace, payload)
 }
@@ -401,18 +400,19 @@ async fn ruling_search_round(
 }
 
 /// The rows a ruling note may change: up to four times
-/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note.
-/// F0453 contract: when hybrid search is unavailable, this falls back to a
-/// vector-only search (no hybrid/domain ranking), so related-row ordering may
-/// differ from the Ladybug hybrid path.
-/// that [`ruling_may_name`] accepts, in the search's own order, de-duplicated
-/// across widening rounds. The surplus lets the re-read backfill rows a
-/// candidate lost after the search. A row the caller may not read is dropped
-/// here, so it never uses up a surplus slot. The search widens until it holds
-/// that many, runs out of rows (a short page or no new hits), or reaches
-/// [`RULING_SEARCH_FETCH_MAX`]; a later round's hard error keeps earlier
-/// rounds' rows, and at `deadline` it likewise keeps what it found, but
-/// with nothing found at all an error or timeout is an error.
+/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note
+/// that [`ruling_may_name`] accepts, de-duplicated across widening rounds
+/// (a round always takes its two closest rows, so the list can pass that by
+/// one); in each round the two closest nameable rows by meaning come first,
+/// the rest in the search's order. F0453: with no hybrid search this falls
+/// back to a vector-only search, so the order may differ. The surplus lets
+/// the re-read backfill rows a candidate lost after the search. A row the
+/// caller may not read is dropped here, so it never uses up a surplus slot.
+/// The search widens until it holds that many, runs out of rows (a round
+/// that returns no more hits than the one before), or reaches [`RULING_SEARCH_FETCH_MAX`]; a later
+/// round's hard error keeps earlier rounds' rows, and at `deadline` it
+/// likewise keeps what it found, but with nothing found at all an error or
+/// timeout is an error.
 async fn rules_a_ruling_may_change(
     emb: &Arc<dyn Embedder>,
     store: &Arc<dyn VectorStore>,
@@ -16389,10 +16389,9 @@ pub async fn handle_task_setup(
                         if !seen_similar.insert(hit.id.clone()) {
                             continue;
                         }
-                        // A Golden Rule is sent whole, never as a cut
-                        // preview (rule daae1465); other rows keep the cut.
-                        let preview: String = if qualifies_as_golden_rule(&namespace, &hit.payload)
-                        {
+                        // A rule, or a row that counts as a Golden Rule, is
+                        // sent whole (rule daae1465); other rows keep the cut.
+                        let preview: String = if ruling_quotes_whole(&namespace, &hit.payload) {
                             hit.payload.content.clone()
                         } else {
                             hit.payload.content.chars().take(160).collect()
@@ -42273,8 +42272,9 @@ mod tests {
         );
         assert_eq!(parsed["suggested_rules"][0]["memory_type"], json!("rule"));
 
-        // A matching Golden Rule is quoted whole in `similar_existing` and
-        // `conflicts`; other rows keep the 160-character preview.
+        // A matching rule, or a row that counts as a Golden Rule, is quoted
+        // whole in `similar_existing` and `conflicts`; other rows keep the
+        // 160-character preview.
         let long_rule = format!(
             "Install from the lockfile {} and never skip the package scripts before pushing.",
             "and keep the scripts green ".repeat(10)

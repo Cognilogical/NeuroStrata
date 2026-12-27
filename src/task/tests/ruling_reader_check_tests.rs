@@ -599,3 +599,79 @@ async fn task_setup_backfills_similar_and_conflicts_past_unreadable_hits() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// task_setup quotes every matching `rule` row whole, as the ruling nudge
+/// does, and any row that counts as a Golden Rule: an unpinned project rule
+/// and a pinned fact are not cut to 160 characters (rule daae1465).
+#[test]
+fn task_setup_quotes_an_unpinned_rule_whole() {
+    // The environment lock is held across the whole run without holding
+    // a guard across an await: the runtime runs inside the lock.
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let root =
+                std::env::temp_dir().join(format!("ns-setup-whole-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+            std::fs::write(root.join("package.json"), "{}").unwrap();
+
+            let store = store_with_namespace("webproj").await;
+            let rule = format!(
+                "Install from the lockfile {} and never skip the package scripts before pushing.",
+                "and keep the scripts green ".repeat(10)
+            );
+            assert!(rule.chars().count() > 160);
+            let rule_id = seed_ruling_row(&store, "webproj", "rule", &rule, json!({})).await;
+            // A pinned fact counts as a Golden Rule: whole too, but it is not
+            // a rule, so `conflicts` leaves it out.
+            let fact = format!(
+                "Package notes: install from the lockfile {}end.",
+                "x".repeat(200)
+            );
+            let pinned = json!({ "pinned": true });
+            let fact_id = seed_ruling_row(&store, "webproj", "fact", &fact, pinned).await;
+
+            let reply = setup_reply_for_reader(&store, &root, "kenton").await;
+            std::fs::remove_dir_all(&root).ok();
+            let similar: Vec<&Value> = reply["suggested_rules"]
+                .as_array()
+                .expect("suggested rules")
+                .iter()
+                .flat_map(|r| r["similar_existing"].as_array().into_iter().flatten())
+                .collect();
+            let hit = similar
+                .iter()
+                .find(|h| h["id"].as_str() == Some(rule_id.as_str()))
+                .unwrap_or_else(|| panic!("the rule matched: {reply}"));
+            assert_eq!(hit["content"].as_str(), Some(rule.as_str()), "{hit}");
+            let fact_hit = similar
+                .iter()
+                .find(|h| h["id"].as_str() == Some(fact_id.as_str()))
+                .unwrap_or_else(|| panic!("the pinned fact matched: {reply}"));
+            assert_eq!(
+                fact_hit["content"].as_str(),
+                Some(fact.as_str()),
+                "{fact_hit}"
+            );
+            let conflicts = reply["conflicts"].as_array().expect("conflicts list");
+            let overlap = conflicts
+                .iter()
+                .find(|c| c["existing_id"].as_str() == Some(rule_id.as_str()))
+                .unwrap_or_else(|| panic!("the overlap is listed: {reply}"));
+            assert_eq!(
+                overlap["existing"].as_str(),
+                Some(rule.as_str()),
+                "{overlap}"
+            );
+            let fact_id = Some(fact_id.as_str());
+            assert!(
+                !conflicts
+                    .iter()
+                    .any(|c| c["existing_id"].as_str() == fact_id),
+                "{reply}"
+            );
+        });
+}
