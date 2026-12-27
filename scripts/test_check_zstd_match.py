@@ -134,7 +134,13 @@ class CheckZstdMatchTests(unittest.TestCase):
             self.zsys / "zstd/lib/zstd.h",
             "#define ZSTD_VERSION_MAJOR 1\n#define ZSTD_VERSION_MINOR 5 /* minor */\n#define ZSTD_VERSION_RELEASE 7+1\n",
         )
-        self.assertEqual(self.run_check().returncode, 1)
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot read the zstd version zstd-sys builds", r.stdout)
+        self.write(self.zsys / "zstd/lib/zstd.h", "#define ZSTD_VERSION_MAJOR 1\n#define ZSTD_VERSION_MINOR 5\n#define ZSTD_VERSION_RELEASE 7 /* base */ + 1\n")
+        self.assertIn("cannot read the zstd version zstd-sys builds", self.run_check().stdout)
+        self.write(self.zsys / "zstd/lib/zstd.h", "#define ZSTD_VERSION_MAJOR 1 /* a */ // b\n#define ZSTD_VERSION_MINOR 5\n#define ZSTD_VERSION_RELEASE 7\n")
+        self.assertEqual(self.run_check().returncode, 0, "comments alone are fine")
 
     def test_unparseable_present_header_fails(self):
         self.lbug_versions("1.5.7")

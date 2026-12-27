@@ -506,10 +506,10 @@ resolve when the `zstd-safe` above it requires a newer one. The LNK4006 warnings
 remain; with matching releases the duplicates are the same zstd release, not the
 same build. zstd-sys enables legacy (pre-1.0 format) decoding, which tantivy's
 default zstd features turn on, and lbug's copy does not; that changes the layout
-of zstd's decompression state. Today only zstd-sys's `zstd_compress` object is
-linked on Windows (it is the one the LNK4006 warnings name), so decompression
-runs entirely on lbug's copy, and neither build is multithreaded or uses
-assembly, so the compressor's layout matches. If a future link pulls in
+of zstd's decompression state. In the Windows build at this pin, every LNK4006
+warning names zstd-sys's `zstd_compress` object, which suggests decompression
+runs on lbug's copy alone; a link map has not confirmed it. Neither build is
+multithreaded or uses assembly, so the compressor's layout matches. If a future link pulls in
 zstd-sys's decompression objects too, the two copies would disagree on that
 layout, and a legacy (pre-1.0) frame already fails to decode on Windows, since
 lbug's decoder has no legacy support. After a zstd or lbug bump, check which

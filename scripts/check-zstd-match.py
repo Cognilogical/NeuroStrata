@@ -30,7 +30,7 @@ import tomllib
 
 # A plain decimal, then only whitespace or a comment: `7+1` is not a version.
 DEFINE = re.compile(
-    r"^\s*#\s*define\s+ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)\s*(?:/[/*].*)?$", re.M
+    r"^\s*#\s*define\s+ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)\s*(?:/\*.*?\*/\s*)*(?://.*)?$", re.M
 )
 UNREADABLE = "unreadable"
 
