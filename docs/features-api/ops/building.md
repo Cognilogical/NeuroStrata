@@ -478,8 +478,13 @@ The engine lbug links is the prebuilt archive `LBUG_VERSION` names (unset, lbug
 downloads the newest release), and its zstd is the one that counts. So
 `.cargo/config.toml` sets `LBUG_VERSION` for every cargo build, local or CI,
 with `force = true`, to the lbug release in `Cargo.lock`. Move it with the lbug
-crate. To build against another engine, edit that line; a `--config
-env.LBUG_VERSION="..."` string on the command line conflicts with it.
+crate. Cargo reads that file from the directory it runs in and its parents, so
+run cargo from inside the checkout: `--manifest-path` from elsewhere skips it,
+and lbug fetches the newest engine. A higher-priority Cargo config (such as a
+`--config` table on the command line) can still override it; a `--config
+env.LBUG_VERSION="..."` string conflicts with it. An unlocked build
+(`--no-locked`) can resolve a newer lbug than the pin; CI's `--locked` builds
+and the check below keep the two equal.
 
 CI runs `scripts/check-zstd-match.py`, which fails when lbug's zstd and
 `zstd-sys`'s differ, when the config pin names another lbug than `Cargo.lock`,

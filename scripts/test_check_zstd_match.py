@@ -141,6 +141,26 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("no ZSTD_VERSION defines", r.stdout)
 
+    def test_a_run_id_in_cargo_config_fails(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.write(
+            self.repo / ".cargo/config.toml",
+            '[env]\nLBUG_VERSION = { value = "0.24.1", force = true }\nLBUG_PRECOMPILED_RUN_ID = "123"\n',
+        )
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("config.toml sets LBUG_PRECOMPILED_RUN_ID", r.stdout)
+
+    def test_a_run_id_named_in_a_comment_passes(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.write(
+            self.repo / ".github/workflows/ci.yml",
+            "jobs:\n  b:\n    steps:\n      - run: cargo build --locked # never set LBUG_PRECOMPILED_RUN_ID: here\n",
+        )
+        self.assertEqual(self.run_check().returncode, 0)
+
     def test_failure_names_the_full_repin_order(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 6, 0)

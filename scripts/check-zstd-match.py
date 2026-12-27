@@ -61,7 +61,8 @@ def lbug_zstd(lbug_dir: pathlib.Path) -> tuple[str | None, str | None]:
 
 
 PACKAGE_VERSION = re.compile(r'^\[package\][^\[]*?^version\s*=\s*"([^"]+)"', re.M | re.S)
-RUN_ID = re.compile(r"LBUG_PRECOMPILED_RUN_ID")
+# An assignment, not a mention: `KEY:` in YAML or `KEY =` in TOML.
+RUN_ID = re.compile(r"""(?:^|[\s{,])['"]?LBUG_PRECOMPILED_RUN_ID['"]?\s*[:=]""")
 
 
 def crate_version(crate_dir: pathlib.Path) -> str | None:
@@ -77,7 +78,10 @@ def cargo_config_pin(root: pathlib.Path) -> tuple[str | None, str | None]:
     config = root / ".cargo" / "config.toml"
     if not config.is_file():
         return None, f"{config} is missing"
-    entry = tomllib.loads(config.read_text(encoding="utf-8")).get("env", {}).get("LBUG_VERSION")
+    env = tomllib.loads(config.read_text(encoding="utf-8")).get("env", {})
+    if "LBUG_PRECOMPILED_RUN_ID" in env:
+        return None, ".cargo/config.toml sets LBUG_PRECOMPILED_RUN_ID, which links another engine archive"
+    entry = env.get("LBUG_VERSION")
     if not isinstance(entry, dict) or not entry.get("force") or not isinstance(entry.get("value"), str):
         return None, (
             ".cargo/config.toml must pin the engine for every build: "
@@ -90,7 +94,8 @@ def run_id_workflows(root: pathlib.Path) -> list[str]:
     hits = []
     for wf in sorted((root / ".github" / "workflows").glob("*.y*ml")):
         for line in wf.read_text(encoding="utf-8").splitlines():
-            if not line.lstrip().startswith("#") and RUN_ID.search(line):
+            code = line.split("#", 1)[0]
+            if RUN_ID.search(code):
                 hits.append(wf.name)
                 break
     return hits
