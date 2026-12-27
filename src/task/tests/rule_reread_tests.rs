@@ -18,6 +18,64 @@ async fn put_rule(store: &Arc<dyn VectorStore>, ns: &str, id: &str, text: &str, 
     store.upsert(ns, id, vector, payload).await.unwrap();
 }
 
+/// Stores a row of any memory type with `content` as given.
+async fn put_row(
+    store: &Arc<dyn VectorStore>,
+    ns: &str,
+    id: &str,
+    memory_type: &str,
+    content: &str,
+    metadata: Value,
+) {
+    let payload = MemoryPayload {
+        content: content.to_string(),
+        user_id: "kenton".to_string(),
+        memory_type: memory_type.to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata,
+    };
+    let vector = StubEmbedder.embed(&payload.content).await.unwrap();
+    store.upsert(ns, id, vector, payload).await.unwrap();
+}
+
+/// The session file's `golden_rules` and `golden_rule_sources` as written.
+fn rule_fields(root: &std::path::Path) -> (String, String) {
+    let file = stored_session(root);
+    (
+        serde_json::to_string(&file["golden_rules"]).unwrap(),
+        serde_json::to_string(&file[rule_reread::GOLDEN_RULE_SOURCES_KEY]).unwrap(),
+    )
+}
+
+/// Asserts every source's `line` is its own rule's line and every line but
+/// a closing notice is claimed once.
+fn assert_sources_match(file: &Value) {
+    let lines = file["golden_rules"].as_array().expect("golden_rules");
+    let sources = file[rule_reread::GOLDEN_RULE_SOURCES_KEY]
+        .as_array()
+        .expect("sources");
+    let mut claimed = vec![false; lines.len()];
+    for s in sources {
+        if let Some(line) = s["line"].as_u64() {
+            let line = usize::try_from(line).unwrap();
+            let id = s["id"].as_str().unwrap();
+            assert!(
+                lines[line].as_str().unwrap().contains(&format!("] {id}: ")),
+                "{file}"
+            );
+            assert!(!std::mem::replace(&mut claimed[line], true), "{file}");
+        }
+    }
+    for (i, c) in claimed.iter().enumerate() {
+        assert!(
+            *c || (i + 1 == lines.len() && lines[i].as_str().unwrap().starts_with("(+")),
+            "line {i} unclaimed: {file}"
+        );
+    }
+}
+
 /// Runs `body` on a current-thread runtime under the project-root lock,
 /// with a store holding `MyProj` and `global`, and a git checkout root.
 fn with_store<F, Fut>(body: F)
@@ -54,30 +112,148 @@ fn file_rules(root: &std::path::Path) -> String {
     stored_session(root)["golden_rules"].to_string()
 }
 
-/// A failed `global` re-read keeps the global rules the file holds, and a
-/// global rule collected since the file was written is not added: a rule
-/// restricted after that collection would otherwise leak. The project
-/// read works, so its fresh row is written.
+/// A failed `global` re-read keeps the file's rule fields byte for byte:
+/// a rule collected since the file was written is never added (global or
+/// project), and a project rule whose read works and whose text changed
+/// keeps the line the file holds.
 #[test]
-fn a_failed_global_reread_keeps_the_files_global_rules_only() {
+fn a_failed_global_reread_keeps_the_files_lines_byte_for_byte() {
     with_store(|base, root| async move {
         put_rule(&base, "global", "g-old", "global old", json!({})).await;
         put_rule(&base, NS, "p-rule", "project v1", json!({ "pinned": true })).await;
         refresh_active_session_file(&base, root.path(), NS, &collect(&base).await, None, None)
             .await;
-        assert!(file_rules(root.path()).contains("global old"));
+        let before = rule_fields(root.path());
+        assert!(before.0.contains("global old") && before.0.contains("project v1"));
+        assert_sources_match(&stored_session(root.path()));
 
         put_rule(&base, "global", "g-new", "global new", json!({})).await;
         put_rule(&base, NS, "p-rule", "project v2", json!({ "pinned": true })).await;
+        put_rule(&base, NS, "p-new", "project new", json!({ "pinned": true })).await;
         let collected = collect(&base).await;
         assert!(collected.iter().any(|g| g.rule.id == "g-new"));
+        assert!(collected.iter().any(|g| g.rule.id == "p-new"));
         let faulty = failing_get_in(&base, "global");
         refresh_active_session_file(&faulty, root.path(), NS, &collected, None, None).await;
 
-        let rules = file_rules(root.path());
-        assert!(rules.contains("global old"), "{rules}");
-        assert!(!rules.contains("global new"), "{rules}");
-        assert!(rules.contains("project v2"), "the refresh wrote: {rules}");
+        assert_eq!(rule_fields(root.path()), before);
+    });
+}
+
+/// A working project read drops the file's project rules that are no longer
+/// public Golden Rules (restricted, unpinned, deleted, or gone from the
+/// collection), with their sources; the lines of the failed `global` read
+/// stay as written, a restricted one included.
+#[test]
+fn a_working_project_read_drops_project_lines_while_failed_global_lines_stay() {
+    with_store(|base, root| async move {
+        for id in ["g-a", "g-b"] {
+            put_rule(&base, "global", id, id, json!({})).await;
+        }
+        for id in [
+            "p-keep",
+            "p-restricted",
+            "p-unpinned",
+            "p-deleted",
+            "p-gone",
+        ] {
+            put_rule(&base, NS, id, id, json!({ "pinned": true })).await;
+        }
+        refresh_active_session_file(&base, root.path(), NS, &collect(&base).await, None, None)
+            .await;
+        let before = stored_session(root.path());
+        assert_eq!(before["golden_rules"].as_array().unwrap().len(), 7);
+
+        put_rule(&base, NS, "p-gone", "p-gone", json!({})).await;
+        let collected = collect(&base).await;
+        put_rule(
+            &base,
+            NS,
+            "p-restricted",
+            "p-restricted",
+            json!({ "pinned": true, "visible_to": ["alice"] }),
+        )
+        .await;
+        put_rule(&base, NS, "p-unpinned", "p-unpinned", json!({})).await;
+        base.delete(NS, "p-deleted").await.unwrap();
+        put_rule(
+            &base,
+            "global",
+            "g-b",
+            "g-b",
+            json!({ "visible_to": ["alice"] }),
+        )
+        .await;
+        let faulty = failing_get_in(&base, "global");
+        refresh_active_session_file(&faulty, root.path(), NS, &collected, None, None).await;
+
+        let after = stored_session(root.path());
+        let expected: Vec<Value> = before["golden_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|line| {
+                let line = line.as_str().unwrap();
+                ["p-restricted", "p-unpinned", "p-deleted", "p-gone"]
+                    .iter()
+                    .all(|gone| !line.contains(&format!("] {gone}: ")))
+            })
+            .cloned()
+            .collect();
+        assert_eq!(after["golden_rules"], json!(expected), "{after}");
+        assert!(after["golden_rules"].to_string().contains("ALWAYS: g-b"));
+        let ids: Vec<&str> = after[rule_reread::GOLDEN_RULE_SOURCES_KEY]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 3, "{after}");
+        for id in ["g-a", "g-b", "p-keep"] {
+            assert!(ids.contains(&id), "{after}");
+        }
+        assert_sources_match(&after);
+    });
+}
+
+/// A failed read never requalifies the file's old text with a newer row: a
+/// global pinned fact edited into an unpinned `RULE:` fact still qualifies,
+/// and the failed `global` read keeps the old line as written.
+#[test]
+fn a_failed_reread_never_requalifies_the_files_old_text() {
+    with_store(|base, root| async move {
+        put_row(
+            &base,
+            "global",
+            "g-fact",
+            "fact",
+            "Always test",
+            json!({ "pinned": true }),
+        )
+        .await;
+        refresh_active_session_file(&base, root.path(), NS, &collect(&base).await, None, None)
+            .await;
+        let before = rule_fields(root.path());
+        assert!(
+            before.0.contains("[fact] g-fact: Always test"),
+            "{before:?}"
+        );
+
+        put_row(
+            &base,
+            "global",
+            "g-fact",
+            "fact",
+            "RULE: Always test",
+            json!({}),
+        )
+        .await;
+        let collected = collect(&base).await;
+        assert!(collected.iter().any(|g| g.rule.id == "g-fact"));
+        let faulty = failing_get_in(&base, "global");
+        refresh_active_session_file(&faulty, root.path(), NS, &collected, None, None).await;
+
+        assert_eq!(rule_fields(root.path()), before);
     });
 }
 
@@ -159,6 +335,7 @@ fn a_same_id_row_in_another_namespace_never_replaces_a_rule() {
         assert!(rules.contains("global rule"), "{rules}");
         assert!(!rules.contains("global twin"), "{rules}");
 
+        let before = rule_fields(root.path());
         refresh_active_session_file(
             &twin_store(Some(NS)),
             root.path(),
@@ -168,9 +345,7 @@ fn a_same_id_row_in_another_namespace_never_replaces_a_rule() {
             None,
         )
         .await;
-        let rules = file_rules(root.path());
-        assert!(rules.contains("project twin"), "{rules}");
-        assert!(!rules.contains("global twin"), "{rules}");
+        assert_eq!(rule_fields(root.path()), before);
     });
 }
 
@@ -306,35 +481,228 @@ fn a_failed_reread_keeps_the_text_the_file_holds() {
     });
 }
 
-/// A session file whose `golden_rule_sources` does not match its
-/// `golden_rules` list (empty, blank, or naming other rules or other text)
-/// does not say which rules it holds: a failed re-read keeps both fields.
+/// A session file whose `golden_rule_sources` does not say which rules its
+/// `golden_rules` list holds keeps both fields byte for byte on a failed
+/// read: a line no entry claims, two entries on one line, a rule named
+/// twice, a line out of range or another rule's line, a blank id, an entry
+/// with no `line`, or entries in the older text-carrying shape.
 #[test]
-fn a_failed_reread_keeps_rules_whose_sources_do_not_match() {
+fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
+    with_store(|base, root| async move {
+        put_rule(&base, "global", "g-a", "rule a", json!({})).await;
+        put_rule(&base, "global", "g-b", "rule b", json!({})).await;
+        let collected = collect(&base).await;
+        refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
+        let written = stored_session(root.path());
+        assert_eq!(
+            written[rule_reread::GOLDEN_RULE_SOURCES_KEY],
+            json!([
+                { "namespace": "global", "id": "g-a", "line": 0 },
+                { "namespace": "global", "id": "g-b", "line": 1 },
+            ])
+        );
+        assert!(rule_reread::says_which_rules(written.as_object().unwrap()));
+        let entry =
+            |ns: &str, id: &str, line: Value| json!({ "namespace": ns, "id": id, "line": line });
+        let faulty = failing_get_in(&base, "global");
+        let path = session_events::active_session_path(root.path());
+        let mut accepted: Vec<String> = Vec::new();
+        let mut changed: Vec<String> = Vec::new();
+        for sources in [
+            json!([]),
+            json!([entry("global", "g-a", json!(0))]),
+            json!([
+                entry("global", "g-a", json!(0)),
+                entry("global", "g-b", json!(0))
+            ]),
+            json!([
+                entry("global", "g-a", json!(0)),
+                entry("global", "g-b", json!(1)),
+                entry("global", "g-b", Value::Null),
+            ]),
+            json!([
+                entry("global", "g-a", json!(0)),
+                entry("global", "g-b", json!(2))
+            ]),
+            json!([
+                entry("global", "g-b", json!(0)),
+                entry("global", "g-a", json!(1))
+            ]),
+            json!([
+                entry("global", " ", json!(0)),
+                entry("global", "g-b", json!(1))
+            ]),
+            json!([entry("", "g-a", json!(0)), entry("global", "g-b", json!(1))]),
+            json!([{ "namespace": "global", "id": "g-a" }, entry("global", "g-b", json!(1))]),
+            json!([
+                entry("global", "g-a", json!(0)),
+                entry("global", "g-b", json!(1)),
+                { "namespace": "global", "id": "g-c" },
+            ]),
+            json!([
+                { "namespace": "global", "id": "g-a", "memory_type": "rule", "content": "ALWAYS: rule a" },
+                { "namespace": "global", "id": "g-b", "memory_type": "rule", "content": "ALWAYS: rule b" },
+            ]),
+        ] {
+            let mut file = written.clone();
+            file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = sources.clone();
+            if rule_reread::says_which_rules(file.as_object().unwrap()) {
+                accepted.push(sources.to_string());
+            }
+            std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+            let before = rule_fields(root.path());
+            refresh_active_session_file(&faulty, root.path(), NS, &collected, None, None).await;
+            if rule_fields(root.path()) != before {
+                changed.push(sources.to_string());
+            }
+        }
+        assert!(
+            accepted.is_empty() && changed.is_empty(),
+            "accepted as saying which rules: {accepted:#?}; rule fields changed: {changed:#?}"
+        );
+    });
+}
+
+/// A file whose list ends in the notice keeps its named lines and the notice
+/// as written on a failed `global` read. A working project read that drops a
+/// rule only named in the notice turns it into the count-only form for the
+/// rules still left out, and one that drops a shown rule drops its line.
+#[test]
+fn a_notice_closed_file_keeps_its_named_lines_on_a_failed_read() {
+    with_store(|base, root| async move {
+        let long = "x".repeat(300);
+        for i in 0..20 {
+            put_rule(
+                &base,
+                NS,
+                &format!("p-{i:02}"),
+                &format!("{i:02} {long}"),
+                json!({ "pinned": true }),
+            )
+            .await;
+        }
+        put_rule(&base, "global", "g-a", "global a", json!({})).await;
+        let collected = collect(&base).await;
+        refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
+        let written = stored_session(root.path());
+        let lines = written["golden_rules"].as_array().unwrap().clone();
+        let notice = lines.last().unwrap().as_str().unwrap().to_string();
+        assert!(notice.starts_with("(+"), "{written}");
+        assert_sources_match(&written);
+        let sources = written[rule_reread::GOLDEN_RULE_SOURCES_KEY]
+            .as_array()
+            .unwrap()
+            .clone();
+        let named: Vec<String> = sources
+            .iter()
+            .filter(|s| s["line"].is_null())
+            .map(|s| s["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            named.len() >= 2 && named.contains(&"g-a".to_string()),
+            "{written}"
+        );
+
+        let faulty = failing_get_in(&base, "global");
+        let before = rule_fields(root.path());
+        refresh_active_session_file(&faulty, root.path(), NS, &collected, None, None).await;
+        assert_eq!(rule_fields(root.path()), before);
+
+        let hidden = named
+            .iter()
+            .find(|id| id.starts_with("p-"))
+            .unwrap()
+            .clone();
+        let shown = sources[0]["id"].as_str().unwrap().to_string();
+        for id in [&hidden, &shown] {
+            put_rule(
+                &base,
+                NS,
+                id,
+                id,
+                json!({ "pinned": true, "visible_to": ["alice"] }),
+            )
+            .await;
+        }
+        refresh_active_session_file(&faulty, root.path(), NS, &collected, None, None).await;
+        let after = stored_session(root.path());
+        let mut expected: Vec<Value> = lines[1..lines.len() - 1].to_vec();
+        expected.push(json!(format!(
+            "(+{} more Golden Rules: call neurostrata_get_snapshot)",
+            named.len() - 1
+        )));
+        assert_eq!(after["golden_rules"], json!(expected), "{after}");
+        assert_sources_match(&after);
+        let ids: Vec<&str> = after[rule_reread::GOLDEN_RULE_SOURCES_KEY]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert!(!ids.contains(&hidden.as_str()) && !ids.contains(&shown.as_str()));
+        assert!(ids.contains(&"g-a"), "{after}");
+    });
+}
+
+/// A failed read over a session file that is there but cannot be read (a
+/// transient I/O error, not a missing file) writes nothing.
+#[test]
+fn a_failed_reread_leaves_an_unreadable_file_byte_identical() {
     with_store(|base, root| async move {
         put_rule(&base, "global", "g-rule", "global rule", json!({})).await;
         let collected = collect(&base).await;
         refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
-        let written = stored_session(root.path());
-        assert!(file_rules(root.path()).contains("global rule"));
-        let entry = |ns: &str, id: &str, content: &str| json!({ "namespace": ns, "id": id, "memory_type": "rule", "content": content });
-        let faulty = failing_get_in(&base, "global");
         let path = session_events::active_session_path(root.path());
-        for sources in [
-            json!([]),
-            json!([entry("", "g-rule", "ALWAYS: global rule")]),
-            json!([entry("global", " ", "ALWAYS: global rule")]),
-            json!([entry("global", "g-other", "ALWAYS: global rule")]),
-            json!([entry("global", "g-rule", "ALWAYS: other text")]),
-        ] {
-            let mut file = written.clone();
-            file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = sources.clone();
-            std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
-            refresh_active_session_file(&faulty, root.path(), NS, &collected, None, None).await;
-            let after = stored_session(root.path());
-            assert_eq!(after["golden_rules"], written["golden_rules"], "{sources}");
-            assert_eq!(after[rule_reread::GOLDEN_RULE_SOURCES_KEY], sources);
+        let bytes = std::fs::read(&path).unwrap();
+        super::super::FAILING_SESSION_READS
+            .lock()
+            .unwrap()
+            .push(path.clone());
+        let faulty = failing_get_in(&base, "global");
+        refresh_active_session_file(&faulty, root.path(), NS, &collected, None, None).await;
+        super::super::FAILING_SESSION_READS
+            .lock()
+            .unwrap()
+            .retain(|p| p != &path);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    });
+}
+
+/// `golden_rule_sources` carries no rule text, so long rules are in the file
+/// once: each entry is its namespace, id and line alone.
+#[test]
+fn the_sources_carry_no_rule_text() {
+    with_store(|base, root| async move {
+        let long = "y".repeat(3000);
+        for i in 0..5 {
+            put_rule(
+                &base,
+                "global",
+                &format!("g-{i}"),
+                &format!("{i} {long}"),
+                json!({}),
+            )
+            .await;
         }
+        refresh_active_session_file(&base, root.path(), NS, &collect(&base).await, None, None)
+            .await;
+        let file = stored_session(root.path());
+        let sources = file[rule_reread::GOLDEN_RULE_SOURCES_KEY]
+            .as_array()
+            .unwrap();
+        assert_eq!(sources.len(), 5, "{file}");
+        for s in sources {
+            let keys: Vec<&String> = s.as_object().unwrap().keys().collect();
+            assert_eq!(keys.len(), 3, "{s}");
+            assert!(!s.to_string().contains("yyy"), "{s}");
+        }
+        let size = std::fs::read(session_events::active_session_path(root.path()))
+            .unwrap()
+            .len();
+        assert!(
+            size < 2 * crate::task::SESSION_START_SECTION_MAX_BYTES,
+            "{size}"
+        );
     });
 }
 

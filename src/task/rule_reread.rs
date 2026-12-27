@@ -2,14 +2,17 @@
 //!
 //! Every hook and the OpenCode prefix read their rules from
 //! `.NeuroStrata/active_session.json`, so a failed re-read never writes the
-//! file with no rules (rule 361a8ae3). A namespace whose read failed keeps
-//! the rules the file already holds for it, in the text the file holds; a
-//! namespace whose read succeeded gets the rechecked rows.
+//! file with no rules (rule 361a8ae3). When every namespace's read works the
+//! rechecked rows are written. When one fails, the rule fields come from the
+//! file alone: its lines as written, less the rules a working read shows are
+//! no longer public Golden Rules. Nothing collected is added and no line is
+//! rewritten, so a rule nothing has checked never reaches the file.
 
-use super::{golden_rule_line, golden_rules_among_public};
+use super::golden_rules_short_notice;
+use super::{golden_rule_candidates_public, golden_rule_line, golden_rules_among_public};
 use crate::traits::{SearchResult, VectorStore};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// A collected Golden Rule and the namespace its row was read from, so a
@@ -21,11 +24,11 @@ pub(crate) struct GoldenRule {
     pub(crate) rule: SearchResult,
 }
 
-/// Session-file key: the `namespace`, `id`, `memory_type` and `content` of
-/// every rule the file's `golden_rules` list was written from, in order, the
-/// ones only named in its notice included. The text is the one re-read when
-/// the file was written, so a namespace whose later read fails keeps that
-/// text, never a newer one nothing has checked.
+/// Session-file key: one `{"namespace", "id", "line"}` entry per rule the
+/// file's `golden_rules` list was written from, in order. `line` is the
+/// index of the rule's whole line in `golden_rules`, or `null` for a rule
+/// only named in the closing notice. The rule text lives in `golden_rules`
+/// alone, so the file carries it once.
 pub(super) const GOLDEN_RULE_SOURCES_KEY: &str = "golden_rule_sources";
 
 /// What the re-read found, resolved against the session file under its lock
@@ -36,109 +39,226 @@ pub(crate) struct RereadRules {
     namespace: String,
     /// Rows as re-read now, from the namespaces whose read succeeded.
     reread: Vec<GoldenRule>,
-    /// The collected rules of the namespaces whose read failed.
-    unverified: Vec<GoldenRule>,
+    /// The namespaces whose read failed.
+    failed: Vec<String>,
+}
+
+/// What a write puts in the session file's rule fields.
+pub(super) enum RuleFields {
+    /// Every read worked: render these rules and write their sources.
+    Fresh(Vec<GoldenRule>),
+    /// A read failed: these `golden_rules` lines and sources, from the file.
+    Kept {
+        lines: Vec<Value>,
+        sources: Vec<Value>,
+    },
+    /// A read failed and the file does not say which rules it holds: its rule
+    /// fields stay as they are (absent when there was no readable file).
+    AsTheFileHas,
 }
 
 impl RereadRules {
-    /// The rules to write, given the session file as it is now. A rule of a
-    /// namespace whose read failed is kept only when the file already names
-    /// it for that namespace, and with the text the file holds for it: the
-    /// collection seconds earlier is not trusted to add a rule or change its
-    /// text, since a rule restricted since then would leak, and a rule the
-    /// collection no longer returned was shown retired, restricted or deleted
-    /// by that read. Duplicates are dropped only after this, so a duplicate
-    /// whose read failed never hides one whose read worked. `None` when such
-    /// a rule exists and the file cannot be read or does not say which rules
-    /// it was written from: the file's rule fields then stay as they are.
-    pub(super) fn resolve(&self, existing: Option<&Map<String, Value>>) -> Option<Vec<GoldenRule>> {
-        let mut rows = self.reread.clone();
-        if !self.unverified.is_empty() {
-            let written = written_rules(existing?)?;
-            rows.extend(self.unverified.iter().filter_map(|g| {
-                let (memory_type, content) =
-                    written.get(&(g.namespace.clone(), g.rule.id.clone()))?;
-                let mut kept = g.clone();
-                kept.rule.payload.memory_type = memory_type.clone();
-                kept.rule.payload.content = content.clone();
-                Some(kept)
-            }));
+    /// Whether a namespace's read failed: the write then needs the file's
+    /// own rules, so a file that cannot be read is not written at all.
+    pub(super) fn any_failed(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
+    /// The rule fields to write, given the session file as it is now.
+    pub(super) fn resolve(&self, existing: Option<&Map<String, Value>>) -> RuleFields {
+        let (global_rows, proj_rows): (Vec<GoldenRule>, Vec<GoldenRule>) = self
+            .reread
+            .iter()
+            .cloned()
+            .partition(|g| g.namespace == "global");
+        let global_rows: Vec<SearchResult> = global_rows.into_iter().map(|g| g.rule).collect();
+        let proj_rows: Vec<SearchResult> = proj_rows.into_iter().map(|g| g.rule).collect();
+        if self.failed.is_empty() {
+            return RuleFields::Fresh(golden_rules_among_public(
+                &self.namespace,
+                global_rows,
+                proj_rows,
+            ));
         }
-        let (global_rows, proj_rows): (Vec<GoldenRule>, Vec<GoldenRule>) =
-            rows.into_iter().partition(|g| g.namespace == "global");
-        Some(golden_rules_among_public(
-            &self.namespace,
-            global_rows.into_iter().map(|g| g.rule).collect(),
-            proj_rows.into_iter().map(|g| g.rule).collect(),
-        ))
+        let Some(written) = existing.and_then(written_rules) else {
+            return RuleFields::AsTheFileHas;
+        };
+        // The one qualify test, without the duplicate drop: a kept line is
+        // never dropped for a twin the file did not show.
+        let public: HashSet<(String, String)> =
+            golden_rule_candidates_public(&self.namespace, global_rows, proj_rows)
+                .into_iter()
+                .map(|g| (g.namespace, g.rule.id))
+                .collect();
+        // The collection read every namespace it returned rules from, so a
+        // source of a namespace whose read worked and that is not among the
+        // public rows was restricted, retired, deleted or no longer
+        // qualifies; a source of a failed namespace stays as written.
+        let keep = |s: &WrittenSource| {
+            self.failed.contains(&s.namespace)
+                || public.contains(&(s.namespace.clone(), s.id.clone()))
+        };
+        written.kept(keep)
     }
 }
 
-/// One [`GOLDEN_RULE_SOURCES_KEY`] entry: namespace, id, memory type, text.
-struct WrittenRule {
+/// One [`GOLDEN_RULE_SOURCES_KEY`] entry.
+struct WrittenSource {
     namespace: String,
     id: String,
-    memory_type: String,
-    content: String,
+    line: Option<usize>,
 }
 
-/// The `memory_type` and `content` a session file holds for each
-/// `(namespace, id)` it names under [`GOLDEN_RULE_SOURCES_KEY`]. `None` when
-/// the file does not say which rules its `golden_rules` list was written
-/// from: the key or the list is missing or malformed, an entry has a blank
-/// namespace or id or names a rule twice, or a whole-rule line of the list is
-/// not one of the entries, in order (the left-out notice may close the list).
-fn written_rules(file: &Map<String, Value>) -> Option<HashMap<(String, String), (String, String)>> {
-    let entries: Vec<WrittenRule> = file
+/// A session file's `golden_rules` list and the sources it was written from.
+struct WrittenRules {
+    lines: Vec<String>,
+    sources: Vec<WrittenSource>,
+    /// The index of the closing notice, the one line no source claims.
+    notice: Option<usize>,
+}
+
+impl WrittenRules {
+    /// The lines and sources of the rules `keep` accepts, the lines as
+    /// written. The notice stays as written while it names as many rules as
+    /// before; otherwise it becomes the count-only form, never longer than
+    /// the one it replaces, or goes when no left-out rule remains.
+    fn kept(self, keep: impl Fn(&WrittenSource) -> bool) -> RuleFields {
+        let named_before = self.sources.iter().filter(|s| s.line.is_none()).count();
+        let mut lines: Vec<Value> = Vec::new();
+        let mut sources: Vec<Value> = Vec::new();
+        let mut kept: Vec<(WrittenSource, Option<usize>)> = Vec::new();
+        for source in self.sources {
+            if keep(&source) {
+                kept.push((source, None));
+            }
+        }
+        let mut claimed: Vec<(usize, usize)> = kept
+            .iter()
+            .enumerate()
+            .filter_map(|(k, (s, _))| s.line.map(|line| (line, k)))
+            .collect();
+        claimed.sort_unstable();
+        for (line, k) in claimed {
+            kept[k].1 = Some(lines.len());
+            lines.push(json!(self.lines[line]));
+        }
+        let named_after = kept.iter().filter(|(s, _)| s.line.is_none()).count();
+        if let Some(notice) = self.notice {
+            if named_after == named_before {
+                lines.push(json!(self.lines[notice]));
+            } else if named_after > 0 {
+                lines.push(json!(golden_rules_short_notice(named_after)));
+            }
+        }
+        for (source, line) in kept {
+            sources.push(json!({
+                "namespace": source.namespace,
+                "id": source.id,
+                "line": line,
+            }));
+        }
+        RuleFields::Kept { lines, sources }
+    }
+}
+
+/// The rules a session file says its `golden_rules` list holds. `None` when
+/// it does not say: the key or the list is missing or malformed; an entry has
+/// a blank namespace or id, names a rule twice, or claims a line that does
+/// not exist, another entry's line, or a line that is not its rule's; or a
+/// line no entry claims is anything but a closing notice that names at
+/// least one left-out rule.
+fn written_rules(file: &Map<String, Value>) -> Option<WrittenRules> {
+    let lines: Vec<String> = file
+        .get("golden_rules")?
+        .as_array()?
+        .iter()
+        .map(|line| line.as_str().map(str::to_string))
+        .collect::<Option<_>>()?;
+    let sources: Vec<WrittenSource> = file
         .get(GOLDEN_RULE_SOURCES_KEY)?
         .as_array()?
         .iter()
         .map(|entry| {
-            let text = |key: &str| entry.get(key)?.as_str().map(str::to_string);
-            Some(WrittenRule {
-                namespace: text("namespace").filter(|s| !s.trim().is_empty())?,
-                id: text("id").filter(|s| !s.trim().is_empty())?,
-                memory_type: text("memory_type")?,
-                content: text("content")?,
+            let text = |key: &str| {
+                entry
+                    .get(key)?
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            };
+            let line = match entry.get("line")? {
+                Value::Null => None,
+                v => Some(usize::try_from(v.as_u64()?).ok()?),
+            };
+            Some(WrittenSource {
+                namespace: text("namespace")?,
+                id: text("id")?,
+                line,
             })
         })
         .collect::<Option<_>>()?;
-    let lines = file.get("golden_rules")?.as_array()?;
-    let mut rest = entries.iter();
-    for (i, line) in lines.iter().enumerate() {
-        let line = line.as_str()?;
-        let rendered = |w: &WrittenRule| {
-            golden_rule_line(&w.memory_type, &w.id, &w.content.replace('\n', " "))
-        };
-        // A rule too long to ever fit is left out between whole rules, so a
-        // line may skip entries but never go back to one.
-        let matched = rest.by_ref().any(|w| rendered(w) == line);
-        if !matched && !(i + 1 == lines.len() && line.starts_with("(+")) {
+    let mut ids: HashSet<(&str, &str)> = HashSet::new();
+    let mut claimed = vec![false; lines.len()];
+    for s in &sources {
+        if !ids.insert((&s.namespace, &s.id)) {
             return None;
         }
+        if let Some(line) = s.line {
+            let is_its_line = lines
+                .get(line)?
+                .split_once("] ")?
+                .1
+                .starts_with(&format!("{}: ", s.id));
+            if !is_its_line || std::mem::replace(&mut claimed[line], true) {
+                return None;
+            }
+        }
     }
-    let mut written = HashMap::new();
-    for w in entries {
-        if written
-            .insert((w.namespace, w.id), (w.memory_type, w.content))
-            .is_some()
+    let unclaimed: Vec<usize> = (0..lines.len()).filter(|&i| !claimed[i]).collect();
+    let notice = match unclaimed.as_slice() {
+        [] => None,
+        [last]
+            if *last + 1 == lines.len()
+                && lines[*last].starts_with("(+")
+                && sources.iter().any(|s| s.line.is_none()) =>
         {
-            return None;
+            Some(*last)
         }
-    }
-    Some(written)
+        _ => return None,
+    };
+    Some(WrittenRules {
+        lines,
+        sources,
+        notice,
+    })
 }
 
-/// The [`GOLDEN_RULE_SOURCES_KEY`] value for `rules`.
-pub(super) fn sources_value(rules: &[GoldenRule]) -> Value {
+/// Whether a session file says which rules its `golden_rules` list holds.
+#[cfg(test)]
+pub(super) fn says_which_rules(file: &Map<String, Value>) -> bool {
+    written_rules(file).is_some()
+}
+
+/// The [`GOLDEN_RULE_SOURCES_KEY`] value for `rules`, written as `lines`:
+/// the whole-rule lines are the rules' renderings in list order, some left
+/// out, so each rule's line is found walking forward.
+pub(super) fn sources_value(rules: &[GoldenRule], lines: &[String]) -> Value {
+    let mut next = 0usize;
     json!(rules
         .iter()
-        .map(|g| json!({
-            "namespace": g.namespace,
-            "id": g.rule.id,
-            "memory_type": g.rule.payload.memory_type,
-            "content": g.rule.payload.content,
-        }))
+        .map(|g| {
+            let r = &g.rule;
+            let whole = golden_rule_line(
+                &r.payload.memory_type,
+                &r.id,
+                &r.payload.content.replace('\n', " "),
+            );
+            let line = (lines.get(next) == Some(&whole)).then(|| {
+                next += 1;
+                next - 1
+            });
+            json!({ "namespace": g.namespace, "id": r.id, "line": line })
+        })
         .collect::<Vec<_>>())
 }
 
@@ -185,9 +305,9 @@ pub(super) async fn reread_public_golden_rules(
                 tracing::warn!(
                     namespace = %ns,
                     error = %err,
-                    "could not re-verify Golden Rules; keeping the ones the session file holds"
+                    "could not re-verify Golden Rules; keeping the rules the session file holds for this namespace"
                 );
-                out.unverified.extend(mine.into_iter().cloned());
+                out.failed.push(ns.to_string());
             }
         }
     }

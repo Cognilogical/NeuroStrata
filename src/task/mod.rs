@@ -25,7 +25,7 @@ mod ruling_text;
 pub mod session_events;
 
 pub(crate) use rule_reread::GoldenRule;
-use rule_reread::{reread_public_golden_rules, RereadRules};
+use rule_reread::{reread_public_golden_rules, RereadRules, RuleFields};
 use ruling_text::ruling_nudge;
 #[cfg(test)]
 use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
@@ -3720,12 +3720,26 @@ fn persist_session_file_classified(
             return;
         }
     };
-    let existing = read_session_object(&session_path);
-    // A rule whose re-read failed is kept only as the file already holds it.
-    // When the file cannot say what it holds, its rule fields stay as they
-    // are (absent with no file) and the rest of the file is still written.
-    let golden_rules = rules.resolve(existing.as_ref());
-    if golden_rules.is_none() {
+    let existing = match read_session_file(&session_path) {
+        Ok(existing) => existing,
+        // A failed rule read keeps the file's own rules, so a file that is
+        // there but cannot be read (a transient error) is left untouched.
+        Err(err) if rules.any_failed() => {
+            tracing::warn!(
+                operation = "persist_active_session",
+                path = %session_path.display(),
+                error = %err,
+                "could not re-verify Golden Rules or read the session file; leaving it as it is"
+            );
+            return;
+        }
+        Err(_) => None,
+    };
+    // A failed rule read takes the rule fields from the file alone; when the
+    // file cannot say what it holds, they stay as they are (absent with no
+    // readable file) and the rest of the file is still written.
+    let rule_fields = rules.resolve(existing.as_ref());
+    if matches!(rule_fields, RuleFields::AsTheFileHas) {
         tracing::warn!(
             operation = "persist_active_session",
             path = %session_path.display(),
@@ -4012,11 +4026,10 @@ fn persist_session_file_classified(
 
     // Named sections within one byte budget: the handoff note first, then the
     // Golden Rules: whole rules while they fit, then the ids of the rest.
-    let plain_rules: Vec<SearchResult> = golden_rules
-        .iter()
-        .flatten()
-        .map(|g| g.rule.clone())
-        .collect();
+    let plain_rules: Vec<SearchResult> = match &rule_fields {
+        RuleFields::Fresh(golden_rules) => golden_rules.iter().map(|g| g.rule.clone()).collect(),
+        RuleFields::Kept { .. } | RuleFields::AsTheFileHas => Vec::new(),
+    };
     let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), &plain_rules);
     match handoff_note {
         Some(note) => {
@@ -4026,12 +4039,22 @@ fn persist_session_file_classified(
             active.remove("handoff_note");
         }
     }
-    if let Some(golden_rules) = &golden_rules {
-        active.insert("golden_rules".to_string(), json!(golden_strings));
-        active.insert(
-            rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(),
-            rule_reread::sources_value(golden_rules),
-        );
+    match rule_fields {
+        RuleFields::Fresh(golden_rules) => {
+            active.insert(
+                rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(),
+                rule_reread::sources_value(&golden_rules, &golden_strings),
+            );
+            active.insert("golden_rules".to_string(), json!(golden_strings));
+        }
+        RuleFields::Kept { lines, sources } => {
+            active.insert("golden_rules".to_string(), Value::Array(lines));
+            active.insert(
+                rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(),
+                Value::Array(sources),
+            );
+        }
+        RuleFields::AsTheFileHas => {}
     }
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
@@ -5215,11 +5238,37 @@ fn session_state_is_safe(
 /// The session file at `session_path`, parsed as a JSON object, or `None` when
 /// it is missing or unreadable.
 fn read_session_object(session_path: &std::path::Path) -> Option<Map<String, Value>> {
-    std::fs::read_to_string(session_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
+    read_session_file(session_path).ok().flatten()
 }
+
+/// The session file as a JSON object: `Ok(None)` when it is absent or not a
+/// JSON object, `Err` when it is there but cannot be read.
+fn read_session_file(
+    session_path: &std::path::Path,
+) -> std::io::Result<Option<Map<String, Value>>> {
+    #[cfg(test)]
+    if FAILING_SESSION_READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|p| p == session_path)
+    {
+        return Err(std::io::Error::other("injected session-file read failure"));
+    }
+    let bytes = match std::fs::read(session_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    Ok(serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.as_object().cloned()))
+}
+
+/// Test seam: session files whose read fails as an I/O error would.
+#[cfg(test)]
+static FAILING_SESSION_READS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// The task id the session file at `project_root` currently names, if any,
 /// and the session id written with it.
@@ -16230,6 +16279,9 @@ pub async fn handle_task_setup(
     let hook_installed = verified["hook_installed"].as_bool().unwrap_or(false);
     let mut conflicts: Vec<Value> = Vec::new();
     let mut tasks_created: Vec<Value> = Vec::new();
+    // A failed setup step is named here and the rest still runs, so the reply
+    // reports every write that already landed instead of a bare error.
+    let mut setup_errors: Vec<Value> = Vec::new();
     let mut instructions: Vec<Value> = Vec::new();
     let mut step = 1;
 
@@ -16273,7 +16325,7 @@ pub async fn handle_task_setup(
                     "metadata_hint": "run: neurostrata-mcp hooks install --force",
                 }));
             }
-            Err(e) => return e,
+            Err(e) => setup_errors.push(json!({ "step": "legacy_hook_task", "error": e })),
         }
     }
 
@@ -16311,7 +16363,7 @@ pub async fn handle_task_setup(
                 instructions.push(json!({ "step": step, "kind": "action", "action": "run", "cmd": import_cmd }));
                 step += 1;
             }
-            Err(e) => return e,
+            Err(e) => setup_errors.push(json!({ "step": "beads_migration_task", "error": e })),
         }
     }
 
@@ -16493,7 +16545,7 @@ pub async fn handle_task_setup(
                     "metadata_hint": "run: the wire_gates instruction in this payload",
                 }));
             }
-            Err(e) => return e,
+            Err(e) => setup_errors.push(json!({ "step": "gate_point_task", "error": e })),
         }
     }
 
@@ -16535,6 +16587,7 @@ pub async fn handle_task_setup(
         "suggested_rules_are_heuristic": true,
         "conflicts": conflicts,
         "tasks_created": tasks_created,
+        "setup_errors": setup_errors,
         "instructions": instructions,
         "wiring": wiring_block,
         "verified": verified,
@@ -46792,6 +46845,8 @@ mod tests {
         /// Fail an upsert whose payload records setup's doctor state (the
         /// registry write of `record_setup_doctor_state`).
         fail_doctor_state_upsert: bool,
+        /// Fail an upsert whose content starts with this text.
+        fail_upsert_content_prefix: Option<String>,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
@@ -46824,6 +46879,7 @@ mod tests {
                 fail_search: false,
                 fail_search_over_limit: None,
                 fail_doctor_state_upsert: false,
+                fail_upsert_content_prefix: None,
                 clear_on_namespaces: None,
             }
         }
@@ -46855,6 +46911,13 @@ mod tests {
                     .is_some()
             {
                 anyhow::bail!("injected doctor state write failure");
+            }
+            if self
+                .fail_upsert_content_prefix
+                .as_deref()
+                .is_some_and(|prefix| payload.content.starts_with(prefix))
+            {
+                anyhow::bail!("injected task write failure");
             }
             let report = self.inner.upsert(namespace, id, vector, payload).await?;
             if self.arm_list_failure_on_upsert.as_deref() == Some(id) {
