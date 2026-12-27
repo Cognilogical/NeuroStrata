@@ -366,19 +366,143 @@ async fn trait_default_task_scope_is_unsupported() {
     assert!(!page.exhausted);
 }
 
-#[test]
-fn trait_defaults_refuse_only_the_task_scope() {
-    // Both raw-distance defaults answer the scope through this check; every
-    // store in the tree overrides `nearest_by_raw_distance`, so the check is
-    // tested directly.
-    use crate::traits::{refuse_task_scope, DedupCandidateScope};
-    let err = refuse_task_scope(&DedupCandidateScope::Task).expect_err("task scope refused");
-    assert!(format!("{err:#}").contains("not supported"), "{err:#}");
-    assert!(refuse_task_scope(&DedupCandidateScope::Domain).is_ok());
-    assert!(refuse_task_scope(&DedupCandidateScope::Procedure {
-        trigger: "session-start".into()
-    })
-    .is_ok());
+/// A store that implements only the required methods, so every optional
+/// method answers with its trait default.
+struct DefaultsOnlyStore;
+
+impl crate::traits::AsAny for DefaultsOnlyStore {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::traits::VectorStore for DefaultsOnlyStore {
+    async fn init(&self, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    async fn active_generation_snapshot(&self, _: &str) -> Result<Vec<(String, u64, u64)>> {
+        unreachable!()
+    }
+    async fn upsert(
+        &self,
+        _: &str,
+        _: &str,
+        _: Vec<f32>,
+        _: MemoryPayload,
+    ) -> Result<crate::traits::UpsertReport> {
+        unreachable!()
+    }
+    async fn search(
+        &self,
+        _: &str,
+        _: Vec<f32>,
+        _: usize,
+        _: bool,
+        _: bool,
+    ) -> Result<Vec<crate::traits::SearchResult>> {
+        unreachable!()
+    }
+    async fn delete(&self, _: &str, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    async fn clear_ingested(&self, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    async fn relink_edges(&self, _: &str, _: &str) -> Result<usize> {
+        unreachable!()
+    }
+    async fn list(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<Vec<crate::traits::SearchResult>> {
+        unreachable!()
+    }
+    async fn get(&self, _: &str, _: &str) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+        unreachable!()
+    }
+    async fn relocate(&self, _: &str, _: &str, _: &str) -> Result<crate::traits::RelocateOutcome> {
+        unreachable!()
+    }
+    async fn list_namespaces(&self) -> Result<Vec<String>> {
+        unreachable!()
+    }
+    async fn export_graph(
+        &self,
+        _: bool,
+        _: bool,
+        _: &std::collections::HashMap<String, std::path::PathBuf>,
+        _: Option<&crate::source_context::ScopedAnchorOverride>,
+    ) -> Result<Value> {
+        unreachable!()
+    }
+    async fn increment_access_count(&self, _: &str, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    async fn export_database(&self, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    async fn checkpoint(&self) -> Result<()> {
+        unreachable!()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[tokio::test]
+async fn trait_defaults_refuse_only_the_task_scope() {
+    use crate::traits::{DedupCandidateScope, RawDistanceQuery, VectorStore};
+    let store = DefaultsOnlyStore;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    let unsupported = |err: anyhow::Error| format!("{err:#}").contains("not supported");
+    assert!(unsupported(
+        store
+            .nearest_by_raw_distance("probe", v.clone(), task_scope_query(5))
+            .await
+            .expect_err("legacy default refuses Task")
+    ));
+    assert!(unsupported(
+        store
+            .nearest_page_by_raw_distance("probe", v.clone(), task_scope_query(5))
+            .await
+            .expect_err("page default refuses Task")
+    ));
+    assert!(unsupported(
+        store
+            .find_active_exact_content("probe", "x", DedupCandidateScope::Task)
+            .await
+            .expect_err("exact-content default refuses Task")
+    ));
+    assert!(unsupported(
+        store
+            .task_row_still_eligible("probe", "t")
+            .await
+            .expect_err("re-read default refuses")
+    ));
+    let domain = RawDistanceQuery {
+        limit: 5,
+        scope: DedupCandidateScope::Domain,
+    };
+    assert!(store
+        .nearest_by_raw_distance("probe", v.clone(), domain.clone())
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(
+        !store
+            .nearest_page_by_raw_distance("probe", v, domain)
+            .await
+            .unwrap()
+            .exhausted
+    );
+    assert!(store
+        .find_active_exact_content("probe", "x", DedupCandidateScope::Domain)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
