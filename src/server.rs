@@ -4296,6 +4296,9 @@ pub async fn start_mcp_proxy(
         // Captures why a StartingElsewhere wait was cut short before budget:
         // Some(false) = lock probe saw it free; None = no db path to probe.
         let mut starting_elsewhere_lock_at_break: Option<Option<bool>> = None;
+        // Last in-loop lock observation for StartingElsewhere (normal budget
+        // expiry uses this instead of a post-loop re-probe).
+        let mut starting_elsewhere_last_lock: Option<Option<bool>> = None;
         let response = loop {
             let attempt = forward_mcp_request(&client, &mcp_url, &request).await;
 
@@ -4321,6 +4324,7 @@ pub async fn start_mcp_proxy(
             // Without a db path we cannot prove the lock is still held, so do
             // not wait the full budget on an unprovable claim.
             let lock_held = db_path.as_deref().map(crate::daemon_holds_lock);
+            starting_elsewhere_last_lock = Some(lock_held);
             if let Some(observed) = starting_elsewhere_early_stop(
                 origin,
                 daemon_has_answered,
@@ -4380,10 +4384,12 @@ pub async fn start_mcp_proxy(
                             addr.addr()
                         ),
                         DaemonOrigin::StartingElsewhere => {
-                            // Reuse the lock observation captured at break when the
-                            // wait was cut short (holder gone / unprobeable), so the
-                            // diagnostic cannot race a later lock flip.
+                            // Prefer the lock observation from the early-stop break; else use
+                            // the last in-loop observation (budget expiry). Re-probe only if the
+                            // loop made no observation at all (zero iterations), so the diagnostic
+                            // does not race a later lock flip after we already observed it.
                             let lock_state = starting_elsewhere_lock_at_break
+                                .or(starting_elsewhere_last_lock)
                                 .unwrap_or_else(|| db_path.as_deref().map(crate::daemon_holds_lock));
                             starting_elsewhere_unanswered_cause(lock_state, &addr.addr())
                         }

@@ -20794,6 +20794,20 @@ describe('session start, end and compaction reports', () => {
     )
   })
 
+  it('session start handoffs collapse unicode line separators', () => {
+    const text = renderHandoffs([
+      {
+        task_id: 't\u2028id',
+        title: 'Ti\u2029tle',
+        note: 'a\u0085b\u2028c'
+      }
+    ])
+    assert.equal(
+      text,
+      '[NeuroStrata Handoffs] where earlier work stopped:\n- t id (Ti tle): a b c'
+    )
+  })
+
   it('reads the last assistant message of a transcript', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ns-transcript-'))
     try {

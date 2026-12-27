@@ -2681,11 +2681,12 @@ export interface SessionEventResult {
 
 function escapeHandoffText(value: string): string {
   // Handoffs are rendered as one line each inside a system block (not a
-  // parsed [NeuroStrata ...] frame field). Newlines/CR are the injection
-  // vector (forged lines/markers), so collapse them. %, [, ] are intentionally
-  // NOT J-9-escaped here: this block is prefix-matched as a whole and
-  // percent-encoding would corrupt legitimate note content (e.g. [event_id]).
-  return value.replace(/[\r\n]+/g, ' ').trim()
+  // parsed [NeuroStrata ...] frame field). Line breaks/separators are the
+  // injection vector (forged lines/markers), so collapse them. %, [, ] are
+  // intentionally NOT J-9-escaped here: this block is prefix-matched as a
+  // whole and percent-encoding would corrupt legitimate note content (e.g.
+  // [event_id]). J-9 frame escaping remains separate (wsEscapeFrameToken).
+  return value.replace(/[\r\n\u2028\u2029\u0085]+/g, ' ').trim()
 }
 
 /**
@@ -2776,7 +2777,13 @@ function queueOpenCodeReport(send: () => Promise<void>): Promise<unknown> {
  *  the report so it injects the refreshed handoff, not the stale one. */
 const compactionReports = new Map<
   string,
-  { report: Promise<unknown>; wait?: Promise<void>; settled?: boolean }
+  {
+    report: Promise<unknown>
+    wait?: Promise<void>
+    settled?: boolean
+    tombstone?: boolean
+    hookSeen?: boolean
+  }
 >()
 
 /** Compactions whose outcome the stream has not told yet, by session id,
@@ -2786,31 +2793,52 @@ const expectedCompactions = new Map<
   (report?: Promise<unknown>) => void
 >()
 
-function holdContextFor(sessionId: string, report: Promise<unknown>): void {
-  // Keep entry until replaced/cleared; mark settled so hasPending is false
-  // after completion but a late hook can consume the tombstone (no orphan).
-  const entry = { report, settled: false as boolean }
+function holdContextFor(
+  sessionId: string,
+  report: Promise<unknown>,
+  tombstoneOnSettle: boolean
+): void {
+  // Event-first: leave settled tombstone so a late hook consumes it.
+  // Hook-first: delete on settle so next compaction hook creates a fresh hold.
+  const entry = {
+    report,
+    settled: false as boolean,
+    tombstone: tombstoneOnSettle,
+    hookSeen: false as boolean
+  }
   compactionReports.set(sessionId, entry)
   const done = () => {
     const cur = compactionReports.get(sessionId)
-    if (cur === entry) cur.settled = true
+    if (cur !== entry) return
+    if (tombstoneOnSettle && !cur.hookSeen) cur.settled = true
+    else compactionReports.delete(sessionId)
   }
   report.then(done, done)
 }
 
 function expectCompactionEvent(sessionId: string): void {
   const cur = compactionReports.get(sessionId)
-  // Real report already tracked (event arrived before hook): keep pending one;
-  // consume settled tombstone so the late hook doesn't create an orphan wait.
+  // Event arrived before hook: keep pending report; consume tombstone/mark seen.
   if (cur && !expectedCompactions.has(sessionId)) {
-    if (cur.settled) compactionReports.delete(sessionId)
+    if (cur.settled) {
+      compactionReports.delete(sessionId)
+    } else {
+      // Hook arrived while event-first report still pending: consume it so it
+      // deletes on settle (no stale tombstone for next compaction).
+      cur.hookSeen = true
+    }
     return
   }
+  // Hook-first (new compaction or replacing an unresolved expected hold).
   settleExpectedCompaction(sessionId)
-  holdContextFor(
-    sessionId,
-    new Promise((resolve) => expectedCompactions.set(sessionId, resolve))
-  )
+  let resolve!: (report?: Promise<unknown>) => void
+  const gate = new Promise<Promise<unknown> | undefined>((r) => {
+    resolve = r
+  })
+  expectedCompactions.set(sessionId, (r) => resolve(r))
+  // Await gate (event arrival) then the real report; no tombstone on settle.
+  const report = gate.then((r) => r ?? Promise.resolve())
+  holdContextFor(sessionId, report, false)
 }
 
 function settleExpectedCompaction(
@@ -2828,10 +2856,10 @@ function trackCompactionReport(
   sessionId: string,
   report: Promise<unknown>
 ): void {
-  // Hook came first: settle its deferred (await unwraps to `report`).
-  // Event came first: hold on the real report.
+  // Hook-first: resolve deferred (held report chains to it). No tombstone.
+  // Event-first: hold real report with tombstone so late hook can consume.
   if (!settleExpectedCompaction(sessionId, report))
-    holdContextFor(sessionId, report)
+    holdContextFor(sessionId, report, true)
 }
 
 async function awaitCompactionReport(sessionId: string): Promise<void> {
@@ -2870,15 +2898,16 @@ function hasPendingCompactionReport(sessionId: string | undefined): boolean {
 }
 
 /** Keeps the handoffs a delivered start or compaction named until its
- *  session is shown them. A successful compact clears any older handoff
- *  first so an empty reply does not leave stale handoffs behind. */
+ *  session is shown them. A compact clears any older handoff first (the
+ *  pre-compaction note never outlives compaction); a successful reply may
+ *  store fresh handoffs, a rejected/failed reply leaves none. */
 function rememberStartHandoffs(
   body: SessionEventBody,
   result: SessionEventResult
 ): void {
   if (body.kind === 'compact') {
-    if (!result.ok) return
     startHandoffsToShow.delete(body.session_id)
+    if (!result.ok) return
     const text = renderHandoffs(result.handoffs)
     if (text) startHandoffsToShow.set(body.session_id, text)
     return

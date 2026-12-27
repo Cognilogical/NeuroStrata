@@ -744,6 +744,7 @@ pub(crate) fn is_automatic_note(entry: &Value, note: &str) -> bool {
 
 /// The latest note a person or agent wrote on a task's history: where a
 /// Breath or handoff note lands. The daemon's own notes are skipped.
+#[allow(dead_code)]
 pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
     payload
         .metadata
@@ -764,29 +765,55 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
         })
 }
 
-/// The latest note that should seed a session handoff. Prefer the most recent
-/// lifecycle handoff (`handoff (...)`) because compact/end/clear writes it as the
-/// session transition record (and compact reply surfaces the same one). Fall back
-/// to the latest agent note when no lifecycle handoff exists. Bare replacement
-/// notes are not handoff-shaped and are skipped.
+/// Compaction lifecycle handoffs are the only automatic handoffs that may
+/// displace a real agent note (they carry the fresh transition record).
+fn is_compaction_handoff_reason(reason: &str) -> bool {
+    // Narrow allowlist: daemon default "compact" and known compaction reasons.
+    // Every other lifecycle handoff reason (end/ended/clear/deleted/logout,
+    // prompt_input_exit, bypass_permissions_disabled, other, harness-specific)
+    // is treated as end-like: never displaces an agent note and is fallback only
+    // when no eligible note exists.
+    reason.eq_ignore_ascii_case("compact")
+        || reason.eq_ignore_ascii_case("manual")
+        || reason.eq_ignore_ascii_case("auto")
+}
+
+/// The latest note that should seed a session handoff. Pick the newest of a
+/// compaction lifecycle handoff (`handoff (...)`, compaction reason) or a real
+/// agent note. Non-compaction lifecycle handoffs are automatic end-like markers
+/// that never displace an agent note; they are kept only as a fallback when no
+/// eligible note exists. Bare replacement notes and other automatic notes are
+/// skipped.
 pub(crate) fn latest_session_handoff_note(payload: &MemoryPayload) -> Option<String> {
     let history = payload
         .metadata
         .get("task")
         .and_then(|t| t.get("history"))
         .and_then(Value::as_array)?;
-    history
-        .iter()
-        .rev()
-        .find_map(|entry| {
-            entry
-                .get("note")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|note| !note.is_empty() && session_events::handoff_parts(note).is_some())
-                .map(str::to_string)
-        })
-        .or_else(|| latest_task_note(payload))
+    let mut end_like_fallback: Option<String> = None;
+    for entry in history.iter().rev() {
+        let Some(note) = entry
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+        else {
+            continue;
+        };
+        if let Some((reason, _, _)) = session_events::handoff_parts(note) {
+            if is_compaction_handoff_reason(reason) {
+                return Some(note.to_string());
+            }
+            if end_like_fallback.is_none() {
+                end_like_fallback = Some(note.to_string());
+            }
+            continue;
+        }
+        if !is_automatic_note(entry, note) {
+            return Some(note.to_string());
+        }
+    }
+    end_like_fallback
 }
 
 /// Pack Golden Rules into a byte budget, whole rules only, in list order.

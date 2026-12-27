@@ -703,9 +703,8 @@ fn latest_session_handoff_note_picks_handoff_but_skips_replacement() {
         Some(handoff)
     );
 
-    // A lifecycle handoff wins over an older agent note (aligns with compact
-    // reply / latest_handoff). The compaction/end handoff is the session
-    // transition record the next session needs.
+    // A compaction lifecycle handoff wins over an older agent note (aligns with
+    // compact reply / latest_handoff) because the compaction is newer.
     let real_before_handoff = task_with_history(json!([
         { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
         { "from": "in_progress", "to": "in_progress", "note": handoff }
@@ -715,15 +714,84 @@ fn latest_session_handoff_note_picks_handoff_but_skips_replacement() {
         Some(handoff)
     );
 
-    // A newer agent note does not hide the latest lifecycle handoff; file and
-    // compact reply stay consistent. The agent note remains in history.
+    // A newer agent note wins over an older compaction handoff: take whichever
+    // is newer (except end-like markers never displace an agent note).
     let real_after_handoff = task_with_history(json!([
         { "from": "in_progress", "to": "in_progress", "note": handoff },
         { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" }
     ]));
     assert_eq!(
         latest_session_handoff_note(&real_after_handoff).as_deref(),
-        Some(handoff)
+        Some("Next: run the parser tests")
+    );
+
+    // A non-compaction lifecycle handoff is a generic marker: the agent's own
+    // note wins so end/clear/deleted/logout/prompt_input_exit/other/unknown
+    // reasons do not hide intentional handoff text. If no agent note exists,
+    // fall back to that end-like handoff.
+    let end_handoff = "handoff (end, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let clear_handoff =
+        "handoff (clear, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let deleted_handoff =
+        "handoff (deleted, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let logout_handoff =
+        "handoff (logout, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let prompt_exit_handoff =
+        "handoff (prompt_input_exit, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let bypass_handoff = "handoff (bypass_permissions_disabled, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let other_handoff =
+        "handoff (other, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    let unknown_handoff = "handoff (some_future_harness_reason, 2026-12-08T10:00:00Z): [untrusted reason] status in_progress.";
+    for end_like in [
+        end_handoff,
+        clear_handoff,
+        deleted_handoff,
+        logout_handoff,
+        prompt_exit_handoff,
+        bypass_handoff,
+        other_handoff,
+        unknown_handoff,
+    ] {
+        let agent_before = task_with_history(json!([
+            { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
+            { "from": "in_progress", "to": "in_progress", "note": end_like }
+        ]));
+        assert_eq!(
+            latest_session_handoff_note(&agent_before).as_deref(),
+            Some("Next: run the parser tests"),
+            "agent note must win over {end_like}"
+        );
+        let no_agent = task_with_history(json!([
+            { "from": "open", "to": "in_progress", "note": "claim" },
+            { "from": "in_progress", "to": "in_progress", "note": end_like }
+        ]));
+        assert_eq!(
+            latest_session_handoff_note(&no_agent).as_deref(),
+            Some(end_like),
+            "end-like handoff is fallback when no agent note: {end_like}"
+        );
+    }
+
+    // Auto/default compaction handoffs still win over an older agent note so the
+    // session file stays aligned with compact reply/latest_handoff.
+    let auto_handoff = "handoff (auto, 2026-12-08T10:00:00Z): status in_progress. Last message: \"auto compacted\".";
+    let agent_before_auto = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
+        { "from": "in_progress", "to": "in_progress", "note": auto_handoff }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&agent_before_auto).as_deref(),
+        Some(auto_handoff)
+    );
+    let compact_default_handoff =
+        "handoff (compact, 2026-12-08T10:00:00Z): status in_progress. Last message: \"compacted\".";
+    let agent_before_compact = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
+        { "from": "in_progress", "to": "in_progress", "note": compact_default_handoff }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&agent_before_compact).as_deref(),
+        Some(compact_default_handoff)
     );
 
     // A later automatic note is skipped in favor of an earlier real note.
