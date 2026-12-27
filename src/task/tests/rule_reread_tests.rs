@@ -227,10 +227,10 @@ fn a_failed_reread_still_writes_the_claim() {
     with_store(|base, root| async move {
         put_rule(&base, "global", "g-rule", "global rule", json!({})).await;
         let id = create_task(&base, NS, "claim over a legacy file", 2).await;
-        let sid = "ses-legacy";
+        let (sid, agent) = ("ses-legacy", "agent-legacy");
         handle_task_claim(
             json!({
-                "namespace": NS, "id": id, "assignee": "agent-legacy",
+                "namespace": NS, "id": id, "assignee": agent,
                 "session_id": sid, "worktree": root.path().to_string_lossy()
             }),
             base.clone(),
