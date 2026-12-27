@@ -396,6 +396,49 @@ fn ruling_query_starts_an_overlong_sentence_at_its_marker() {
     assert!(query.starts_with("owner said keep the index"), "{query}");
 }
 
+/// A ruling list keeps every item, also items with their own full stops.
+#[test]
+fn ruling_query_keeps_punctuated_list_items() {
+    let query =
+        ruling_query("Owner ruled:\n- Keep release notes together.\n- Require signed releases.");
+    assert!(query.contains("Require signed releases."), "{query}");
+}
+
+/// Under a header that is not a ruling, only the ruling item is searched.
+#[test]
+fn ruling_query_takes_only_the_ruling_item_under_a_plain_header() {
+    let note =
+        "Done:\n- fixed auth timeout\n- bumped LadybugDB schema\n- owner wants one board file";
+    assert_eq!(ruling_query(note), "- owner wants one board file");
+}
+
+/// A ruling cut short by a line break keeps a continuation that starts in
+/// upper case.
+#[test]
+fn ruling_query_joins_an_upper_case_continuation() {
+    let query = ruling_query("Owner wants\nCI checks required before release.");
+    assert!(
+        query.contains("CI checks required before release."),
+        "{query}"
+    );
+}
+
+/// A blank line ends the ruling, even before a lower-case paragraph.
+#[test]
+fn ruling_query_stops_at_a_blank_line() {
+    let query = ruling_query("Owner said wait\n\nmigration completed successfully");
+    assert!(!query.contains("migration"), "{query}");
+}
+
+/// "etc." before a capital ends the sentence.
+#[test]
+fn ruling_query_ends_at_etc_before_a_capital() {
+    assert_eq!(
+        ruling_query("Owner said drop A, B, etc. Gate 32 green."),
+        "Owner said drop A, B, etc."
+    );
+}
+
 /// A version or an id inside a sentence does not end it.
 #[test]
 fn note_sentences_do_not_split_inside_versions() {

@@ -246,10 +246,12 @@ const RULING_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const RULING_REREAD_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 /// Max note chars used for embed/lexical search input.
 const RULING_NOTE_MAX_CHARS: usize = 2000;
-/// The largest cosine distance between the ruling clause and a stored row
+/// The largest cosine distance between the ruling sentences and a stored row
 /// that still lets the nudge name the row. Without it the nudge always named
 /// three rows, however unrelated (neurostrata-9s2a); naming none is right
-/// when nothing is close.
+/// when nothing is close. Fitted to the default embedding model on real
+/// notes: the nearest row to a status note sat at 0.289 and the farthest
+/// rule a ruling changes at 0.281. Another model may need another limit.
 const RULING_MAX_DISTANCE: f32 = 0.285;
 /// Characters of each named memory shown in the nudge.
 const RULING_RULE_PREVIEW_CHARS: usize = 120;
@@ -338,42 +340,68 @@ fn ruling_query(note: &str) -> String {
     }
 }
 
-/// The note's sentences, trimmed and non-empty. Lines are joined first: a
-/// line that starts in lower case continues the one before unless that one
-/// ended a sentence, and the lines after one ending in `:` join it until a
-/// blank line, so "Owner ruled:" keeps the list under it. A sentence then
-/// ends at `.`, `!`, `?` or `;` followed by whitespace, except after a
-/// common abbreviation, so an id such as `e642c2e0a` or a version such as
-/// `0.24.1` mid-sentence does not split one.
+/// The note's sentences, trimmed and non-empty. A blank line always ends
+/// one. Within a paragraph each line starts a new unit, except that:
+/// - a ruling line ending in `:` keeps the list items under it, whole
+///   (so "Owner ruled:" keeps every item, even with full stops in them);
+/// - a line joins the one before when that one ended without `.`, `!`, `?`,
+///   `;` or `:` and either this line starts in lower case or the one before
+///   is a ruling cut short (under four words after its marker), so a wrapped
+///   ruling keeps what it decided.
+///
+/// Bullets under a header that is not a ruling stay separate. A unit that is
+/// not a kept list is then split at `.`, `!`, `?` or `;` followed by
+/// whitespace, except after an abbreviation that does not end a sentence
+/// there, so a version such as `0.24.1` does not split one.
 fn note_sentences(note: &str) -> Vec<&str> {
-    let mut units: Vec<(usize, usize)> = Vec::new();
-    let mut open_list = false;
+    // (start, end, kept whole)
+    let mut units: Vec<(usize, usize, bool)> = Vec::new();
+    let mut list_open = false;
+    let mut last_line = "";
     let mut offset = 0;
     for line in note.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
         let text = line.trim();
         if text.is_empty() {
-            open_list = false;
+            list_open = false;
+            last_line = "";
             continue;
         }
-        let joins = units.last().is_some_and(|&(s, e)| {
-            let prev = note[s..e].trim_end();
-            open_list
-                || (text.starts_with(|c: char| c.is_lowercase())
-                    && !prev.ends_with(['.', '!', '?', ';']))
-        });
+        let bullet = is_list_item(text);
+        let joins = if list_open {
+            bullet
+        } else {
+            !last_line.is_empty()
+                && !bullet
+                && !last_line.ends_with(['.', '!', '?', ';', ':'])
+                && (text.starts_with(|c: char| c.is_lowercase()) || ruling_cut_short(last_line))
+        };
+        if !joins {
+            list_open = false;
+        }
         match units.last_mut() {
             Some(unit) if joins => unit.1 = offset,
-            _ => units.push((start, offset)),
+            _ => units.push((start, offset, false)),
         }
-        if text.ends_with(':') {
-            open_list = true;
+        if !list_open
+            && text.ends_with(':')
+            && !crate::task::intent::detect_ruling_signals(text).is_empty()
+        {
+            list_open = true;
+            if let Some(unit) = units.last_mut() {
+                unit.2 = true;
+            }
         }
+        last_line = text;
     }
     let mut out = Vec::new();
-    for (start, end) in units {
+    for (start, end, whole) in units {
         let unit = &note[start..end];
+        if whole {
+            out.push(unit.trim());
+            continue;
+        }
         let mut from = 0;
         let mut chars = unit.char_indices().peekable();
         while let Some((i, c)) = chars.next() {
@@ -381,7 +409,7 @@ fn note_sentences(note: &str) -> Vec<&str> {
                 continue;
             }
             let at_break = chars.peek().is_none_or(|(_, next)| next.is_whitespace());
-            if !at_break || (c == '.' && ends_with_abbreviation(&unit[from..i])) {
+            if !at_break || (c == '.' && abbreviation_continues(&unit[from..i], &unit[i + 1..])) {
                 continue;
             }
             let sentence = unit[from..i + c.len_utf8()].trim();
@@ -398,15 +426,42 @@ fn note_sentences(note: &str) -> Vec<&str> {
     out
 }
 
-/// Whether `text` ends with an abbreviation whose full stop does not end a
-/// sentence ("e.g", "i.e", "vs", "etc", "cf").
-fn ends_with_abbreviation(text: &str) -> bool {
-    let word = text
+/// Whether a line is a list item: `-`, `*` or `•`, or a number followed by
+/// `.` or `)`, then a space.
+fn is_list_item(text: &str) -> bool {
+    if text.starts_with("- ") || text.starts_with("* ") || text.starts_with("• ") {
+        return true;
+    }
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && matches!(text.get(digits..digits + 2), Some(". ") | Some(") "))
+}
+
+/// Whether a line holds a ruling marker followed by fewer than four words,
+/// so it reads as cut off by a line break ("Owner wants", "No need to").
+/// The action verb a "no need to" ruling needs may be on the next line, so
+/// the marker is looked for as text, not through the detector.
+fn ruling_cut_short(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    crate::task::intent::ruling_marker_words()
+        .iter()
+        .filter_map(|marker| lower.rfind(marker).map(|at| &lower[at + marker.len()..]))
+        .any(|rest| rest.split_whitespace().count() < 4)
+}
+
+/// Whether the full stop after `before` belongs to an abbreviation and the
+/// sentence goes on: "e.g", "i.e" and "cf" never end one; "etc" and "vs" end
+/// one when the next word starts in upper case.
+fn abbreviation_continues(before: &str, after: &str) -> bool {
+    let word = before
         .rsplit(|c: char| c.is_whitespace() || c == '(')
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    matches!(word.as_str(), "e.g" | "i.e" | "vs" | "etc" | "cf")
+    match word.as_str() {
+        "e.g" | "i.e" | "cf" => true,
+        "etc" | "vs" => !after.trim_start().starts_with(|c: char| c.is_uppercase()),
+        _ => false,
+    }
 }
 
 /// Bounded note for ruling search/embed: keeps the 2000-char cap but ensures a
