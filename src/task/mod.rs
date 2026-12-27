@@ -340,112 +340,120 @@ fn ruling_query(note: &str) -> String {
     }
 }
 
-/// The note's sentences, trimmed and non-empty. A blank line always ends
-/// one. Within a paragraph each line starts a new unit, except that:
-/// - a ruling line ending in `:` keeps the list items under it, whole
-///   (so "Owner ruled:" keeps every item, even with full stops in them);
-/// - a line joins the one before when that one ended without `.`, `!`, `?`,
-///   `;` or `:` and either this line starts in lower case or the one before
-///   is a ruling cut short (under four words after its marker), so a wrapped
-///   ruling keeps what it decided.
-///
-/// Bullets under a header that is not a ruling stay separate. A unit that is
-/// not a kept list is then split at `.`, `!`, `?` or `;` followed by
-/// whitespace, except after an abbreviation that does not end a sentence
-/// there, so a version such as `0.24.1` does not split one.
+/// The note's sentences, trimmed and non-empty, as the ruling search reads
+/// them. Lines are joined into logical lines first: a line continues the
+/// one before when it starts in lower case after a line that did not end a
+/// sentence, or when the line before ends right at a marker that needs an
+/// object ("Owner wants", "No need to"). Each logical line is split at `.`,
+/// `!`, `?` or `;` followed by whitespace, except after an abbreviation that
+/// does not end a sentence there, so a version such as `0.24.1` does not
+/// split one. A sentence that reads as a ruling and ends in `:` takes the
+/// rest of its paragraph, whole, so "Owner ruled:" keeps the list or lines
+/// under it. A blank line always ends a sentence.
 fn note_sentences(note: &str) -> Vec<&str> {
-    // (start, end, kept whole)
-    let mut units: Vec<(usize, usize, bool)> = Vec::new();
-    let mut list_open = false;
-    let mut last_line = "";
+    // Logical lines as byte spans, with the paragraph each belongs to.
+    let mut lines: Vec<(usize, usize, usize)> = Vec::new();
+    let mut paragraph = 0;
+    let mut blank_before = true;
     let mut offset = 0;
     for line in note.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
         let text = line.trim();
         if text.is_empty() {
-            list_open = false;
-            last_line = "";
+            if !blank_before {
+                paragraph += 1;
+            }
+            blank_before = true;
             continue;
         }
-        let bullet = is_list_item(text);
-        let joins = if list_open {
-            bullet
-        } else {
-            !last_line.is_empty()
-                && !bullet
-                && !last_line.ends_with(['.', '!', '?', ';', ':'])
-                && (text.starts_with(|c: char| c.is_lowercase()) || ruling_cut_short(last_line))
-        };
-        if !joins {
-            list_open = false;
+        let joins = !blank_before
+            && lines.last().is_some_and(|&(s, e, _)| {
+                let prev = note[s..e].trim_end();
+                (text.starts_with(|c: char| c.is_lowercase())
+                    && !prev.ends_with(['.', '!', '?', ';', ':']))
+                    || ends_at_open_marker(prev)
+            });
+        match lines.last_mut() {
+            Some(last) if joins => last.1 = offset,
+            _ => lines.push((start, offset, paragraph)),
         }
-        match units.last_mut() {
-            Some(unit) if joins => unit.1 = offset,
-            _ => units.push((start, offset, false)),
-        }
-        if !list_open
-            && text.ends_with(':')
-            && !crate::task::intent::detect_ruling_signals(text).is_empty()
-        {
-            list_open = true;
-            if let Some(unit) = units.last_mut() {
-                unit.2 = true;
-            }
-        }
-        last_line = text;
+        blank_before = false;
     }
     let mut out = Vec::new();
-    for (start, end, whole) in units {
-        let unit = &note[start..end];
-        if whole {
-            out.push(unit.trim());
+    let mut k = 0;
+    while k < lines.len() {
+        let (start, end, para) = lines[k];
+        let sentences = split_sentences(note, start, end);
+        let last = sentences.len().saturating_sub(1);
+        for (n, &(s, e)) in sentences.iter().enumerate() {
+            let text = note[s..e].trim();
+            let takes_rest = n == last
+                && text.ends_with(':')
+                && !crate::task::intent::detect_ruling_signals(text).is_empty();
+            if !takes_rest {
+                out.push(text);
+                continue;
+            }
+            let mut rest_end = e;
+            while k + 1 < lines.len() && lines[k + 1].2 == para {
+                k += 1;
+                rest_end = lines[k].1;
+            }
+            out.push(note[s..rest_end].trim());
+        }
+        k += 1;
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// The sentence spans of `note[start..end]`, split at `.`, `!`, `?` or `;`
+/// followed by whitespace or the end, except after an abbreviation that
+/// does not end a sentence there.
+fn split_sentences(note: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let unit = &note[start..end];
+    let mut out = Vec::new();
+    let mut from = 0;
+    let mut chars = unit.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if !matches!(c, '.' | '!' | '?' | ';') {
             continue;
         }
-        let mut from = 0;
-        let mut chars = unit.char_indices().peekable();
-        while let Some((i, c)) = chars.next() {
-            if !matches!(c, '.' | '!' | '?' | ';') {
-                continue;
-            }
-            let at_break = chars.peek().is_none_or(|(_, next)| next.is_whitespace());
-            if !at_break || (c == '.' && abbreviation_continues(&unit[from..i], &unit[i + 1..])) {
-                continue;
-            }
-            let sentence = unit[from..i + c.len_utf8()].trim();
-            if !sentence.is_empty() {
-                out.push(sentence);
-            }
-            from = i + c.len_utf8();
+        let at_break = chars.peek().is_none_or(|(_, next)| next.is_whitespace());
+        if !at_break || (c == '.' && abbreviation_continues(&unit[from..i], &unit[i + 1..])) {
+            continue;
         }
-        let rest = unit[from..].trim();
-        if !rest.is_empty() {
-            out.push(rest);
+        let to = i + c.len_utf8();
+        if !unit[from..to].trim().is_empty() {
+            out.push((start + from, start + to));
         }
+        from = to;
+    }
+    if !unit[from..].trim().is_empty() {
+        out.push((start + from, end));
     }
     out
 }
 
-/// Whether a line is a list item: `-`, `*` or `•`, or a number followed by
-/// `.` or `)`, then a space.
-fn is_list_item(text: &str) -> bool {
-    if text.starts_with("- ") || text.starts_with("* ") || text.starts_with("• ") {
-        return true;
-    }
-    let digits = text.chars().take_while(char::is_ascii_digit).count();
-    digits > 0 && matches!(text.get(digits..digits + 2), Some(". ") | Some(") "))
-}
-
-/// Whether a line holds a ruling marker followed by fewer than four words,
-/// so it reads as cut off by a line break ("Owner wants", "No need to").
-/// The action verb a "no need to" ruling needs may be on the next line, so
-/// the marker is looked for as text, not through the detector.
-fn ruling_cut_short(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    crate::task::intent::ruling_marker_words()
-        .iter()
-        .filter_map(|marker| lower.rfind(marker).map(|at| &lower[at + marker.len()..]))
-        .any(|rest| rest.split_whitespace().count() < 4)
+/// Whether a line ends right at a ruling marker that needs an object, so
+/// the next line holds what was decided ("Owner wants", "No need to").
+/// Matched as whole words at the end of the line.
+fn ends_at_open_marker(line: &str) -> bool {
+    let lower = line.trim_end().to_lowercase();
+    [
+        "owner wants",
+        "owner said",
+        "owner ruled",
+        "no need to",
+        "skip the",
+    ]
+    .iter()
+    .any(|marker| {
+        lower.strip_suffix(marker).is_some_and(|before| {
+            before.is_empty() || !before.ends_with(|c: char| c.is_alphanumeric())
+        })
+    })
 }
 
 /// Whether the full stop after `before` belongs to an abbreviation and the
@@ -780,12 +788,13 @@ async fn rules_a_ruling_may_change(
         // meaning ranks (no hybrid search), a round whose nameable rows are
         // all beyond the floor ends it.
         // Meaning rank orders rows by straight-line distance, which matches
-        // cosine order only for unit-length vectors; other embedders keep
-        // the plainer rule.
-        let nothing_closer = match closest.as_ref().filter(|_| unit_query) {
-            Some(id) => !distances.get(id).is_some_and(|&x| x <= RULING_MAX_DISTANCE),
-            None => nameable_in_round > 0 && eligible_in_round == 0,
-        };
+        // cosine order only for unit-length vectors (one store holds one
+        // model, so rows share the query's length). Other embedders get no
+        // early stop.
+        let nothing_closer = unit_query
+            && closest
+                .as_ref()
+                .is_some_and(|id| !distances.get(id).is_some_and(|&x| x <= RULING_MAX_DISTANCE));
         if found.len() >= RULING_RELATED_LIMIT * 4
             || nothing_closer
             || hit_count <= previous_hits

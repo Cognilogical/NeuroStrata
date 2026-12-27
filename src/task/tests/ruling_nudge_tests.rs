@@ -1614,20 +1614,23 @@ async fn ruling_nudge_stops_after_one_round_when_the_closest_row_is_far() {
 }
 
 /// With an embedder that does not return unit-length vectors, meaning rank is
-/// not cosine order, so a far closest row does not stop the search: a close
-/// rule in the wider round is still named.
+/// not cosine order, so the search does not stop early: a close rule in the
+/// wider round is still named.
 #[tokio::test]
 async fn ruling_nudge_keeps_widening_for_a_non_unit_embedder() {
     let inner = store_with_namespace("MyProj").await;
     let mut canned = Vec::new();
-    let ids: Vec<String> = (0..RULING_SEARCH_FETCH)
+    // The first page holds far decisions and one far rule, so neither the
+    // closest-row stop nor "every nameable row is far" may end the search.
+    let ids: Vec<String> = (0..RULING_SEARCH_FETCH - 1)
         .map(|i| format!("far-decision-{i}"))
         .collect();
-    let mut distances: Vec<(&str, f32)> = vec![("close-rule", 0.05)];
+    let mut distances: Vec<(&str, f32)> = vec![("close-rule", 0.05), ("far-rule", 0.6)];
     for (i, id) in ids.iter().enumerate() {
         canned.push(ranked(id, "decision", 1 + i));
         distances.push((id.as_str(), 0.6));
     }
+    canned.push(ranked("far-rule", "rule", 25));
     canned.push(ranked("close-rule", "rule", 30));
     let double = HeldTurnSearchStore::new(inner, false, false)
         .with_canned_search(canned)

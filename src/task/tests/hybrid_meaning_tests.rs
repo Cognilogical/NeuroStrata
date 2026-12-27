@@ -439,6 +439,34 @@ fn ruling_query_ends_at_etc_before_a_capital() {
     );
 }
 
+/// A ruling header followed by plain lines or wrapped items keeps them all,
+/// and a status sentence before the header is left out.
+#[test]
+fn ruling_query_keeps_lines_and_wrapped_items_under_a_ruling_header() {
+    assert_eq!(
+        ruling_query("Owner ruled:\nRequire signed releases."),
+        "Owner ruled:\nRequire signed releases."
+    );
+    let query =
+        ruling_query("Owner ruled:\n- Keep release notes\n  together.\n- Require signed releases.");
+    assert!(query.contains("together."), "{query}");
+    assert!(query.contains("Require signed releases."), "{query}");
+    assert_eq!(
+        ruling_query("Database migration completed. Owner ruled:\n- Require signed releases."),
+        "Owner ruled:\n- Require signed releases."
+    );
+}
+
+/// A short complete ruling does not take in the next status line.
+#[test]
+fn ruling_query_leaves_out_the_line_after_a_complete_short_ruling() {
+    assert_eq!(
+        ruling_query("Owner OK\nRebased on main, CI 4412 failed"),
+        "Owner OK"
+    );
+    assert!(!ends_at_open_marker("Still undecided on"));
+}
+
 /// A version or an id inside a sentence does not end it.
 #[test]
 fn note_sentences_do_not_split_inside_versions() {

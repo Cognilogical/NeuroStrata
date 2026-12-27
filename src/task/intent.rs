@@ -155,12 +155,6 @@ const RULING_MARKERS: &[&str] = &[
 /// ("no need to rerun", not "no need to worry").
 const RULING_MARKERS_NEEDING_ACTION: &[&str] = &["no need to"];
 
-/// The ruling markers as lowercase text, for callers that look for a marker
-/// without the detector's other checks (a line cut short before its verb).
-pub fn ruling_marker_words() -> &'static [&'static str] {
-    RULING_MARKERS
-}
-
 /// Markers that attribute a ruling to an owner, as opposed to markers that
 /// record a decision without saying who made it ("decided", "out of scope",
 /// "won't fix") or only the absence of work ("skip the", "don't bother"). The
