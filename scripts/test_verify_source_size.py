@@ -19,7 +19,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("verify-source-size.py")
 
-CEILING = 3000
+CEILING = 4500
 
 
 class CheckerTestCase(unittest.TestCase):
@@ -145,35 +145,42 @@ class CheckerTestCase(unittest.TestCase):
         self.assertSizeViolation(result)
         self.assertIn("src/listed.rs", self.output(result))
 
-    # -- rule 3: shrink is allowed, the baseline is lowered in the same PR -
+    # -- baseline rows are caps: headroom under a row is allowed ------------
 
-    def test_listed_file_shrink_passes_with_reminder(self):
+    def test_ceiling_is_4500_lines(self):
+        self.write("src/under.rs", 4499)
+        self.track("src/under.rs")
+        self.assertPass(self.check())
+        self.write("src/at.rs", 4500)
+        self.track("src/at.rs")
+        self.assertSizeViolation(self.check())
+
+    def test_listed_file_under_its_limit_passes_quietly(self):
         self.write("src/listed.rs", CEILING - 500)
         self.track("src/listed.rs")
         self.write_baseline([("src/listed.rs", CEILING)])
         result = self.check()
         self.assertPass(result)
-        self.assertIn("src/listed.rs", self.output(result))
-        self.assertIn("lower", self.output(result).lower())
+        self.assertNotIn("lower", self.output(result).lower())
 
-    def test_shrink_without_lowered_baseline_fails_in_ci_mode(self):
+    def test_shrink_without_lowering_the_row_passes_ci_mode(self):
         self.write("src/listed.rs", CEILING)
         self.write_baseline([("src/listed.rs", CEILING)])
         self.commit_all("base")
         self.write("src/listed.rs", CEILING - 500)
-        self.commit_all("shrink, baseline not lowered")
-        result = self.check(mode="ci", base_ref="HEAD~1")
-        self.assertSizeViolation(result)
-        self.assertIn("src/listed.rs", self.output(result))
-
-    def test_shrink_with_lowered_baseline_passes_ci_mode(self):
-        self.write("src/listed.rs", CEILING)
-        self.write_baseline([("src/listed.rs", CEILING)])
-        self.commit_all("base")
-        self.write("src/listed.rs", CEILING - 500)
-        self.write_baseline([("src/listed.rs", CEILING - 500)])
-        self.commit_all("shrink, baseline lowered")
+        self.commit_all("shrink, limit kept")
         self.assertPass(self.check(mode="ci", base_ref="HEAD~1"))
+
+    def test_listed_file_may_grow_up_to_its_limit_but_not_past_it(self):
+        self.write("src/listed.rs", CEILING)
+        self.write_baseline([("src/listed.rs", CEILING + 100)])
+        self.commit_all("base")
+        self.write("src/listed.rs", CEILING + 100)
+        self.commit_all("grow to the limit")
+        self.assertPass(self.check(mode="ci", base_ref="HEAD~1"))
+        self.write("src/listed.rs", CEILING + 101)
+        self.commit_all("grow past the limit")
+        self.assertSizeViolation(self.check(mode="ci", base_ref="HEAD~1"))
 
     # -- rule 4: stale rows -------------------------------------------------
 
@@ -187,7 +194,7 @@ class CheckerTestCase(unittest.TestCase):
         self.assertSizeViolation(result)
         self.assertIn("src/gone.rs", self.output(result))
 
-    # -- rule 6/7: ci mode against the merge-base baseline ------------------
+    # -- rule 6: ci mode against the merge-base baseline ------------------
 
     def test_ci_mode_blocks_baseline_raise(self):
         self.write("src/listed.rs", CEILING)
@@ -305,16 +312,6 @@ class CheckerTestCase(unittest.TestCase):
         self.commit_all("bank a row")
         self.assertSizeViolation(self.check(mode="ci", base_ref="HEAD~1"))
 
-    def test_partly_lowered_row_cannot_keep_headroom(self):
-        self.write("src/big.rs", CEILING + 500)
-        self.track("src/big.rs")
-        self.write_baseline([("src/big.rs", CEILING + 500)])
-        self.commit_all("base")
-        self.write("src/big.rs", CEILING + 100)
-        self.write_baseline([("src/big.rs", CEILING + 499)])
-        self.commit_all("shrink, lower by one")
-        self.assertSizeViolation(self.check(mode="ci", base_ref="HEAD~1"))
-
     def test_non_source_extensions_are_not_measured(self):
         self.write("data/big.json", CEILING + 1000)
         self.write("docs/style.css", CEILING + 1000)
@@ -333,7 +330,7 @@ class CheckerTestCase(unittest.TestCase):
         self.assertNotIn("src/link.rs", out)
 
     def test_final_partial_line_counts(self):
-        # 2999 newline bytes plus one unterminated line is 3000 lines.
+        # 4499 newline bytes plus one unterminated line is 4500 lines.
         self.write("src/partial.rs", CEILING, final_newline=False)
         self.track("src/partial.rs")
         result = self.check()

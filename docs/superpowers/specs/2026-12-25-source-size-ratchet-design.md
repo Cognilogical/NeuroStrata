@@ -4,6 +4,13 @@ Status: draft for review. Implements the CI part of `docs/features-api/productio
 section 1 and section 6; tracking issue #1012 (files outside the store). Red-first plan entry:
 `ns-858-program-plan/plan.md`, section "R. Layout rules and size ratchet".
 
+## Amendment, 2026-12-26: limits are caps, raised by 50%
+
+Rust 2024 formatting lengthens files. A repository maintainer approved raising the ceiling from 3,000 to 4,500
+lines and every baseline row by 50% (rounded down). A row is now a cap: a listed file may sit
+anywhere at or under it. Rules 3 and 7 are retired. Rules 1, 2, 4, 5, 6 and 8 are unchanged.
+Sections 1, 7 and 8 below describe the change as first introduced.
+
 ## 1. Problem
 
 The layout document sets 2,000 lines as the aim and 3,000 as the hard ceiling, but CI enforces
@@ -53,11 +60,9 @@ shrink.
 
 For each measured file, with `B` its baseline size (absent means unlisted):
 
-1. `B` absent and file has 3,000 or more lines: **fail** (new oversize file; list it or shrink it).
+1. `B` absent and file has 4,500 or more lines: **fail** (new oversize file; list it or shrink it).
 2. File has more lines than `B`: **fail** (a listed file may not grow).
-3. File has fewer lines than `B`: **pass** — shrink is allowed. The run prints one reminder line
-   per shrunk file: lower the entry to the current size, or remove the row once the file is under
-   3,000 (the layout document, section 6). Lowering happens in the same pull request that shrinks.
+3. Retired. A file with fewer lines than `B` passes with no reminder.
 4. Baseline row whose path no longer exists as a tracked source file: **fail** (stale row; remove it).
 5. Baseline rows, comments and sort order are validated on every run; see section 5.
 
@@ -65,8 +70,7 @@ For each measured file, with `B` its baseline size (absent means unlisted):
 
 6. A row whose recorded size is higher than at the merge base: **fail**. A pull request cannot
    raise the baseline for a file it grows, and cannot pad a row to buy future headroom.
-7. A listed file smaller than its row: **fail**. The row is lowered, or removed once the file is under 3,000,
-   in the same pull request, so a shrink leaves no headroom behind.
+7. Retired. A listed file may be smaller than its row.
 8. A row that is not in the merge-base baseline: **fail**, unless it takes over a removed row of at least
    the same size, and equals its file's current size. A "removed row" counts only when its path is no
    longer a measured source file (a rename or deletion); a row removed only because the file shrank
@@ -78,7 +82,7 @@ What the check cannot enforce: rule 6 fails every raised row, including the layo
 sanctioned exception — "a fix that cannot reasonably live elsewhere", declared in the pull request.
 That exception is judged by reviewers, not by this check; such a pull request fails CI by design
 and lands only with maintainer approval. Without `--base-ref` (no `ci` mode), a raised row is
-invisible and rules 6–7 do not apply; CI always uses `ci` mode.
+invisible and rule 6 does not apply; CI always uses `ci` mode.
 
 Renames: a rename of an oversize file looks like a stale row (old path) plus a new oversize file
 (new path) and fails until the baseline is updated — old row removed, new row added with the
