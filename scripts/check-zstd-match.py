@@ -62,7 +62,11 @@ def lbug_zstd(lbug_dir: pathlib.Path) -> tuple[str | None, str | None]:
 
 PACKAGE_VERSION = re.compile(r'^\[package\][^\[]*?^version\s*=\s*"([^"]+)"', re.M | re.S)
 # An assignment, not a mention: `KEY:` in YAML or `KEY =` in TOML.
-RUN_ID = re.compile(r"""(?:^|[\s{,])['"]?LBUG_PRECOMPILED_RUN_ID['"]?\s*[:=]""")
+# Variables that make lbug link an archive other than the release LBUG_VERSION
+# names. A source build (LBUG_BUILD_FROM_SOURCE) compiles the zstd this check
+# reads, so it is allowed.
+OTHER_ARCHIVE = ("LBUG_PRECOMPILED_RUN_ID", "LBUG_LIBRARY_DIR")
+RUN_ID = re.compile(r"""(?:^|[\s{,])['"]?(""" + "|".join(OTHER_ARCHIVE) + r""")['"]?\s*[:=]""")
 
 
 def crate_version(crate_dir: pathlib.Path) -> str | None:
@@ -79,8 +83,9 @@ def cargo_config_pin(root: pathlib.Path) -> tuple[str | None, str | None]:
     if not config.is_file():
         return None, f"{config} is missing"
     env = tomllib.loads(config.read_text(encoding="utf-8")).get("env", {})
-    if "LBUG_PRECOMPILED_RUN_ID" in env:
-        return None, ".cargo/config.toml sets LBUG_PRECOMPILED_RUN_ID, which links another engine archive"
+    for name in OTHER_ARCHIVE:
+        if name in env:
+            return None, f".cargo/config.toml sets {name}, which links another engine archive"
     entry = env.get("LBUG_VERSION")
     if not isinstance(entry, dict) or not entry.get("force") or not isinstance(entry.get("value"), str):
         return None, (
@@ -94,10 +99,9 @@ def run_id_workflows(root: pathlib.Path) -> list[str]:
     hits = []
     for wf in sorted((root / ".github" / "workflows").glob("*.y*ml")):
         for line in wf.read_text(encoding="utf-8").splitlines():
-            code = line.split("#", 1)[0]
-            if RUN_ID.search(code):
-                hits.append(wf.name)
-                break
+            m = RUN_ID.search(line.split("#", 1)[0])
+            if m:
+                hits.append(f"{m.group(1)} in {wf.name}")
     return hits
 
 
@@ -176,7 +180,7 @@ def main() -> int:
         return 1
     run_ids = run_id_workflows(args.root)
     if run_ids:
-        print(f"FAIL: LBUG_PRECOMPILED_RUN_ID links another engine archive; set in {', '.join(run_ids)}")
+        print(f"FAIL: these link another engine archive than LBUG_VERSION names: {', '.join(run_ids)}")
         return 1
     print(f"zstd-match: OK (lbug {lbug_version}, engine pinned in .cargo/config.toml; zstd {bundled} on both sides)")
     return 0

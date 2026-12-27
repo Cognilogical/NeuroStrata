@@ -152,6 +152,14 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("config.toml sets LBUG_PRECOMPILED_RUN_ID", r.stdout)
 
+    def test_a_library_dir_in_a_workflow_fails(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.write(self.repo / ".github/workflows/ci.yml", "env:\n  LBUG_LIBRARY_DIR: /opt/lbug\n")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("LBUG_LIBRARY_DIR in ci.yml", r.stdout)
+
     def test_a_run_id_named_in_a_comment_passes(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)

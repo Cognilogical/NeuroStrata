@@ -488,7 +488,9 @@ and the check below keep the two equal.
 
 CI runs `scripts/check-zstd-match.py`, which fails when lbug's zstd and
 `zstd-sys`'s differ, when the config pin names another lbug than `Cargo.lock`,
-or when a workflow sets `LBUG_PRECOMPILED_RUN_ID`. When a lbug or zstd bump trips
+or when the config or a workflow sets `LBUG_PRECOMPILED_RUN_ID` or
+`LBUG_LIBRARY_DIR`, which link another archive. A source build
+(`LBUG_BUILD_FROM_SOURCE`) compiles the same bundled zstd, so it is allowed. When a lbug or zstd bump trips
 it, pick the `zstd-sys` release `<v>+zstd.<lbug's zstd>`, a `zstd-safe` whose
 `zstd-sys` requirement allows it, and a `zstd` whose `zstd-safe` requirement
 allows that, then pin all three from the top: `cargo update -p zstd --precise
