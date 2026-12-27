@@ -212,6 +212,15 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.assertEqual(run("rust-backend"), 1)
         self.assertEqual(run("pkg-config,vendored"), 0, "vendored wins over pkg-config")
 
+    def test_a_name_inside_an_escaped_newline_counts(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.write(
+            self.repo / ".github/workflows/w.yml",
+            "      - run: printf 'OTHER=1\\nZSTD_SYS_USE_PKG_CONFIG=1\\n' >> \"$GITHUB_ENV\"\n",
+        )
+        self.assertEqual(self.run_check().returncode, 1)
+
     def test_a_lowercase_or_duplicate_config_key_fails(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)

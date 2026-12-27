@@ -63,7 +63,6 @@ def lbug_zstd(lbug_dir: pathlib.Path) -> tuple[str | None, str | None]:
 
 
 PACKAGE_VERSION = re.compile(r'^\[package\][^\[]*?^version\s*=\s*"([^"]+)"', re.M | re.S)
-# An assignment, not a mention: `KEY:` in YAML or `KEY =` in TOML.
 # lbug variables that make it link an archive or build a source tree other than
 # the release LBUG_VERSION names. A plain source build (LBUG_BUILD_FROM_SOURCE)
 # compiles the crate's own lbug-src, whose zstd this check reads, so it is allowed.
@@ -74,15 +73,15 @@ OTHER_ARCHIVE = (
     "LBUG_GITHUB_REPOSITORY",
 )
 # .cargo/config.toml is the one place these are set, so the workflows and build
-# scripts may not name them at all, comments included: no quoting or comment
-# syntax can then hide one. A mention, not an
-# assignment form, is what counts: env names are case-insensitive on Windows
-# and Cargo, YAML, shell and PowerShell each have several ways to set one.
+# scripts may not name them at all, in any case, comments included: env names
+# are case-insensitive on Windows, and YAML, shell, PowerShell and Cargo each
+# have several ways to set one, so no syntax is parsed.
 # ZSTD_SYS_USE_PKG_CONFIG makes zstd-sys link a system zstd instead of the
 # vendored one this check reads.
 OTHER_ZSTD = ("ZSTD_SYS_USE_PKG_CONFIG",)
 MENTION = re.compile(
-    r"\b(" + "|".join(("LBUG_VERSION",) + OTHER_ARCHIVE + OTHER_ZSTD) + r")\b", re.IGNORECASE
+    # No word boundaries: `\nZSTD_SYS_USE_PKG_CONFIG=1` in a printf string must count.
+    "(" + "|".join(("LBUG_VERSION",) + OTHER_ARCHIVE + OTHER_ZSTD) + ")", re.IGNORECASE
 )
 # zstd-sys features that skip the vendored zstd.
 NON_VENDORED_FEATURES = {"pkg-config", "rust-backend"}
@@ -109,7 +108,8 @@ def cargo_config_pin(root: pathlib.Path) -> tuple[str | None, str | None]:
         keys.setdefault(k.upper(), []).append(k)
     for name in OTHER_ARCHIVE + OTHER_ZSTD:
         if name in keys:
-            return None, f".cargo/config.toml sets {keys[name][0]}, which links another engine archive"
+            what = "another engine archive" if name in OTHER_ARCHIVE else "a system zstd"
+            return None, f".cargo/config.toml sets {keys[name][0]}, which links {what}"
     if keys.get("LBUG_VERSION", ["LBUG_VERSION"]) != ["LBUG_VERSION"]:
         return None, ".cargo/config.toml must set LBUG_VERSION once, under that exact name"
     entry = env.get("LBUG_VERSION")
@@ -145,7 +145,10 @@ def zstd_sys_zstd(zstd_sys_dir: pathlib.Path) -> str | None:
 
 def from_metadata(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, set[str]]:
     out = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--locked"],
+        # Resolved for Windows, the platform where the two zstd copies meet, so
+        # a target-specific feature there is the one that counts.
+        ["cargo", "metadata", "--format-version", "1", "--locked",
+         "--filter-platform", "x86_64-pc-windows-msvc"],
         cwd=root,
         check=True,
         capture_output=True,
