@@ -276,6 +276,57 @@ pub(super) fn recheck_rows<const N: usize>(
     Ok(kept)
 }
 
+/// Direct matches in scan order, deduplicated by logical id across ingest
+/// generations (the highest generation wins), with the rows of the asked
+/// domains among them and how many normative rows they hold.
+#[derive(Default)]
+struct PrimaryPool {
+    all: Vec<SearchResult>,
+    filtered: Vec<SearchResult>,
+    /// bare id -> (generation, index in `all`).
+    best_by_bare: HashMap<String, (u64, usize)>,
+    normative: usize,
+}
+
+impl PrimaryPool {
+    fn push(&mut self, sr: SearchResult, domain_match: bool, normative: bool) {
+        let Some(bare) = bare_id_of(&sr.id) else {
+            // Unscoped rows are never deduplicated.
+            self.add(sr, domain_match, normative);
+            return;
+        };
+        let gen = split_scoped_id(&sr.id).map(|(_, g, _)| g).unwrap_or(0);
+        match self.best_by_bare.get(&bare) {
+            Some(&(existing_gen, idx)) if gen > existing_gen => {
+                // Supersede the lower-generation entry in place.
+                self.all[idx] = sr.clone();
+                if domain_match {
+                    let same =
+                        |r: &SearchResult| bare_id_of(&r.id).as_deref() == Some(bare.as_str());
+                    match self.filtered.iter().position(same) {
+                        Some(pos) => self.filtered[pos] = sr,
+                        None => self.filtered.push(sr),
+                    }
+                }
+                self.best_by_bare.insert(bare, (gen, idx));
+            }
+            Some(_) => {}
+            None => {
+                self.best_by_bare.insert(bare, (gen, self.all.len()));
+                self.add(sr, domain_match, normative);
+            }
+        }
+    }
+
+    fn add(&mut self, sr: SearchResult, domain_match: bool, normative: bool) {
+        if domain_match {
+            self.filtered.push(sr.clone());
+        }
+        self.all.push(sr);
+        self.normative += usize::from(normative);
+    }
+}
+
 /// Arguments for [`search_inner`], grouped so the shared routine stays within
 /// the argument-count lint without changing any caller's knobs.
 pub(super) struct SearchInnerRequest<'a> {
@@ -886,16 +937,25 @@ pub(super) async fn search_inner_with_prefilter(
             } else {
                 "ladybug_array_distance_scan"
             };
-            let mut all_primaries = Vec::new();
-            let mut filtered_primaries = Vec::new();
-            let mut normative_count: usize = 0;
+            // `shown` holds the rows the reply keeps. `seeds` holds every row
+            // in scan order, as the page did before rows the reply drops were
+            // left out of it, and only picks the rows that seed graph
+            // expansion: a dropped direct match still leads to its links.
+            let (mut shown, mut seeds) = (PrimaryPool::default(), PrimaryPool::default());
+            let (mut shown_full, mut seeds_full) = (false, false);
+            let pool_full = |pool: &PrimaryPool| {
+                let count = if domain_keys.is_empty() {
+                    pool.all.len()
+                } else {
+                    pool.filtered.len()
+                };
+                count >= primary_keep_cap
+                    && (limit < 3 || pool.normative >= normative_slot_limit(limit))
+            };
             // A row of an asked domain that the reply drops still means the
             // domain filter chose the rows, as it did when such a row held a
             // place in the page.
             let mut domain_row_dropped = false;
-            // Dedup by bare_id across generations: keep the highest generation
-            // for each logical id. Maps bare_id -> (generation, index in all_primaries).
-            let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
 
             // The loop below usually stops well before the last ranked row, so
             // whole rows are read a page at a time, as it reaches them.
@@ -945,10 +1005,13 @@ pub(super) async fn search_inner_with_prefilter(
                 if !active.reaches(&id, &namespace, &payload.memory_type, metadata_val) {
                     continue;
                 }
-                // A row the reply drops takes no place, so the cap below
+                // A row the reply drops takes no place in `shown`, so the cap
                 // counts only rows the reply can show.
-                if !reply_keeps(&payload) {
+                let kept = reply_keeps(&payload);
+                if !kept {
                     domain_row_dropped |= !domain_keys.is_empty() && domain_match;
+                }
+                if (shown_full || !kept) && seeds_full {
                     continue;
                 }
 
@@ -971,7 +1034,7 @@ pub(super) async fn search_inner_with_prefilter(
                     .unwrap_or(0.0);
                 let capped_gain = (gain + source_gain + feedback_gain)
                     .clamp(-FEEDBACK_RANK_GAIN.min(0.5 * distance), 0.5 * distance);
-                let mut boosted_distance = if distance == 0.0 {
+                let base_distance = if distance == 0.0 {
                     0.0
                 } else {
                     distance - capped_gain
@@ -981,9 +1044,10 @@ pub(super) async fn search_inner_with_prefilter(
                 // closeness to the top-ranked primary earns a small distance
                 // bonus, scaled by the model's own weight and a tenth of the
                 // raw distance so the tie-breaker stays a tie-breaker.
-                if let Some(ref model) = kge_model {
-                    if let Some(first_primary_id) = all_primaries.first().map(|p: &SearchResult| p.id.clone()) {
-                        let kge_norm = model.normalized_structural_distance(&first_primary_id, &id);
+                let boosted = |pool: &PrimaryPool| {
+                    let mut boosted_distance = base_distance;
+                    if let (Some(model), Some(first)) = (kge_model.as_ref(), pool.all.first()) {
+                        let kge_norm = model.normalized_structural_distance(&first.id, &id);
                         if kge_norm < 1.0 {
                             let boost = (1.0 - kge_norm)
                                 * model.kge_weight.clamp(0.0, crate::kge::DEFAULT_KGE_WEIGHT)
@@ -992,12 +1056,12 @@ pub(super) async fn search_inner_with_prefilter(
                             boosted_distance -= boost;
                         }
                     }
-                }
-
-                let sr = SearchResult {
+                    boosted_distance
+                };
+                let result = |score: f32| SearchResult {
                     id: id.clone(),
-                    score: boosted_distance,
-                    payload,
+                    score,
+                    payload: payload.clone(),
                     evidence: Some(vec![crate::traits::SearchEvidence {
                         kind: crate::traits::EvidenceKind::DirectMatch,
                         path: vec![],
@@ -1005,76 +1069,34 @@ pub(super) async fn search_inner_with_prefilter(
                         derivation: vec![format!("vector_path={vector_path}")],
                     }]),
                 };
-
-                // Dedup by bare_id across generations: keep the highest
-                // generation for each logical id. Unscoped rows (bare_id_of
-                // returns None) are never deduped.
-                let is_normative_primary =
-                    NORMATIVE_MEMORY_TYPES.contains(&sr.payload.memory_type.as_str())
-                        && boosted_distance <= MAX_NORMATIVE_DISTANCE;
-                if let Some(bare) = bare_id_of(&id) {
-                    let gen = split_scoped_id(&id)
-                        .map(|(_, g, _)| g)
-                        .unwrap_or(0);
-                    match best_by_bare.get(&bare) {
-                        Some(&(existing_gen, idx)) if gen > existing_gen => {
-                            // Supersede the lower-generation entry in place.
-                            all_primaries[idx] = sr.clone();
-                            if domain_match {
-                                if let Some(pos) = filtered_primaries.iter().position(|r: &SearchResult| {
-                                    bare_id_of(&r.id).as_deref() == Some(bare.as_str())
-                                }) {
-                                    filtered_primaries[pos] = sr;
-                                } else {
-                                    filtered_primaries.push(sr);
-                                }
-                            }
-                            best_by_bare.insert(bare, (gen, idx));
-                        }
-                        Some(_) => {
-                            // Existing entry has higher or equal gen; skip.
-                            continue;
-                        }
-                        None => {
-                            let idx = all_primaries.len();
-                            best_by_bare.insert(bare, (gen, idx));
-                            all_primaries.push(sr.clone());
-                            if domain_match {
-                                filtered_primaries.push(sr);
-                            }
-                            if is_normative_primary && (domain_keys.is_empty() || domain_match) {
-                                normative_count += 1;
-                            }
-                        }
-                    }
-                } else {
-                    all_primaries.push(sr.clone());
-                    if domain_match {
-                        filtered_primaries.push(sr);
-                    }
-                    if is_normative_primary && (domain_keys.is_empty() || domain_match) {
-                        normative_count += 1;
-                    }
+                let normative = |score: f32| {
+                    NORMATIVE_MEMORY_TYPES.contains(&payload.memory_type.as_str())
+                        && score <= MAX_NORMATIVE_DISTANCE
+                        && (domain_keys.is_empty() || domain_match)
                 };
-
-                // Stop condition counts filtered_primaries when filter is active,
-                // otherwise counts all_primaries (which is the same as filtered when empty).
+                if !seeds_full {
+                    let score = boosted(&seeds);
+                    seeds.push(result(score), domain_match, normative(score));
+                    seeds_full = pool_full(&seeds);
+                }
                 // Normative rows ranked beyond the limit still need to enter
-                // `all_primaries` / `filtered_primaries` so the slot reservation
-                // below can promote them: only break early once the reserved
-                // normative slots are satisfied or the candidate list is exhausted.
-                let stop_count = if domain_keys.is_empty() {
-                    all_primaries.len()
-                } else {
-                    filtered_primaries.len()
-                };
-                if stop_count >= primary_keep_cap
-                    && (limit < 3 || normative_count >= normative_slot_limit(limit))
-                {
+                // the pool so the slot reservation below can promote them:
+                // only stop once the reserved normative slots are satisfied
+                // or the candidate list is exhausted.
+                if kept && !shown_full {
+                    let score = boosted(&shown);
+                    shown.push(result(score), domain_match, normative(score));
+                    shown_full = pool_full(&shown);
+                }
+                if shown_full && seeds_full {
                     break;
                 }
             }
-
+            let PrimaryPool {
+                all: all_primaries,
+                filtered: filtered_primaries,
+                ..
+            } = shown;
             let domain_filter_skipped = filtered_primaries.is_empty()
                 && !domain_row_dropped
                 && !all_primaries.is_empty();
@@ -1109,6 +1131,33 @@ pub(super) async fn search_inner_with_prefilter(
                 // Filter applied successfully
                 (reserve_normative_slots(filtered_primaries, primary_keep_cap), DomainMatchMode::Domain)
             };
+            // The rows the page held before rows the reply drops were left out
+            // of it. Those the reply drops seed graph expansion only, ranked
+            // where that page ranked them.
+            let seeds_skip_domain = seeds.filtered.is_empty() && !seeds.all.is_empty();
+            let seed_pool = if domain_keys.is_empty() || seeds_skip_domain {
+                seeds.all
+            } else {
+                seeds.filtered
+            };
+            let seed_vec_rank: HashMap<String, usize> = seed_pool
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| (r.id.clone(), idx + 1))
+                .collect();
+            let seed_rank = |id: &str| {
+                let lex = lex_rank_by_id.get(id).map(|(rank, _)| *rank);
+                match (seed_vec_rank.get(id).copied(), lex) {
+                    (Some(v), Some(l)) => v.min(l),
+                    (v, l) => v.or(l).unwrap_or(1),
+                }
+            };
+            let mut seed_only: Vec<(usize, SearchResult)> =
+                reserve_normative_slots(seed_pool, primary_keep_cap)
+                    .into_iter()
+                    .filter(|r| !reply_keeps(&r.payload))
+                    .map(|r| (seed_rank(&r.id), r))
+                    .collect();
 
             // Exact and keyword matches the reply drops take no place either.
             // Rows of a child domain are dropped only when the domain filter
@@ -1119,11 +1168,10 @@ pub(super) async fn search_inner_with_prefilter(
                     .is_none_or(|k| k.keeps(&p.memory_type, &p.metadata, &p.location))
                     && (mode != DomainMatchMode::Domain || !only_child_domain(p))
             };
-            let mut all_primaries_with_exact: Vec<SearchResult> = exact_matches
-                .iter()
-                .filter(|r| reply_shows(&r.payload))
-                .cloned()
-                .collect();
+            let (exact_shown, exact_dropped): (Vec<SearchResult>, Vec<SearchResult>) =
+                exact_matches.iter().cloned().partition(|r| reply_shows(&r.payload));
+            seed_only.extend(exact_dropped.into_iter().map(|r| (seed_rank(&r.id), r)));
+            let mut all_primaries_with_exact = exact_shown;
             for cp in chosen_primaries {
                 if !all_primaries_with_exact.iter().any(|r| r.id == cp.id) {
                     all_primaries_with_exact.push(cp);
@@ -1146,7 +1194,13 @@ pub(super) async fn search_inner_with_prefilter(
                             &lp.payload.memory_type,
                             &lp.payload.metadata,
                         );
-                    if already_present || !reply_shows(&lp.payload) {
+                    if already_present {
+                        continue;
+                    }
+                    if !reply_shows(&lp.payload) {
+                        if !stale {
+                            seed_only.push((seed_rank(&lp.id), lp));
+                        }
                         continue;
                     }
                     if stale {
@@ -1186,8 +1240,12 @@ pub(super) async fn search_inner_with_prefilter(
                     }
                 }
             }
+            let mut seen: HashSet<String> =
+                all_primaries_with_exact.iter().map(|r| r.id.clone()).collect();
+            seed_only.retain(|(_, r)| seen.insert(r.id.clone()));
             Ok((
                 all_primaries_with_exact,
+                seed_only,
                 lost_a_hit,
                 vec_rank_by_id,
                 lex_rank_by_id,
@@ -1204,6 +1262,7 @@ pub(super) async fn search_inner_with_prefilter(
         .with_conn(move |conn| {
             let (
                 all_primaries_with_exact,
+                seed_only,
                 lost_a_hit,
                 vec_rank_by_id,
                 lex_rank_by_id,
@@ -1261,6 +1320,16 @@ pub(super) async fn search_inner_with_prefilter(
                 lost_ids.remove(&row.id);
             }
             let lost_a_row = lost_a_hit || !lost_ids.is_empty();
+            // Seeds the reply drops: rechecked like the page's rows, never
+            // returned, and kept out of the expansion like them.
+            let seed_rank_by_id: HashMap<String, usize> =
+                seed_only.iter().map(|(rank, r)| (r.id.clone(), *rank)).collect();
+            let seed_only = recheck_rows(
+                conn,
+                &namespace,
+                seed_only.into_iter().map(|(_, r)| r).collect(),
+                rejections,
+            )?;
 
             let primary_rank_by_id: std::collections::HashMap<String, usize> =
                 all_primaries_with_exact
@@ -1276,9 +1345,11 @@ pub(super) async fn search_inner_with_prefilter(
                             };
                         (r.id.clone(), best_r)
                     })
+                    .chain(seed_only.iter().map(|r| (r.id.clone(), seed_rank_by_id[&r.id])))
                     .collect();
             let mut sorted_primary_ids: Vec<(usize, String)> = all_primaries_with_exact
                 .iter()
+                .chain(&seed_only)
                 .map(|r| {
                     let rk = primary_rank_by_id.get(&r.id).copied().unwrap_or(999);
                     (rk, r.id.clone())
@@ -1295,8 +1366,11 @@ pub(super) async fn search_inner_with_prefilter(
                 .take(expansion_seed_cap)
                 .map(|(_, id)| id)
                 .collect();
-            let all_primary_id_set: std::collections::HashSet<String> =
-                all_primaries_with_exact.iter().map(|r| r.id.clone()).collect();
+            let all_primary_id_set: std::collections::HashSet<String> = all_primaries_with_exact
+                .iter()
+                .chain(&seed_only)
+                .map(|r| r.id.clone())
+                .collect();
             let mut results = all_primaries_with_exact;
             let mut expansion_meta_by_id: std::collections::HashMap<
                 String,

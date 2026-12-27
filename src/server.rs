@@ -15164,34 +15164,38 @@ async fn handle_search_memory(
     if let Ok(outcome) = outcome_res {
         let mode = outcome.mode;
         let mut results = outcome.results;
-        if reply_filters.asked_domains_only
+        // With `domain_expansion: false`, when the domain filter chose the
+        // rows, only rows of the asked domains themselves stay.
+        let unexpanded: Option<std::collections::HashSet<String>> = (reply_filters
+            .asked_domains_only
             && !slugs.is_empty()
-            && mode == crate::traits::DomainMatchMode::Domain
-        {
-            let unexpanded: std::collections::HashSet<String> = if let Some(ls) =
-                crate::traits::VectorStore::as_any(store.as_ref())
+            && mode == crate::traits::DomainMatchMode::Domain)
+            .then(|| {
+                match crate::traits::VectorStore::as_any(store.as_ref())
                     .downcast_ref::<crate::store::LadybugStore>()
-            {
-                let ont = ls.get_ontology(namespace);
-                slugs
-                    .iter()
-                    .map(|s| ont.canonical_slug(s).unwrap_or_else(|| s.clone()))
-                    .collect()
-            } else {
-                slugs.iter().cloned().collect()
-            };
-            results.retain(|r| {
-                let row_keys = crate::domain::domain_keys(&r.payload.metadata);
-                row_keys.iter().any(|k| unexpanded.contains(k))
+                {
+                    Some(ls) => {
+                        let ont = ls.get_ontology(namespace);
+                        slugs
+                            .iter()
+                            .map(|s| ont.canonical_slug(s).unwrap_or_else(|| s.clone()))
+                            .collect()
+                    }
+                    None => slugs.iter().cloned().collect(),
+                }
             });
-        }
-        results.retain(|r| {
-            reply_filters.keeps(
+        let reply_keeps = |r: &crate::traits::SearchResult| {
+            unexpanded.as_ref().is_none_or(|asked| {
+                crate::domain::domain_keys(&r.payload.metadata)
+                    .iter()
+                    .any(|k| asked.contains(k))
+            }) && reply_filters.keeps(
                 &r.payload.memory_type,
                 &r.payload.metadata,
                 &r.payload.location,
             )
-        });
+        };
+        results.retain(|r| reply_keeps(r));
         // In-house lexical blend: merge the lexical candidate set into the vector
         // result set and re-score with the documented single rule. Vector-only rows
         // substitute worst-case lexical distance 1.0; lexical-only rows
@@ -15233,11 +15237,7 @@ async fn handle_search_memory(
                     }
                     // The same filters as the vector candidates, so the
                     // merged set stays consistent.
-                    if !reply_filters.keeps(
-                        &lex.payload.memory_type,
-                        &lex.payload.metadata,
-                        &lex.payload.location,
-                    ) {
+                    if !reply_keeps(&lex) {
                         continue;
                     }
                     let blended = 0.7 + 0.3 * lex.score;

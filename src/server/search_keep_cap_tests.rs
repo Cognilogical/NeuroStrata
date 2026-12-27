@@ -148,3 +148,105 @@ fn child_domain_rows_take_no_place_when_the_domain_is_not_expanded() {
         }
     });
 }
+
+/// Rule `governing-rule` governs fact `governed-fact`, the closest row by
+/// meaning. 1,100 more facts lie closer than the rule, so the rule is no
+/// direct match. A search for rules drops every fact, yet the fact still
+/// leads to the rule that governs it, which reaches the reply (the fact's id
+/// shows only in the rule's evidence path).
+#[test]
+fn a_dropped_direct_match_still_leads_to_the_rule_that_governs_it() {
+    block_on(async {
+        let ns = "probe";
+        let (store, tilt) = store_and_tilt(ns).await;
+        let mut fact = payload(NO_KEYWORD);
+        fact.memory_type = "fact".to_string();
+        store
+            .upsert(ns, "governed-fact", tilt(0.0), fact.clone())
+            .await
+            .unwrap();
+        lb(&store)
+            .create_rows_for_test(ns, "filler-fact", 1100, &tilt(0.01), &fact)
+            .await
+            .unwrap();
+        let mut rule = payload(NO_KEYWORD);
+        rule.metadata = serde_json::json!({ "governs": ["governed-fact"] });
+        store
+            .upsert(ns, "governing-rule", tilt(0.5), rule)
+            .await
+            .unwrap();
+        for principal in ["admin", "bob"] {
+            for mode in ["hybrid", "vector"] {
+                let args = serde_json::json!({
+                    "namespace": ns,
+                    "query": QUERY,
+                    "mode": mode,
+                    "memory_types": ["rule"],
+                });
+                let reply = search_as(principal, &store, args).await;
+                assert!(
+                    reply.contains("governing-rule"),
+                    "{principal} {mode}: {reply}"
+                );
+                assert!(
+                    !reply.contains("Memory ID: governed-fact"),
+                    "{principal} {mode}: {reply}"
+                );
+                assert!(
+                    !reply.contains("filler-fact"),
+                    "{principal} {mode}: {reply}"
+                );
+            }
+        }
+    });
+}
+
+/// Vector mode, `auth` without child domains: the keyword blend must not
+/// bring back a `tls` rule the vector filter left out.
+#[test]
+fn the_vector_keyword_blend_keeps_child_domain_rows_out() {
+    block_on(async {
+        let ns = "probe";
+        let (store, tilt) = store_and_tilt(ns).await;
+        let entries = vec![
+            serde_json::json!({"slug": "auth", "parent": null, "aliases": [], "concept_iri": null}),
+            serde_json::json!({"slug": "tls", "parent": "auth", "aliases": [], "concept_iri": null}),
+        ];
+        let mut registry = payload("Domain registry");
+        registry.memory_type = "fact".to_string();
+        registry.metadata = crate::registry::registry_metadata_v2(&entries);
+        store
+            .upsert(
+                ns,
+                &crate::registry::registry_row_id(ns),
+                tilt(1.0),
+                registry,
+            )
+            .await
+            .unwrap();
+        let mut auth = payload(NO_KEYWORD);
+        auth.metadata = serde_json::json!({ "domain": "auth" });
+        store
+            .upsert(ns, "auth-rule", tilt(0.01), auth)
+            .await
+            .unwrap();
+        let mut tls = payload(QUERY);
+        tls.metadata = serde_json::json!({ "domain": "tls" });
+        store.upsert(ns, "tls-rule", tilt(0.2), tls).await.unwrap();
+        let args = serde_json::json!({
+            "namespace": ns,
+            "query": QUERY,
+            "mode": "vector",
+            "domain": "auth",
+            "domain_expansion": false,
+        });
+        let bob = search_as("bob", &store, args.clone()).await;
+        assert!(bob.contains("auth-rule"), "{bob}");
+        assert!(!bob.contains("tls-rule"), "{bob}");
+        // With child domains the keyword match is welcome.
+        let mut expanded = args;
+        expanded["domain_expansion"] = serde_json::json!(true);
+        let bob = search_as("bob", &store, expanded).await;
+        assert!(bob.contains("tls-rule"), "{bob}");
+    });
+}
