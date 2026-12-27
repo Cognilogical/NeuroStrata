@@ -2638,9 +2638,10 @@ const startHandoffsToShow = new Map();
  *  the start handoffs instead of polling. */
 const pendingStartReports = new Map();
 function trackPendingStartReport(sessionId, work) {
-    pendingStartReports.set(sessionId, work);
-    void work.finally(() => {
-        if (pendingStartReports.get(sessionId) === work)
+    const safe = work.catch(() => { });
+    pendingStartReports.set(sessionId, safe);
+    void safe.finally(() => {
+        if (pendingStartReports.get(sessionId) === safe)
             pendingStartReports.delete(sessionId);
     });
 }
@@ -2653,7 +2654,7 @@ async function awaitPendingStartReport(sessionId, timeoutMs = 2000) {
     let timer;
     try {
         await Promise.race([
-            pending,
+            pending.catch(() => { }),
             new Promise((resolve) => {
                 timer = setTimeout(resolve, timeoutMs);
             })
@@ -11117,19 +11118,16 @@ export async function watchOpenCodeSessions(stream, folder, sessionDir = folder)
             const client = mcpClient;
             if (!body || !client)
                 continue;
-            sending = sending
-                .then(async () => {
-                const work = (async () => {
-                    const result = await client.sendSessionEvent(body, folder);
-                    // Non-start reports must not clear start handoffs that have not
-                    // yet been shown; once-only display is handled by take/inject.
-                    rememberStartHandoffs(body, result);
-                })();
-                if (body.kind === 'start')
-                    trackPendingStartReport(body.session_id, work);
-                await work;
-            })
-                .catch((err) => {
+            const run = async () => {
+                const result = await client.sendSessionEvent(body, folder);
+                // Non-start reports must not clear start handoffs that have not
+                // yet been shown; once-only display is handled by take/inject.
+                rememberStartHandoffs(body, result);
+            };
+            const work = sending.then(run, run);
+            if (body.kind === 'start')
+                trackPendingStartReport(body.session_id, work);
+            sending = work.catch((err) => {
                 console.error('neurostrata: session event report failed:', err);
             });
         }

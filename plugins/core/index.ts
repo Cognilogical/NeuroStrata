@@ -2707,9 +2707,10 @@ const startHandoffsToShow = new Map<string, string>()
 const pendingStartReports = new Map<string, Promise<void>>()
 
 function trackPendingStartReport(sessionId: string, work: Promise<void>): void {
-  pendingStartReports.set(sessionId, work)
-  void work.finally(() => {
-    if (pendingStartReports.get(sessionId) === work)
+  const safe = work.catch(() => {})
+  pendingStartReports.set(sessionId, safe)
+  void safe.finally(() => {
+    if (pendingStartReports.get(sessionId) === safe)
       pendingStartReports.delete(sessionId)
   })
 }
@@ -2724,7 +2725,7 @@ async function awaitPendingStartReport(
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     await Promise.race([
-      pending,
+      pending.catch(() => {}),
       new Promise<void>((resolve) => {
         timer = setTimeout(resolve, timeoutMs)
       })
@@ -13261,21 +13262,17 @@ export async function watchOpenCodeSessions(
       const body = openCodeSessionReport(event, folder, notOurs, sessionDir)
       const client = mcpClient
       if (!body || !client) continue
-      sending = sending
-        .then(async () => {
-          const work = (async () => {
-            const result = await client.sendSessionEvent(body, folder)
-            // Non-start reports must not clear start handoffs that have not
-            // yet been shown; once-only display is handled by take/inject.
-            rememberStartHandoffs(body, result)
-          })()
-          if (body.kind === 'start')
-            trackPendingStartReport(body.session_id, work)
-          await work
-        })
-        .catch((err) => {
-          console.error('neurostrata: session event report failed:', err)
-        })
+      const run = async () => {
+        const result = await client.sendSessionEvent(body, folder)
+        // Non-start reports must not clear start handoffs that have not
+        // yet been shown; once-only display is handled by take/inject.
+        rememberStartHandoffs(body, result)
+      }
+      const work = sending.then(run, run)
+      if (body.kind === 'start') trackPendingStartReport(body.session_id, work)
+      sending = work.catch((err) => {
+        console.error('neurostrata: session event report failed:', err)
+      })
     }
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.
