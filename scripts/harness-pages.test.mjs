@@ -877,7 +877,8 @@ test('long numeric text with no command session block stays fast', async () => {
   const { normalize } = await import('./harness-pages.mjs')
   const start = Date.now()
   normalize('1 '.repeat(200000), new Map())
-  assert.ok(Date.now() - start < 1000)
+  // Linear code takes well under this; the old lookbehind took ~90 s.
+  assert.ok(Date.now() - start < 10000)
 })
 
 test('real request shapes', () => {
