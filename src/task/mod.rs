@@ -14380,11 +14380,13 @@ fn setup_plugins(
 
 /// Records the wires and triggers this build knows in the registry row's
 /// doctor_state (a locked merge, so a concurrent root or domain write is
-/// kept) and returns the ones recorded before.
+/// kept) and returns the ones recorded before, plus the reply's
+/// `setup_state`: `{"recorded": true}`, or `{"recorded": false, "error"}`
+/// when there is no registry row or it could not be read or written.
 async fn record_setup_doctor_state(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Value) {
     let mut fields = Map::new();
     fields.insert(
         "configured_wires".to_string(),
@@ -14394,9 +14396,18 @@ async fn record_setup_doctor_state(
         "configured_fires_on".to_string(),
         json!(crate::task::wiring::VALID_FIRES_ON),
     );
-    let previous = crate::registry::merge_doctor_state_fields(store, namespace, fields)
-        .await
-        .unwrap_or(Value::Null);
+    let (previous, setup_state) =
+        match crate::registry::merge_doctor_state_fields(store, namespace, fields).await {
+            Ok(Some(previous)) => (previous, json!({ "recorded": true })),
+            Ok(None) => (
+                Value::Null,
+                json!({
+                    "recorded": false,
+                    "error": format!("namespace '{namespace}' has no registry row"),
+                }),
+            ),
+            Err(e) => (Value::Null, json!({ "recorded": false, "error": e })),
+        };
     let strings = |key: &str| -> Vec<String> {
         previous
             .get(key)
@@ -14408,7 +14419,11 @@ async fn record_setup_doctor_state(
             })
             .unwrap_or_default()
     };
-    (strings("configured_wires"), strings("configured_fires_on"))
+    (
+        strings("configured_wires"),
+        strings("configured_fires_on"),
+        setup_state,
+    )
 }
 
 // ── the wiring panel (docs/design-wiring-panel.md) ─────────────────────────
@@ -16357,6 +16372,9 @@ pub async fn handle_task_setup(
             .unwrap_or_default()
             .to_string();
         let mut similar: Vec<Value> = Vec::new();
+        // An empty `similar_existing` must not read as "no overlap" when the
+        // check itself failed, so the suggestion carries the failure.
+        let mut similarity_error: Option<String> = None;
         match emb.embed(&content).await {
             Ok(vec) => {
                 let mut fetch = initial_fetch;
@@ -16376,6 +16394,7 @@ pub async fn handle_task_setup(
                             // A failed wider round keeps the readable rows the
                             // earlier rounds found instead of discarding them.
                             tracing::warn!("rule similarity search failed for '{namespace}': {e}");
+                            similarity_error = Some(format!("the similarity search failed: {e}"));
                             break;
                         }
                     };
@@ -16429,10 +16448,18 @@ pub async fn handle_task_setup(
             }
             Err(e) => {
                 tracing::warn!("rule similarity embed failed for '{namespace}': {e}");
+                similarity_error = Some(format!("the suggestion could not be embedded: {e}"));
             }
         }
         if let Some(obj) = r.as_object_mut() {
             obj.insert("similar_existing".to_string(), json!(similar));
+            obj.insert(
+                "similarity_checked".to_string(),
+                json!(similarity_error.is_none()),
+            );
+            if let Some(error) = similarity_error {
+                obj.insert("similarity_error".to_string(), json!(error));
+            }
         }
         enriched_rules.push(r);
     }
@@ -16501,7 +16528,7 @@ pub async fn handle_task_setup(
         }
     }
 
-    let (prev_wires, prev_fires) = record_setup_doctor_state(&store, &namespace).await;
+    let (prev_wires, prev_fires, setup_state) = record_setup_doctor_state(&store, &namespace).await;
     let (new_auto, new_rem, new_fires) =
         crate::task::wiring::compute_lifecycle_delta(&prev_wires, &prev_fires);
     let lifecycle_delta = json!({
@@ -16530,6 +16557,7 @@ pub async fn handle_task_setup(
         "wiring": wiring_block,
         "verified": verified,
         "lifecycle_delta": lifecycle_delta,
+        "setup_state": setup_state,
         "harness_plugins": harness_plugins,
         "root_marker": root_marker.to_json(&namespace, root),
         "root_hint": root_marker.message(&namespace, root),
@@ -16843,6 +16871,7 @@ mod tests {
     mod restricted_non_rule_tests;
     mod ruling_nudge_tests;
     mod ruling_reader_check_tests;
+    mod setup_reply_failure_tests;
     mod visibility_tests;
     use super::*;
 
@@ -46449,7 +46478,7 @@ mod tests {
             )
             .await;
             let root = std::path::PathBuf::from(format!("/example/new-{i}"));
-            let ((prev_wires, _), _) = tokio::join!(
+            let ((prev_wires, _, _), _) = tokio::join!(
                 record_setup_doctor_state(&store, "example-project"),
                 crate::registry::set_project_root(&store, Some(&emb), "example-project", &root),
             );
@@ -46475,7 +46504,7 @@ mod tests {
                 "round {i}: the doctor state"
             );
             // A second setup sees what the first recorded.
-            let (prev_wires, _) = record_setup_doctor_state(&store, "example-project").await;
+            let (prev_wires, _, _) = record_setup_doctor_state(&store, "example-project").await;
             assert_eq!(prev_wires, wires, "round {i}");
         }
     }
@@ -46766,6 +46795,11 @@ mod tests {
         fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
+        /// Fail every vector search.
+        fail_search: bool,
+        /// Fail an upsert whose payload records setup's doctor state (the
+        /// registry write of `record_setup_doctor_state`).
+        fail_doctor_state_upsert: bool,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
@@ -46793,6 +46827,8 @@ mod tests {
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
                 fail_namespaces: false,
+                fail_search: false,
+                fail_doctor_state_upsert: false,
                 clear_on_namespaces: None,
             }
         }
@@ -46818,6 +46854,13 @@ mod tests {
             vector: Vec<f32>,
             payload: MemoryPayload,
         ) -> anyhow::Result<crate::traits::UpsertReport> {
+            if self.fail_doctor_state_upsert
+                && payload.metadata["doctor_state"]
+                    .get("configured_wires")
+                    .is_some()
+            {
+                anyhow::bail!("injected doctor state write failure");
+            }
             let report = self.inner.upsert(namespace, id, vector, payload).await?;
             if self.arm_list_failure_on_upsert.as_deref() == Some(id) {
                 self.list_armed
@@ -46833,6 +46876,9 @@ mod tests {
             include_tasks: bool,
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            if self.fail_search {
+                anyhow::bail!("injected search failure");
+            }
             self.inner
                 .search(namespace, vector, limit, include_tasks, include_archived)
                 .await

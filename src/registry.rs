@@ -1142,21 +1142,22 @@ pub async fn write_doctor_state(
 
 /// Merge `fields` into the row's `doctor_state` object (other doctor_state
 /// keys and other row fields kept), under the row lock with a fresh read.
-/// Returns the doctor_state as it was before, or `None` when there is no row
-/// (left missing) or it could not be read.
+/// Returns the doctor_state as it was before, `Ok(None)` when there is no row
+/// (left missing), or `Err` naming a failed read or write, so a caller can
+/// report that the state was not recorded.
 pub async fn merge_doctor_state_fields(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     fields: serde_json::Map<String, Value>,
-) -> Option<Value> {
+) -> Result<Option<Value>, String> {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
     let (registry_id, vector, mut payload) =
         match find_stored_registry_row(store.as_ref(), namespace).await {
             Ok(Some(found)) => found,
-            Ok(None) => return None,
+            Ok(None) => return Ok(None),
             Err(e) => {
                 tracing::warn!("registry row read failed for '{namespace}': {e}");
-                return None;
+                return Err(format!("the registry row could not be read: {e}"));
             }
         };
     let previous = payload
@@ -1174,8 +1175,9 @@ pub async fn merge_doctor_state_fields(
     }
     if let Err(e) = store.upsert(namespace, &registry_id, vector, payload).await {
         tracing::warn!("failed to persist doctor_state into {namespace}::{registry_id}: {e}");
+        return Err(format!("the registry row could not be written: {e}"));
     }
-    Some(previous)
+    Ok(Some(previous))
 }
 
 /// The `project_root` cached on the namespace's active registry row by
@@ -3590,7 +3592,7 @@ pub(crate) mod tests {
             serde_json::Map::from_iter([("x".to_string(), serde_json::json!(1))]),
         )
         .await;
-        assert_eq!(prev, Some(serde_json::json!({"ok":true})));
+        assert_eq!(prev, Ok(Some(serde_json::json!({"ok":true}))));
         let (_v, landed) = store.get(ns, &cid).await.unwrap().unwrap();
         assert_eq!(
             landed.metadata.get("doctor_state"),

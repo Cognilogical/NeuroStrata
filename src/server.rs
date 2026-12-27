@@ -913,7 +913,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_setup",
-                        "description": "Existing project setup: reads the repo (git remote, languages, CI, .beads, hooks, AGENTS.md) and returns suggested rules, migration tasks, conflicts, and instructions. Writes nothing itself -- execute the returned instructions.",
+                        "description": "Existing project setup: reads the repo (git remote, languages, CI, .beads, hooks, AGENTS.md) and returns suggested rules, migration tasks, conflicts, and instructions. It writes: (1) the root marker .NeuroStrata/config.json and the namespace's cached root, skipped when a marker for this namespace already covers the folder, another namespace's marker owns it, the cached root is a subfolder, the write would move the root, or the folder is refused (`root_marker` names the outcome, `root_hint` explains a skip); (2) plugin bundles for the detected harnesses under .NeuroStrata/plugins/<harness>/ and their harness config, skipped when another namespace owns the folder (`harness_plugins`); (3) setup state on the namespace's registry row (`setup_state.recorded` is false with an `error` when not recorded); (4) setup tasks for a legacy pre-push hook, a beads migration, or a non-git project's gate point (`tasks_created`). Suggested rules are not stored: execute the returned instructions to add them. A suggestion with `similarity_checked: false` was not compared with existing rows (`similarity_error` says why).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
