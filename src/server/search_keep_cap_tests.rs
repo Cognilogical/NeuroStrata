@@ -201,11 +201,12 @@ fn a_dropped_direct_match_still_leads_to_the_rule_that_governs_it() {
     });
 }
 
-/// Hybrid search for rules, limit 10, so 10 rows seed graph expansion. Nine
-/// facts, then `governed-fact`, lie closer than five rules; 1,100 more facts
-/// keep `governing-rule` (which governs `governed-fact`) off the page. The
-/// rules the reply keeps rank where the page ranked them (11 to 15), not 1 to
-/// 5, so the ten closest facts are the seeds and the governing rule is found.
+/// Hybrid search for rules: the handler asks the store for 100 rows, so 100
+/// rows seed graph expansion. 99 facts, then `governed-fact`, lie closer than
+/// four rules; 1,100 more facts keep `governing-rule` (which governs
+/// `governed-fact`) off the page. The rules the reply keeps rank where the
+/// page ranked them (101 to 104), not 1 to 4, so the 100 closest facts are
+/// the seeds and the governing rule is found.
 #[test]
 fn kept_rows_rank_with_dropped_seeds_on_one_scale() {
     block_on(async {
@@ -219,11 +220,11 @@ fn kept_rows_rank_with_dropped_seeds_on_one_scale() {
             .await
             .unwrap();
         lb(&store)
-            .create_rows_for_test(ns, "closer-fact", 9, &tilt(0.0), &fact)
+            .create_rows_for_test(ns, "closer-fact", 99, &tilt(0.0), &fact)
             .await
             .unwrap();
         lb(&store)
-            .create_rows_for_test(ns, "near-rule", 5, &tilt(0.1), &payload(NO_KEYWORD))
+            .create_rows_for_test(ns, "near-rule", 4, &tilt(0.1), &payload(NO_KEYWORD))
             .await
             .unwrap();
         lb(&store)
@@ -241,7 +242,6 @@ fn kept_rows_rank_with_dropped_seeds_on_one_scale() {
                 "namespace": ns,
                 "query": QUERY,
                 "mode": "hybrid",
-                "limit": 10,
                 "memory_types": ["rule"],
             });
             let reply = search_as(principal, &store, args).await;
