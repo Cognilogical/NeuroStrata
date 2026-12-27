@@ -1053,9 +1053,21 @@ fn a_partial_re_enable_turns_the_engine_back_off() {
         }
     });
     assert!(!on);
-    assert_eq!(
-        calls.borrow().last().map(String::as_str),
-        Some("CALL force_checkpoint_on_close=false")
+    assert!(
+        calls
+            .borrow()
+            .iter()
+            .any(|c| c == "CALL force_checkpoint_on_close=false"),
+        "checkpoint-on-close, which did come back on, is turned off again: {:?}",
+        calls.borrow()
+    );
+    assert!(
+        !calls
+            .borrow()
+            .iter()
+            .any(|c| c == "CALL auto_checkpoint=false"),
+        "auto-checkpoint never came back on, so it is left alone: {:?}",
+        calls.borrow()
     );
     assert!(super::checkpoint::re_enable_engine_checkpoints(|_| Ok(())));
 }
