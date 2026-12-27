@@ -5887,12 +5887,15 @@ async fn write_session_proof(
     false
 }
 
-/// Whether the session file at `root` names `session` with a fresh
-/// attestation, as the end/compact identity gate would accept it.
+/// Whether the session file at `root` holds the session's proof: an entry
+/// marked as one, with a fresh attestation the end/compact identity gate
+/// would accept. An unmarked entry (a task the session holds in this folder)
+/// goes with that task, so it does not count.
 fn session_proof_present(root: &std::path::Path, namespace: &str, session: &str) -> bool {
     let canonical_root = session_attestation_canonical_root(root);
     read_session_object(&session_events::active_session_path(root))
         .and_then(|file| file.get(SESSION_CLAIMS_KEY)?.get(session).cloned())
+        .filter(|entry| entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) == Some(true))
         .and_then(|entry| entry.get("attestation")?.as_str().map(str::to_string))
         .is_some_and(|att| verify_session_attestation(namespace, session, &canonical_root, &att))
 }

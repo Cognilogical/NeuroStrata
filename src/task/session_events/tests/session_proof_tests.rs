@@ -573,6 +573,55 @@ async fn the_handover_proof_uses_a_moved_claim_that_is_still_held() {
     );
 }
 
+/// The session's signed entry for a task it holds in the start folder is
+/// no proof: it goes when that task is released. A handover whose first
+/// moved claim finished before the write still signs the proof for the
+/// next one, instead of stopping at that entry.
+#[cfg(test)]
+#[tokio::test]
+async fn a_local_task_entry_does_not_stand_in_for_the_handover_proof() {
+    ensure_test_credential_tokens();
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    seed(&f.store, "t-local", ("ses-b", None), &f.root(), NOW).await;
+    seed(&f.store, "t-1", ("ses-b", None), &wt, NOW).await;
+    seed(&f.store, "t-2", ("ses-b", None), &wt, NOW).await;
+    let canonical = super::super::super::session_attestation_canonical_root(f.repo.path());
+    let att = super::super::super::session_attestation(NS, "ses-b", &canonical).unwrap();
+    let path = active_session_path(f.repo.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        json!({
+            "namespace": NS,
+            "sessions": { "ses-b": {
+                "task_id": "t-local", "status": "in_progress",
+                "updated_at": 1, "attestation": att
+            } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // t-1 finishes between the handover and the proof.
+    let (mut task, vector) = load_task(&f.store, NS, "t-1").await.unwrap();
+    task_obj_mut(&mut task.payload).insert("status".into(), json!("done"));
+    save_task(&f.store, NS, "t-1", vector, task.payload)
+        .await
+        .unwrap();
+    assert!(
+        super::super::super::write_session_proof(
+            &f.store,
+            f.repo.path(),
+            NS,
+            &["t-1", "t-2"],
+            "ses-b"
+        )
+        .await
+    );
+    let file = session_file(f.repo.path());
+    assert_eq!(file["sessions"]["ses-b"]["proof"], json!(true), "{file}");
+}
+
 /// A session file in the caller's folder that cannot be read is left
 /// byte for byte: the proof is skipped, not written over it.
 #[tokio::test]
