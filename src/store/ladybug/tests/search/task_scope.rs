@@ -333,12 +333,12 @@ async fn trait_default_task_scope_is_unsupported() {
         .nearest_page_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(5))
         .await
         .expect_err("a store without the lookup refuses the task scope");
-    assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+    assert_eq!(err.to_string(), crate::traits::TASK_LOOKUP_UNSUPPORTED);
     let err = store
         .task_row_still_eligible("probe", "t")
         .await
         .expect_err("the point read is unsupported by default");
-    assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+    assert_eq!(err.to_string(), crate::traits::TASK_LOOKUP_UNSUPPORTED);
     // The page default hands other scopes to `nearest_by_raw_distance`, so a
     // store that overrides only that method keeps its candidates.
     store
@@ -457,7 +457,8 @@ async fn trait_defaults_refuse_only_the_task_scope() {
     use crate::traits::{DedupCandidateScope, RawDistanceQuery, VectorStore};
     let store = DefaultsOnlyStore;
     let v = vec![1.0, 0.0, 0.0, 0.0];
-    let unsupported = |err: anyhow::Error| format!("{err:#}").contains("not supported");
+    let unsupported =
+        |err: anyhow::Error| err.to_string() == crate::traits::TASK_LOOKUP_UNSUPPORTED;
     assert!(unsupported(
         store
             .nearest_by_raw_distance("probe", v.clone(), task_scope_query(5))
@@ -519,7 +520,7 @@ async fn exact_content_lookup_refuses_the_task_scope() {
         .find_active_exact_content("probe", "x", crate::traits::DedupCandidateScope::Task)
         .await
         .expect_err("the exact-content lookup has no task filter");
-    assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+    assert_eq!(err.to_string(), crate::traits::TASK_LOOKUP_UNSUPPORTED);
 }
 
 #[test]
@@ -562,4 +563,30 @@ async fn a_task_row_without_an_embedding_is_skipped_by_both_reads() {
             .is_none(),
         "the re-read skips the row the lookup skips"
     );
+}
+
+#[tokio::test]
+async fn mock_store_overrides_refuse_the_task_scope() {
+    use crate::traits::{DedupCandidateScope, VectorStore};
+    let store = crate::guard::testkit::MockStore::new();
+    store
+        .upsert(
+            "probe",
+            "a-rule",
+            vec![1.0, 0.0, 0.0, 0.0],
+            retired_test_payload("rule", "agent", json!({})),
+        )
+        .await
+        .unwrap();
+    let err = store
+        .nearest_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(5))
+        .await
+        .expect_err("the mock does not serve the task scope");
+    assert_eq!(err.to_string(), crate::traits::TASK_LOOKUP_UNSUPPORTED);
+    let content = retired_test_payload("rule", "agent", json!({})).content;
+    let err = store
+        .find_active_exact_content("probe", &content, DedupCandidateScope::Task)
+        .await
+        .expect_err("the mock does not serve the task scope");
+    assert_eq!(err.to_string(), crate::traits::TASK_LOOKUP_UNSUPPORTED);
 }
