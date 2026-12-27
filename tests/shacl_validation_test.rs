@@ -342,14 +342,15 @@ pub mod rdf {
                     if let (Some(gb), Some(vb)) = (
                         resolve_str(metadata, "generated_by"),
                         resolve_str(metadata, "verified_by"),
-                    ) {
-                        if !gb.trim().is_empty() && !vb.trim().is_empty() && gb == vb {
-                            warnings.push(ProvenanceWarning {
-                                target: "metadata".to_string(),
-                                field: "verified_by".to_string(),
-                                message: "autonomous agent claim requires generated_by != verified_by (self-verification rejected)".to_string(),
-                            });
-                        }
+                    ) && !gb.trim().is_empty()
+                        && !vb.trim().is_empty()
+                        && gb == vb
+                    {
+                        warnings.push(ProvenanceWarning {
+                            target: "metadata".to_string(),
+                            field: "verified_by".to_string(),
+                            message: "autonomous agent claim requires generated_by != verified_by (self-verification rejected)".to_string(),
+                        });
                     }
                 }
                 EpistemicTier::Unverified => {}
@@ -406,16 +407,16 @@ pub mod rdf {
 
             // Freshness SLA: a malformed stale_after is a validation warning (the
             // gate separately skips it as advisory rather than coercing epoch 0).
-            if let Some(value) = resolve_field(metadata, "stale_after") {
-                if stale_after_parse(value, 0).is_none() {
-                    warnings.push(ProvenanceWarning {
-                        target: "metadata".to_string(),
-                        field: "stale_after".to_string(),
-                        message:
-                            "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch"
-                                .to_string(),
-                    });
-                }
+            if let Some(value) = resolve_field(metadata, "stale_after")
+                && stale_after_parse(value, 0).is_none()
+            {
+                warnings.push(ProvenanceWarning {
+                    target: "metadata".to_string(),
+                    field: "stale_after".to_string(),
+                    message:
+                        "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch"
+                            .to_string(),
+                });
             }
 
             warnings
