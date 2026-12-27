@@ -186,10 +186,15 @@ pub async fn golden_rules_plan(
         return plan_reply(Vec::new(), Vec::new(), applied);
     }
     let namespace = crate::server::resolve_namespace(store, &golden.namespace).await;
-    // The access-checked collector the session file uses: a restricted rule
-    // reaches no caller here. Its error is logged, never returned, so it
-    // cannot carry a restricted rule's id or text.
-    let rules = match crate::task::try_collect_golden_rules_public(store, &namespace).await {
+    // Claim's principal and claim's access check: a restricted rule reaches
+    // exactly the principals claim serves it to. The error is logged, never
+    // returned, so it cannot carry a restricted rule's id or text.
+    let principal = crate::server::resolve_request_principal(None);
+    let rules = match crate::task::try_collect_golden_rules_for_principal(
+        store, &namespace, &principal,
+    )
+    .await
+    {
         Ok(rules) => rules,
         Err(e) => {
             tracing::warn!(operation = "golden_rules", error = %e, "could not read Golden Rules");
@@ -1565,18 +1570,48 @@ mod plan_tests {
         assert_eq!(got(bob.into(), "c2").await, one, "base-to-named reset");
     }
 
-    /// The trigger reads through the public collector the session file uses,
-    /// so a restricted rule reaches no principal, allowed or not, in any field.
-    #[tokio::test]
-    async fn golden_rules_restricted_rule_never_visible() {
-        let (_tmp, store) = temp_store().await;
+    const SECRET_PROJ: &str = "RESTRICTED-PROJECT-RULE";
+    const SECRET_GLOBAL: &str = "RESTRICTED-GLOBAL-RULE";
+
+    /// One open rule and two rules only `alice-gr` (and admin, and the rows'
+    /// owner) may read: a pinned project rule and a global rule.
+    async fn store_with_restricted() -> (tempfile::TempDir, Arc<dyn VectorStore>) {
+        let (tmp, store) = temp_store().await;
         pinned(&store, "gr-1", "open rule").await;
-        let secret = "RESTRICTED-RULE-TEXT";
         let meta = json!({"pinned": true, "visible_to": ["alice-gr"]});
-        put(&store, NS, "gr-secret", "rule", secret, meta).await;
+        put(&store, NS, "gr-secret", "rule", SECRET_PROJ, meta).await;
         let global_meta = json!({"visible_to": ["alice-gr"]});
-        put(&store, "global", "g-secret", "rule", secret, global_meta).await;
-        for principal in ["alice-gr", "bob-gr"] {
+        put(
+            &store,
+            "global",
+            "g-secret",
+            "rule",
+            SECRET_GLOBAL,
+            global_meta,
+        )
+        .await;
+        (tmp, store)
+    }
+
+    /// The trigger reads the rules the request's principal may read, as claim
+    /// does: a restricted rule reaches the principals allowed to read it, and
+    /// no other principal sees it in any field.
+    #[tokio::test]
+    async fn golden_rules_restricted_rule_reaches_allowed_principals() {
+        let (_tmp, store) = store_with_restricted().await;
+        let all = strings(&["gr-1", "gr-secret", "g-secret"]);
+        for principal in ["alice-gr", "admin", "owner"] {
+            let ledger = DeliveredLedger::default();
+            report_as(principal, &ledger, EpochStart::Startup);
+            let reply = call_as(principal, &store, &ledger, json!({})).await;
+            assert_ok(&reply, false);
+            assert_eq!(shown(&reply), all, "{principal}: {reply}");
+            let tracked_reply = call_as(principal, &store, &ledger, tracked("r1")).await;
+            assert_eq!(shown(&tracked_reply), all, "{principal}: {tracked_reply}");
+            let again = call_as(principal, &store, &ledger, tracked("r2")).await;
+            assert!(shown(&again).is_empty(), "{principal} holds them: {again}");
+        }
+        for principal in ["bob-gr", "anonymous"] {
             let ledger = DeliveredLedger::default();
             report_as(principal, &ledger, EpochStart::Startup);
             for extra in [json!({}), tracked("r1"), json!({"max_bytes": 1})] {
@@ -1584,10 +1619,130 @@ mod plan_tests {
                 assert_eq!(reply["ok"], json!(true));
                 let encoded = reply.to_string();
                 assert!(
-                    !encoded.contains("secret") && !encoded.contains(secret),
-                    "{encoded}"
+                    !encoded.contains("secret")
+                        && !encoded.contains(SECRET_PROJ)
+                        && !encoded.contains(SECRET_GLOBAL),
+                    "{principal}: {encoded}"
                 );
             }
+            let reply = call_as(principal, &store, &DeliveredLedger::default(), json!({})).await;
+            assert_eq!(shown(&reply), strings(&["gr-1"]), "{principal}: {reply}");
+        }
+    }
+
+    /// For one principal, the trigger and claim pick the same rules in the
+    /// same order, and leave out the same ones.
+    #[tokio::test]
+    async fn golden_rules_claim_and_trigger_agree_per_principal() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "open rule").await;
+        let alice_only = |pinned: bool| {
+            let mut meta = json!({"visible_to": ["alice-gr"]});
+            if pinned {
+                meta["pinned"] = json!(true);
+            }
+            meta
+        };
+        let big = sized("SECRET-BIG-", 4000);
+        put(&store, NS, "gr-secret", "rule", &big, alice_only(true)).await;
+        put(
+            &store,
+            NS,
+            "gr-open-2",
+            "rule",
+            &sized("o", 3000),
+            json!({"pinned": true}),
+        )
+        .await;
+        let global_big = sized("SECRET-GLOBAL-", 4000);
+        put(
+            &store,
+            "global",
+            "g-secret",
+            "rule",
+            &global_big,
+            alice_only(false),
+        )
+        .await;
+        global_rule(&store, "g-1", "RULE: global open").await;
+        let payload = MemoryPayload {
+            content: "implement feature".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let as_strings = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .map(|e| e.as_str().map_or_else(|| e["id"].as_str().unwrap(), |s| s))
+                .map(str::to_string)
+                .collect()
+        };
+        for principal in ["alice-gr", "bob-gr", "admin", "owner", "anonymous"] {
+            let (ctx, _) = crate::task::build_task_graph_context_with_delivery_for_principal(
+                &store,
+                NS,
+                "task-1",
+                &[0.1f32; 4],
+                &payload,
+                None,
+                principal,
+            )
+            .await;
+            let claim_shown = as_strings(&ctx["golden_rules"]);
+            let claim_omitted = as_strings(&ctx["golden_rules_omitted"]);
+            let reply = call_as(principal, &store, &DeliveredLedger::default(), json!({})).await;
+            assert_eq!(shown(&reply), claim_shown, "{principal}: {reply}");
+            assert_eq!(not_shown(&reply), claim_omitted, "{principal}: {reply}");
+            let sees_secret = claim_shown
+                .iter()
+                .chain(&claim_omitted)
+                .any(|id| id.contains("secret"));
+            assert_eq!(
+                sees_secret,
+                matches!(principal, "alice-gr" | "admin" | "owner"),
+                "{principal}: {ctx}"
+            );
+        }
+    }
+
+    /// A failed read under a principal that may read restricted rules still
+    /// answers the fixed error and records nothing.
+    #[tokio::test]
+    async fn golden_rules_failed_read_for_principal_records_nothing() {
+        let (_tmp, inner) = store_with_restricted().await;
+        let alice = "alice-gr";
+        for failing in ["global", NS] {
+            let ledger = DeliveredLedger::default();
+            report_as(alice, &ledger, EpochStart::Startup);
+            let fs = FailStore::wrap(inner.clone());
+            if failing == "global" {
+                fs.fail_list.lock().unwrap().insert("global".to_string());
+            } else {
+                fs.fail_pinned.lock().unwrap().insert(NS.to_string());
+            }
+            let store: Arc<dyn VectorStore> = Arc::new(fs);
+            let failed = call_as(alice, &store, &ledger, tracked("r1")).await;
+            assert_eq!(
+                failed,
+                json!({
+                    "ok": false,
+                    "error": "Golden Rules could not be read",
+                    "give_backs_applied": true,
+                    "trigger": "golden_rules"
+                }),
+                "{failing}"
+            );
+            let next = call_as(alice, &inner, &ledger, tracked("r2")).await;
+            assert_eq!(
+                shown(&next),
+                strings(&["gr-1", "gr-secret", "g-secret"]),
+                "{failing}"
+            );
         }
     }
 

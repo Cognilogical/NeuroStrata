@@ -1875,13 +1875,23 @@ pub async fn collect_golden_rules_public_noting_failure(
     (golden_rules_among_public(global_rows, proj_rows), note)
 }
 
-/// Fallible public-only Golden Rules read. `local_memories` lets a caller
-/// reuse a namespace listing it already holds; a failed `global` read is
-/// returned rather than mistaken for an empty rule set.
-pub(crate) async fn try_collect_golden_rules_public_with_local(
+/// Whose Golden Rules a fallible read returns.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum GoldenReader<'a> {
+    /// Unrestricted or wildcard-ACL rules only, whoever asks.
+    Public,
+    /// The rules this principal may read, as claim serves them.
+    Principal(&'a str),
+}
+
+/// The one fallible Golden Rules read. `local_memories` lets a caller reuse a
+/// namespace listing it already holds; a failed read is returned rather than
+/// mistaken for an empty rule set.
+pub(crate) async fn try_collect_golden_rules_with_local(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
+    reader: GoldenReader<'_>,
 ) -> anyhow::Result<Vec<SearchResult>> {
     let global_rows: Vec<SearchResult> = match local_memories {
         Some(slice) if namespace == "global" => slice.to_vec(),
@@ -1892,7 +1902,21 @@ pub(crate) async fn try_collect_golden_rules_public_with_local(
         Some(slice) => slice.to_vec(),
         None => store.list_pinned(namespace).await?,
     };
-    Ok(golden_rules_among_public(global_rows, proj_rows))
+    Ok(match reader {
+        GoldenReader::Public => golden_rules_among_public(global_rows, proj_rows),
+        GoldenReader::Principal(p) => golden_rules_among(global_rows, proj_rows, p),
+    })
+}
+
+/// Fallible public-only Golden Rules read: [`try_collect_golden_rules_with_local`]
+/// for [`GoldenReader::Public`].
+pub(crate) async fn try_collect_golden_rules_public_with_local(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> anyhow::Result<Vec<SearchResult>> {
+    try_collect_golden_rules_with_local(store, namespace, local_memories, GoldenReader::Public)
+        .await
 }
 
 pub(crate) async fn try_collect_golden_rules_public(
@@ -1900,6 +1924,17 @@ pub(crate) async fn try_collect_golden_rules_public(
     namespace: &str,
 ) -> anyhow::Result<Vec<SearchResult>> {
     try_collect_golden_rules_public_with_local(store, namespace, None).await
+}
+
+/// Fallible Golden Rules read for `principal`: the rules claim would serve
+/// it, in claim's order.
+pub(crate) async fn try_collect_golden_rules_for_principal(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    principal: &str,
+) -> anyhow::Result<Vec<SearchResult>> {
+    try_collect_golden_rules_with_local(store, namespace, None, GoldenReader::Principal(principal))
+        .await
 }
 
 /// Like [`collect_golden_rules`] but filters rules by read visibility for
