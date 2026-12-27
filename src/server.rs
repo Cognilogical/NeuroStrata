@@ -2470,6 +2470,42 @@ fn should_wait_for_startup(
     !daemon_has_answered && is_connect_error && waited < budget
 }
 
+/// Whether a `StartingElsewhere` wait should stop early, and what lock state to
+/// report. `Some(observed)` means stop now and carry `observed` into the final
+/// diagnostic: `Some(false)` = probe saw lock free (starter exited before
+/// answering), `None` = no db path to probe so the "lock held" claim cannot be
+/// proven (fail fast, do not stall the full budget). `None` return means keep
+/// waiting (lock still held, or not the StartingElsewhere startup case).
+fn starting_elsewhere_early_stop(
+    origin: DaemonOrigin,
+    daemon_has_answered: bool,
+    is_connect_error: bool,
+    lock_held: Option<bool>,
+) -> Option<Option<bool>> {
+    if origin != DaemonOrigin::StartingElsewhere || daemon_has_answered || !is_connect_error {
+        return None;
+    }
+    match lock_held {
+        Some(true) => None,
+        Some(false) => Some(Some(false)),
+        None => Some(None),
+    }
+}
+
+fn starting_elsewhere_unanswered_cause(lock_state: Option<bool>, addr: &str) -> String {
+    match lock_state {
+        Some(true) => format!(
+            "another process appears to be starting one (lock held), but it has not begun listening on {addr} within the startup budget; run `neurostrata-mcp status` -- do NOT start a daemon"
+        ),
+        Some(false) => format!(
+            "another process held the daemon lock during startup but exited before answering on {addr}; the lock is now free -- run `neurostrata-mcp status` and start a new proxy/daemon if needed (do not start a second daemon if status reports busy)"
+        ),
+        None => format!(
+            "another process appeared to be starting one, but it has not begun listening on {addr} and the daemon lock could not be probed (no db path); not waiting the full startup budget -- run `neurostrata-mcp status` and start a new proxy/daemon if needed (do not start a second daemon if status reports busy)"
+        ),
+    }
+}
+
 /// Which of the ways this proxy came to exist.
 ///
 /// `neurostrata-mcp` with no arguments is a proxy either way, but not the same
@@ -4185,7 +4221,10 @@ pub fn mcp_tools_list_result() -> Value {
     result
 }
 
-pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
+pub async fn start_mcp_proxy(
+    origin: DaemonOrigin,
+    db_path: Option<std::path::PathBuf>,
+) -> io::Result<()> {
     let addr = crate::daemon_addr::current_result()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let mcp_url = addr.url("/mcp");
@@ -4254,20 +4293,41 @@ pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
         // the difference between a session that starts slowly and one that
         // reports every tool as broken.
         let waiting_since = std::time::Instant::now();
+        // Captures why a StartingElsewhere wait was cut short before budget:
+        // Some(false) = lock probe saw it free; None = no db path to probe.
+        let mut starting_elsewhere_lock_at_break: Option<Option<bool>> = None;
         let response = loop {
             let attempt = forward_mcp_request(&client, &mcp_url, &request).await;
 
+            let is_connect_error = attempt
+                .as_ref()
+                .err()
+                .is_some_and(reqwest::Error::is_connect);
             let still_starting = should_wait_for_startup(
                 daemon_has_answered,
-                attempt
-                    .as_ref()
-                    .err()
-                    .is_some_and(reqwest::Error::is_connect),
+                is_connect_error,
                 waiting_since.elapsed(),
                 daemon_startup_budget(),
             );
 
             if !still_starting {
+                break attempt;
+            }
+            // A StartingElsewhere proxy waits because another process held the
+            // lock at startup. If that holder exited before ever answering and
+            // released the lock, waiting the full budget would stall requests
+            // and then blame a lock that is no longer held. Re-check the lock:
+            // when it is free, stop waiting and report the real situation.
+            // Without a db path we cannot prove the lock is still held, so do
+            // not wait the full budget on an unprovable claim.
+            let lock_held = db_path.as_deref().map(crate::daemon_holds_lock);
+            if let Some(observed) = starting_elsewhere_early_stop(
+                origin,
+                daemon_has_answered,
+                is_connect_error,
+                lock_held,
+            ) {
+                starting_elsewhere_lock_at_break = Some(observed);
                 break attempt;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -4319,10 +4379,14 @@ pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
                             "this process started one, but it has not begun listening on {} within the startup budget -- a first run downloads the embedding model, which can take several minutes; raise NEUROSTRATA_DAEMON_STARTUP_SECS, or run `neurostrata-mcp daemon` in a terminal to watch it start",
                             addr.addr()
                         ),
-                        DaemonOrigin::StartingElsewhere => format!(
-                            "another process appears to be starting one (lock held), but it has not begun listening on {} within the startup budget; run `neurostrata-mcp status` -- do NOT start a daemon",
-                            addr.addr()
-                        ),
+                        DaemonOrigin::StartingElsewhere => {
+                            // Reuse the lock observation captured at break when the
+                            // wait was cut short (holder gone / unprobeable), so the
+                            // diagnostic cannot race a later lock flip.
+                            let lock_state = starting_elsewhere_lock_at_break
+                                .unwrap_or_else(|| db_path.as_deref().map(crate::daemon_holds_lock));
+                            starting_elsewhere_unanswered_cause(lock_state, &addr.addr())
+                        }
                         DaemonOrigin::AlreadyRunning => {
                             format!("it is not running or is not listening on {}", addr.addr())
                         }
@@ -16646,6 +16710,80 @@ mod startup_tests {
         ));
     }
 
+    /// P1: diagnostic must reflect the lock state captured at break time, not a
+    /// later re-probe that could race.
+    #[test]
+    fn starting_elsewhere_unanswered_cause_matches_captured_lock_state() {
+        use super::starting_elsewhere_unanswered_cause;
+        let held = starting_elsewhere_unanswered_cause(Some(true), "127.0.0.1:1");
+        assert!(held.contains("lock held"), "{held}");
+        assert!(!held.contains("lock is now free"), "{held}");
+        let freed = starting_elsewhere_unanswered_cause(Some(false), "127.0.0.1:1");
+        assert!(freed.contains("lock is now free"), "{freed}");
+        assert!(
+            !freed.contains("appears to be starting one (lock held)"),
+            "{freed}"
+        );
+        let unknown = starting_elsewhere_unanswered_cause(None, "127.0.0.1:1");
+        assert!(unknown.contains("could not be probed"), "{unknown}");
+        assert!(
+            unknown.contains("not waiting the full startup budget"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("lock is now free"), "{unknown}");
+        assert!(!unknown.contains("lock held"), "{unknown}");
+    }
+
+    /// P1: a StartingElsewhere proxy must not keep waiting when the holder
+    /// released the lock before ever answering. The starter died during startup,
+    /// so the lock is free and no daemon exists; waiting the full budget would
+    /// stall requests and then falsely blame "lock held".
+    #[test]
+    fn starting_elsewhere_stops_waiting_when_holder_released_lock_before_health() {
+        use super::starting_elsewhere_early_stop;
+        // Lock released, never answered, connect error => stop and report freed.
+        assert_eq!(
+            starting_elsewhere_early_stop(
+                DaemonOrigin::StartingElsewhere,
+                false,
+                true,
+                Some(false)
+            ),
+            Some(Some(false))
+        );
+        // Lock still held => keep waiting (existing behavior).
+        assert_eq!(
+            starting_elsewhere_early_stop(DaemonOrigin::StartingElsewhere, false, true, Some(true)),
+            None
+        );
+        // No db path / unprobeable lock => do not wait on an unprovable "lock
+        // held" claim; fail fast with unknown-lock diagnostic.
+        assert_eq!(
+            starting_elsewhere_early_stop(DaemonOrigin::StartingElsewhere, false, true, None),
+            Some(None)
+        );
+        // Once health was seen, this is not the startup-gone case.
+        assert_eq!(
+            starting_elsewhere_early_stop(DaemonOrigin::StartingElsewhere, true, true, Some(false)),
+            None
+        );
+        // SpawnedByUs has its own recovery path; don't misclassify.
+        assert_eq!(
+            starting_elsewhere_early_stop(DaemonOrigin::SpawnedByUs, false, true, Some(false)),
+            None
+        );
+        // Non-connect errors are not "still starting".
+        assert_eq!(
+            starting_elsewhere_early_stop(
+                DaemonOrigin::StartingElsewhere,
+                false,
+                false,
+                Some(false)
+            ),
+            None
+        );
+    }
+
     /// Once something has answered, a later refusal means the daemon went away.
     /// Waiting on that would turn a real failure into a hang, which is the
     /// behaviour this whole file exists to remove.
@@ -18626,7 +18764,7 @@ mod tests {
         let _lock = crate::test_support::env_test_lock();
         let _addr =
             crate::rebac::tests::EnvGuard::set(crate::daemon_addr::ENV_ADDR, "0.0.0.0:34343");
-        let err = super::start_mcp_proxy(super::DaemonOrigin::AlreadyRunning)
+        let err = super::start_mcp_proxy(super::DaemonOrigin::AlreadyRunning, None)
             .await
             .expect_err("non-loopback proxy address must be refused");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);

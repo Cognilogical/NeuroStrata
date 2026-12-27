@@ -2849,7 +2849,7 @@ fn fallback_read_only_command(cmd: &Commands) -> bool {
 /// `--no-open` gate (#209), "cannot show it is free" is not "free", and every
 /// caller is safer waiting or refusing than starting a second daemon or
 /// opening the store under a live one.
-fn daemon_holds_lock(db_path: &std::path::Path) -> bool {
+pub(crate) fn daemon_holds_lock(db_path: &std::path::Path) -> bool {
     // Read-only status probes must not create the lock file: open_daemon_lock
     // opens with .create(true), so an absent-but-unheld lock would be
     // materialized just by asking about it.
@@ -13422,7 +13422,11 @@ async fn run() -> anyhow::Result<()> {
     if cli.command.is_none() {
         if daemon_running {
             eprintln!("Daemon is already running. Starting MCP proxy...");
-            server::start_mcp_proxy(server::DaemonOrigin::AlreadyRunning).await?;
+            server::start_mcp_proxy(
+                server::DaemonOrigin::AlreadyRunning,
+                config_db_path().map(std::path::PathBuf::from),
+            )
+            .await?;
             return Ok(());
         } else {
             // The probe can return Silent (timeout) for a daemon that is alive
@@ -13468,7 +13472,11 @@ async fn run() -> anyhow::Result<()> {
                         );
                     },
                 ));
-                server::start_mcp_proxy(server::DaemonOrigin::StartingElsewhere).await?;
+                server::start_mcp_proxy(
+                    server::DaemonOrigin::StartingElsewhere,
+                    db_path.as_deref().map(std::path::PathBuf::from),
+                )
+                .await?;
                 return Ok(());
             }
 
@@ -13485,7 +13493,11 @@ async fn run() -> anyhow::Result<()> {
             // Do not block the MCP handshake on daemon health/model load. The
             // proxy answers initialize/ping/tools/list locally and retries
             // forwarded tool calls within the existing startup budget.
-            server::start_mcp_proxy(server::DaemonOrigin::SpawnedByUs).await?;
+            server::start_mcp_proxy(
+                server::DaemonOrigin::SpawnedByUs,
+                config_db_path().map(std::path::PathBuf::from),
+            )
+            .await?;
             return Ok(());
         }
     }

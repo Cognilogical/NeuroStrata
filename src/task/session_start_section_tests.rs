@@ -703,24 +703,27 @@ fn latest_session_handoff_note_picks_handoff_but_skips_replacement() {
         Some(handoff)
     );
 
-    // An agent's note wins even when a lifecycle handoff follows it (clear).
+    // A lifecycle handoff wins over an older agent note (aligns with compact
+    // reply / latest_handoff). The compaction/end handoff is the session
+    // transition record the next session needs.
     let real_before_handoff = task_with_history(json!([
         { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
         { "from": "in_progress", "to": "in_progress", "note": handoff }
     ]));
     assert_eq!(
         latest_session_handoff_note(&real_before_handoff).as_deref(),
-        Some("Next: run the parser tests")
+        Some(handoff)
     );
 
-    // A later real note wins over an earlier handoff.
+    // A newer agent note does not hide the latest lifecycle handoff; file and
+    // compact reply stay consistent. The agent note remains in history.
     let real_after_handoff = task_with_history(json!([
         { "from": "in_progress", "to": "in_progress", "note": handoff },
         { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" }
     ]));
     assert_eq!(
         latest_session_handoff_note(&real_after_handoff).as_deref(),
-        Some("Next: run the parser tests")
+        Some(handoff)
     );
 
     // A later automatic note is skipped in favor of an earlier real note.

@@ -130,11 +130,12 @@ async fn compact_handoff_refreshes_session_file_handoff_note() {
     // new handoff text is present (not stale, not missing).
     let session_path = f.repo.path().join(".NeuroStrata/active_session.json");
     std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+    let session_id = "ses-a";
     std::fs::write(
         &session_path,
         json!({
             "task_id": "t-note",
-            "session_id": "ses-a",
+            "session_id": session_id,
             "namespace": NS,
             "handoff_note": "stale note from before compact"
         })
@@ -176,11 +177,12 @@ async fn end_handoff_refreshes_session_file_handoff_note() {
     seed(&f.store, "t-note-end", ("ses-a", None), &f.root(), NOW).await;
     let session_path = f.repo.path().join(".NeuroStrata/active_session.json");
     std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+    let session_id = "ses-a";
     std::fs::write(
         &session_path,
         json!({
             "task_id": "t-note-end",
-            "session_id": "ses-a",
+            "session_id": session_id,
             "namespace": NS,
             "handoff_note": "stale note from before end"
         })
@@ -493,7 +495,8 @@ async fn the_handoff_lists_the_sessions_paths() {
         .map(|i| row("ses-a", &format!("src/f{i}.rs")))
         .collect();
     queries.push(row("ses-b", "src/not_mine.rs"));
-    queries.push(json!({ "ts": 1, "tool": "neurostrata_search_memory", "query": "free text", "session_id": "ses-a" }));
+    let session_id = "ses-a";
+    queries.push(json!({ "ts": 1, "tool": "neurostrata_search_memory", "query": "free text", "session_id": session_id }));
     std::fs::write(
         ns_dir.join("session_queries.json"),
         json!({ "queries": queries }).to_string(),

@@ -156,8 +156,9 @@ A full isolated run with `--skip claude --keep` on 2026-12-27 passed all 68
 enabled checks (20 Claude Code checks skipped). Codex, OpenCode and OpenCode
 Code passed their enabled rules, memory, handoff, next, cold-start, subagent
 and session checks; OpenCode also passed `worktree-*`, and `upgrade` and
-`upgrade-hooks` passed. Claude Code was not run in that pass, so its checks
-remain unverified here.
+`upgrade-hooks` passed. The file-memory epoch and mid-rule push checks
+ran and passed for codex, opencode, and opencode-code. Claude Code was
+not run in that pass, so its checks remain unverified here.
 
 v1.19.1 writes `storage_hygiene.buffer_pool_mb` into every new config, and
 newer programs refuse that megabyte key by design. Before `upgrade` starts the

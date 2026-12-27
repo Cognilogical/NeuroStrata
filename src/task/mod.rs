@@ -764,19 +764,21 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
         })
 }
 
-/// The latest note that should seed a session handoff. An agent's own note
-/// (the stricter `latest_task_note`) wins over lifecycle notes so a clear's
-/// end/replacement handoffs do not hide it. When history has no such note,
-/// fall back to the latest lifecycle handoff (`handoff (...)`), e.g. the
-/// compaction handoff, skipping bare replacement notes.
+/// The latest note that should seed a session handoff. Prefer the most recent
+/// lifecycle handoff (`handoff (...)`) because compact/end/clear writes it as the
+/// session transition record (and compact reply surfaces the same one). Fall back
+/// to the latest agent note when no lifecycle handoff exists. Bare replacement
+/// notes are not handoff-shaped and are skipped.
 pub(crate) fn latest_session_handoff_note(payload: &MemoryPayload) -> Option<String> {
     let history = payload
         .metadata
         .get("task")
         .and_then(|t| t.get("history"))
         .and_then(Value::as_array)?;
-    latest_task_note(payload).or_else(|| {
-        history.iter().rev().find_map(|entry| {
+    history
+        .iter()
+        .rev()
+        .find_map(|entry| {
             entry
                 .get("note")
                 .and_then(Value::as_str)
@@ -784,7 +786,7 @@ pub(crate) fn latest_session_handoff_note(payload: &MemoryPayload) -> Option<Str
                 .filter(|note| !note.is_empty() && session_events::handoff_parts(note).is_some())
                 .map(str::to_string)
         })
-    })
+        .or_else(|| latest_task_note(payload))
 }
 
 /// Pack Golden Rules into a byte budget, whole rules only, in list order.
