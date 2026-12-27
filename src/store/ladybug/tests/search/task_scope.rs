@@ -590,3 +590,34 @@ async fn mock_store_overrides_refuse_the_task_scope() {
         .expect_err("the mock does not serve the task scope");
     assert_eq!(err.to_string(), crate::traits::TASK_LOOKUP_UNSUPPORTED);
 }
+
+#[tokio::test]
+async fn task_reads_stay_inside_their_namespace() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    put_task_row(&store, "t-here", vec![1.0, 1.0, 0.0, 0.0], json!({})).await;
+    store
+        .upsert(
+            "other",
+            "t-there",
+            v.clone(),
+            retired_test_payload("task", "agent", json!({})),
+        )
+        .await
+        .expect("task row lands in another namespace");
+
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(20))
+        .await
+        .expect("task lookup answers");
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-here"], "a nearer task elsewhere is not listed");
+    assert!(
+        store
+            .task_row_still_eligible("probe", "t-there")
+            .await
+            .expect("re-read answers")
+            .is_none(),
+        "the re-read does not reach another namespace"
+    );
+}
