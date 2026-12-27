@@ -502,6 +502,7 @@ impl VectorStore for MockStore {
                 id: r.id.clone(),
                 raw_distance: 0.0,
                 payload: r.payload.clone(),
+                stored_norm: None,
             });
         }
         Ok(out)

@@ -1,0 +1,333 @@
+use super::*;
+use crate::store::ladybug::tests::common::{retired_test_payload, retired_test_store};
+use serde_json::json;
+
+// ---- Task scope for the nearest-distance lookup ----
+
+fn task_scope_query(limit: usize) -> crate::traits::RawDistanceQuery {
+    crate::traits::RawDistanceQuery {
+        limit,
+        scope: crate::traits::DedupCandidateScope::Task,
+    }
+}
+
+async fn put_task_row(store: &LadybugStore, id: &str, vector: Vec<f32>, metadata: Value) {
+    store
+        .upsert(
+            "probe",
+            id,
+            vector,
+            retired_test_payload("task", "agent", metadata),
+        )
+        .await
+        .expect("task row lands");
+}
+
+#[tokio::test]
+async fn task_scope_returns_only_live_task_rows() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    store
+        .upsert(
+            "probe",
+            "a-rule",
+            v.clone(),
+            retired_test_payload("rule", "agent", json!({})),
+        )
+        .await
+        .unwrap();
+    put_task_row(&store, "t-open", v.clone(), json!({"status": "open"})).await;
+    put_task_row(
+        &store,
+        "t-retired",
+        v.clone(),
+        json!({"status": "open", "valid_to": 1}),
+    )
+    .await;
+    put_task_row(
+        &store,
+        "t-archived",
+        v.clone(),
+        json!({"status": "open", "archived": true}),
+    )
+    .await;
+
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(20))
+        .await
+        .expect("task lookup answers");
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-open"]);
+}
+
+#[tokio::test]
+async fn task_scope_returns_stored_norm_for_every_row() {
+    let store = retired_test_store().await;
+    put_task_row(&store, "t-unit", vec![1.0, 0.0, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-far", vec![0.0, 2.0, 0.0, 0.0], json!({})).await;
+
+    let page = store
+        .nearest_page_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(20))
+        .await
+        .expect("task lookup answers");
+    assert_eq!(page.rows.len(), 2);
+    for row in &page.rows {
+        let want = if row.id == "t-unit" { 1.0 } else { 2.0 };
+        let got = row.stored_norm.expect("task rows carry their norm");
+        assert!((got - want).abs() < 1e-5, "{}: {got} vs {want}", row.id);
+    }
+}
+
+#[tokio::test]
+async fn task_scope_exhaustion_needs_both_conditions() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    for i in 0..3 {
+        put_task_row(&store, &format!("t-{i:02}"), v.clone(), json!({})).await;
+    }
+    let page = store
+        .nearest_page_by_raw_distance("probe", v.clone(), task_scope_query(20))
+        .await
+        .unwrap();
+    assert_eq!(page.rows.len(), 3);
+    assert!(page.exhausted, "3 rows, limit 20: nothing was left behind");
+
+    for i in 3..21 {
+        put_task_row(&store, &format!("t-{i:02}"), v.clone(), json!({})).await;
+    }
+    let page = store
+        .nearest_page_by_raw_distance("probe", v.clone(), task_scope_query(20))
+        .await
+        .unwrap();
+    assert_eq!(page.rows.len(), 20);
+    assert!(
+        !page.exhausted,
+        "21 rows, limit 20: SQL was short of its cap but the store cut at the limit"
+    );
+
+    for i in 21..30 {
+        put_task_row(&store, &format!("t-{i:02}"), v.clone(), json!({})).await;
+    }
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(2))
+        .await
+        .unwrap();
+    assert_eq!(page.rows.len(), 2);
+    assert!(!page.exhausted, "30 rows, limit 2: SQL hit its 10x cap");
+}
+
+#[tokio::test]
+async fn task_scope_sql_cut_before_filters_not_exhausted() {
+    let store = retired_test_store().await;
+    let near = vec![1.0, 0.0, 0.0, 0.0];
+    // limit 20 -> SQL fetches 200 rows. 250 retired rows sit nearer than the
+    // one open task, so the SQL cut hides it and every fetched row is filtered.
+    for i in 0..250 {
+        put_task_row(
+            &store,
+            &format!("t-retired-{i:03}"),
+            near.clone(),
+            json!({"valid_to": 1}),
+        )
+        .await;
+    }
+    put_task_row(&store, "t-open", vec![0.6, 0.8, 0.0, 0.0], json!({})).await;
+
+    let page = store
+        .nearest_page_by_raw_distance("probe", near, task_scope_query(20))
+        .await
+        .unwrap();
+    assert!(page.rows.is_empty());
+    assert!(!page.exhausted, "the SQL cut left rows behind");
+}
+
+#[tokio::test]
+async fn task_row_still_eligible_applies_store_filters() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    store
+        .publish_generation("probe", "source-a", 2)
+        .await
+        .unwrap();
+
+    put_task_row(&store, "t-plain", v.clone(), json!({"status": "open"})).await;
+    let (vec_back, payload) = store
+        .task_row_still_eligible("probe", "t-plain")
+        .await
+        .unwrap()
+        .expect("a plain open task is eligible");
+    assert_eq!(vec_back.len(), 4);
+    assert_eq!(payload.memory_type, "task");
+    assert!(store
+        .task_row_still_eligible("probe", "t-missing")
+        .await
+        .unwrap()
+        .is_none());
+
+    put_task_row(
+        &store,
+        "t-conflict",
+        v.clone(),
+        json!({"mesh": {"conflict": true}}),
+    )
+    .await;
+    put_task_row(
+        &store,
+        "t-registry",
+        v.clone(),
+        json!({"domain_registry": {}}),
+    )
+    .await;
+    put_task_row(
+        &store,
+        "probe::1::t-gen",
+        v.clone(),
+        json!({"source_key": "source-a"}),
+    )
+    .await;
+    store
+        .upsert(
+            "probe",
+            "t-ingestor",
+            v.clone(),
+            retired_test_payload("task", "auto-ingestor", json!({})),
+        )
+        .await
+        .unwrap();
+    put_task_row(&store, "t-retired", v.clone(), json!({"valid_to": 1})).await;
+    put_task_row(&store, "t-archived", v.clone(), json!({"archived": true})).await;
+
+    for id in [
+        "t-conflict",
+        "t-registry",
+        "probe::1::t-gen",
+        "t-ingestor",
+        "t-retired",
+        "t-archived",
+    ] {
+        assert!(
+            store
+                .task_row_still_eligible("probe", id)
+                .await
+                .unwrap()
+                .is_none(),
+            "{id} must be filtered out"
+        );
+    }
+
+    // A rule row with a task-shaped id is not a task.
+    store
+        .upsert(
+            "probe",
+            "a-rule",
+            v,
+            retired_test_payload("rule", "agent", json!({})),
+        )
+        .await
+        .unwrap();
+    assert!(store
+        .task_row_still_eligible("probe", "a-rule")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn domain_and_procedure_scopes_unchanged() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    store
+        .upsert(
+            "probe",
+            "a-rule",
+            v.clone(),
+            retired_test_payload("rule", "agent", json!({})),
+        )
+        .await
+        .unwrap();
+    put_task_row(&store, "t-open", v.clone(), json!({})).await;
+    store
+        .upsert(
+            "probe",
+            "a-proc",
+            v.clone(),
+            retired_test_payload("procedure", "agent", json!({"trigger": "before-edit"})),
+        )
+        .await
+        .unwrap();
+
+    let domain = store
+        .nearest_by_raw_distance(
+            "probe",
+            v.clone(),
+            crate::traits::RawDistanceQuery {
+                limit: 20,
+                scope: crate::traits::DedupCandidateScope::Domain,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        domain.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["a-rule"]
+    );
+    assert!(domain.iter().all(|r| r.stored_norm.is_none()));
+
+    let procedure = store
+        .nearest_by_raw_distance(
+            "probe",
+            v,
+            crate::traits::RawDistanceQuery {
+                limit: 20,
+                scope: crate::traits::DedupCandidateScope::Procedure {
+                    trigger: "before-edit".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        procedure.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["a-proc"]
+    );
+    assert!(procedure.iter().all(|r| r.stored_norm.is_none()));
+}
+
+#[tokio::test]
+async fn trait_default_task_scope_is_unsupported() {
+    let store = crate::guard::testkit::MockStore::new();
+    let err = store
+        .nearest_page_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(5))
+        .await
+        .expect_err("a store without the lookup refuses the task scope");
+    assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+    let err = store
+        .task_row_still_eligible("probe", "t")
+        .await
+        .expect_err("the point read is unsupported by default");
+    assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+    let page = store
+        .nearest_page_by_raw_distance(
+            "probe",
+            vec![1.0, 0.0, 0.0, 0.0],
+            crate::traits::RawDistanceQuery {
+                limit: 5,
+                scope: crate::traits::DedupCandidateScope::Domain,
+            },
+        )
+        .await
+        .expect("domain scope defaults to an empty page");
+    assert!(page.rows.is_empty() && !page.exhausted);
+}
+
+#[test]
+fn is_unit_norm_uses_the_store_tolerance() {
+    use crate::store::ladybug::search::is_unit_norm;
+    assert!(is_unit_norm(1.0));
+    assert!(is_unit_norm(1.0009));
+    assert!(!is_unit_norm(1.002));
+    assert!(!is_unit_norm(0.0));
+    assert!(crate::store::ladybug::search::is_unit_vector(&[
+        1.0, 0.0, 0.0, 0.0
+    ]));
+}

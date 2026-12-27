@@ -583,7 +583,27 @@ pub struct RawDistanceCandidate {
     pub id: String,
     pub raw_distance: f32,
     pub payload: MemoryPayload,
+    /// The stored vector's length. Filled for `Task` scope only; `None` for
+    /// `Domain` and `Procedure`.
+    // Read only by tests until a caller uses the Task scope.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub stored_norm: Option<f32>,
 }
+
+/// One page of the raw-distance lookup. `exhausted` is true only when the
+/// store has nothing further to give for the query: the SQL fetch came back
+/// short of its cap and the row limit did not cut the page.
+#[derive(Debug, Clone)]
+pub struct RawDistancePage {
+    pub rows: Vec<RawDistanceCandidate>,
+    // Read only by tests until a caller pages the Task scope.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub exhausted: bool,
+}
+
+/// The error text of a store without the `Task` scope lookup (the trait
+/// defaults). A caller tells it from other lookup failures by this text.
+pub const TASK_LOOKUP_UNSUPPORTED: &str = "task similarity lookup is not supported by this store";
 
 /// A candidate returned by the exact-content dedup lookup.
 #[derive(Debug, Clone)]
@@ -596,7 +616,13 @@ pub struct ExactContentCandidate {
 #[derive(Debug, Clone)]
 pub enum DedupCandidateScope {
     Domain,
-    Procedure { trigger: String },
+    Procedure {
+        trigger: String,
+    },
+    /// Live task rows (`memory_type = 'task'`).
+    // Built only by tests until a caller uses the Task scope.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Task,
 }
 
 /// Query parameters for `nearest_by_raw_distance`.
@@ -744,6 +770,43 @@ pub trait VectorStore: Send + Sync + AsAny {
         _query: RawDistanceQuery,
     ) -> Result<Vec<RawDistanceCandidate>> {
         Ok(Vec::new())
+    }
+
+    /// The raw-distance lookup with a statement of whether the store ran out
+    /// of rows. Default: `Task` scope is unsupported; other scopes answer
+    /// through `nearest_by_raw_distance` as a non-exhausted page, so a store
+    /// that overrides only that method keeps its candidates. A store that
+    /// overrides this method must not delegate back to a
+    /// `nearest_by_raw_distance` that calls it.
+    async fn nearest_page_by_raw_distance(
+        &self,
+        namespace: &str,
+        vector: Vec<f32>,
+        query: RawDistanceQuery,
+    ) -> Result<RawDistancePage> {
+        if matches!(query.scope, DedupCandidateScope::Task) {
+            return Err(anyhow::anyhow!(TASK_LOOKUP_UNSUPPORTED));
+        }
+        let rows = self
+            .nearest_by_raw_distance(namespace, vector, query)
+            .await?;
+        Ok(RawDistancePage {
+            rows,
+            exhausted: false,
+        })
+    }
+
+    /// Re-read one task row by exact id, in one store turn, under the same
+    /// store filters as the `Task` scope lookup. `None` when the row is
+    /// missing or filtered out.
+    // Called only by tests until a caller re-reads task rows.
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn task_row_still_eligible(
+        &self,
+        _namespace: &str,
+        _id: &str,
+    ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+        Err(anyhow::anyhow!(TASK_LOOKUP_UNSUPPORTED))
     }
 
     /// Exact UTF-8 content lookup over eligible active rows, independent of
