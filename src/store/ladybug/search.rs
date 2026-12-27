@@ -1915,6 +1915,11 @@ pub(super) fn raw_distance_row_passes(
     if memory_type != "procedure" && user_id == "auto-ingestor" {
         return false;
     }
+    // A task row whose metadata could not be parsed has no readable
+    // lifecycle, so it is not offered as a live task.
+    if memory_type == "task" && crate::rebac::is_damaged_metadata(metadata) {
+        return false;
+    }
     // ns-748: exclude superseded/staged-unpublished scoped rows.
     active.reaches(id, namespace, memory_type, metadata)
 }
