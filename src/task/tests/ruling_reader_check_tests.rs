@@ -28,6 +28,8 @@ async fn setup_reply_for_reader(
     root: &std::path::Path,
     principal: &str,
 ) -> Value {
+    // Setup writes skills and patches agents under HOME: never the real one.
+    let _home = crate::rebac::tests::HomeGuard::empty();
     let reply = with_authenticated_principal_for_test(
         principal,
         handle_task_setup(

@@ -485,7 +485,8 @@ fn a_failed_reread_keeps_the_text_the_file_holds() {
 /// `golden_rules` list holds keeps both fields byte for byte on a failed
 /// read: a line no entry claims, two entries on one line, a rule named
 /// twice, a line out of range or another rule's line, a blank id, a
-/// namespace outside `global` and the project, an entry
+/// namespace outside `global` and the project, an extra field, a line not
+/// in the `[type] id: text` shape, an entry
 /// with no `line`, or entries in the older text-carrying shape.
 #[test]
 fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
@@ -541,6 +542,10 @@ fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
                 entry("OtherProj", "g-a", json!(0)),
                 entry("global", "g-b", json!(1))
             ]),
+            json!([
+                { "namespace": "global", "id": "g-a", "line": 0, "content": "ALWAYS: rule a" },
+                entry("global", "g-b", json!(1))
+            ]),
             json!([{ "namespace": "global", "id": "g-a" }, entry("global", "g-b", json!(1))]),
             json!([
                 entry("global", "g-a", json!(0)),
@@ -568,6 +573,20 @@ fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
             accepted.is_empty() && changed.is_empty(),
             "accepted as saying which rules: {accepted:#?}; rule fields changed: {changed:#?}"
         );
+
+        // Well-formed sources over a line not in the `[type] id: text` shape.
+        for broken in ["broken] g-a: rule a", "[] g-a: rule a", "[a b] g-a: rule a"] {
+            let mut file = written.clone();
+            file["golden_rules"][0] = json!(broken);
+            assert!(
+                !rule_reread::says_which_rules(file.as_object().unwrap(), NS),
+                "{broken}"
+            );
+            std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+            let before = rule_fields(root.path());
+            refresh_active_session_file(&faulty, root.path(), NS, &collected, None, None).await;
+            assert_eq!(rule_fields(root.path()), before, "{broken}");
+        }
     });
 }
 

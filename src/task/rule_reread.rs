@@ -208,7 +208,8 @@ fn is_rendered_notice(line: &str, named: &[&str]) -> bool {
 
 /// The rules a session file says its `golden_rules` list holds. `None` when
 /// it does not say: the key or the list is missing or malformed; an entry has
-/// a blank namespace or id, names a namespace other than `global` and
+/// a field other than `namespace`, `id` and `line`, a blank namespace or id,
+/// names a namespace other than `global` and
 /// `namespace` (no read would ever recheck it), names a rule twice, or claims
 /// a line that does
 /// not exist, another entry's line, or a line that is not its rule's; or the
@@ -227,6 +228,11 @@ fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRu
         .as_array()?
         .iter()
         .map(|entry| {
+            // Exactly `namespace`, `id` and `line`: an entry with any other
+            // field was not written by this build.
+            if entry.as_object()?.len() != 3 {
+                return None;
+            }
             let text = |key: &str| {
                 entry
                     .get(key)?
@@ -252,11 +258,11 @@ fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRu
             return None;
         }
         if let Some(line) = s.line {
-            let is_its_line = lines
-                .get(line)?
-                .split_once("] ")?
-                .1
-                .starts_with(&format!("{}: ", s.id));
+            // `golden_rule_line`'s shape: `[<memory type>] <id>: <text>`.
+            let (memory_type, rest) = lines.get(line)?.strip_prefix('[')?.split_once("] ")?;
+            let is_its_line = !memory_type.is_empty()
+                && !memory_type.contains(|c: char| c.is_whitespace() || c == '[' || c == ']')
+                && rest.starts_with(&format!("{}: ", s.id));
             if !is_its_line || std::mem::replace(&mut claimed[line], true) {
                 return None;
             }
