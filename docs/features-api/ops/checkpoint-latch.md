@@ -62,7 +62,14 @@ becomes the latch's cause and its warning is printed.
 A forced post-commit checkpoint (COPY FROM, CREATE INDEX) that fails with a
 storage error does not latch at all: lbug reports that the commit's changes are
 not in the WAL, so only a later CHECKPOINT keeps them. The next CHECKPOINT is
-that one, and it latches if it fails the same way.
+that one, and it latches if it fails the same way. The latch then remembers the
+failed forced commit until a checkpoint succeeds: its storage warning, skip error
+and close warning add that a restart may lose those changes, and to save a copy
+of the store directory first.
+
+If turning the engine's own checkpointing off fails (the `CALL` itself errors,
+which needs a broken connection), a warning says the engine may keep retrying
+until restart. NeuroStrata's own checkpoints stay stopped either way.
 
 ## 2. What it costs while it is set
 

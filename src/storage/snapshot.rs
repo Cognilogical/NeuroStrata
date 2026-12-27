@@ -128,17 +128,18 @@ pub struct StorageStatus {
     #[serde(default)]
     pub wal_age_secs: Option<u64>,
     /// Whether this process stopped checkpointing because one ran out of
-    /// buffer pool (#211). While set, the engine's `auto_checkpoint` and
-    /// `force_checkpoint_on_close` are off on the shared database config, so
-    /// writes stay in the write-ahead log until a later checkpoint succeeds or
-    /// the process is restarted with a larger pool. Defaults to `false` so
-    /// older clients deserialize the status unchanged.
+    /// buffer pool (#211) or failed with a storage or IO error. While set, the
+    /// engine's `auto_checkpoint` and `force_checkpoint_on_close` are off on
+    /// the shared database config, so writes stay in the write-ahead log until
+    /// a later checkpoint succeeds or the process restarts. Defaults to `false`
+    /// so older clients deserialize the status unchanged.
     #[serde(default)]
     pub checkpoints_stopped: bool,
     /// Checkpoints skipped because `checkpoints_stopped` was set (#211). A
     /// skip is not an attempt: it is counted here and never in
-    /// `checkpoint_failures`, which only moves when a CHECKPOINT ran and
-    /// failed. Monotonic for the life of the process.
+    /// `checkpoint_failures`, which moves when a periodic or explicit
+    /// checkpoint failed, including one that timed out waiting for the store.
+    /// Monotonic for the life of the process.
     #[serde(default)]
     pub checkpoint_skips: u64,
 }
@@ -264,7 +265,9 @@ pub fn list_wal_recovery_artifacts(
 }
 
 /// Prune WAL recovery artifacts beside `store_path` beyond `keep` (clamped to
-/// at least 1), returning the removed paths (#195).
+/// at least 1), returning the removed paths (#195). Only tests call it; the
+/// store prunes through [`prune_wal_recovery_artifacts_except`].
+#[cfg(test)]
 pub fn prune_wal_recovery_artifacts(store_path: &Path, keep: usize) -> Vec<PathBuf> {
     prune_wal_recovery_artifacts_except(store_path, keep, &[])
 }
@@ -273,7 +276,7 @@ pub fn prune_wal_recovery_artifacts(store_path: &Path, keep: usize) -> Vec<PathB
 /// `keep_paths`**, returning the removed paths (#207).
 ///
 /// The retained set is the newest `keep` artifacts (as
-/// [`prune_wal_recovery_artifacts`] does) **plus** every protected path, so a
+/// `prune_wal_recovery_artifacts` does) **plus** every protected path, so a
 /// caller that has just recorded copies of the current WAL pair cannot have one
 /// of them deleted by a retention budget of 1. Protected paths that already fall
 /// inside the newest `keep` are not double-counted; ones outside it simply
@@ -668,7 +671,7 @@ pub fn sha256_file(path: &Path) -> Result<String, SnapshotError> {
             })
             .filter(|e| e.path().is_file() || e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
             .collect();
-        entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let p = entry.path();
             let mut file = File::open(&p)?;

@@ -774,3 +774,141 @@ async fn an_ordinary_query_storage_failure_does_not_latch() {
     assert!(!store.checkpoints.is_stopped());
     assert_eq!(setting(&store, "auto_checkpoint").await, "true");
 }
+
+const DISK_FULL: &str = "Query execution failed: Storage exception: String dictionary index is \
+                         outside the offset table.";
+
+/// After a forced post-commit checkpoint fails with a storage error, lbug
+/// keeps that commit out of the WAL. If our next CHECKPOINT then latches on a
+/// storage error, nothing checkpoints before a restart, so the storage
+/// messages must say a restart may lose those changes.
+#[tokio::test]
+async fn a_failed_forced_commit_is_named_in_the_storage_latch_messages() {
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let result: Result<()> = store
+        .with_conn(|_| Err(forced_post_commit_error(DISK_FULL)))
+        .await;
+    assert!(result.is_err());
+    assert!(
+        !store.checkpoints.is_stopped(),
+        "the forced failure does not latch"
+    );
+    assert!(store.checkpoints.has_unflushed_forced_commit());
+
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            stop_checkpoints_after_failure(conn, &latch, &anyhow::anyhow!(DISK_FULL), true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    use crate::traits::VectorStore;
+    let skip = store.checkpoint().await.expect_err("skipped").to_string();
+    assert!(skip.contains("COPY FROM or CREATE INDEX"), "{skip}");
+    assert!(skip.contains("may lose them"), "{skip}");
+    let close = store.checkpoints.close_warning();
+    assert!(close.contains("COPY FROM or CREATE INDEX"), "{close}");
+}
+
+/// Without a failed forced commit the storage messages carry no such note,
+/// and a successful checkpoint clears the mark.
+#[tokio::test]
+async fn a_successful_checkpoint_clears_the_failed_forced_commit() {
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let result: Result<()> = store
+        .with_conn(|_| Err(forced_post_commit_error(DISK_FULL)))
+        .await;
+    assert!(result.is_err());
+    assert!(store.checkpoints.has_unflushed_forced_commit());
+    use crate::traits::VectorStore;
+    store
+        .checkpoint()
+        .await
+        .expect("a healthy store checkpoints");
+    assert!(!store.checkpoints.has_unflushed_forced_commit());
+
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            stop_checkpoints_after_failure(conn, &latch, &anyhow::anyhow!(DISK_FULL), true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let skip = store.checkpoint().await.expect_err("skipped").to_string();
+    assert!(!skip.contains("COPY FROM"), "{skip}");
+}
+
+/// Set in the child process of [`latch_warnings_survive_a_full_disk_behind_stderr`].
+const STDERR_CHILD: &str = "NEUROSTRATA_TEST_STDERR_CHILD";
+
+/// The child half: with stderr on a full device, latch a store on a storage
+/// error (its warning and the close warning go to stderr) and, as the control,
+/// print once with `eprintln!`, which panics there. Does nothing unless the
+/// parent set [`STDERR_CHILD`].
+#[tokio::test]
+async fn stderr_child_latches_a_store() {
+    let Ok(mode) = std::env::var(STDERR_CHILD) else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            stop_checkpoints_after_failure(conn, &latch, &anyhow::anyhow!(DISK_FULL), true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(store.checkpoints.is_stopped());
+    crate::util::stderr_line(format_args!("{}", store.checkpoints.close_warning()));
+    if mode == "eprintln" {
+        eprintln!("this write fails, and eprintln! panics");
+    }
+}
+
+/// A warning written to a full disk must not panic the process. Runs this test
+/// binary again with stderr on /dev/full: the latch's warnings pass, and
+/// `eprintln!` in the same place fails, so the setup really breaks stderr.
+#[cfg(unix)]
+#[test]
+fn latch_warnings_survive_a_full_disk_behind_stderr() {
+    let full = std::path::Path::new("/dev/full");
+    if !full.exists() {
+        return; // macOS has no /dev/full
+    }
+    let module = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, m)| m);
+    let run = |mode: &str| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("{module}::stderr_child_latches_a_store"),
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(STDERR_CHILD, mode)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::OpenOptions::new().write(true).open(full).unwrap())
+            .status()
+            .unwrap()
+    };
+    assert!(
+        run("latch").success(),
+        "a latch warning panicked on a full disk"
+    );
+    assert!(
+        !run("eprintln").success(),
+        "eprintln! did not fail: /dev/full is not breaking stderr, so nothing was tested"
+    );
+}

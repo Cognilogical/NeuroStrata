@@ -165,9 +165,8 @@ impl LadybugStore {
             }
         };
         if let Some(active) = &preserved.active {
-            // Through stderr_line, like the latch's own warnings, so these
-            // lines cannot panic on a full disk behind stderr. Other prints
-            // in the open path still use eprintln!.
+            // Through stderr_line, like every store print, so these lines
+            // cannot panic on a full disk behind stderr.
             crate::util::stderr_line(format_args!(
                 "WARNING: the last shutdown was not clean -- a {} byte write-ahead log was left behind. Recovering what it still holds.",
                 std::fs::metadata(active).map(|m| m.len()).unwrap_or(0)

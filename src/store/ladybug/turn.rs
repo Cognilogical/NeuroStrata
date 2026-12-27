@@ -1044,11 +1044,11 @@ impl LadybugStore {
             if let Some(message) = outcome.as_ref().err().and_then(store_busy_message) {
                 tracing::debug!("write turn ended busy: {message}");
             }
-            eprintln!(
+            crate::util::stderr_line(format_args!(
                 "DIAGNOSTIC: gave up waiting on {} -- engine: {}",
                 what,
                 engine_stats()
-            );
+            ));
         }
 
         // Dirty marking moved into the blocking task: a caller that gave up
