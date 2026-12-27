@@ -1,0 +1,11 @@
+--- a/src/store/ladybug.rs
++++ b/src/store/ladybug.rs
+@@ -18824,7 +18824,7 @@
+     let mut frontier: Vec<String> = vec![seed_id.clone()];
+     let mut seen: std::collections::HashSet<String> = [seed_id].into_iter().collect();
+
+-    for _hop in 0..max_hops {
++    for _hop in 0..max_hops.min(1) {
+         if frontier.is_empty() {
+             break;
+         }

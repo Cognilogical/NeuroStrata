@@ -1,0 +1,11 @@
+--- a/src/store/ladybug.rs
++++ b/src/store/ladybug.rs
+@@ -15454,7 +15454,7 @@
+         reject_quarantine_namespace(namespace, "publishing a generation")?;
+         reject_embedded_namespace(namespace, "publishing a generation")?;
+         #[cfg(test)]
+-        publication_phase_barrier("staged", generation);
++
+         let namespace = namespace.to_string();
+         let refresh_ns = namespace.clone();
+         let source_key = source_key.to_string();

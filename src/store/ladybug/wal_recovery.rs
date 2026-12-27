@@ -1456,8 +1456,9 @@ pub(super) fn recover_from_wal_failure(
     preserved: &PreservedPair,
 ) -> Result<(Database, OpenProvenance)> {
     use crate::store::wal_accounting::{
-        classify_pair, classify_pair_with_applied, consumed_sides, disposition,
-        emulated_applied_records, Disposition, SideSet, WalAccounting, WalPairBytes,
+        classify_pair, classify_pair_after_failed_lenient_replay, classify_pair_with_applied,
+        consumed_sides, disposition, emulated_applied_records, Disposition, SideSet, WalAccounting,
+        WalPairBytes,
     };
 
     let err_msg = error.to_string();
@@ -1637,24 +1638,6 @@ pub(super) fn recover_from_wal_failure(
         lenient.is_ok(),
     );
     let pair = pair_observation(pre, post, foreign).consumed(consumed);
-    // The engine's replay result is not exposed by the binding
-    // (`neurostrata-5lam`), so the accounting emulates it from what the
-    // failed open proved about the WAL (`#228`):
-    //
-    // * a record-level failure means the lenient replay stops at the same
-    //   record and applies nothing, so the engine removes the frozen WAL
-    //   without applying a thing;
-    // * a header-level failure (the checksum-config mismatch) or a torn tail
-    //   leaves the records themselves intact, so the engine replays them
-    //   under the WAL header's own checksum setting and only then retires the
-    //   file.
-    //
-    // The emulation is built on **committed work**, never on "the WAL held
-    // some frames": a lone `BEGIN` frame commits nothing, so the engine
-    // applies nothing and retires the file (`#228`).
-    let applied = emulated_applied_records(integrity_failure, pre.1.scan);
-    let verdict = classify_pair_with_applied(pair, applied);
-
     let unverified_db = match lenient {
         Ok(handle) => handle,
         Err(retry_e) => {
@@ -1664,12 +1647,19 @@ pub(super) fn recover_from_wal_failure(
             // The verdict was computed from the pre-replay scan and the sizes
             // measured right after the attempt; a failed lenient open does not
             // make it irrelevant (`#207` C3).
-            return match lenient_failure_action(verdict) {
+            //
+            // The disposition of a *failed* lenient replay is computed with
+            // the failed-replay classification (`#1030`): the success-shaped
+            // verdict cannot represent "the replay failed, applied nothing,
+            // and kept a WAL whose scan proves a commit", and classifying
+            // that shape as a replay would discard a proven commit.
+            let failed_verdict = classify_pair_after_failed_lenient_replay(pair);
+            return match lenient_failure_action(failed_verdict) {
                 LenientFailure::Refuse => {
                     let restore = sides_to_restore(pre, post);
                     Err(wal_refusal(
                         local_path,
-                        verdict,
+                        failed_verdict,
                         pre,
                         post,
                         preserved,
@@ -1696,6 +1686,24 @@ pub(super) fn recover_from_wal_failure(
             };
         }
     };
+
+    // The engine's replay result is not exposed by the binding
+    // (`neurostrata-5lam`), so the accounting emulates it from what the
+    // successful open proved about the WAL (`#228`):
+    //
+    // * a record-level failure means the lenient replay stops at the same
+    //   record and applies nothing, so the engine removes the frozen WAL
+    //   without applying a thing;
+    // * a header-level failure (the checksum-config mismatch) or a torn tail
+    //   leaves the records themselves intact, so the engine replays them
+    //   under the WAL header's own checksum setting and only then retires the
+    //   file.
+    //
+    // The emulation is built on **committed work**, never on "the WAL held
+    // some frames": a lone `BEGIN` frame commits nothing, so the engine
+    // applies nothing and retires the file (`#228`).
+    let applied = emulated_applied_records(integrity_failure, pre.1.scan);
+    let verdict = classify_pair_with_applied(pair, applied);
 
     match disposition(verdict, pair) {
         Disposition::Proceed => {

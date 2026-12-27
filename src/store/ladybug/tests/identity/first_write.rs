@@ -1,0 +1,366 @@
+use super::*;
+use crate::store::ladybug::tests::common::{
+    read_sidecar, restore_model_env, serving_descriptor_dims, serving_descriptor_for,
+    store_state_fixture, store_state_payload, without_model_env, write_embedders_config,
+};
+use serde_json::json;
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn fresh_unrecorded_first_write_refuses_stale_serving_until_restart() {
+    // Regression test for issue #73 (Codex finding T5 on PR #66).
+    // During the first daemon start, the pending model-choice
+    // marker exists while `build_embedder()` is still loading the
+    // default model and the DB does not yet exist. The user picks
+    // the Q model in that window: the pick persists (configured =
+    // NomicEmbedTextV15Q) while this process still serves the
+    // default (NomicEmbedTextV15 FP32). At its first init, serving
+    // != configured, so `maintain_store_state` writes no pristine
+    // sidecar and the store stays FreshUnrecorded. A first write
+    // in that window must refuse with restart-to-apply guidance —
+    // before this fix the guard skipped FreshUnrecorded stores, so
+    // the write committed FP32 vectors and the flip recorded FP32
+    // as the data-bearing identity, after which the restart under
+    // the chosen Q model refused to open the store at all.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
+    let previous = without_model_env();
+    let dims = 768;
+    let fx = store_state_fixture("t5-q-pick-during-first-start", "NomicEmbedTextV15Q");
+    std::fs::write(
+        fx.config_dir.join("embedders.json"),
+        format!("[{{\"model_name\":\"NomicEmbedTextV15Q\",\"dimensions\":{dims}}}]"),
+    )
+    .expect("write Q fixture config");
+
+    // The first-start process: its embedder was built before the
+    // pick landed, so it serves the default FP32 model while the
+    // configuration already names Q.
+    let store = LadybugStore::for_testing(&fx.db, dims)
+        .expect("open temp database")
+        .with_embed_config_dir(&fx.config_dir)
+        .with_serving_descriptor(Some(serving_descriptor_dims("NomicEmbedTextV15", dims)));
+    store.init("probe").await.expect("init");
+    assert!(
+        !crate::model_choice::store_state_path(&fx.db).exists(),
+        "serving != configured at first init: no pristine sidecar is written, \
+             so the store stays FreshUnrecorded into its first write"
+    );
+
+    let refused = store
+        .upsert("probe", "m1", vec![0.1; dims], store_state_payload())
+        .await;
+    let err = refused
+        .expect_err("a first write under stale serving on a FreshUnrecorded store must be refused");
+    let message = restart_to_apply_message(&err)
+        .expect("the refusal must be the typed restart-to-apply error");
+    assert!(
+        message.contains("Restart the daemon"),
+        "the refusal must carry the restart guidance that resolves it: {message}"
+    );
+    assert!(
+        message.contains("'NomicEmbedTextV15'") && message.contains("'NomicEmbedTextV15Q'"),
+        "the refusal names the serving and configured models: {message}"
+    );
+    assert!(
+        !crate::model_choice::store_state_path(&fx.db).exists(),
+        "a refused first write records no identity: no sidecar may appear"
+    );
+    let rows = store
+        .list("probe", None, None)
+        .await
+        .expect("list after refusal");
+    assert!(rows.is_empty(), "a refused first write lands no row");
+    drop(store);
+
+    // The restart the guidance demands: a fresh process serving
+    // the configured Q model opens the store cleanly and accepts
+    // the first write under Q.
+    let restarted = LadybugStore::for_testing(&fx.db, dims)
+        .expect("reopen temp database")
+        .with_embed_config_dir(&fx.config_dir)
+        .with_serving_descriptor(Some(serving_descriptor_dims("NomicEmbedTextV15Q", dims)));
+    restarted
+        .init("probe")
+        .await
+        .expect("the store opens cleanly under the chosen Q model after restart");
+    restarted
+        .upsert("probe", "m1", vec![0.1; dims], store_state_payload())
+        .await
+        .expect("the first write under the chosen model succeeds after restart");
+    let found = restarted
+        .search("probe", vec![0.1; dims], 5, false, false)
+        .await
+        .expect("search under the chosen model");
+    assert!(
+        !found.is_empty(),
+        "the row written after restart is searchable under Q"
+    );
+    drop(restarted);
+    let _ = std::fs::remove_dir_all(&fx.root);
+    restore_model_env(previous);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn fresh_unrecorded_flip_records_serving_only_when_it_matches_configured() {
+    // PREMISE REVISED (issue #73): this test was
+    // `fresh_unrecorded_flip_prefers_the_serving_descriptor` and
+    // pinned the opposite behavior — an upsert on a
+    // FreshUnrecorded store under a serving descriptor that
+    // disagreed with the configuration was expected to succeed
+    // ("the pristine guard does not cover FreshUnrecorded
+    // stores") and the flip to record that serving descriptor as
+    // the data-bearing identity. That premise was the defect: a
+    // setup pick persisted while the first-start process still
+    // serves the default model makes serving != configured, and
+    // letting the write land records an identity the user did not
+    // choose, bricking the store at the restart setup demands.
+    // The flip's serving preference survives only where it is
+    // sound — when serving == configured, the serving descriptor
+    // (the model that produced the vectors) is what the flip
+    // records.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
+    let previous = without_model_env();
+    let fx = store_state_fixture("a5-flip-prefers-serving", "BGESmallENV15");
+    let store = LadybugStore::for_testing(&fx.db, 4)
+        .expect("open temp database")
+        .with_embed_config_dir(&fx.config_dir);
+    store.init("probe").await.expect("init");
+    assert!(
+        !crate::model_choice::store_state_path(&fx.db).exists(),
+        "an unbound init of a fresh store records nothing"
+    );
+
+    // The stale-serving shape the old premise allowed: serving
+    // bound after init to a model the configuration does not
+    // name. The write is now refused, and no identity is recorded.
+    store.set_serving_descriptor(Some(serving_descriptor_for("ModelServed")));
+    let refused = store
+        .upsert(
+            "probe",
+            "m1",
+            vec![0.1, 0.2, 0.3, 0.4],
+            store_state_payload(),
+        )
+        .await;
+    let err = refused.expect_err(
+        "the pristine guard now covers FreshUnrecorded stores: \
+             a stale-serving first write must be refused",
+    );
+    assert!(
+        restart_to_apply_message(&err).is_some(),
+        "the refusal must be the typed restart-to-apply error: {err}"
+    );
+    assert!(
+        !crate::model_choice::store_state_path(&fx.db).exists(),
+        "a refused first write records no identity"
+    );
+
+    // Bound to the configured model instead, the same write lands
+    // and the flip records the serving descriptor as data-bearing.
+    store.set_serving_descriptor(Some(serving_descriptor_for("BGESmallENV15")));
+    store
+        .upsert(
+            "probe",
+            "m1",
+            vec![0.1, 0.2, 0.3, 0.4],
+            store_state_payload(),
+        )
+        .await
+        .expect("a first write whose serving matches the configuration proceeds");
+    let sidecar = read_sidecar(&fx.db);
+    assert_eq!(sidecar["has_data"], json!(true));
+    assert_eq!(
+            sidecar["descriptor"]["model"],
+            json!("BGESmallENV15"),
+            "the flip records the serving descriptor, which the guard has verified against the configured one"
+        );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&fx.root);
+    restore_model_env(previous);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn direct_report_first_open_then_normal_start_records_and_enforces_identity() {
+    // Regression test for issue #74 (Codex finding T4 on PR #66).
+    // A fresh install whose first DB touch is the metadata-only
+    // path (`direct_report` in main.rs: construct the store and
+    // init it with NO embedder bound, so no model download is
+    // triggered) creates the DB file but records no sidecar —
+    // by design, a non-serving open never moves the record. The
+    // defect: that bare file makes every later construction see
+    // `db_preexisting == true`, so the store classifies
+    // LockedUnknown forever and no later serving open can adopt
+    // or enforce the setup model choice. The first touch must
+    // not destroy fresh-store provenance: a later normal start
+    // (serving bound, serving == configured) on the still-empty
+    // store records the pristine identity, and the store is
+    // enforceable afterwards exactly like a Recorded store.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
+    let previous = without_model_env();
+    let fx = store_state_fixture("t4-direct-report-first", "BGESmallENV15");
+
+    // The metadata-only first touch, constructed the way
+    // `direct_report` constructs it: no serving descriptor.
+    let report = LadybugStore::for_testing(&fx.db, 4)
+        .expect("open temp database")
+        .with_embed_config_dir(&fx.config_dir);
+    report.init("probe").await.expect("init");
+    assert!(fx.db.exists(), "the metadata-only open creates the DB file");
+    assert!(
+        !crate::model_choice::store_state_path(&fx.db).exists(),
+        "a non-serving open records no descriptor"
+    );
+    drop(report);
+
+    // The normal start: serving bound and matching the
+    // configuration. The still-empty store's identity must
+    // become recordable — the pristine sidecar names the
+    // configured/serving model.
+    let store = LadybugStore::for_testing(&fx.db, 4)
+        .expect("reopen temp database")
+        .with_embed_config_dir(&fx.config_dir)
+        .with_serving_descriptor(Some(serving_descriptor_for("BGESmallENV15")));
+    store.init("probe").await.expect("init");
+    let sidecar = read_sidecar(&fx.db);
+    assert_eq!(
+        sidecar["has_data"],
+        json!(false),
+        "the normal start records the pristine identity after a metadata-only first touch"
+    );
+    assert_eq!(sidecar["descriptor"]["model"], json!("BGESmallENV15"));
+
+    // Recordable means writable under that identity, and the
+    // first write flips the record to data-bearing under it.
+    store
+        .upsert(
+            "probe",
+            "m1",
+            vec![0.1, 0.2, 0.3, 0.4],
+            store_state_payload(),
+        )
+        .await
+        .expect("the first write under the recorded identity succeeds");
+    let sidecar = read_sidecar(&fx.db);
+    assert_eq!(sidecar["has_data"], json!(true));
+    assert_eq!(sidecar["descriptor"]["model"], json!("BGESmallENV15"));
+    drop(store);
+
+    // Enforceable afterwards: reopening the now data-bearing
+    // store under a different model is refused by the identity
+    // check, the same enforcement a Recorded store gets.
+    write_embedders_config(&fx.config_dir, "GTEBaseENV15");
+    let refused = LadybugStore::for_testing(&fx.db, 4)
+        .expect("reopen temp database")
+        .with_embed_config_dir(&fx.config_dir)
+        .with_serving_descriptor(Some(serving_descriptor_for("GTEBaseENV15")));
+    let err = refused
+        .init("probe")
+        .await
+        .expect_err("a differing model is refused once identity is recorded and data-bearing");
+    assert!(
+        embedding_identity_refusal_message(&err).is_some(),
+        "the refusal must be the typed identity refusal: {err}"
+    );
+    drop(refused);
+    let _ = std::fs::remove_dir_all(&fx.root);
+    restore_model_env(previous);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn refused_first_write_then_restart_under_chosen_model_records_identity() {
+    // The combined path from issue #74's additional requirement
+    // (the restart leg of issue #73's scenario): a first write is
+    // refused (stale serving on a FreshUnrecorded store), leaving
+    // a DB file with no data rows and no sidecar. On the next
+    // start under the chosen (configured) model the store
+    // previously classified LockedUnknown and no identity was
+    // ever recorded. After the fix the combined path works end
+    // to end: the restart records the pristine identity under
+    // the chosen model, and writes are accepted and recorded
+    // under that identity.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
+    let previous = without_model_env();
+    let fx = store_state_fixture("t4-refused-write-restart", "GTEBaseENV15");
+
+    // The first-start process serves the stale model while the
+    // configuration already names the chosen one.
+    let store = LadybugStore::for_testing(&fx.db, 4)
+        .expect("open temp database")
+        .with_embed_config_dir(&fx.config_dir)
+        .with_serving_descriptor(Some(serving_descriptor_for("BGESmallENV15")));
+    store.init("probe").await.expect("init");
+    assert!(
+        !crate::model_choice::store_state_path(&fx.db).exists(),
+        "serving != configured at first init: no pristine sidecar is written"
+    );
+    let refused = store
+        .upsert(
+            "probe",
+            "m1",
+            vec![0.1, 0.2, 0.3, 0.4],
+            store_state_payload(),
+        )
+        .await;
+    let err = refused.expect_err("the stale-serving first write must be refused");
+    assert!(
+        restart_to_apply_message(&err).is_some(),
+        "the refusal must be the typed restart-to-apply error: {err}"
+    );
+    assert!(
+        !crate::model_choice::store_state_path(&fx.db).exists(),
+        "a refused first write records no identity"
+    );
+    let rows = store
+        .list("probe", None, None)
+        .await
+        .expect("list after refusal");
+    assert!(rows.is_empty(), "a refused first write lands no row");
+    drop(store);
+
+    // The restart under the chosen model: the pristine identity
+    // is recorded (sidecar names the configured model, pristine
+    // until data lands), then the write is accepted and the
+    // flip records has_data under that same descriptor.
+    let restarted = LadybugStore::for_testing(&fx.db, 4)
+        .expect("reopen temp database")
+        .with_embed_config_dir(&fx.config_dir)
+        .with_serving_descriptor(Some(serving_descriptor_for("GTEBaseENV15")));
+    restarted.init("probe").await.expect("init after restart");
+    let sidecar = read_sidecar(&fx.db);
+    assert_eq!(
+        sidecar["has_data"],
+        json!(false),
+        "the restart under the chosen model records the pristine identity"
+    );
+    assert_eq!(sidecar["descriptor"]["model"], json!("GTEBaseENV15"));
+    restarted
+        .upsert(
+            "probe",
+            "m1",
+            vec![0.1, 0.2, 0.3, 0.4],
+            store_state_payload(),
+        )
+        .await
+        .expect("the first write under the chosen model succeeds after restart");
+    let sidecar = read_sidecar(&fx.db);
+    assert_eq!(sidecar["has_data"], json!(true));
+    assert_eq!(
+        sidecar["descriptor"]["model"],
+        json!("GTEBaseENV15"),
+        "the flip records has_data under the chosen model's descriptor"
+    );
+    let found = restarted
+        .search("probe", vec![0.1, 0.2, 0.3, 0.4], 5, false, false)
+        .await
+        .expect("search under the chosen model");
+    assert!(
+        !found.is_empty(),
+        "the row written after restart is searchable"
+    );
+    drop(restarted);
+    let _ = std::fs::remove_dir_all(&fx.root);
+    restore_model_env(previous);
+}

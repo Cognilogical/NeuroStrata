@@ -33,6 +33,7 @@ pub enum SourceKind {
 /// `kind`/`category` fields on `TaskCandidate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum CandidateKind {
     Task,
     Fact,
@@ -53,6 +54,7 @@ impl std::fmt::Display for CandidateKind {
 
 /// Map a brief-style `category` string ("fact" | "decision" | "rule_candidate")
 /// to a `CandidateKind`. Unknown or absent categories fall back to `Task`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn category_to_kind(category: &Option<String>) -> CandidateKind {
     match category.as_deref() {
         Some("fact") => CandidateKind::Fact,
@@ -579,7 +581,7 @@ pub async fn undisposed_high_confidence_obligations(
                 .as_ref()
                 .and_then(|p| p.parent_task_id.as_deref())
                 .or(c.task_id.as_deref());
-            scoped_parent.map_or(true, |pt| pt == parent)
+            scoped_parent.is_none_or(|pt| pt == parent)
         });
     }
     Ok(obligations)
@@ -838,6 +840,69 @@ mod tests {
             got
         );
         assert_eq!(got[0].title, "Fix login");
+    }
+
+    /// Only the `disposition` filter is sent: a `review_state` filter would
+    /// hide a listing that ignores the disposition.
+    #[tokio::test]
+    async fn list_candidates_filters_on_disposition() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(
+                dir.path().join("intake.lbug").to_string_lossy().to_string(),
+                4,
+            )
+            .expect("open temp database"),
+        );
+        let ns = "intake-disposition-test";
+        store.init(ns).await.expect("create schema");
+
+        for (rev, digest) in [("rev-1", "digest-1"), ("rev-2", "digest-2")] {
+            let out = handle_intake(
+                json!({
+                    "namespace": ns,
+                    "source_revision": rev,
+                    "source_digest": digest,
+                    "text": "TODO: fix the offset pagination bug",
+                }),
+                store.clone(),
+            )
+            .await;
+            assert!(!out.contains("ERROR"), "intake {} failed: {}", rev, out);
+        }
+        let ids = page_of(
+            handle_intake_list(
+                json!({"namespace": ns, "mode": "candidates"}),
+                store.clone(),
+            )
+            .await,
+            "candidates",
+        );
+        assert_eq!(ids.len(), 2, "one candidate per receipt: {ids:?}");
+
+        let out = handle_intake_resolve(
+            json!({
+                "namespace": ns,
+                "candidate_id": ids[0],
+                "disposition": "dismissed",
+                "cas_version": 1,
+            }),
+            store.clone(),
+        )
+        .await;
+        assert!(!out.contains("ERROR"), "resolve failed: {out}");
+
+        let out = handle_intake_list(
+            json!({"namespace": ns, "mode": "candidates", "disposition": "pending"}),
+            store.clone(),
+        )
+        .await;
+        let pending: Value = serde_json::from_str(&out).expect("parse pending");
+        assert_eq!(pending["count"], json!(1), "{out}");
+        assert_eq!(pending["total"], json!(1), "{out}");
+        assert_eq!(pending["candidates"][0]["id"], json!(ids[1]), "{out}");
     }
 
     /// End-to-end probe of the IntakeStore handlers against a real temp
