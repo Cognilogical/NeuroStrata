@@ -1175,21 +1175,26 @@ test('hook runner rotates the deferred Golden Rules window on PostToolUse', asyn
       assert.equal(call.status, 0, call.stderr)
       return JSON.parse(call.stdout).hookSpecificOutput.additionalContext
     }
-    const first = run('call-1')
-    const second = run('call-2')
-    assert.match(first, /\[NeuroStrata Golden Rule Manifest\]/)
-    assert.match(second, /\[NeuroStrata Golden Rule Manifest\]/)
-    const deferred = (frame) =>
-      frame.split('\n').find((line) => line.startsWith('  - rule:'))
-    assert.notEqual(
-      deferred(first),
-      deferred(second),
-      'consecutive tool calls must show the next deferred rule'
-    )
+    const shown = (frame) =>
+      (frame ?? '').split('\n').filter((line) => line.startsWith('  - rule:'))
+    const seen = new Set()
+    const frames = []
+    for (let i = 1; i <= 6; i++) {
+      const frame = run(`call-${i}`)
+      frames.push(frame)
+      for (const line of shown(frame)) {
+        // Every rule sent is whole, never cut.
+        assert.match(line, /^  - rule:deferred-\d-x{900} \| s{512}$/)
+        seen.add(line.match(/deferred-(\d)/)[1])
+      }
+    }
+    assert.doesNotMatch(frames[0], /\[NeuroStrata Golden Rule Manifest\]/)
+    assert.match(frames[0], /\[NeuroStrata Golden Rules Not Shown\]/)
+    assert.notEqual(shown(frames[0])[0], shown(frames[1])[0])
+    assert.equal(seen.size, 5, `rules sent: ${[...seen]}`)
     const saved = JSON.parse(
       readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
     )
-    assert.equal(saved.working_set.rule_window_seq, 2)
     assert.equal(saved.working_set.turn_seq, 0)
   } finally {
     rmSync(root, { recursive: true, force: true })

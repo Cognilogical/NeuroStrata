@@ -1,0 +1,842 @@
+{
+  "const:store::ladybug::tests::common::PROBE_SOURCE": {
+    "PROBE_SOURCE": "pub(incrate::store::ladybug::tests)"
+  },
+  "const:store::ladybug::tests::common::SCAN_FORM_A": {
+    "SCAN_FORM_A": "pub(incrate::store::ladybug::tests)"
+  },
+  "const:store::ladybug::tests::common::SCAN_FORM_B": {
+    "SCAN_FORM_B": "pub(incrate::store::ladybug::tests)"
+  },
+  "const:store::ladybug::tests::common::store_migration::DIMS": {
+    "DIMS": "pub(incrate::store::ladybug::tests)"
+  },
+  "const:store::ladybug::tests::generations::support::CRASH_CHILD_VAR": {
+    "CRASH_CHILD_VAR": "pub(incrate::store::ladybug::tests)"
+  },
+  "const:store::ladybug::tests::generations::support::CRASH_DB_VAR": {
+    "CRASH_DB_VAR": "pub(incrate::store::ladybug::tests)"
+  },
+  "const:store::ladybug::tests::generations::support::CRASH_GENERATION_VAR": {
+    "CRASH_GENERATION_VAR": "pub(incrate::store::ladybug::tests)"
+  },
+  "const:store::ladybug::tests::generations::support::CRASH_MARKER_VAR": {
+    "CRASH_MARKER_VAR": "pub(incrate::store::ladybug::tests)"
+  },
+  "const:store::ladybug::tests::generations::support::CRASH_PHASE_VAR": {
+    "CRASH_PHASE_VAR": "pub(incrate::store::ladybug::tests)"
+  },
+  "const:store::ladybug::tests::identity::support::ATTESTATION_REL_DDLS": {
+    "ATTESTATION_REL_DDLS": "pub(incrate::store::ladybug::tests)"
+  },
+  "const:store::ladybug::tests::ontology::support::OWL": {
+    "OWL": "pub(incrate::store::ladybug::tests)"
+  },
+  "const:store::ladybug::tests::source_guards::source_contracts::WAL_RECOVERY_NEEDLES": {
+    "WAL_RECOVERY_NEEDLES": "pub(incrate::store::ladybug::tests)"
+  },
+  "enum:store::ladybug::tests::source_guards::cfg_attributes::CfgValue": {
+    "CfgValue": "pub(incrate::store::ladybug::tests)"
+  },
+  "enum:store::ladybug::tests::source_guards::cfg_scan_state::CfgDeclContext": {
+    "CfgDeclContext": "pub(incrate::store::ladybug::tests)"
+  },
+  "enum:store::ladybug::tests::source_guards::cfg_scan_state::CfgDelimKind": {
+    "CfgDelimKind": "pub(incrate::store::ladybug::tests)"
+  },
+  "enum:store::ladybug::tests::source_guards::cfg_scan_state::CfgPendingDecl": {
+    "CfgPendingDecl": "pub(incrate::store::ladybug::tests)"
+  },
+  "enum:store::ladybug::tests::source_guards::guard_tokens::GuardTokKind": {
+    "GuardTokKind": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::allow_unverified_wal_recovery": {
+    "allow_unverified_wal_recovery": "pub(crate)"
+  },
+  "fn:store::ladybug::tests::common::cap_test_limits": {
+    "cap_test_limits": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::capped_test_store": {
+    "capped_test_store": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::create_form_scan_edge": {
+    "create_form_scan_edge": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::create_form_scan_row": {
+    "create_form_scan_row": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::delete_row_raw": {
+    "delete_row_raw": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::episode_sibling_test_store": {
+    "episode_sibling_test_store": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::evidence_test_store": {
+    "evidence_test_store": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::filter_test_store": {
+    "filter_test_store": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::found_ids": {
+    "found_ids": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::fresh_store": {
+    "fresh_store": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::generation_payload": {
+    "generation_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::governs_count": {
+    "governs_count": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::governs_edges_from": {
+    "governs_edges_from": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::ontology_projection::generation_row_count": {
+    "generation_row_count": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::ontology_projection::registry_payload": {
+    "registry_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::ontology_projection::rule_payload": {
+    "rule_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::plant_corrupted_uncheckpointed_wal": {
+    "plant_corrupted_uncheckpointed_wal": "pub(crate)"
+  },
+  "fn:store::ladybug::tests::common::plant_recoverable_wal_with_corrupted_tail": {
+    "plant_recoverable_wal_with_corrupted_tail": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::probe_search": {
+    "probe_search": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::publish_fixture_generation": {
+    "publish_fixture_generation": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::read_sidecar": {
+    "read_sidecar": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::request_with_a_write_behind_it": {
+    "request_with_a_write_behind_it": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::resolve": {
+    "resolve": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::restore_model_env": {
+    "restore_model_env": "pub(crate)"
+  },
+  "fn:store::ladybug::tests::common::restore_wal_env": {
+    "restore_wal_env": "pub(crate)"
+  },
+  "fn:store::ladybug::tests::common::result_ids": {
+    "result_ids": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::retired_test_payload": {
+    "retired_test_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::retired_test_store": {
+    "retired_test_store": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::search_row": {
+    "search_row": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::search_with_a_write_behind_it": {
+    "search_with_a_write_behind_it": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::search_with_filters": {
+    "search_with_filters": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::searchable_store": {
+    "searchable_store": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::seed_foreign_prefixed_row": {
+    "seed_foreign_prefixed_row": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::seed_form_scan_fixture": {
+    "seed_form_scan_fixture": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::serving_descriptor_dims": {
+    "serving_descriptor_dims": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::serving_descriptor_for": {
+    "serving_descriptor_for": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::alias_target": {
+    "alias_target": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::count_memory": {
+    "count_memory": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::insert_row": {
+    "insert_row": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::insert_row_with_location": {
+    "insert_row_with_location": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::memory_ddl": {
+    "memory_ddl": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::open": {
+    "open": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::publication_fixture": {
+    "publication_fixture": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::query_count": {
+    "query_count": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::rel_table_ddl": {
+    "rel_table_ddl": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::row_location": {
+    "row_location": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::row_payload": {
+    "row_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::seed": {
+    "seed": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::seed_config": {
+    "seed_config": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::seed_legacy_row": {
+    "seed_legacy_row": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::stored_int": {
+    "stored_int": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::stored_metadata": {
+    "stored_metadata": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::stored_namespace": {
+    "stored_namespace": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_migration::stored_string": {
+    "stored_string": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_state_fixture": {
+    "store_state_fixture": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_state_payload": {
+    "store_state_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::store_with_a_linked_row": {
+    "store_with_a_linked_row": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::superseded_chain_store": {
+    "superseded_chain_store": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::common::without_model_env": {
+    "without_model_env": "pub(crate)"
+  },
+  "fn:store::ladybug::tests::common::write_embedders_config": {
+    "write_embedders_config": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::edges::support::assert_f6_evidence_id_hash": {
+    "assert_f6_evidence_id_hash": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::edges::support::fact_with_attempt": {
+    "fact_with_attempt": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::edges::support::fact_with_topology": {
+    "fact_with_topology": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::edges::support::well_formed_attempt": {
+    "well_formed_attempt": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::edges::support::well_formed_topology": {
+    "well_formed_topology": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::files::support::bridges_without_cache": {
+    "bridges_without_cache": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::files::support::census_fixture": {
+    "census_fixture": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::files::support::fallback_corpus": {
+    "fallback_corpus": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::files::support::observable_form_retrieval": {
+    "observable_form_retrieval": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::files::support::per_form_retrieval_baseline": {
+    "per_form_retrieval_baseline": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::files::support::seed_form_cap_rows": {
+    "seed_form_cap_rows": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::generations::support::generation_closed": {
+    "generation_closed": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::generations::support::generation_table_ddl": {
+    "generation_table_ddl": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::generations::support::non_cas_publication_crash_child": {
+    "non_cas_publication_crash_child": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::generations::support::publication_crash_child": {
+    "publication_crash_child": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::graph_read::support::hop_links": {
+    "hop_links": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::graph_read::support::incoming_evidence_test_store": {
+    "incoming_evidence_test_store": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::graph_read::support::one_hop_by_list_scan": {
+    "one_hop_by_list_scan": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::graph_read::support::outgoing_evidence_test_store": {
+    "outgoing_evidence_test_store": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::graph_read::support::sort_links": {
+    "sort_links": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::identity::support::attestation_node_ddl": {
+    "attestation_node_ddl": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::identity::support::data_bearing_store_fixture": {
+    "data_bearing_store_fixture": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::identity::support::physical_embedding_width": {
+    "physical_embedding_width": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::identity::support::placeholder_descriptor": {
+    "placeholder_descriptor": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::identity::support::remote_descriptor_for": {
+    "remote_descriptor_for": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::identity::support::sidecar_identity": {
+    "sidecar_identity": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::identity::support::with_attestation_conn": {
+    "with_attestation_conn": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::identity::support::write_remote_embedders_config": {
+    "write_remote_embedders_config": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::lexical::support::corrupted_index_search_ids": {
+    "corrupted_index_search_ids": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::lexical::support::tantivy_exclusion_payload": {
+    "tantivy_exclusion_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::alias_migration_state": {
+    "alias_migration_state": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::assert_artifact_collision_survives_two_opens": {
+    "assert_artifact_collision_survives_two_opens": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::assert_fresh_store_schema": {
+    "assert_fresh_store_schema": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::assert_interrupted_alias_ledger_init_leaves_nothing": {
+    "assert_interrupted_alias_ledger_init_leaves_nothing": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::assert_qualified_write_updates_bare_row": {
+    "assert_qualified_write_updates_bare_row": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::assert_single_owned_complete_ledger": {
+    "assert_single_owned_complete_ledger": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::edge_count": {
+    "edge_count": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::edge_endpoints": {
+    "edge_endpoints": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::edge_statement": {
+    "edge_statement": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::expected_fresh_memory_schema": {
+    "expected_fresh_memory_schema": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::expected_rebuilt_memory_schema": {
+    "expected_rebuilt_memory_schema": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::expected_rel_table_schema": {
+    "expected_rel_table_schema": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::insert_row_as": {
+    "insert_row_as": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::insert_row_into": {
+    "insert_row_into": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::insert_row_with_content": {
+    "insert_row_with_content": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::memory_ddl_without_namespace": {
+    "memory_ddl_without_namespace": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::namespace_recovery_chunk_rows": {
+    "namespace_recovery_chunk_rows": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::namespace_recovery_payload": {
+    "namespace_recovery_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::namespace_recovery_state": {
+    "namespace_recovery_state": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::outgoing_edge_count": {
+    "outgoing_edge_count": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::rebuild_ledger_rows": {
+    "rebuild_ledger_rows": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::rebuild_state_ddl": {
+    "rebuild_state_ddl": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::rebuild_state_row": {
+    "rebuild_state_row": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::rel_ddl_named": {
+    "rel_ddl_named": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::rel_endpoints": {
+    "rel_endpoints": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::schema_columns": {
+    "schema_columns": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::stored_list": {
+    "stored_list": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::stored_nested": {
+    "stored_nested": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::migration::support::table_exists": {
+    "table_exists": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::reserved_namespaces::stored_metadata": {
+    "stored_metadata": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::action_batch": {
+    "action_batch": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::authoritative_rows": {
+    "authoritative_rows": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::drift_findings": {
+    "drift_findings": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::drop_projection": {
+    "drop_projection": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::graph_entries": {
+    "graph_entries": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::graph_state": {
+    "graph_state": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::ontology_metadata": {
+    "ontology_metadata": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::ontology_payload": {
+    "ontology_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::ontology_row_metadata": {
+    "ontology_row_metadata": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::ordinary_payload": {
+    "ordinary_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::plain_payload": {
+    "plain_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::project_ontology": {
+    "project_ontology": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::project_ontology_as": {
+    "project_ontology_as": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::project_registry": {
+    "project_registry": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::projected_ids": {
+    "projected_ids": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::registered_graphs_with_prefix": {
+    "registered_graphs_with_prefix": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::rule_shape": {
+    "rule_shape": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::schema_entry": {
+    "schema_entry": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::schema_entry_fields": {
+    "schema_entry_fields": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::seed_registry_row": {
+    "seed_registry_row": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::seed_row": {
+    "seed_row": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::set_row_metadata": {
+    "set_row_metadata": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::store_state_fingerprint": {
+    "store_state_fingerprint": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::stored_row_count": {
+    "stored_row_count": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::ontology::support::test_store": {
+    "test_store": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::records::support::audit_test_payload": {
+    "audit_test_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::records::support::seed_legacy_row_with_payload": {
+    "seed_legacy_row_with_payload": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::relink::support::store_with_two_declarations": {
+    "store_with_two_declarations": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::search::support::search_with_prefilter_override": {
+    "search_with_prefilter_override": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::search::support::seed_generation_row": {
+    "seed_generation_row": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::search::support::supersede_generation": {
+    "supersede_generation": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::bytes_contain_ident": {
+    "bytes_contain_ident": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::cfg_attribute_bracket": {
+    "cfg_attribute_bracket": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::cfg_path_sep_end": {
+    "cfg_path_sep_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::is_benign_cfg_attr_segment": {
+    "is_benign_cfg_attr_segment": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::is_cfg_attribute_start": {
+    "is_cfg_attribute_start": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::is_non_executable_attribute": {
+    "is_non_executable_attribute": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::parse_benign_non_test_cfg_attr": {
+    "parse_benign_non_test_cfg_attr": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::parse_cfg_attribute_end": {
+    "parse_cfg_attribute_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::parse_cfg_byte_expr": {
+    "parse_cfg_byte_expr": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::scan_cfg_attr_emitted_attr_end": {
+    "scan_cfg_attr_emitted_attr_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_block::consume_cfg_test_block_tail": {
+    "consume_cfg_test_block_tail": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_block::find_cfg_test_control_body_start": {
+    "find_cfg_test_control_body_start": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_block::next_depth0_is_fat_arrow": {
+    "next_depth0_is_fat_arrow": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::cfg_test_binary_op_len": {
+    "cfg_test_binary_op_len": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::cfg_test_statement_start_binary_op": {
+    "cfg_test_statement_start_binary_op": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::is_union_item_header": {
+    "is_union_item_header": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::skip_cfg_test_angle_group": {
+    "skip_cfg_test_angle_group": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::skip_cfg_test_operand": {
+    "skip_cfg_test_operand": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::skip_cfg_test_type": {
+    "skip_cfg_test_type": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_statement::cfg_test_macro_invocation_end": {
+    "cfg_test_macro_invocation_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_statement::cfg_test_simple_comma_terminated": {
+    "cfg_test_simple_comma_terminated": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_statement::cfg_test_statement_start": {
+    "cfg_test_statement_start": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_statement::cfg_test_tail_continuation_start": {
+    "cfg_test_tail_continuation_start": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_statement::find_cfg_test_statement_end": {
+    "find_cfg_test_statement_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_stripping::parse_cfg_test_item": {
+    "parse_cfg_test_item": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_stripping::strip_cfg_test_modules_from_code": {
+    "strip_cfg_test_modules_from_code": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_stripping::strip_cfg_test_modules_from_code_with_macro_mode": {
+    "strip_cfg_test_modules_from_code_with_macro_mode": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_stripping::strip_cfg_test_modules_from_code_with_macro_mode_and_prod": {
+    "strip_cfg_test_modules_from_code_with_macro_mode_and_prod": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_stripping::strip_cfg_test_range": {
+    "strip_cfg_test_range": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_count_sequence": {
+    "guard_count_sequence": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_find_sequence": {
+    "guard_find_sequence": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_matching_brace_end": {
+    "guard_matching_brace_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_needle_tokens": {
+    "guard_needle_tokens": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_tokens": {
+    "guard_tokens": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_tokens_contain": {
+    "guard_tokens_contain": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::matching_brace_end_in_code": {
+    "matching_brace_end_in_code": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::macro_paths::is_rust_non_path_keyword": {
+    "is_rust_non_path_keyword": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::macro_paths::is_valid_macro_path_segment": {
+    "is_valid_macro_path_segment": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::macro_paths::is_validated_macro_path": {
+    "is_validated_macro_path": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::macro_paths::production_macro_invocation_end": {
+    "production_macro_invocation_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::macro_paths::skip_production_macro_rules_definition": {
+    "skip_production_macro_rules_definition": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::module_discovery::check_module_path_components": {
+    "check_module_path_components": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::module_discovery::read_ladybug_module_tree": {
+    "read_ladybug_module_tree": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::module_discovery::walk_ladybug_module_dir": {
+    "walk_ladybug_module_dir": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::is_excluded_module_path": {
+    "is_excluded_module_path": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::module_child_base": {
+    "module_child_base": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::module_logical_depth": {
+    "module_logical_depth": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::module_logical_path": {
+    "module_logical_path": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::production_ladybug_negative_source_from_tree": {
+    "production_ladybug_negative_source_from_tree": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::production_ladybug_negative_sources": {
+    "production_ladybug_negative_sources": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::production_ladybug_source_from_tree": {
+    "production_ladybug_source_from_tree": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::production_ladybug_sources": {
+    "production_ladybug_sources": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::production_ladybug_sources_with_macro_mode": {
+    "production_ladybug_sources_with_macro_mode": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_items::find_item_block_or_semi_end": {
+    "find_item_block_or_semi_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_items::find_item_semi_end": {
+    "find_item_semi_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::bare_keyword_at": {
+    "bare_keyword_at": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::char_literal_end": {
+    "char_literal_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::inline_mod_keyword_at": {
+    "inline_mod_keyword_at": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::keyword_at": {
+    "keyword_at": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::label_keyword_before_quote": {
+    "label_keyword_before_quote": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::matching_delim_end": {
+    "matching_delim_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::normal_string_end": {
+    "normal_string_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::normalized_raw_ident": {
+    "normalized_raw_ident": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::previous_non_ws_byte": {
+    "previous_non_ws_byte": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::raw_string_end": {
+    "raw_string_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::rust_ident_end": {
+    "rust_ident_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::rust_literal_end": {
+    "rust_literal_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::skip_rust_trivia": {
+    "skip_rust_trivia": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::skip_rust_ws": {
+    "skip_rust_ws": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::starts_with_bytes_at": {
+    "starts_with_bytes_at": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_contracts::check_for_testing_uses_small_max_db_size": {
+    "check_for_testing_uses_small_max_db_size": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_contracts::check_wal_recovery_modules_contract": {
+    "check_wal_recovery_modules_contract": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_contracts::check_wal_recovery_source_contract": {
+    "check_wal_recovery_source_contract": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_contracts::check_wal_recovery_source_contract_with_negative": {
+    "check_wal_recovery_source_contract_with_negative": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_fixtures::wal_recovery_source_fixture": {
+    "wal_recovery_source_fixture": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_fixtures::write_temp_ladybug_tree": {
+    "write_temp_ladybug_tree": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_masking::mask_rust_literals_and_comments": {
+    "mask_rust_literals_and_comments": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_masking::strip_rust_comments": {
+    "strip_rust_comments": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::test_subtree_modules::collect_test_subtree_external_modules": {
+    "collect_test_subtree_external_modules": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::test_subtree_modules::reject_test_subtree_path_attribute": {
+    "reject_test_subtree_path_attribute": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::test_subtree_modules::resolve_test_only_external_modules": {
+    "resolve_test_only_external_modules": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::turn::support::alias_count": {
+    "alias_count": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::turn::support::cancel_after_dispatch": {
+    "cancel_after_dispatch": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::turn::support::expected_busy_message": {
+    "expected_busy_message": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::turn::support::wait_until": {
+    "wait_until": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::wal_recovery::support::checksums_off_scan_with_commit": {
+    "checksums_off_scan_with_commit": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::wal_recovery::support::write_wal_header": {
+    "write_wal_header": "pub(incrate::store::ladybug::tests)"
+  },
+  "impl:store::ladybug::tests::common::ontology_projection::FaultGuard::arm": {
+    "arm": "pub(incrate::store::ladybug::tests)"
+  },
+  "impl:store::ladybug::tests::common::store_migration::FaultGuard::arm": {
+    "arm": "pub(incrate::store::ladybug::tests)"
+  },
+  "impl:store::ladybug::tests::common::store_migration::PublicationFixture::pointer_value,marker_phase,marker_count,generation_row_count": {
+    "generation_row_count": "pub(incrate::store::ladybug::tests)",
+    "marker_count": "pub(incrate::store::ladybug::tests)",
+    "marker_phase": "pub(incrate::store::ladybug::tests)",
+    "pointer_value": "pub(incrate::store::ladybug::tests)"
+  },
+  "impl:store::ladybug::tests::source_guards::cfg_scan_state::CfgDelimFrame::new": {
+    "new": "pub(incrate::store::ladybug::tests)"
+  },
+  "static:store::ladybug::tests::common::CAP_ENV_LOCK": {
+    "CAP_ENV_LOCK": "pub(incrate::store::ladybug::tests)"
+  },
+  "static:store::ladybug::tests::common::RETENTION_ENV_LOCK": {
+    "RETENTION_ENV_LOCK": "pub(crate)"
+  },
+  "static:store::ladybug::tests::common::WAL_ENV_LOCK": {
+    "WAL_ENV_LOCK": "pub(crate)"
+  },
+  "struct:store::ladybug::tests::common::StoreStateFixture": {
+    "StoreStateFixture": "pub(incrate::store::ladybug::tests)",
+    "config_dir": "pub(incrate::store::ladybug::tests)",
+    "db": "pub(incrate::store::ladybug::tests)",
+    "root": "pub(incrate::store::ladybug::tests)"
+  },
+  "struct:store::ladybug::tests::common::store_migration::FaultGuard": {
+    "FaultGuard": "pub(incrate::store::ladybug::tests)",
+    "key": "pub(incrate::store::ladybug::tests)"
+  },
+  "struct:store::ladybug::tests::common::store_migration::PublicationFixture": {
+    "PublicationFixture": "pub(incrate::store::ladybug::tests)",
+    "bare_metadata": "pub(incrate::store::ladybug::tests)",
+    "first": "pub(incrate::store::ladybug::tests)",
+    "first_c": "pub(incrate::store::ladybug::tests)",
+    "pointer": "pub(incrate::store::ladybug::tests)",
+    "second": "pub(incrate::store::ladybug::tests)",
+    "second_row": "pub(incrate::store::ladybug::tests)",
+    "store": "pub(incrate::store::ladybug::tests)"
+  },
+  "struct:store::ladybug::tests::ontology::support::FaultGuard": {
+    "FaultGuard": "pub(incrate::store::ladybug::tests)",
+    "key": "pub(incrate::store::ladybug::tests)"
+  },
+  "struct:store::ladybug::tests::ontology::support::ScenarioEmbedder": {
+    ".0": "pub(crate)",
+    "ScenarioEmbedder": "pub(incrate::store::ladybug::tests)"
+  },
+  "struct:store::ladybug::tests::source_guards::cfg_scan_state::CfgDelimFrame": {
+    "CfgDelimFrame": "pub(incrate::store::ladybug::tests)",
+    "enum_expect_variant_brace": "pub(incrate::store::ladybug::tests)",
+    "enum_in_discriminant": "pub(incrate::store::ladybug::tests)",
+    "header_angle_depth": "pub(incrate::store::ladybug::tests)",
+    "in_where": "pub(incrate::store::ladybug::tests)",
+    "kind": "pub(incrate::store::ladybug::tests)",
+    "pending_decl": "pub(incrate::store::ladybug::tests)"
+  },
+  "struct:store::ladybug::tests::source_guards::guard_tokens::GuardTok": {
+    "GuardTok": "pub(incrate::store::ladybug::tests)",
+    "kind": "pub(incrate::store::ladybug::tests)",
+    "text": "pub(incrate::store::ladybug::tests)"
+  },
+  "type:store::ladybug::tests::graph_read::support::HopLinks": {
+    "HopLinks": "pub(incrate::store::ladybug::tests)"
+  },
+  "type:store::ladybug::tests::graph_read::support::HopRows": {
+    "HopRows": "pub(incrate::store::ladybug::tests)"
+  }
+}

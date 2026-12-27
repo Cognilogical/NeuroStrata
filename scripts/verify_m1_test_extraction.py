@@ -47,9 +47,7 @@ DEFAULT_BATCH = (
     "wal_zero_record",
     "wal_semantic_loss",
     "wal_preservation",
-    "store_migration",
     "store_identity",
-    "ontology_projection_tx_tests",
 )
 
 CHECKS = ("S1", "S2", "S3", "S4", "S6", "S7")
@@ -784,6 +782,8 @@ def check_s7(root: Path, batch: list[str]) -> list[str]:
             failures.append(f"S7: {name}: cannot read {path}: {exc}")
             continue
         hits = finder(tokens)
+        if name == "tests":  # the test module may name itself
+            hits = [hit for hit in hits if hit[1] != "module_path"]
         if hits:
             rendered = ", ".join(f"{macro}! at line {line}" for line, macro in hits[:10])
             failures.append(

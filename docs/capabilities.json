@@ -252,7 +252,7 @@
       "witness": {
         "runner": "rust-bin",
         "target": "neurostrata-mcp",
-        "test": "task::session_events::tests::only_the_task_worked_on_gets_the_handoff"
+        "test": "task::session_events::tests::handoff_note_tests::only_the_task_worked_on_gets_the_handoff"
       },
       "persistence": null,
       "mutation": {

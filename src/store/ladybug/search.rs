@@ -1,3 +1,4 @@
+use super::annotate_meaning_ranks;
 use super::bare_id_of;
 use super::cypher_float_array;
 use super::escape_ladybug_string;
@@ -1804,6 +1805,7 @@ let incomplete = budget_exhausted || lost_a_row;
                         .total_cmp(&b.score)
                         .then_with(|| a.id.cmp(&b.id))
                 });
+                annotate_meaning_ranks(&mut hybrid_results, &vec_rank_by_id);
                 results = reserve_normative_and_expansion_slots(hybrid_results, limit);
             }
 

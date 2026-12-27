@@ -8,6 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { resolveBase } from './check-capability-ledger.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const script = path.join(here, 'check-capability-ledger.mjs')
@@ -1027,3 +1028,14 @@ test('mutate with empty ledger returns explicit zero result', () => {
   assert.equal(r.status, 0, r.stderr + r.stdout)
   assert.match(r.stdout, /mutate ok \(0 capability mutation/)
 })
+
+for (const branch of ['main', 'master', 'develop']) {
+  test(`base falls back to origin/${branch}`, () => {
+    const { dir, runGit } = mkrepo()
+    runGit('commit', '-q', '--allow-empty', '-m', 'one')
+    runGit('update-ref', `refs/remotes/origin/${branch}`, 'HEAD')
+    runGit('commit', '-q', '--allow-empty', '-m', 'two')
+    assert.equal(resolveBase(dir, null), `origin/${branch}`)
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+}

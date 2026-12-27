@@ -38,7 +38,7 @@ M1_GUARD_DELTA_PATH = (
     / "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json"
 )
 EXPECTED_M1_GUARD_DELTA_SHA256 = (
-    "7695615bb622610622c5b6823e57677d58ec0bf629b462d96648fc3e9e7d845e"
+    "f88f1d875a20de249b707093ab69b02c5562f97365951d9d4e11e1d0a3ca13ee"
 )
 EXPECTED_M0_UPSTREAM_ADDITIONS = 37
 EXPECTED_M0_UPSTREAM_CHANGES = 34
@@ -962,8 +962,8 @@ tokio::task_local! {
         found = set(item_keys)
         for expected in (
             "use:store::ladybug::import#1",
-            "trait:store::ladybug::RowResult",
-            "trait:store::ladybug::HygieneView",
+            "trait:store::ladybug::rows::RowResult",
+            "trait:store::ladybug::hygiene::HygieneView",
             "type:store::ladybug::turn::HolderSlot",
             "macro_call:store::ladybug::tokio::task_local!",
             "macro_call:store::ladybug::turn::tokio::task_local!",
@@ -8487,6 +8487,154 @@ const H: u32 = column!();
         ):
             self.assertEqual(doc["counts"]["by_rule"][rule], 1)
 
+    # -- module_path! is allowed in the test module files only -------------
+
+    def test_layout_module_path_is_allowed_in_test_module_files(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "#[cfg(test)]\nmod tests;\nmod prod;\n")
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            "mod inner;\n\nfn probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests/inner.rs",
+            "mod deep;\n\nfn nested_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests/inner/deep.rs",
+            "fn deep_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/prod.rs",
+            "fn prod_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
+            [
+                (
+                    "include_macro",
+                    "src/store/ladybug/prod.rs",
+                    "module_path! macro invocation at line 2 is forbidden",
+                ),
+            ],
+        )
+        report = run_layout(self.root)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        report_doc = json.loads(report.stdout)
+        self.assertEqual(report_doc["violations"], doc["violations"])
+
+    def test_layout_other_location_macros_stay_forbidden_in_test_files(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "#[cfg(test)]\nmod tests;\n")
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            "const A: &str = include!(\"a.rs\");\n"
+            "const B: &str = include_str!(\"b.txt\");\n"
+            "const C: &[u8] = include_bytes!(\"c.bin\");\n"
+            "const D: &str = file!();\n"
+            "const E: u32 = line!();\n"
+            "const F: u32 = column!();\n"
+            "mod inner;\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests/inner.rs",
+            "const G: &str = include!(\"g.rs\");\n",
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
+            [
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "column! macro invocation at line 6 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "file! macro invocation at line 4 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "include! macro invocation at line 1 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "include_bytes! macro invocation at line 3 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "include_str! macro invocation at line 2 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "line! macro invocation at line 5 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests/inner.rs",
+                    "include! macro invocation at line 1 is forbidden",
+                ),
+            ],
+        )
+
+    def test_layout_module_path_stays_forbidden_outside_the_test_module(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "mod tests;\nmod turn;\nmod tests_extra;\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            "fn probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/turn.rs",
+            "mod tests;\n\nfn turn_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/turn/tests.rs",
+            "fn turn_test_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests_extra.rs",
+            "fn extra_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
+            [
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests_extra.rs",
+                    "module_path! macro invocation at line 2 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/turn.rs",
+                    "module_path! macro invocation at line 4 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/turn/tests.rs",
+                    "module_path! macro invocation at line 2 is forbidden",
+                ),
+            ],
+        )
+
 
 class EvalContractArtifactTests(unittest.TestCase):
     def test_authoritative_test_manifest_metadata_is_frozen(self) -> None:
@@ -9633,7 +9781,7 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", scripts_job)
         self.assertIn("bash scripts/test-verify-store-split.sh", scripts_job)
         self.assertIn(
-            "python3 scripts/verify-store-split.py layout --root . --enforce-cycles\n",
+            "python3 scripts/verify-store-split.py layout --root . --enforce --enforce-cycles --config docs/features-api/store-layout.json\n",
             scripts_job,
         )
         self.assertIn(
