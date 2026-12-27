@@ -58,12 +58,6 @@ pub(super) enum RuleFields {
 }
 
 impl RereadRules {
-    /// Whether a namespace's read failed: the write then needs the file's
-    /// own rules, so a file that cannot be read is not written at all.
-    pub(super) fn any_failed(&self) -> bool {
-        !self.failed.is_empty()
-    }
-
     /// The rule fields to write, given the session file as it is now.
     pub(super) fn resolve(&self, existing: Option<&Map<String, Value>>) -> RuleFields {
         let (global_rows, proj_rows): (Vec<GoldenRule>, Vec<GoldenRule>) = self
