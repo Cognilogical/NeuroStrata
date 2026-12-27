@@ -1,0 +1,150 @@
+//! Rows the reply's filters drop take no place in the store's page: the
+//! store applies them to its direct matches before it cuts them, so rows it
+//! counts as kept are rows the reply shows.
+
+use super::search_reader_tests::{payload, search_as, store_and_tilt, NO_KEYWORD, QUERY};
+use super::*;
+
+/// A rule only alice may read, owned by kenton.
+fn restricted(memory_type: &str, metadata: serde_json::Value) -> MemoryPayload {
+    let mut p = payload(NO_KEYWORD);
+    p.memory_type = memory_type.to_string();
+    p.user_id = "kenton".to_string();
+    p.metadata = metadata;
+    p.metadata["visible_to"] = serde_json::json!(["alice"]);
+    p
+}
+
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a runtime")
+        .block_on(f)
+}
+
+fn lb(store: &Arc<dyn VectorStore>) -> &crate::store::ladybug::LadybugStore {
+    crate::traits::VectorStore::as_any(store.as_ref())
+        .downcast_ref::<crate::store::ladybug::LadybugStore>()
+        .expect("a Ladybug store")
+}
+
+/// Bob asks for rules. One row he may not read and 450 readable facts lie
+/// closer than five readable rules: more facts than the 100 (vector) or 400
+/// (hybrid) direct matches the store keeps. The type filter drops the facts,
+/// so they take no place and the rules reach the reply.
+#[test]
+fn rows_the_type_filter_drops_take_no_place_in_the_store_page() {
+    block_on(async {
+        let ns = "probe";
+        let (store, tilt) = store_and_tilt(ns).await;
+        // An ordinary write first records the store's embedding identity.
+        store
+            .upsert(
+                ns,
+                "secret-rule",
+                tilt(0.00001),
+                restricted("rule", serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+        let mut fact = payload(NO_KEYWORD);
+        fact.memory_type = "fact".to_string();
+        lb(&store)
+            .create_rows_for_test(ns, "open-fact", 450, &tilt(0.0001), &fact)
+            .await
+            .unwrap();
+        for i in 0..5 {
+            let id = format!("open-rule-{i}");
+            store
+                .upsert(ns, &id, tilt(0.3 + 0.01 * i as f32), payload(NO_KEYWORD))
+                .await
+                .unwrap();
+        }
+        for mode in ["hybrid", "vector"] {
+            let args = serde_json::json!({
+                "namespace": ns,
+                "query": QUERY,
+                "mode": mode,
+                "memory_types": ["rule"],
+            });
+            let bob = search_as("bob", &store, args).await;
+            for i in 0..5 {
+                assert!(bob.contains(&format!("open-rule-{i}")), "{mode}: {bob}");
+            }
+            assert!(!bob.contains("secret-"), "{mode}: {bob}");
+            assert!(!bob.contains("open-fact-"), "{mode}: {bob}");
+            assert!(!bob.contains("search_scan: incomplete"), "{mode}: {bob}");
+        }
+    });
+}
+
+/// Bob asks for `auth` rules without child domains. 450 readable rules of
+/// the child domain `tls` and one `auth` rule he may not read lie closer
+/// than five readable `auth` rules. The reply leaves the `tls` rows out, so
+/// they take no place in the store's page and the `auth` rules reach it.
+#[test]
+fn child_domain_rows_take_no_place_when_the_domain_is_not_expanded() {
+    block_on(async {
+        let ns = "probe";
+        let (store, tilt) = store_and_tilt(ns).await;
+        let entries = vec![
+            serde_json::json!({"slug": "auth", "parent": null, "aliases": [], "concept_iri": null}),
+            serde_json::json!({"slug": "tls", "parent": "auth", "aliases": [], "concept_iri": null}),
+        ];
+        let mut registry = payload("Domain registry");
+        registry.memory_type = "fact".to_string();
+        registry.metadata = crate::registry::registry_metadata_v2(&entries);
+        // An ordinary write first records the store's embedding identity.
+        store
+            .upsert(
+                ns,
+                &crate::registry::registry_row_id(ns),
+                tilt(1.0),
+                registry,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                ns,
+                "secret-rule",
+                tilt(0.00001),
+                restricted("rule", serde_json::json!({ "domain": "auth" })),
+            )
+            .await
+            .unwrap();
+        let mut child = payload(NO_KEYWORD);
+        child.metadata = serde_json::json!({ "domain": "tls" });
+        lb(&store)
+            .create_rows_for_test(ns, "tls-rule", 450, &tilt(0.0001), &child)
+            .await
+            .unwrap();
+        for i in 0..5 {
+            let mut p = payload(NO_KEYWORD);
+            p.metadata = serde_json::json!({ "domain": "auth" });
+            let id = format!("auth-rule-{i}");
+            store
+                .upsert(ns, &id, tilt(0.3 + 0.01 * i as f32), p)
+                .await
+                .unwrap();
+        }
+        for mode in ["hybrid", "vector"] {
+            let args = serde_json::json!({
+                "namespace": ns,
+                "query": QUERY,
+                "mode": mode,
+                "domain": "auth",
+                "domain_expansion": false,
+                "memory_types": ["rule"],
+            });
+            let bob = search_as("bob", &store, args).await;
+            for i in 0..5 {
+                assert!(bob.contains(&format!("auth-rule-{i}")), "{mode}: {bob}");
+            }
+            assert!(!bob.contains("secret-"), "{mode}: {bob}");
+            assert!(!bob.contains("tls-rule-"), "{mode}: {bob}");
+            assert!(!bob.contains("search_scan: incomplete"), "{mode}: {bob}");
+        }
+    });
+}

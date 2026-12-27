@@ -174,6 +174,7 @@ impl VectorStore for LadybugStore {
                 search_mode: crate::traits::SearchMode::Default,
                 shown: None,
                 keeps: None,
+                asked_domain_keys: None,
             },
         )
         .await?;

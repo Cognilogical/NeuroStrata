@@ -2231,6 +2231,9 @@ pub struct ReplyFilters {
     /// Every listed node set must match, not just one.
     pub node_sets_all: bool,
     pub filters: crate::search::SearchFilters,
+    /// `domain_expansion: false`: when the domain filter chose the rows, the
+    /// reply keeps only rows of the asked domains, not of their child domains.
+    pub asked_domains_only: bool,
 }
 
 impl ReplyFilters {

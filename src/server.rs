@@ -14752,6 +14752,7 @@ async fn handle_search_memory(
         node_sets: node_sets_filter,
         node_sets_all: node_set_mode == "all",
         filters: search_filters,
+        asked_domains_only: !domain_expansion,
     });
 
     // The store now applies row-class filters and returns `limit` primaries
@@ -15163,7 +15164,9 @@ async fn handle_search_memory(
     if let Ok(outcome) = outcome_res {
         let mode = outcome.mode;
         let mut results = outcome.results;
-        if !domain_expansion && !slugs.is_empty() && mode == crate::traits::DomainMatchMode::Domain
+        if reply_filters.asked_domains_only
+            && !slugs.is_empty()
+            && mode == crate::traits::DomainMatchMode::Domain
         {
             let unexpanded: std::collections::HashSet<String> = if let Some(ls) =
                 crate::traits::VectorStore::as_any(store.as_ref())
@@ -41426,6 +41429,8 @@ mod domain_registry_handler_tests {
 
 #[cfg(test)]
 mod context_plan_reader_tests;
+#[cfg(test)]
+mod search_keep_cap_tests;
 #[cfg(test)]
 mod search_reader_tests;
 #[cfg(test)]

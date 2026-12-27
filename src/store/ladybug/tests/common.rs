@@ -897,6 +897,7 @@ pub(in crate::store::ladybug::tests) fn probe_search(limit: usize) -> SearchInne
         search_mode: crate::traits::SearchMode::Default,
         shown: None,
         keeps: None,
+        asked_domain_keys: None,
     }
 }
 

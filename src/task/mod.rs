@@ -6629,14 +6629,17 @@ async fn build_task_graph_context_with_rules(
                     keeps: None,
                 })
                 .await
-                .map(|o| (o.results, o.incomplete))
+                // Cut short, not exhausted: the last window was full (rows
+                // past it, filtered after the engine's LIMIT, were never
+                // read) or the scan stopped short of a full page.
+                .map(|o| (o.results, o.window_filled || o.incomplete))
             } else {
                 store
                     .search(namespace, vector.to_vec(), fetch, false, false)
                     .await
                     .map(|results| (results, false))
             };
-        let (raw_hits, incomplete) = match round {
+        let (raw_hits, cut_short) = match round {
             Ok(pair) => pair,
             Err(e) => {
                 // A failed wider round keeps the eligible rows the earlier
@@ -6673,9 +6676,9 @@ async fn build_task_graph_context_with_rules(
             || fetch >= TASK_CONTEXT_FETCH_MAX
             // A short page, or one that repeated the previous round because the
             // store returned no more rows, is the end of what this search can
-            // reach. `incomplete` overrides the short page: the store was cut
+            // reach. `cut_short` overrides the short page: the store was cut
             // short, not exhausted.
-            || (!incomplete && (raw_len < fetch || raw_len <= previous_raw_hits))
+            || (!cut_short && (raw_len < fetch || raw_len <= previous_raw_hits))
         {
             break;
         }
@@ -16834,6 +16837,7 @@ pub async fn import_beads(
 
 #[cfg(test)]
 mod tests {
+    mod context_widening_tests;
     mod restricted_non_rule_tests;
     mod ruling_nudge_tests;
     mod ruling_reader_check_tests;

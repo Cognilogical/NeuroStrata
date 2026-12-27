@@ -360,9 +360,16 @@ pub enum SearchMode {
 pub struct DomainSearchOutcome {
     pub results: Vec<SearchResult>,
     pub mode: DomainMatchMode,
-    /// Set true when the FETCH_MULTIPLIER budget was exhausted and more
-    /// candidates remain — callers must paginate to avoid losing matches.
+    /// Set true when the page may be short of rows the caller can use: a
+    /// scan widened past rows the caller may not read reached its bound
+    /// before it held a full page of them, or a row the search picked
+    /// changed before the reply. Drives the reply's `search_scan` line.
     pub incomplete: bool,
+    /// Set true when the last scan window came back full, so rows past it
+    /// were never read: rows filtered out after the engine's LIMIT (retired,
+    /// archived, other classes) may have left a short page that a wider
+    /// fetch would fill. A caller that widens its own fetch reads this.
+    pub window_filled: bool,
 }
 
 /// The request one domain-filtered search carries. Borrowed so a caller keeps
@@ -1270,6 +1277,7 @@ pub trait VectorStore: Send + Sync + AsAny {
             results,
             mode: DomainMatchMode::Vector,
             incomplete,
+            window_filled: filled,
         })
     }
 

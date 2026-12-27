@@ -296,6 +296,10 @@ pub(super) struct SearchInnerRequest<'a> {
     pub(super) shown: Option<usize>,
     /// See [`HybridDomainSearchRequest::keeps`].
     pub(super) keeps: Option<std::sync::Arc<crate::domain::ReplyFilters>>,
+    /// The asked domains themselves, not expanded to their child domains,
+    /// when the reply keeps only rows of those (`domain_expansion: false`).
+    /// A row of a child domain only then takes no place in the page.
+    pub(super) asked_domain_keys: Option<HashSet<String>>,
 }
 
 /// Whether a search may return task rows and archived rows.
@@ -351,6 +355,7 @@ pub(super) async fn search_inner_with_prefilter(
         principal,
         shown,
         keeps,
+        asked_domain_keys,
     } = request;
     // The reserved `__neurostrata_migration_quarantine_408_b76e9591`
     // namespace is recovery-only: no ordinary vector search path may scan or
@@ -360,6 +365,7 @@ pub(super) async fn search_inner_with_prefilter(
             results: Vec::new(),
             mode: crate::traits::DomainMatchMode::Vector,
             incomplete: false,
+            window_filled: false,
         });
     }
     // Every vector search funnels through
@@ -776,14 +782,25 @@ pub(super) async fn search_inner_with_prefilter(
                         .iter()
                         .any(|k| domain_keys.contains(k))
             };
+            // A row of a child domain the reply leaves out: its domain
+            // filter chose the rows (the row is of an expanded domain), and
+            // the reply keeps only rows of the asked domains themselves.
+            let only_child_domain = |p: &MemoryPayload| {
+                asked_domain_keys.as_ref().is_some_and(|asked| {
+                    let keys = crate::domain::domain_keys(&p.metadata);
+                    keys.iter().any(|k| domain_keys.contains(k))
+                        && !keys.iter().any(|k| asked.contains(k))
+                })
+            };
             let reply_keeps = |p: &MemoryPayload| {
                 keeps
                     .as_ref()
                     .is_none_or(|k| k.keeps(&p.memory_type, &p.metadata, &p.location))
+                    && !only_child_domain(p)
             };
             let mut window = fetch_limit;
             let mut hydrated: HashMap<String, MemoryPayload> = HashMap::new();
-            let (budget_exhausted, ranked) = loop {
+            let (budget_exhausted, window_filled, ranked) = loop {
                 let search_query = format!(
                     "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}]{} RETURN m.id, array_distance(m.embedding, {}) AS dist ORDER BY dist ASC, m.id ASC LIMIT {}",
                     safe_ns, excluded_types_str, prefilter_clause, vec_str, window
@@ -816,7 +833,7 @@ pub(super) async fn search_inner_with_prefilter(
                     ranked.push((id, distance));
                 }
                 if result_count < window {
-                    break (false, ranked);
+                    break (false, false, ranked);
                 }
                 let (mut unreadable, mut any_in_domain) = (0usize, false);
                 let (mut kept_in_domain, mut kept_any) = (0usize, 0usize);
@@ -853,14 +870,14 @@ pub(super) async fn search_inner_with_prefilter(
                 }
                 let kept = if any_in_domain { kept_in_domain } else { kept_any };
                 if kept >= target || unreadable == 0 {
-                    break (false, ranked);
+                    break (false, true, ranked);
                 }
                 if prefilter_scores.take().is_some() {
                     prefilter_clause.clear();
                     continue;
                 }
                 if window >= max_window {
-                    break (true, ranked);
+                    break (true, true, ranked);
                 }
                 window = window.saturating_mul(2).min(max_window);
             };
@@ -872,6 +889,10 @@ pub(super) async fn search_inner_with_prefilter(
             let mut all_primaries = Vec::new();
             let mut filtered_primaries = Vec::new();
             let mut normative_count: usize = 0;
+            // A row of an asked domain that the reply drops still means the
+            // domain filter chose the rows, as it did when such a row held a
+            // place in the page.
+            let mut domain_row_dropped = false;
             // Dedup by bare_id across generations: keep the highest generation
             // for each logical id. Maps bare_id -> (generation, index in all_primaries).
             let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
@@ -922,6 +943,12 @@ pub(super) async fn search_inner_with_prefilter(
                 // ingest generations or other namespaces before they consume a
                 // candidate slot. Unscoped normative rows always pass.
                 if !active.reaches(&id, &namespace, &payload.memory_type, metadata_val) {
+                    continue;
+                }
+                // A row the reply drops takes no place, so the cap below
+                // counts only rows the reply can show.
+                if !reply_keeps(&payload) {
+                    domain_row_dropped |= !domain_keys.is_empty() && domain_match;
                     continue;
                 }
 
@@ -1048,8 +1075,10 @@ pub(super) async fn search_inner_with_prefilter(
                 }
             }
 
-            let active_vec_pool: &[SearchResult] = if domain_keys.is_empty()
-                || (filtered_primaries.is_empty() && !all_primaries.is_empty())
+            let domain_filter_skipped = filtered_primaries.is_empty()
+                && !domain_row_dropped
+                && !all_primaries.is_empty();
+            let active_vec_pool: &[SearchResult] = if domain_keys.is_empty() || domain_filter_skipped
             {
                 &all_primaries
             } else {
@@ -1073,7 +1102,7 @@ pub(super) async fn search_inner_with_prefilter(
             let (chosen_primaries, mode) = if domain_keys.is_empty() {
                 // No filter asked for: all rows go to both lists, mode is Vector
                 (reserve_normative_slots(all_primaries, primary_keep_cap), DomainMatchMode::Vector)
-            } else if filtered_primaries.is_empty() && !all_primaries.is_empty() {
+            } else if domain_filter_skipped {
                 // Filter would empty the candidates: skip it, use unfiltered, mode is Vector
                 (reserve_normative_slots(all_primaries, primary_keep_cap), DomainMatchMode::Vector)
             } else {
@@ -1081,7 +1110,20 @@ pub(super) async fn search_inner_with_prefilter(
                 (reserve_normative_slots(filtered_primaries, primary_keep_cap), DomainMatchMode::Domain)
             };
 
-            let mut all_primaries_with_exact: Vec<SearchResult> = exact_matches.clone();
+            // Exact and keyword matches the reply drops take no place either.
+            // Rows of a child domain are dropped only when the domain filter
+            // chose the rows, as the reply narrows only then.
+            let reply_shows = |p: &MemoryPayload| {
+                keeps
+                    .as_ref()
+                    .is_none_or(|k| k.keeps(&p.memory_type, &p.metadata, &p.location))
+                    && (mode != DomainMatchMode::Domain || !only_child_domain(p))
+            };
+            let mut all_primaries_with_exact: Vec<SearchResult> = exact_matches
+                .iter()
+                .filter(|r| reply_shows(&r.payload))
+                .cloned()
+                .collect();
             for cp in chosen_primaries {
                 if !all_primaries_with_exact.iter().any(|r| r.id == cp.id) {
                     all_primaries_with_exact.push(cp);
@@ -1104,7 +1146,7 @@ pub(super) async fn search_inner_with_prefilter(
                             &lp.payload.memory_type,
                             &lp.payload.metadata,
                         );
-                    if already_present {
+                    if already_present || !reply_shows(&lp.payload) {
                         continue;
                     }
                     if stale {
@@ -1151,6 +1193,7 @@ pub(super) async fn search_inner_with_prefilter(
                 lex_rank_by_id,
                 mode,
                 budget_exhausted,
+                window_filled,
                 active,
                 now,
             ))
@@ -1166,6 +1209,7 @@ pub(super) async fn search_inner_with_prefilter(
                 lex_rank_by_id,
                 mode,
                 budget_exhausted,
+                window_filled,
                 picked_active,
                 picked_at,
             ) = picked;
@@ -1924,7 +1968,12 @@ pub(super) async fn search_inner_with_prefilter(
                 results = reserve_normative_and_expansion_slots(hybrid_results, limit);
             }
 
-            Ok(DomainSearchOutcome { results, mode, incomplete })
+            Ok(DomainSearchOutcome {
+                results,
+                mode,
+                incomplete,
+                window_filled,
+            })
         })
         .await;
     let outcome = outcome?;
@@ -1996,8 +2045,10 @@ pub struct HybridDomainSearchRequest<'a> {
     /// read, and reports itself incomplete only when it holds fewer. `None`
     /// means all `limit` rows.
     pub shown: Option<usize>,
-    /// The filters the caller applies to the returned rows. A widened scan
-    /// counts only rows that pass them; it does not apply them itself.
+    /// The filters the caller applies to the returned rows. A direct match
+    /// that fails them takes no place in the page, and a widened scan counts
+    /// only rows that pass them, so what the store counts and returns is
+    /// what the reply keeps. Graph-expanded rows are not filtered here.
     pub keeps: Option<std::sync::Arc<crate::domain::ReplyFilters>>,
 }
 

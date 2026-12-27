@@ -467,6 +467,7 @@ impl VectorStore for MockStore {
             results: chosen_primaries,
             mode,
             incomplete: false,
+            window_filled: false,
         })
     }
 

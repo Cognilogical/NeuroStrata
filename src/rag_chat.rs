@@ -818,6 +818,8 @@ mod tests {
                 let alice = retrieve_context(store, emb, "probe", "alice", "q", options())
                     .await
                     .unwrap();
+                // The listed reader's three places are the three closer rows.
+                assert_eq!(ids(&alice).len(), 3, "{:?}", ids(&alice));
                 assert!(
                     ids(&alice).iter().all(|id| id.starts_with("secret-")),
                     "{:?}",

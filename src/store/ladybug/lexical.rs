@@ -726,6 +726,7 @@ impl LadybugStore {
                 search_mode: crate::traits::SearchMode::Default,
                 shown: None,
                 keeps: None,
+                asked_domain_keys: None,
             },
         )
         .await?;
@@ -768,6 +769,20 @@ impl LadybugStore {
             }
         }
         let domain_keys: HashSet<String> = expanded;
+        // The same keys the reply narrows to when it leaves child domains out.
+        let asked_domain_keys = keeps
+            .as_ref()
+            .filter(|k| k.asked_domains_only && !domains.is_empty())
+            .map(|_| {
+                domains
+                    .iter()
+                    .filter_map(|d| {
+                        ontology
+                            .canonical_slug(d)
+                            .or_else(|| crate::domain::normalize_domain_slug(d))
+                    })
+                    .collect::<HashSet<String>>()
+            });
         let query_owned = query_text.map(|s| s.to_string());
         let outcome = search_inner(
             self,
@@ -785,12 +800,13 @@ impl LadybugStore {
                 search_mode,
                 shown,
                 keeps,
+                asked_domain_keys,
             },
         )
         .await?;
         if outcome.incomplete {
             tracing::debug!(
-                "search_with_domain in '{}' reached fetch_limit ({} results); outcome.incomplete=true",
+                "search_with_domain in '{}' stopped short of a full page of kept rows ({} results); outcome.incomplete=true",
                 namespace,
                 outcome.results.len()
             );
