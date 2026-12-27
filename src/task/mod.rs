@@ -873,6 +873,11 @@ fn golden_rules_full_notice(dropped_ids: &[String]) -> String {
     )
 }
 
+/// One whole Golden Rule as the session file's `golden_rules` list shows it.
+fn golden_rule_line(memory_type: &str, id: &str, snippet: &str) -> String {
+    format!("[{memory_type}] {id}: {snippet}")
+}
+
 /// The named session-start sections within one byte budget: `handoff_note`
 /// first, then `golden_rules` (whole rules in list order while they fit, then
 /// a notice with the ids of the rest; a rule is never cut). This is the
@@ -887,9 +892,8 @@ pub fn session_start_sections(
         .filter(|note| !note.is_empty());
     let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
     let budget = SESSION_START_SECTION_MAX_BYTES.saturating_sub(used);
-    let render = |r: &SearchResult, snippet: &str| {
-        format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet)
-    };
+    let render =
+        |r: &SearchResult, snippet: &str| golden_rule_line(&r.payload.memory_type, &r.id, snippet);
     // The notice is charged only when a rule is left out: when every rule
     // fits the whole budget, none is left out for the notice's sake.
     let (golden, dropped_ids) = pack_golden_rules(golden_rules, budget, render);
@@ -1880,9 +1884,13 @@ pub async fn collect_golden_rules_public_noting_failure(
 }
 
 /// Fallible public-only Golden Rules read, each rule with the namespace it
-/// was read from. `local_memories` lets a caller reuse a namespace listing it
-/// already holds; a failed `global` read is returned rather than mistaken for
-/// an empty rule set.
+/// was read from. Every qualifying row is returned, a same-id or same-text
+/// row in the other namespace included: [`refresh_active_session_file`]
+/// re-reads each row in its own namespace and drops the duplicates only
+/// after that, so a duplicate whose read fails never hides one whose read
+/// works. `local_memories` lets a caller reuse a namespace listing it already
+/// holds; a failed `global` read is returned rather than mistaken for an
+/// empty rule set.
 pub(crate) async fn try_collect_golden_rules_public_with_local(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -1897,7 +1905,11 @@ pub(crate) async fn try_collect_golden_rules_public_with_local(
         Some(slice) => slice.to_vec(),
         None => store.list_pinned(namespace).await?,
     };
-    Ok(golden_rules_among_public(namespace, global_rows, proj_rows))
+    Ok(golden_rule_candidates_public(
+        namespace,
+        global_rows,
+        proj_rows,
+    ))
 }
 
 pub(crate) async fn try_collect_golden_rules_public(
@@ -2084,41 +2096,21 @@ fn golden_rules_among(
     out
 }
 
-/// Public-only Golden Rules: unrestricted or wildcard ACL only. Each rule
-/// carries the namespace it was read from: `"global"` for `global_rows`,
-/// `namespace` for `proj_rows`.
+/// Public-only Golden Rules: unrestricted or wildcard ACL only, one per id
+/// (the `global` row first) and one per text. Each rule carries the namespace
+/// it was read from: `"global"` for `global_rows`, `namespace` for
+/// `proj_rows`.
 fn golden_rules_among_public(
     namespace: &str,
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
 ) -> Vec<GoldenRule> {
-    let mut out: Vec<GoldenRule> = Vec::new();
+    let candidates = golden_rule_candidates_public(namespace, global_rows, proj_rows);
     let mut seen_ids: HashSet<String> = HashSet::new();
-
-    for r in global_rows {
-        if !is_active_golden_candidate(&r) || crate::rebac::is_restricted(&r.payload.metadata) {
-            continue;
-        }
-        if qualifies_as_golden_rule("global", &r.payload) && seen_ids.insert(r.id.clone()) {
-            out.push(GoldenRule {
-                namespace: "global".to_string(),
-                rule: r,
-            });
-        }
-    }
-
-    for r in proj_rows {
-        if !is_active_golden_candidate(&r) || crate::rebac::is_restricted(&r.payload.metadata) {
-            continue;
-        }
-        if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
-            out.push(GoldenRule {
-                namespace: namespace.to_string(),
-                rule: r,
-            });
-        }
-    }
-
+    let mut out: Vec<GoldenRule> = candidates
+        .into_iter()
+        .filter(|g| seen_ids.insert(g.rule.id.clone()))
+        .collect();
     out.sort_by(|a, b| {
         let (a, b) = (&a.rule, &b.rule);
         let a_pin = is_pinned_memory(&a.payload.metadata);
@@ -2133,6 +2125,33 @@ fn golden_rules_among_public(
     let mut seen_content: HashSet<String> = HashSet::new();
     out.retain(|g| seen_content.insert(g.rule.payload.content.trim().to_string()));
     out
+}
+
+/// The rows [`golden_rules_among_public`] chooses from, `global_rows` first,
+/// before it drops same-id and same-text duplicates.
+fn golden_rule_candidates_public(
+    namespace: &str,
+    global_rows: Vec<SearchResult>,
+    proj_rows: Vec<SearchResult>,
+) -> Vec<GoldenRule> {
+    let public = |r: &SearchResult| {
+        is_active_golden_candidate(r) && !crate::rebac::is_restricted(&r.payload.metadata)
+    };
+    let global = global_rows
+        .into_iter()
+        .filter(|r| public(r) && qualifies_as_golden_rule("global", &r.payload))
+        .map(|rule| GoldenRule {
+            namespace: "global".to_string(),
+            rule,
+        });
+    let project = proj_rows
+        .into_iter()
+        .filter(|r| public(r) && is_pinned_memory(&r.payload.metadata))
+        .map(|rule| GoldenRule {
+            namespace: namespace.to_string(),
+            rule,
+        });
+    global.chain(project).collect()
 }
 
 const GOLDEN_RULES_SECTION_HEADER: &str = "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):";
@@ -3702,16 +3721,17 @@ fn persist_session_file_classified(
         }
     };
     let existing = read_session_object(&session_path);
-    // A rule whose re-read failed is kept only as the file already holds it;
-    // with no readable file to take it from, the file is left as it is.
-    let Some(golden_rules) = rules.resolve(existing.as_ref()) else {
+    // A rule whose re-read failed is kept only as the file already holds it.
+    // When the file cannot say what it holds, its rule fields stay as they
+    // are (absent with no file) and the rest of the file is still written.
+    let golden_rules = rules.resolve(existing.as_ref());
+    if golden_rules.is_none() {
         tracing::warn!(
             operation = "persist_active_session",
             path = %session_path.display(),
-            "could not re-verify Golden Rules and the session file names none to keep; leaving it as it is"
+            "could not re-verify Golden Rules and the session file does not say which it holds; keeping its rule fields as they are"
         );
-        return;
-    };
+    }
     let mut active: Map<String, Value> = existing.unwrap_or_default();
 
     active.insert("namespace".to_string(), json!(namespace));
@@ -3992,7 +4012,11 @@ fn persist_session_file_classified(
 
     // Named sections within one byte budget: the handoff note first, then the
     // Golden Rules: whole rules while they fit, then the ids of the rest.
-    let plain_rules: Vec<SearchResult> = golden_rules.iter().map(|g| g.rule.clone()).collect();
+    let plain_rules: Vec<SearchResult> = golden_rules
+        .iter()
+        .flatten()
+        .map(|g| g.rule.clone())
+        .collect();
     let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), &plain_rules);
     match handoff_note {
         Some(note) => {
@@ -4002,11 +4026,13 @@ fn persist_session_file_classified(
             active.remove("handoff_note");
         }
     }
-    active.insert("golden_rules".to_string(), json!(golden_strings));
-    active.insert(
-        rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(),
-        rule_reread::sources_value(&golden_rules),
-    );
+    if let Some(golden_rules) = &golden_rules {
+        active.insert("golden_rules".to_string(), json!(golden_strings));
+        active.insert(
+            rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(),
+            rule_reread::sources_value(golden_rules),
+        );
+    }
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
     // so a planted file cannot authorize End/Compact (#746). It carries an
@@ -46761,6 +46787,8 @@ mod tests {
         fail_namespaces: bool,
         /// Fail every vector search.
         fail_search: bool,
+        /// Fail every vector search asking for more rows than this.
+        fail_search_over_limit: Option<usize>,
         /// Fail an upsert whose payload records setup's doctor state (the
         /// registry write of `record_setup_doctor_state`).
         fail_doctor_state_upsert: bool,
@@ -46794,6 +46822,7 @@ mod tests {
                 get_many_twin: None,
                 fail_namespaces: false,
                 fail_search: false,
+                fail_search_over_limit: None,
                 fail_doctor_state_upsert: false,
                 clear_on_namespaces: None,
             }
@@ -46842,7 +46871,7 @@ mod tests {
             include_tasks: bool,
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
-            if self.fail_search {
+            if self.fail_search || self.fail_search_over_limit.is_some_and(|max| limit > max) {
                 anyhow::bail!("injected search failure");
             }
             self.inner

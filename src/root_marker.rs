@@ -3091,6 +3091,31 @@ mod tests {
         assert_eq!(again.message(NS, &base), None);
     }
 
+    /// A reused marker is not written again, but the cached root it lacks is
+    /// still set: marker and cache are decided separately.
+    #[test]
+    fn a_reused_marker_still_sets_a_missing_cached_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        layout(&base, r#"["repo git-dir"]"#);
+        let repo = base.join("repo");
+        write_new_marker(&repo, &RootConfig::new(NS)).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (store, emb) = mock();
+            assert_eq!(cached(&store).await, None);
+            let got = ensure_marker_for_setup(&store, Some(&emb), &repo, Some(NS)).await;
+            assert_eq!(got, SetupMarker::Reused(repo.clone()));
+            assert_eq!(
+                cached(&store).await,
+                Some(repo.to_string_lossy().into_owned())
+            );
+        });
+    }
+
     #[tokio::test]
     async fn writes_when_cache_is_top_or_its_worktree() {
         for cache in ["repo", "wt"] {

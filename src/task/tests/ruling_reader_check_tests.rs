@@ -409,6 +409,73 @@ async fn task_setup_deduplicates_readable_hits_across_widening_rounds() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A wider round that fails does not discard what the first round found: the
+/// readable row of the first page stays in `similar_existing` and
+/// `conflicts`, and `similarity_checked: false` marks the comparison as
+/// incomplete.
+#[test]
+fn task_setup_keeps_first_round_rows_when_a_wider_round_fails() {
+    let _env_guard = crate::daemon::project_root_env_test_lock_blocking();
+    let root = suggested_rule_root();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let bob = runtime.block_on(async {
+        let base = store_with_namespace("webproj").await;
+        let q = StubEmbedder.embed(JS_SUGGESTED_RULE).await.unwrap();
+        // Eleven unreadable rows leave one slot of the first page of twelve
+        // for `readable-0`; the page is full, so the search widens.
+        for i in 0..11 {
+            base.upsert(
+                "webproj",
+                &format!("restricted-{i:02}"),
+                q.clone(),
+                setup_rule_payload(
+                    JS_SUGGESTED_RULE,
+                    json!({ "pinned": true, "visible_to": ["alice"] }),
+                ),
+            )
+            .await
+            .expect("seed restricted rule");
+        }
+        for i in 0..2u32 {
+            base.upsert(
+                "webproj",
+                &format!("readable-{i}"),
+                vec![q[0] + 500.0 + (i as f32 * 100.0), q[1], q[2], q[3]],
+                setup_rule_payload(&format!("Readable project rule {i}."), json!({})),
+            )
+            .await
+            .expect("seed readable rule");
+        }
+        let store: Arc<dyn VectorStore> = Arc::new(FaultStore {
+            fail_search_over_limit: Some(12),
+            ..FaultStore::new(base)
+        });
+        setup_reply_for_reader(&store, &root, "bob").await
+    });
+    std::fs::remove_dir_all(&root).ok();
+
+    let (similar, conflicts) = suggested_rule_page(&bob);
+    let ids: Vec<&str> = similar.iter().filter_map(|h| h["id"].as_str()).collect();
+    assert_eq!(ids, ["readable-0"], "{bob}");
+    let overlaps: Vec<&str> = conflicts
+        .iter()
+        .filter_map(|c| c["existing_id"].as_str())
+        .collect();
+    assert_eq!(overlaps, ["readable-0"], "{bob}");
+    let suggestion = bob["suggested_rules"]
+        .as_array()
+        .expect("suggested rules")
+        .iter()
+        .find(|r| r["content"].as_str() == Some(JS_SUGGESTED_RULE))
+        .expect("the suggestion");
+    assert_eq!(suggestion["similarity_checked"], json!(false), "{bob}");
+    let error = suggestion["similarity_error"].as_str().unwrap_or_default();
+    assert!(error.contains("injected search failure"), "{bob}");
+}
+
 /// Visibility can be restricted while the update runs, so the re-read judges
 /// the row it just read, not the version the search saw: a row restricted
 /// after the search is not named for the non-reader, and the listed reader
