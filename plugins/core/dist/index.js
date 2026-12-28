@@ -2396,6 +2396,7 @@ function holdContextFor(sessionId, report, tombstoneOnSettle) {
     };
     report.then(done, done);
 }
+const COMPACTION_TOMBSTONE_LATE_HOOK_MS = 4000;
 function expectCompactionEvent(sessionId) {
     const cur = compactionReports.get(sessionId);
     // Event arrived before hook: keep pending report; consume tombstone/mark seen.
@@ -2405,9 +2406,11 @@ function expectCompactionEvent(sessionId) {
             // tombstone must not eat a real new hook.
             const age = Date.now() - (cur.settledAt || 0);
             compactionReports.delete(sessionId);
-            if (cur.tombstone && age <= 4000)
+            if (cur.tombstone && age <= COMPACTION_TOMBSTONE_LATE_HOOK_MS)
                 return;
-            // stale stray tombstone: fall through to create a fresh hold for this hook
+            // Stale stray tombstone: drop it. Do not create a fresh hold (the event
+            // already happened and waiting would stall the next context ~3s).
+            return;
         }
         else {
             // Hook arrived while event-first report still pending: consume it so it
@@ -2446,7 +2449,19 @@ function trackCompactionReport(sessionId, report) {
     if (cur && cur.tombstone) {
         // Duplicate/stray event or failure: don't refresh a tombstone that could
         // eat the next real hook. Keep the original pending/settled entry.
-        return;
+        // A stale settled tombstone is cleared so a real later event can proceed.
+        if (cur.settled) {
+            const age = Date.now() - (cur.settledAt || 0);
+            if (age > COMPACTION_TOMBSTONE_LATE_HOOK_MS) {
+                compactionReports.delete(sessionId);
+            }
+            else {
+                return;
+            }
+        }
+        else {
+            return;
+        }
     }
     holdContextFor(sessionId, report, true);
 }
