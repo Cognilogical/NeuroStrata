@@ -39261,8 +39261,7 @@ mod context_plan_tests {
         );
     }
 
-    /// #716 P3-2: request ids are trimmed, and a blank one names no request:
-    /// with pending it is refused instead of opening a key.
+    /// `request_id` "*", padded or not, is refused before its give-back runs.
     #[tokio::test]
     async fn file_touch_refuses_the_wildcard_as_request_id() {
         let (_tmp, store, ledger) = touch_fixture().await;
@@ -39301,6 +39300,8 @@ mod context_plan_tests {
         );
     }
 
+    /// #716 P3-2: request ids are trimmed, and a blank one names no request:
+    /// with pending it is refused instead of opening a key.
     #[tokio::test]
     async fn file_touch_trims_and_rejects_a_blank_request_id() {
         let (_tmp, store, ledger) = touch_fixture().await;

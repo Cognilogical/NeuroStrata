@@ -263,11 +263,8 @@ pub async fn golden_rules_plan(
     let selection = match &reply {
         None => select(&|_| false),
         Some(rc) => {
-            // Held from the held check through the record, never across an
-            // await, so two calls for one scope in one epoch never both pick
-            // a rule the first recorded as delivered. A pending record
-            // suppresses nothing until settled, so two pending calls can both
-            // pick it (golden_rules_pending_duplicates_until_settled).
+            // Held from the held check through the record, with no await
+            // in between.
             let _turn = delivered.reply_turn();
             let chosen = select(&|e| delivered.is_delivered(&rc.scope, &golden_rule_meta_key(e)));
             if delivered.epoch(&rc.scope) != rc.epoch {

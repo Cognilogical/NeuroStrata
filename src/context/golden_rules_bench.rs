@@ -7,9 +7,10 @@
 //! real one (eight Golden Rules of realistic length, global and pinned, among
 //! ordinary rows); workload 4 uses 500 synthetic pinned rules with long
 //! qualified ids, long custom types and some large texts; workload 5 makes
-//! sustained calls in one epoch on those rules to measure ledger growth, and a
-//! failed gate fails the bench, as does any failed trigger call (a failed
-//! claim is only counted: two concurrent claims may meet "database busy").
+//! sustained calls in one epoch on those rules to measure ledger growth. A
+//! failed gate fails the bench, as does a failed timed or sustained trigger
+//! call (a failed claim is only counted: two concurrent claims may meet
+//! "database busy").
 //! Each sample is the
 //! whole MCP call through the daemon's dispatcher, from the request to the
 //! serialized response; the fixture is restored outside the timed interval.
