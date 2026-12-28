@@ -26827,7 +26827,10 @@ mod tests {
         let nudge = updated["ruling_nudge"]
             .as_str()
             .expect("a ruling note gets the nudge");
-        assert!(nudge.contains("If the reply has no similar_memories list"), "{nudge}");
+        assert!(
+            nudge.contains("If the reply has no similar_memories list"),
+            "{nudge}"
+        );
 
         let added = handle_add_memory(
             serde_json::json!({
@@ -26884,7 +26887,12 @@ mod tests {
         let rule = "Run the panel before every upstream push.";
         let rule_id = uuid::Uuid::new_v4().to_string();
         store
-            .upsert("probe", &rule_id, StubEmbedder.embed(rule).await.unwrap(), payload(rule))
+            .upsert(
+                "probe",
+                &rule_id,
+                StubEmbedder.embed(rule).await.unwrap(),
+                payload(rule),
+            )
             .await
             .expect("seed the broader rule");
 
@@ -26923,7 +26931,11 @@ mod tests {
         .await;
         assert!(!archived.to_lowercase().contains("error"), "{archived}");
 
-        let (_, old) = store.get("probe", &rule_id).await.unwrap().expect("old row kept");
+        let (_, old) = store
+            .get("probe", &rule_id)
+            .await
+            .unwrap()
+            .expect("old row kept");
         assert_eq!(old.metadata["superseded_reason"], json!("owner exception"));
         let (_, successor) = store
             .get("probe", &successor_id)
@@ -26932,7 +26944,11 @@ mod tests {
             .expect("successor stored");
         assert_eq!(successor.metadata["supersedes"], json!(rule_id));
         assert!(successor.content.contains("before every upstream push"));
-        let (_, saved) = store.get("probe", &ruling_id).await.unwrap().expect("ruling kept");
+        let (_, saved) = store
+            .get("probe", &ruling_id)
+            .await
+            .unwrap()
+            .expect("ruling kept");
         assert_eq!(saved.metadata["archived"], json!(true));
     }
 

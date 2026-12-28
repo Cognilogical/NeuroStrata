@@ -17020,10 +17020,10 @@ pub async fn import_beads(
 
 #[cfg(test)]
 mod tests {
-    mod restricted_non_rule_tests;
-    mod task_setup_reader_tests;
     mod delivery_hook_tests;
+    mod restricted_non_rule_tests;
     mod ruling_nudge_text_tests;
+    mod task_setup_reader_tests;
     mod visibility_tests;
     use super::*;
 

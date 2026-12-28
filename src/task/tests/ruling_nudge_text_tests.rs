@@ -20,8 +20,12 @@ impl Embedder for CountingEmbedder {
 }
 
 async fn update(store: &Arc<dyn VectorStore>, args: Value, calls: &Arc<AtomicUsize>) -> Value {
-    let reply = handle_task_update(args, Arc::new(CountingEmbedder(calls.clone())), store.clone())
-        .await;
+    let reply = handle_task_update(
+        args,
+        Arc::new(CountingEmbedder(calls.clone())),
+        store.clone(),
+    )
+    .await;
     serde_json::from_str(&reply).expect("json reply")
 }
 
@@ -61,7 +65,11 @@ async fn a_rename_with_a_ruling_note_embeds_only_the_title() {
     .await;
 
     assert!(reply["ruling_nudge"].is_string(), "{reply}");
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "only the new title is embedded");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the new title is embedded"
+    );
 }
 
 #[test]
