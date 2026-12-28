@@ -199,3 +199,67 @@ async fn test_handle_context_plan_returns_budgeted_plan() {
     let text_result = handle_context_plan(&args_text, embedder.clone(), store.clone()).await;
     assert!(text_result.contains("context-plan") || text_result.contains("(no items)"));
 }
+
+/// The rows found through `files` follow the caller's read access too: an
+/// alice-only rule that governs the file is in alice's plan and neither sent
+/// nor listed in bob's; a public rule that governs it is in both.
+#[tokio::test]
+async fn context_plan_file_rows_follow_the_callers_read_access() {
+    let ns = "PlanFileReaderNs";
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let store: Arc<dyn VectorStore> = Arc::new(
+        crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4)
+            .expect("open temp database"),
+    );
+    store.init(ns).await.expect("create the schema");
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(root.join(".git")).expect("repo .git");
+    std::fs::create_dir_all(root.join("src")).expect("repo src");
+    let file = root.join("src").join("lib.rs");
+    std::fs::write(&file, "// lib").expect("write file");
+    let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+    crate::registry::cache_project_root(&store, Some(&emb), ns, &root.to_string_lossy()).await;
+    let rule = |content: &str, metadata: Value| MemoryPayload {
+        memory_type: "rule".to_string(),
+        ..fact(content, "kenton", metadata)
+    };
+    let rows = [
+        (
+            "alice-only-file-rule",
+            rule(
+                "ALICE_ONLY_FILE_SECRET",
+                serde_json::json!({ "governs": ["src/lib.rs"], "visible_to": ["alice"] }),
+            ),
+        ),
+        (
+            "public-file-rule",
+            rule(
+                "public file rule",
+                serde_json::json!({ "governs": ["src/lib.rs"] }),
+            ),
+        ),
+    ];
+    for (id, payload) in rows {
+        store.upsert(ns, id, vec![0.0; 4], payload).await.unwrap();
+    }
+    let args = serde_json::json!({
+        "namespace": ns,
+        "files": [file.to_string_lossy()],
+        "max_items": 20,
+    });
+    for (principal, sees) in [("bob", false), ("alice", true)] {
+        let plan = with_authenticated_principal_for_test(
+            principal,
+            handle_context_plan(&args, emb.clone(), store.clone()),
+        )
+        .await;
+        assert!(plan.contains("public-file-rule"), "{principal}: {plan}");
+        for needle in ["alice-only-file-rule", "ALICE_ONLY_FILE_SECRET"] {
+            assert_eq!(
+                plan.contains(needle),
+                sees,
+                "{principal}: {needle} in {plan}"
+            );
+        }
+    }
+}
