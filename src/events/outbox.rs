@@ -109,8 +109,6 @@ pub const OFFSETS_FILE_NAME: &str = "event-outbox.offsets.json";
 /// processes against the same directory, so only one of them at a time can
 /// allocate sequences and rewrite offsets. Threads on one handle take turns
 /// through the handle's own gate first (`EventOutbox::op_lock`).
-/// [`EventOutbox::compact_if_needed`] does not take it: it expects its caller
-/// to hold it, as open and acknowledgment do.
 pub const INSTANCE_LOCK_FILE_NAME: &str = "event-outbox.instance.lock";
 
 /// How long a caller waits for its turn and [`INSTANCE_LOCK_FILE_NAME`]
@@ -1351,10 +1349,9 @@ impl EventOutbox {
     /// are all still pending is left alone -- rewriting it would change
     /// nothing, which is exactly the churn a runtime trigger must not cause.
     ///
-    /// It takes only `inner`, not [`INSTANCE_LOCK_FILE_NAME`]: the caller
-    /// must hold the instance lock, as open and acknowledgment do, or another
-    /// handle's append can be lost when the rewritten file replaces the old.
-    pub fn compact_if_needed(&self) -> Result<bool, EventOutboxError> {
+    /// Private: it takes only `inner`, so its callers (open and
+    /// acknowledgment) must already hold the instance lock.
+    fn compact_if_needed(&self) -> Result<bool, EventOutboxError> {
         let mut inner = self.lock()?;
         let total = inner.entries.len();
         let dead = inner
@@ -1906,12 +1903,9 @@ mod tests {
             outbox.with_instance_lock(|| -> Result<(), EventOutboxError> { panic!("boom") })
         }));
         assert!(panicked.is_err(), "the simulated work must panic");
-        // The panic poisoned the gate; the next operation on this handle
-        // still gets in.
-        outbox
-            .with_instance_lock(|| Ok(()))
-            .expect("a poisoned gate is taken anyway");
 
+        // Probe from another handle first: a later call on this handle could
+        // take and release a leaked lock and hide it.
         let second = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1920,6 +1914,12 @@ mod tests {
         fs2::FileExt::try_lock_exclusive(&second)
             .expect("the panic must not leak the OS instance lock");
         fs2::FileExt::unlock(&second).expect("release");
+
+        // The panic poisoned the gate; the next operation on this handle
+        // still gets in.
+        outbox
+            .with_instance_lock(|| Ok(()))
+            .expect("a poisoned gate is taken anyway");
     }
 
     /// Two threads on one handle take turns, and the second still holds the
@@ -2083,7 +2083,17 @@ mod tests {
                     .expect("report the outcome");
             })
         };
+        // Start the gate hold only once the waiter has met the held gate, so a
+        // late waiter cannot skip the gate wait the test measures.
         waiter_started.recv().expect("the waiter starts");
+        let waiting_since = std::time::Instant::now();
+        while outbox.gate_waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                waiting_since.elapsed() < std::time::Duration::from_secs(10),
+                "the waiter never reached the gate"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         std::thread::sleep(gate_hold);
         drop(turn);
         let outcome = waiter_done.recv_timeout(std::time::Duration::from_secs(10));
