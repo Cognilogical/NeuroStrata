@@ -1455,7 +1455,12 @@ async fn a_handover_of_a_claim_with_no_recorded_principal_signs_for_anonymous_or
         let wt = side_worktree(&f);
         let id = claim_for_worktree(&f, "ses-a", &wt).await;
         let (mut task, vector) = load_task(&f.store, NS, &id).await.unwrap();
-        task_obj_mut(&mut task.payload).remove(super::super::super::CLAIM_PRINCIPAL_KEY);
+        // A record from another cycle (here naming mallory for the new
+        // session) is no record for this one.
+        task_obj_mut(&mut task.payload).insert(
+            super::super::super::CLAIM_PRINCIPAL_KEY.to_string(),
+            json!({ "principal": "mallory", "session": "ses-b", "claimed_at": "2000-01-01T00:00:00Z" }),
+        );
         save_task(&f.store, NS, &id, vector, task.payload)
             .await
             .unwrap();
@@ -1487,6 +1492,14 @@ async fn a_handover_of_a_claim_with_no_recorded_principal_signs_for_anonymous_or
         );
         if !signed {
             assert_eq!(principal_of(&f, &id).await, None, "{reporter}");
+            // The refused handover removes the other cycle's record.
+            let (task, _) = load_task(&f.store, NS, &id).await.unwrap();
+            assert!(
+                task.payload.metadata["task"]
+                    .get(super::super::super::CLAIM_PRINCIPAL_KEY)
+                    .is_none(),
+                "{reporter}: a leftover principal record stayed"
+            );
         }
     }
 }
