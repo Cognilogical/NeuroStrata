@@ -8165,6 +8165,10 @@ static TASK_CLAIM_AFTER_DECISIONS_HOOKS: std::sync::Mutex<TaskHooks> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
+static FILE_TOUCH_BEFORE_LOOKUP_HOOKS: std::sync::Mutex<TaskHooks> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
 fn current_runtime_id() -> tokio::runtime::Id {
     tokio::runtime::Handle::current().id()
 }
@@ -8237,6 +8241,19 @@ pub(crate) fn set_task_delivery_before_record_hook(
 #[cfg(test)]
 pub(crate) fn take_task_delivery_before_record_hook() -> Option<TaskHook> {
     take_task_hook(&TASK_DELIVERY_BEFORE_RECORD_HOOKS)
+}
+
+/// Runs in `file_touch_plan` just before the namespace lookup's await.
+#[cfg(test)]
+pub(crate) fn set_file_touch_before_lookup_hook(
+    f: impl FnOnce() + Send + 'static,
+) -> TaskHookGuard {
+    set_task_hook(&FILE_TOUCH_BEFORE_LOOKUP_HOOKS, Box::new(f))
+}
+
+#[cfg(test)]
+pub(crate) fn take_file_touch_before_lookup_hook() -> Option<TaskHook> {
+    take_task_hook(&FILE_TOUCH_BEFORE_LOOKUP_HOOKS)
 }
 
 #[cfg(test)]

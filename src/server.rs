@@ -3514,10 +3514,6 @@ pub(crate) async fn file_touch_plan(
     if let Err(e) = check_namespace_arg(namespace) {
         return refuse(e);
     }
-    // As memories_for_file does (#514): a case variant of the namespace
-    // reads, and is remembered as, the stored one.
-    let resolved_namespace = resolve_namespace(store, namespace).await;
-    let namespace = resolved_namespace.as_str();
     let text_arg = |key: &str| {
         arguments
             .get(key)
@@ -3554,7 +3550,9 @@ pub(crate) async fn file_touch_plan(
     // The ledger scope binds the request principal inside SessionScope::new
     // (#794), so a caller-supplied session/agent id can only reach scopes
     // under its own principal; within one principal those ids are trusted as
-    // sent, as documented for the snapshot's session_id.
+    // sent, as documented for the snapshot's session_id. It is built from
+    // the caller's spelling: a scope folds case, so it is the stored
+    // namespace's scope, and the reply is opened before any await.
     let scope = text_arg("session_id")
         .filter(|_| !stateless)
         .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
@@ -3618,6 +3616,16 @@ pub(crate) async fn file_touch_plan(
             forget_generation = Some(generation);
         }
     }
+    #[cfg(test)]
+    if let Some(hook) = crate::task::take_file_touch_before_lookup_hook() {
+        hook();
+    }
+    // As memories_for_file does (#514): a case variant of the namespace
+    // reads, and is remembered as, the stored one. Looked up after the
+    // reply is opened, so a wildcard recovery during this await refuses the
+    // touch's record instead of being adopted by it.
+    let resolved_namespace = resolve_namespace(store, namespace).await;
+    let namespace = resolved_namespace.as_str();
     // A pending touch holds its memories back from other touches; without a
     // request id nothing could ever settle or give it back, so it would
     // silently become a settled record (#702). Refuse only when the call
@@ -38868,6 +38876,35 @@ mod context_plan_tests {
         assert!(
             !ledger.is_delivered(&touch_scope("s2"), &pending_key),
             "forget_all cleared the pending request too"
+        );
+    }
+
+    /// A wildcard recovery that lands at the namespace lookup's await
+    /// refuses the touch's record: the reply's epoch and generation are
+    /// taken before that await, under one lock. Were the lookup moved back
+    /// ahead of the open, this wildcard would be adopted and the key held.
+    #[tokio::test]
+    async fn file_touch_wildcard_during_namespace_lookup_refuses_record() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let hook_ledger = ledger.clone();
+        let _hook = crate::task::set_file_touch_before_lookup_hook(move || {
+            hook_ledger.forget_all(&touch_scope("s1"));
+        });
+        let in_flight = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        assert_ids(&in_flight, "memories", &["rule:a"]);
+        let key = in_flight["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        assert!(
+            !ledger.is_delivered(&touch_scope("s1"), &key),
+            "a wildcard during the lookup refuses the touch's record"
         );
     }
 
