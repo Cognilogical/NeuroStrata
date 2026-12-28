@@ -10375,9 +10375,9 @@ pub async fn task_claim_with_delivery(
     let lock = claim_lock(&effective_id);
     let _claim_guard = lock.lock().await;
 
-    let (mut task, vector) = match load_task(&store, &namespace, &effective_id).await {
+    let (mut task, vector) = match load_locked(&store, &namespace, &effective_id).await {
         Ok(found) => found,
-        Err(e) => return e,
+        Err(read) => return read.refusal(&effective_id, "claim"),
     };
     let id = task.id.clone();
     // A replaced row names its replacement before any other refusal.
@@ -11089,9 +11089,9 @@ pub async fn handle_task_update(
         None => None,
     };
 
-    let (mut task, mut vector) = match load_task(&store, &namespace, &effective_id).await {
+    let (mut task, mut vector) = match load_locked(&store, &namespace, &effective_id).await {
         Ok(found) => found,
-        Err(e) => return e,
+        Err(read) => return read.refusal(&effective_id, "update"),
     };
     let id = task.id.clone();
     // The supersede closed this row: every write, a note or a release
@@ -12690,7 +12690,9 @@ pub async fn handle_task_complete(
     let complete_lock = claim_lock(&effective_id);
     let _complete_guard = complete_lock.lock().await;
 
-    let (task, vector) = load_task(&store, &namespace, &id).await?;
+    let (task, vector) = load_locked(&store, &namespace, &effective_id)
+        .await
+        .map_err(|read| read.refusal(&effective_id, "completion"))?;
     let id = task.id.clone();
     // Checked again under the lock: a supersede may have closed the row since
     // the early read.

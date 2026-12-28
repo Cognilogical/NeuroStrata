@@ -135,6 +135,18 @@ pub(super) enum LockedRead {
     Elsewhere(String),
 }
 
+impl LockedRead {
+    /// The reply for a write that read no row it may change.
+    pub(super) fn refusal(self, id: &str, verb: &str) -> String {
+        match self {
+            LockedRead::Failed(e) => e,
+            LockedRead::Elsewhere(_) => format!(
+                "Task {id} changed while it was read; nothing was changed. Retry the {verb}."
+            ),
+        }
+    }
+}
+
 /// The task at `locked_id`, read under that id's claim lock, which the caller
 /// holds. Another spelling can resolve to a different row (a canonical row
 /// stored meanwhile); a write there would run under the wrong lock, so that

@@ -1000,3 +1000,138 @@ async fn a_snapshot_renews_the_replacement_not_the_replaced_row() {
         "the replaced row is not"
     );
 }
+
+/// A task an older binary left under the legacy spelling `PROBE::<suffix>`,
+/// with its canonical row `probe::<suffix>` hidden until the test reveals
+/// it. `held` claims it for `ses_a` first.
+async fn task_behind_a_legacy_spelling(
+    suffix: &str,
+    held: bool,
+) -> (
+    Arc<GateStore>,
+    Arc<dyn VectorStore>,
+    String,
+    String,
+    crate::traits::MemoryPayload,
+) {
+    let (inner, _) = store_with_one_rule("probe").await;
+    let gate = Arc::new(GateStore {
+        inner,
+        armed: std::sync::atomic::AtomicBool::new(false),
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        fail_next_get: std::sync::atomic::AtomicBool::new(false),
+        legacy_spelling: std::sync::Mutex::new(None),
+        unreadable: std::sync::Mutex::new(None),
+    });
+    let store: Arc<dyn VectorStore> = gate.clone();
+    let seed = task_titled(&store, "the task").await;
+    if held {
+        claim_as(store.clone(), seed.clone(), "ses_a").await;
+    }
+    let (vector, row) = store.get("probe", &seed).await.unwrap().unwrap();
+    let canonical = format!("probe::{suffix}");
+    let legacy = format!("PROBE::{suffix}");
+    store
+        .upsert("probe", &canonical, vector, row)
+        .await
+        .unwrap();
+    let (_, before) = store.get("probe", &canonical).await.unwrap().unwrap();
+    *gate.legacy_spelling.lock().unwrap() = Some((legacy.clone(), canonical.clone(), usize::MAX));
+    (gate, store, canonical, legacy, before)
+}
+
+/// Runs `call` until it waits on `legacy`'s claim lock, then makes the
+/// canonical row readable and lets the call go on: its locked read now
+/// resolves to a row that lock does not cover.
+async fn when_the_canonical_row_appears_under_the_lock<T: Send + 'static>(
+    gate: &GateStore,
+    legacy: &str,
+    call: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    let lock = crate::task::claim_lock(legacy);
+    let guard = lock.lock().await;
+    let call = tokio::spawn(call);
+    bounded(async {
+        while Arc::strong_count(&lock) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    *gate.legacy_spelling.lock().unwrap() = None;
+    drop(guard);
+    bounded(call).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_claim_whose_locked_read_resolves_to_another_row_writes_nothing() {
+    let (gate, store, canonical, legacy, before) =
+        task_behind_a_legacy_spelling("lr-claim", false).await;
+    let reply = when_the_canonical_row_appears_under_the_lock(
+        &gate,
+        &legacy,
+        claim_as(store.clone(), legacy.clone(), "ses_b"),
+    )
+    .await;
+    assert_eq!(
+        reply,
+        format!("Task {legacy} changed while it was read; nothing was changed. Retry the claim.")
+    );
+    let (_, after) = store.get("probe", &canonical).await.unwrap().unwrap();
+    assert_eq!(after.metadata, before.metadata);
+}
+
+#[tokio::test]
+async fn an_update_whose_locked_read_resolves_to_another_row_writes_nothing() {
+    let (gate, store, canonical, legacy, before) =
+        task_behind_a_legacy_spelling("lr-update", true).await;
+    let reply = when_the_canonical_row_appears_under_the_lock(
+        &gate,
+        &legacy,
+        crate::task::handle_task_update(
+            serde_json::json!({
+                "namespace": "probe", "id": legacy, "session_id": "ses_a", "note": "a handoff"
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        reply,
+        format!("Task {legacy} changed while it was read; nothing was changed. Retry the update.")
+    );
+    let (_, after) = store.get("probe", &canonical).await.unwrap().unwrap();
+    assert_eq!(after.metadata, before.metadata);
+}
+
+#[tokio::test]
+async fn a_completion_whose_locked_read_resolves_to_another_row_writes_nothing() {
+    let (gate, store, canonical, legacy, before) =
+        task_behind_a_legacy_spelling("lr-done", true).await;
+    let reply = when_the_canonical_row_appears_under_the_lock(
+        &gate,
+        &legacy,
+        crate::task::handle_task_complete(
+            serde_json::json!({
+                "namespace": "probe",
+                "id": legacy,
+                "session_id": "ses_a",
+                "memory": { "content": "the lesson of this work" }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        reply,
+        Err(format!(
+            "Task {legacy} changed while it was read; nothing was changed. Retry the completion."
+        ))
+    );
+    let (_, after) = store.get("probe", &canonical).await.unwrap().unwrap();
+    assert_eq!(after.metadata, before.metadata);
+}
