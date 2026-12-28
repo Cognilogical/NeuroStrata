@@ -558,6 +558,10 @@ fn ruling_query_leaves_a_list_under_a_negated_marker_out() {
         ruling_query("Not sure what owner wants\n- Owner said require CI\n- Database migrated");
     assert!(!query.contains("Database migrated"), "{query}");
     assert!(query.contains("Owner said require CI"), "{query}");
+    let query = ruling_query(
+        "Decided to ship, not sure what owner wants\n- Database migrated\n- Backups completed",
+    );
+    assert!(!query.contains("Backups completed"), "{query}");
 }
 
 /// Text joined onto the marker's line after its list ends is still read.

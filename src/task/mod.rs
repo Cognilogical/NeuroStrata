@@ -399,14 +399,16 @@ fn note_sentences(note: &str) -> Vec<&str> {
             Some(last) if joins => {
                 // The detector's own negation check decides whether the
                 // marker over the list is a ruling ("Not sure what owner
-                // wants" over a list is not): a signal must start on the
-                // marker's line, not in the item under it.
-                if open_marker
-                    && last.3.is_none()
+                // wants" over a list is not): a signal must start at the
+                // marker itself, not earlier on its line or in the item.
+                let marker_at = open_marker_start(&note[prev_start..start]);
+                if last.3.is_none()
                     && is_list_item(text)
-                    && crate::task::intent::detect_ruling_signals(&note[prev_start..offset])
-                        .iter()
-                        .any(|sig| sig.start < start - prev_start)
+                    && marker_at.is_some_and(|at| {
+                        crate::task::intent::detect_ruling_signals(&note[prev_start..offset])
+                            .iter()
+                            .any(|sig| sig.start >= at && sig.start < start - prev_start)
+                    })
                 {
                     last.3 = Some(start);
                 }
@@ -529,7 +531,13 @@ fn split_sentences(note: &str, start: usize, end: usize) -> Vec<(usize, usize)> 
 /// the next line holds what was decided ("Owner wants", "No need to").
 /// Matched as whole words at the end of the line.
 fn ends_at_open_marker(line: &str) -> bool {
-    let lower = line.trim_end().to_lowercase();
+    open_marker_start(line).is_some()
+}
+
+/// Where the open marker that ends `line` starts, as a byte index into
+/// `line`, if it ends at one ([`ends_at_open_marker`]).
+fn open_marker_start(line: &str) -> Option<usize> {
+    let t = line.trim_end();
     [
         "owner wants",
         "owner said",
@@ -538,10 +546,12 @@ fn ends_at_open_marker(line: &str) -> bool {
         "skip the",
     ]
     .iter()
-    .any(|marker| {
-        lower.strip_suffix(marker).is_some_and(|before| {
-            before.is_empty() || !before.ends_with(|c: char| c.is_alphanumeric())
-        })
+    .find_map(|marker| {
+        let at = t.len().checked_sub(marker.len())?;
+        let whole_word = t.is_char_boundary(at)
+            && t[at..].eq_ignore_ascii_case(marker)
+            && !t[..at].ends_with(|c: char| c.is_alphanumeric());
+        whole_word.then_some(at)
     })
 }
 
