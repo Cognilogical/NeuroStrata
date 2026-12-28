@@ -918,10 +918,20 @@ impl EventOutbox {
         timeout: std::time::Duration,
         f: impl FnOnce() -> Result<T, EventOutboxError>,
     ) -> Result<T, EventOutboxError> {
+        self.with_instance_lock_until(std::time::Instant::now() + timeout, timeout, f)
+    }
+
+    /// [`Self::with_instance_lock`] before `deadline`; `timeout` is the whole
+    /// wait the caller allowed, named in the error.
+    fn with_instance_lock_until<T>(
+        &self,
+        deadline: std::time::Instant,
+        timeout: std::time::Duration,
+        f: impl FnOnce() -> Result<T, EventOutboxError>,
+    ) -> Result<T, EventOutboxError> {
         // Lock order: gate, OS lock, `inner`. One deadline covers the gate and
         // the OS lock, so a thread behind a wedged holder on this handle times
         // out like one behind another handle.
-        let deadline = std::time::Instant::now() + timeout;
         let _turn = loop {
             match self.op_lock.try_lock() {
                 Ok(turn) => break turn,
@@ -1235,7 +1245,20 @@ impl EventOutbox {
     /// entry is still pending) instead of losing it. Returns whether the
     /// entry was pending and is now retired; an already-acknowledged entry is
     /// `Ok(false)`, which the caller treats as retired too.
+    ///
+    /// The check, the log write and the acknowledgment run in one
+    /// [`Self::with_instance_lock`] section, so a lock timeout happens before
+    /// anything is written and a retry never adds a second line.
     pub fn dead_letter(
+        &self,
+        class: EventClass,
+        seq: u64,
+        attempts: u32,
+    ) -> Result<bool, EventOutboxError> {
+        self.with_instance_lock(|| self.dead_letter_locked(class, seq, attempts))
+    }
+
+    fn dead_letter_locked(
         &self,
         class: EventClass,
         seq: u64,
@@ -1266,7 +1289,7 @@ impl EventOutbox {
         // (another handle already advanced). Otherwise a crash can lose the
         // first dead-letter file while the offset is already past this seq.
         sync_dir(&self.dir);
-        self.advance(class, seq)?;
+        self.advance_inner(class, seq)?;
         Ok(true)
     }
 
@@ -1919,6 +1942,44 @@ mod tests {
         );
     }
 
+    /// Retiring an entry while another handle holds the lock times out before
+    /// writing anything, so a retry cannot add a second dead-letter line; once
+    /// the lock is free, the same call retires the entry with one line.
+    #[test]
+    fn dead_letter_behind_a_held_lock_writes_nothing() {
+        let dir = scratch("dead-letter-lock");
+        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
+        let seq = outbox
+            .append(EventClass::Mesh, &created("stuck"))
+            .expect("append");
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+            .expect("lock file");
+        fs2::FileExt::lock_exclusive(&other).expect("another handle holds the lock");
+
+        let err = outbox
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect_err("the held lock times the call out");
+        assert!(
+            matches!(err, EventOutboxError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "{err:?}"
+        );
+        let log = dir.join(EventOutbox::DEAD_LETTER_FILE);
+        assert!(
+            !log.exists() || std::fs::read_to_string(&log).unwrap().is_empty(),
+            "nothing is written before the lock is held"
+        );
+
+        fs2::FileExt::unlock(&other).expect("release");
+        assert!(outbox
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("retire"));
+        let lines = std::fs::read_to_string(&log).expect("dead-letter log");
+        assert_eq!(lines.lines().count(), 1, "one line: {lines}");
+    }
+
     /// The unlock guard releases the OS lock during unwinding: the outbox
     /// keeps its descriptor, so an unlock skipped on panic would deadlock
     /// every later operation on this directory.
@@ -2079,10 +2140,14 @@ mod tests {
             .expect("the lock is free again");
     }
 
-    /// The gate and the OS lock share one deadline: time spent waiting for
-    /// the gate is not given back when the OS lock is contended too.
+    /// The gate and the OS lock share one deadline: the OS lock gets only
+    /// what is left of it, never a fresh limit. A call whose deadline has
+    /// already passed, with the gate free and the OS lock held elsewhere,
+    /// gives up at once. Given a fresh 60 s limit it would wait a minute, so
+    /// the 30 s bound below cannot be missed by a correct run, however slow
+    /// the machine.
     #[test]
-    fn the_gate_and_the_os_lock_share_one_deadline() {
+    fn the_os_lock_gets_only_what_is_left_of_the_deadline() {
         let dir = scratch("lock-shared-deadline");
         let outbox = std::sync::Arc::new(EventOutbox::open(&dir).expect("the outbox opens"));
         let other = std::fs::OpenOptions::new()
@@ -2091,62 +2156,33 @@ mod tests {
             .open(dir.join(INSTANCE_LOCK_FILE_NAME))
             .expect("lock file");
         fs2::FileExt::lock_exclusive(&other).expect("another handle holds the OS lock");
-        let turn = outbox.op_lock.lock().expect("hold the gate");
 
-        // Seconds of slack each way, so a stalled runner cannot fail it: the
-        // gate is let go 2 s before the deadline, and a fresh limit for the
-        // OS lock would overrun the bound below by 0.5 s or more.
-        let limit = std::time::Duration::from_secs(3);
-        let gate_hold = std::time::Duration::from_secs(1);
-        let (waited, waiter_done) = std::sync::mpsc::channel();
-        let (waiter_starts, waiter_started) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
         let waiter = {
             let outbox = outbox.clone();
             std::thread::spawn(move || {
-                waiter_starts.send(()).expect("report the attempt");
-                // Timed from the call itself, which is where the deadline
-                // starts, so scheduling delay before it is not counted.
-                let started = std::time::Instant::now();
-                let outcome = outbox.with_instance_lock_within(limit, || Ok(()));
-                waited
-                    .send((outcome, started.elapsed()))
-                    .expect("report the outcome");
+                let expired = std::time::Instant::now();
+                let outcome = outbox.with_instance_lock_until(
+                    expired,
+                    std::time::Duration::from_secs(60),
+                    || Ok(()),
+                );
+                done.send(outcome).expect("report the outcome");
             })
         };
-        // Start the gate hold only once the waiter has met the held gate, so a
-        // late waiter cannot skip the gate wait the test measures.
-        waiter_started.recv().expect("the waiter starts");
-        let waiting_since = std::time::Instant::now();
-        while outbox.gate_waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            assert!(
-                waiting_since.elapsed() < std::time::Duration::from_secs(10),
-                "the waiter never reached the gate"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        std::thread::sleep(gate_hold);
-        drop(turn);
-        let outcome = waiter_done.recv_timeout(std::time::Duration::from_secs(10));
+        let outcome = finished.recv_timeout(std::time::Duration::from_secs(30));
         fs2::FileExt::unlock(&other).expect("release the OS lock");
-        let (outcome, elapsed) = outcome.expect("the waiter must give up, not hang");
+        let outcome =
+            outcome.expect("an expired deadline gives up at once, not after a fresh limit");
         waiter.join().expect("waiter thread");
-        let err = outcome.expect_err("the OS lock stays held past the deadline");
+        let err = outcome.expect_err("the OS lock is held past the deadline");
         assert!(
             matches!(err, EventOutboxError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
             "the timeout is a clear error: {err:?}"
         );
         assert!(
             !err.to_string().contains("another thread on this handle"),
-            "the waiter got past the gate and timed out on the OS lock: {err}"
-        );
-        assert!(
-            elapsed >= limit,
-            "the caller used its whole limit: {elapsed:?}"
-        );
-        // A fresh limit for the OS lock would end near gate_hold + limit.
-        assert!(
-            elapsed < limit + gate_hold / 2,
-            "the OS lock did not get a fresh limit: {elapsed:?}"
+            "the gate was free, so the wait ended at the OS lock: {err}"
         );
     }
 
