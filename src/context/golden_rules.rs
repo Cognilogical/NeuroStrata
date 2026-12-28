@@ -1536,8 +1536,6 @@ mod plan_tests {
     /// A trigger delivery leaves the rule out of a later snapshot's body (one
     /// text key) while its Golden Rules section still quotes it; a snapshot
     /// records no metadata key, so the trigger still owes the rule after it.
-    /// Not asserted (existing behavior): snapshot plans only five fresh rows,
-    /// so a held rule ranked lower can still show as a domain-strap snippet.
     #[tokio::test]
     async fn golden_rules_snapshot_interaction() {
         let rule = "RULE: snapshot shared rule";
