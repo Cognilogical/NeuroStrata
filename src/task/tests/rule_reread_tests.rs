@@ -1372,7 +1372,7 @@ fn a_failed_reread_leaves_an_unreadable_file_byte_identical() {
 }
 
 /// `golden_rule_sources` carries no rule text, so long rules are in the file
-/// once: each entry is its namespace, id and line alone.
+/// once: each entry is its namespace, id, type and line alone.
 #[test]
 fn the_sources_carry_no_rule_text() {
     with_store(|base, root| async move {

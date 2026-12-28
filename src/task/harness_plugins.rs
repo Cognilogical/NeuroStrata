@@ -2776,7 +2776,9 @@ pub fn auto_install_detected_plugins(
         #[cfg(unix)]
         if runner_ok {
             use std::os::unix::fs::PermissionsExt;
-            // `symlink_metadata`: a runner that is a symlink is never chmodded.
+            // `symlink_metadata`: a runner that is a symlink when checked is
+            // not chmodded. The check and the chmod are separate path calls,
+            // so a swap between them is not caught.
             match std::fs::symlink_metadata(&runner_path).and_then(|meta| {
                 if meta.file_type().is_symlink() {
                     Err(std::io::Error::other("is a symlink"))

@@ -268,7 +268,8 @@ fn is_rendered_notice(line: &str, named: &[&str]) -> bool {
 /// names a namespace other than `global` and
 /// `namespace` (no read would ever recheck it), names an id twice (in any namespaces), or claims
 /// a line that does
-/// not exist, another entry's line, or a line that is not its rule's; or the
+/// not exist, another entry's line, or a line that does not open with
+/// `[<type>] <id>: ` from its own entry; or the
 /// lines no entry claims are not exactly a closing notice, rendered for the
 /// count and ids of the rules left out, when a rule is left out, and none
 /// when no rule is.
