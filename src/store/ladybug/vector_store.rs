@@ -275,23 +275,9 @@ impl VectorStore for LadybugStore {
         vector: Vec<f32>,
         query: crate::traits::RawDistanceQuery,
     ) -> Result<Vec<crate::traits::RawDistanceCandidate>> {
-        self.nearest_page_by_raw_distance(namespace, vector, query)
-            .await
-            .map(|page| page.rows)
-    }
-
-    async fn nearest_page_by_raw_distance(
-        &self,
-        namespace: &str,
-        vector: Vec<f32>,
-        query: crate::traits::RawDistanceQuery,
-    ) -> Result<crate::traits::RawDistancePage> {
         // `#8`: quarantined rows never compete as dedup candidates.
         if namespace == QUARANTINE_NAMESPACE {
-            return Ok(crate::traits::RawDistancePage {
-                rows: Vec::new(),
-                exhausted: true,
-            });
+            return Ok(Vec::new());
         }
         // This path runs ARRAY_DISTANCE too. The marker and sidecar checks
         // must share the query's store turn, otherwise a concurrent first
@@ -319,15 +305,14 @@ impl VectorStore for LadybugStore {
             // writes or be linked as existing memories.
             let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
-            // The task scope drops done rows in the query itself and reads one
-            // row past the limit: enough to tell whether more rows exist. When
-            // the Rust filters below drop rows, it reads the next slice in the
-            // same store turn, doubling the slice each time, until the page is
-            // full or the rows run out. The other scopes read ten times over,
-            // once.
+            // The task scope drops done rows in the query itself and reads the
+            // limit. When the Rust filters below drop rows, it reads the next
+            // slice in the same store turn, doubling the slice each time, until
+            // the page is full or the rows run out. The other scopes read ten
+            // times over, once.
             const FETCH_MULTIPLIER: usize = 10;
             let fetch_limit = if is_task_scope {
-                limit.saturating_add(1)
+                limit.max(1)
             } else {
                 limit.max(1).saturating_mul(FETCH_MULTIPLIER)
             };
@@ -366,7 +351,7 @@ impl VectorStore for LadybugStore {
             let mut out = Vec::new();
             let mut skip = 0usize;
             let mut slice = fetch_limit;
-            let exhausted = loop {
+            loop {
                 let search_query = format!(
                     "MATCH (m:Memory) WHERE m.namespace = '{}' {} RETURN m.id, array_distance(m.embedding, {}) AS dist, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata{} ORDER BY dist ASC, m.id ASC SKIP {} LIMIT {}",
                     safe_ns, type_filter, vec_str, embedding_column, skip, slice
@@ -374,20 +359,11 @@ impl VectorStore for LadybugStore {
 
                 let result = conn.query(&search_query)?;
                 let mut sql_rows = 0usize;
-                let mut stopped_at_limit = false;
                 for row in result {
-                    // In the task scope a row that fails to read is an error,
-                    // never proof that another row exists past the limit. The
-                    // other scopes stop at the limit without reading, as before.
-                    if !is_task_scope && out.len() >= limit {
-                        stopped_at_limit = true;
+                    if out.len() >= limit {
                         break;
                     }
                     let row = row.row_result()?;
-                    if out.len() >= limit {
-                        stopped_at_limit = true;
-                        break;
-                    }
                     sql_rows += 1;
                     let id: String = format!("{}", row[0]);
                     let distance: f32 = match &row[1] {
@@ -471,41 +447,14 @@ impl VectorStore for LadybugStore {
                         stored_norm,
                     });
                 }
-                // Both conditions: the slice came back short (no row hidden by
-                // the cut) and the row limit did not stop the scan.
-                let short = sql_rows < slice;
-                if !is_task_scope || out.len() >= limit || short || stopped_at_limit {
-                    break short && !stopped_at_limit;
+                // A short slice means the rows ran out.
+                if !is_task_scope || out.len() >= limit || sql_rows < slice {
+                    break;
                 }
                 skip = skip.saturating_add(sql_rows);
                 slice = slice.saturating_mul(2);
-            };
-            Ok(crate::traits::RawDistancePage {
-                rows: out,
-                exhausted,
-            })
-        })
-        .await
-    }
-
-    async fn task_row_still_eligible(
-        &self,
-        namespace: &str,
-        id: &str,
-    ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
-        if namespace == QUARANTINE_NAMESPACE {
-            return Ok(None);
-        }
-        // The row's vector is compared with a query embedding, so the same
-        // identity gate as the lookup runs in this store turn.
-        let identity_gate = self.identity_gate();
-        let namespace = namespace.to_string();
-        let id = id.to_string();
-        self.with_conn(move |conn| {
-            identity_gate.check(conn, true)?;
-            let active = ActiveGenerations::read_checked(conn, &namespace)?;
-            let now = chrono::Utc::now().timestamp();
-            task_row_still_eligible_in_conn(conn, &namespace, &id, &active, now)
+            }
+            Ok(out)
         })
         .await
     }
@@ -1637,69 +1586,4 @@ pub(super) fn retire_replaced_stubs(
         removed += 1;
     }
     Ok(removed)
-}
-
-/// `task_row_still_eligible` inside a store turn, with the turn's active
-/// generations and clock. Reached only from tests until a caller uses
-/// `task_row_still_eligible`.
-#[cfg_attr(not(test), allow(dead_code))]
-fn task_row_still_eligible_in_conn(
-    conn: &Connection,
-    namespace: &str,
-    id: &str,
-    active: &ActiveGenerations,
-    now: i64,
-) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
-    let query = format!(
-        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' AND m.memory_type = 'task' AND {} RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata LIMIT 1",
-        escape_ladybug_string(namespace),
-        escape_ladybug_string(id),
-        task_not_done_sql()
-    );
-    let mut result = conn.query(&query)?;
-    let Some(row) = result.next().map(|r| r.row_result()).transpose()? else {
-        return Ok(None);
-    };
-    let vec = vector_from_value(&row[0])?;
-    // A row with no embedding, or a non-finite value in it, has no usable
-    // distance, so the lookup never returns it; the re-read treats it the
-    // same way.
-    if vec.is_empty() || !vec.iter().all(|x| x.is_finite()) {
-        return Ok(None);
-    }
-    let content: String = format!("{}", row[1]);
-    let user_id: String = format!("{}", row[2]);
-    let memory_type: String = format!("{}", row[3]);
-    let agent_name: String = format!("{}", row[4]);
-    let location: String = format!("{}", row[5]);
-    let location_lines: String = format!("{}", row[6]);
-    let metadata_str: String = format!("{}", row[7]);
-    let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
-    if !raw_distance_row_passes(
-        id,
-        namespace,
-        &user_id,
-        &memory_type,
-        &metadata,
-        active,
-        now,
-    ) {
-        return Ok(None);
-    }
-    Ok(Some((
-        vec,
-        MemoryPayload {
-            content,
-            user_id,
-            memory_type,
-            agent_name: if agent_name == "unknown" || agent_name.is_empty() {
-                None
-            } else {
-                Some(agent_name)
-            },
-            location,
-            location_lines,
-            metadata,
-        },
-    )))
 }

@@ -1909,7 +1909,7 @@ pub(super) fn task_not_done_sql() -> String {
 }
 
 /// The Rust-side row filters of the raw-distance dedup lookup, stated once:
-/// the lookup and the fresh point read of a task row both call this.
+/// every scope of the lookup calls this.
 pub(super) fn raw_distance_row_passes(
     id: &str,
     namespace: &str,

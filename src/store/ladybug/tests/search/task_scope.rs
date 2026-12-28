@@ -53,10 +53,10 @@ async fn task_scope_returns_only_live_task_rows() {
     .await;
 
     let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(20))
+        .nearest_by_raw_distance("probe", v, task_scope_query(20))
         .await
         .expect("task lookup answers");
-    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["t-open"]);
 }
 
@@ -67,11 +67,11 @@ async fn task_scope_returns_stored_norm_for_every_row() {
     put_task_row(&store, "t-far", vec![0.0, 2.0, 0.0, 0.0], json!({})).await;
 
     let page = store
-        .nearest_page_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(20))
+        .nearest_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(20))
         .await
         .expect("task lookup answers");
-    assert_eq!(page.rows.len(), 2);
-    for row in &page.rows {
+    assert_eq!(page.len(), 2);
+    for row in &page {
         let want = if row.id == "t-unit" { 1.0 } else { 2.0 };
         let got = row.stored_norm.expect("task rows carry their norm");
         assert!((got - want).abs() < 1e-5, "{}: {got} vs {want}", row.id);
@@ -87,12 +87,12 @@ async fn task_scope_orders_by_distance_then_id() {
     put_task_row(&store, "t-a", vec![1.0, 0.0, 0.0, 0.0], json!({})).await;
 
     let page = store
-        .nearest_page_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(20))
+        .nearest_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(20))
         .await
         .expect("task lookup answers");
-    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["t-a", "t-b", "t-mid", "t-far"]);
-    let distances: Vec<f32> = page.rows.iter().map(|r| r.raw_distance).collect();
+    let distances: Vec<f32> = page.iter().map(|r| r.raw_distance).collect();
     assert!(
         distances.windows(2).all(|w| w[0] <= w[1]),
         "distances ascend: {distances:?}"
@@ -100,52 +100,24 @@ async fn task_scope_orders_by_distance_then_id() {
 }
 
 #[tokio::test]
-async fn task_scope_exhaustion_needs_both_conditions() {
+async fn task_scope_stops_at_the_limit() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];
-    for i in 0..3 {
+    for i in 0..30 {
         put_task_row(&store, &format!("t-{i:02}"), v.clone(), json!({})).await;
     }
     let page = store
-        .nearest_page_by_raw_distance("probe", v.clone(), task_scope_query(20))
+        .nearest_by_raw_distance("probe", v.clone(), task_scope_query(20))
         .await
         .unwrap();
-    assert_eq!(page.rows.len(), 3);
-    assert!(page.exhausted, "3 rows, limit 20: nothing was left behind");
+    assert_eq!(page.len(), 20);
     let page = store
-        .nearest_page_by_raw_distance("probe", v.clone(), task_scope_query(3))
+        .nearest_by_raw_distance("probe", v, task_scope_query(2))
         .await
         .unwrap();
-    assert_eq!(page.rows.len(), 3);
-    assert!(
-        page.exhausted,
-        "3 rows, limit 3: the limit was reached on the last row, nothing left"
-    );
-
-    for i in 3..21 {
-        put_task_row(&store, &format!("t-{i:02}"), v.clone(), json!({})).await;
-    }
-    let page = store
-        .nearest_page_by_raw_distance("probe", v.clone(), task_scope_query(20))
-        .await
-        .unwrap();
-    assert_eq!(page.rows.len(), 20);
-    assert!(
-        !page.exhausted,
-        "21 rows, limit 20: SQL was short of its cap but the store cut at the limit"
-    );
-
-    for i in 21..30 {
-        put_task_row(&store, &format!("t-{i:02}"), v.clone(), json!({})).await;
-    }
-    let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(2))
-        .await
-        .unwrap();
-    assert_eq!(page.rows.len(), 2);
-    assert!(
-        !page.exhausted,
-        "30 rows, limit 2: the row limit cut the scan"
+    assert_eq!(
+        page.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["t-00", "t-01"]
     );
 }
 
@@ -153,7 +125,7 @@ async fn task_scope_exhaustion_needs_both_conditions() {
 async fn task_scope_reads_past_rows_the_store_filters() {
     let store = retired_test_store().await;
     let near = vec![1.0, 0.0, 0.0, 0.0];
-    // limit 2 -> the first slice is 3 rows. 250 retired and 10 archived open
+    // limit 2 -> the first slice is 2 rows. 250 retired and 10 archived open
     // tasks sit nearer than the two eligible ones; the store reads on, in the
     // same turn, until the page is full.
     for i in 0..250 {
@@ -178,45 +150,35 @@ async fn task_scope_reads_past_rows_the_store_filters() {
     put_task_row(&store, "t-open-b", vec![0.6, 0.8, 0.0, 0.0], json!({})).await;
 
     let page = store
-        .nearest_page_by_raw_distance("probe", near.clone(), task_scope_query(2))
+        .nearest_by_raw_distance("probe", near.clone(), task_scope_query(2))
         .await
         .unwrap();
-    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["t-open-a", "t-open-b"]);
-    assert!(page.exhausted, "the read reached the end of the rows");
 
     let page = store
-        .nearest_page_by_raw_distance("probe", near, task_scope_query(1))
+        .nearest_by_raw_distance("probe", near, task_scope_query(1))
         .await
         .unwrap();
-    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["t-open-a"]);
-    assert!(!page.exhausted, "a row past the limit was left behind");
 }
 
 #[tokio::test]
-async fn task_row_still_eligible_applies_store_filters() {
+async fn task_scope_applies_every_store_filter() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];
     store
         .publish_generation("probe", "source-a", 2)
         .await
         .unwrap();
-
-    put_task_row(&store, "t-plain", v.clone(), json!({"status": "open"})).await;
-    let (vec_back, payload) = store
-        .task_row_still_eligible("probe", "t-plain")
-        .await
-        .unwrap()
-        .expect("a plain open task is eligible");
-    assert_eq!(vec_back.len(), 4);
-    assert_eq!(payload.memory_type, "task");
-    assert!(store
-        .task_row_still_eligible("probe", "t-missing")
-        .await
-        .unwrap()
-        .is_none());
-
+    put_task_row(
+        &store,
+        "t-plain",
+        vec![0.6, 0.8, 0.0, 0.0],
+        json!({"status": "open"}),
+    )
+    .await;
     put_task_row(
         &store,
         "t-conflict",
@@ -249,40 +211,23 @@ async fn task_row_still_eligible_applies_store_filters() {
         .unwrap();
     put_task_row(&store, "t-retired", v.clone(), json!({"valid_to": 1})).await;
     put_task_row(&store, "t-archived", v.clone(), json!({"archived": true})).await;
-
-    for id in [
-        "t-conflict",
-        "t-registry",
-        "probe::1::t-gen",
-        "t-ingestor",
-        "t-retired",
-        "t-archived",
-    ] {
-        assert!(
-            store
-                .task_row_still_eligible("probe", id)
-                .await
-                .unwrap()
-                .is_none(),
-            "{id} must be filtered out"
-        );
-    }
-
     // A rule row with a task-shaped id is not a task.
     store
         .upsert(
             "probe",
-            "a-rule",
-            v,
+            "t-rule",
+            v.clone(),
             retired_test_payload("rule", "agent", json!({})),
         )
         .await
         .unwrap();
-    assert!(store
-        .task_row_still_eligible("probe", "a-rule")
+
+    let page = store
+        .nearest_by_raw_distance("probe", v, task_scope_query(20))
         .await
-        .unwrap()
-        .is_none());
+        .expect("task lookup answers");
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-plain"], "every nearer row is filtered out");
 }
 
 #[tokio::test]
@@ -350,40 +295,10 @@ async fn domain_and_procedure_scopes_unchanged() {
 async fn trait_default_task_scope_is_unsupported() {
     let store = crate::guard::testkit::MockStore::new();
     let err = store
-        .nearest_page_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(5))
+        .nearest_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(5))
         .await
         .expect_err("a store without the lookup refuses the task scope");
     assert_eq!(err.to_string(), crate::traits::TASK_LOOKUP_UNSUPPORTED);
-    let err = store
-        .task_row_still_eligible("probe", "t")
-        .await
-        .expect_err("the point read is unsupported by default");
-    assert_eq!(err.to_string(), crate::traits::TASK_LOOKUP_UNSUPPORTED);
-    // The page default hands other scopes to `nearest_by_raw_distance`, so a
-    // store that overrides only that method keeps its candidates.
-    store
-        .upsert(
-            "probe",
-            "a-rule",
-            vec![1.0, 0.0, 0.0, 0.0],
-            retired_test_payload("rule", "agent", json!({})),
-        )
-        .await
-        .unwrap();
-    let page = store
-        .nearest_page_by_raw_distance(
-            "probe",
-            vec![1.0, 0.0, 0.0, 0.0],
-            crate::traits::RawDistanceQuery {
-                limit: 5,
-                scope: crate::traits::DedupCandidateScope::Domain,
-            },
-        )
-        .await
-        .expect("domain scope answers through nearest_by_raw_distance");
-    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids, vec!["a-rule"]);
-    assert!(!page.exhausted);
 }
 
 /// A store that implements only the required methods, so every optional
@@ -487,38 +402,19 @@ async fn trait_defaults_refuse_only_the_task_scope() {
     ));
     assert!(unsupported(
         store
-            .nearest_page_by_raw_distance("probe", v.clone(), task_scope_query(5))
-            .await
-            .expect_err("page default refuses Task")
-    ));
-    assert!(unsupported(
-        store
             .find_active_exact_content("probe", "x", DedupCandidateScope::Task)
             .await
             .expect_err("exact-content default refuses Task")
-    ));
-    assert!(unsupported(
-        store
-            .task_row_still_eligible("probe", "t")
-            .await
-            .expect_err("re-read default refuses")
     ));
     let domain = RawDistanceQuery {
         limit: 5,
         scope: DedupCandidateScope::Domain,
     };
     assert!(store
-        .nearest_by_raw_distance("probe", v.clone(), domain.clone())
+        .nearest_by_raw_distance("probe", v, domain)
         .await
         .unwrap()
         .is_empty());
-    assert!(
-        !store
-            .nearest_page_by_raw_distance("probe", v, domain)
-            .await
-            .unwrap()
-            .exhausted
-    );
     assert!(store
         .find_active_exact_content("probe", "x", DedupCandidateScope::Domain)
         .await
@@ -556,7 +452,7 @@ fn is_unit_norm_uses_the_store_tolerance() {
 }
 
 #[tokio::test]
-async fn a_task_row_without_an_embedding_is_skipped_by_both_reads() {
+async fn a_task_row_without_an_embedding_is_skipped_by_the_lookup() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];
     put_task_row(&store, "t-null", v.clone(), json!({"status": "open"})).await;
@@ -568,21 +464,10 @@ async fn a_task_row_without_an_embedding_is_skipped_by_both_reads() {
         .await
         .expect("clear the embedding");
     let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(5))
+        .nearest_by_raw_distance("probe", v, task_scope_query(5))
         .await
         .expect("task lookup answers");
-    assert!(
-        page.rows.is_empty(),
-        "a row with no distance is not a candidate"
-    );
-    assert!(
-        store
-            .task_row_still_eligible("probe", "t-null")
-            .await
-            .expect("re-read answers")
-            .is_none(),
-        "the re-read skips the row the lookup skips"
-    );
+    assert!(page.is_empty(), "a row with no distance is not a candidate");
 }
 
 #[tokio::test]
@@ -612,7 +497,7 @@ async fn mock_store_overrides_refuse_the_task_scope() {
 }
 
 #[tokio::test]
-async fn task_reads_stay_inside_their_namespace() {
+async fn task_lookup_stays_inside_its_namespace() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];
     put_task_row(&store, "t-here", vec![1.0, 1.0, 0.0, 0.0], json!({})).await;
@@ -627,19 +512,11 @@ async fn task_reads_stay_inside_their_namespace() {
         .expect("task row lands in another namespace");
 
     let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(20))
+        .nearest_by_raw_distance("probe", v, task_scope_query(20))
         .await
         .expect("task lookup answers");
-    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["t-here"], "a nearer task elsewhere is not listed");
-    assert!(
-        store
-            .task_row_still_eligible("probe", "t-there")
-            .await
-            .expect("re-read answers")
-            .is_none(),
-        "the re-read does not reach another namespace"
-    );
 }
 
 #[tokio::test]
@@ -648,11 +525,10 @@ async fn task_scope_distance_is_euclidean_and_zero_vectors_report_zero_norm() {
     put_task_row(&store, "t-orth", vec![0.0, 1.0, 0.0, 0.0], json!({})).await;
     put_task_row(&store, "t-zero", vec![0.0, 0.0, 0.0, 0.0], json!({})).await;
     let page = store
-        .nearest_page_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(20))
+        .nearest_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(20))
         .await
         .expect("task lookup answers");
     let orth = page
-        .rows
         .iter()
         .find(|r| r.id == "t-orth")
         .expect("orthogonal row");
@@ -662,7 +538,6 @@ async fn task_scope_distance_is_euclidean_and_zero_vectors_report_zero_norm() {
         orth.raw_distance
     );
     let zero = page
-        .rows
         .iter()
         .find(|r| r.id == "t-zero")
         .expect("zero-vector row is returned");
@@ -670,31 +545,7 @@ async fn task_scope_distance_is_euclidean_and_zero_vectors_report_zero_norm() {
 }
 
 #[tokio::test]
-async fn task_scope_short_fetch_of_only_filtered_rows_is_exhausted() {
-    let store = retired_test_store().await;
-    let v = vec![1.0, 0.0, 0.0, 0.0];
-    for i in 0..3 {
-        put_task_row(
-            &store,
-            &format!("t-gone-{i}"),
-            v.clone(),
-            json!({"status": "open", "archived": true}),
-        )
-        .await;
-    }
-    let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(20))
-        .await
-        .expect("task lookup answers");
-    assert!(page.rows.is_empty());
-    assert!(
-        page.exhausted,
-        "SQL came back short and every row was filtered: nothing further"
-    );
-}
-
-#[tokio::test]
-async fn task_rows_with_damaged_metadata_are_skipped_by_both_reads() {
+async fn task_rows_with_damaged_metadata_are_skipped_by_the_lookup() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];
     put_task_row(&store, "t-damaged", v.clone(), json!({"status": "open"})).await;
@@ -708,39 +559,25 @@ async fn task_rows_with_damaged_metadata_are_skipped_by_both_reads() {
         .await
         .expect("damage the metadata");
     let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(5))
+        .nearest_by_raw_distance("probe", v, task_scope_query(5))
         .await
         .expect("task lookup answers");
     assert!(
-        page.rows.is_empty(),
+        page.is_empty(),
         "a task with unreadable metadata is not offered"
     );
-    assert!(store
-        .task_row_still_eligible("probe", "t-damaged")
-        .await
-        .expect("re-read answers")
-        .is_none());
 }
 
 #[tokio::test]
-async fn task_scope_limit_zero_is_empty_and_exhausted_only_without_rows() {
+async fn task_scope_limit_zero_is_empty() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];
-    let page = store
-        .nearest_page_by_raw_distance("probe", v.clone(), task_scope_query(0))
-        .await
-        .expect("task lookup answers");
-    assert!(
-        page.rows.is_empty() && page.exhausted,
-        "no rows: nothing further"
-    );
     put_task_row(&store, "t-one", v.clone(), json!({})).await;
     let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(0))
+        .nearest_by_raw_distance("probe", v, task_scope_query(0))
         .await
         .expect("task lookup answers");
-    assert!(page.rows.is_empty());
-    assert!(!page.exhausted, "a row exists past a zero limit");
+    assert!(page.is_empty());
 }
 
 #[tokio::test]
@@ -764,27 +601,22 @@ async fn task_scope_skips_done_tasks_before_the_limit() {
     )
     .await;
     let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(2))
+        .nearest_by_raw_distance("probe", v, task_scope_query(2))
         .await
         .expect("task lookup answers");
-    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
         vec!["t-open"],
         "nearer done tasks do not use up the limit"
     );
-    assert!(store
-        .task_row_still_eligible("probe", "t-done-0")
-        .await
-        .expect("re-read answers")
-        .is_none());
 }
 
 #[tokio::test]
 async fn task_scope_query_drops_done_tasks_before_its_limit() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];
-    // limit 2 -> the query reads 3 rows. 30 done tasks sit nearer than the
+    // limit 2 -> the query reads 2 rows. 30 done tasks sit nearer than the
     // open one; a filter after the read would see only done rows.
     for i in 0..30 {
         put_task_row(
@@ -803,15 +635,11 @@ async fn task_scope_query_drops_done_tasks_before_its_limit() {
     )
     .await;
     let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(2))
+        .nearest_by_raw_distance("probe", v, task_scope_query(2))
         .await
         .expect("task lookup answers");
-    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["t-open"], "the done rows did not fill the page");
-    assert!(
-        page.exhausted,
-        "the one row that is not done was all there was"
-    );
 
     // The query condition itself leaves the done rows out, so they never
     // reach the Rust filters (which would also drop them).
@@ -877,32 +705,11 @@ async fn task_scope_drops_a_damaged_status_and_keeps_a_missing_one() {
     )
     .await;
     let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(10))
+        .nearest_by_raw_distance("probe", v, task_scope_query(10))
         .await
         .expect("task lookup answers");
-    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["t-missing", "t-quoted"]);
-    for id in [
-        "t-unknown",
-        "t-number",
-        "t-null",
-        "t-task-number",
-        "t-task-null",
-    ] {
-        assert!(
-            store
-                .task_row_still_eligible("probe", id)
-                .await
-                .expect("re-read answers")
-                .is_none(),
-            "{id}: a damaged status is not open"
-        );
-    }
-    assert!(store
-        .task_row_still_eligible("probe", "t-quoted")
-        .await
-        .expect("re-read answers")
-        .is_some());
 }
 
 #[test]
@@ -932,37 +739,31 @@ async fn task_scope_drops_done_text_under_another_key_as_documented() {
     )
     .await;
     let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(10))
+        .nearest_by_raw_distance("probe", v, task_scope_query(10))
         .await
         .expect("task lookup answers");
-    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
         vec!["t-open"],
         "the text match is not scoped to task.status"
     );
-    assert!(store
-        .task_row_still_eligible("probe", "t-other-key")
-        .await
-        .expect("re-read answers")
-        .is_none());
 }
 
 #[tokio::test]
-async fn task_scope_full_slice_that_fills_the_page_is_not_exhausted() {
+async fn task_scope_reads_on_when_the_first_slice_has_a_filtered_row() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];
-    // limit 2 -> a 3-row slice: one archived row, then two eligible rows fill
-    // the page on the slice's last row; a fourth eligible row is left behind.
+    // limit 2 -> a 2-row slice: one archived row and one eligible row, so the
+    // store reads the next slice in the same turn to fill the page.
     put_task_row(&store, "t-a-archived", v.clone(), json!({"archived": true})).await;
     put_task_row(&store, "t-b", vec![0.9, 0.1, 0.0, 0.0], json!({})).await;
     put_task_row(&store, "t-c", vec![0.8, 0.2, 0.0, 0.0], json!({})).await;
     put_task_row(&store, "t-d", vec![0.7, 0.3, 0.0, 0.0], json!({})).await;
     let page = store
-        .nearest_page_by_raw_distance("probe", v, task_scope_query(2))
+        .nearest_by_raw_distance("probe", v, task_scope_query(2))
         .await
         .expect("task lookup answers");
-    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["t-b", "t-c"]);
-    assert!(!page.exhausted, "a full slice may hide more rows");
 }
