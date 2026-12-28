@@ -633,7 +633,10 @@ pub enum DedupCandidateScope {
         trigger: String,
     },
     /// Task rows that are not done (`memory_type = 'task'`). The query drops
-    /// done tasks before its limit, so they never take a row of the page. On
+    /// done tasks before its limit, so they never take a row of the page.
+    /// `LadybugStore` matches the status as metadata text, so it also drops a
+    /// task whose metadata holds `"status":"done"` under any other key; task
+    /// tools never write one. On
     /// the rows it reads, the store then drops tasks with a damaged status or
     /// metadata that cannot be parsed, and the rows every raw-distance scope
     /// drops (retired, archived, mesh-conflicting, registry, inactive

@@ -912,3 +912,38 @@ fn done_metadata_text_matches_how_the_store_writes_metadata() {
             .unwrap();
     assert!(stored.contains(&crate::task::machine::Status::Done.metadata_text()));
 }
+
+#[tokio::test]
+async fn task_scope_drops_done_text_under_another_key_as_documented() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    put_task_row(
+        &store,
+        "t-other-key",
+        v.clone(),
+        json!({"task": {"status": "open"}, "review": {"status": "done"}}),
+    )
+    .await;
+    put_task_row(
+        &store,
+        "t-open",
+        v.clone(),
+        json!({"task": {"status": "open"}}),
+    )
+    .await;
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(10))
+        .await
+        .expect("task lookup answers");
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["t-open"],
+        "the text match is not scoped to task.status"
+    );
+    assert!(store
+        .task_row_still_eligible("probe", "t-other-key")
+        .await
+        .expect("re-read answers")
+        .is_none());
+}

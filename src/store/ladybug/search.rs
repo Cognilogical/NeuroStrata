@@ -1898,7 +1898,9 @@ pub(super) const STRUCTURAL_MEMORY_TYPES: [&str; 10] = [
 /// The query condition that drops done task rows before a task query's
 /// LIMIT, so they never take a row of the page. A task's status has no column
 /// of its own yet; it lives in the metadata JSON, matched as text by
-/// [`crate::task::machine::Status::metadata_text`].
+/// [`crate::task::machine::Status::metadata_text`]. The text match also drops
+/// a task whose metadata holds that text under another key; the task tools
+/// write no such key, and a status column would remove the case.
 pub(super) fn task_not_done_sql() -> String {
     format!(
         "(m.metadata IS NULL OR NOT m.metadata CONTAINS '{}')",
