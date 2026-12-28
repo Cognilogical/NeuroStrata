@@ -2,18 +2,13 @@ use super::annotate_meaning_ranks;
 use super::bare_id_of;
 use super::cypher_float_array;
 use super::escape_ladybug_string;
-use super::exact_prefixed_bare_row;
-use super::generation_is_closed;
 use super::is_retired_at;
-use super::legacy_alias_exists;
-use super::logical_path_in_namespace;
 use super::norm_path;
 use super::normative_slot_limit;
 use super::parse_metadata_or_warn;
 use super::reserve_normative_and_expansion_slots;
 use super::reserve_normative_slots;
 use super::row_flag_true;
-use super::split_scoped_id;
 use super::ActiveGenerations;
 use super::DomainMatchMode;
 use super::DomainSearchOutcome;
@@ -33,12 +28,18 @@ use anyhow::Result;
 use lbug::Connection;
 use serde_json::Value;
 
-/// Whether a vector is unit length within float tolerance. The optional
-/// exact dot-product prefilter is only meaningful for unit vectors.
-fn is_unit_vector(v: &[f32]) -> bool {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    (norm - 1.0).abs() <= 1e-3
-}
+mod expansion;
+mod hybrid;
+mod rows;
+
+use self::expansion::expansion_queries;
+use self::expansion::path_rows;
+use self::hybrid::hybrid_distance;
+use self::hybrid::record_search_metrics;
+use self::rows::is_unit_vector;
+use self::rows::legacy_alias_for_read;
+use self::rows::payload_of_row;
+use self::rows::PrimaryPool;
 
 /// Dot product of two equal-width vectors; `None` on width mismatch or a
 /// non-finite result. The 4-lane unroll keeps the hot loop SIMD-friendly
@@ -177,20 +178,6 @@ impl SearchRowFilter {
     }
 }
 
-/// The payload of a row returned as `m.id, m.content, m.user_id,
-/// m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata`.
-fn payload_of_row(row: &[lbug::Value]) -> MemoryPayload {
-    MemoryPayload {
-        content: format!("{}", row[1]),
-        user_id: format!("{}", row[2]),
-        memory_type: format!("{}", row[3]),
-        agent_name: Some(format!("{}", row[4])),
-        location: format!("{}", row[5]),
-        location_lines: format!("{}", row[6]),
-        metadata: parse_metadata_or_warn(&format!("{}", row[7]), "metadata"),
-    }
-}
-
 /// Reads rows by primary key, one index lookup per id: `m.id IN [...]` would
 /// scan the table. Ids without a row (in `namespace`, when given) are absent.
 pub(super) fn rows_by_id<'a>(
@@ -219,30 +206,6 @@ pub(super) fn rows_by_id<'a>(
         rows.insert(format!("{}", row[0]), payload_of_row(&row));
     }
     Ok(rows)
-}
-
-/// The stored id a qualified id reads from when no row carries that id itself:
-/// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
-/// `legacy_alias_in_conn` is the writer's form and refuses protected rows,
-/// which a read must still find.
-fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result<Option<String>> {
-    if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
-        if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
-            return Ok(None);
-        }
-    }
-    let canonical_id =
-        crate::parser::ingest::qualified_id(namespace, logical_path_in_namespace(id, namespace));
-    if legacy_alias_exists(conn, &canonical_id)? {
-        let query = format!(
-            "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) RETURN a.id",
-            escape_ladybug_string(&canonical_id)
-        );
-        if let Some(row) = conn.query(&query)?.next() {
-            return Ok(Some(format!("{}", row.row_result()?[0])));
-        }
-    }
-    exact_prefixed_bare_row(conn, namespace, id)
 }
 
 /// Brings rows picked in an earlier store turn up to date: each gets its
@@ -283,57 +246,6 @@ pub(super) fn recheck_rows<const N: usize>(
         }
     }
     Ok(kept)
-}
-
-/// Direct matches in scan order, deduplicated by logical id across ingest
-/// generations (the highest generation wins), with the rows of the asked
-/// domains among them and how many normative rows they hold.
-#[derive(Default)]
-struct PrimaryPool {
-    all: Vec<SearchResult>,
-    filtered: Vec<SearchResult>,
-    /// bare id -> (generation, index in `all`).
-    best_by_bare: HashMap<String, (u64, usize)>,
-    normative: usize,
-}
-
-impl PrimaryPool {
-    fn push(&mut self, sr: SearchResult, domain_match: bool, normative: bool) {
-        let Some(bare) = bare_id_of(&sr.id) else {
-            // Unscoped rows are never deduplicated.
-            self.add(sr, domain_match, normative);
-            return;
-        };
-        let gen = split_scoped_id(&sr.id).map(|(_, g, _)| g).unwrap_or(0);
-        match self.best_by_bare.get(&bare) {
-            Some(&(existing_gen, idx)) if gen > existing_gen => {
-                // Supersede the lower-generation entry in place.
-                self.all[idx] = sr.clone();
-                if domain_match {
-                    let same =
-                        |r: &SearchResult| bare_id_of(&r.id).as_deref() == Some(bare.as_str());
-                    match self.filtered.iter().position(same) {
-                        Some(pos) => self.filtered[pos] = sr,
-                        None => self.filtered.push(sr),
-                    }
-                }
-                self.best_by_bare.insert(bare, (gen, idx));
-            }
-            Some(_) => {}
-            None => {
-                self.best_by_bare.insert(bare, (gen, self.all.len()));
-                self.add(sr, domain_match, normative);
-            }
-        }
-    }
-
-    fn add(&mut self, sr: SearchResult, domain_match: bool, normative: bool) {
-        if domain_match {
-            self.filtered.push(sr.clone());
-        }
-        self.all.push(sr);
-        self.normative += usize::from(normative);
-    }
 }
 
 /// Arguments for [`search_inner`], grouped so the shared routine stays within
@@ -1423,68 +1335,12 @@ pub(super) async fn search_inner_with_prefilter(
                 let primary_set: std::collections::HashSet<&str> =
                     all_primary_id_set.iter().map(|s| s.as_str()).collect();
 
-                // One-hop neighbor queries (outgoing and incoming)
-                let neighbor_out_q = format!(
-                    "MATCH (a:Memory)-[e]->(b:Memory) WHERE a.id IN [{}] AND b.namespace = '{}' AND NOT b.id IN [{}] RETURN DISTINCT b.id, a.id, label(e) AS relation, e.extractor AS extractor, true AS outgoing ORDER BY b.id ASC, a.id ASC, relation ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-                let neighbor_in_q = format!(
-                    "MATCH (a:Memory)<-[e]-(b:Memory) WHERE a.id IN [{}] AND b.namespace = '{}' AND NOT b.id IN [{}] RETURN DISTINCT b.id, a.id, label(e) AS relation, e.extractor AS extractor, false AS outgoing ORDER BY b.id ASC, a.id ASC, relation ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-
-                // Two-hop governing queries (outgoing and incoming)
-                let govern_out_q = format!(
-                    "MATCH (a:Memory)-[e]->(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, label(e) AS relation, f.id, true AS outgoing ORDER BY r.id ASC, f.id ASC, a.id ASC, relation ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-                let govern_in_q = format!(
-                    "MATCH (a:Memory)<-[e]-(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, label(e) AS relation, f.id, false AS outgoing ORDER BY r.id ASC, f.id ASC, a.id ASC, relation ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-
-                let govern_out_cont_q = format!(
-                    "MATCH (a:Memory)-[:CONTAINS]->(f1:Memory)-[:CONTAINS]->(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, 'CONTAINS' AS relation, f.id, f1.id, true AS outgoing ORDER BY r.id ASC, f.id ASC, f1.id ASC, a.id ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-                let govern_in_cont_q = format!(
-                    "MATCH (a:Memory)<-[:CONTAINS]-(f1:Memory)<-[:CONTAINS]-(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, 'CONTAINS' AS relation, f.id, f1.id, false AS outgoing ORDER BY r.id ASC, f.id ASC, f1.id ASC, a.id ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-
-                // Episode-sibling query: memories extracted from the same task.
-                // Symmetric through the task: (m:Memory)-[:EXTRACTED_FROM]->(t:Memory)<-[:EXTRACTED_FROM]-(s:Memory)
-                // m = originating primary, t = intermediate task, s = sibling candidate.
-                let episode_sibling_q = format!(
-                    "MATCH (m:Memory)-[:EXTRACTED_FROM]->(t:Memory)<-[:EXTRACTED_FROM]-(s:Memory) WHERE m.id IN [{}] AND s.namespace = '{}' AND NOT s.id IN [{}] RETURN DISTINCT s.id, m.id, t.id ORDER BY s.id ASC, m.id ASC, t.id ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-
-                // Content and metadata are left out of the queries above: the
-                // engine reads such a column for the whole table, not only for
-                // the rows that match. The rows they name are read by key here.
-                let path_rows = |q: &String| {
-                    let mut found: Vec<Vec<lbug::Value>> = Vec::new();
-                    match conn.query(q) {
-                        Ok(rows) => {
-                            for row in rows {
-                                match row.row_result() {
-                                    Ok(row) => found.push(row),
-                                    Err(e) => {
-                                        tracing::warn!("query failed: {e}");
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => tracing::warn!("query failed: {e}"),
-                    }
-                    found
-                };
-                let neighbor_rows = [&neighbor_out_q, &neighbor_in_q].map(path_rows);
-                let govern_rows = [&govern_out_q, &govern_in_q].map(path_rows);
-                let govern_cont_rows = [&govern_out_cont_q, &govern_in_cont_q].map(path_rows);
-                let sibling_rows = path_rows(&episode_sibling_q);
+                let q = expansion_queries(&id_list, &safe_ns, fetch_limit);
+                let read_path = |q: &String| path_rows(conn, q);
+                let neighbor_rows = [&q.neighbor_out, &q.neighbor_in].map(read_path);
+                let govern_rows = [&q.govern_out, &q.govern_in].map(read_path);
+                let govern_cont_rows = [&q.govern_out_cont, &q.govern_in_cont].map(read_path);
+                let sibling_rows = read_path(&q.episode_sibling);
                 let column = |rows: &[Vec<lbug::Value>], at: usize| {
                     rows.iter()
                         .map(|row| format!("{}", row[at]))
@@ -1959,12 +1815,6 @@ pub(super) async fn search_inner_with_prefilter(
                     .unwrap_or((0.5, 0.3, 0.2));
                 let mut hybrid_results: Vec<SearchResult> = results.clone();
                 for sr in &mut hybrid_results {
-                    let fb_gain = sr
-                        .payload
-                        .metadata
-                        .get("feedback_score")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0) as f32;
                     // Fusion uses the row's rank in the scan before the
                     // reply's filters dropped rows, so filtering never moves
                     // a kept row up the vector track.
@@ -1973,98 +1823,13 @@ pub(super) async fn search_inner_with_prefilter(
                     });
                     let lex_info = lex_rank_by_id.get(&sr.id).copied();
                     let exp_info = expansion_meta_by_id.get(&sr.id).copied();
-
-                    let co_from_meta = sr
-                        .payload
-                        .metadata
-                        .get("co_occurrence_count")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let co_count = if let Some((exp_co, _, _, _)) = exp_info {
-                        exp_co as u64
-                    } else if co_from_meta > 0 {
-                        co_from_meta as u64
-                    } else {
-                        let declared_edges: usize = ["governs", "relates_to", "contained_by"]
-                            .iter()
-                            .filter_map(|k| {
-                                sr.payload
-                                    .metadata
-                                    .get(*k)
-                                    .and_then(|v| v.as_array())
-                                    .map(|a| a.len())
-                            })
-                            .sum();
-                        let access = sr
-                            .payload
-                            .metadata
-                            .get("access_count")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
-                        (declared_edges as i64 + access).max(0) as u64
-                    };
-
-                    let mut candidate_symbols: Vec<String> = Vec::new();
-                    if let Some(sym) = sr.payload.metadata.get("symbol").and_then(|v| v.as_str()) {
-                        candidate_symbols.push(sym.to_string());
-                    }
-                    if let Some(syms) = sr
-                        .payload
-                        .metadata
-                        .get("symbols")
-                        .and_then(|v| v.as_array())
-                    {
-                        for s in syms {
-                            if let Some(st) = s.as_str() {
-                                candidate_symbols.push(st.to_string());
-                            }
-                        }
-                    }
-                    if let Some(governs) = sr
-                        .payload
-                        .metadata
-                        .get("governs")
-                        .and_then(|v| v.as_array())
-                    {
-                        for g in governs {
-                            if let Some(gt) = g.as_str() {
-                                candidate_symbols.push(gt.to_string());
-                            }
-                        }
-                    }
-                    if !sr.payload.location.is_empty() {
-                        candidate_symbols.push(sr.payload.location.clone());
-                    }
-                    candidate_symbols.push(sr.id.clone());
-                    let sym_grade = crate::graph_read::hybrid::compute_symbol_match(
+                    sr.score = hybrid_distance(
+                        sr,
+                        vec_info,
+                        lex_info,
+                        exp_info,
                         query_text.as_deref().unwrap_or(""),
-                        &candidate_symbols,
-                    );
-                    let decision_boost =
-                        crate::search::decision_shape_boost(&sr.payload.metadata);
-                    let (parent_best_rank, edge_priority_weight, hop_decay) =
-                        if let Some((_, p_rank, edge_w, decay)) = exp_info {
-                            (p_rank, edge_w, decay)
-                        } else {
-                            (None, 0.0, 1.0)
-                        };
-                    let ranked_cand = crate::graph_read::hybrid::RankedCandidate {
-                        id: sr.id.clone(),
-                        vec_rank: vec_info.map(|(r, _)| r),
-                        vec_distance: vec_info.map(|(_, d)| d),
-                        lex_rank: lex_info.map(|(r, _)| r),
-                        lex_score: lex_info.map(|(_, s)| s),
-                        sym_grade,
-                        graph_co_occurrence: co_count,
-                        parent_best_rank,
-                        edge_priority_weight,
-                        feedback_gain: fb_gain,
-                    };
-                    sr.score = crate::graph_read::hybrid::compute_rrf_distance(
-                        &ranked_cand,
                         hybrid_weights,
-                        decision_boost,
-                        hop_decay,
                     );
                 }
                 // Sort ASC by hybrid score, tie-break MemoryId ASC.
@@ -2086,38 +1851,7 @@ pub(super) async fn search_inner_with_prefilter(
         })
         .await;
     let outcome = outcome?;
-    // Time-series metrics for this search: REAL measurements rather than the
-    // old hardcoded placeholders (0.0 distance / 1.0 latency). The best
-    // (lowest) retrieval distance across the final result set and the
-    // search's measured wall-clock latency in ms. Flushed periodically into
-    // the MemoryMetric table; anomalies pass through the detector + callback.
-    let top_distance = outcome
-        .results
-        .iter()
-        .map(|r| r.score as f64)
-        .fold(f64::INFINITY, f64::min);
-    let top_distance = if top_distance.is_finite() {
-        top_distance
-    } else {
-        0.0
-    };
-    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-    store.metrics.record(
-        &metric_ns,
-        crate::telemetry::anomaly::MetricKind::RetrievalDistance,
-        "search",
-        chrono::Utc::now().timestamp(),
-        top_distance,
-        std::collections::BTreeMap::new(),
-    );
-    store.metrics.record(
-        &metric_ns,
-        crate::telemetry::anomaly::Latency,
-        "search",
-        chrono::Utc::now().timestamp(),
-        latency_ms,
-        std::collections::BTreeMap::new(),
-    );
+    record_search_metrics(store, &metric_ns, &outcome.results, started);
     Ok(outcome)
 }
 
