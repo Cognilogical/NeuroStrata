@@ -5440,33 +5440,58 @@ pub(crate) fn session_root_denied(
     registry_root: Option<&std::path::Path>,
     homes: &[std::path::PathBuf],
 ) -> Option<String> {
+    session_root_denial(root, namespace, registry_root, homes).map(|denial| match denial {
+        RootDenial::Foreign(reason) | RootDenial::UnreadableSessionFile(reason) => reason,
+    })
+}
+
+/// Why [`session_root_denial`] refused a root.
+pub(crate) enum RootDenial {
+    /// The root is provably not this project's, or is unsafe to use.
+    Foreign(String),
+    /// Its session file is there but could not be read, so whose it is
+    /// cannot be shown.
+    UnreadableSessionFile(String),
+}
+
+/// [`session_root_denied`], telling an unreadable session file apart from
+/// a root that is not this project's.
+pub(crate) fn session_root_denial(
+    root: &std::path::Path,
+    namespace: &str,
+    registry_root: Option<&std::path::Path>,
+    homes: &[std::path::PathBuf],
+) -> Option<RootDenial> {
+    use RootDenial::Foreign;
     if is_home_without_git_with(root, homes) {
-        return Some("a home folder without a project marker".to_string());
+        return Some(Foreign(
+            "a home folder without a project marker".to_string(),
+        ));
     }
     if let Some(reason) = crate::root_marker::refuse_root_target(root) {
-        return Some(format!("a refused root target ({reason})"));
+        return Some(Foreign(format!("a refused root target ({reason})")));
     }
     let ns_dir = root.join(".NeuroStrata");
     let session_path = session_events::active_session_path(root);
     if let Err(err) = session_state_is_safe(&ns_dir, &session_path) {
-        return Some(format!("an unsafe session path ({err})"));
+        return Some(Foreign(format!("an unsafe session path ({err})")));
     }
     let marker = match crate::root_marker::find_root_marker(root) {
         Ok(found) => found,
         Err((path, reason)) => {
-            return Some(format!(
+            return Some(Foreign(format!(
                 "an unreadable root marker {} ({reason})",
                 path.display()
-            ));
+            )));
         }
     };
     let mut marker_matches = false;
     if let Some(found) = &marker {
         if !found.config.namespace.eq_ignore_ascii_case(namespace) {
-            return Some(format!(
+            return Some(Foreign(format!(
                 "a root marker for namespace '{}'",
                 found.config.namespace
-            ));
+            )));
         }
         marker_matches = true;
     }
@@ -5475,16 +5500,18 @@ pub(crate) fn session_root_denied(
     let active = match read_session_file(&session_path) {
         Ok(active) => active,
         Err(err) => {
-            return Some(format!(
+            return Some(RootDenial::UnreadableSessionFile(format!(
                 "an active_session.json that could not be read ({err})"
-            ))
+            )))
         }
     };
     if let Some(active) = active {
         if let Some(existing) = active.get("namespace").and_then(Value::as_str) {
             let existing = existing.trim();
             if !existing.is_empty() && !existing.eq_ignore_ascii_case(namespace) {
-                return Some(format!("an active_session.json for namespace '{existing}'"));
+                return Some(Foreign(format!(
+                    "an active_session.json for namespace '{existing}'"
+                )));
             }
         }
     }
@@ -5497,11 +5524,11 @@ pub(crate) fn session_root_denied(
                     &root_main.to_string_lossy(),
                     &reg_main.to_string_lossy(),
                 ) {
-                    return Some(format!(
+                    return Some(Foreign(format!(
                         "a different git checkout ({}) than the registry root ({})",
                         root_main.display(),
                         reg_main.display()
-                    ));
+                    )));
                 }
             }
         }

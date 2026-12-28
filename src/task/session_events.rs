@@ -222,14 +222,16 @@ pub(crate) async fn report_namespace_checked(
             return Err("registry root ambiguous/unreadable");
         }
     };
-    if let Err(e) = super::read_session_file(&active_session_path(&root)) {
-        tracing::warn!(namespace = %namespace, error = %e, "session event skipped: the session file could not be read");
-        return Err(SESSION_FILE_UNREADABLE);
-    }
     let homes = super::session_home_dirs();
-    if super::session_root_denied(&root, &namespace, registry_root.as_deref(), &homes).is_some()
-        || !super::session_root_authorized(&root, &namespace, registry_root.as_deref(), true)
-    {
+    match super::session_root_denial(&root, &namespace, registry_root.as_deref(), &homes) {
+        Some(super::RootDenial::UnreadableSessionFile(reason)) => {
+            tracing::warn!(namespace = %namespace, reason = %reason, "session event skipped: the session file could not be read");
+            return Err(SESSION_FILE_UNREADABLE);
+        }
+        Some(super::RootDenial::Foreign(_)) => return Err(FOLDER_NOT_AUTHORIZED),
+        None => {}
+    }
+    if !super::session_root_authorized(&root, &namespace, registry_root.as_deref(), true) {
         return Err(FOLDER_NOT_AUTHORIZED);
     }
     Ok(namespace)
