@@ -1815,7 +1815,9 @@ fn live_claim_wedges_start(task: &Task, root_str: &str) -> bool {
 /// no folder recorded), for the session-file refresh: a claim in another
 /// folder belongs in that folder's file, not this one. Also returns those
 /// other folders, once each, whose session files may still name `old`.
-/// The folder is the moved claim's own. Subagents'
+/// The folder is the moved claim's own. A claim the reporter may not sign
+/// for moves too but is in neither list, so no session file is written
+/// for it. Subagents'
 /// claims move first, so the session's own claims carry the latest update,
 /// the order the session file and the resolver both rank by.
 #[allow(clippy::too_many_arguments)]
@@ -1917,9 +1919,8 @@ async fn hand_over_session(
         // The new session's proof in the start folder follows the repeat
         // claim's rule: only the principal the old claim was taken under (or
         // an admin/owner) may have a folder signed for the new session id.
-        // A claim with no principal recorded for its cycle (an older daemon,
-        // or a claim route that records none) is signed only for an
-        // anonymous reporter, as before: with no principals configured every
+        // A claim with no principal recorded for its cycle (taken by an older
+        // daemon) is signed only for an anonymous reporter, as before: with no principals configured every
         // call is `anonymous`. A named principal needs a recorded match.
         let prior = super::claim_principal(&task.payload).map(str::to_string);
         let recorded = prior.is_some();
@@ -1934,7 +1935,9 @@ async fn hand_over_session(
         // The claim now runs under the start report's principal when that
         // principal may sign for it. Otherwise the old claim's principal (if
         // any) carries over to the new cycle, so another principal's handover
-        // gains no signing right through a later repeat claim either.
+        // gains no signing right through a later repeat claim either. With
+        // none, an older record stays: it names another cycle, so it counts
+        // for nothing.
         let carried = if may_sign {
             Some(principal.to_string())
         } else {
@@ -1943,8 +1946,6 @@ async fn hand_over_session(
         if let Some(carried) = carried {
             let record = super::claim_principal_record(&carried, &task_value(&noted));
             task_obj_mut(&mut noted.payload).insert(super::CLAIM_PRINCIPAL_KEY.to_string(), record);
-        } else {
-            task_obj_mut(&mut noted.payload).remove(super::CLAIM_PRINCIPAL_KEY);
         }
         keep_legacy_lease(&task, &mut noted);
         let task = noted;

@@ -1299,6 +1299,16 @@ async fn a_handover_by_another_principal_signs_no_proof() {
         !file["sessions"]["ses-v"]["attestation"].is_string(),
         "another principal got ses-v signed into the start folder: {file}"
     );
+    // The handover wrote nothing there: mallory's planted entry and the old
+    // session's entry for the local claim are as they were.
+    assert_eq!(
+        file["sessions"][NEW_SESSION], planted["sessions"][NEW_SESSION],
+        "{file}"
+    );
+    assert_eq!(
+        file["sessions"]["ses-a"], planted["sessions"]["ses-a"],
+        "{file}"
+    );
     assert!(
         // The session file's own top-level holder field, not a task row.
         !(file.get(TOP_HOLDER) == Some(&json!("ses-v")) && file["session_attestation"].is_string()),
@@ -1432,7 +1442,7 @@ async fn a_mixed_handover_judges_each_claim_on_its_own_principal() {
 }
 
 /// A claim with no principal recorded for its cycle (taken by an older
-/// daemon, or through a claim route that records none) is handed over as
+/// daemon) is handed over as
 /// before for an anonymous reporter, the default setup, and for an admin:
 /// the new session is signed in its start folder and its compaction from
 /// there passes. Another named principal gets no signature for it, and the
@@ -1513,6 +1523,10 @@ async fn a_refused_handover_signs_nothing_in_the_claims_own_folder() {
     assert!(
         !file["sessions"][NEW_SESSION]["attestation"].is_string(),
         "the refused handover signed ses-v in the claim's folder: {file}"
+    );
+    assert_eq!(
+        file, planted,
+        "the refused handover rewrote the claim's folder"
     );
     let compact = send(
         &f,
