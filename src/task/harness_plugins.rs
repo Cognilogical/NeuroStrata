@@ -2684,13 +2684,14 @@ pub fn auto_install_detected_plugins(
 
     // No folder on the way to a plugin file, nor the file, may be a symlink:
     // a checkout cannot point setup at files outside it.
+    // Returns false when the path was refused as a symlink.
     let note_write = |path: &Path, content: &str, label: &str, warnings: &mut Vec<String>| {
         if let Err(e) = refuse_symlink_components(project_root, path) {
             warnings.push(format!(
                 "skip symlinked plugin path {}: {e}",
                 path.display()
             ));
-            return;
+            return false;
         }
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
@@ -2700,6 +2701,7 @@ pub fn auto_install_detected_plugins(
                 warnings.push(format!("{label} {}: {e}", path.display()));
             }
         }
+        true
     };
 
     // Bundle the shared plugin-core once so every harness adapter's relative
@@ -2743,9 +2745,9 @@ pub fn auto_install_detected_plugins(
         let pkg_path = plugin_dir.join("package.json");
         let runner_path = plugin_dir.join("cli-hook.mjs");
 
-        note_write(&dist_index, index_js, "write harness bundle", &mut warnings);
-        note_write(&pkg_path, pkg_json, "write harness package", &mut warnings);
-        note_write(
+        let bundle_ok = note_write(&dist_index, index_js, "write harness bundle", &mut warnings);
+        let package_ok = note_write(&pkg_path, pkg_json, "write harness package", &mut warnings);
+        let runner_ok = note_write(
             &runner_path,
             cli_hook_runner_for(harness),
             "write harness runner",
@@ -2772,6 +2774,15 @@ pub fn auto_install_detected_plugins(
                 }
                 Err(e) => warnings.push(format!("stat runner {}: {e}", runner_path.display())),
             }
+        }
+
+        // A plugin file refused as a symlink is not ours: wiring it into the
+        // harness config would run whatever it points to.
+        if !(bundle_ok && package_ok && runner_ok) {
+            warnings.push(format!(
+                "skip wiring {harness}: a plugin file in the project is a symlink"
+            ));
+            continue;
         }
 
         let abs_dist = plain_abs_path(&dist_index);
@@ -3187,10 +3198,15 @@ fn wire_harness_config(
                 let loader_path = plugins_dir.join("neurostrata.js");
                 let loader = "export { default } from \"../../.NeuroStrata/plugins/opencode/dist/index.js\";\n\
                               export * from \"../../.NeuroStrata/plugins/opencode/dist/index.js\";\n";
-                if refuse_symlink_components(project_root, &loader_path).is_ok() {
-                    let _ = std::fs::create_dir_all(&plugins_dir);
-                    let _ = std::fs::write(&loader_path, loader);
+                if let Err(e) = refuse_symlink_components(project_root, &loader_path) {
+                    warnings.push(format!(
+                        "skip symlinked OpenCode loader {}: {e}",
+                        loader_path.display()
+                    ));
+                    return None;
                 }
+                let _ = std::fs::create_dir_all(&plugins_dir);
+                let _ = std::fs::write(&loader_path, loader);
 
                 // 2. Never insert the plugin path into opencode.json. If
                 //    `.opencode/opencode.json` exists, strip any legacy
@@ -7120,6 +7136,14 @@ export default {};
             let mode = std::fs::metadata(target).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o644, "{report}");
         }
+        // The harness is not wired to a runner that is not ours.
+        assert!(
+            report["warnings"].as_array().unwrap().iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("skip wiring opencode"))),
+            "{report}"
+        );
+        assert!(!report.to_string().contains("runner.mjs"), "{report}");
     }
 
     /// #368 F4/F10: a tracked `.codex` symlink must not redirect the hook or
