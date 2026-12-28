@@ -121,9 +121,9 @@ nudges, so they are not counted.
      the nudge.
    - New: `ruling_nudge` takes only the task id and the note, no store or
      embedder, so it cannot search. Tests pin the exact nudge text (from
-     the plan's Global Constraints, naming no row) and count embed calls: a
-     note-only ruling update makes none, and a rename with a ruling note
-     makes one, for the title.
+     the plan's Global Constraints, naming no row) and record the embedded
+     texts: a note-only ruling update embeds nothing, and a rename with a
+     ruling note embeds once, the title and not the note.
    - New, handler level: a stored rule; add_memory of the
      ruling (an exception to a broader rule) lists the rule in
      `similar_memories`; supersede it with the whole corrected rule. The
@@ -142,7 +142,7 @@ nudges, so they are not counted.
 | Case                                                 | Before                                                       | After                                                 | Cause removed or guard added                                                           |
 | ---------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | Round trip: `ruling_nudge` field                     | string or null                                               | string or null, same key                              | unchanged shape; clients that read it as text keep working                             |
-| Round trip: stored rows quoted in the reply          | store text quoted, sanitized for bidi and control characters | no store text in the nudge                            | cause removed: nothing from the store reaches the nudge, so the sanitizer goes with it |
+| Round trip: stored rows quoted in the reply          | store text quoted, sanitized for bidi and control characters | no stored memory text in the nudge (only the task id) | cause removed: nothing from the store reaches the nudge, so the sanitizer goes with it |
 | Error class: embed or store failure in the nudge     | logged, the nudge went out naming no row                     | cannot happen: the nudge makes no embed or store call | cause removed                                                                          |
 | Error class: task save refused or failed             | no nudge (error reply)                                       | same                                                  | unchanged                                                                              |
 | Await: after the task is saved and its lock released | up to 3 s of embed, search rounds and re-read                | none: the nudge is built from the note in memory      | cause removed                                                                          |

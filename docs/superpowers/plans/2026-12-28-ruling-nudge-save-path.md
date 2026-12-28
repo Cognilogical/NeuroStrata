@@ -20,14 +20,14 @@
 The exact nudge text (`{task_id}` is substituted), used by Task 2 and asserted verbatim:
 
 ```text
-If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, in this namespace) so recall can find it; task notes are not searched. Write it so it reads on its own, with its subject and reason. If it waits on work, set metadata.waits_on to that task's id (this task: {task_id}). If the save is refused, or the reply says an existing memory was reused, say so and stop. Keep the memory you saved, whatever the replies suggest. If the reply has no similar_memories list, or says the lookup of nearest memories failed, say so; saving again will not bring the list back. Otherwise read each row of that list once and supersede every rule or fact the ruling changes, including rows that repeat the same old rule, with its whole corrected text, keeping what the ruling does not change, and pass the ruling's reason as reason. Of the rows a supersede reply lists, supersede only those that repeat an old rule this ruling changes. If a supersede fails, say which row and why.
+If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, in this namespace) so recall can find it; task notes are not searched. Write it so it reads on its own, with its subject and reason. If it waits on work, set metadata.waits_on to that task's id (this task: {task_id}). If the save is refused, or the reply says an existing memory was reused, say so and stop. Keep the memory you saved, whatever the replies suggest. If the reply has no similar_memories list, or says the lookup of nearest memories failed, say so; saving again will not bring the list back. Otherwise read each row of that list once and supersede every rule or fact the ruling changes, including rows that repeat the same old rule, with its whole corrected text, keeping what the ruling does not change, and pass the ruling's reason as reason. If a supersede fails, say which row and why.
 ```
 
 ## Review Focus
 
 1. A note with a ruling plus a title change: the title still re-embeds; only the nudge's embed goes (Task 2 test uses a note-only update and a separate rename+note update).
 2. A task_update with no note or a status-only change: `ruling_nudge` stays null (existing `task_update_plain_note_has_null_ruling_nudge` keeps passing).
-3. A ruling note on a store with no rules: the nudge text is the same; `ruling_nudge` takes no store, so it cannot search (Task 2 embed-count test).
+3. A ruling note on a store with no rules: the nudge text is the same; `ruling_nudge` takes no store, so it cannot search (Task 2 embedded-text test).
 4. `related_rulings` on claim/get for a sibling task's ruling note: unchanged (existing `related_rulings_*` and `*_sends_a_related_ruling_once_per_context` tests, untouched).
 5. A namespace where the caller cannot read a rule: task setup still hides it (moved `task_setup_hides_a_restricted_rule_from_a_non_reader`).
 
@@ -75,17 +75,17 @@ Pure move; no behavior change.
 ```rust
 #[tokio::test]
 async fn a_ruling_note_gets_the_save_text_and_the_nudge_embeds_nothing() {
-    // CountingEmbedder (embed calls); a task in "MyProj" (the nudge does not depend on a claim).
+    // RecordingEmbedder (embedded texts); a task in "MyProj" (the nudge does not depend on a claim).
     // ruling_nudge(task_id, note) takes no store, so it cannot search.
     // note-only update with "Owner said: reply only on #465".
     assert_eq!(reply["ruling_nudge"], json!(EXPECTED_TEXT.replace("{task_id}", &id)));
-    assert_eq!(embed_calls(), 0);
+    assert!(embedded().is_empty());
 }
 
 #[tokio::test]
 async fn a_rename_with_a_ruling_note_embeds_only_the_title() {
     // same task; update with title + the ruling note
-    assert_eq!(embed_calls(), 1);
+    assert_eq!(embedded().len(), 1); // the title, not the note
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn a_plain_note_has_no_nudge() {
 `EXPECTED_TEXT` is a `const` copy of the text in Global Constraints with the literal `{task_id}`.
 
 - [ ] **Step 2:** Run filter `ruling_nudge_text`. Expected: FAIL (text differs; searches run).
-- [ ] **Step 3:** Rewrite `ruling_nudge` to the signature above; delete `RulingRelated` users from `ruling_text.rs` (`ruling_preview`, `ruling_inert`, `is_format_char`, `RULING_ID_MAX_CHARS`). In `mod.rs` delete `RULING_RELATED_LIMIT`, `RULING_SEARCH_*`, `RULING_REREAD_*`, `RULING_NOTE_MAX_CHARS`, `RULING_RULE_PREVIEW_CHARS`, `RulingRelated`, `ruling_quotes_whole`, `capped_note`, `capped_ruling_note`, `ruling_may_name`, `ruling_deadline`, `ruling_search_deadline`, `ruling_search_round`, `rules_a_ruling_may_change`, `ruling_candidates`, `ruling_candidates_still_nameable`, and the `ruling_preview` import; keep `reader_may_see` and `truncate_ruling_preview`. At the call site drop the deadline, principal-for-nudge and `ruling_rows` block and pass `ruling_nudge(&id, note.as_deref())`. Make `put_best_ranked_first` private. Delete the test files and cases listed above.
+- [ ] **Step 3:** Rewrite `ruling_nudge` to the signature above; delete `RulingRelated` users from `ruling_text.rs` (`ruling_preview`, `ruling_inert`, `is_format_char`, `RULING_ID_MAX_CHARS`). In `mod.rs` delete `RULING_RELATED_LIMIT`, `RULING_SEARCH_*`, `RULING_REREAD_*`, `RULING_NOTE_MAX_CHARS`, `RULING_RULE_PREVIEW_CHARS`, `RulingRelated`, `ruling_quotes_whole`, `capped_note`, `capped_ruling_note`, `ruling_may_name`, `ruling_deadline`, `ruling_search_deadline`, `ruling_search_round`, `rules_a_ruling_may_change`, `ruling_candidates`, `ruling_candidates_still_nameable`, and the `ruling_preview` import; keep `reader_may_see` and `truncate_ruling_preview`. At the call site drop the deadline, principal-for-nudge and `ruling_rows` block and pass `ruling_nudge(&id, note.as_deref())`. Drop `put_meaning_kept_first`'s filter argument and fold `put_best_ranked_first` into it. Delete the test files and cases listed above.
 - [ ] **Step 4:** Run filters `-- ruling_nudge_text related_rulings task_update hybrid_meaning golden_rules turn_holder task_setup_`. Expected: all pass; `related_rulings_*` tests unchanged (`git diff --stat` shows no change to them).
 - [ ] **Step 5:** Commit `fix(task): the ruling nudge asks for a saved ruling and stops searching the note`.
 

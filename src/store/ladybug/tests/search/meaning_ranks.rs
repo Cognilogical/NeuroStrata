@@ -221,8 +221,8 @@ fn a_kept_rows_twin_keeps_its_place_after_dedupe() {
     assert_eq!(kept_ids(&page), ["hyb::3::code"]);
 }
 
-/// Task context puts the two rows best by meaning first and keeps the rest
-/// in order; rows without a rank stay put.
+/// Task context puts the two rows best by meaning first; the other rows keep
+/// their relative order behind them.
 #[test]
 fn put_meaning_kept_first_moves_the_two_best_by_meaning_first() {
     use crate::traits::EvidenceKind::DirectMatch;

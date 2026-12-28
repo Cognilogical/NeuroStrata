@@ -20,7 +20,6 @@ pub(super) fn ruling_nudge(task_id: &str, note: Option<&str>) -> Value {
          again will not bring the list back. Otherwise read each row of that list once and supersede \
          every rule or fact the ruling changes, including rows that repeat the same old rule, with its \
          whole corrected text, keeping what the ruling does not change, and pass the ruling's reason as \
-         reason. Of the rows a supersede reply lists, supersede only those that repeat an old rule this \
-         ruling changes. If a supersede fails, say which row and why."
+         reason. If a supersede fails, say which row and why."
     ))
 }

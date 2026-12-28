@@ -284,7 +284,7 @@ pub fn meaning_rank(evidence: &Option<Vec<SearchEvidence>>) -> Option<usize> {
 }
 
 /// Moves the `MEANING_KEPT` results with the best meaning rank to the front,
-/// best first, keeping the order of the rest; results without a rank stay put.
+/// best first; the other results keep their relative order behind them.
 pub fn put_meaning_kept_first(items: &mut Vec<SearchResult>) {
     let mut ranked: Vec<(usize, usize)> = items
         .iter()
