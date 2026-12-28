@@ -118,10 +118,10 @@ async fn a_session_end_leaves_another_sessions_replacement_alone() {
 }
 
 /// A replacement named by another spelling of its id resolves to a row the
-/// end's lock does not cover: the end reports it for a retry and leaves
-/// that row's claim alone.
+/// end's lock on that spelling does not cover: the end goes on to that row
+/// under its own lock and ends its claim in the same pass.
 #[tokio::test]
-async fn a_replacement_named_by_another_spelling_is_left_for_a_retry() {
+async fn a_replacement_named_by_another_spelling_is_ended_under_its_own_lock() {
     let f = fixture().await;
     let canonical = format!("{NS}::t-1-new");
     let spelling = format!("{}::t-1-new", NS.to_uppercase());
@@ -138,9 +138,37 @@ async fn a_replacement_named_by_another_spelling_is_left_for_a_retry() {
 
     let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
     let ended = handle_session_event_at(end, store, "admin", NOW + 5).await;
-    assert!(ended.to_string().contains("retry"), "{ended}");
+    assert_eq!(ended["ok"], json!(true), "{ended}");
     assert!(
-        claim_of(&f.store, &canonical).await.ended.is_none(),
+        claim_of(&f.store, &canonical).await.ended.is_some(),
         "{ended}"
     );
+}
+
+/// A start whose listing names a legacy spelling of a row's id: it resolves
+/// to the canonical row, which the handover's lock on the spelling does not
+/// cover, so that row is left as it is and the start replays.
+#[tokio::test]
+async fn a_start_leaves_a_row_another_spelling_resolves_to() {
+    let f = fixture().await;
+    let canonical = format!("{NS}::t-9");
+    seed(&f.store, &canonical, ("ses-b", None), &f.root(), NOW).await;
+    send(&f, "admin", event("end", "ses-b", &f.root()), NOW + 1).await;
+    assert!(claim_of(&f.store, &canonical).await.ended.is_some());
+    let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+    let store: Arc<dyn VectorStore> = flaky.clone();
+    let mut listing = f.store.list(NS, None, Some("task")).await.unwrap();
+    for row in listing.iter_mut().filter(|r| r.id == canonical) {
+        row.id = format!("{}::t-9", NS.to_uppercase());
+    }
+    *flaky.stale_list.lock().unwrap() = Some(listing);
+    let (_, before) = f.store.get(NS, &canonical).await.unwrap().unwrap();
+
+    let mut start = event("start", "ses-c", &f.root());
+    start["replaces"] = json!("ses-b");
+    let started =
+        handle_session_event_at(SessionEvent::from_json(&start), store, "admin", NOW + 6).await;
+    assert!(started.to_string().contains("resolves to"), "{started}");
+    let (_, after) = f.store.get(NS, &canonical).await.unwrap().unwrap();
+    assert_eq!(after.metadata, before.metadata);
 }

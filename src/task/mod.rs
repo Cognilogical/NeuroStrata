@@ -24,7 +24,7 @@ pub mod routing;
 mod ruling_text;
 pub mod session_events;
 
-use replacement::refuse_write_to_replaced;
+use replacement::{load_locked, refuse_write_to_replaced, LockedRead};
 pub(crate) use replacement::{lock_task_supersede, refuse_other_row, replaced_by};
 use ruling_text::ruling_nudge;
 #[cfg(test)]
@@ -5224,11 +5224,8 @@ async fn in_progress_task(
             return Err(());
         }
     };
-    let now = chrono::Utc::now().timestamp();
-    let expired = payload
-        .metadata
-        .get("valid_to")
-        .is_some_and(|v| !v.is_null() && v.as_i64().unwrap_or(0) <= now);
+    // Retired by an expiry or by a replacement named in `superseded_by`.
+    let expired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
     let task = Task {
         id: id.to_string(),
         payload,

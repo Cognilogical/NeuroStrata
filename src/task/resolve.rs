@@ -188,7 +188,8 @@ pub(crate) async fn renew_seen_at(
     }
     let lock = super::claim_lock(task_id);
     let _guard = lock.lock().await;
-    let Ok((mut task, vector)) = super::load_task(store, namespace, task_id).await else {
+    // A read that resolves to another row is not saved under this lock.
+    let Ok((mut task, vector)) = super::load_locked(store, namespace, task_id).await else {
         return false;
     };
     // A replaced row is closed; its claim lives on in the replacement.
@@ -778,6 +779,34 @@ mod tests {
             .await
         );
         let (_, after) = store.get(ns, "task-r").await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+    }
+
+    /// A legacy spelling of an id resolves to the canonical row, which the
+    /// lock on that spelling does not cover: the claim there is renewable,
+    /// but nothing is written under the wrong lock.
+    #[tokio::test]
+    async fn renewal_writes_nothing_when_the_id_resolves_to_another_row() {
+        let now = 1_800_000_000;
+        let seen = iso(now - claim::SEEN_AT_REFRESH_SECS);
+        let (store, ns) = renew_store(&seen, false).await;
+        let canonical = "RenewNs::task-x";
+        let (vector, row) = store.get(ns, "task-r").await.unwrap().unwrap();
+        store.upsert(ns, canonical, vector, row).await.unwrap();
+        let (_, before) = store.get(ns, canonical).await.unwrap().unwrap();
+        assert!(
+            !renew_seen_at(
+                &store,
+                ns,
+                "RENEWNS::task-x",
+                "ses-a",
+                now,
+                Some(FOLDER),
+                crate::task::claim::ReviveCall::Write
+            )
+            .await
+        );
+        let (_, after) = store.get(ns, canonical).await.unwrap().unwrap();
         assert_eq!(after.metadata, before.metadata);
     }
 

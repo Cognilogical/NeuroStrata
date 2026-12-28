@@ -127,3 +127,26 @@ pub(crate) async fn lock_task_supersede(
         _ => Ok(None),
     }
 }
+
+/// Why a read under a held claim lock gave no row to write.
+pub(super) enum LockedRead {
+    Failed(String),
+    /// The id resolved to this other row, whose claims the lock does not hold.
+    Elsewhere(String),
+}
+
+/// The task at `locked_id`, read under that id's claim lock, which the caller
+/// holds. Another spelling can resolve to a different row (a canonical row
+/// stored meanwhile); a write there would run under the wrong lock, so that
+/// row is named instead of returned.
+pub(super) async fn load_locked(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    locked_id: &str,
+) -> Result<(Task, Vec<f32>), LockedRead> {
+    match load_task(store, namespace, locked_id).await {
+        Ok((task, _)) if task.id != locked_id => Err(LockedRead::Elsewhere(task.id)),
+        Ok(found) => Ok(found),
+        Err(e) => Err(LockedRead::Failed(e)),
+    }
+}

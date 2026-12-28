@@ -14,7 +14,10 @@
 
 use super::claim::{self, EndReason, Holder};
 use super::machine::{annotate, Ctx, Status, Task};
-use super::{claim_lock, gate, is_admin_or_owner, load_task, redact_into, save_task, task_obj_mut};
+use super::{
+    claim_lock, gate, is_admin_or_owner, load_locked, redact_into, save_task, task_obj_mut,
+    LockedRead,
+};
 use crate::formal_kernel::{handover_allowed, KernelClaimState};
 use crate::traits::{SearchResult, VectorStore};
 use serde_json::{json, Map, Value};
@@ -1479,21 +1482,22 @@ async fn note_session_tasks(
         }
         let lock = claim_lock(&row_id);
         let _guard = lock.lock().await;
-        let (task, vector) = match load_task(w.store, w.namespace, &row_id).await {
+        let (task, vector) = match load_locked(w.store, w.namespace, &row_id).await {
             Ok(found) => found,
-            Err(e) => {
+            // Another spelling (a replacement's marker, a legacy listing)
+            // resolves to that row: it goes next, under its own lock.
+            Err(LockedRead::Elsewhere(other)) => {
+                if target.as_deref() == Some(row_id.as_str()) {
+                    target = Some(other.clone());
+                }
+                queue.push_front(other);
+                continue;
+            }
+            Err(LockedRead::Failed(e)) => {
                 w.did.failed.push(format!("{row_id}: {e}"));
                 continue;
             }
         };
-        // A replacement named by another spelling can resolve to a different
-        // row, whose claims this lock does not hold: report it for a retry.
-        if task.id != row_id {
-            w.did
-                .failed
-                .push(format!("{row_id}: resolves to {}; retry", task.id));
-            continue;
-        }
         // Replaced since the listing: its claim lives on in the replacement,
         // so the report goes on there in this same pass, under the
         // replacement's own lock and holder check. An expired row holds
@@ -1849,9 +1853,14 @@ async fn hand_over_session(
     for row in rows {
         let lock = claim_lock(&row.id);
         let _guard = lock.lock().await;
-        let (task, vector) = match load_task(store, namespace, &row.id).await {
+        let (task, vector) = match load_locked(store, namespace, &row.id).await {
             Ok(found) => found,
-            Err(e) => {
+            Err(LockedRead::Elsewhere(other)) => {
+                did.failed
+                    .push(format!("{}: resolves to {other}; retry", row.id));
+                continue;
+            }
+            Err(LockedRead::Failed(e)) => {
                 did.failed.push(format!("{}: {e}", row.id));
                 continue;
             }
@@ -2034,6 +2043,7 @@ pub(crate) mod tests {
     mod session_file_read_tests;
     use super::*;
     use crate::guard::testkit::StubEmbedder;
+    use crate::task::load_task;
     use crate::traits::{Embedder, MemoryPayload};
     use std::sync::atomic::{AtomicBool, Ordering};
 

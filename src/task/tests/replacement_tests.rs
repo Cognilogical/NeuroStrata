@@ -66,3 +66,33 @@ async fn writes_to_a_row_with_an_unreadable_replacement_are_refused() {
         assert!(!note.contains("replaced"), "{marker:?}: {note}");
     }
 }
+
+/// A session file naming a task replaced by its marker alone (no expiry)
+/// does not keep it: the refresh writes the replacement its session holds.
+#[tokio::test]
+async fn a_session_file_refresh_drops_a_task_replaced_by_marker_alone() {
+    let store = store_with_namespace("MyProj").await;
+    let root = git_checkout();
+    let old = create_task(&store, "MyProj", "old", 2).await;
+    handle_task_claim(
+        json!({
+            "namespace": "MyProj", "id": old, "assignee": "ses_a",
+            "session_id": "ses_a", "worktree": root.path().to_string_lossy()
+        }),
+        store.clone(),
+    )
+    .await;
+    assert_eq!(stored_session(root.path())["task_id"], json!(old));
+    // The replacement carries the claim, as a supersede leaves it.
+    let (vector, mut row) = store.get("MyProj", &old).await.unwrap().unwrap();
+    store
+        .upsert("MyProj", "task-new", vector.clone(), row.clone())
+        .await
+        .unwrap();
+    row.metadata["superseded_by"] = json!("task-new");
+    store.upsert("MyProj", &old, vector, row).await.unwrap();
+
+    refresh_active_session_file(&store, root.path(), "MyProj", &[], None, Some("task-new")).await;
+    let file = stored_session(root.path());
+    assert_eq!(file["task_id"], json!("task-new"), "{file}");
+}
