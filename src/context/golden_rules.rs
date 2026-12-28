@@ -71,7 +71,13 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
 
     let mut args = raw.clone();
     if let Some(v) = object.get("request_id") {
-        args["request_id"] = Value::String(trimmed_id(v, "request_id")?);
+        let id = trimmed_id(v, "request_id")?;
+        // "*" is reserved for the wildcard give-back: a request named "*"
+        // could never be given back on its own.
+        if id == "*" {
+            return Err("request_id \"*\" is reserved for the wildcard give-back".to_string());
+        }
+        args["request_id"] = Value::String(id);
     }
     if let Some(v) = object.get("forget_request") {
         args["forget_request"] = match v {
@@ -105,8 +111,8 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
 /// trimming and counting identical. The error never repeats the input.
 fn trimmed_id(value: &Value, field: &str) -> Result<String, String> {
     let rule = format!(
-        "{field} entries must be non-blank printable ASCII strings of at most \
-         {GOLDEN_RULES_MAX_ID_BYTES} bytes"
+        "{field} entries must be non-blank printable ASCII strings without spaces \
+         (0x21-0x7E) of at most {GOLDEN_RULES_MAX_ID_BYTES} bytes"
     );
     let Some(s) = value.as_str() else {
         return Err(rule);
