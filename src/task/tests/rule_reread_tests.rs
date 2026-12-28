@@ -508,6 +508,38 @@ fn a_source_list_over_the_cap_says_nothing() {
     ));
 }
 
+/// A source list whose ids are long enough to pass the byte cap is not
+/// trusted, even under the entry cap.
+#[test]
+fn a_source_list_over_the_byte_cap_says_nothing() {
+    let long = "x".repeat(rule_reread::MAX_GOLDEN_RULE_SOURCES_BYTES / 8);
+    let count = 10;
+    let lines: Vec<String> = (0..count)
+        .map(|k| format!("[rule] {long}-{k}: rule text {k}"))
+        .collect();
+    let sources: Vec<Value> = (0..count)
+        .map(|k| json!({ "namespace": "global", "id": format!("{long}-{k}"), "line": k }))
+        .collect();
+    let mut file = json!({ "namespace": NS, "golden_rules": lines });
+    file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = json!(sources);
+    assert!(!rule_reread::says_which_rules(
+        file.as_object().unwrap(),
+        NS
+    ));
+}
+
+/// The ids notice lists an id ending in ", ..." whole, and the file still
+/// says which rules it holds.
+#[test]
+fn an_id_ending_in_an_ellipsis_is_read_back_from_the_notice() {
+    let id = "MyProj::notes, ...";
+    let notice = super::super::golden_rules_ids_notice(1, id);
+    let mut file = json!({ "namespace": NS, "golden_rules": [notice] });
+    file[rule_reread::GOLDEN_RULE_SOURCES_KEY] =
+        json!([{ "namespace": NS, "id": id, "line": null }]);
+    assert!(rule_reread::says_which_rules(file.as_object().unwrap(), NS));
+}
+
 /// A failed re-read keeps a rule in the text the file holds for it: a rule
 /// edited after the file was written and then restricted never reaches the
 /// file through the collection taken between the two.

@@ -37,6 +37,11 @@ pub(super) const GOLDEN_RULE_SOURCES_KEY: &str = "golden_rule_sources";
 /// holds, and a failed re-read leaves its rule fields as they are.
 pub(super) const MAX_GOLDEN_RULE_SOURCES: usize = 1024;
 
+/// The most bytes the serialized [`GOLDEN_RULE_SOURCES_KEY`] list may take
+/// (long qualified ids), with the same effect as
+/// [`MAX_GOLDEN_RULE_SOURCES`] when it is over.
+pub(super) const MAX_GOLDEN_RULE_SOURCES_BYTES: usize = 256 * 1024;
+
 /// What the re-read found, resolved against the session file under its lock
 /// by [`RereadRules::resolve`].
 #[derive(Default)]
@@ -206,6 +211,11 @@ fn is_rendered_notice(line: &str, named: &[&str]) -> bool {
     if line == golden_rules_short_notice(n) {
         return true;
     }
+    // Every id listed, compared whole first: an id that itself ends in
+    // ", ..." must not read as a cut list.
+    if line == golden_rules_ids_notice(n, &named.join(", ")) {
+        return true;
+    }
     // The ids form, checked in one pass: the frame is rendered once around a
     // marker, then the listed ids are matched against `named` in order.
     const MARK: &str = "\u{0}";
@@ -256,6 +266,9 @@ fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRu
         .collect::<Option<_>>()?;
     let listed = file.get(GOLDEN_RULE_SOURCES_KEY)?.as_array()?;
     if listed.len() > MAX_GOLDEN_RULE_SOURCES {
+        return None;
+    }
+    if serde_json::to_vec(listed).map_or(true, |b| b.len() > MAX_GOLDEN_RULE_SOURCES_BYTES) {
         return None;
     }
     let sources: Vec<WrittenSource> = listed
@@ -332,7 +345,18 @@ pub(super) fn says_which_rules(file: &Map<String, Value>, namespace: &str) -> bo
 /// The [`GOLDEN_RULE_SOURCES_KEY`] value for `rules`, written as `lines`:
 /// the whole-rule lines are the rules' renderings in list order, some left
 /// out, so each rule's line is found walking forward.
-pub(super) fn sources_value(rules: &[GoldenRule], lines: &[String]) -> Value {
+/// `None` when the list would be over [`MAX_GOLDEN_RULE_SOURCES`] entries
+/// or [`MAX_GOLDEN_RULE_SOURCES_BYTES`] bytes: the key is then left out.
+pub(super) fn sources_value(rules: &[GoldenRule], lines: &[String]) -> Option<Value> {
+    if rules.len() > MAX_GOLDEN_RULE_SOURCES {
+        return None;
+    }
+    let value = sources_list(rules, lines);
+    let bytes = serde_json::to_vec(&value).map_or(usize::MAX, |b| b.len());
+    (bytes <= MAX_GOLDEN_RULE_SOURCES_BYTES).then_some(value)
+}
+
+fn sources_list(rules: &[GoldenRule], lines: &[String]) -> Value {
     let mut next = 0usize;
     json!(rules
         .iter()

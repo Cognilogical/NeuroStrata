@@ -4078,14 +4078,14 @@ fn persist_session_file_classified(
     }
     match rule_fields {
         RuleFields::Fresh(golden_rules) => {
-            if golden_rules.len() <= rule_reread::MAX_GOLDEN_RULE_SOURCES {
-                active.insert(
-                    rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(),
-                    rule_reread::sources_value(&golden_rules, &golden_strings),
-                );
-            } else {
-                // An older list would name rules these lines do not hold.
-                active.remove(rule_reread::GOLDEN_RULE_SOURCES_KEY);
+            match rule_reread::sources_value(&golden_rules, &golden_strings) {
+                Some(sources) => {
+                    active.insert(rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(), sources);
+                }
+                None => {
+                    // An older list would name rules these lines do not hold.
+                    active.remove(rule_reread::GOLDEN_RULE_SOURCES_KEY);
+                }
             }
             active.insert("golden_rules".to_string(), json!(golden_strings));
         }
