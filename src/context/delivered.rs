@@ -648,8 +648,23 @@ impl DeliveredLedger {
     /// Startup, Clear and Compact open a new epoch and empty the set;
     /// Resume keeps both, except that a scope's first call opens one.
     /// Epochs are unique across the ledger. Returns the epoch.
+    #[cfg(test)]
     pub fn begin_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         self.lock().begin(scope, start)
+    }
+
+    /// [`Self::begin_epoch`] and the scope's wildcard generation, read under
+    /// one lock: a `forget_request: "*"` landing between them would be
+    /// adopted by the reply instead of refusing its record.
+    pub fn begin_epoch_with_generation(
+        &self,
+        scope: &SessionScope,
+        start: EpochStart,
+    ) -> (u64, u64) {
+        let mut inner = self.lock();
+        let epoch = inner.begin(scope, start);
+        let generation = inner.scopes.get(scope).map_or(0, |s| s.forget_generation);
+        (epoch, generation)
     }
 
     /// [`Self::begin_epoch`] for `scope` and every other scope of its
@@ -822,6 +837,7 @@ impl DeliveredLedger {
     /// The scope's wildcard-recovery generation: a reply captures it before
     /// planning and passes it to [`Self::record_with_generation`], so a
     /// `forget_all` that lands while it is in flight refuses its record.
+    #[cfg(test)]
     pub fn forget_generation(&self, scope: &SessionScope) -> u64 {
         self.lock()
             .scopes

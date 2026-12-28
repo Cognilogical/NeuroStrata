@@ -322,7 +322,8 @@ pub async fn golden_rules_plan(
 }
 
 /// Test-only hooks: `Record` runs after the final epoch check, before
-/// `record`; `Open` runs after the reply is opened, before its give-backs.
+/// `record`; `Open` runs after the reply is opened (its give-backs,
+/// settlements and generation already taken under the epoch's lock).
 /// Keyed by the Tokio runtime that set them, so tests running in parallel
 /// never see each other's hook.
 #[cfg(test)]
@@ -2579,8 +2580,8 @@ mod plan_tests {
         assert_eq!(shown(&call(&store, &ledger, tracked("r3")).await), both);
     }
 
-    /// Another call's `"*"` landing after this reply opened, before its own
-    /// give-backs, still refuses this reply's record: nothing is held after.
+    /// Another call's `"*"` landing after this reply opened (its generation
+    /// already taken) refuses this reply's record: nothing is held after.
     #[tokio::test]
     async fn golden_rules_other_wildcard_after_open_refuses_record() {
         let (_tmp, store, ledger) = one_held().await;
@@ -2603,10 +2604,11 @@ mod plan_tests {
         assert!(shown(&call(&store, &ledger, tracked("r3")).await).is_empty());
     }
 
-    /// Through the trigger: a compaction after this reply opened, and a rule
-    /// the new context was sent, survive this call's `"*"`.
+    /// Through the trigger: this call's `"*"` is applied inside the open, so
+    /// a compaction after it, and a rule the new context is then sent, are
+    /// not undone by it.
     #[tokio::test]
-    async fn golden_rules_wildcard_after_compaction_keeps_new_context() {
+    async fn golden_rules_wildcard_in_open_survives_a_later_compaction() {
         let (_tmp, store, ledger) = one_held().await;
         let hook_ledger = ledger.clone();
         let key = "gr-2#new-context".to_string();
@@ -2624,10 +2626,11 @@ mod plan_tests {
         assert!(ledger.is_delivered(&scope(), &key));
     }
 
-    /// Through the trigger: an End after this reply opened still lets its
-    /// `"*"` clear the set a Resume keeps, so the rule is sent again.
+    /// Through the trigger: this call's `"*"` is applied inside the open, so
+    /// an End after it cannot undo the clear, and after a Resume the rule is
+    /// sent again.
     #[tokio::test]
-    async fn golden_rules_wildcard_racing_end_clears_for_resume() {
+    async fn golden_rules_wildcard_in_open_survives_a_later_end() {
         let (_tmp, store, ledger) = one_held().await;
         let hook_ledger = ledger.clone();
         let _hook = set_after_open_hook(move || {
