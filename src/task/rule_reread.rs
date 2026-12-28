@@ -1,12 +1,14 @@
 //! The Golden Rule re-read just before the shared session file is saved.
 //!
-//! Every hook and the OpenCode prefix read their rules from
-//! `.NeuroStrata/active_session.json`, so a failed re-read never writes the
-//! file with no rules (rule 361a8ae3). When every namespace's read works the
+//! Hooks and the OpenCode prefix read their rules from
+//! `.NeuroStrata/active_session.json`, so a failed re-read never removes the
+//! rules a readable file already holds (rule 361a8ae3); a file that is absent
+//! or not JSON stays without them. When every namespace's read works the
 //! rechecked rows are written. When one fails, the rule fields come from the
-//! file alone: its lines as written, less the rules a working read shows are
-//! no longer public Golden Rules. Nothing collected is added and no line is
-//! rewritten, so a rule nothing has checked never reaches the file.
+//! file: its lines as written, less the rules a working read shows are no
+//! longer public Golden Rules. Nothing collected is added and no rule line is
+//! rewritten, so a rule nothing has checked never reaches the file; only the
+//! closing notice may be re-rendered in its count-only form.
 
 use super::{golden_rule_candidates_public, golden_rule_line, golden_rules_among_public};
 use super::{golden_rules_ids_notice, golden_rules_short_notice};
