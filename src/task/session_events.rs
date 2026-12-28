@@ -1934,10 +1934,9 @@ async fn hand_over_session(
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);
         // The claim now runs under the start report's principal when that
         // principal may sign for it. Otherwise the old claim's principal (if
-        // any) carries over to the new cycle, so another principal's handover
-        // gains no signing right through a later repeat claim either. With
-        // none, an older record stays: it names another cycle, so it counts
-        // for nothing.
+        // any) carries over to the new cycle, so a later repeat claim by the
+        // reporter adds no proof to a new `cwd` folder either. With none, an
+        // older record is removed, so it cannot match the new cycle.
         let carried = if may_sign {
             Some(principal.to_string())
         } else {
@@ -1946,6 +1945,8 @@ async fn hand_over_session(
         if let Some(carried) = carried {
             let record = super::claim_principal_record(&carried, &task_value(&noted));
             task_obj_mut(&mut noted.payload).insert(super::CLAIM_PRINCIPAL_KEY.to_string(), record);
+        } else {
+            task_obj_mut(&mut noted.payload).remove(super::CLAIM_PRINCIPAL_KEY);
         }
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
