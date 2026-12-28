@@ -2832,9 +2832,8 @@ function expectCompactionEvent(sessionId: string): void {
       const age = Date.now() - (cur.settledAt || 0)
       compactionReports.delete(sessionId)
       if (cur.tombstone && age <= COMPACTION_TOMBSTONE_LATE_HOOK_MS) return
-      // Stale stray tombstone: drop it. Do not create a fresh hold (the event
-      // already happened and waiting would stall the next context ~3s).
-      return
+      // Stale tombstone: drop it and fall through to create a normal hook-first
+      // hold so a real next compaction (hook before event) is not missed.
     } else {
       // Hook arrived while event-first report still pending: consume it so it
       // deletes on settle (no stale tombstone for next compaction).
