@@ -761,9 +761,18 @@ async fn golden_rules_latency_bench() {
             }))
         })
         .collect();
+    // Every synthetic rule's keys: what a session holds once all are sent.
+    let all_ids: Vec<String> = synth_entries
+        .iter()
+        .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let expected_keys = recorded_keys(&synth_entries, &all_ids).len();
     let mut sustained_keys = 0usize;
     for h in sustained {
         let (peak, keys, failures) = h.await.expect("join");
+        // A failed or short workload would measure an empty ledger.
+        assert_eq!(failures, 0, "a sustained trigger call failed");
+        assert_eq!(keys, expected_keys, "a sustained session missed rules");
         ledger_peak = ledger_peak.max(peak);
         sustained_keys = sustained_keys.max(keys);
         failures_total += failures;

@@ -188,9 +188,14 @@ pub async fn golden_rules_plan(
         Err(e) => return plan_error(&e, false),
     };
     if let Some(rc) = reply.as_mut() {
-        crate::server::apply_forget_requests(delivered, &rc.scope, forget.as_ref());
-        // This call's own wildcard must not refuse its own record.
-        rc.generation = delivered.forget_generation(&rc.scope);
+        // This call's own wildcard must not refuse its own record; another
+        // call's wildcard, even one landing now, still must. So only the
+        // generation this call's "*" left is adopted, read under its lock.
+        if let Some(generation) =
+            crate::server::apply_forget_requests(delivered, &rc.scope, forget.as_ref())
+        {
+            rc.generation = generation;
+        }
     }
     let applied = reply.is_some();
     if golden.give_back_only {
@@ -2519,6 +2524,25 @@ mod plan_tests {
         assert_eq!(shown(&call(&store, &ledger, tracked("r3")).await), both);
     }
 
+    /// Only a call's own `"*"` moves its generation: a plain give-back
+    /// leaves it, and the generation a wildcard returns is the one it left,
+    /// so another call's later wildcard still differs from it.
+    #[test]
+    fn golden_rules_adopts_only_its_own_wildcard_generation() {
+        let ledger = DeliveredLedger::default();
+        ledger.begin_session_epoch(&scope(), EpochStart::Startup);
+        let before = ledger.forget_generation(&scope());
+        let plain = crate::server::apply_forget_requests(&ledger, &scope(), Some(&json!("r1")));
+        assert_eq!(plain, None);
+        assert_eq!(ledger.forget_generation(&scope()), before);
+        let own =
+            crate::server::apply_forget_requests(&ledger, &scope(), Some(&json!(["r1", "*"])))
+                .expect("own wildcard");
+        assert_eq!(own, ledger.forget_generation(&scope()));
+        ledger.forget_all(&scope());
+        assert_ne!(own, ledger.forget_generation(&scope()));
+    }
+
     /// A wildcard recovery between the epoch check and `record` (a stale
     /// generation): as after a compaction, every rule is sent and nothing
     /// is recorded.
@@ -2526,7 +2550,9 @@ mod plan_tests {
     async fn golden_rules_stale_generation_before_record() {
         let (_tmp, store, ledger) = one_held().await;
         let forget = ledger.clone();
-        let _hook = set_before_record_hook(move || forget.forget_all(&scope()));
+        let _hook = set_before_record_hook(move || {
+            forget.forget_all(&scope());
+        });
         let both = strings(&["gr-1", "gr-2"]);
         let reply = call(&store, &ledger, tracked("r2")).await;
         assert_eq!(shown(&reply), both, "{reply}");

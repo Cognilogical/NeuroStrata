@@ -892,12 +892,19 @@ impl DeliveredLedger {
     /// Forget everything recorded for this scope in its current epoch (the
     /// `forget_request: "*"` recovery path when a caller lost a request id):
     /// the next touch sends its memories again. Keeps the epoch and lifecycle
-    /// state.
-    pub fn forget_all(&self, scope: &SessionScope) {
-        if let Some(state) = self.lock().scopes.get_mut(scope) {
-            state.delivered.clear();
-            state.requests.clear();
-            state.forget_generation = state.forget_generation.wrapping_add(1);
+    /// state. Returns the scope's generation after it, read under the same
+    /// lock, so a caller that adopts it cannot adopt another call's later
+    /// wildcard by mistake.
+    pub fn forget_all(&self, scope: &SessionScope) -> u64 {
+        let mut inner = self.lock();
+        match inner.scopes.get_mut(scope) {
+            Some(state) => {
+                state.delivered.clear();
+                state.requests.clear();
+                state.forget_generation = state.forget_generation.wrapping_add(1);
+                state.forget_generation
+            }
+            None => 0,
         }
     }
 
