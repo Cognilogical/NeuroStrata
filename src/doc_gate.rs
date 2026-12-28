@@ -172,27 +172,42 @@ pub fn extract_public_surface_identifiers(text: &str) -> Vec<String> {
     idents.into_iter().collect()
 }
 
+/// The old path of `rel_path` when the range renames it. Reads `-z` records
+/// (`R<score>`, old, new), whose names git never quotes.
 fn rename_source(root: &Path, range: &str, rel_path: &str) -> Option<String> {
     let out = std::process::Command::new("git")
-        .args(["diff", "-M", "--name-status", "--diff-filter=R", range])
+        .args([
+            "diff",
+            "-M",
+            "-z",
+            "--name-status",
+            "--diff-filter=R",
+            range,
+        ])
         .current_dir(root)
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|line| {
-            let fields: Vec<_> = line.split('\t').collect();
-            (fields.len() == 3 && fields[2] == rel_path).then(|| fields[1].to_string())
-        })
+    let text = String::from_utf8_lossy(&out.stdout);
+    let fields: Vec<&str> = text.split('\0').collect();
+    fields
+        .chunks(3)
+        .find(|record| record.len() == 3 && record[2] == rel_path)
+        .map(|record| record[1].to_string())
 }
 
 fn watched_added_lines(root: &Path, rel_path: &str) -> String {
     if root.join(".git").exists() {
         let tracked = std::process::Command::new("git")
-            .args(["ls-files", "--error-unmatch", "--", rel_path])
+            .args([
+                "--literal-pathspecs",
+                "ls-files",
+                "--error-unmatch",
+                "--",
+                rel_path,
+            ])
             .current_dir(root)
             .output()
             .map(|out| out.status.success())
@@ -215,6 +230,7 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
         let mut diffs: Vec<Vec<String>> = Vec::new();
         if let Some(range) = &range {
             let mut args = vec![
+                "--literal-pathspecs".into(),
                 "diff".into(),
                 "-U0".into(),
                 "-M".into(),
@@ -225,6 +241,7 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
             diffs.push(args);
         }
         let mut args = vec![
+            "--literal-pathspecs".into(),
             "diff".into(),
             "-U0".into(),
             "-M".into(),
@@ -518,10 +535,7 @@ fn production_lines(text: &str) -> Option<Vec<&str>> {
 /// the uncommitted edit is judged. Anything that cannot be classified for
 /// sure, including an added or deleted file, counts as a real change.
 fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
-    if is_test_path(rel_path) {
-        return true;
-    }
-    if !rel_path.ends_with(".rs") {
+    if !is_test_path(rel_path) && !rel_path.ends_with(".rs") {
         return false;
     }
     let range = crate::workflow::connector::committed_diff_range(root);
@@ -553,6 +567,10 @@ fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
             continue;
         }
         changed = true;
+        // A modified integration test file is test code as a whole.
+        if is_test_path(rel_path) {
+            continue;
+        }
         match (production_lines(&old), production_lines(&new)) {
             (Some(a), Some(b)) if a == b => {}
             _ => return false,
@@ -1681,6 +1699,53 @@ mod tests {
             added.is_empty(),
             "pure rename treated existing source as added: {added:?}"
         );
+    }
+
+    #[test]
+    fn pure_rename_from_a_non_ascii_name_does_not_treat_source_as_added() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src").join("oldé.rs"),
+            "pub trait LegacyTrait {}\n",
+        )
+        .unwrap();
+        init_git_repo(root);
+        run_git(root, &["config", "core.quotePath", "true"]);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run_git(root, &["mv", "src/oldé.rs", "src/new.rs"]);
+        run_git(root, &["commit", "-q", "-m", "pure rename"]);
+
+        let added = watched_added_lines(root, "src/new.rs");
+        assert!(
+            added.is_empty(),
+            "pure rename from a quoted name treated the source as added: {added:?}"
+        );
+    }
+
+    #[test]
+    fn an_added_or_deleted_test_file_is_not_test_only() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests").join("kept.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("tests").join("gone.rs"), "fn b() {}\n").unwrap();
+        init_git_repo(root);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(root.join("tests").join("kept.rs"), "fn a2() {}\n").unwrap();
+        std::fs::write(root.join("tests").join("new.rs"), "fn c() {}\n").unwrap();
+        std::fs::remove_file(root.join("tests").join("gone.rs")).unwrap();
+        run_git(root, &["add", "-A"]);
+        run_git(root, &["commit", "-q", "-m", "edit, add and delete tests"]);
+
+        assert!(change_is_test_only(root, "tests/kept.rs"));
+        assert!(!change_is_test_only(root, "tests/new.rs"));
+        assert!(!change_is_test_only(root, "tests/gone.rs"));
     }
 
     #[test]

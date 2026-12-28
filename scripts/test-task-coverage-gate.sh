@@ -228,6 +228,25 @@ for odd in $'a\nb.md' ':notes.md'; do
     fi
 done
 
+# A first commit with no remote or upstream is still scanned (against the
+# empty tree), not passed because HEAD~1 does not exist.
+first_repo="$TMP/first-commit"
+mkdir -p "$first_repo"
+git -C "$first_repo" init -q
+git -C "$first_repo" config user.email test@example.com
+git -C "$first_repo" config user.name test
+printf 'TODO: work item in the first commit\n' > "$first_repo/notes.md"
+git -C "$first_repo" add notes.md
+git -C "$first_repo" commit -q -m 'first commit'
+set +e
+first_output=$(cd "$first_repo" && bash "$GATE" 2>&1)
+first_status=$?
+set -e
+if [ "$first_status" -eq 0 ] || ! grep -q 'TODO: work item in the first commit' <<< "$first_output"; then
+    printf 'FAIL: a first commit must be scanned\n%s\n' "$first_output" >&2
+    exit 1
+fi
+
 # The Lean gate opens on the shell classifier too. The pre-existing proof debt
 # sits below origin/main, so only src/formal_kernel_shell.rs is in the range:
 # without the classifier in the watch list the gate never looks and exits 0.

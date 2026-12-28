@@ -26,7 +26,7 @@ cd "$ROOT" || exit 0
 # default branch on origin (main, master or develop). Not @{u}..HEAD: after a
 # merge of main that range holds main's own docs, and it misses the branch's
 # earlier commits. Without such a branch, fall back to @{u}..HEAD, then
-# HEAD~1..HEAD.
+# HEAD~1..HEAD, then (a first commit) the empty tree.
 RANGE=""
 for branch in main master develop; do
     if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
@@ -40,8 +40,11 @@ done
 if [ -z "$RANGE" ]; then
     if git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
         RANGE="@{u}..HEAD"
-    else
+    elif git rev-parse --verify --quiet 'HEAD~1' >/dev/null 2>&1; then
         RANGE="HEAD~1..HEAD"
+    else
+        # A first commit has no parent: judge it against the empty tree.
+        RANGE="$(git hash-object -t tree /dev/null)..HEAD"
     fi
 fi
 
