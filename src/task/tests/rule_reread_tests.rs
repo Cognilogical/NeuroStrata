@@ -460,11 +460,12 @@ fn a_claim_with_a_failed_reread_keeps_the_files_rules() {
         put_rule(&base, "global", "g-a", "second text", json!({})).await;
         let id = create_task(&base, NS, "claim with a failing re-read", 2).await;
         let faulty = failing_get_in(&base, "global");
+        let (sid, agent) = ("ses-entry", "agent-entry");
 
         handle_task_claim(
             json!({
-                "namespace": NS, "id": id, "assignee": "agent-entry",
-                "session_id": "ses-entry", "worktree": root.path().to_string_lossy()
+                "namespace": NS, "id": id, "assignee": agent,
+                "session_id": sid, "worktree": root.path().to_string_lossy()
             }),
             faulty,
         )
@@ -472,11 +473,7 @@ fn a_claim_with_a_failed_reread_keeps_the_files_rules() {
 
         let file = stored_session(root.path());
         assert_eq!(file["task_id"], json!(id), "{file}");
-        assert_eq!(
-            file["sessions"]["ses-entry"]["task_id"],
-            json!(id),
-            "{file}"
-        );
+        assert_eq!(file["sessions"][sid]["task_id"], json!(id), "{file}");
         let rules = file["golden_rules"].to_string();
         assert!(rules.contains("first text"), "{file}");
         assert!(!rules.contains("second text"), "{file}");
