@@ -1922,6 +1922,7 @@ async fn hand_over_session(
         // anonymous reporter, as before: with no principals configured every
         // call is `anonymous`. A named principal needs a recorded match.
         let prior = super::claim_principal(&task.payload).map(str::to_string);
+        let recorded = prior.is_some();
         let may_sign = super::is_admin_or_owner(principal)
             || match prior.as_deref() {
                 Some(p) => p == principal,
@@ -1962,10 +1963,17 @@ async fn hand_over_session(
         // refresh there would sign an entry for `new` that names the claim,
         // whoever wrote it.
         if !may_sign {
-            tracing::warn!(
-                task_id = %task.id,
-                "handover by another principal than the claim's: no session file written"
-            );
+            if recorded {
+                tracing::warn!(
+                    task_id = %task.id,
+                    "handover by another principal than the claim's: no session file written"
+                );
+            } else {
+                tracing::warn!(
+                    task_id = %task.id,
+                    "handover of a claim with no recorded principal by a named principal: no session file written"
+                );
+            }
             continue;
         }
         if let Some(w) = folder.filter(|w| !crate::paths::same_location(w, &root_str)) {
