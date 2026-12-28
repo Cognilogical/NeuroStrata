@@ -1917,8 +1917,11 @@ async fn hand_over_session(
         // The new session's proof in the start folder follows the repeat
         // claim's rule: only the principal the old claim was taken under (or
         // an admin/owner) may have a folder signed for the new session id.
+        // A claim with no principal recorded for its cycle (an older daemon,
+        // or a claim route that records none) is handed over as before.
         let prior = super::claim_principal(&task.payload).map(str::to_string);
-        let may_sign = super::is_admin_or_owner(principal) || prior.as_deref() == Some(principal);
+        let may_sign =
+            super::is_admin_or_owner(principal) || prior.as_deref().is_none_or(|p| p == principal);
         claim::hand_over(&mut c, to, &at, note.clone());
         let mut noted = annotate(&task, &note_ctx(&task, new, note));
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);
@@ -1971,6 +1974,14 @@ async fn hand_over_session(
                 task_id = %task.id,
                 "handover by another principal than the claim's: start folder not signed"
             );
+            // Still refresh the start folder unsigned for `new`, so the old
+            // session's entry for the moved claim is dropped there.
+            if !elsewhere
+                .iter()
+                .any(|e| crate::paths::same_location(e, &root_str))
+            {
+                elsewhere.push(root_str.clone());
+            }
             continue;
         }
         moved.push(SearchResult {
