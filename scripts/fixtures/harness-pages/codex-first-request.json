@@ -1,0 +1,196 @@
+{
+  "model": "gpt-5.5",
+  "stream": true,
+  "input": [
+    {
+      "type": "message",
+      "id": "text of 40 bytes",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "text of 21313 bytes"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "text of 40 bytes",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "text of 3252 bytes"
+        },
+        {
+          "type": "input_text",
+          "text": "text of 278 bytes"
+        },
+        {
+          "type": "input_text",
+          "text": "text of 140 bytes"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "text of 40 bytes",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "text of 2272 bytes"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "text of 40 bytes",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "text of 271 bytes"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "text of 40 bytes",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "text of 409 bytes"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "text of 40 bytes",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "[NeuroStrata Active Context] Namespace: smoke-codex | Active Task: - [-] | Epoch: 0 | Turn: 0\n[NeuroStrata Working Set]\n[NeuroStrata End Active Context]"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "text of 40 bytes",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "text of 13 bytes"
+        }
+      ]
+    },
+    {
+      "type": "function_call",
+      "status": "text of 9 bytes",
+      "id": "text of 9 bytes",
+      "name": "exec_command",
+      "arguments": "text of 26 bytes",
+      "call_id": "text of 11 bytes"
+    },
+    {
+      "type": "function_call_output",
+      "id": "text of 40 bytes",
+      "call_id": "text of 11 bytes",
+      "output": "text of 141 bytes"
+    },
+    {
+      "type": "function_call",
+      "status": "text of 9 bytes",
+      "id": "text of 9 bytes",
+      "name": "neurostrata_task_claim",
+      "namespace": "text of 16 bytes",
+      "arguments": "text of 96 bytes",
+      "call_id": "text of 11 bytes"
+    },
+    {
+      "type": "message",
+      "id": "text of 40 bytes",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "[NeuroStrata Active Context] Namespace: smoke-codex | Active Task: smoke-codex-9swg [in_progress] | Epoch: 0 | Turn: 0\n[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n  - rule:hash#1 | %5Brule%5D id#1: Keep the word rule#1 in mind.\n[NeuroStrata Working Set]\n[Root] task:smoke-codex-9swg | task:smoke-codex-9swg | expand:neurostrata_get_snapshot\n[NeuroStrata End Active Context]"
+        }
+      ]
+    },
+    {
+      "type": "function_call_output",
+      "id": "text of 40 bytes",
+      "call_id": "text of 11 bytes",
+      "output": [
+        {
+          "type": "input_text",
+          "text": "text of 33 bytes"
+        },
+        {
+          "type": "input_text",
+          "text": "text of 3357 bytes"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "exec_command"
+    },
+    {
+      "name": "write_stdin"
+    },
+    {
+      "name": "list_mcp_resources"
+    },
+    {
+      "name": "list_mcp_resource_templates"
+    },
+    {
+      "name": "read_mcp_resource"
+    },
+    {
+      "name": "apply_patch"
+    },
+    {
+      "name": "view_image"
+    },
+    {
+      "name": "list_agent_models"
+    },
+    {
+      "name": "collaboration"
+    },
+    {
+      "name": "tool_search"
+    },
+    {
+      "name": "web_search"
+    }
+  ],
+  "tool_choice": "text of 4 bytes",
+  "parallel_tool_calls": true,
+  "reasoning": {
+    "effort": "text of 6 bytes"
+  },
+  "store": false,
+  "include": ["text of 27 bytes"],
+  "prompt_cache_key": "text of 12 bytes",
+  "text": {
+    "verbosity": "text of 3 bytes"
+  },
+  "client_metadata": {
+    "turn_id": "text of 36 bytes",
+    "root_turn_id": "text of 36 bytes",
+    "x-codex-window-id": "text of 38 bytes",
+    "originator": "text of 10 bytes",
+    "x-codex-turn-metadata": "text of 854 bytes",
+    "session_id": "text of 36 bytes",
+    "thread_id": "text of 36 bytes",
+    "x-codex-installation-id": "text of 36 bytes"
+  }
+}
