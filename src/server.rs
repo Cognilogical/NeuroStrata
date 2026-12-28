@@ -14273,10 +14273,11 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         for (i, &ia) in group.iter().enumerate() {
             for &ib in &group[i + 1..] {
                 let (a, b) = (&eligible[ia], &eligible[ib]);
-                // Admission compares in f64 on both paths, text similarity and
-                // the model's combined score alike, so a pair exactly at the
-                // threshold (9 of 10 tokens at 0.9) is admitted and nothing
-                // below it is. `text_similarity` stays an f32 field.
+                // Text similarity is compared in f64 on both paths, so a pair
+                // exactly at the threshold (9 of 10 tokens at 0.9) is admitted
+                // and nothing below it is. The model's combined score is
+                // compared as the model computes it. `text_similarity` stays
+                // an f32 field.
                 let sim64 = token_set_jaccard(&tokens[ia], &tokens[ib]).clamp(0.0, 1.0);
                 let sim = sim64 as f32;
                 if let Some(ref model) = kge_model {
@@ -14284,7 +14285,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
                     let norm_struct_dist = model.normalized_structural_distance(&a.id, &b.id);
                     let rel_dist =
                         model.relation_distance(&a.id, crate::kge::EdgeType::RelatesTo, &b.id);
-                    let combined_score = model.duplicate_score(sim64, &a.id, &b.id);
+                    let combined_score = model.duplicate_score(sim, &a.id, &b.id) as f64;
                     if sim64.max(combined_score) >= threshold {
                         top.push(serde_json::json!({
                             "memory_a": a.id,

@@ -229,20 +229,16 @@ impl KgeModel {
         let mut entity_bytes = vec![0u8; entity_embedding_count * 4];
         model_file.read_exact(&mut entity_bytes)?;
         let entity_embeddings: Vec<f32> = entity_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
 
         let relation_embedding_count = relation_count_stored * model_dim;
         let mut relation_bytes = vec![0u8; relation_embedding_count * 4];
         model_file.read_exact(&mut relation_bytes)?;
         let relation_embeddings: Vec<f32> = relation_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
 
         let entity_index: Vec<usize> = (0..entity_ids.len()).collect();
@@ -545,11 +541,10 @@ impl KgeModel {
     }
 
     /// Duplicate-candidate scoring: 0.5 text_sim + 0.5 (1 - normalized_struct_dist)
-    /// (spec §5.7). Higher = more likely duplicate. In f64, so a score that
-    /// works out to the caller's threshold compares equal to it.
-    pub fn duplicate_score(&self, text_similarity: f64, a: &str, b: &str) -> f64 {
+    /// (spec §5.7). Higher = more likely duplicate.
+    pub fn duplicate_score(&self, text_similarity: f32, a: &str, b: &str) -> f32 {
         let text_sim = text_similarity.clamp(0.0, 1.0);
-        let norm_struct = f64::from(self.normalized_structural_distance(a, b));
+        let norm_struct = self.normalized_structural_distance(a, b);
         0.5 * text_sim + 0.5 * (1.0 - norm_struct)
     }
 }
@@ -612,7 +607,7 @@ pub fn cli_train(
                 if all {
                     collected.insert(id_str.clone());
                 } else {
-                    let in_scope = ns_val.is_none_or(|ns| ns == scope || ns.is_empty())
+                    let in_scope = ns_val.map_or(true, |ns| ns == scope || ns.is_empty())
                         || id_str.starts_with(&format!("{}::", scope));
                     if in_scope {
                         collected.insert(id_str.clone());
