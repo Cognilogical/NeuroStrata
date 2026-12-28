@@ -503,30 +503,14 @@ fn ruling_query_keeps_a_comma_status_line_out() {
     );
 }
 
-/// A ruling that points back with a pronoun keeps the sentence or heading
-/// that names its subject; one that does not keeps the status out.
-#[test]
-fn ruling_query_keeps_the_subject_a_pronoun_points_back_to() {
-    assert_eq!(
-        ruling_query("The board file is getting unwieldy. Owner said split it."),
-        "The board file is getting unwieldy.\nOwner said split it."
-    );
-    assert_eq!(
-        ruling_query("## Board file\nOwner said split it."),
-        "## Board file\nOwner said split it."
-    );
-    assert_eq!(
-        ruling_query("Board file is large.\n\nOwner said split it."),
-        "Owner said split it."
-    );
-}
-
-/// A list under a marker that ends its line keeps every item.
+/// A list under a marker that ends its line keeps every item, numbered or
+/// not, and a status sentence before the marker stays out.
 #[test]
 fn ruling_query_keeps_every_item_under_an_open_marker() {
     let query = ruling_query("Owner wants\n- signed releases\n- no changelog");
-    assert!(query.contains("signed releases"), "{query}");
-    assert!(query.contains("no changelog"), "{query}");
+    assert_eq!(query, "Owner wants\n- signed releases\n- no changelog");
+    let query = ruling_query("Pool ok. Owner wants\n1. Signed releases\n2. No changelog");
+    assert_eq!(query, "Owner wants\n1. Signed releases\n2. No changelog");
 }
 
 /// "vs." never ends the sentence.
@@ -535,66 +519,6 @@ fn ruling_query_reads_through_vs() {
     assert_eq!(
         ruling_query("Owner said prefer A vs. B. Gate 32 green."),
         "Owner said prefer A vs. B."
-    );
-}
-
-/// A status line right under a ruling list, with no blank line, stays out.
-#[test]
-fn ruling_query_keeps_a_status_line_under_a_list_out() {
-    assert_eq!(
-        ruling_query("Owner ruled:\n- one file\nGate 32 green, pool ok"),
-        "Owner ruled:\n- one file"
-    );
-    assert_eq!(
-        ruling_query("Owner wants\n- signed releases\nGate 32 green"),
-        "Owner wants\n- signed releases"
-    );
-}
-
-/// A pronoun earlier in the ruling, or a long sentence before it, keeps the
-/// sentence before it out, and the ruling always fits under the cap.
-#[test]
-fn ruling_query_takes_a_subject_only_for_an_ending_pronoun() {
-    assert_eq!(
-        ruling_query("Gate 32 green. Owner said it's fine."),
-        "Owner said it's fine."
-    );
-    assert_eq!(
-        ruling_query("Database migration completed. Owner wants this release signed."),
-        "Owner wants this release signed."
-    );
-    let note = format!("{}. Owner said split it.", "a".repeat(2_500));
-    assert_eq!(ruling_query(&note), "Owner said split it.");
-}
-
-/// A numbered list under a marker that ends its line keeps every item.
-#[test]
-fn ruling_query_keeps_a_numbered_list_under_an_open_marker() {
-    let query = ruling_query("Owner wants\n1. signed releases\n2. no changelog");
-    assert!(query.contains("signed releases"), "{query}");
-    assert!(query.contains("no changelog"), "{query}");
-}
-
-/// A lower-case status line under a list stays out; an indented wrap of an
-/// item stays in.
-#[test]
-fn ruling_query_keeps_a_lower_case_status_line_under_a_list_out() {
-    assert_eq!(
-        ruling_query("Owner ruled:\n- signed releases\nmigration completed"),
-        "Owner ruled:\n- signed releases"
-    );
-    assert_eq!(
-        ruling_query("Owner ruled:\n- signed\n  releases\nmigration completed"),
-        "Owner ruled:\n- signed\n  releases"
-    );
-}
-
-/// A ruling header takes the one plain line under it, not a second one.
-#[test]
-fn ruling_query_takes_one_plain_line_under_a_header() {
-    assert_eq!(
-        ruling_query("Owner ruled:\nOne file per area.\nRebased on main."),
-        "Owner ruled:\nOne file per area."
     );
 }
 
