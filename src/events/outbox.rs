@@ -104,15 +104,18 @@ pub const OUTBOX_FILE_NAME: &str = "event-outbox.jsonl";
 /// The per-class offsets file, sibling of [`OUTBOX_FILE_NAME`].
 pub const OFFSETS_FILE_NAME: &str = "event-outbox.offsets.json";
 
-/// Advisory exclusive lock taken for each outbox operation, never for an
+/// Advisory exclusive lock taken by each outbox operation, never for an
 /// instance's lifetime. It serialises independent handles and daemon
 /// processes against the same directory, so only one of them at a time can
 /// allocate sequences and rewrite offsets. Threads on one handle take turns
 /// through the handle's own gate first (`EventOutbox::op_lock`).
+/// [`EventOutbox::compact_if_needed`] does not take it: it expects its caller
+/// to hold it, as open and acknowledgment do.
 pub const INSTANCE_LOCK_FILE_NAME: &str = "event-outbox.instance.lock";
 
 /// How long a caller waits for its turn and [`INSTANCE_LOCK_FILE_NAME`]
-/// together before failing.
+/// together before failing. A thread waiting behind a longer operation on the
+/// same handle, such as a slow compaction, times out the same way.
 /// A live holder releases the lock per operation; a wedged holder must fail
 /// the caller with a clear timeout instead of hanging it forever.
 #[cfg(not(test))]
@@ -126,15 +129,11 @@ const INSTANCE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_milli
 
 /// Take the outbox instance lock, waiting at most [`INSTANCE_LOCK_TIMEOUT`].
 fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
-    lock_instance_within(lock, INSTANCE_LOCK_TIMEOUT)
-}
-
-/// Take the outbox instance lock, waiting at most `timeout`.
-fn lock_instance_within(
-    lock: &std::fs::File,
-    timeout: std::time::Duration,
-) -> Result<(), EventOutboxError> {
-    lock_instance_until(lock, std::time::Instant::now() + timeout, timeout)
+    lock_instance_until(
+        lock,
+        std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT,
+        INSTANCE_LOCK_TIMEOUT,
+    )
 }
 
 /// Take the outbox instance lock before `deadline`. `limit` is the whole
@@ -596,8 +595,9 @@ pub struct EventOutbox {
     /// [`Self::with_instance_lock`] (#8).
     instance_lock: std::fs::File,
     /// Lets one thread at a time into [`Self::with_instance_lock`]. On Linux
-    /// the OS lock belongs to the open file, so two threads on this handle
-    /// would both get it, and the first unlock would drop it for both.
+    /// and macOS the OS lock (`flock`) belongs to the open file, so two
+    /// threads on this handle would both get it, and the first unlock would
+    /// drop it for both.
     op_lock: Mutex<()>,
 }
 
@@ -891,7 +891,9 @@ impl EventOutbox {
 
     /// Serialise one cross-handle / cross-process critical section. The lock
     /// is per operation, never per instance: a restart can open a second
-    /// handle while the previous bus's dispatcher is still alive.
+    /// handle while the previous bus's dispatcher is still alive. It is not
+    /// reentrant: calling it again from inside `f` on the same handle waits
+    /// for itself and times out.
     fn with_instance_lock<T>(
         &self,
         f: impl FnOnce() -> Result<T, EventOutboxError>,
@@ -1834,7 +1836,8 @@ mod tests {
             std::thread::sleep(hold);
             fs2::FileExt::unlock(&holder).expect("release the lock");
         });
-        lock_instance_within(&waiter, std::time::Duration::from_secs(60))
+        let limit = std::time::Duration::from_secs(60);
+        lock_instance_until(&waiter, std::time::Instant::now() + limit, limit)
             .expect("the lock is taken once it is released");
         assert!(
             started.elapsed() >= hold,
@@ -1902,10 +1905,10 @@ mod tests {
     }
 
     /// Two threads on one handle take turns, and the second still holds the
-    /// OS lock after the first lets go. On Linux the lock belongs to the open
-    /// file, so without a per-handle gate the second thread would enter at
-    /// once and run unlocked once the first released it, letting another
-    /// handle in alongside.
+    /// OS lock after the first lets go. On Linux and macOS the lock belongs to
+    /// the open file, so without a per-handle gate the second thread would
+    /// enter at once and run unlocked once the first released it, letting
+    /// another handle in alongside.
     #[test]
     fn threads_sharing_a_handle_each_hold_the_lock_alone() {
         let dir = scratch("lock-threads");
