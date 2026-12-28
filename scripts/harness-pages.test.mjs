@@ -1923,3 +1923,31 @@ test('a loose marker inside a harness reminder is not a piece', () => {
     []
   )
 })
+
+test('a handoff ends at a closing reminder tag', () => {
+  const handoff = '[NeuroStrata Handoffs] t-1: note'
+  const sizeOf = (text) => {
+    const run = fakeRun({
+      scenarios: [
+        {
+          key: 'claude/plain/x',
+          requests: [{ body: anthropic('s', [user(text)]) }]
+        }
+      ]
+    })
+    return pieces(run.scenarios.get('claude/plain/x').requests[0], run)
+      .filter((p) => p.kind === 'handoff')
+      .map((p) => p.bytes)
+  }
+  const bare = sizeOf(handoff)
+  assert.deepEqual(
+    sizeOf(`<system-reminder>\n${handoff}\n</system-reminder>`),
+    bare
+  )
+  assert.deepEqual(
+    sizeOf(
+      `<system-reminder>\n${handoff}\n</system-reminder>\n<system-reminder>\n1 token left\n</system-reminder>`
+    ),
+    bare
+  )
+})

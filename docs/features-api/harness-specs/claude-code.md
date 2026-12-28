@@ -19,8 +19,8 @@ Checks that failed for this harness in this run: rules, corrected-rule, mid-rule
 | 5 | main | messages (anthropic) | system, 28753 B | same | frame in message[0] (153 B, replay); frame in message[2] (226 B, replay); fact in message[4] (inside a block of 191 B, replay); frame in message[4] (300 B, replay); rule in result:call#3 (4398 B, call result) | message[6] / message[6] | key A, same |
 | 6 | main | messages (anthropic) | system, 28753 B | same | frame in message[0] (153 B, replay); frame in message[2] (226 B, replay); fact in message[4] (inside a block of 191 B, replay); frame in message[4] (300 B, replay); rule in result:call#3 (4398 B, call result); file in result:call#5 (759 B, call result) | message[8] / message[8] | key A, same |
 | 7 | main | messages (anthropic, summary) | system, 28753 B | same | frame in message[0] (153 B, replay); frame in message[2] (226 B, replay); fact in message[4] (inside a block of 191 B, replay); frame in message[4] (300 B, replay); rule in result:call#3 (4398 B, call result); file in result:call#5 (759 B, call result) | message[9] / message[9] | key A, same |
-| 8 | main | messages (anthropic) | system, 28753 B | same | frame in message[2] (527 B, first); handoff in message[2] (272 B, first) | system / system | key A, same |
-| 9 | main | messages (anthropic) | system, 28753 B | same | frame in message[2] (527 B, replay); handoff in message[2] (272 B, replay); file in result:call#6 (759 B, call result) | message[2] / message[2] | key A, same |
+| 8 | main | messages (anthropic) | system, 28753 B | same | frame in message[2] (527 B, first); handoff in message[2] (253 B, first) | system / system | key A, same |
+| 9 | main | messages (anthropic) | system, 28753 B | same | frame in message[2] (527 B, replay); handoff in message[2] (253 B, replay); file in result:call#6 (759 B, call result) | message[2] / message[2] | key A, same |
 
 #### Events
 
@@ -39,8 +39,8 @@ Checks that failed for this harness in this run: rules, corrected-rule, mid-rule
 
 | # | session | route | instructions | tools | NeuroStrata pieces | first change (raw / after placeholders) | cache key |
 |---|---|---|---|---|---|---|---|
-| 1 | main | messages (anthropic) | system, 28753 B | Agent, Bash, Edit, ListAgents, Read, ReportFindings, ScheduleWakeup, Skill, ToolSearch, Workflow, DeferredToolPlaceholder, Write | frame in message[0] (265 B, first); handoff in message[0] (287 B, first) | first / first | key B |
-| 2 | main | messages (anthropic) | system, 28753 B | same | frame in message[0] (265 B, replay); handoff in message[0] (287 B, replay); frame in message[2] (226 B, first) | message[0] / message[0] | key B, same |
+| 1 | main | messages (anthropic) | system, 28753 B | Agent, Bash, Edit, ListAgents, Read, ReportFindings, ScheduleWakeup, Skill, ToolSearch, Workflow, DeferredToolPlaceholder, Write | frame in message[0] (265 B, first); handoff in message[0] (268 B, first) | first / first | key B |
+| 2 | main | messages (anthropic) | system, 28753 B | same | frame in message[0] (265 B, replay); handoff in message[0] (268 B, replay); frame in message[2] (226 B, first) | message[0] / message[0] | key B, same |
 
 #### Events
 
@@ -76,9 +76,9 @@ Checks that failed for this harness in this run: rules, corrected-rule, mid-rule
 
 | # | session | route | instructions | tools | NeuroStrata pieces | first change (raw / after placeholders) | cache key |
 |---|---|---|---|---|---|---|---|
-| 1 | before-clear | messages (anthropic) | system, 28753 B | Agent, Bash, Edit, ListAgents, Read, ReportFindings, ScheduleWakeup, Skill, ToolSearch, Workflow, DeferredToolPlaceholder, Write | frame in message[0] (265 B, first); handoff in message[0] (287 B, first) | first / first | key D |
-| 2 | before-clear | messages (anthropic) | system, 28753 B | same | frame in message[0] (265 B, replay); handoff in message[0] (287 B, replay); fact in result:call#1 (5496 B, call result) | message[0] / message[0] | key D, same |
-| 3 | after-clear | messages (anthropic) | system, 28753 B | Agent, Bash, Edit, ListAgents, Read, ReportFindings, ScheduleWakeup, Skill, ToolSearch, Workflow, DeferredToolPlaceholder, Write | frame in message[0] (380 B, first); handoff in message[0] (215 B, first) | first / first | key E |
+| 1 | before-clear | messages (anthropic) | system, 28753 B | Agent, Bash, Edit, ListAgents, Read, ReportFindings, ScheduleWakeup, Skill, ToolSearch, Workflow, DeferredToolPlaceholder, Write | frame in message[0] (265 B, first); handoff in message[0] (268 B, first) | first / first | key D |
+| 2 | before-clear | messages (anthropic) | system, 28753 B | same | frame in message[0] (265 B, replay); handoff in message[0] (268 B, replay); fact in result:call#1 (5496 B, call result) | message[0] / message[0] | key D, same |
+| 3 | after-clear | messages (anthropic) | system, 28753 B | Agent, Bash, Edit, ListAgents, Read, ReportFindings, ScheduleWakeup, Skill, ToolSearch, Workflow, DeferredToolPlaceholder, Write | frame in message[0] (380 B, first); handoff in message[0] (196 B, first) | first / first | key E |
 
 #### Events
 

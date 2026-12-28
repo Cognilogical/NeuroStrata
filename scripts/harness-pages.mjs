@@ -430,7 +430,8 @@ export function pieces(request, run, prev) {
     let rest = text
     const frames = [
       /\[NeuroStrata Active Context\][\s\S]*?\[NeuroStrata End Active Context\]/g,
-      /\[NeuroStrata Handoffs?\][\s\S]*?(?:\n\n|$)/g
+      // A handoff ends at a blank line, the end, or a harness's closing tag.
+      /\[NeuroStrata Handoffs?\][\s\S]*?(?:\n\n|(?=\n?<\/system-reminder>)|$)/g
     ]
     for (const [i, pattern] of frames.entries())
       for (const m of rest.matchAll(pattern)) {
