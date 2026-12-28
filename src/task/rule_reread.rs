@@ -1,14 +1,15 @@
 //! The Golden Rule re-read just before the shared session file is saved.
 //!
 //! Hooks and the OpenCode prefix read their rules from
-//! `.NeuroStrata/active_session.json`, so a failed re-read never removes the
-//! rules a readable file already holds (rule 361a8ae3); a file that is absent
-//! or not JSON stays without them. When every namespace's read works the
-//! rechecked rows are written. When one fails, the rule fields come from the
-//! file: its lines as written, less the rules a working read shows are no
-//! longer public Golden Rules. Nothing collected is added and no rule line is
-//! rewritten, so a rule nothing has checked never reaches the file; only the
-//! closing notice may be re-rendered in its count-only form.
+//! `.NeuroStrata/active_session.json`, so a failed re-read drops none of the
+//! rules a readable file holds (rule 361a8ae3): only a read that worked drops
+//! a rule; a file that is absent or not JSON stays without them. When every
+//! namespace's read works the rechecked rows are written. When one fails, the
+//! rule fields come from the file: its lines as written, less the rules of a
+//! namespace whose read worked that the read does not return as public Golden
+//! Rules. Nothing collected is added and no rule line is rewritten, so a rule
+//! nothing has checked never reaches the file; only the closing notice may be
+//! re-rendered in its count-only form.
 
 use super::{golden_rule_candidates_public, golden_rule_line, golden_rules_among_public};
 use super::{golden_rules_ids_notice, golden_rules_short_notice};
@@ -109,10 +110,12 @@ impl RereadRules {
                 .into_iter()
                 .map(|g| (g.namespace, g.rule.id))
                 .collect();
-        // The collection read every namespace it returned rules from, so a
-        // source of a namespace whose read worked and that is not among the
-        // public rows was restricted, retired, deleted or no longer
-        // qualifies; a source of a failed namespace stays as written.
+        // A source of a namespace whose read worked is kept only when it is
+        // among the public rows re-read for this refresh's collection: one
+        // that is not was restricted, retired, deleted or no longer
+        // qualifies, or is not in this collection (a rule another refresh
+        // added since is dropped until the next refresh). A source of a
+        // failed namespace stays as written.
         let keep = |s: &WrittenSource| {
             self.failed.contains(&s.namespace)
                 || public.contains(&(s.namespace.clone(), s.id.clone()))

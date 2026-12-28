@@ -3801,7 +3801,7 @@ fn persist_session_file_classified(
         return;
     }
     // A failed rule read takes the rule fields from the file (less rules a
-    // working namespace read shows are no longer public); when the
+    // working namespace read does not return as public); when the
     // file cannot say what it holds, they stay as they are (absent with no
     // readable file) and the rest of the file is still written.
     // A proof is extra: it never replaces a session file it cannot parse,

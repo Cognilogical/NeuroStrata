@@ -2707,8 +2707,9 @@ pub fn auto_install_detected_plugins(
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
             .unwrap_or(true);
-        // Temp file plus rename: a symlink planted after the check is
-        // replaced, never written through.
+        // Temp file plus rename: a symlink planted at the file itself after
+        // the check is replaced, not written through. A parent folder
+        // swapped after the check is not caught.
         if needs_write {
             if let Err(e) = write_plugin_code(path, content) {
                 warnings.push(format!("{label} {}: {e}", path.display()));
@@ -2771,8 +2772,8 @@ pub fn auto_install_detected_plugins(
             "write harness runner",
             &mut warnings,
         );
-        // Only a runner written above gets its mode: a refused or failed one
-        // is not ours to change.
+        // A runner written above, or already holding the current content,
+        // gets its mode; a refused or failed one is not ours to change.
         #[cfg(unix)]
         if runner_ok {
             use std::os::unix::fs::PermissionsExt;
