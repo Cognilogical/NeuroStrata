@@ -221,9 +221,8 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
         )
         .is_some();
         let mut added = Vec::new();
-        // Shared committed baseline (connector::committed_diff_range):
-        // merge-base(origin/main, HEAD)..HEAD, else @{u}..HEAD, else no
-        // committed range — deliberately no silent HEAD~1..HEAD degradation.
+        // Shared committed baseline: see connector::committed_diff_range for
+        // the order — deliberately no silent HEAD~1..HEAD degradation.
         let range = crate::workflow::connector::committed_diff_range(root);
         // The committed range (when known), then HEAD against the working
         // tree. Each comparison finds its own rename source: a name renamed
@@ -254,7 +253,8 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
             }
         }
         // Successful Git inspection is authoritative, including deletion-only
-        // diffs. Only new/untracked files or failed Git inspection fall back.
+        // diffs. Only new/untracked files, or a tracked file whose every
+        // comparison failed, fall back to the whole file.
         if tracked && inspected {
             return added.join("\n");
         }

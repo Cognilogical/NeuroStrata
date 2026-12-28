@@ -81,9 +81,10 @@ pub(crate) fn committed_diff_range(root: &Path) -> Option<String> {
     if resolves("@{u}") {
         return Some("@{u}..HEAD".to_string());
     }
-    // No merge base (a shallow or unrelated history) and no upstream: compare
-    // origin/main's tree with HEAD, as before this range change. A two-dot
-    // diff of two commits compares their trees and needs no shared history.
+    // No merge base (a shallow or unrelated history may lack one) and no
+    // upstream: compare origin/main's tree with HEAD, as before this range
+    // change. A two-dot diff of two commits compares their trees and needs no
+    // shared history.
     resolves("refs/remotes/origin/main").then(|| "refs/remotes/origin/main..HEAD".to_string())
 }
 

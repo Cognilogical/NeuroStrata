@@ -28,8 +28,8 @@ cd "$ROOT" || exit 0
 # merge of main that range holds main's own docs, and it misses the branch's
 # earlier commits. Without a merge base, fall back to @{u}..HEAD, then the
 # default branch's tree against HEAD (as before this range change; a shallow
-# or unrelated history has no merge base), then HEAD~1..HEAD, then (a first
-# commit) the empty tree.
+# or unrelated history may have no merge base), then HEAD~1..HEAD, then (a
+# first commit) the empty tree.
 RANGE=""
 for branch in main master develop; do
     if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
