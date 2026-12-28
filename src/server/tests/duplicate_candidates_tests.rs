@@ -386,6 +386,59 @@ fn top_candidates_holds_at_most_limit_and_matches_a_full_sort() {
         full.truncate(limit);
         assert_eq!(top.kept, full, "limit {limit}");
     }
+
+    // The order itself, written out rather than taken from the comparator:
+    // highest score first, then ids, so a tie at the cutoff keeps the smaller
+    // ids and a better pair seen late still wins.
+    let mut top = TopCandidates::new(4);
+    for candidate in &stream {
+        top.push(candidate.clone());
+    }
+    assert_eq!(
+        top.kept,
+        vec![
+            scored(0.99, "rule-x", "rule-y"),
+            scored(0.95, "fact-a", "fact-b"),
+            scored(0.90, "fact-a", "fact-c"),
+            scored(0.90, "fact-c", "fact-d"),
+        ]
+    );
+}
+
+const NINE: &str = "alpha bravo charlie delta echo foxtrot golf hotel india";
+const TEN: &str = "alpha bravo charlie delta echo foxtrot golf hotel india juliet";
+
+/// A pair whose similarity is exactly the threshold (9 of 10 tokens at 0.9)
+/// is admitted; one just below the threshold is not.
+#[tokio::test]
+async fn the_threshold_is_inclusive_and_exact_without_a_model() {
+    let (_, store) = mock();
+    seed(&store, "nine", |row| row.content = NINE.to_string()).await;
+    seed(&store, "ten", |row| row.content = TEN.to_string()).await;
+    let at = reply_as(
+        "admin",
+        serde_json::json!({ "namespace": "probe", "threshold": 0.9 }),
+        &store,
+    )
+    .await;
+    assert_eq!(pairs_of(&at), vec![pair("nine", "ten")], "{at}");
+
+    let (_, store) = mock();
+    seed(&store, "half", |row| {
+        row.content = "alpha bravo".to_string()
+    })
+    .await;
+    seed(&store, "one", |row| row.content = "alpha".to_string()).await;
+    let above = reply_as(
+        "admin",
+        serde_json::json!({ "namespace": "probe", "threshold": 0.50000001 }),
+        &store,
+    )
+    .await;
+    assert!(
+        pairs_of(&above).is_empty(),
+        "0.5 is below 0.50000001: {above}"
+    );
 }
 
 async fn ladybug(dir: &std::path::Path) -> Arc<dyn VectorStore> {
@@ -461,35 +514,29 @@ async fn the_real_store_pairs_only_published_generation_rows() {
     assert_eq!(pairs_as("admin", &store).await, vec![expected]);
 }
 
-/// With a trained model, the shown pair's relation distance is the forward
-/// one (a + r - b for a < b) whatever order the rows were stored in, and an
-/// entity the model does not know shows a null distance, as before.
-#[tokio::test]
-async fn a_trained_model_scores_each_pair_in_the_order_shown() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let store = ladybug(dir.path()).await;
+/// Saves a 4-dimensional model for scope "probe" beside the store's database,
+/// where the handler looks first, and checks that it loads.
+fn save_model(store: &Arc<dyn VectorStore>, ids: &[&str], entity_embeddings: Vec<f32>) {
     let db_path = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::LadybugStore>()
         .expect("ladybug store")
         .local_path()
         .to_path_buf();
-
-    // a = 0, b = e1, RelatesTo = e1: forward |a + r - b| = 0, reverse 2.
     let dim = 4usize;
     let mut relation_embeddings = vec![0.0f32; 5 * dim];
     relation_embeddings[crate::kge::EdgeType::RelatesTo as usize * dim] = 1.0;
     let model = crate::kge::KgeModel {
-        entity_embeddings: vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        entity_embeddings,
         relation_embeddings,
-        entity_ids: vec!["a".into(), "b".into()],
-        entity_index: vec![0, 1],
+        entity_ids: ids.iter().map(|id| id.to_string()).collect(),
+        entity_index: (0..ids.len()).collect(),
         relation_types: (0..5).map(|i| format!("R{i}")).collect(),
         relation_index: (0..5).collect(),
         dim: dim as u32,
         version: "1.0".into(),
         trained_at: "2026-01-01T00:00:00Z".into(),
         triple_count: 1,
-        entity_count: 2,
+        entity_count: ids.len() as u32,
         scope: "probe".into(),
         epochs: 1,
         seed: 42,
@@ -504,6 +551,44 @@ async fn a_trained_model_scores_each_pair_in_the_order_shown() {
     assert!(
         crate::kge::load_for_scope(&db_path, "probe").is_some(),
         "the test artifact loads"
+    );
+}
+
+/// With a model loaded, a pair exactly at the threshold is still admitted
+/// (by its text similarity), as it is without one.
+#[tokio::test]
+async fn the_threshold_is_inclusive_with_a_model() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = ladybug(dir.path()).await;
+    save_model(&store, &["elsewhere"], vec![0.0, 0.0, 0.0, 0.0]);
+    seed(&store, "nine", |row| row.content = NINE.to_string()).await;
+    seed(&store, "ten", |row| row.content = TEN.to_string()).await;
+    let reply = reply_as(
+        "admin",
+        serde_json::json!({ "namespace": "probe", "threshold": 0.9 }),
+        &store,
+    )
+    .await;
+    assert_eq!(pairs_of(&reply), vec![pair("nine", "ten")], "{reply}");
+    assert!(
+        reply["candidates"][0].get("duplicate_score").is_some(),
+        "the model was used: {reply}"
+    );
+}
+
+/// With a trained model, the shown pair's relation distance is the forward
+/// one (a + r - b for a < b) whatever order the rows were stored in, and an
+/// entity the model does not know shows a null distance, as before.
+#[tokio::test]
+async fn a_trained_model_scores_each_pair_in_the_order_shown() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = ladybug(dir.path()).await;
+
+    // a = 0, b = e1, RelatesTo = e1: forward |a + r - b| = 0, reverse 2.
+    save_model(
+        &store,
+        &["a", "b"],
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
     );
 
     for id in ["unknown", "b", "a"] {

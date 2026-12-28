@@ -596,7 +596,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_find_duplicate_candidates",
-                        "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs of live rows the caller may read; structural, task, ingested, registry and failed-attempt rows are not paired.",
+                        "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs of live rows the caller may read; structural, task, procedure, code, doc_section, guard audit, ingested, registry and failed-attempt rows are not paired.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -14252,30 +14252,40 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
     // and the directional relation distance is computed in the order shown.
     eligible.sort_by(|a, b| a.id.cmp(&b.id));
 
-    // Group memories by memory_type so we only compare pairs of the same type
-    let mut by_type: std::collections::BTreeMap<&str, Vec<&SearchResult>> =
+    // Each row is tokenized once, not once per pair. Rows are grouped by
+    // memory_type so only pairs of the same type are compared.
+    let tokens: Vec<std::collections::HashSet<String>> = eligible
+        .iter()
+        .map(|sr| token_set_tokens(&sr.payload.content))
+        .collect();
+    let mut by_type: std::collections::BTreeMap<&str, Vec<usize>> =
         std::collections::BTreeMap::new();
-    for sr in &eligible {
+    for (index, sr) in eligible.iter().enumerate() {
         by_type
             .entry(sr.payload.memory_type.as_str())
             .or_default()
-            .push(sr);
+            .push(index);
     }
 
     let mut top = TopCandidates::new(limit);
 
     for group in by_type.values() {
-        for (i, &a) in group.iter().enumerate() {
-            for &b in &group[i + 1..] {
-                let sim =
-                    compute_token_jaccard(&a.payload.content, &b.payload.content).clamp(0.0, 1.0);
+        for (i, &ia) in group.iter().enumerate() {
+            for &ib in &group[i + 1..] {
+                let (a, b) = (&eligible[ia], &eligible[ib]);
+                // Admission compares in f64 on both paths, so a pair exactly
+                // at the threshold (9 of 10 tokens at 0.9) is admitted with or
+                // without a model, and nothing below it is. The reply keeps
+                // its f32 fields.
+                let sim64 = token_set_jaccard(&tokens[ia], &tokens[ib]).clamp(0.0, 1.0);
+                let sim = sim64 as f32;
                 if let Some(ref model) = kge_model {
                     let raw_struct_dist = model.structural_distance(&a.id, &b.id);
                     let norm_struct_dist = model.normalized_structural_distance(&a.id, &b.id);
                     let rel_dist =
                         model.relation_distance(&a.id, crate::kge::EdgeType::RelatesTo, &b.id);
                     let combined_score = model.duplicate_score(sim, &a.id, &b.id) as f64;
-                    if (f64::from(sim)).max(combined_score) >= threshold {
+                    if sim64.max(combined_score) >= threshold {
                         top.push(serde_json::json!({
                             "memory_a": a.id,
                             "memory_b": b.id,
@@ -14293,7 +14303,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
                     // would cap the score at 0.5 and make thresholds >= 0.5
                     // unreachable.
                     let combined_score = sim;
-                    if combined_score >= threshold as f32 {
+                    if sim64 >= threshold {
                         top.push(serde_json::json!({
                             "memory_a": a.id,
                             "memory_b": b.id,
@@ -14384,20 +14394,25 @@ impl TopCandidates {
         if at >= self.limit {
             return;
         }
+        // Evict the worst first, so the list never holds more than `limit`.
+        if self.kept.len() == self.limit {
+            self.kept.pop();
+        }
         self.kept.insert(at, candidate);
-        self.kept.truncate(self.limit);
     }
 }
 
-fn compute_token_jaccard(content_a: &str, content_b: &str) -> f32 {
-    let set_a = token_set_tokens(content_a);
-    let set_b = token_set_tokens(content_b);
-    let intersection = set_a.intersection(&set_b).count() as f32;
-    let union = set_a.union(&set_b).count() as f32;
-    if union == 0.0 {
+/// Token Jaccard of two token sets, in f64 so a ratio such as 9/10 compares
+/// equal to the threshold the caller typed.
+fn token_set_jaccard(
+    set_a: &std::collections::HashSet<String>,
+    set_b: &std::collections::HashSet<String>,
+) -> f64 {
+    let union = set_a.union(set_b).count();
+    if union == 0 {
         0.0
     } else {
-        intersection / union
+        set_a.intersection(set_b).count() as f64 / union as f64
     }
 }
 
