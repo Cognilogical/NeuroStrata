@@ -599,6 +599,10 @@ pub struct EventOutbox {
     /// threads on this handle would both get it, and the first unlock would
     /// drop it for both.
     op_lock: Mutex<()>,
+    /// How many times a thread found the gate held, so a test can see a
+    /// second thread waiting at it instead of guessing with a sleep.
+    #[cfg(test)]
+    gate_waits: std::sync::atomic::AtomicUsize,
 }
 
 /// The file operations the append write step needs, behind a trait so a test
@@ -856,6 +860,8 @@ impl EventOutbox {
             }),
             instance_lock,
             op_lock: Mutex::new(()),
+            #[cfg(test)]
+            gate_waits: std::sync::atomic::AtomicUsize::new(0),
         };
         let skipped = outbox.corrupt_entries_skipped();
         if skipped > 0 {
@@ -918,6 +924,9 @@ impl EventOutbox {
                 // nothing to distrust.
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
+                    #[cfg(test)]
+                    self.gate_waits
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if std::time::Instant::now() >= deadline {
                         return Err(EventOutboxError::Io(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
@@ -1341,6 +1350,10 @@ impl EventOutbox {
     /// by their own class. Returns whether it compacted. A file whose entries
     /// are all still pending is left alone -- rewriting it would change
     /// nothing, which is exactly the churn a runtime trigger must not cause.
+    ///
+    /// It takes only `inner`, not [`INSTANCE_LOCK_FILE_NAME`]: the caller
+    /// must hold the instance lock, as open and acknowledgment do, or another
+    /// handle's append can be lost when the rewritten file replaces the old.
     pub fn compact_if_needed(&self) -> Result<bool, EventOutboxError> {
         let mut inner = self.lock()?;
         let total = inner.entries.len();
@@ -1893,6 +1906,11 @@ mod tests {
             outbox.with_instance_lock(|| -> Result<(), EventOutboxError> { panic!("boom") })
         }));
         assert!(panicked.is_err(), "the simulated work must panic");
+        // The panic poisoned the gate; the next operation on this handle
+        // still gets in.
+        outbox
+            .with_instance_lock(|| Ok(()))
+            .expect("a poisoned gate is taken anyway");
 
         let second = std::fs::OpenOptions::new()
             .read(true)
@@ -1941,10 +1959,17 @@ mod tests {
                 })
             })
         };
-        // The second thread is about to ask for the lock; give it time to
-        // reach the gate before the first thread leaves.
+        // Release the first thread only once the second has found the gate
+        // held, so the test cannot pass by the second simply starting late.
         second_started.recv().expect("the second thread starts");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let waiting_since = std::time::Instant::now();
+        while outbox.gate_waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                waiting_since.elapsed() < std::time::Duration::from_secs(10),
+                "the second thread never reached the gate"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(
             second_entered.try_recv().is_err(),
             "the second thread must wait while the first holds the lock"
@@ -2048,8 +2073,10 @@ mod tests {
         let waiter = {
             let outbox = outbox.clone();
             std::thread::spawn(move || {
-                let started = std::time::Instant::now();
                 waiter_starts.send(()).expect("report the attempt");
+                // Timed from the call itself, which is where the deadline
+                // starts, so scheduling delay before it is not counted.
+                let started = std::time::Instant::now();
                 let outcome = outbox.with_instance_lock_within(limit, || Ok(()));
                 waited
                     .send((outcome, started.elapsed()))
