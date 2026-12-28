@@ -156,3 +156,151 @@ async fn a_session_holding_a_replacement_keeps_its_session_file_evidence() {
         new.metadata["task"]
     );
 }
+
+/// Replace `old` with `new` as a supersede leaves the rows: the replacement
+/// carries the row and its claim on, and the old row is retired naming it.
+async fn replace_in_store(store: &Arc<dyn VectorStore>, old: &str, new: &str) {
+    let (vector, mut row) = store.get("MyProj", old).await.unwrap().unwrap();
+    store
+        .upsert("MyProj", new, vector.clone(), row.clone())
+        .await
+        .unwrap();
+    row.metadata["superseded_by"] = json!(new);
+    row.metadata["valid_to"] = json!(chrono::Utc::now().timestamp() - 1);
+    store.upsert("MyProj", old, vector, row).await.unwrap();
+}
+
+/// `ses_a` claims a task in `root`, the task is replaced along `chain`, and
+/// `ses_b` claims another task there, which refreshes the session file.
+async fn replaced_then_other_claim(
+    store: &Arc<dyn VectorStore>,
+    root: &std::path::Path,
+    chain: &[&str],
+) -> String {
+    let folder = root.to_string_lossy().to_string();
+    let old = create_task(store, "MyProj", "old", 2).await;
+    for (id, session) in [(old.clone(), "ses_a"), (String::new(), "ses_b")] {
+        let id = if id.is_empty() {
+            let mut prev = old.clone();
+            for next in chain {
+                replace_in_store(store, &prev, next).await;
+                prev = next.to_string();
+            }
+            create_task(store, "MyProj", "other", 2).await
+        } else {
+            id
+        };
+        let claimed = handle_task_claim(
+            json!({
+                "namespace": "MyProj", "id": id, "assignee": session,
+                "session_id": session, "worktree": folder
+            }),
+            store.clone(),
+        )
+        .await;
+        assert!(!claimed.contains("ERROR"), "{claimed}");
+    }
+    old
+}
+
+/// The refresh writes the replacement's id into the entry of the session
+/// that holds it, so completing the replacement clears that entry.
+#[tokio::test]
+async fn a_session_file_entry_names_the_replacement_and_clears_with_it() {
+    let store = store_with_namespace("MyProj").await;
+    let root = git_checkout();
+    replaced_then_other_claim(&store, root.path(), &["task-new"]).await;
+    let file = stored_session(root.path());
+    let entry = &file["sessions"]["ses_a"];
+    assert_eq!(entry["task_id"], json!("task-new"), "{file}");
+    assert_eq!(entry["task_ids"], json!(["task-new"]), "{file}");
+
+    let done = handle_task_complete(
+        json!({
+            "namespace": "MyProj", "id": "task-new", "session_id": "ses_a",
+            "memory": { "content": "the replacement is finished" }
+        }),
+        emb(),
+        store.clone(),
+        None,
+        quiet_bus(),
+    )
+    .await;
+    assert!(done.is_ok(), "{done:?}");
+    clear_finished_task_from_session_file(
+        &store,
+        "MyProj",
+        "task-new",
+        &[root.path().to_path_buf()],
+    )
+    .await;
+    let file = stored_session(root.path());
+    assert!(file["sessions"]["ses_a"].is_null(), "{file}");
+}
+
+/// A chain of replacements is followed to its live end: the session's
+/// evidence survives another session's refresh, and its anonymous end
+/// ends the claim on the last replacement.
+#[tokio::test]
+async fn a_long_replacement_chain_keeps_the_session_file_evidence() {
+    let store = store_with_namespace("MyProj").await;
+    let root = git_checkout();
+    let chain = ["task-r1", "task-r2", "task-r3", "task-r4", "task-r5"];
+    replaced_then_other_claim(&store, root.path(), &chain).await;
+    let file = stored_session(root.path());
+    assert_eq!(
+        file["sessions"]["ses_a"]["task_id"],
+        json!("task-r5"),
+        "{file}"
+    );
+
+    let end = json!({
+        "namespace": "MyProj", "session_id": "ses_a",
+        "folder": root.path().to_string_lossy(), "kind": "end"
+    });
+    let reply = crate::task::session_events::handle_session_event_at(
+        crate::task::session_events::SessionEvent::from_json(&end),
+        store.clone(),
+        "anonymous",
+        chrono::Utc::now().timestamp(),
+    )
+    .await;
+    assert_eq!(reply["skipped"], json!(null), "{reply}");
+    let (_, last) = store.get("MyProj", "task-r5").await.unwrap().unwrap();
+    assert!(
+        claim::read_claim(&last.metadata["task"]).is_some_and(|c| c.ended.is_some()),
+        "{reply} {}",
+        last.metadata["task"]
+    );
+}
+
+/// A supersede that lands between a claim's save and its refresh: the
+/// refresh writes the replacement's id beside the replacement's block.
+#[tokio::test]
+async fn a_claim_refresh_after_a_supersede_names_the_replacement() {
+    let store = store_with_namespace("MyProj").await;
+    let root = git_checkout();
+    let old = create_task(&store, "MyProj", "old", 2).await;
+    handle_task_claim(
+        json!({
+            "namespace": "MyProj", "id": old, "assignee": "ses_a",
+            "session_id": "ses_a", "worktree": root.path().to_string_lossy()
+        }),
+        store.clone(),
+    )
+    .await;
+    let (_, claimed) = store.get("MyProj", &old).await.unwrap().unwrap();
+    replace_in_store(&store, &old, "task-new").await;
+
+    refresh_active_session_file(
+        &store,
+        root.path(),
+        "MyProj",
+        &[],
+        Some((&old, &claimed)),
+        None,
+    )
+    .await;
+    let file = stored_session(root.path());
+    assert_eq!(file["task_id"], json!("task-new"), "{file}");
+}

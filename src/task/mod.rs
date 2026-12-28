@@ -3863,6 +3863,27 @@ fn persist_session_file_classified(
         next.entry("status").or_insert_with(|| json!("in_progress"));
         claims.insert(session.clone(), Value::Object(next));
     }
+    // A replaced task takes no new claim, so an entry still naming it names
+    // the replacement now, whatever was written since the scan.
+    for (session, old, new) in &scan.moved {
+        let mut task_ids = claims
+            .get(session)
+            .map(session_entry_task_ids)
+            .unwrap_or_default();
+        let Some(Value::Object(entry)) = claims.get_mut(session) else {
+            continue;
+        };
+        if !task_ids.iter().any(|id| id == old) {
+            continue;
+        }
+        for id in task_ids.iter_mut().filter(|id| *id == old) {
+            id.clone_from(new);
+        }
+        let mut unique = std::collections::HashSet::new();
+        task_ids.retain(|id| unique.insert(id.clone()));
+        entry.insert("task_id".to_string(), json!(task_ids[0].clone()));
+        entry.insert("task_ids".to_string(), json!(task_ids));
+    }
     if let Some((tid, payload)) = active_task {
         let task_obj = payload.metadata.get("task");
         let holder = claim::holder_of(task_obj);
@@ -5394,8 +5415,9 @@ async fn in_progress_task(
 ) -> Result<Option<Task>, ()> {
     let now = chrono::Utc::now().timestamp();
     let mut id = id.to_string();
-    // A short chain is followed; a longer one (or a loop) shows nothing.
-    for _ in 0..4 {
+    // The chain is followed to its live end; a loop shows nothing.
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(id.clone()) {
         let payload = match store.get(namespace, &id).await {
             Ok(Some((_, payload))) => payload,
             Ok(None) => return Ok(None),
@@ -5617,8 +5639,10 @@ fn splice_filtered_injection(
 
 /// What the post-filter revalidation of a refresh found.
 enum RefreshWrite {
-    /// Persist this payload: the filtered block, spliced onto the latest row.
-    Payload(MemoryPayload),
+    /// Persist this payload under this id: the filtered block, spliced onto
+    /// the latest row, which a replaced task's follow may have moved to its
+    /// replacement.
+    Payload(String, MemoryPayload),
     /// The row is no longer the live claim: write a snapshot with no task.
     Clear,
     /// The store could not be read: leave the file as it is.
@@ -5657,7 +5681,7 @@ async fn revalidated_refresh_write(
                 if let Some(payload) =
                     splice_filtered_injection(&latest.payload, &filtered, base_injection.as_deref())
                 {
-                    return RefreshWrite::Payload(payload);
+                    return RefreshWrite::Payload(latest.id, payload);
                 }
                 if attempt == 0 {
                     observed = latest;
@@ -6068,7 +6092,7 @@ async fn refresh_session_file_with_proof(
             RefreshWrite::Leave,
         )
         .await;
-        if let RefreshWrite::Payload(payload) = write {
+        if let RefreshWrite::Payload(read_id, payload) = write {
             // The revalidated holder is live by definition; include it even if
             // the pre-lock scan missed it or read a transient error.
             if let Some(holder) = claim::holder_of(payload.metadata.get("task")) {
@@ -6080,7 +6104,7 @@ async fn refresh_session_file_with_proof(
                 project_root,
                 namespace,
                 &golden_rules,
-                Some((claimed_id.to_string(), payload)),
+                Some((read_id, payload)),
                 scan.clone(),
                 stale_observed_at,
             )
@@ -6141,34 +6165,23 @@ async fn refresh_session_file_with_proof(
     }
     // Re-read after filtering: a completion that landed in between must clear
     // the task fields rather than leave the finished task announced.
-    let (write, active_id) = match active {
+    let write = match active {
         Some((task, ownership)) => {
-            let id = task.id.clone();
             let still_owned = |candidate: &Task| match &ownership {
                 SnapshotOwnership::File(session) => {
                     file_names_current_claim(session.as_deref(), candidate)
                 }
                 SnapshotOwnership::Worktree => claimed_here(candidate),
             };
-            (
-                revalidated_refresh_write(
-                    store,
-                    namespace,
-                    &task.id,
-                    still_owned,
-                    RefreshWrite::Clear,
-                )
-                .await,
-                Some(id),
-            )
+            revalidated_refresh_write(store, namespace, &task.id, still_owned, RefreshWrite::Clear)
+                .await
         }
-        None => (RefreshWrite::Clear, None),
+        None => RefreshWrite::Clear,
     };
-    let fresh = match (write, active_id) {
-        (RefreshWrite::Payload(payload), Some(id)) => Some((id, payload)),
-        (RefreshWrite::Payload(_), None) => None,
-        (RefreshWrite::Clear, _) => None,
-        (RefreshWrite::Leave, _) => return,
+    let fresh = match write {
+        RefreshWrite::Payload(id, payload) => Some((id, payload)),
+        RefreshWrite::Clear => None,
+        RefreshWrite::Leave => return,
     };
     // The task selected as the file's active top-level is live by construction
     // (revalidated above). Its holder must be attestable even if the pre-lock
@@ -6262,6 +6275,9 @@ struct SessionClaimScan {
     /// Each scanned session's entry as a proof when the scan read it (see
     /// [`proof_state`], [`became_proof`]).
     proof_at_scan: std::collections::HashMap<String, Option<String>>,
+    /// `(session, task, replacement)`: a verified-live entry whose task was
+    /// replaced; the write names the replacement in its place.
+    moved: Vec<(String, String, String)>,
 }
 
 /// A session the caller verified as a live holder of a claim in another
@@ -6285,13 +6301,7 @@ async fn scan_session_claims(
 ) -> SessionClaimScan {
     let Some(mut active) = read_session_object(&session_events::active_session_path(project_root))
     else {
-        return SessionClaimScan {
-            stale: Vec::new(),
-            verified_live: std::collections::HashSet::new(),
-            unverified: std::collections::HashSet::new(),
-            proof: None,
-            proof_at_scan: std::collections::HashMap::new(),
-        };
+        return SessionClaimScan::default();
     };
     let claims = take_session_claims(&mut active);
     let canonical_root = session_attestation_canonical_root(project_root);
@@ -6387,20 +6397,29 @@ async fn classify_session_claims(
     let mut stale = Vec::new();
     let mut verified_live = std::collections::HashSet::new();
     let mut unverified = std::collections::HashSet::new();
+    let mut moved = Vec::new();
     // Read once per scan, and only when an entry needs it.
     let mut holders: Option<Result<std::collections::HashSet<String>, String>> = None;
     for (session, task_id, signed) in entries {
         #[cfg(test)]
         run_stale_read_hook("scan");
         let held = if task_id.is_empty() {
-            Ok(false)
+            Ok(None)
         } else {
             in_progress_task(store, namespace, &task_id)
                 .await
                 .map(|row| {
-                    row.is_some_and(|task| file_names_current_claim(Some(session.as_str()), &task))
+                    row.filter(|task| file_names_current_claim(Some(session.as_str()), task))
+                        .map(|task| task.id)
                 })
         };
+        let held = held.map(|read| match read {
+            Some(read) if read != task_id => {
+                moved.push((session.clone(), task_id.clone(), read));
+                true
+            }
+            read => read.is_some(),
+        });
         match held {
             Ok(true) => {
                 verified_live.insert(session);
@@ -6441,6 +6460,7 @@ async fn classify_session_claims(
         unverified,
         proof: None,
         proof_at_scan: std::collections::HashMap::new(),
+        moved,
     }
 }
 
@@ -35582,6 +35602,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                moved: Vec::new(),
             },
             None,
             &session_home_dirs(),
@@ -35618,6 +35639,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                moved: Vec::new(),
             },
             None,
             &session_home_dirs(),
@@ -35675,6 +35697,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                moved: Vec::new(),
             },
             None,
             &session_home_dirs(),
@@ -35731,6 +35754,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                moved: Vec::new(),
             },
             Some(observed_at),
             // not verified live (scan said stale)
@@ -35812,6 +35836,7 @@ mod tests {
                     unverified: std::collections::HashSet::new(),
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
+                    moved: Vec::new(),
                 },
                 Some(observed_at),
                 &session_home_dirs(),
@@ -35891,6 +35916,7 @@ mod tests {
                 unverified: unverified.clone(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                moved: Vec::new(),
             },
             None,
             &session_home_dirs(),
@@ -36085,6 +36111,7 @@ mod tests {
                 unverified,
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                moved: Vec::new(),
             },
             None,
             &session_home_dirs(),
@@ -36130,6 +36157,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                moved: Vec::new(),
             },
             None,
             &session_home_dirs(),
@@ -36191,6 +36219,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                moved: Vec::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36272,6 +36301,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                moved: Vec::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36305,6 +36335,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                moved: Vec::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36425,6 +36456,7 @@ mod tests {
                     unverified: std::collections::HashSet::new(),
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
+                    moved: Vec::new(),
                 },
                 None,
                 &session_home_dirs(),
@@ -36498,6 +36530,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                moved: Vec::new(),
             },
             None,
             &session_home_dirs(),
