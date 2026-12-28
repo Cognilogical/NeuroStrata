@@ -261,11 +261,13 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
     std::fs::read_to_string(root.join(rel_path)).unwrap_or_default()
 }
 
-/// A test file: under a `tests/` directory, or named `*_test.rs` / `tests.rs`.
+/// An integration test file: under the repository's top-level `tests/`
+/// directory, which is never built into the binary. A `tests.rs` or
+/// `tests/` under `src/` is not enough: it is test code only if its `mod`
+/// declaration is `#[cfg(test)]`.
 fn is_test_path(rel_path: &str) -> bool {
-    let parts: Vec<&str> = rel_path.split(['/', '\\']).collect();
-    let (name, dirs) = parts.split_last().expect("split yields one part");
-    dirs.contains(&"tests") || name.ends_with("_test.rs") || *name == "tests.rs"
+    let mut parts = rel_path.split(['/', '\\']);
+    parts.next() == Some("tests") && parts.next().is_some()
 }
 
 /// `text` with comments and string/char literals blanked to spaces (newlines
@@ -370,8 +372,10 @@ fn mask_rust_literals(text: &str) -> Option<Vec<char>> {
 /// generics or expressions to misread. The attribute, the `mod` line and the
 /// closing line are never inside a range. A module counts only when its `{`
 /// ends its line and its `}` stands alone on its line, so every line outside
-/// the ranges keeps its meaning, and only outside macro brackets, since a
-/// macro may drop the attribute. `None` when brackets do not match.
+/// the ranges keeps its meaning. It counts only at the top level of the file
+/// with no attribute before `#[cfg(test)]`: inside a macro definition or
+/// call, or under an attribute macro, the attribute may not apply. `None`
+/// when any bracket in the file is unmatched.
 fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
     const ATTR: &str = "#[cfg(test)]";
     let masked = mask_rust_literals(text)?;
@@ -405,22 +409,26 @@ fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
             }
         }
     };
-    // Whether each position sits inside the brackets of a macro call
-    // (`name! ( ... )`, `[...]` or `{...}`).
-    let mut in_macro = vec![false; len];
-    let mut stack: Vec<bool> = Vec::new();
+    // Bracket depth at each position; every bracket must close with its own
+    // kind, or the file is not classified.
+    let mut depth_at = vec![0usize; len];
+    let mut stack: Vec<char> = Vec::new();
     for k in 0..len {
-        in_macro[k] = stack.iter().any(|&m| m);
+        depth_at[k] = stack.len();
         match masked[k] {
-            '(' | '[' | '{' => {
-                let before = masked[..k].iter().rev().find(|ch| !ch.is_whitespace());
-                stack.push(before == Some(&'!'));
-            }
-            ')' | ']' | '}' => {
-                stack.pop();
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            '{' => stack.push('}'),
+            close @ (')' | ']' | '}') => {
+                if stack.pop() != Some(close) {
+                    return None;
+                }
             }
             _ => {}
         }
+    }
+    if !stack.is_empty() {
+        return None;
     }
     // Only whitespace between `from` and the end of its line (or `to` and
     // the start of its line, walking back).
@@ -441,7 +449,8 @@ fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
     let mut ranges = Vec::new();
     let mut i = 0;
     while i + attr.len() <= len {
-        if masked[i..i + attr.len()] != attr[..] || in_macro[i] {
+        let after_attribute = masked[..i].iter().rev().find(|ch| !ch.is_whitespace()) == Some(&']');
+        if masked[i..i + attr.len()] != attr[..] || depth_at[i] > 0 || after_attribute {
             i += 1;
             continue;
         }
@@ -1378,11 +1387,11 @@ mod tests {
     #[test]
     fn test_file_paths_are_recognized() {
         assert!(is_test_path("tests/doc_gate.rs"));
-        assert!(is_test_path("src/foo/tests/mod.rs"));
-        assert!(is_test_path("src/foo_test.rs"));
-        assert!(is_test_path("src/foo/tests.rs"));
+        assert!(is_test_path("tests/fts/lexical_test.rs"));
+        assert!(!is_test_path("src/foo/tests/mod.rs"));
+        assert!(!is_test_path("src/foo_test.rs"));
+        assert!(!is_test_path("src/foo/tests.rs"));
         assert!(!is_test_path("src/server.rs"));
-        assert!(!is_test_path("src/tests_helper.rs"));
         assert!(!is_test_path("tests"));
     }
 
@@ -1423,9 +1432,20 @@ mod tests {
         // count, so a line outside the ranges cannot change meaning.
         let shared = "#[cfg(test)]\nmod tests {\n    fn t() {}\n} pub fn live() {}\n";
         assert_eq!(cfg_test_line_ranges(shared), Some(vec![]));
-        // Inside a macro call the attribute may be stripped.
+        // Inside a macro call or definition, or under another attribute
+        // (which may be a macro), the attribute may not apply.
         let in_macro = "strip! {\n#[cfg(test)]\nmod t {\n    pub fn live() {}\n}\n}\n";
         assert_eq!(cfg_test_line_ranges(in_macro), Some(vec![]));
+        let in_rules = "macro_rules! m {\n    (#[cfg(test)]\nmod t {\n    old\n}\n) => { 1 };\n}\n";
+        assert_eq!(cfg_test_line_ranges(in_rules), Some(vec![]));
+        let attributed = "#[strip_cfg]\n#[cfg(test)]\nmod t {\n    pub fn live() {}\n}\n";
+        assert_eq!(cfg_test_line_ranges(attributed), Some(vec![]));
+        // A real source file parses and its test module is found.
+        let ranges = cfg_test_line_ranges(include_str!("doc_gate.rs")).expect("doc_gate.rs parses");
+        assert_eq!(ranges.len(), 1, "one top-level test module: {ranges:?}");
+        // A mismatched bracket anywhere leaves the file unclassified.
+        let broken = "#[cfg(test)]\nmod t {\n    run(];\n}\n";
+        assert_eq!(cfg_test_line_ranges(broken), None);
     }
 
     #[test]
@@ -1465,6 +1485,26 @@ mod tests {
 
         let report = evaluate_doc_gate(root, None);
         assert!(report.changed_paths.iter().any(|p| p == "src/server.rs"));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn an_uncommitted_rename_of_a_watched_file_still_needs_a_doc_update() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture_with_test_module(root);
+        run_git(root, &["mv", "src/server.rs", "src/service.rs"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(report.changed_paths.iter().any(|p| p == "src/server.rs"));
+        assert!(report.changed_paths.iter().any(|p| p == "src/service.rs"));
         assert!(
             report
                 .violations

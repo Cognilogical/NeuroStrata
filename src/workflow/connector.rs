@@ -76,20 +76,10 @@ pub(crate) fn committed_diff_range(root: &Path) -> Option<String> {
     upstream.then(|| "@{u}..HEAD".to_string())
 }
 
+/// A path from NUL-delimited Git output (`-z`): never quoted, and with
+/// renames off never `old -> new`, so it is taken as is.
 fn normalize_path(p: &str) -> String {
-    let p = p.trim();
-    let p = if p.starts_with('"') && p.ends_with('"') && p.len() >= 2 {
-        &p[1..p.len() - 1]
-    } else {
-        p
-    };
-    let p = p
-        .split(" -> ")
-        .map(|s| s.to_string())
-        .next()
-        .unwrap_or_default();
-    let p = p.trim().replace('\\', "/");
-    p.trim_start_matches('/').to_string()
+    p.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
 /// Default Git-backed connector preserving the pre-existing hardwired behavior.
@@ -159,9 +149,10 @@ impl WorkflowConnector for GitWorkflowConnector {
         if let Some(range) = committed_diff_range(root) {
             // --no-renames: a rename reports both its old and new path, so a
             // watched file renamed away still counts as changed.
-            if let Some(out) = run_git(root, &["diff", "--name-only", "--no-renames", &range]) {
+            if let Some(out) = run_git(root, &["diff", "--name-only", "--no-renames", "-z", &range])
+            {
                 if out.status.success() {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    for line in String::from_utf8_lossy(&out.stdout).split('\0') {
                         let norm = normalize_path(line);
                         if !norm.is_empty() {
                             paths.insert(norm);
@@ -170,9 +161,9 @@ impl WorkflowConnector for GitWorkflowConnector {
                 }
             }
         }
-        if let Some(out) = run_git(root, &["status", "--porcelain", "--no-renames"]) {
+        if let Some(out) = run_git(root, &["status", "--porcelain", "--no-renames", "-z"]) {
             if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                for line in String::from_utf8_lossy(&out.stdout).split('\0') {
                     if line.len() < 4 {
                         continue;
                     }
