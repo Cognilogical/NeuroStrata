@@ -363,62 +363,109 @@ fn mask_rust_literals(text: &str) -> Option<Vec<char>> {
     Some(out)
 }
 
-/// 1-based inclusive line ranges inside `#[cfg(test)]` items: from the line
-/// after the attribute to the item's closing `}` (or `;`). The attribute
-/// line itself is never inside a range. `None` when braces do not match.
+/// 1-based inclusive line ranges strictly inside the body of a
+/// `#[cfg(test)]` module, function, impl, trait, struct, enum or union: the
+/// lines after the one holding its `{` and before the one holding the
+/// matching `}`. The attribute and the item's header and closing lines are
+/// never inside a range, so a change there (adding the attribute, or moving
+/// it onto another item) still counts. An attribute on anything else (a
+/// field, variant, match arm or statement) marks no lines, so the code after
+/// it is never taken for test code. `None` when brackets do not match.
 fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
     const ATTR: &str = "#[cfg(test)]";
+    const ITEMS: [&str; 7] = ["mod", "fn", "impl", "trait", "struct", "enum", "union"];
+    const QUALIFIERS: [&str; 6] = ["pub", "unsafe", "async", "const", "extern", "default"];
     let masked = mask_rust_literals(text)?;
+    let len = masked.len();
     let line_of = |idx: usize| 1 + masked[..idx].iter().filter(|&&ch| ch == '\n').count();
+    let skip_ws = |mut j: usize| {
+        while j < len && masked[j].is_whitespace() {
+            j += 1;
+        }
+        j
+    };
+    let word_at = |j: usize| -> String {
+        masked[j.min(len)..]
+            .iter()
+            .take_while(|ch| ch.is_alphanumeric() || **ch == '_')
+            .collect()
+    };
+    // Index just past the bracket that closes the one at `j`.
+    let past_group = |mut j: usize, open: char, close: char| -> Option<usize> {
+        let mut depth = 0usize;
+        loop {
+            match masked.get(j) {
+                Some(&ch) if ch == open => depth += 1,
+                Some(&ch) if ch == close => depth -= 1,
+                Some(_) => {}
+                None => return None,
+            }
+            j += 1;
+            if depth == 0 {
+                return Some(j);
+            }
+        }
+    };
     let attr: Vec<char> = ATTR.chars().collect();
     let mut ranges = Vec::new();
     let mut i = 0;
-    while i + attr.len() <= masked.len() {
+    while i + attr.len() <= len {
         if masked[i..i + attr.len()] != attr[..] {
             i += 1;
             continue;
         }
-        let attr_line = line_of(i);
-        let mut j = i + attr.len();
-        while j < masked.len() && masked[j] != '{' && masked[j] != ';' {
+        let mut j = skip_ws(i + attr.len());
+        while masked.get(j) == Some(&'#') && masked.get(j + 1) == Some(&'[') {
+            j = skip_ws(past_group(j + 1, '[', ']')?);
+        }
+        let mut word = word_at(j);
+        while QUALIFIERS.contains(&word.as_str()) {
+            j = skip_ws(j + word.len());
+            if word == "pub" && masked.get(j) == Some(&'(') {
+                j = skip_ws(past_group(j, '(', ')')?);
+            }
+            word = word_at(j);
+        }
+        if !ITEMS.contains(&word.as_str()) {
+            i += attr.len();
+            continue;
+        }
+        // The header runs to the body's `{`; a `;` outside () and [] first
+        // means the item has no body here.
+        let mut depth = 0isize;
+        while j < len {
+            match masked[j] {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                '{' | ';' if depth == 0 => break,
+                _ => {}
+            }
             j += 1;
         }
-        if j >= masked.len() {
+        if j >= len {
             return None;
         }
-        if masked[j] == '{' {
-            let mut depth = 0usize;
-            loop {
-                match masked.get(j) {
-                    Some('{') => depth += 1,
-                    Some('}') => depth -= 1,
-                    Some(_) => {}
-                    None => return None,
-                }
-                if depth == 0 {
-                    break;
-                }
-                j += 1;
-            }
+        if masked[j] == ';' {
+            i = j + 1;
+            continue;
         }
-        let mut end_line = line_of(j);
-        // Code after the closing token on its line is not the test item's.
-        let rest_of_line = masked[j + 1..].iter().take_while(|&&ch| ch != '\n');
-        if rest_of_line.clone().any(|ch| !ch.is_whitespace()) {
-            end_line -= 1;
+        let open_line = line_of(j);
+        let end = past_group(j, '{', '}')?;
+        let close_line = line_of(end - 1);
+        if close_line > open_line + 1 {
+            ranges.push((open_line + 1, close_line - 1));
         }
-        if end_line > attr_line {
-            ranges.push((attr_line + 1, end_line));
-        }
-        i = j + 1;
+        i = end;
     }
     Some(ranges)
 }
 
-/// Whether every change to `rel_path` in the branch's range (its base
-/// against the working tree) is test-only, so it does not count as a touch
-/// of the public surface (task neurostrata-yayj). Anything that cannot be
-/// classified for sure counts as a real change.
+/// Whether every change to `rel_path` on the branch is test-only, so it
+/// does not count as a touch of the public surface (task neurostrata-yayj).
+/// The committed change (base against HEAD) and any uncommitted edit on top
+/// (HEAD against the working tree) are judged apart, so neither can hide the
+/// other. Anything that cannot be classified for sure counts as a real
+/// change.
 fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
     if is_test_path(rel_path) {
         return true;
@@ -441,20 +488,69 @@ fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let diff_args = [
-        "diff",
-        "-U0",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        base,
-        "--",
-        rel_path,
-    ];
-    let Some(diff) = git(&diff_args) else {
-        return false;
+    // A revision's copy of the file; `None` is the working tree.
+    let text_at = |rev: Option<&str>| match rev {
+        Some(rev) => git(&["show", &format!("{rev}:{rel_path}")]),
+        None => std::fs::read_to_string(root.join(rel_path)).ok(),
     };
-    // (start, count) of removed old-side and added new-side lines per hunk.
+    let ranges_at = |rev: Option<&str>| text_at(rev).as_deref().and_then(cfg_test_line_ranges);
+    let covered = |ranges: &[(usize, usize)], (start, count): (usize, usize)| {
+        count == 0
+            || ranges
+                .iter()
+                .any(|&(a, b)| a <= start && start + count - 1 <= b)
+    };
+    let mut changed = false;
+    for (old_rev, new_rev) in [(base, Some("HEAD")), ("HEAD", None)] {
+        let mut args = vec![
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            old_rev,
+        ];
+        args.extend(new_rev);
+        args.extend(["--", rel_path]);
+        let Some(hunks) = git(&args).as_deref().and_then(diff_hunks) else {
+            return false;
+        };
+        if hunks.is_empty() {
+            continue;
+        }
+        changed = true;
+        let old_ranges = if hunks.iter().any(|(old, _)| old.1 > 0) {
+            match ranges_at(Some(old_rev)) {
+                Some(r) => r,
+                None => return false,
+            }
+        } else {
+            Vec::new()
+        };
+        let new_ranges = if hunks.iter().any(|(_, new)| new.1 > 0) {
+            match ranges_at(new_rev) {
+                Some(r) => r,
+                None => return false,
+            }
+        } else {
+            Vec::new()
+        };
+        if !hunks
+            .iter()
+            .all(|&(old, new)| covered(&old_ranges, old) && covered(&new_ranges, new))
+        {
+            return false;
+        }
+    }
+    changed
+}
+
+/// Old-side and new-side (start, count) of one `-U0` hunk.
+type Hunk = ((usize, usize), (usize, usize));
+
+/// The (start, count) of removed old-side and added new-side lines of each
+/// hunk in a `-U0` diff. `None` for a binary diff or a header it cannot read.
+fn diff_hunks(diff: &str) -> Option<Vec<Hunk>> {
     let parse = |spec: &str| -> Option<(usize, usize)> {
         let (start, count) = spec.split_once(',').unwrap_or((spec, "1"));
         Some((start.parse().ok()?, count.parse().ok()?))
@@ -462,60 +558,17 @@ fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
     let mut hunks = Vec::new();
     for line in diff.lines() {
         if line.starts_with("Binary files") || line.starts_with("GIT binary patch") {
-            return false;
+            return None;
         }
         let Some(header) = line.strip_prefix("@@ ") else {
             continue;
         };
         let mut fields = header.split(' ');
-        let old = fields
-            .next()
-            .and_then(|f| f.strip_prefix('-'))
-            .and_then(parse);
-        let new = fields
-            .next()
-            .and_then(|f| f.strip_prefix('+'))
-            .and_then(parse);
-        let (Some(old), Some(new)) = (old, new) else {
-            return false;
-        };
+        let old = fields.next()?.strip_prefix('-').and_then(parse)?;
+        let new = fields.next()?.strip_prefix('+').and_then(parse)?;
         hunks.push((old, new));
     }
-    if hunks.is_empty() {
-        return false;
-    }
-    let covered = |ranges: &[(usize, usize)], (start, count): (usize, usize)| {
-        count == 0
-            || ranges
-                .iter()
-                .any(|&(a, b)| a <= start && start + count - 1 <= b)
-    };
-    let old_ranges = if hunks.iter().any(|(old, _)| old.1 > 0) {
-        match git(&["show", &format!("{base}:{rel_path}")])
-            .as_deref()
-            .and_then(cfg_test_line_ranges)
-        {
-            Some(r) => r,
-            None => return false,
-        }
-    } else {
-        Vec::new()
-    };
-    let new_ranges = if hunks.iter().any(|(_, new)| new.1 > 0) {
-        match std::fs::read_to_string(root.join(rel_path))
-            .ok()
-            .as_deref()
-            .and_then(cfg_test_line_ranges)
-        {
-            Some(r) => r,
-            None => return false,
-        }
-    } else {
-        Vec::new()
-    };
-    hunks
-        .iter()
-        .all(|&(old, new)| covered(&old_ranges, old) && covered(&new_ranges, new))
+    Some(hunks)
 }
 
 pub fn evaluate_doc_gate(
@@ -1360,8 +1413,71 @@ mod tests {
     #[test]
     fn test_item_lines_skip_braces_in_strings_and_comments() {
         let text = "fn a() {}\n#[cfg(test)]\nmod t {\n    // }\n    const S: &str = \"}\";\n    const C: char = '}';\n}\nfn b() {}\n";
-        assert_eq!(cfg_test_line_ranges(text), Some(vec![(3, 7)]));
+        assert_eq!(cfg_test_line_ranges(text), Some(vec![(4, 6)]));
         assert_eq!(cfg_test_line_ranges("#[cfg(test)]\nmod t {\n"), None);
+    }
+
+    #[test]
+    fn test_item_lines_cover_only_item_bodies() {
+        // On a field, variant, arm or statement the attribute marks no lines,
+        // so the production code after it is never taken for test code.
+        let field = "struct S {\n    #[cfg(test)]\n    f: bool,\n    pub g: bool,\n}\nimpl S {\n    pub fn a() {}\n    pub fn b() {}\n}\n";
+        assert_eq!(cfg_test_line_ranges(field), Some(vec![]));
+        let variant = "enum E {\n    #[cfg(test)]\n    T,\n    P,\n}\nimpl E {\n    fn a() {}\n    fn b() {}\n}\n";
+        assert_eq!(cfg_test_line_ranges(variant), Some(vec![]));
+        let arm = "fn f(x: u8) {\n    match x {\n        #[cfg(test)]\n        1 => {}\n        _ => {\n            run();\n        }\n    }\n}\n";
+        assert_eq!(cfg_test_line_ranges(arm), Some(vec![]));
+        // Qualifiers, extra attributes and a `;` inside the header still find
+        // the body; a body-less item marks nothing.
+        let item = "#[cfg(test)]\n#[allow(dead_code)]\npub(crate) async fn f(x: [u8; 4]) {\n    body();\n}\n#[cfg(test)]\nmod m;\n";
+        assert_eq!(cfg_test_line_ranges(item), Some(vec![(4, 4)]));
+    }
+
+    #[test]
+    fn an_item_inserted_under_a_test_attribute_still_needs_a_doc_update() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture_with_test_module(root);
+        // The attribute moves onto the new item, so the module it governed
+        // is built in production.
+        let changed =
+            SERVER_WITH_TESTS.replace("#[cfg(test)]\n", "#[cfg(test)]\nfn fixture() {}\n");
+        std::fs::write(root.join("src").join("server.rs"), changed).unwrap();
+        run_git(root, &["commit", "-q", "-am", "retarget the attribute"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn an_uncommitted_edit_does_not_hide_a_committed_surface_change() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture_with_test_module(root);
+        let test_change =
+            SERVER_WITH_TESTS.replace("assert_eq!(s.len(), 1);", "assert!(!s.is_empty());");
+        let committed = test_change.replace("fn v1() {}", "fn v2() {}");
+        std::fs::write(root.join("src").join("server.rs"), committed).unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface and test change"]);
+        // Uncommitted: the surface change is put back, the test change kept.
+        std::fs::write(root.join("src").join("server.rs"), test_change).unwrap();
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
     }
 
     #[test]
