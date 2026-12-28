@@ -6660,21 +6660,31 @@ pub(crate) async fn refresh_session_file_after_memory_mutation(
         return;
     }
 
+    // Rules that cannot be collected are kept as the file has them, as on
+    // every other refresh path; the rest of the file is still written.
     let golden = match try_collect_golden_rules_public(store, namespace).await {
-        Ok(g) => g,
+        Ok(g) => Some(g),
         Err(err) => {
             tracing::warn!(
                 operation = "refresh_session_file_after_memory_mutation",
                 namespace = %namespace,
                 error = %err,
-                "could not read Golden Rules; leaving session file unchanged after memory mutation"
+                "could not read Golden Rules; the session file keeps its rules after memory mutation"
             );
-            return;
+            None
         }
     };
 
     for root in targets {
-        refresh_active_session_file(store, &root, namespace, &golden, None, None).await;
+        refresh_active_session_file_or_keep_rules(
+            store,
+            &root,
+            namespace,
+            golden.as_deref(),
+            None,
+            None,
+        )
+        .await;
     }
 }
 
