@@ -125,6 +125,13 @@ const INSTANCE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_mil
 /// Backoff between non-blocking attempts at the instance lock.
 const INSTANCE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// The pause before the next attempt: the usual backoff, cut short so it ends
+/// at `deadline`. A holder that lets go after the deadline therefore meets a
+/// caller that has already given up, not one that wakes late and gets in.
+fn retry_pause(deadline: std::time::Instant) -> std::time::Duration {
+    INSTANCE_LOCK_RETRY.min(deadline.saturating_duration_since(std::time::Instant::now()))
+}
+
 /// Take the outbox instance lock, waiting at most [`INSTANCE_LOCK_TIMEOUT`].
 fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
     lock_instance_until(
@@ -152,7 +159,7 @@ fn lock_instance_until(
                         format!("outbox advisory lock: still held after {limit:?}"),
                     )));
                 }
-                std::thread::sleep(INSTANCE_LOCK_RETRY);
+                std::thread::sleep(retry_pause(deadline));
             }
             Err(e) => {
                 return Err(EventOutboxError::Io(std::io::Error::other(format!(
@@ -933,7 +940,7 @@ impl EventOutbox {
                             ),
                         )));
                     }
-                    std::thread::sleep(INSTANCE_LOCK_RETRY);
+                    std::thread::sleep(retry_pause(deadline));
                 }
             }
         };
@@ -1892,6 +1899,26 @@ mod tests {
         fs2::FileExt::unlock(&holder).expect("release the instance lock");
     }
 
+    /// No retry pause runs past the deadline: the last attempt happens at
+    /// the deadline, never one backoff after it.
+    #[test]
+    fn a_retry_pause_never_runs_past_the_deadline() {
+        let now = std::time::Instant::now();
+        assert_eq!(
+            retry_pause(now),
+            std::time::Duration::ZERO,
+            "deadline reached"
+        );
+        let soon = now + std::time::Duration::from_millis(1);
+        assert!(retry_pause(soon) <= std::time::Duration::from_millis(1));
+        let later = now + std::time::Duration::from_secs(60);
+        assert_eq!(
+            retry_pause(later),
+            INSTANCE_LOCK_RETRY,
+            "far from the deadline"
+        );
+    }
+
     /// The unlock guard releases the OS lock during unwinding: the outbox
     /// keeps its descriptor, so an unlock skipped on panic would deadlock
     /// every later operation on this directory.
@@ -2066,8 +2093,11 @@ mod tests {
         fs2::FileExt::lock_exclusive(&other).expect("another handle holds the OS lock");
         let turn = outbox.op_lock.lock().expect("hold the gate");
 
-        let limit = std::time::Duration::from_secs(1);
-        let gate_hold = std::time::Duration::from_millis(600);
+        // Seconds of slack each way, so a stalled runner cannot fail it: the
+        // gate is let go 2 s before the deadline, and a fresh limit for the
+        // OS lock would overrun the bound below by 0.5 s or more.
+        let limit = std::time::Duration::from_secs(3);
+        let gate_hold = std::time::Duration::from_secs(1);
         let (waited, waiter_done) = std::sync::mpsc::channel();
         let (waiter_starts, waiter_started) = std::sync::mpsc::channel();
         let waiter = {
