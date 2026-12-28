@@ -431,7 +431,7 @@ export function pieces(request, run, prev) {
     const frames = [
       /\[NeuroStrata Active Context\][\s\S]*?\[NeuroStrata End Active Context\]/g,
       // A handoff ends at a blank line, the end, or a harness's closing tag.
-      /\[NeuroStrata Handoffs?\][\s\S]*?(?:\n\n|(?=\n?<\/system-reminder>)|$)/g
+      /\[NeuroStrata Handoffs?\][\s\S]*?(?=\n\n|\n?<\/system-reminder>|$)/g
     ]
     for (const [i, pattern] of frames.entries())
       for (const m of rest.matchAll(pattern)) {
@@ -805,7 +805,7 @@ export function privacyProblems(text, run) {
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
     [/\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i, 'a URL with credentials'],
     [
-      /\bsk-[A-Za-z0-9_-]{6,}|\bghp_[A-Za-z0-9]{6,}|\bgithub_pat_\w{6,}|\bAKIA[0-9A-Z]{16}\b|\b[0-9a-fA-F]{32,}\b|[A-Za-z0-9+/]{40,}={0,2}/,
+      /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{6,}|github_pat_\w{6,}|AKIA[0-9A-Z]{16}(?![A-Za-z0-9]))|\b[0-9a-fA-F]{32,}\b|[A-Za-z0-9+/]{40,}={0,2}/,
       'something shaped like a key'
     ]
   ]

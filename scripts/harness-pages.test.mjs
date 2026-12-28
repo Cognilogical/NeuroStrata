@@ -911,7 +911,10 @@ test('real request shapes', () => {
       ),
       `${file}: ${JSON.stringify(found)}`
     )
-    const page = render(run).get(`${harness}.md`)
+    const page = render(run).get(
+      harness === 'claude' ? 'claude-code.md' : `${harness}.md`
+    )
+    assert.ok(page, `${file}: no page rendered`)
     assert.deepEqual(privacyProblems(page, run), [])
   }
 })
@@ -1950,4 +1953,40 @@ test('a handoff ends at a closing reminder tag', () => {
     ),
     bare
   )
+})
+
+// ------------------------------------------------------------ full review of e6d97dfd7
+
+test('a handoff has one size whether a blank line, a closing tag or the end follows it', () => {
+  const handoff = '[NeuroStrata Handoffs] t-1: note'
+  const sizeOf = (text) => {
+    const run = fakeRun({
+      scenarios: [
+        {
+          key: 'claude/plain/x',
+          requests: [{ body: anthropic('s', [user(text)]) }]
+        }
+      ]
+    })
+    return pieces(run.scenarios.get('claude/plain/x').requests[0], run)
+      .filter((p) => p.kind === 'handoff')
+      .map((p) => p.bytes)
+  }
+  const bare = sizeOf(handoff)
+  assert.deepEqual(sizeOf(`${handoff}\n\nNext part.`), bare)
+  assert.deepEqual(
+    sizeOf(`<system-reminder>\n${handoff}\n</system-reminder>`),
+    bare
+  )
+})
+
+test('a key shape right after an underscore is refused', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    `mcp__ghp_${'A1'.repeat(10)}__read`,
+    `x_sk-${'a1'.repeat(6)}`,
+    `x_github_pat_${'A1'.repeat(10)}`,
+    'x_AKIAABCDEFGHIJKLMNOP_y'
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
 })
