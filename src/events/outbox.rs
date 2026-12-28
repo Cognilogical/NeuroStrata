@@ -2274,6 +2274,12 @@ mod tests {
             !err.to_string().contains("another thread on this handle"),
             "the gate was free, so the wait ended at the OS lock: {err}"
         );
+        // A fresh `lock_instance` call would also time out here, but its error
+        // names its own limit; this one must name the caller's.
+        assert!(
+            err.to_string().contains("after 60s"),
+            "the OS lock used the caller's deadline and limit: {err}"
+        );
     }
 
     #[test]
