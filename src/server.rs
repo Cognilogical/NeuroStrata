@@ -26879,10 +26879,11 @@ mod tests {
     /// The flow the ruling nudge describes, on the tools as they are: a
     /// ruling that adds an exception is saved, add_memory lists the broader
     /// rule it changes, that rule is superseded with its whole corrected
-    /// text and the reason, and the saved ruling is archived. One live row
-    /// remains, linked to the old one and keeping the broader rule (#1065).
+    /// text and the reason, and the saved ruling is kept. The corrected rule
+    /// is linked to the old one and keeps the broader rule; the ruling stays
+    /// live beside it (#1065).
     #[tokio::test]
-    async fn a_ruling_that_changes_a_stored_rule_ends_as_one_corrected_rule() {
+    async fn a_ruling_that_changes_a_stored_rule_leaves_the_corrected_rule_and_the_ruling() {
         let (store, _) = store_with_one_rule("probe").await;
         let rule = "Run the panel before every upstream push.";
         let rule_id = uuid::Uuid::new_v4().to_string();
@@ -26923,13 +26924,6 @@ mod tests {
         )
         .await;
         let successor_id = new_id_from(&superseded);
-        let archived = crate::handlers::archive_memory::handle_archive_memory(
-            serde_json::json!({ "id": ruling_id, "namespace": "probe" }),
-            store.clone(),
-            quiet_bus(),
-        )
-        .await;
-        assert!(!archived.to_lowercase().contains("error"), "{archived}");
 
         let (_, old) = store
             .get("probe", &rule_id)
@@ -26961,7 +26955,11 @@ mod tests {
             .await
             .unwrap()
             .expect("ruling kept");
-        assert_eq!(saved.metadata["archived"], json!(true));
+        assert!(
+            saved.metadata.get("archived").is_none() && saved.metadata.get("valid_to").is_none(),
+            "the saved ruling stays live: {:?}",
+            saved.metadata
+        );
     }
 
     #[tokio::test]

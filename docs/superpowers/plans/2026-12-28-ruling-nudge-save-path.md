@@ -20,7 +20,7 @@
 The exact nudge text (`{task_id}` is substituted), used by Task 2 and asserted verbatim:
 
 ```text
-If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, in this namespace) so recall can find it; task notes are not searched. Write it so it reads on its own, with its subject and reason. If it waits on work, set metadata.waits_on to that task's id (this task: {task_id}). If the save is refused, or the reply says an existing memory was reused, say so and stop. If the reply has no similar_memories list, or says the lookup of nearest memories failed, say so and keep the saved memory; saving again will not bring the list back. Otherwise read each row of that list once: supersede each rule or fact the ruling changes, or that already says the same, with its whole corrected text, keeping what the ruling does not change, and pass the ruling's reason as reason; if several rows say the same, supersede one and archive the rest. Rows that supersede replies list are not part of this ruling. Archive nothing until all of those are done, whatever the replies suggest. Then archive the memory you saved only if at least one supersede succeeded, none failed, and the superseded rows hold the whole ruling; otherwise keep it and say why. If the archive fails, say so.
+If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, in this namespace) so recall can find it; task notes are not searched. Write it so it reads on its own, with its subject and reason. If it waits on work, set metadata.waits_on to that task's id (this task: {task_id}). If the save is refused, or the reply says an existing memory was reused, say so and stop. Keep the memory you saved, whatever the replies suggest. If the reply has no similar_memories list, or says the lookup of nearest memories failed, say so; saving again will not bring the list back. Otherwise read each row of that list once and supersede every rule or fact the ruling changes, including rows that repeat the same old rule, with its whole corrected text, keeping what the ruling does not change, and pass the ruling's reason as reason. Rows that supersede replies list are not part of this ruling. If a supersede fails, say which row and why.
 ```
 
 ## Review Focus
@@ -134,13 +134,13 @@ fn a_plain_note_has_no_nudge() {
 
 ```rust
 #[tokio::test]
-async fn a_ruling_that_changes_a_stored_rule_ends_as_one_corrected_rule() {
+async fn a_ruling_that_changes_a_stored_rule_leaves_the_corrected_rule_and_the_ruling() {
     // store with rule A: "Run the panel before every upstream push."
     // add_memory ruling: "Run the panel before every upstream push, except a
     //   main-only merge with an identical PR diff." -> similar_memories lists A
     // supersede A with the whole corrected text, reason "owner exception"
-    // archive the ruling's id
-    assert_eq!(live_rules_matching("Run the panel"), vec![successor_id]);
+    // the saved ruling is kept: not archived, no valid_to
+    assert!(ruling_is_live);
     assert_eq!(successor["metadata"]["supersedes"], json!(a_id));
     assert!(successor_text.contains("before every upstream push"));
     assert_eq!(old_a["metadata"]["superseded_reason"], json!("owner exception"));

@@ -28,12 +28,15 @@ changes come from that save. One path, not two.
 - Delete all of the nudge's search code, not work around it.
 - Discovery is best effort: a changed rule outside the 3 nearest is missed.
   The nudge is advisory, as it is today.
-- Correcting a listed rule uses the tools as they are (option B): supersede
-  each changed rule or fact with its whole corrected text, then archive the
-  saved ruling once all succeeded. The nudge spells out these steps (Change
-  2). No new argument on any memory tool. Known cost, accepted: a ruling saved with `waits_on` loses that link
-  when it is folded into a superseded rule, since supersede keeps the old
-  row's metadata.
+- Correcting a listed rule uses the tools as they are: supersede every
+  rule or fact the ruling changes, including rows that repeat the same old
+  rule, with its whole corrected text and the ruling's reason. The saved
+  ruling is kept; the nudge never asks for an archive (owner, 28 Dec, after
+  panel round 2). The nudge spells out these steps (Change 2). No new
+  argument on any memory tool. Known cost, accepted: the ruling stays live
+  beside the corrected rule that contains it, so search may return both.
+  In exchange the ruling keeps its `waits_on`, and a step the agent gets
+  wrong leaves an extra row, never a lost ruling or a stale rule in force.
 - Private rows the caller may read can be listed even when the caller may not
   correct them; supersede then refuses, and the agent reports it.
 - `related_rulings` on claim/get stays unchanged: it stops agents duplicating
@@ -75,31 +78,16 @@ nudges, so they are not counted.
    detection keeps `plain_apostrophes_with_map`), `contains_marker_phrase` if
    nothing else uses it, and the tests that cover only them. The trigger
    markers and their tests stay.
-   New text (final wording, with the round 11 points on several duplicates,
-   supersede replies and a missing list, is in the plan's Global
-   Constraints and is asserted verbatim by a test):
-   "If this note records a decision, save it with neurostrata_add_memory
-   (memory_type rule or fact, in this namespace) so recall can find it; task
-   notes are not searched. Write it so it reads on its own, with its subject
-   and reason. If it waits on work, set metadata.waits_on to that task's id
-   (this task: {id}). If the save is refused, or the reply says an existing
-   memory was reused, say so and stop. If it says the lookup of nearest
-   memories failed, say so and keep the saved memory; saving again will not
-   bring the list back. Otherwise read each row of similar_memories:
-   supersede each rule or fact the ruling changes, or that already says the
-   same, with its whole corrected text, keeping what the ruling does not
-   change, and pass the ruling's reason as reason. Archive nothing until all
-   of those are done, whatever the replies suggest. Then archive the memory
-   you saved only if at least one supersede succeeded, none failed, and the
-   superseded rows hold the whole ruling; otherwise keep it and say why. If
-   the archive fails, say so."
+   The nudge text, final wording, is in the plan's Global Constraints and is
+   asserted verbatim by a test; this design does not repeat it, so the two
+   cannot drift.
    Why the nudge carries these steps: add_memory's own instruction covers a
    row that says the same thing, not one the ruling changes (Codex round 6).
-   The conditions match the cases the reviews raised: no list (exact reuse,
-   which also means nothing was newly saved, so nothing is archived), an
-   empty list after a failed lookup (nothing to correct, save kept), several
-   changed rows, a refused or failed supersede (save kept), and facts as well
-   as rules, as today's nudge covers both.
+   The conditions match the cases the reviews raised: no list (exact reuse:
+   nothing newly saved, stop), an empty list after a failed lookup (nothing
+   to correct), several changed rows and repeats of one old rule (supersede
+   each), a refused or failed supersede (reported), and facts as well as
+   rules, as today's nudge covers both. The save is always kept.
 3. `task_update` tool description (`src/server.rs`): replace the sentence about
    the nudge naming three rules with the same save-then-correct flow.
 4. Docs: `docs/features-api/mcp-and-http-api.md` line 84 loses the search
@@ -129,9 +117,10 @@ nudges, so they are not counted.
      exact nudge text above, which names no row.
    - New, handler level: a stored rule; a ruling note; add_memory of the
      ruling (an exception to a broader rule) lists the rule in
-     `similar_memories`; supersede it with the whole corrected rule; archive
-     the save. One live row, with `supersedes` naming the old id and text
-     that keeps the broader rule's other parts. The tools are unchanged, so
+     `similar_memories`; supersede it with the whole corrected rule. The
+     corrected rule is live, with `supersedes` naming the old id and text
+     that keeps the broader rule's other parts, and the saved ruling is
+     still live (not archived, no `valid_to`). The tools are unchanged, so
      this pins the flow the nudge describes, not new behavior.
    - New: claim/get `related_rulings` for a fixed set of tasks is the same
      as before the change.
@@ -148,6 +137,7 @@ nudges, so they are not counted.
 | Error class: task save refused or failed             | no nudge (error reply)                                       | same                                                  | unchanged                                                                              |
 | Await: after the task is saved and its lock released | up to 3 s of embed, search rounds and re-read                | none: the nudge is built from the note in memory      | cause removed                                                                          |
 | Await: a title change with the note                  | the title embed, then the nudge's embed                      | the title embed only                                  | cause removed (test pins one embed call)                                               |
+| Agent misses or fails a correction step              | (option B) an archive could drop the ruling                  | the saved ruling is always kept                       | cause removed: the nudge asks for no archive                                           |
 
 Every review finding in this design that touched the nudge's own steps was
 settled in its text; findings in add_memory or supersede were filed as their
@@ -221,6 +211,12 @@ Checked every function, constant and store call the nudge search uses:
   flow with nothing archived; a failed archive is reported; the reply-size
   claim is dropped. The owner-attribution and spawn-allowlist removals are listed in
   full; the reply-size claim is qualified.
+- Panel round 2 found that the archive conditions added in round 1 could
+  not be followed (no reply shows a rule's expiry) and that "supersede one,
+  name the others" left stale repeats live. The owner dropped the archive
+  step: the save is kept, and every row the ruling changes is superseded,
+  repeats included. That removes the archive conditions instead of adding
+  another guard. Earlier rounds' archive settlements above are history.
 
 ## Not changed
 
