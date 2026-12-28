@@ -1,5 +1,5 @@
 // The smoke run's manifest, run.json: which scenarios were planned and which
-// ran, for scripts/harness-pages.mjs. It holds no check verdicts.
+// ran, for scripts/harness-pages.mjs, and the names of the checks that failed.
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'

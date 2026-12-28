@@ -147,8 +147,8 @@ The logs folder also holds two files for the harness pages (below):
 - `run.json`: the versions, each harness's package and mode, the planned
   sessions and whether each ran, the markers the run used, and whether the
   run ended or was interrupted, plus hashes and lengths of the machine's
-  user and folder names for the pages' privacy check. It holds no check
-  verdicts.
+  user and folder names for the pages' privacy check, and the names of the
+  checks that failed.
 - `capture.jsonl`: one line per model request on every route (token counts
   and unserved routes too), per call the model made, per call result, and
   per driver event (a prompt, `/clear`, a compaction, a subagent spawn, an
@@ -182,7 +182,8 @@ The page script needs no container, network or program. It refuses a run
 that was interrupted, used `--skip`, had a session fail to run, or lost
 capture lines, or had requests refused at the capture limit; `--partial`
 makes pages anyway, marked "Partial run". Each page names the checks that
-failed for its harness in that run. It writes all pages in one step and
+failed for its harness in that run, so two runs give the same pages only
+when the same checks fail. It writes all pages in one step and
 refuses any page holding a path, a common key shape (`sk-`, `ghp_`,
 `github_pat_`, `AKIA`, long hex or base64) or a user or folder name from
 the machine the run used.

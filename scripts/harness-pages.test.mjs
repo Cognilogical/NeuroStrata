@@ -1781,12 +1781,12 @@ test('a page names the checks that failed for its harness', () => {
   run.manifest.failed_checks = []
   assert.match(
     render(run).get('claude-code.md'),
-    /Every check for this harness passed in this run\./
+    /No check for this harness failed in this run\./
   )
   delete run.manifest.failed_checks
   assert.doesNotMatch(
     render(run).get('claude-code.md'),
-    /Checks that failed|Every check/
+    /Checks that failed|No check for/
   )
 })
 
@@ -1820,4 +1820,41 @@ test("a harness's own reminder in a call result is not counted", () => {
   }
   assert.equal(sizeWith([reminder('a long list of tools')]), sizeWith([]))
   assert.equal(sizeWith([reminder('1 token left')]), sizeWith([]))
+})
+
+test('a NeuroStrata frame inside a harness reminder is still a piece', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/live',
+        requests: [
+          {
+            body: anthropic('s', [
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'c1',
+                    content: [
+                      { type: 'text', text: '{"count":2}' },
+                      {
+                        type: 'text',
+                        text: `<system-reminder>\n${FRAME('keep it')}\n</system-reminder>`
+                      }
+                    ]
+                  }
+                ]
+              }
+            ])
+          }
+        ],
+        calls: [{ callId: 'c1', neurostrata: true }]
+      }
+    ]
+  })
+  const r = run.scenarios.get('claude/plain/live').requests[0]
+  assert.ok(
+    pieces(r, run).some((p) => p.kind === 'frame' && p.where === 'result:c1')
+  )
 })

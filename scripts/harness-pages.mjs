@@ -470,17 +470,19 @@ export function pieces(request, run, prev) {
     if (isOwnCall(v)) return
     const id = callIdOf(v)
     if (id && !v.name && ours.has(id)) {
-      // Claude Code appends its own <system-reminder> to a tool result,
-      // with content that changes from run to run; it is not NeuroStrata's.
+      // Claude Code appends its own <system-reminder> to a tool result, with
+      // content that changes from run to run. It is left out of the result's
+      // size, but a NeuroStrata hook's text inside it is still scanned.
       const content = v.content ?? v.output ?? ''
-      const text = JSON.stringify(
-        Array.isArray(content)
-          ? content.filter(
-              (c) =>
-                !(c?.type === 'text' && /^\s*<system-reminder>/.test(c.text))
-            )
-          : content
-      )
+      const isReminder = (c) =>
+        c?.type === 'text' && /^\s*<system-reminder>/.test(c.text)
+      const own = Array.isArray(content)
+        ? content.filter((c) => !isReminder(c))
+        : content
+      if (Array.isArray(content))
+        for (const c of content.filter(isReminder))
+          scan(c.text, `result:${id}`, part)
+      const text = JSON.stringify(own)
       found.push({
         kind: kindIn(text),
         where: `result:${id}`,
@@ -581,7 +583,7 @@ export function render(run) {
       out.push(
         mine.length
           ? `Checks that failed for this harness in this run: ${mine.join(', ')}.`
-          : 'Every check for this harness passed in this run.',
+          : 'No check for this harness failed in this run.',
         ''
       )
     }
