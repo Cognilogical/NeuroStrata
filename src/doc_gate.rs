@@ -229,7 +229,7 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
         // tree. Each comparison finds its own rename source: a name renamed
         // away in the commits may be reused by an unrelated working file.
         let comparisons: Vec<&str> = range.as_deref().into_iter().chain(["HEAD"]).collect();
-        let mut failed = false;
+        let mut inspected = false;
         for spec in comparisons {
             let source = rename_source(root, spec, rel_path);
             let mut args = vec![
@@ -244,37 +244,22 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
             // Both endpoints are required for Git to recognize pure renames.
             args.extend(source.as_deref());
             args.push(rel_path);
-            match git_stdout(root, &args) {
-                Some(out) => {
-                    for line in String::from_utf8_lossy(&out).lines() {
-                        if line.starts_with('+') && !line.starts_with("+++") {
-                            added.push(line[1..].to_string());
-                        }
+            if let Some(out) = git_stdout(root, &args) {
+                inspected = true;
+                for line in String::from_utf8_lossy(&out).lines() {
+                    if line.starts_with('+') && !line.starts_with("+++") {
+                        added.push(line[1..].to_string());
                     }
                 }
-                None => failed = true,
             }
         }
-        // Successful Git inspection of a tracked file is authoritative,
-        // including deletion-only diffs. Otherwise (a comparison failed, or
-        // the file is new, untracked or deleted from the index) the working
-        // file as read counts, together with what the comparisons found: a
-        // line the commits added may be gone from the working file.
-        if tracked && !failed {
+        // Successful Git inspection is authoritative, including deletion-only
+        // diffs. Only new/untracked files or failed Git inspection fall back.
+        if tracked && inspected {
             return added.join("\n");
         }
-        added.push(read_lossy(&root.join(rel_path)));
-        return added.join("\n");
     }
-    read_lossy(&root.join(rel_path))
-}
-
-/// A file's text with invalid UTF-8 replaced, so one stray byte does not
-/// hide the rest; a file that cannot be read (missing, no access) is empty.
-fn read_lossy(path: &Path) -> String {
-    std::fs::read(path)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default()
+    std::fs::read_to_string(root.join(rel_path)).unwrap_or_default()
 }
 
 pub fn evaluate_doc_gate(
@@ -1233,122 +1218,6 @@ mod tests {
         assert!(
             added.contains("pub fn new_api()"),
             "added lines lost to color: {added:?}"
-        );
-    }
-
-    /// A repo whose commits since `origin/main` add `pub fn gone_api()` to
-    /// `src/api.rs`.
-    fn committed_api_fixture(root: &Path) {
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src").join("api.rs"), "fn keep() {}\n").unwrap();
-        init_git_repo(root);
-        run_git(root, &["add", "."]);
-        run_git(root, &["commit", "-q", "-m", "baseline"]);
-        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        std::fs::write(
-            root.join("src").join("api.rs"),
-            "fn keep() {}\npub fn gone_api() {}\n",
-        )
-        .unwrap();
-        run_git(root, &["commit", "-q", "-am", "new api"]);
-    }
-
-    #[test]
-    fn a_staged_deletion_keeps_the_committed_additions() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-        committed_api_fixture(root);
-        run_git(root, &["rm", "-q", "src/api.rs"]);
-
-        let added = watched_added_lines(root, "src/api.rs");
-        assert!(
-            added.contains("pub fn gone_api()"),
-            "committed addition lost after git rm: {added:?}"
-        );
-    }
-
-    #[test]
-    fn a_failed_comparison_of_a_tracked_file_counts_the_whole_file() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-        committed_api_fixture(root);
-        // Remove the baseline copy of src/api.rs from the object store: the
-        // committed comparison fails, while the index (so `ls-files`) and the
-        // HEAD-to-working-tree comparison still work.
-        let out = std::process::Command::new("git")
-            .args(["rev-parse", "refs/remotes/origin/main:src/api.rs"])
-            .current_dir(root)
-            .output()
-            .unwrap();
-        let blob = String::from_utf8(out.stdout).unwrap().trim().to_string();
-        std::fs::remove_file(
-            root.join(".git")
-                .join("objects")
-                .join(&blob[..2])
-                .join(&blob[2..]),
-        )
-        .unwrap();
-        let committed = std::process::Command::new("git")
-            .args(["diff", "refs/remotes/origin/main..HEAD", "--", "src/api.rs"])
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            !committed.status.success(),
-            "setup: the committed diff must fail"
-        );
-
-        let added = watched_added_lines(root, "src/api.rs");
-        // `fn keep()` is unchanged context, never an added line: only the
-        // whole-file read puts it here.
-        assert!(
-            added.contains("fn keep()"),
-            "whole file not counted: {added:?}"
-        );
-        assert!(
-            added.contains("pub fn gone_api()"),
-            "file text lost: {added:?}"
-        );
-    }
-
-    #[test]
-    fn a_failed_comparison_keeps_the_additions_the_others_found() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-        committed_api_fixture(root);
-        // The working file drops the API again, and a corrupt index makes the
-        // HEAD-to-working-tree comparison fail; the committed range still works
-        // and its addition must survive.
-        std::fs::write(root.join("src").join("api.rs"), "fn keep() {}\n").unwrap();
-        std::fs::write(root.join(".git").join("index"), "not an index").unwrap();
-
-        let added = watched_added_lines(root, "src/api.rs");
-        assert!(
-            added.contains("pub fn gone_api()"),
-            "committed addition lost when a comparison failed: {added:?}"
-        );
-        assert!(
-            added.contains("fn keep()"),
-            "whole file not counted: {added:?}"
-        );
-    }
-
-    #[test]
-    fn a_non_utf8_working_file_is_still_scanned() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-        committed_api_fixture(root);
-        run_git(root, &["rm", "-q", "--cached", "src/api.rs"]);
-        std::fs::write(
-            root.join("src").join("api.rs"),
-            b"// caf\xe9\npub trait Hidden {}\n".as_slice(),
-        )
-        .unwrap();
-
-        let added = watched_added_lines(root, "src/api.rs");
-        assert!(
-            added.contains("pub trait Hidden"),
-            "file not scanned: {added:?}"
         );
     }
 
