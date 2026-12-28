@@ -805,33 +805,41 @@ fn a_source_list_over_the_cap_says_nothing() {
     ));
 }
 
-/// A write whose file would pass the plugin's read limit leaves the source
-/// list out, so the list never makes the whole file unreadable; the rules
-/// and the rest of the file are still written.
+/// A write whose file would pass the daemon's share of the file the plugin
+/// reads leaves the source list out: a file under the share without the list
+/// and over it with the list is written without it, at or under the share,
+/// with its rules and other fields. A smaller file keeps the list.
 #[test]
-fn a_session_file_past_the_read_limit_leaves_the_source_list_out() {
+fn a_session_file_past_the_daemons_share_leaves_the_source_list_out() {
     with_store(|base, root| async move {
         put_rule(&base, "global", "g-a", "rule a", json!({})).await;
         let collected = collect(&base).await;
         refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
         let file = stored_session(root.path());
-        assert!(
-            file.get(rule_reread::GOLDEN_RULE_SOURCES_KEY).is_some(),
-            "{file}"
-        );
+        let key = rule_reread::GOLDEN_RULE_SOURCES_KEY;
+        assert!(file.get(key).is_some(), "{file}");
 
-        let path = session_events::active_session_path(root.path());
+        let pretty_len = |v: &Value| serde_json::to_string_pretty(v).unwrap().len();
+        let mut without = file.clone();
+        without.as_object_mut().unwrap().remove(key);
+        let list_len = pretty_len(&file) - pretty_len(&without);
+        without["padding"] = json!("");
+        let max = rule_reread::SESSION_FILE_DAEMON_MAX_BYTES;
+        // Under the share by half the list's length without it, so over it
+        // with the list.
+        let pad = max - pretty_len(&without) - list_len / 2;
         let mut padded = file.clone();
-        padded["padding"] = json!("x".repeat(rule_reread::SESSION_FILE_READ_LIMIT_BYTES));
+        padded["padding"] = json!("x".repeat(pad));
+        let path = session_events::active_session_path(root.path());
         std::fs::write(&path, serde_json::to_vec_pretty(&padded).unwrap()).unwrap();
+
         refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
-        let file = stored_session(root.path());
-        assert!(
-            file.get("padding").is_some(),
-            "the padding must survive the write"
-        );
+        let written = std::fs::read(&path).unwrap();
+        let file: Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(file["padding"].as_str().map(str::len), Some(pad));
         assert!(file["golden_rules"].to_string().contains("g-a"));
-        assert!(file.get(rule_reread::GOLDEN_RULE_SOURCES_KEY).is_none());
+        assert!(file.get(key).is_none(), "the list is left out");
+        assert!(written.len() <= max, "{} > {max}", written.len());
     });
 }
 
