@@ -17,12 +17,15 @@ pub mod precheck;
 pub mod push_namespaces;
 pub mod receipt;
 mod receipt_renewal;
+mod replacement;
 pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;
 mod ruling_text;
 pub mod session_events;
 
+use replacement::refuse_write_to_replaced;
+pub(crate) use replacement::{lock_task_supersede, refuse_other_row, replaced_by};
 use ruling_text::ruling_nudge;
 #[cfg(test)]
 use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
@@ -9197,6 +9200,10 @@ pub(crate) async fn claim_into(
     now: i64,
     takeover: Option<Takeover<'_>>,
 ) -> Result<ClaimOutcome, String> {
+    // The work goes on in the replacement; a claim here would hold history.
+    if let Some(refused) = refuse_write_to_replaced(&task.id, &task.payload, now, "Claim") {
+        return Err(refused);
+    }
     let session = holder.session_id.clone();
     let real = claim::is_session(Some(&session));
     // A caller without a session keeps main's path, which has no takeover.
@@ -9827,6 +9834,11 @@ pub async fn task_claim_with_delivery(
         Err(e) => return e,
     };
     let id = task.id.clone();
+    // A replaced row names its replacement before any other refusal.
+    let read_at = chrono::Utc::now().timestamp();
+    if let Some(refused) = refuse_write_to_replaced(&id, &task.payload, read_at, "Claim") {
+        return refused;
+    }
     // A follow-up is uncommitted until its parent's completion saves Done
     // with the child on its commit list. Refuse the claim rather than let a
     // worker pick up a row a failed completion may delete. The commit list,
@@ -10494,6 +10506,18 @@ pub async fn handle_task_update(
         Err(e) => return e,
     };
     let id = task.id.clone();
+    // The supersede closed this row: every write, a note or a release
+    // included, belongs on the replacement. Checked before the holder check,
+    // whose refusal would send the caller to wait for a task that is history.
+    let verb = if target == Some(Status::InProgress) && task.status() != Status::InProgress {
+        "Claim"
+    } else {
+        "Update"
+    };
+    let read_at = chrono::Utc::now().timestamp();
+    if let Some(refused) = refuse_write_to_replaced(&id, &task.payload, read_at, verb) {
+        return refused;
+    }
     // A staged follow-up can still be deleted by its parent's rollback. Refuse
     // every mutation until that completion commits, so an update cannot turn
     // a child into active work (or a claimed row) underneath a rollback.
@@ -12022,6 +12046,11 @@ pub async fn handle_task_complete(
         .await
         .map_err(|e| format!("ERROR: could not load task '{}': {}", effective_id, e))?
     {
+        let replaced =
+            refuse_write_to_replaced(&effective_id, &early_payload, early_now, "Complete");
+        if let Some(refused) = replaced {
+            return Err(refused);
+        }
         if let Some(why) = claim::refuse_non_holder(
             early_payload.metadata.get("task").unwrap_or(&Value::Null),
             arg_str(&args, "session_id"),
@@ -12053,6 +12082,12 @@ pub async fn handle_task_complete(
 
     let (task, vector) = load_task(&store, &namespace, &id).await?;
     let id = task.id.clone();
+    // Checked again under the lock: a supersede may have closed the row since
+    // the early read.
+    let locked_at = chrono::Utc::now().timestamp();
+    if let Some(refused) = refuse_write_to_replaced(&id, &task.payload, locked_at, "Complete") {
+        return Err(refused);
+    }
     if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
         return Err(format!(
             "ERROR: task {} is a staged follow-up of {} and cannot be completed until that completion commits.",
@@ -16841,6 +16876,7 @@ pub async fn import_beads(
 
 #[cfg(test)]
 mod tests {
+    mod replacement_tests;
     mod restricted_non_rule_tests;
     mod ruling_nudge_tests;
     mod ruling_reader_check_tests;

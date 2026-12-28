@@ -775,7 +775,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. A task that was replaced refuses every update and names its replacement: update that instead. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -13167,6 +13167,15 @@ async fn handle_supersede_memory(
         return "ERROR [GLOBAL]: Refusing to supersede a memory in the machine-wide 'global' namespace. Rules there apply to every project on this machine. Pass allow_global=true only if you are certain, or supersede the project-local rule instead.".to_string();
     }
 
+    let mut task_locks = match crate::task::lock_task_supersede(
+        &store, namespace, id, &arguments, &principal, &emb, content,
+    )
+    .await
+    {
+        Ok(locks) => locks,
+        Err(e) => return e,
+    };
+
     let (old_id, old_vector, mut old_payload) =
         match lookup_effective_row(store.as_ref(), namespace, id).await {
             Ok(Some((effective, vector, payload))) => (effective, vector, payload),
@@ -13180,6 +13189,9 @@ async fn handle_supersede_memory(
         && !crate::rebac::can_write_memory(&principal, &old_payload.user_id, &old_payload.metadata)
     {
         return format!("No memory with id {} in namespace {}.", id, namespace);
+    }
+    if let Some(changed) = crate::task::refuse_other_row(task_locks.as_ref(), &old_id, id) {
+        return changed;
     }
     let id = old_id.as_str();
 
@@ -13421,7 +13433,11 @@ async fn handle_supersede_memory(
         }
     }
 
-    let vector = match emb.embed(&content).await {
+    let embed_result = match task_locks.as_mut().and_then(|l| l.embedded.take()) {
+        Some(v) => Ok(v),
+        None => emb.embed(content).await,
+    };
+    let vector = match embed_result {
         Ok(v) => v,
         // The whole point of superseding rather than editing: the new text gets
         // its own embedding, so search stops matching the words we replaced.
@@ -16175,10 +16191,15 @@ async fn handle_guard_validate_within(
         };
         let has_any_task = memories.iter().any(|m| crate::task::gate::is_task(m));
         if has_any_task {
-            let has_in_progress = memories.iter().any(|m| {
+            // A replaced or expired row is history: its claim is no active
+            // work, so it neither passes Zero-Action nor binds the caller.
+            let listed_at = chrono::Utc::now().timestamp();
+            let in_progress = |m: &SearchResult| {
                 crate::task::gate::is_task(m)
                     && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
-            });
+                    && !crate::task::gate::is_retired(&m.payload.metadata, listed_at)
+            };
+            let has_in_progress = memories.iter().any(in_progress);
             if !has_in_progress {
                 let trace_id = format!(
                     "guard-validate-{}-{}",
@@ -16217,10 +16238,6 @@ async fn handle_guard_validate_within(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or_else(|| (!cwd.trim().is_empty()).then_some(cwd.trim()));
-            let in_progress = |m: &SearchResult| {
-                crate::task::gate::is_task(m)
-                    && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
-            };
             let named_row = arguments
                 .get("active_task_id")
                 .and_then(|v| v.as_str())
@@ -16642,6 +16659,7 @@ fn mint_followed_action_id(
 
 #[cfg(test)]
 mod tests {
+    mod task_supersede;
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     mod shell_exemption_tests;
