@@ -369,7 +369,7 @@ impl Log {
         requests_before: usize,
         s: &Sample,
     ) {
-        let _ = writeln!(
+        writeln!(
             self.file,
             "{}",
             json!({
@@ -377,7 +377,8 @@ impl Log {
                 "requests_before": requests_before, "ms": s.ms, "ok": s.ok,
                 "bytes": s.bytes, "rules_selected": s.shown, "not_shown": s.not_shown, "error": s.error, "small_reply": s.small,
             })
-        );
+        )
+        .expect("write a sample row to the bench log");
     }
 }
 
