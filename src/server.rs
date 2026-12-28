@@ -609,8 +609,10 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks. Honored only when the request runs as admin. The local surface defaults to 'admin'." },
                                 "limit": {
                                     "type": "integer",
-                                    "description": "Maximum candidates to return. Default 20, max 100.",
-                                    "default": 20
+                                    "description": "Maximum candidates to return, 1 to 100. Default 20; a value below 1 counts as 1.",
+                                    "default": 20,
+                                    "minimum": 1,
+                                    "maximum": 100
                                 }
                             },
                             "required": ["namespace"]
@@ -14273,11 +14275,11 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         for (i, &ia) in group.iter().enumerate() {
             for &ib in &group[i + 1..] {
                 let (a, b) = (&eligible[ia], &eligible[ib]);
-                // Text similarity is compared in f64 on both paths, so a pair
-                // exactly at the threshold (9 of 10 tokens at 0.9) is admitted
-                // and nothing below it is. The model's combined score is
-                // compared as the model computes it. `text_similarity` stays
-                // an f32 field.
+                // Text similarity is compared, and shown, in f64 on both paths,
+                // so a pair exactly at the threshold (9 of 10 tokens at 0.9) is
+                // admitted and shows 0.9, and nothing below it is. The model
+                // takes it as f32, and its combined score is compared as the
+                // model computes it.
                 let sim64 = token_set_jaccard(&tokens[ia], &tokens[ib]).clamp(0.0, 1.0);
                 let sim = sim64 as f32;
                 if let Some(ref model) = kge_model {
@@ -14290,7 +14292,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
                         top.push(serde_json::json!({
                             "memory_a": a.id,
                             "memory_b": b.id,
-                            "text_similarity": sim,
+                            "text_similarity": sim64,
                             "structural_distance": raw_struct_dist,
                             "normalized_structural_distance": norm_struct_dist,
                             "relation_distance": rel_dist,
@@ -14303,14 +14305,13 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
                     // Without KGE, use pure text similarity directly: halving it
                     // would cap the score at 0.5 and make thresholds >= 0.5
                     // unreachable.
-                    let combined_score = sim;
                     if sim64 >= threshold {
                         top.push(serde_json::json!({
                             "memory_a": a.id,
                             "memory_b": b.id,
-                            "text_similarity": sim,
+                            "text_similarity": sim64,
                             "structural_distance": 1.0,
-                            "combined_score": combined_score,
+                            "combined_score": sim64,
                             "review_only": true
                         }));
                     }

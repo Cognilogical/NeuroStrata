@@ -422,6 +422,12 @@ async fn the_threshold_is_inclusive_and_exact_without_a_model() {
     )
     .await;
     assert_eq!(pairs_of(&at), vec![pair("nine", "ten")], "{at}");
+    assert_eq!(
+        at["candidates"][0]["combined_score"].as_f64(),
+        Some(0.9),
+        "an admitted pair shows the score that admitted it: {at}"
+    );
+    assert_eq!(at["candidates"][0]["text_similarity"].as_f64(), Some(0.9));
 
     let (_, store) = mock();
     seed(&store, "half", |row| {
@@ -574,6 +580,37 @@ async fn the_threshold_is_inclusive_with_a_model() {
         reply["candidates"][0].get("duplicate_score").is_some(),
         "the model was used: {reply}"
     );
+}
+
+/// With a model, a pair can be admitted by its combined score alone: half the
+/// words shared (0.5) and identical embeddings give 0.5 * 0.5 + 0.5 = 0.75.
+#[tokio::test]
+async fn a_model_can_admit_a_pair_on_its_combined_score_alone() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = ladybug(dir.path()).await;
+    save_model(&store, &["full", "half"], vec![0.0; 8]);
+    seed(&store, "half", |row| {
+        row.content = "alpha bravo".to_string()
+    })
+    .await;
+    seed(&store, "full", |row| {
+        row.content = "alpha bravo charlie delta".to_string()
+    })
+    .await;
+    let at = reply_as(
+        "admin",
+        serde_json::json!({ "namespace": "probe", "threshold": 0.75 }),
+        &store,
+    )
+    .await;
+    assert_eq!(pairs_of(&at), vec![pair("full", "half")], "{at}");
+    let above = reply_as(
+        "admin",
+        serde_json::json!({ "namespace": "probe", "threshold": 0.76 }),
+        &store,
+    )
+    .await;
+    assert!(pairs_of(&above).is_empty(), "{above}");
 }
 
 /// With a trained model, the shown pair's relation distance is the forward
