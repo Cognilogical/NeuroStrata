@@ -139,6 +139,10 @@ pub struct OnceOnlyPlanIndexed {
 pub struct ReplyContext {
     pub scope: SessionScope,
     pub epoch: u64,
+    /// The epoch in which the context this reply was opened for was last
+    /// emptied: a wildcard give-back applies while it still matches, across
+    /// an End and Resume, and never to a context emptied since.
+    pub emptied_at: u64,
     /// The scope's wildcard-recovery generation when this reply was opened:
     /// [`DeliveredLedger::record_with_generation`] refuses the record if a
     /// `forget_request: "*"` landed while the reply was being planned.
@@ -278,6 +282,11 @@ struct RequestRecord {
 #[derive(Default)]
 struct ScopeState {
     epoch: u64,
+    /// The epoch in which this context was last emptied (startup, clear,
+    /// compaction). End advances `epoch` but keeps the delivered set for a
+    /// later Resume, so it leaves this alone. Epochs are never reused, so a
+    /// recreated scope never matches an old value.
+    emptied_at: u64,
     /// Bumped by wildcard recovery (`forget_all`), which keeps the epoch but
     /// invalidates every reply that was already being planned: its record
     /// must not re-add keys the recovery just released.
@@ -414,6 +423,7 @@ impl ScopeState {
     /// request id in the new one (F0376/V14).
     fn reset(&mut self, epoch: u64) {
         self.epoch = epoch;
+        self.emptied_at = epoch;
         self.delivered.clear();
         self.requests.clear();
     }
@@ -708,12 +718,14 @@ impl DeliveredLedger {
         let scope = SessionScope::new(namespace, &session, None);
         // One lock for both: a clear between the check and the epoch would
         // hand this reply the new context's epoch. (#758)
-        let epoch = {
+        let (epoch, emptied_at) = {
             let mut inner = self.lock();
             if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
                 return Ok(None);
             }
-            inner.begin(&scope, EpochStart::Resume)
+            let epoch = inner.begin(&scope, EpochStart::Resume);
+            let emptied_at = inner.scopes.get(&scope).map_or(0, |s| s.emptied_at);
+            (epoch, emptied_at)
         };
         match args.get("forget_request") {
             Some(serde_json::Value::String(r)) if !r.trim().is_empty() => {
@@ -752,6 +764,7 @@ impl DeliveredLedger {
         Ok(Some(ReplyContext {
             scope,
             epoch,
+            emptied_at,
             generation,
             request,
             pending,
@@ -900,14 +913,16 @@ impl DeliveredLedger {
         self.forget_all_in(scope, None).unwrap_or(0)
     }
 
-    /// [`Self::forget_all`], but with `Some(epoch)` only while the scope is
-    /// still in that epoch, checked under the same lock: a wildcard sent for
-    /// a context that has since been compacted must not erase what the new
-    /// context was sent. `None` when nothing was forgotten.
-    pub fn forget_all_in(&self, scope: &SessionScope, epoch: Option<u64>) -> Option<u64> {
+    /// [`Self::forget_all`], but with `Some(emptied_at)` only while the
+    /// context is the one that value names ([`ReplyContext::emptied_at`]),
+    /// checked under the same lock: a wildcard sent for a context that has
+    /// since been emptied must not erase what the new context was sent,
+    /// while one that raced an End still clears the set a Resume keeps.
+    /// `None` when nothing was forgotten.
+    pub fn forget_all_in(&self, scope: &SessionScope, emptied_at: Option<u64>) -> Option<u64> {
         let mut inner = self.lock();
         let state = inner.scopes.get_mut(scope)?;
-        if epoch.is_some_and(|e| e != state.epoch) {
+        if emptied_at.is_some_and(|e| e != state.emptied_at) {
             return None;
         }
         state.delivered.clear();

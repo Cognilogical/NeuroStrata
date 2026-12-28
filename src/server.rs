@@ -3495,14 +3495,14 @@ fn file_touch_path_key(path: &str) -> String {
 /// `"*"` forgets everything the scope recorded this epoch and refuses the
 /// records of calls still in flight; any other id gives back that request.
 /// Shared by the `file_touch` and `golden_rules` triggers. With
-/// `Some(epoch)`, a `"*"` clears only while the scope is still in that
-/// epoch. Returns the generation this call's own last `"*"` left, if it
+/// `Some(emptied_at)` ([`crate::context::delivered::ReplyContext::emptied_at`]), a `"*"` clears only
+/// while the context has not been emptied since. Returns the generation this call's own last `"*"` left, if it
 /// cleared anything.
 pub(crate) fn apply_forget_requests(
     delivered: &crate::context::delivered::DeliveredLedger,
     scope: &crate::context::delivered::SessionScope,
     forget_request: Option<&Value>,
-    epoch: Option<u64>,
+    emptied_at: Option<u64>,
 ) -> Option<u64> {
     let mut own_generation = None;
     let given_back: Vec<&str> = match forget_request {
@@ -3516,7 +3516,9 @@ pub(crate) fn apply_forget_requests(
         .filter(|r| !r.is_empty())
     {
         if request == "*" {
-            own_generation = delivered.forget_all_in(scope, epoch).or(own_generation);
+            own_generation = delivered
+                .forget_all_in(scope, emptied_at)
+                .or(own_generation);
         } else {
             delivered.forget_request(scope, request);
         }

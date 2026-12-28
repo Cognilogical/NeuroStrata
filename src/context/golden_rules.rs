@@ -195,13 +195,14 @@ pub async fn golden_rules_plan(
         // This call's own wildcard must not refuse its own record; another
         // call's wildcard, even one landing now, still must. So only the
         // generation this call's "*" left is adopted, read under its lock.
-        // Scoped to the epoch this reply opened: after a compaction the
-        // wildcard has nothing of this context left to give back.
+        // Scoped to the context this reply opened: once it is emptied the
+        // wildcard has nothing of it left to give back, while an End and
+        // Resume keep the set it must still clear.
         if let Some(generation) = crate::server::apply_forget_requests(
             delivered,
             &rc.scope,
             forget.as_ref(),
-            Some(rc.epoch),
+            Some(rc.emptied_at),
         ) {
             rc.generation = generation;
         }
@@ -2615,6 +2616,46 @@ mod plan_tests {
         let both = strings(&["gr-1", "gr-2"]);
         assert_eq!(shown(&call(&store, &ledger, own).await), both);
         assert!(shown(&call(&store, &ledger, tracked("r3")).await).is_empty());
+    }
+
+    /// Through the trigger: a compaction after this reply opened, and a rule
+    /// the new context was sent, survive this call's `"*"`.
+    #[tokio::test]
+    async fn golden_rules_wildcard_after_compaction_keeps_new_context() {
+        let (_tmp, store, ledger) = one_held().await;
+        let hook_ledger = ledger.clone();
+        let key = "gr-2#new-context".to_string();
+        let hook_key = key.clone();
+        let _hook = set_after_open_hook(move || {
+            hook_ledger.begin_session_epoch(&scope(), EpochStart::Compact);
+            let epoch = hook_ledger.epoch(&scope());
+            let _ = hook_ledger.record(&scope(), Some(epoch), Some("b1"), false, &[hook_key]);
+        });
+        let wildcard = merged(
+            tracked("r2"),
+            json!({"give_back_only": true, "forget_request": "*"}),
+        );
+        let _ = call(&store, &ledger, wildcard).await;
+        assert!(ledger.is_delivered(&scope(), &key));
+    }
+
+    /// Through the trigger: an End after this reply opened still lets its
+    /// `"*"` clear the set a Resume keeps, so the rule is sent again.
+    #[tokio::test]
+    async fn golden_rules_wildcard_racing_end_clears_for_resume() {
+        let (_tmp, store, ledger) = one_held().await;
+        let hook_ledger = ledger.clone();
+        let _hook = set_after_open_hook(move || {
+            hook_ledger.end_session(&scope());
+        });
+        let wildcard = merged(
+            tracked("r2"),
+            json!({"give_back_only": true, "forget_request": "*"}),
+        );
+        let _ = call(&store, &ledger, wildcard).await;
+        ledger.begin_session_epoch(&scope(), EpochStart::Resume);
+        let both = strings(&["gr-1", "gr-2"]);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r3")).await), both);
     }
 
     /// A `"*"` sent for a context that has since been compacted leaves what
