@@ -63,14 +63,14 @@ pub(crate) fn refuse_other_row(
 ) -> Option<String> {
     locks
         .filter(|l| l.locked != read)
-        .map(|_| changed_while_read(id, "supersede"))
+        .map(|_| changed_while_read(id))
 }
 
-/// The refusal of a task write whose row changed between its reads (another
-/// row read under the lock, or a live task found only on the second read):
-/// nothing was written, and the same call may simply be sent again.
-pub(crate) fn changed_while_read(id: &str, verb: &str) -> String {
-    format!("Task {id} changed while it was read; nothing was changed. Retry the {verb}.")
+/// The refusal of a task supersede whose row changed between its reads
+/// (another row read under the lock, or a live task found only on the second
+/// read): nothing was written, and the same call may simply be sent again.
+pub(crate) fn changed_while_read(id: &str) -> String {
+    format!("ERROR: task {id} changed while it was read; nothing was changed. Retry the supersede.")
 }
 
 /// Takes a task supersede's locks. A task's replacement copies the old row,
@@ -129,38 +129,5 @@ pub(crate) async fn lock_task_supersede(
             }))
         }
         _ => Ok(None),
-    }
-}
-
-/// Why a read under a held claim lock gave no row to write.
-pub(super) enum LockedRead {
-    Failed(String),
-    /// The id resolved to this other row, whose claims the lock does not hold.
-    Elsewhere(String),
-}
-
-impl LockedRead {
-    /// The reply for a write that read no row it may change.
-    pub(super) fn refusal(self, id: &str, verb: &str) -> String {
-        match self {
-            LockedRead::Failed(e) => e,
-            LockedRead::Elsewhere(_) => changed_while_read(id, verb),
-        }
-    }
-}
-
-/// The task at `locked_id`, read under that id's claim lock, which the caller
-/// holds. Another spelling can resolve to a different row (a canonical row
-/// stored meanwhile); a write there would run under the wrong lock, so that
-/// row is named instead of returned.
-pub(super) async fn load_locked(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    locked_id: &str,
-) -> Result<(Task, Vec<f32>), LockedRead> {
-    match load_task(store, namespace, locked_id).await {
-        Ok((task, _)) if task.id != locked_id => Err(LockedRead::Elsewhere(task.id)),
-        Ok(found) => Ok(found),
-        Err(e) => Err(LockedRead::Failed(e)),
     }
 }

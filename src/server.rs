@@ -13277,7 +13277,7 @@ async fn handle_supersede_memory(
     // Every other reason the task locks were not taken is refused above, so a
     // live task without them became one between the two reads.
     if old_payload.memory_type == "task" && task_locks.is_none() {
-        return crate::task::changed_while_read(id, "supersede");
+        return crate::task::changed_while_read(id);
     }
 
     // Capture any future expiry to transfer to the replacement, keeping the
@@ -37403,7 +37403,7 @@ mod context_plan_tests {
 
     /// A snapshot seeded with in-progress tasks in `root`, each with a claim
     /// object `(id, holder session, ended, handoff note)`.
-    pub(super) async fn handoff_snapshot_store(
+    async fn handoff_snapshot_store(
         root: &std::path::Path,
         tasks: &[(&str, &str, bool, &str)],
     ) -> Arc<dyn crate::traits::VectorStore> {
@@ -37495,7 +37495,7 @@ mod context_plan_tests {
         serde_json::from_str::<Vec<serde_json::Value>>(line).unwrap()
     }
 
-    pub(super) fn handoff_root() -> (tempfile::TempDir, std::path::PathBuf) {
+    fn handoff_root() -> (tempfile::TempDir, std::path::PathBuf) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
         std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();

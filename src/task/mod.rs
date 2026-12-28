@@ -24,10 +24,10 @@ pub mod routing;
 mod ruling_text;
 pub mod session_events;
 
+use replacement::refuse_write_to_replaced;
 pub(crate) use replacement::{
     changed_while_read, lock_task_supersede, refuse_other_row, replaced_by,
 };
-use replacement::{load_locked, refuse_write_to_replaced, LockedRead};
 use ruling_text::ruling_nudge;
 #[cfg(test)]
 use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
@@ -10373,9 +10373,9 @@ pub async fn task_claim_with_delivery(
     let lock = claim_lock(&effective_id);
     let _claim_guard = lock.lock().await;
 
-    let (mut task, vector) = match load_locked(&store, &namespace, &effective_id).await {
+    let (mut task, vector) = match load_task(&store, &namespace, &effective_id).await {
         Ok(found) => found,
-        Err(read) => return read.refusal(&effective_id, "claim"),
+        Err(e) => return e,
     };
     let id = task.id.clone();
     // A replaced row names its replacement before any other refusal.
@@ -11087,9 +11087,9 @@ pub async fn handle_task_update(
         None => None,
     };
 
-    let (mut task, mut vector) = match load_locked(&store, &namespace, &effective_id).await {
+    let (mut task, mut vector) = match load_task(&store, &namespace, &effective_id).await {
         Ok(found) => found,
-        Err(read) => return read.refusal(&effective_id, "update"),
+        Err(e) => return e,
     };
     let id = task.id.clone();
     // The supersede closed this row: every write, a note or a release
@@ -12688,9 +12688,7 @@ pub async fn handle_task_complete(
     let complete_lock = claim_lock(&effective_id);
     let _complete_guard = complete_lock.lock().await;
 
-    let (task, vector) = load_locked(&store, &namespace, &effective_id)
-        .await
-        .map_err(|read| read.refusal(&effective_id, "completion"))?;
+    let (task, vector) = load_task(&store, &namespace, &id).await?;
     let id = task.id.clone();
     // Checked again under the lock: a supersede may have closed the row since
     // the early read.
