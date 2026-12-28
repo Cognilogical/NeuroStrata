@@ -364,18 +364,13 @@ fn mask_rust_literals(text: &str) -> Option<Vec<char>> {
 }
 
 /// 1-based inclusive line ranges strictly inside the body of a
-/// `#[cfg(test)]` module, function, impl, trait, struct or enum: the
-/// lines after the one holding its `{` and before the one holding the
-/// matching `}`. The attribute and the item's header and closing lines are
-/// never inside a range, so a change there (adding the attribute, or moving
-/// it onto another item) still counts. An attribute on anything else (a
-/// field, variant, match arm or statement) marks no lines, so the code after
-/// it is never taken for test code. `None` when brackets do not match.
+/// `#[cfg(test)] mod <name> { ... }` test module: the lines after the one
+/// holding its `{` and before the one holding the matching `}`. Only test
+/// modules count, not other `#[cfg(test)]` items, so the header never holds
+/// generics or expressions to misread. The attribute, the `mod` line and the
+/// closing line are never inside a range. `None` when brackets do not match.
 fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
     const ATTR: &str = "#[cfg(test)]";
-    // Not `union`: it is also a legal field or variant name.
-    const ITEMS: [&str; 6] = ["mod", "fn", "impl", "trait", "struct", "enum"];
-    const QUALIFIERS: [&str; 6] = ["pub", "unsafe", "async", "const", "extern", "default"];
     let masked = mask_rust_literals(text)?;
     let len = masked.len();
     let line_of = |idx: usize| 1 + masked[..idx].iter().filter(|&&ch| ch == '\n').count();
@@ -419,61 +414,28 @@ fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
         while masked.get(j) == Some(&'#') && masked.get(j + 1) == Some(&'[') {
             j = skip_ws(past_group(j + 1, '[', ']')?);
         }
-        let mut word = word_at(j);
-        while QUALIFIERS.contains(&word.as_str()) {
-            j = skip_ws(j + word.len());
-            if word == "pub" && masked.get(j) == Some(&'(') {
+        if word_at(j) == "pub" {
+            j = skip_ws(j + 3);
+            if masked.get(j) == Some(&'(') {
                 j = skip_ws(past_group(j, '(', ')')?);
             }
-            word = word_at(j);
         }
-        // An item keyword is followed by a name (or `<` after `impl`); `fn`
-        // as a field type (`fn()`) is not an item.
-        let after = j + word.len();
-        let named = masked.get(after).is_some_and(|ch| ch.is_whitespace())
-            && masked.get(skip_ws(after)).is_some_and(|&ch| {
-                ch.is_alphabetic() || ch == '_' || (word == "impl" && ch == '<')
-            });
-        if !ITEMS.contains(&word.as_str()) || !named {
+        // `mod`, whitespace, a name, then the body's `{`.
+        let after_mod = j + 3;
+        let is_mod =
+            word_at(j) == "mod" && masked.get(after_mod).is_some_and(|ch| ch.is_whitespace());
+        let name = if is_mod {
+            word_at(skip_ws(after_mod))
+        } else {
+            String::new()
+        };
+        let open = skip_ws(skip_ws(after_mod) + name.len());
+        if name.is_empty() || masked.get(open) != Some(&'{') {
             i += attr.len();
             continue;
         }
-        // The header runs to the body's `{` outside (), [] and <>; a `;`
-        // there first means the item has no body here. A brace inside
-        // generics (`<const N: usize = { 4 }>`) belongs to the header. An
-        // unmatched closer means the attribute was not on an item.
-        let mut depth = 0isize;
-        let mut body = None;
-        while j < len {
-            match masked[j] {
-                '(' | '[' | '<' => depth += 1,
-                '>' if j > 0 && matches!(masked[j - 1], '-' | '=') => {}
-                ')' | ']' | '>' => depth -= 1,
-                '{' if depth > 0 => {
-                    j = past_group(j, '{', '}')?;
-                    continue;
-                }
-                '{' | ';' | '}' if depth == 0 => {
-                    body = Some(masked[j] == '{');
-                    break;
-                }
-                _ => {}
-            }
-            if depth < 0 {
-                break;
-            }
-            j += 1;
-        }
-        if j >= len {
-            return None;
-        }
-        if body != Some(true) {
-            i = j + 1;
-            continue;
-        }
-        let open_line = line_of(j);
-        let end = past_group(j, '{', '}')?;
-        let close_line = line_of(end - 1);
+        let end = past_group(open, '{', '}')?;
+        let (open_line, close_line) = (line_of(open), line_of(end - 1));
         if close_line > open_line + 1 {
             ranges.push((open_line + 1, close_line - 1));
         }
@@ -482,12 +444,29 @@ fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
     Some(ranges)
 }
 
+/// `text` without the lines inside its test-module bodies: the code that is
+/// built outside tests. `None` when the text cannot be classified.
+fn production_lines(text: &str) -> Option<Vec<&str>> {
+    let ranges = cfg_test_line_ranges(text)?;
+    Some(
+        text.lines()
+            .enumerate()
+            .filter(|(i, _)| !ranges.iter().any(|&(a, b)| a <= i + 1 && i + 1 <= b))
+            .map(|(_, line)| line)
+            .collect(),
+    )
+}
+
 /// Whether every change to `rel_path` on the branch is test-only, so it
-/// does not count as a touch of the public surface (task neurostrata-yayj).
-/// The committed change (base against HEAD) and any uncommitted edit on top
-/// (HEAD against the working tree) are judged apart, so neither can hide the
-/// other. Anything that cannot be classified for sure counts as a real
-/// change.
+/// does not count as a touch of the public surface (task neurostrata-yayj):
+/// a test file, or a `.rs` file whose code outside its `#[cfg(test)] mod`
+/// bodies is line-for-line the same before and after. Comparing what is left
+/// (not where the changed lines sit) also catches an edit that moves code
+/// into or out of a test module. The committed change (base against HEAD)
+/// and any uncommitted edit on top (HEAD against the working tree) are
+/// judged apart, so neither can hide the other; with no committed range only
+/// the uncommitted edit is judged. Anything that cannot be classified for
+/// sure, including an added or deleted file, counts as a real change.
 fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
     if is_test_path(rel_path) {
         return true;
@@ -495,7 +474,6 @@ fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
     if !rel_path.ends_with(".rs") {
         return false;
     }
-    // Without a committed range only the uncommitted edit is judged.
     let range = crate::workflow::connector::committed_diff_range(root);
     let base = match range.as_deref() {
         Some(range) => match range.split("..").next().filter(|b| !b.is_empty()) {
@@ -504,97 +482,33 @@ fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
         },
         None => None,
     };
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
+    // A revision's copy of the file; `None` is the working tree.
+    let text_at = |rev: Option<&str>| match rev {
+        Some(rev) => std::process::Command::new("git")
+            .args(["show", &format!("{rev}:{rel_path}")])
             .current_dir(root)
             .output()
             .ok()
             .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    // A revision's copy of the file; `None` is the working tree.
-    let text_at = |rev: Option<&str>| match rev {
-        Some(rev) => git(&["show", &format!("{rev}:{rel_path}")]),
+            .and_then(|out| String::from_utf8(out.stdout).ok()),
         None => std::fs::read_to_string(root.join(rel_path)).ok(),
     };
-    let ranges_at = |rev: Option<&str>| text_at(rev).as_deref().and_then(cfg_test_line_ranges);
-    let covered = |ranges: &[(usize, usize)], (start, count): (usize, usize)| {
-        count == 0
-            || ranges
-                .iter()
-                .any(|&(a, b)| a <= start && start + count - 1 <= b)
-    };
+    let committed = base.map(|base| (Some(base), Some("HEAD")));
     let mut changed = false;
-    let committed = base.map(|base| (base, Some("HEAD")));
-    for (old_rev, new_rev) in committed.into_iter().chain([("HEAD", None)]) {
-        let mut args = vec![
-            "diff",
-            "-U0",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            old_rev,
-        ];
-        args.extend(new_rev);
-        args.extend(["--", rel_path]);
-        let Some(hunks) = git(&args).as_deref().and_then(diff_hunks) else {
+    for (old_rev, new_rev) in committed.into_iter().chain([(Some("HEAD"), None)]) {
+        let (Some(old), Some(new)) = (text_at(old_rev), text_at(new_rev)) else {
             return false;
         };
-        if hunks.is_empty() {
+        if old.lines().eq(new.lines()) {
             continue;
         }
         changed = true;
-        let old_ranges = if hunks.iter().any(|(old, _)| old.1 > 0) {
-            match ranges_at(Some(old_rev)) {
-                Some(r) => r,
-                None => return false,
-            }
-        } else {
-            Vec::new()
-        };
-        let new_ranges = if hunks.iter().any(|(_, new)| new.1 > 0) {
-            match ranges_at(new_rev) {
-                Some(r) => r,
-                None => return false,
-            }
-        } else {
-            Vec::new()
-        };
-        if !hunks
-            .iter()
-            .all(|&(old, new)| covered(&old_ranges, old) && covered(&new_ranges, new))
-        {
-            return false;
+        match (production_lines(&old), production_lines(&new)) {
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
         }
     }
     changed
-}
-
-/// Old-side and new-side (start, count) of one `-U0` hunk.
-type Hunk = ((usize, usize), (usize, usize));
-
-/// The (start, count) of removed old-side and added new-side lines of each
-/// hunk in a `-U0` diff. `None` for a binary diff or a header it cannot read.
-fn diff_hunks(diff: &str) -> Option<Vec<Hunk>> {
-    let parse = |spec: &str| -> Option<(usize, usize)> {
-        let (start, count) = spec.split_once(',').unwrap_or((spec, "1"));
-        Some((start.parse().ok()?, count.parse().ok()?))
-    };
-    let mut hunks = Vec::new();
-    for line in diff.lines() {
-        if line.starts_with("Binary files") || line.starts_with("GIT binary patch") {
-            return None;
-        }
-        let Some(header) = line.strip_prefix("@@ ") else {
-            continue;
-        };
-        let mut fields = header.split(' ');
-        let old = fields.next()?.strip_prefix('-').and_then(parse)?;
-        let new = fields.next()?.strip_prefix('+').and_then(parse)?;
-        hunks.push((old, new));
-    }
-    Some(hunks)
 }
 
 pub fn evaluate_doc_gate(
@@ -1453,19 +1367,46 @@ mod tests {
         assert_eq!(cfg_test_line_ranges(variant), Some(vec![]));
         let arm = "fn f(x: u8) {\n    match x {\n        #[cfg(test)]\n        1 => {}\n        _ => {\n            run();\n        }\n    }\n}\n";
         assert_eq!(cfg_test_line_ranges(arm), Some(vec![]));
-        // Qualifiers, extra attributes and a `;` inside the header still find
-        // the body; a body-less item marks nothing.
-        let item = "#[cfg(test)]\n#[inline]\npub(crate) async fn f(x: [u8; 4]) {\n    body();\n}\n#[cfg(test)]\nmod m;\n";
-        assert_eq!(cfg_test_line_ranges(item), Some(vec![(4, 4)]));
+        // Only test modules count: a `#[cfg(test)]` fn, impl or struct marks
+        // nothing, and neither does a body-less `mod m;`. `pub(...)` and
+        // stacked attributes before `mod` are fine.
+        let item = "#[cfg(test)]\n#[inline]\npub(crate) async fn f(x: [u8; 1 << 2]) {\n    body();\n}\n#[cfg(test)]\nimpl<T> W<T> {\n    fn t() {}\n}\n#[cfg(test)]\nmod m;\n#[cfg(test)]\n#[rustfmt::skip]\npub(crate) mod t {\n    fn t() {}\n}\n";
+        assert_eq!(cfg_test_line_ranges(item), Some(vec![(15, 15)]));
         // A keyword used as a name, or `fn` as a field type, is not an item.
         let named = "struct S {\n    #[cfg(test)]\n    pub union: bool,\n}\nenum E {\n    #[cfg(test)]\n    union,\n    Live {\n        f: u8,\n    },\n}\nstruct H(#[cfg(test)] fn(), u8);\nimpl S {\n    pub fn a() {\n        prod();\n    }\n}\n";
         assert_eq!(cfg_test_line_ranges(named), Some(vec![]));
-        // A brace inside generics belongs to the header, not the body.
         let generic = "#[cfg(test)]\nstruct S<const N: usize = {\n    4\n}> {\n    f: u8,\n}\n";
-        assert_eq!(cfg_test_line_ranges(generic), Some(vec![(5, 5)]));
+        assert_eq!(cfg_test_line_ranges(generic), Some(vec![]));
         // A raw C string is blanked like any other literal.
         let c_str = "const X: &CStr = cr#\" \" #[cfg(test)] mod fake {\npayload\n} \" \"#;\n";
         assert_eq!(cfg_test_line_ranges(c_str), Some(vec![]));
+    }
+
+    #[test]
+    fn removing_comment_delimiters_inside_a_test_module_still_needs_a_doc_update() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        let commented =
+            "fn v1() {}\n#[cfg(test)]\nmod tests {\n/*\n}\npub fn live() {}\nmod next {\n*/\n}\n";
+        std::fs::write(root.join("src").join("server.rs"), commented).unwrap();
+        run_git(root, &["commit", "-q", "-am", "commented code in tests"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        // Both deleted lines sat inside the test module, but `live` is now
+        // built outside tests.
+        let exposed = commented.replace("/*\n", "").replace("*/\n", "");
+        std::fs::write(root.join("src").join("server.rs"), exposed).unwrap();
+        run_git(root, &["commit", "-q", "-am", "expose live"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
     }
 
     #[test]
