@@ -1920,6 +1920,13 @@ pub(super) fn raw_distance_row_passes(
     if memory_type == "task" && crate::rebac::is_damaged_metadata(metadata) {
         return false;
     }
+    // Only open work is offered: a done task is dropped here, before the
+    // caller's limit, so every task row returned is one that is not done.
+    if memory_type == "task"
+        && crate::task::gate::task_status_of(metadata) == crate::task::machine::Status::Done
+    {
+        return false;
+    }
     // ns-748: exclude superseded/staged-unpublished scoped rows.
     active.reaches(id, namespace, memory_type, metadata)
 }

@@ -722,3 +722,40 @@ async fn task_scope_limit_zero_is_empty_and_exhausted_only_without_rows() {
     assert!(page.rows.is_empty());
     assert!(!page.exhausted, "a row exists past a zero limit");
 }
+
+#[tokio::test]
+async fn task_scope_skips_done_tasks_before_the_limit() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    for i in 0..5 {
+        put_task_row(
+            &store,
+            &format!("t-done-{i}"),
+            v.clone(),
+            json!({"task": {"status": "done"}}),
+        )
+        .await;
+    }
+    put_task_row(
+        &store,
+        "t-open",
+        vec![0.9, 0.1, 0.0, 0.0],
+        json!({"task": {"status": "open"}}),
+    )
+    .await;
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(2))
+        .await
+        .expect("task lookup answers");
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["t-open"],
+        "nearer done tasks do not use up the limit"
+    );
+    assert!(store
+        .task_row_still_eligible("probe", "t-done-0")
+        .await
+        .expect("re-read answers")
+        .is_none());
+}
