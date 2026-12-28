@@ -116,3 +116,54 @@ async fn a_session_end_leaves_another_sessions_replacement_alone() {
     let (_, after) = f.store.get(NS, "t-1-new").await.unwrap().unwrap();
     assert_eq!(after.metadata, before.metadata);
 }
+
+/// A compaction reaches the replacement of a task replaced after its listing,
+/// as an end does: the handoff lands there and the claim stays live.
+#[tokio::test]
+async fn a_compaction_hands_off_to_the_replacement_and_keeps_its_claim() {
+    let f = fixture().await;
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+    let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+    let store: Arc<dyn VectorStore> = flaky.clone();
+    let listing = f.store.list(NS, None, Some("task")).await.unwrap();
+    let (vector, row) = f.store.get(NS, "t-1").await.unwrap().unwrap();
+    f.store.upsert(NS, "t-1-new", vector, row).await.unwrap();
+    let (vector, mut row) = f.store.get(NS, "t-1").await.unwrap().unwrap();
+    row.metadata["valid_to"] = json!(NOW - 10);
+    row.metadata["superseded_by"] = json!("t-1-new");
+    f.store.upsert(NS, "t-1", vector, row).await.unwrap();
+    *flaky.stale_list.lock().unwrap() = Some(listing);
+    let (_, old_before) = f.store.get(NS, "t-1").await.unwrap().unwrap();
+    let handoffs = |row: &crate::traits::MemoryPayload| {
+        row.metadata["task"]["history"]
+            .as_array()
+            .map(|h| {
+                h.iter()
+                    .filter(|e| {
+                        e["note"]
+                            .as_str()
+                            .is_some_and(|n| n.starts_with("handoff ("))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let (_, new_before) = f.store.get(NS, "t-1-new").await.unwrap().unwrap();
+    let mut compact = event("compact", "ses-a", &f.root());
+    compact["excerpt"] = json!("Halfway");
+    let compacted =
+        handle_session_event_at(SessionEvent::from_json(&compact), store, "admin", NOW + 5).await;
+    assert_eq!(compacted["ok"], json!(true), "{compacted}");
+    let (_, new_after) = f.store.get(NS, "t-1-new").await.unwrap().unwrap();
+    assert!(
+        handoffs(&new_after) > handoffs(&new_before),
+        "the replacement carries the handoff: {}",
+        new_after.metadata
+    );
+    assert!(
+        claim_of(&f.store, "t-1-new").await.ended.is_none(),
+        "a compaction does not end the claim: {compacted}"
+    );
+    let (_, old_after) = f.store.get(NS, "t-1").await.unwrap().unwrap();
+    assert_eq!(old_after.metadata, old_before.metadata);
+}
