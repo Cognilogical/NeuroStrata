@@ -319,9 +319,12 @@ impl VectorStore for LadybugStore {
             // writes or be linked as existing memories.
             let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
-            // The task scope drops done rows in the query itself, so it reads
-            // one row past the limit: enough to tell whether more rows exist.
-            // The other scopes still filter in Rust and read ten times over.
+            // The task scope drops done rows in the query itself and reads one
+            // row past the limit: enough to tell whether more rows exist. When
+            // the Rust filters below drop rows, it reads the next slice in the
+            // same store turn, doubling the slice each time, until the page is
+            // full or the rows run out. The other scopes read ten times over,
+            // once.
             const FETCH_MULTIPLIER: usize = 10;
             let fetch_limit = if is_task_scope {
                 limit.saturating_add(1)
@@ -360,107 +363,116 @@ impl VectorStore for LadybugStore {
 
             // The task scope also returns the stored vector, for its length.
             let embedding_column = if is_task_scope { ", m.embedding" } else { "" };
-            let search_query = format!(
-                "MATCH (m:Memory) WHERE m.namespace = '{}' {} RETURN m.id, array_distance(m.embedding, {}) AS dist, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata{} ORDER BY dist ASC, m.id ASC LIMIT {}",
-                safe_ns, type_filter, vec_str, embedding_column, fetch_limit
-            );
-
-            let result = conn.query(&search_query)?;
             let mut out = Vec::new();
-            let mut sql_rows = 0usize;
-            let mut stopped_at_limit = false;
-            for row in result {
-                if out.len() >= limit {
-                    stopped_at_limit = true;
-                    break;
-                }
-                sql_rows += 1;
-                let row = row.row_result()?;
-                let id: String = format!("{}", row[0]);
-                let distance: f32 = match &row[1] {
-                    lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => *f,
-                    lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => *d as f32,
-                    _ => continue,
-                };
-                let content: String = format!("{}", row[2]);
-                let user_id: String = format!("{}", row[3]);
-                let memory_type: String = format!("{}", row[4]);
-                let agent_name: String = format!("{}", row[5]);
-                let location: String = format!("{}", row[6]);
-                let location_lines: String = format!("{}", row[7]);
-                let metadata_str: String = format!("{}", row[8]);
-                let metadata_val: Value =
-                    parse_metadata_or_warn(&metadata_str, "metadata");
+            let mut skip = 0usize;
+            let mut slice = fetch_limit;
+            let exhausted = loop {
+                let search_query = format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{}' {} RETURN m.id, array_distance(m.embedding, {}) AS dist, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata{} ORDER BY dist ASC, m.id ASC SKIP {} LIMIT {}",
+                    safe_ns, type_filter, vec_str, embedding_column, skip, slice
+                );
 
-                // Lifecycle filters (Rust side).
-                if !raw_distance_row_passes(
-                    &id,
-                    &namespace,
-                    &user_id,
-                    &memory_type,
-                    &metadata_val,
-                    &active,
-                    now,
-                ) {
-                    continue;
-                }
+                let result = conn.query(&search_query)?;
+                let mut sql_rows = 0usize;
+                let mut stopped_at_limit = false;
+                for row in result {
+                    if out.len() >= limit {
+                        stopped_at_limit = true;
+                        break;
+                    }
+                    sql_rows += 1;
+                    let row = row.row_result()?;
+                    let id: String = format!("{}", row[0]);
+                    let distance: f32 = match &row[1] {
+                        lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => *f,
+                        lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => *d as f32,
+                        _ => continue,
+                    };
+                    let content: String = format!("{}", row[2]);
+                    let user_id: String = format!("{}", row[3]);
+                    let memory_type: String = format!("{}", row[4]);
+                    let agent_name: String = format!("{}", row[5]);
+                    let location: String = format!("{}", row[6]);
+                    let location_lines: String = format!("{}", row[7]);
+                    let metadata_str: String = format!("{}", row[8]);
+                    let metadata_val: Value =
+                        parse_metadata_or_warn(&metadata_str, "metadata");
 
-                // Procedure scope: trigger match, not lapsed, not spent.
-                if is_procedure_scope {
-                    let trig_ok = proc_trigger
-                        .as_ref()
-                        .map(|t| {
-                            metadata_val
-                                .get("trigger")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s == t)
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(false);
-                    if !trig_ok {
+                    // Lifecycle filters (Rust side).
+                    if !raw_distance_row_passes(
+                        &id,
+                        &namespace,
+                        &user_id,
+                        &memory_type,
+                        &metadata_val,
+                        &active,
+                        now,
+                    ) {
                         continue;
                     }
-                    // lapsed?
-                    if is_retired_at(&metadata_val, now) {
-                        continue;
-                    }
-                    // spent?
-                    if let Some(rf) = metadata_val.get("remaining_fires") {
-                        if !rf.is_null() && rf.as_i64() == Some(0) {
+
+                    // Procedure scope: trigger match, not lapsed, not spent.
+                    if is_procedure_scope {
+                        let trig_ok = proc_trigger
+                            .as_ref()
+                            .map(|t| {
+                                metadata_val
+                                    .get("trigger")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s == t)
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        if !trig_ok {
                             continue;
                         }
+                        // lapsed?
+                        if is_retired_at(&metadata_val, now) {
+                            continue;
+                        }
+                        // spent?
+                        if let Some(rf) = metadata_val.get("remaining_fires") {
+                            if !rf.is_null() && rf.as_i64() == Some(0) {
+                                continue;
+                            }
+                        }
                     }
-                }
 
-                let stored_norm = if is_task_scope {
-                    let stored = vector_from_value(&row[9])?;
-                    Some(stored.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt() as f32)
-                } else {
-                    None
-                };
+                    let stored_norm = if is_task_scope {
+                        let stored = vector_from_value(&row[9])?;
+                        Some(stored.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt() as f32)
+                    } else {
+                        None
+                    };
 
-                out.push(crate::traits::RawDistanceCandidate {
-                    id,
-                    raw_distance: distance,
-                    payload: MemoryPayload {
-                        content,
-                        user_id,
-                        memory_type,
-                        agent_name: if agent_name == "unknown" || agent_name.is_empty() {
-                            None
-                        } else {
-                            Some(agent_name)
+                    out.push(crate::traits::RawDistanceCandidate {
+                        id,
+                        raw_distance: distance,
+                        payload: MemoryPayload {
+                            content,
+                            user_id,
+                            memory_type,
+                            agent_name: if agent_name == "unknown" || agent_name.is_empty() {
+                                None
+                            } else {
+                                Some(agent_name)
+                            },
+                            location,
+                            location_lines,
+                            metadata: metadata_val,
                         },
-                        location,
-                        location_lines,
-                        metadata: metadata_val,
-                    },
-                    stored_norm,
-                });
-            }
-            // Both conditions: the SQL fetch came back short of its cap (no
-            // row hidden by the cut) and the row limit did not stop the scan.
-            let exhausted = sql_rows < fetch_limit && !stopped_at_limit;
+                        stored_norm,
+                    });
+                }
+                // Both conditions: the slice came back short (no row hidden by
+                // the cut) and the row limit did not stop the scan.
+                let short = sql_rows < slice;
+                if !is_task_scope || out.len() >= limit || short || stopped_at_limit {
+                    break short && !stopped_at_limit;
+                }
+                skip = skip.saturating_add(sql_rows);
+                slice = slice.saturating_mul(2);
+            };
             Ok(crate::traits::RawDistancePage {
                 rows: out,
                 exhausted,

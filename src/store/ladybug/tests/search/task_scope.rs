@@ -150,11 +150,12 @@ async fn task_scope_exhaustion_needs_both_conditions() {
 }
 
 #[tokio::test]
-async fn task_scope_sql_cut_before_filters_not_exhausted() {
+async fn task_scope_reads_past_rows_the_store_filters() {
     let store = retired_test_store().await;
     let near = vec![1.0, 0.0, 0.0, 0.0];
-    // limit 20 -> the query reads 21 rows. 250 retired rows sit nearer than
-    // the one open task, so the cut hides it and every row read is filtered.
+    // limit 2 -> the first slice is 3 rows. 250 retired and 10 archived open
+    // tasks sit nearer than the two eligible ones; the store reads on, in the
+    // same turn, until the page is full.
     for i in 0..250 {
         put_task_row(
             &store,
@@ -164,14 +165,33 @@ async fn task_scope_sql_cut_before_filters_not_exhausted() {
         )
         .await;
     }
-    put_task_row(&store, "t-open", vec![0.6, 0.8, 0.0, 0.0], json!({})).await;
+    for i in 0..10 {
+        put_task_row(
+            &store,
+            &format!("t-archived-{i:02}"),
+            near.clone(),
+            json!({"archived": true, "task": {"status": "open"}}),
+        )
+        .await;
+    }
+    put_task_row(&store, "t-open-a", vec![0.8, 0.6, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-open-b", vec![0.6, 0.8, 0.0, 0.0], json!({})).await;
 
     let page = store
-        .nearest_page_by_raw_distance("probe", near, task_scope_query(20))
+        .nearest_page_by_raw_distance("probe", near.clone(), task_scope_query(2))
         .await
         .unwrap();
-    assert!(page.rows.is_empty());
-    assert!(!page.exhausted, "the SQL cut left rows behind");
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-open-a", "t-open-b"]);
+    assert!(page.exhausted, "the read reached the end of the rows");
+
+    let page = store
+        .nearest_page_by_raw_distance("probe", near, task_scope_query(1))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-open-a"]);
+    assert!(!page.exhausted, "a row past the limit was left behind");
 }
 
 #[tokio::test]

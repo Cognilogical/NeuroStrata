@@ -637,7 +637,8 @@ pub enum DedupCandidateScope {
     /// the rows it reads, the store then drops tasks with a damaged status or
     /// metadata that cannot be parsed, and the rows every raw-distance scope
     /// drops (retired, archived, mesh-conflicting, registry, inactive
-    /// generation); those can leave a page short of the limit.
+    /// generation, and rows written by `auto-ingestor`), and keeps reading
+    /// until the page is full or the rows run out.
     // Built only by tests until a caller uses the Task scope.
     #[cfg_attr(not(test), allow(dead_code))]
     Task,
