@@ -44,16 +44,20 @@ if [ -z "$RANGE" ]; then
 fi
 
 # Include renames so modified renames expose additions; R100 diffs have no added lines.
-CHANGED=$(git diff -M --name-only --diff-filter=AMR "$RANGE" | grep -E '\.md$' || true)
+# NUL-delimited (-z) names are never quoted, so any .md name is scanned.
+CHANGED=""
+while IFS= read -r -d '' file; do
+    case "$file" in *.md) CHANGED="$CHANGED$file"$'\n' ;; esac
+done < <(git diff -M -z --name-only --diff-filter=AMR "$RANGE")
 # Parallel indexed arrays instead of `declare -A`: stock macOS Bash 3.2 has no
 # associative arrays, and a rejected declaration used to skip the Markdown scan
 # while still exiting 0 (#320).
 RENAME_NEW=()
 RENAME_OLD=()
-while IFS=$'\t' read -r _status old new; do
+while IFS= read -r -d '' _status && IFS= read -r -d '' old && IFS= read -r -d '' new; do
     RENAME_NEW[${#RENAME_NEW[@]}]="$new"
     RENAME_OLD[${#RENAME_OLD[@]}]="$old"
-done < <(git diff -M --name-status --diff-filter=R "$RANGE")
+done < <(git diff -M -z --name-status --diff-filter=R "$RANGE")
 
 COUNT=0
 if [ -n "$CHANGED" ]; then

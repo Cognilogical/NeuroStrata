@@ -77,9 +77,10 @@ pub(crate) fn committed_diff_range(root: &Path) -> Option<String> {
 }
 
 /// A path from NUL-delimited Git output (`-z`): never quoted, and with
-/// renames off never `old -> new`, so it is taken as is.
+/// renames off never `old -> new`. Git always separates with `/`, so a `\\`
+/// is part of a file name and is kept.
 fn normalize_path(p: &str) -> String {
-    p.replace('\\', "/").trim_start_matches('/').to_string()
+    p.trim_start_matches('/').to_string()
 }
 
 /// Default Git-backed connector preserving the pre-existing hardwired behavior.

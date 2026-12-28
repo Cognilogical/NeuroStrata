@@ -189,6 +189,24 @@ if [ "$unicode_status" -eq 0 ] || ! grep -q 'TODO: work item in a non-ASCII file
     exit 1
 fi
 
+# A Markdown name git would still quote (a `"` in it) is scanned too. Such a
+# name cannot exist on Windows, so the case runs only where it can.
+quoted_repo="$TMP/quoted-name"
+new_repo "$quoted_repo"
+if ( : > "$quoted_repo/a\"b.md" ) 2>/dev/null; then
+    printf 'TODO: work item in a quoted file name\n' > "$quoted_repo/a\"b.md"
+    git -C "$quoted_repo" add -A
+    git -C "$quoted_repo" commit -q -m 'quoted name'
+    set +e
+    quoted_output=$(cd "$quoted_repo" && bash "$GATE" 2>&1)
+    quoted_status=$?
+    set -e
+    if [ "$quoted_status" -eq 0 ] || ! grep -q 'TODO: work item in a quoted file name' <<< "$quoted_output"; then
+        printf 'FAIL: a Markdown name git quotes must be scanned\n%s\n' "$quoted_output" >&2
+        exit 1
+    fi
+fi
+
 # The Lean gate opens on the shell classifier too. The pre-existing proof debt
 # sits below origin/main, so only src/formal_kernel_shell.rs is in the range:
 # without the classifier in the watch list the gate never looks and exits 0.

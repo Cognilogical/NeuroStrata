@@ -413,14 +413,15 @@ fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
     // kind, or the file is not classified.
     let mut depth_at = vec![0usize; len];
     let mut stack: Vec<char> = Vec::new();
-    for k in 0..len {
+    for (k, &ch) in masked.iter().enumerate() {
         depth_at[k] = stack.len();
-        match masked[k] {
+        match ch {
             '(' => stack.push(')'),
             '[' => stack.push(']'),
             '{' => stack.push('}'),
-            close @ (')' | ']' | '}') => {
-                if stack.pop() != Some(close) {
+            ')' | ']' | '}' => {
+                let expected = stack.pop();
+                if expected != Some(ch) {
                     return None;
                 }
             }
@@ -449,8 +450,12 @@ fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
     let mut ranges = Vec::new();
     let mut i = 0;
     while i + attr.len() <= len {
+        if masked[i..i + attr.len()] != attr[..] {
+            i += 1;
+            continue;
+        }
         let after_attribute = masked[..i].iter().rev().find(|ch| !ch.is_whitespace()) == Some(&']');
-        if masked[i..i + attr.len()] != attr[..] || depth_at[i] > 0 || after_attribute {
+        if depth_at[i] > 0 || after_attribute {
             i += 1;
             continue;
         }
