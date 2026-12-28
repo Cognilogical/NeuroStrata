@@ -207,6 +207,27 @@ if ( : > "$quoted_repo/a\"b.md" ) 2>/dev/null; then
     fi
 fi
 
+# A Markdown name with a newline, or one that looks like pathspec magic
+# (`:notes.md`), is scanned as the file it names. Neither name can exist on
+# Windows, so the cases run only where they can.
+for odd in $'a\nb.md' ':notes.md'; do
+    odd_repo="$TMP/odd-name-$RANDOM"
+    new_repo "$odd_repo"
+    if ( : > "$odd_repo/$odd" ) 2>/dev/null; then
+        printf 'TODO: work item in an odd file name\n' > "$odd_repo/$odd"
+        git -C "$odd_repo" add -A
+        git -C "$odd_repo" commit -q -m 'odd name'
+        set +e
+        odd_output=$(cd "$odd_repo" && bash "$GATE" 2>&1)
+        odd_status=$?
+        set -e
+        if [ "$odd_status" -eq 0 ] || ! grep -q 'TODO: work item in an odd file name' <<< "$odd_output"; then
+            printf 'FAIL: Markdown name %q must be scanned\n%s\n' "$odd" "$odd_output" >&2
+            exit 1
+        fi
+    fi
+done
+
 # The Lean gate opens on the shell classifier too. The pre-existing proof debt
 # sits below origin/main, so only src/formal_kernel_shell.rs is in the range:
 # without the classifier in the watch list the gate never looks and exits 0.

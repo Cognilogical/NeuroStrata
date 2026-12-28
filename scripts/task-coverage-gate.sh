@@ -15,7 +15,9 @@ command -v git >/dev/null 2>&1 || { echo "task-coverage-gate: no git — skippin
 
 # Path lists come back unquoted, so a non-ASCII Markdown name still ends in .md
 # and is scanned (task neurostrata-c40q).
-git() { command git -c core.quotePath=false "$@"; }
+# --literal-pathspecs: a file name such as `:notes.md` is a name, not
+# pathspec magic.
+git() { command git -c core.quotePath=false --literal-pathspecs "$@"; }
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 cd "$ROOT" || exit 0
@@ -44,10 +46,11 @@ if [ -z "$RANGE" ]; then
 fi
 
 # Include renames so modified renames expose additions; R100 diffs have no added lines.
-# NUL-delimited (-z) names are never quoted, so any .md name is scanned.
-CHANGED=""
+# NUL-delimited (-z) names are never quoted or split, and they stay whole in
+# an indexed array, so any .md name is scanned.
+CHANGED=()
 while IFS= read -r -d '' file; do
-    case "$file" in *.md) CHANGED="$CHANGED$file"$'\n' ;; esac
+    case "$file" in *.md) CHANGED[${#CHANGED[@]}]="$file" ;; esac
 done < <(git diff -M -z --name-only --diff-filter=AMR "$RANGE")
 # Parallel indexed arrays instead of `declare -A`: stock macOS Bash 3.2 has no
 # associative arrays, and a rejected declaration used to skip the Markdown scan
@@ -60,9 +63,8 @@ while IFS= read -r -d '' _status && IFS= read -r -d '' old && IFS= read -r -d ''
 done < <(git diff -M -z --name-status --diff-filter=R "$RANGE")
 
 COUNT=0
-if [ -n "$CHANGED" ]; then
-while IFS= read -r file; do
-    [ -n "$file" ] || continue
+if [ "${#CHANGED[@]}" -gt 0 ]; then
+for file in "${CHANGED[@]}"; do
     # Only inspect added lines (+...), never context (-) or unchanged text,
     # so the gate never blocks on legacy prose already in the repo.
     # Skip the archive directory — it contains historical records whose prose
@@ -83,7 +85,7 @@ while IFS= read -r file; do
             COUNT=$((COUNT + 1))
         fi
     done < <(git diff -M "$RANGE" -- "${diff_paths[@]}" | grep -E '^\+' | grep -vE '^\+\+\+' | grep -iE '(next move|todo:|todo :|fixme:|action item:|deferred:|open item|follow-up|remaining|next step|we should also|later we need to|still need to|must also fix|need to follow up)' || true)
-done <<< "$CHANGED"
+done
 else
     echo "task-coverage-gate: no markdown files changed — markdown check skipped"
 fi

@@ -642,6 +642,46 @@ mod tests {
         );
     }
 
+    /// A `\\` is part of a file name on Unix, not a separator: such a file
+    /// must not stand in for the `/` path of the same spelling.
+    #[cfg(unix)]
+    #[test]
+    fn git_connector_changed_paths_keep_backslashes_in_names() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .expect("git available in test env");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "worker@example.com"]);
+        run(&["config", "user.name", "worker"]);
+        std::fs::write(root.join("base.txt"), "v1").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "baseline"]);
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(root.join("docs\\committed.md"), "x").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "backslash name"]);
+        std::fs::write(root.join("docs\\dirty.md"), "x").unwrap();
+        let changed = GitWorkflowConnector.changed_paths(root);
+        for name in ["docs\\committed.md", "docs\\dirty.md"] {
+            assert!(
+                changed.iter().any(|p| p == name),
+                "{name} missing: {changed:?}"
+            );
+        }
+        assert!(
+            !changed.iter().any(|p| p.starts_with("docs/")),
+            "a backslash name became a docs/ path: {changed:?}"
+        );
+    }
+
     #[test]
     fn git_connector_install_triggers_writes_hooks_in_fresh_repo() {
         let dir = tempdir().unwrap();
