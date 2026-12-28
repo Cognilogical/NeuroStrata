@@ -1986,7 +1986,8 @@ test('a key shape right after an underscore is refused', () => {
     `mcp__ghp_${'A1'.repeat(10)}__read`,
     `x_sk-${'a1'.repeat(6)}`,
     `x_github_pat_${'A1'.repeat(10)}`,
-    'x_AKIAABCDEFGHIJKLMNOP_y'
+    'x_AKIAABCDEFGHIJKLMNOP_y',
+    `mcp__${'ab'.repeat(16)}__read`
   ])
     assert.ok(privacyProblems(text, run).length > 0, text)
 })

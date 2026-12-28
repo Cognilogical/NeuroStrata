@@ -805,7 +805,7 @@ export function privacyProblems(text, run) {
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
     [/\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i, 'a URL with credentials'],
     [
-      /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{6,}|github_pat_\w{6,}|AKIA[0-9A-Z]{16}(?![A-Za-z0-9]))|\b[0-9a-fA-F]{32,}\b|[A-Za-z0-9+/]{40,}={0,2}/,
+      /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{6,}|github_pat_\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))|[A-Za-z0-9+/]{40,}={0,2}/,
       'something shaped like a key'
     ]
   ]
