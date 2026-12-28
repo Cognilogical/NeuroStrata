@@ -1486,6 +1486,14 @@ async fn note_session_tasks(
                 continue;
             }
         };
+        // A replacement named by another spelling can resolve to a different
+        // row, whose claims this lock does not hold: report it for a retry.
+        if task.id != row_id {
+            w.did
+                .failed
+                .push(format!("{row_id}: resolves to {}; retry", task.id));
+            continue;
+        }
         // Replaced since the listing: its claim lives on in the replacement,
         // so the report goes on there in this same pass, under the
         // replacement's own lock and holder check. An expired row holds

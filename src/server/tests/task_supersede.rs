@@ -813,12 +813,190 @@ async fn guard_validate_does_not_count_a_replaced_task() {
     old.metadata["valid_to"] = serde_json::json!(chrono::Utc::now().timestamp() - 60);
     old.metadata["superseded_by"] = serde_json::json!("task-new");
     store
-        .upsert("probe", "task-old", vector, old)
+        .upsert("probe", "task-old", vector.clone(), old)
         .await
         .unwrap();
     let replaced = guard(store.clone()).await;
     assert!(
         replaced.contains("Zero-Action Start: no claimed"),
         "{replaced}"
+    );
+
+    // With a live task of another session in the namespace, naming the
+    // replaced row does not bind it as the caller's active task.
+    let mut bystander = payload("task-live");
+    bystander.memory_type = "task".to_string();
+    bystander.metadata = serde_json::json!({
+        "task": { "status": "in_progress", "assignee": "b", "session_id": "ses_B", "worktree": "/wt/b" }
+    });
+    store
+        .upsert("probe", "task-live", vector.clone(), bystander)
+        .await
+        .unwrap();
+    let named = |store: Arc<dyn VectorStore>| async move {
+        handle_guard_validate(
+            serde_json::json!({
+                "namespace": "probe",
+                "action_type": "bash",
+                "payload": serde_json::json!({ "command": "rm x" }).to_string(),
+                "cwd": "/wt/a",
+                "session_id": "ses_A",
+                "worktree": "/wt/a",
+                "active_task_id": "task-old"
+            }),
+            store,
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await
+    };
+    let bound = named(store.clone()).await;
+    assert_eq!(guard_bucket(&bound), "DeterministicReject", "{bound}");
+
+    // An expired row with no replacement is not active work either.
+    let mut expired = payload("task-old");
+    expired.memory_type = "task".to_string();
+    expired.metadata = serde_json::json!({
+        "task": { "status": "in_progress", "assignee": "a", "session_id": "ses_A" },
+        "valid_to": chrono::Utc::now().timestamp() - 60
+    });
+    store.delete("probe", "task-live").await.unwrap();
+    store
+        .upsert("probe", "task-old", vector, expired)
+        .await
+        .unwrap();
+    let lapsed = guard(store.clone()).await;
+    assert!(lapsed.contains("Zero-Action Start: no claimed"), "{lapsed}");
+}
+
+/// A supersede whose first read finds no task, while the second finds a live
+/// one (stored meanwhile), holds no task locks for it: it refuses and
+/// changes nothing.
+#[tokio::test]
+async fn a_task_found_only_on_the_second_read_is_not_superseded() {
+    let (inner, _) = store_with_one_rule("probe").await;
+    let gate = Arc::new(GateStore {
+        inner,
+        armed: std::sync::atomic::AtomicBool::new(false),
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        fail_next_get: std::sync::atomic::AtomicBool::new(false),
+        legacy_spelling: std::sync::Mutex::new(None),
+        unreadable: std::sync::Mutex::new(None),
+    });
+    let store: Arc<dyn VectorStore> = gate.clone();
+    let id = task_titled(&store, "the task").await;
+    let canonical =
+        crate::domain::canonicalize_id_for_namespace(&id, "probe").unwrap_or(id.clone());
+    *gate.legacy_spelling.lock().unwrap() =
+        Some(("unused-spelling".to_string(), canonical.clone(), 1));
+    let reply = handle_supersede_memory(
+        serde_json::json!({ "id": id, "namespace": "probe", "content": "the task, reworded" }),
+        Arc::new(StubEmbedder),
+        store.clone(),
+        quiet_bus(),
+    )
+    .await;
+    assert!(reply.contains("changed while it was read"), "{reply}");
+    let (_, row) = store.get("probe", &id).await.unwrap().unwrap();
+    assert!(
+        row.metadata.get("superseded_by").is_none(),
+        "{}",
+        row.metadata
+    );
+}
+
+/// An explicit null parent on a task supersede keeps the task's parent: only
+/// task_update changes it.
+#[tokio::test]
+async fn a_null_parent_on_a_task_supersede_keeps_the_parent() {
+    let (store, _) = store_with_one_rule("probe").await;
+    let id = task_titled(&store, "the child").await;
+    let (vector, mut row) = store.get("probe", &id).await.unwrap().unwrap();
+    row.metadata["contained_by"] = serde_json::json!(["epic-1"]);
+    store.upsert("probe", &id, vector, row).await.unwrap();
+    let reply = handle_supersede_memory(
+        serde_json::json!({
+            "id": id, "namespace": "probe", "content": "the child, reworded", "contained_by": null
+        }),
+        Arc::new(StubEmbedder),
+        store.clone(),
+        quiet_bus(),
+    )
+    .await;
+    let (_, old) = store.get("probe", &id).await.unwrap().unwrap();
+    let new_id = old.metadata["superseded_by"]
+        .as_str()
+        .unwrap_or_else(|| panic!("superseded: {reply}"))
+        .to_string();
+    let (_, new) = store.get("probe", &new_id).await.unwrap().unwrap();
+    assert_eq!(
+        new.metadata["contained_by"],
+        serde_json::json!(["epic-1"]),
+        "{reply}"
+    );
+}
+
+/// A snapshot names and renews the replacement of a session's task, never
+/// the replaced row, even when the retired row reads newer: the snapshot
+/// drops retired rows before it picks the active task.
+#[tokio::test]
+async fn a_snapshot_renews_the_replacement_not_the_replaced_row() {
+    use super::context_plan_tests::{handoff_root, handoff_snapshot_store};
+    let (_tmp, root) = handoff_root();
+    let note = "handoff (compact, 2026-12-08T10:00:00Z): status in_progress.";
+    let store = handoff_snapshot_store(&root, &[("task-a", "ses-a", false, note)]).await;
+    let old_seen = (chrono::Utc::now()
+        - chrono::Duration::seconds(crate::task::claim::SEEN_AT_REFRESH_SECS + 60))
+    .format("%Y-%m-%dT%H:%M:%SZ")
+    .to_string();
+    let (vector, mut row) = store.get("probe", "task-a").await.unwrap().unwrap();
+    let mut task = row.metadata["task"].as_object().unwrap().clone();
+    let mut c = crate::task::claim::read_claim(&row.metadata["task"]).unwrap();
+    c.seen_at = Some(old_seen.clone());
+    crate::task::claim::write_claim(&mut task, &c, Some("agent"));
+    row.metadata["task"] = serde_json::Value::Object(task);
+    let new_id = "0a1b2c3d-0000-4000-8000-000000000001";
+    store
+        .upsert("probe", new_id, vector.clone(), row.clone())
+        .await
+        .unwrap();
+    row.metadata["valid_to"] = serde_json::json!(chrono::Utc::now().timestamp() - 10);
+    row.metadata["superseded_by"] = serde_json::json!(new_id);
+    // The retired row reads newer, so only the retirement check keeps it out.
+    row.metadata["task"]["updated_at"] = serde_json::json!((chrono::Utc::now()
+        + chrono::Duration::seconds(60))
+    .format("%Y-%m-%dT%H:%M:%SZ")
+    .to_string());
+    store.upsert("probe", "task-a", vector, row).await.unwrap();
+
+    handle_get_snapshot(
+        serde_json::json!({
+            "namespace": "probe",
+            "project_root": root.to_string_lossy(),
+            "session_id": "ses-a",
+        }),
+        store.clone(),
+    )
+    .await
+    .expect("snapshot");
+    let seen = |id: &'static str| {
+        let store = store.clone();
+        async move {
+            let (_, row) = store.get("probe", id).await.unwrap().unwrap();
+            crate::task::claim::read_claim(&row.metadata["task"])
+                .unwrap()
+                .seen_at
+        }
+    };
+    assert_ne!(
+        seen(new_id).await,
+        Some(old_seen.clone()),
+        "the replacement is renewed"
+    );
+    assert_eq!(
+        seen("task-a").await,
+        Some(old_seen),
+        "the replaced row is not"
     );
 }

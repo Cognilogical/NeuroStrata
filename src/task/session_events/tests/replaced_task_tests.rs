@@ -29,7 +29,24 @@ async fn session_writes_skip_a_task_replaced_after_the_listing() {
     let (_, t1) = f.store.get(NS, "t-1").await.unwrap().unwrap();
     let (_, t2) = f.store.get(NS, "t-2").await.unwrap().unwrap();
 
-    let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
+    let handoffs = |row: &crate::traits::MemoryPayload| {
+        row.metadata["task"]["history"]
+            .as_array()
+            .map(|h| {
+                h.iter()
+                    .filter(|e| {
+                        e["note"]
+                            .as_str()
+                            .is_some_and(|n| n.starts_with("handoff ("))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let (_, new_before) = f.store.get(NS, "t-1-new").await.unwrap().unwrap();
+    let mut end = event("end", "ses-a", &f.root());
+    end["excerpt"] = json!("Done");
+    let end = SessionEvent::from_json(&end);
     let ended = handle_session_event_at(end, store.clone(), "admin", NOW + 5).await;
     assert_eq!(
         ended["ok"],
@@ -39,6 +56,13 @@ async fn session_writes_skip_a_task_replaced_after_the_listing() {
     assert!(
         claim_of(&f.store, "t-1-new").await.ended.is_some(),
         "the replacement's claim is ended: {ended}"
+    );
+    // The handoff goes where the work went on: the replacement is the target.
+    let (_, new_after) = f.store.get(NS, "t-1-new").await.unwrap().unwrap();
+    assert!(
+        handoffs(&new_after) > handoffs(&new_before),
+        "the replacement carries the handoff: {}",
+        new_after.metadata
     );
     let mut start = event("start", "ses-c", &f.root());
     start["replaces"] = json!("ses-b");
@@ -91,4 +115,32 @@ async fn a_session_end_leaves_another_sessions_replacement_alone() {
     );
     let (_, after) = f.store.get(NS, "t-1-new").await.unwrap().unwrap();
     assert_eq!(after.metadata, before.metadata);
+}
+
+/// A replacement named by another spelling of its id resolves to a row the
+/// end's lock does not cover: the end reports it for a retry and leaves
+/// that row's claim alone.
+#[tokio::test]
+async fn a_replacement_named_by_another_spelling_is_left_for_a_retry() {
+    let f = fixture().await;
+    let canonical = format!("{NS}::t-1-new");
+    let spelling = format!("{}::t-1-new", NS.to_uppercase());
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+    let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+    let store: Arc<dyn VectorStore> = flaky.clone();
+    let listing = f.store.list(NS, None, Some("task")).await.unwrap();
+    seed(&f.store, &canonical, ("ses-a", None), &f.root(), NOW).await;
+    let (vector, mut row) = f.store.get(NS, "t-1").await.unwrap().unwrap();
+    row.metadata["valid_to"] = json!(NOW - 10);
+    row.metadata["superseded_by"] = json!(spelling);
+    f.store.upsert(NS, "t-1", vector, row).await.unwrap();
+    *flaky.stale_list.lock().unwrap() = Some(listing);
+
+    let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
+    let ended = handle_session_event_at(end, store, "admin", NOW + 5).await;
+    assert!(ended.to_string().contains("retry"), "{ended}");
+    assert!(
+        claim_of(&f.store, &canonical).await.ended.is_none(),
+        "{ended}"
+    );
 }

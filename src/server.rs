@@ -13256,6 +13256,14 @@ async fn handle_supersede_memory(
             id
         );
     }
+    // Every other reason the task locks were not taken is refused above, so a
+    // live task without them became one between the two reads.
+    if old_payload.memory_type == "task" && task_locks.is_none() {
+        return format!(
+            "Memory {} changed while it was read; nothing was changed. Retry the supersede.",
+            id
+        );
+    }
 
     // Capture any future expiry to transfer to the replacement, keeping the
     // stored shape (integer, float or RFC 3339): a rewrite through as_i64
@@ -13394,7 +13402,13 @@ async fn handle_supersede_memory(
         // every carried value, because "superseded with X" while leaving a
         // stale pointer is the confident-wrong-answer failure again.
         for key in ["governs", "related_to", "contained_by"] {
-            if let Some(v) = arguments.get(key) {
+            // An explicit null parent on a task keeps the parent it has: only
+            // task_update changes a task's parent.
+            let task_parent_null = key == "contained_by" && old_payload.memory_type == "task";
+            if let Some(v) = arguments
+                .get(key)
+                .filter(|v| !(task_parent_null && v.is_null()))
+            {
                 obj.insert(key.to_string(), v.clone());
                 replaced.push(key.to_string());
             } else if key == "governs" && locations_wrote_governs {
@@ -37354,7 +37368,7 @@ mod context_plan_tests {
 
     /// A snapshot seeded with in-progress tasks in `root`, each with a claim
     /// object `(id, holder session, ended, handoff note)`.
-    async fn handoff_snapshot_store(
+    pub(super) async fn handoff_snapshot_store(
         root: &std::path::Path,
         tasks: &[(&str, &str, bool, &str)],
     ) -> Arc<dyn crate::traits::VectorStore> {
@@ -37446,7 +37460,7 @@ mod context_plan_tests {
         serde_json::from_str::<Vec<serde_json::Value>>(line).unwrap()
     }
 
-    fn handoff_root() -> (tempfile::TempDir, std::path::PathBuf) {
+    pub(super) fn handoff_root() -> (tempfile::TempDir, std::path::PathBuf) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
         std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
