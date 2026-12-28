@@ -1789,3 +1789,35 @@ test('a page names the checks that failed for its harness', () => {
     /Checks that failed|Every check/
   )
 })
+
+test("a harness's own reminder in a call result is not counted", () => {
+  const result = (extra) => ({
+    role: 'user',
+    content: [
+      {
+        type: 'tool_result',
+        tool_use_id: 'c1',
+        content: [{ type: 'text', text: '{"count":2}' }, ...extra]
+      }
+    ]
+  })
+  const reminder = (text) => ({
+    type: 'text',
+    text: `<system-reminder>\n${text}\n</system-reminder>`
+  })
+  const sizeWith = (extra) => {
+    const run = fakeRun({
+      scenarios: [
+        {
+          key: 'claude/plain/live',
+          requests: [{ body: anthropic('s', [result(extra)]) }],
+          calls: [{ callId: 'c1', neurostrata: true }]
+        }
+      ]
+    })
+    const r = run.scenarios.get('claude/plain/live').requests[0]
+    return pieces(r, run).find((p) => p.where === 'result:c1').bytes
+  }
+  assert.equal(sizeWith([reminder('a long list of tools')]), sizeWith([]))
+  assert.equal(sizeWith([reminder('1 token left')]), sizeWith([]))
+})

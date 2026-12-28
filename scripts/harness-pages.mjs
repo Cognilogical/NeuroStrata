@@ -470,7 +470,17 @@ export function pieces(request, run, prev) {
     if (isOwnCall(v)) return
     const id = callIdOf(v)
     if (id && !v.name && ours.has(id)) {
-      const text = JSON.stringify(v.content ?? v.output ?? '')
+      // Claude Code appends its own <system-reminder> to a tool result,
+      // with content that changes from run to run; it is not NeuroStrata's.
+      const content = v.content ?? v.output ?? ''
+      const text = JSON.stringify(
+        Array.isArray(content)
+          ? content.filter(
+              (c) =>
+                !(c?.type === 'text' && /^\s*<system-reminder>/.test(c.text))
+            )
+          : content
+      )
       found.push({
         kind: kindIn(text),
         where: `result:${id}`,
