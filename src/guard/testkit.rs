@@ -512,6 +512,7 @@ impl VectorStore for MockStore {
         _vector: Vec<f32>,
         query: RawDistanceQuery,
     ) -> Result<Vec<RawDistanceCandidate>> {
+        crate::traits::refuse_task_scope(&query.scope)?;
         let rows = self.rows.lock().expect("mock store lock");
         let mut out = Vec::new();
         for r in rows.iter().filter(|r| r.namespace == namespace) {
@@ -522,6 +523,7 @@ impl VectorStore for MockStore {
                 id: r.id.clone(),
                 raw_distance: 0.0,
                 payload: r.payload.clone(),
+                stored_norm: None,
             });
         }
         Ok(out)
@@ -531,8 +533,9 @@ impl VectorStore for MockStore {
         &self,
         namespace: &str,
         exact_content: &str,
-        _scope: DedupCandidateScope,
+        scope: DedupCandidateScope,
     ) -> Result<Vec<ExactContentCandidate>> {
+        crate::traits::refuse_task_scope(&scope)?;
         let rows = self.rows.lock().expect("mock store lock");
         Ok(rows
             .iter()
