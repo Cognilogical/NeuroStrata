@@ -376,12 +376,14 @@ impl VectorStore for LadybugStore {
                 let mut sql_rows = 0usize;
                 let mut stopped_at_limit = false;
                 for row in result {
+                    // A row that fails to read is an error, never proof that
+                    // another row exists past the limit.
+                    let row = row.row_result()?;
                     if out.len() >= limit {
                         stopped_at_limit = true;
                         break;
                     }
                     sql_rows += 1;
-                    let row = row.row_result()?;
                     let id: String = format!("{}", row[0]);
                     let distance: f32 = match &row[1] {
                         lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => *f,
