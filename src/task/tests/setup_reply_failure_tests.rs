@@ -299,12 +299,11 @@ fn task_setup_state_names_a_failed_registry_read() {
     );
 }
 
+/// A store built inside the setup's runtime.
+type StoreFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Arc<dyn VectorStore>>>>;
+
 /// The store refuses to create a task whose content starts with `prefix`.
-fn failing_task_write(
-    prefix: &'static str,
-) -> impl FnOnce(
-    Arc<dyn VectorStore>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<dyn VectorStore>>>> {
+fn failing_task_write(prefix: &'static str) -> impl FnOnce(Arc<dyn VectorStore>) -> StoreFuture {
     move |inner| {
         Box::pin(async move {
             Arc::new(FaultStore {

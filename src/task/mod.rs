@@ -5465,7 +5465,17 @@ pub(crate) fn session_root_denied(
         }
         marker_matches = true;
     }
-    if let Some(active) = read_session_object(&session_path) {
+    // A file that is there but cannot be read now cannot show whose it is:
+    // nothing is written to it.
+    let active = match read_session_file(&session_path) {
+        Ok(active) => active,
+        Err(err) => {
+            return Some(format!(
+                "an active_session.json that could not be read ({err})"
+            ))
+        }
+    };
+    if let Some(active) = active {
         if let Some(existing) = active.get("namespace").and_then(Value::as_str) {
             let existing = existing.trim();
             if !existing.is_empty() && !existing.eq_ignore_ascii_case(namespace) {
