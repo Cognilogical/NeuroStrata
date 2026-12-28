@@ -3901,7 +3901,8 @@ fn persist_session_file_classified(
     // A failed rule read takes the rule fields from the file (less rules a
     // working namespace read does not return as public); when the
     // file cannot say what it holds, they stay as they are (absent with no
-    // readable file) and the rest of the file is still written.
+    // readable file; the source list is still left out past the daemon's
+    // share of the file) and the rest of the file is still written.
     // A proof is extra: it never replaces a session file it cannot parse,
     // which may hold state a person or a plugin can still recover; only a
     // missing file starts empty.
@@ -4448,11 +4449,11 @@ fn persist_session_file_classified(
     }
 
     let mut serialized = serde_json::to_string_pretty(&active);
-    // The plugin reads at most this much of the file: past it, the optional
-    // source list goes first, so it never makes the whole file unreadable.
+    // Past the daemon's share of the file the plugin reads, the optional
+    // source list is left out.
     if serialized
         .as_ref()
-        .is_ok_and(|s| s.len() > rule_reread::SESSION_FILE_READ_LIMIT_BYTES)
+        .is_ok_and(|s| s.len() > rule_reread::SESSION_FILE_DAEMON_MAX_BYTES)
         && active
             .remove(rule_reread::GOLDEN_RULE_SOURCES_KEY)
             .is_some()
@@ -6126,7 +6127,8 @@ pub(crate) async fn refresh_active_session_file(
 /// written as usual, and the file's rule lines are kept (a line moves into the
 /// count-only notice only when the new handoff note leaves too little room;
 /// a file that does not say which rules it holds keeps its rule fields as
-/// they are).
+/// they are; the source list is still left out past the daemon's share of
+/// the file).
 pub(crate) async fn refresh_active_session_file_or_keep_rules(
     store: &Arc<dyn VectorStore>,
     project_root: &std::path::Path,
@@ -6704,21 +6706,31 @@ pub(crate) async fn refresh_session_file_after_memory_mutation(
         return;
     }
 
+    // Rules that cannot be collected are kept as the file has them, as on
+    // every other refresh path; the rest of the file is still written.
     let golden = match try_collect_golden_rules_public(store, namespace).await {
-        Ok(g) => g,
+        Ok(g) => Some(g),
         Err(err) => {
             tracing::warn!(
                 operation = "refresh_session_file_after_memory_mutation",
                 namespace = %namespace,
                 error = %err,
-                "could not read Golden Rules; leaving session file unchanged after memory mutation"
+                "could not read Golden Rules; the session file keeps its rules after memory mutation"
             );
-            return;
+            None
         }
     };
 
     for root in targets {
-        refresh_active_session_file(store, &root, namespace, &golden, None, None).await;
+        refresh_active_session_file_or_keep_rules(
+            store,
+            &root,
+            namespace,
+            golden.as_deref(),
+            None,
+            None,
+        )
+        .await;
     }
 }
 

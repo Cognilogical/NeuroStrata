@@ -1,15 +1,12 @@
 //! The Golden Rule re-read just before the shared session file is saved.
 //!
 //! Hooks and the OpenCode prefix read their rules from
-//! `.NeuroStrata/active_session.json`, so a failed re-read drops none of the
-//! rules a readable file holds (rule 361a8ae3): only a read that worked drops
-//! a rule; a file that is absent or not JSON stays without them. When every
-//! namespace's read works the rechecked rows are written. When one fails, the
-//! rule fields come from the file: its lines as written, less the rules of a
-//! namespace whose read worked that the read does not return as public Golden
-//! Rules. Nothing collected is added and no rule line is rewritten, so a rule
-//! nothing has checked never reaches the file; only the closing notice may be
-//! re-rendered in its count-only form.
+//! `.NeuroStrata/active_session.json` (rule 361a8ae3). When every namespace's
+//! read works the rechecked rows are written. When one fails, the rule fields
+//! come from the file: its lines as written, less the rules of a namespace
+//! whose read worked that the read does not return as public Golden Rules.
+//! Collected rules are not added and rule lines are not rewritten; the
+//! closing notice may be re-rendered in its count-only form.
 
 use super::{golden_rule_candidates_public, golden_rule_line, golden_rules_among_public};
 use super::{golden_rules_ids_notice, golden_rules_short_notice};
@@ -47,11 +44,13 @@ pub(super) const MAX_GOLDEN_RULE_SOURCES: usize = 1024;
 /// [`MAX_GOLDEN_RULE_SOURCES`] when it is over.
 pub(super) const MAX_GOLDEN_RULE_SOURCES_BYTES: usize = 256 * 1024;
 
-/// The most bytes of the session file the plugin reads
-/// (`WORKING_SET_MAX_ACTIVE_SESSION_BYTES`). A write whose file would be
-/// longer leaves [`GOLDEN_RULE_SOURCES_KEY`] out, so the list never makes the
-/// whole file unreadable; the file then does not say which rules it holds.
-pub(super) const SESSION_FILE_READ_LIMIT_BYTES: usize = 1024 * 1024;
+/// The most bytes a daemon write of the session file may take with
+/// [`GOLDEN_RULE_SOURCES_KEY`] in it: half the 1 MiB the plugin reads
+/// (`WORKING_SET_MAX_ACTIVE_SESSION_BYTES`), since the plugin keeps the other
+/// half (`WORKING_SET_MAX_CHILD_BYTES`) for its child-session slots. A write
+/// whose file would be longer leaves the key out; the file then does not say
+/// which rules it holds.
+pub(super) const SESSION_FILE_DAEMON_MAX_BYTES: usize = 512 * 1024;
 
 /// What the re-read found, resolved against the session file under its lock
 /// by [`RereadRules::resolve`].
