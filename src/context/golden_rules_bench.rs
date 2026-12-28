@@ -27,9 +27,11 @@ const PRINCIPAL: &str = "bench";
 const WARMUP: usize = 20;
 const TIMED: usize = 200;
 /// Workload 4 rounds: each round is 10 calls plus a claim-only baseline
-/// round, and a claim against 500 rules costs about a second, so 100 rounds
-/// (800 trigger and 200 claim samples per state) keep the run near half an hour.
-const TIMED_W4: usize = 100;
+/// round, and a claim against 505 rules costs about 3 s, so 25 rounds per
+/// state (200 trigger and 50 claim samples) after a 3-round warm-up keep the
+/// whole bench near ten minutes.
+const TIMED_W4: usize = 25;
+const WARMUP_W4: usize = 3;
 /// Workload 5: sequential calls per session in one epoch, more than it
 /// takes to send every synthetic rule, so the ledger reaches its peak.
 const SUSTAINED: usize = 600;
@@ -599,20 +601,18 @@ async fn golden_rules_latency_bench() {
     .collect();
     let mut claim_ratio_max: f64 = 0.0;
     let mut ledger_peak: usize = 0;
-    let n = synth_keys.len();
-    let variants: [(&str, usize, Option<u64>); 4] = [
-        ("held0", 0, None),
-        ("held250", 250.min(n), None),
-        ("held500", n, None),
-        ("all-deferred", 0, Some(1)),
-    ];
+    // The two ends: nothing held (most rules sent, largest ledger) and every
+    // rule held back by max_bytes (slowest trigger in earlier runs). Partly
+    // held states measured between them (24 and 27 Dec runs).
+    let variants: [(&str, usize, Option<u64>); 2] =
+        [("held0", 0, None), ("all-deferred", 0, Some(1))];
     for (state, held, max_bytes) in variants {
         let mut trig = Series::default();
         let mut claim_mixed = Series::default();
         let mut claim_base = Series::default();
         let mut models: Vec<LedgerModel> = vec![LedgerModel::default(); 8];
         let mut prev: Vec<Option<String>> = vec![None; 8];
-        for i in 0..WARMUP + TIMED_W4 {
+        for i in 0..WARMUP_W4 + TIMED_W4 {
             for with_trigger in [false, true] {
                 // Two open tasks per round: the same two rows rewritten from a
                 // template outside the timed interval, so the store does not
@@ -690,7 +690,7 @@ async fn golden_rules_latency_bench() {
                         models[c]
                             .record(request.len(), &recorded_keys(&synth_entries, &sample.ids));
                     }
-                    if i < WARMUP {
+                    if i < WARMUP_W4 {
                         continue;
                     }
                     let label = if with_trigger { "mixed" } else { "baseline" };
