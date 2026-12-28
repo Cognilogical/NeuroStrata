@@ -680,6 +680,7 @@ use self::search::rows_by_id;
 use self::search::search_inner;
 #[cfg(test)]
 use self::search::search_inner_with_prefilter;
+use self::search::task_not_done_sql;
 pub use self::search::CallerScope;
 pub use self::search::HybridDomainSearchRequest;
 use self::search::SearchInnerRequest;
@@ -689,7 +690,6 @@ pub use self::search::TantivyLexicalRequest;
 #[cfg(test)]
 use self::search::PREFILTER_SCAN_CAP;
 use self::search::STRUCTURAL_MEMORY_TYPES;
-use self::search::{raw_distance_row_passes, task_not_done_sql};
 
 use self::normative::normative_slot_limit;
 use self::normative::reserve_normative_slots;
