@@ -19,6 +19,9 @@ async fn session_writes_skip_a_task_replaced_after_the_listing() {
     // t-1's replacement carries the claim, as a supersede leaves it.
     let (vector, row) = f.store.get(NS, "t-1").await.unwrap().unwrap();
     f.store.upsert(NS, "t-1-new", vector, row).await.unwrap();
+    // t-2's replacement carries ses-b's ended claim, ready for the handover.
+    let (vector, row) = f.store.get(NS, "t-2").await.unwrap().unwrap();
+    f.store.upsert(NS, "t-2-new", vector, row).await.unwrap();
     for id in ["t-1", "t-2"] {
         let (vector, mut row) = f.store.get(NS, id).await.unwrap().unwrap();
         row.metadata["valid_to"] = json!(NOW - 10);
@@ -77,6 +80,26 @@ async fn session_writes_skip_a_task_replaced_after_the_listing() {
         started["ok"],
         json!(false),
         "the start is replayed: {started}"
+    );
+    // The replay lists afresh: the replaced row is gone from it and the
+    // replacement is handed over to the new session.
+    *flaky.stale_list.lock().unwrap() = None;
+    let replayed = handle_session_event_at(
+        SessionEvent::from_json(&start),
+        store.clone(),
+        "admin",
+        NOW + 7,
+    )
+    .await;
+    assert_eq!(
+        replayed["ok"],
+        json!(true),
+        "the replay is applied: {replayed}"
+    );
+    assert_eq!(
+        claim_of(&f.store, "t-2-new").await.holder.session_id,
+        "ses-c",
+        "the replacement is handed over: {replayed}"
     );
 
     let (_, t1_after) = f.store.get(NS, "t-1").await.unwrap().unwrap();
