@@ -62,7 +62,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// multi-commit work. `None` means "no committed range is knowable here";
 /// callers fall back to the uncommitted (porcelain) set only.
 pub(crate) fn committed_diff_range(root: &Path) -> Option<String> {
-    let merge_base = run_git(root, &["merge-base", "origin/main", "HEAD"])
+    let merge_base = run_git(root, &["merge-base", "refs/remotes/origin/main", "HEAD"])
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())

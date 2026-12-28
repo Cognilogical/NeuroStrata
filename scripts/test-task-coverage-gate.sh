@@ -155,6 +155,22 @@ if [ "$pushed_status" -eq 0 ] || ! grep -q 'feat.md.*TODO: untracked and already
     exit 1
 fi
 
+# A local branch named origin/main must not stand in for the remote ref:
+# at HEAD it would make the range empty and pass anything.
+collide_repo="$TMP/collide"
+new_repo "$collide_repo"
+printf 'TODO: hidden behind a local origin/main\n' >> "$collide_repo/old.md"
+git -C "$collide_repo" commit -q -am 'work item'
+git -C "$collide_repo" branch origin/main HEAD
+set +e
+collide_output=$(cd "$collide_repo" && bash "$GATE" 2>&1)
+collide_status=$?
+set -e
+if [ "$collide_status" -eq 0 ] || ! grep -q 'TODO: hidden behind a local origin/main' <<< "$collide_output"; then
+    printf 'FAIL: a local origin/main branch must not hide the branch change\n%s\n' "$collide_output" >&2
+    exit 1
+fi
+
 # A Markdown file with a non-ASCII name is still scanned. Under git's default
 # core.quotePath the name comes back quoted ("caf\303\251.md"), which the .md
 # filter used to drop (task neurostrata-c40q).

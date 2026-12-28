@@ -302,7 +302,7 @@ fn mask_rust_literals(text: &str) -> Option<Vec<char>> {
                 }
             }
         } else if c[i] == 'r'
-            && (!ident(i) || (c[i - 1] == 'b' && !ident(i - 1)))
+            && (!ident(i) || (matches!(c[i - 1], 'b' | 'c') && !ident(i - 1)))
             && matches!(c.get(i + 1), Some('"') | Some('#'))
         {
             let mut j = i + 1;
@@ -364,7 +364,7 @@ fn mask_rust_literals(text: &str) -> Option<Vec<char>> {
 }
 
 /// 1-based inclusive line ranges strictly inside the body of a
-/// `#[cfg(test)]` module, function, impl, trait, struct, enum or union: the
+/// `#[cfg(test)]` module, function, impl, trait, struct or enum: the
 /// lines after the one holding its `{` and before the one holding the
 /// matching `}`. The attribute and the item's header and closing lines are
 /// never inside a range, so a change there (adding the attribute, or moving
@@ -373,7 +373,8 @@ fn mask_rust_literals(text: &str) -> Option<Vec<char>> {
 /// it is never taken for test code. `None` when brackets do not match.
 fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
     const ATTR: &str = "#[cfg(test)]";
-    const ITEMS: [&str; 7] = ["mod", "fn", "impl", "trait", "struct", "enum", "union"];
+    // Not `union`: it is also a legal field or variant name.
+    const ITEMS: [&str; 6] = ["mod", "fn", "impl", "trait", "struct", "enum"];
     const QUALIFIERS: [&str; 6] = ["pub", "unsafe", "async", "const", "extern", "default"];
     let masked = mask_rust_literals(text)?;
     let len = masked.len();
@@ -426,26 +427,47 @@ fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
             }
             word = word_at(j);
         }
-        if !ITEMS.contains(&word.as_str()) {
+        // An item keyword is followed by a name (or `<` after `impl`); `fn`
+        // as a field type (`fn()`) is not an item.
+        let after = j + word.len();
+        let named = masked.get(after).is_some_and(|ch| ch.is_whitespace())
+            && masked.get(skip_ws(after)).is_some_and(|&ch| {
+                ch.is_alphabetic() || ch == '_' || (word == "impl" && ch == '<')
+            });
+        if !ITEMS.contains(&word.as_str()) || !named {
             i += attr.len();
             continue;
         }
-        // The header runs to the body's `{`; a `;` outside () and [] first
-        // means the item has no body here.
+        // The header runs to the body's `{` outside (), [] and <>; a `;`
+        // there first means the item has no body here. A brace inside
+        // generics (`<const N: usize = { 4 }>`) belongs to the header. An
+        // unmatched closer means the attribute was not on an item.
         let mut depth = 0isize;
+        let mut body = None;
         while j < len {
             match masked[j] {
-                '(' | '[' => depth += 1,
-                ')' | ']' => depth -= 1,
-                '{' | ';' if depth == 0 => break,
+                '(' | '[' | '<' => depth += 1,
+                '>' if j > 0 && matches!(masked[j - 1], '-' | '=') => {}
+                ')' | ']' | '>' => depth -= 1,
+                '{' if depth > 0 => {
+                    j = past_group(j, '{', '}')?;
+                    continue;
+                }
+                '{' | ';' | '}' if depth == 0 => {
+                    body = Some(masked[j] == '{');
+                    break;
+                }
                 _ => {}
+            }
+            if depth < 0 {
+                break;
             }
             j += 1;
         }
         if j >= len {
             return None;
         }
-        if masked[j] == ';' {
+        if body != Some(true) {
             i = j + 1;
             continue;
         }
@@ -473,11 +495,14 @@ fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
     if !rel_path.ends_with(".rs") {
         return false;
     }
-    let Some(range) = crate::workflow::connector::committed_diff_range(root) else {
-        return false;
-    };
-    let Some(base) = range.split("..").next().filter(|b| !b.is_empty()) else {
-        return false;
+    // Without a committed range only the uncommitted edit is judged.
+    let range = crate::workflow::connector::committed_diff_range(root);
+    let base = match range.as_deref() {
+        Some(range) => match range.split("..").next().filter(|b| !b.is_empty()) {
+            Some(base) => Some(base),
+            None => return false,
+        },
+        None => None,
     };
     let git = |args: &[&str]| {
         std::process::Command::new("git")
@@ -501,7 +526,8 @@ fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
                 .any(|&(a, b)| a <= start && start + count - 1 <= b)
     };
     let mut changed = false;
-    for (old_rev, new_rev) in [(base, Some("HEAD")), ("HEAD", None)] {
+    let committed = base.map(|base| (base, Some("HEAD")));
+    for (old_rev, new_rev) in committed.into_iter().chain([("HEAD", None)]) {
         let mut args = vec![
             "diff",
             "-U0",
@@ -1429,8 +1455,58 @@ mod tests {
         assert_eq!(cfg_test_line_ranges(arm), Some(vec![]));
         // Qualifiers, extra attributes and a `;` inside the header still find
         // the body; a body-less item marks nothing.
-        let item = "#[cfg(test)]\n#[allow(dead_code)]\npub(crate) async fn f(x: [u8; 4]) {\n    body();\n}\n#[cfg(test)]\nmod m;\n";
+        let item = "#[cfg(test)]\n#[inline]\npub(crate) async fn f(x: [u8; 4]) {\n    body();\n}\n#[cfg(test)]\nmod m;\n";
         assert_eq!(cfg_test_line_ranges(item), Some(vec![(4, 4)]));
+        // A keyword used as a name, or `fn` as a field type, is not an item.
+        let named = "struct S {\n    #[cfg(test)]\n    pub union: bool,\n}\nenum E {\n    #[cfg(test)]\n    union,\n    Live {\n        f: u8,\n    },\n}\nstruct H(#[cfg(test)] fn(), u8);\nimpl S {\n    pub fn a() {\n        prod();\n    }\n}\n";
+        assert_eq!(cfg_test_line_ranges(named), Some(vec![]));
+        // A brace inside generics belongs to the header, not the body.
+        let generic = "#[cfg(test)]\nstruct S<const N: usize = {\n    4\n}> {\n    f: u8,\n}\n";
+        assert_eq!(cfg_test_line_ranges(generic), Some(vec![(5, 5)]));
+        // A raw C string is blanked like any other literal.
+        let c_str = "const X: &CStr = cr#\" \" #[cfg(test)] mod fake {\npayload\n} \" \"#;\n";
+        assert_eq!(cfg_test_line_ranges(c_str), Some(vec![]));
+    }
+
+    #[test]
+    fn a_local_branch_named_origin_main_does_not_hide_the_branch_change() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture_with_test_module(root);
+        let changed = SERVER_WITH_TESTS.replace("fn v1() {}", "fn v2() {}");
+        std::fs::write(root.join("src").join("server.rs"), changed).unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface change"]);
+        // `origin/main` alone would name this local branch, at HEAD.
+        run_git(root, &["branch", "origin/main", "HEAD"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_test_only_edit_without_a_committed_range_needs_no_doc_update() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture_with_test_module(root);
+        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let changed =
+            SERVER_WITH_TESTS.replace("assert_eq!(s.len(), 1);", "assert!(!s.is_empty());");
+        std::fs::write(root.join("src").join("server.rs"), changed).unwrap();
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(report.changed_paths.iter().any(|p| p == "src/server.rs"));
+        assert!(
+            report.passed,
+            "an uncommitted test-only edit must not need a doc update: {:?}",
+            report.violations
+        );
     }
 
     #[test]

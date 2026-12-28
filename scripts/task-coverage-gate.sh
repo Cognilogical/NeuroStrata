@@ -27,8 +27,8 @@ cd "$ROOT" || exit 0
 # HEAD~1..HEAD.
 RANGE=""
 for branch in main master develop; do
-    if git rev-parse --verify --quiet "origin/$branch" >/dev/null 2>&1; then
-        base=$(git merge-base "origin/$branch" HEAD 2>/dev/null) || base=""
+    if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+        base=$(git merge-base "refs/remotes/origin/$branch" HEAD 2>/dev/null) || base=""
         if [ -n "$base" ]; then
             RANGE="$base..HEAD"
             break
