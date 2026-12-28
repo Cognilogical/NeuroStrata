@@ -655,6 +655,72 @@ fn a_handover_with_a_failed_rule_collection_writes_the_new_session() {
     });
 }
 
+/// A line written for a custom memory type, which may hold spaces or
+/// brackets, is still read back as its rule's line, so the file says which
+/// rules it holds.
+#[test]
+fn a_custom_memory_type_line_is_read_back() {
+    for memory_type in ["release checklist", "rule [v2]", "rule"] {
+        let lines = vec![
+            format!("[{memory_type}] r-custom: ship only from main"),
+            "[rule] r-plain: plain rule".to_string(),
+        ];
+        let mut file = json!({ "namespace": NS, "golden_rules": lines });
+        file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = json!([
+            { "namespace": "global", "id": "r-custom", "line": 0 },
+            { "namespace": "global", "id": "r-plain", "line": 1 },
+        ]);
+        assert!(
+            rule_reread::says_which_rules(file.as_object().unwrap(), NS),
+            "{memory_type}"
+        );
+    }
+    // An empty type is not a line `golden_rule_line` writes.
+    let mut file = json!({ "namespace": NS, "golden_rules": ["[] r-x: text"] });
+    file[rule_reread::GOLDEN_RULE_SOURCES_KEY] =
+        json!([{ "namespace": "global", "id": "r-x", "line": 0 }]);
+    assert!(!rule_reread::says_which_rules(
+        file.as_object().unwrap(),
+        NS
+    ));
+}
+
+/// An OS permission error while checking the session path is a check that
+/// could not look, so the report is retried; a symlinked `.NeuroStrata` is
+/// the safety check's own refusal, so the folder is refused.
+#[cfg(unix)]
+#[test]
+fn an_os_permission_error_on_the_session_path_is_retried_not_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = git_checkout();
+    let ns_dir = root.path().join(".NeuroStrata");
+    std::fs::create_dir_all(&ns_dir).unwrap();
+    std::fs::write(ns_dir.join("active_session.json"), "{}").unwrap();
+    std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A user that ignores permissions (root) cannot see this case.
+    let blocked = std::fs::symlink_metadata(ns_dir.join("active_session.json")).is_err();
+    let denial = super::super::session_root_denial(root.path(), NS, None, &[]);
+    std::fs::set_permissions(&ns_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if blocked {
+        assert!(
+            matches!(
+                denial,
+                Some(super::super::RootDenial::UnreadableSessionFile(_))
+            ),
+            "{denial:?}"
+        );
+    }
+
+    let other = git_checkout();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), other.path().join(".NeuroStrata")).unwrap();
+    let denial = super::super::session_root_denial(other.path(), NS, None, &[]);
+    assert!(
+        matches!(denial, Some(super::super::RootDenial::Foreign(_))),
+        "{denial:?}"
+    );
+}
+
 /// A source list longer than the cap is not trusted: the file does not say
 /// which rules it holds. One at the cap still does.
 #[test]
@@ -858,7 +924,7 @@ fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
         assert_eq!(rule_fields(root.path()), before);
 
         // Well-formed sources over a line not in the `[type] id: text` shape.
-        for broken in ["broken] g-a: rule a", "[] g-a: rule a", "[a b] g-a: rule a"] {
+        for broken in ["broken] g-a: rule a", "[] g-a: rule a", "[rule]g-a: rule a"] {
             let mut file = written.clone();
             file["golden_rules"][0] = json!(broken);
             assert!(

@@ -4600,7 +4600,31 @@ fn session_lock_backoff(attempt: usize) -> std::time::Duration {
 }
 
 fn session_lock_denied(what: impl Into<String>) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::PermissionDenied, what.into())
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        UnsafeSessionPath(what.into()),
+    )
+}
+
+/// A session path the safety checks refuse (a symlink, a non-regular entry).
+/// Its own type, so an OS permission error, which has the same error kind,
+/// is not taken for a refusal.
+#[derive(Debug)]
+struct UnsafeSessionPath(String);
+
+impl std::fmt::Display for UnsafeSessionPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsafeSessionPath {}
+
+/// Whether `err` is a refusal of the session path safety checks, as opposed
+/// to an error the operating system returned.
+fn is_unsafe_session_path(err: &std::io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<UnsafeSessionPath>())
 }
 
 fn session_lock_timeout(lock_path: &std::path::Path) -> std::io::Error {
@@ -5410,7 +5434,7 @@ fn session_state_is_safe(
     ns_dir: &std::path::Path,
     session_path: &std::path::Path,
 ) -> std::io::Result<()> {
-    let denied = |what: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, what);
+    let denied = session_lock_denied;
     match std::fs::symlink_metadata(ns_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(denied(format!("{} is a symlink", ns_dir.display())));
@@ -5644,6 +5668,7 @@ pub(crate) fn session_root_denied(
 }
 
 /// Why [`session_root_denial`] refused a root.
+#[derive(Debug)]
 pub(crate) enum RootDenial {
     /// The root is provably not this project's, or is unsafe to use.
     Foreign(String),
@@ -5673,9 +5698,10 @@ pub(crate) fn session_root_denial(
     let session_path = session_events::active_session_path(root);
     match session_state_is_safe(&ns_dir, &session_path) {
         Ok(()) => {}
-        // An unsafe entry is refused; a check that could not look (another
-        // I/O error) may pass on a resend, as an unreadable file does.
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+        // An unsafe entry is refused; a check that could not look (any I/O
+        // error, an OS permission error included) may pass on a resend, as
+        // an unreadable file does.
+        Err(err) if is_unsafe_session_path(&err) => {
             return Some(Foreign(format!("an unsafe session path ({err})")));
         }
         Err(err) => {

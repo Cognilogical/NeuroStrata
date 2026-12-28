@@ -315,10 +315,14 @@ fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRu
         }
         if let Some(line) = s.line {
             // `golden_rule_line`'s shape: `[<memory type>] <id>: <text>`.
-            let (memory_type, rest) = lines.get(line)?.strip_prefix('[')?.split_once("] ")?;
-            let is_its_line = !memory_type.is_empty()
-                && !memory_type.contains(|c: char| c.is_whitespace() || c == '[' || c == ']')
-                && rest.starts_with(&format!("{}: ", s.id));
+            // The type is written as stored, so any non-empty type (a custom
+            // one may hold spaces or brackets) comes before the id's marker.
+            let marker = format!("] {}: ", s.id);
+            let is_its_line = lines
+                .get(line)?
+                .strip_prefix('[')
+                .and_then(|rest| rest.find(&marker))
+                .is_some_and(|at| at > 0);
             if !is_its_line || std::mem::replace(&mut claimed[line], true) {
                 return None;
             }
