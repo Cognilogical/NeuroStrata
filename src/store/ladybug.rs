@@ -85,7 +85,7 @@ pub struct LadybugStore {
     dimensions: usize,
     db: Arc<Database>,
     dirty: Arc<Dirty>,
-    /// Set by `stop_checkpoints_after_pool_failure`; no checkpoint runs after
+    /// Set by `stop_checkpoints_after_failure`; no checkpoint runs after
     /// it except one standalone probe (#198, #211).
     checkpoints: CheckpointLatch,
     /// LadybugDB allows exactly one write transaction and REFUSES a second
@@ -273,18 +273,16 @@ impl Drop for LadybugStore {
             // Nothing retries the checkpoint: a retry is what grew
             // ladybug.db on the way into the latch (#198). Say what the
             // operator is left with, since this is a clean close.
-            eprintln!(
-                "WARNING: closing with checkpoints stopped after a buffer-pool failure. The writes \
-                 stay in the write-ahead log, so the next open replays them and reports an unclean \
-                 shutdown. That report is expected here: restart with a larger pool \
-                 (NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes; 0 lets the \
-                 engine size it) and the log is checkpointed. See docs/ops/checkpoint-latch.md."
-            );
+            crate::util::stderr_line(format_args!("{}", self.checkpoints.close_warning()));
             return;
         }
         if dirty {
             if let Ok(conn) = Connection::new(&self.db) {
-                if let Err(e) = conn.query("CHECKPOINT;") {
+                // Through the latch, so a failure that latches also turns off
+                // the engine's own checkpoint on close instead of retrying it.
+                if let CheckpointRun::Attempted(Err(e)) =
+                    guarded_checkpoint(&conn, &self.checkpoints)
+                {
                     tracing::warn!("LadybugStore drop CHECKPOINT failed: {e}");
                 }
             }
@@ -374,7 +372,27 @@ macro_rules! fault_injected {
 }
 
 mod action_batch;
-mod checkpoint;
+pub(crate) mod checkpoint;
+
+/// When this store's next checkpoint will be skipped, the message that skip
+/// would give: what stopped checkpoints and what the operator does about it.
+/// A caller must then not promise a retry. `None` when a checkpoint can run,
+/// and for a store that is not a `LadybugStore`.
+pub(crate) fn checkpoint_skip_reason(store: &dyn crate::traits::VectorStore) -> Option<String> {
+    crate::traits::VectorStore::as_any(store)
+        .downcast_ref::<LadybugStore>()
+        .filter(|s| s.checkpoints.next_skips())
+        .map(|s| s.checkpoints.skip_message())
+}
+
+/// The note a checkpoint warning must carry while a forced commit of this
+/// store is known to be outside the WAL (a restart may lose it); empty
+/// otherwise, and for a store that is not a `LadybugStore`.
+pub(crate) fn checkpoint_unflushed_note(store: &dyn crate::traits::VectorStore) -> &'static str {
+    crate::traits::VectorStore::as_any(store)
+        .downcast_ref::<LadybugStore>()
+        .map_or("", |s| s.checkpoints.unflushed_note())
+}
 mod edges;
 mod export;
 mod files;
@@ -436,7 +454,8 @@ use self::turn::{wait_for_turn, warn_if_still_held, HolderMark, StoreTurn};
 use self::wal_probe::{try_wal_pair_sizes, wal_pair_sizes, WalSide};
 
 use self::checkpoint::{
-    guarded_checkpoint, stop_checkpoints_after_pool_failure, CheckpointLatch, CheckpointRun,
+    guarded_checkpoint, stop_checkpoints_after_failure, CheckpointLatch, CheckpointRun,
+    LATCHED_CLOSE_OPEN_HINT,
 };
 
 pub(crate) use self::limits::StoreLimits;

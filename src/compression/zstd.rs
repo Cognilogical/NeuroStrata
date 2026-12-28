@@ -128,6 +128,48 @@ mod tests {
         assert_eq!(decompressed.as_slice(), data.as_slice());
     }
 
+    /// lbug's static library bundles its own zstd. If zstd-sys builds a
+    /// different release, MSVC keeps lbug's copy of each duplicated symbol and
+    /// the binary runs a mix of both (scripts/check-zstd-match.py guards the
+    /// versions). The linked library must report the version zstd-sys's
+    /// bindings were generated for.
+    #[test]
+    fn linked_zstd_is_the_release_zstd_sys_was_built_for() {
+        assert_eq!(
+            zstd::zstd_safe::version_number(),
+            zstd::zstd_safe::zstd_sys::ZSTD_VERSION_NUMBER,
+            "the linked zstd differs from zstd-sys's headers"
+        );
+    }
+
+    /// Several blocks of mixed compressible and random data, through the bulk
+    /// API tantivy's sstable blocks use and the streaming API this module
+    /// uses, at low, default and high levels.
+    #[test]
+    fn multi_block_roundtrip_across_apis_and_levels() {
+        let mut data = Vec::with_capacity(1 << 20);
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        while data.len() < (1 << 20) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if (x >> 60) < 10 {
+                data.extend_from_slice(b"term:checkpoint latch posting list ");
+            } else {
+                data.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        for level in [1, 3, 19] {
+            let bulk = zstd::bulk::compress(&data, level).unwrap();
+            assert!(bulk.len() < data.len());
+            assert_eq!(zstd::bulk::decompress(&bulk, data.len()).unwrap(), data);
+
+            let stream = compress(&data, level).unwrap();
+            assert_eq!(decompress_bounded(&stream, data.len()).unwrap(), data);
+            assert_eq!(zstd::stream::decode_all(&bulk[..]).unwrap(), data);
+        }
+    }
+
     #[test]
     fn payload_too_large_rejected() {
         // Zip bomb: a 1-byte compressed payload that expands to a huge buffer.

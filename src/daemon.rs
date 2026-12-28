@@ -358,6 +358,8 @@ async fn store_caller_middleware(
     crate::store::ladybug::with_store_caller(tag, None, next.run(req)).await
 }
 
+pub(crate) mod checkpoint_notes;
+
 #[cfg(test)]
 mod store_caller_middleware_tests {
     use tower::ServiceExt;
@@ -1695,7 +1697,7 @@ pub(crate) async fn start_daemon_on(
     }
     let periodic = async move {
         let mut wait = CHECKPOINT_INTERVAL;
-        let mut failures: u32 = 0;
+        let mut notes = checkpoint_notes::PeriodicNotes::default();
         let mut wal_warned = false;
 
         loop {
@@ -1723,42 +1725,26 @@ pub(crate) async fn start_daemon_on(
                         match crate::storage::compute_storage_status(ls.local_path(), &hygiene) {
                             status if status.wal_warn_threshold_exceeded => {
                                 if !wal_warned {
-                                    eprintln!(
+                                    crate::util::stderr_line(format_args!(
                                         "WARNING: the WAL has grown to {} bytes, beyond the configured warn threshold ({}). Checkpoints remove it; growth between checkpoints is what needs watching.",
                                         status.wal_bytes, hygiene.wal_warn_bytes
-                                    );
+                                    ));
                                     wal_warned = true;
                                 }
                             }
                             _ => wal_warned = false,
                         }
                     }
-                    if failures > 0 {
-                        eprintln!(
-                            "Checkpoint succeeded after {} failed attempts; those writes are on disk now.",
-                            failures
-                        );
-                    }
-                    failures = 0;
+                    notes.succeeded();
                     wait = CHECKPOINT_INTERVAL;
                 }
                 Err(e) => {
-                    failures += 1;
-                    // Say it once, then only occasionally: a busy database can
-                    // refuse the quiet moment for a while, and a warning per
-                    // attempt would bury the log without adding anything.
-                    if failures == 1 {
-                        eprintln!(
-                            "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {}",
-                            e
-                        );
-                    } else if failures % 10 == 0 {
-                        eprintln!(
-                            "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {}",
-                            failures, e
-                        );
-                    }
-                    wait = checkpoint_backoff(failures);
+                    wait = notes.failed(
+                        &e,
+                        periodic_store.as_ref(),
+                        CHECKPOINT_INTERVAL,
+                        checkpoint_backoff,
+                    );
                 }
             }
         }
@@ -1766,7 +1752,7 @@ pub(crate) async fn start_daemon_on(
     let periodic = tokio::spawn(crate::store::ladybug::in_background("checkpoint", periodic));
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    eprintln!("NeuroStrata Daemon listening on {bind_addr}");
+    crate::util::stderr_line(format_args!("NeuroStrata Daemon listening on {bind_addr}"));
     let cause = Arc::new(Mutex::new(ShutdownCause::Requested));
     let recorded_cause = cause.clone();
     let serve_result = axum::serve(listener, app)
@@ -1794,9 +1780,9 @@ pub(crate) async fn start_daemon_on(
     // had rebuilt or relinked it. The periodic checkpoint keeps running
     // meanwhile, and is stopped only once the walk is done.
     if !ingests.wait_idle(ingest_wait_budget(cause)).await {
-        eprintln!(
+        crate::util::stderr_line(format_args!(
             "WARNING: an ingest was still running when the daemon had to stop, so its namespace may be only partly rebuilt. Ingest it again."
-        );
+        ));
     }
 
     let _ = stop_periodic.send(true);
@@ -1814,7 +1800,9 @@ pub(crate) async fn start_daemon_on(
     loop {
         match vector_store.checkpoint().await {
             Ok(()) => {
-                eprintln!("Checkpoint complete. NeuroStrata Daemon stopped.");
+                crate::util::stderr_line(format_args!(
+                    "Checkpoint complete. NeuroStrata Daemon stopped."
+                ));
                 // Release the store lock deterministically: drop our handle to
                 // the database so the engine closes its files before exit,
                 // rather than relying on process teardown or stale-lock
@@ -1825,24 +1813,17 @@ pub(crate) async fn start_daemon_on(
             Err(e) => {
                 failures += 1;
                 let wait = checkpoint_backoff(failures);
-                if tokio::time::Instant::now() + wait > deadline {
-                    eprintln!(
-                        "ERROR: final checkpoint failed {} time(s), recent writes may be lost: {}",
-                        failures, e
-                    );
-                    drop(vector_store);
-                    return Err(anyhow::anyhow!(
-                        "final checkpoint failed after {} attempt(s): {}",
-                        failures,
-                        e
-                    ));
-                }
-                eprintln!(
-                    "Final checkpoint refused (attempt {}), retrying in {}s: {}",
+                let past_deadline = tokio::time::Instant::now() + wait > deadline;
+                if let Some(stop) = checkpoint_notes::final_failure(
+                    &e,
+                    vector_store.as_ref(),
                     failures,
-                    wait.as_secs(),
-                    e
-                );
+                    wait,
+                    past_deadline,
+                ) {
+                    drop(vector_store);
+                    return Err(stop);
+                }
                 tokio::time::sleep(wait).await;
             }
         }
@@ -2707,7 +2688,7 @@ async fn shutdown_signal(rx: oneshot::Receiver<()>) -> ShutdownCause {
         if let Err(e) = tokio::signal::ctrl_c().await {
             tracing::warn!("ctrl_c signal listener failed: {e}");
         }
-        eprintln!("Received Ctrl-C, shutting down.");
+        crate::util::stderr_line(format_args!("Received Ctrl-C, shutting down."));
     };
 
     #[cfg(windows)]
@@ -2731,8 +2712,8 @@ async fn shutdown_signal(rx: oneshot::Receiver<()>) -> ShutdownCause {
             }
         };
         tokio::select! {
-            _ = close.recv() => eprintln!("Console is closing, shutting down."),
-            _ = shutdown.recv() => eprintln!("System is shutting down."),
+            _ = close.recv() => crate::util::stderr_line(format_args!("Console is closing, shutting down.")),
+            _ = shutdown.recv() => crate::util::stderr_line(format_args!("System is shutting down.")),
         }
         ShutdownCause::ConsoleClosing
     };
@@ -2750,7 +2731,7 @@ async fn shutdown_signal(rx: oneshot::Receiver<()>) -> ShutdownCause {
                 }
             };
         term.recv().await;
-        eprintln!("Received SIGTERM, shutting down.");
+        crate::util::stderr_line(format_args!("Received SIGTERM, shutting down."));
         ShutdownCause::Requested
     };
 
@@ -2758,7 +2739,7 @@ async fn shutdown_signal(rx: oneshot::Receiver<()>) -> ShutdownCause {
         _ = ctrl_c => ShutdownCause::Requested,
         cause = os_signal => cause,
         _ = rx => {
-            eprintln!("Shutdown requested over HTTP.");
+            crate::util::stderr_line(format_args!("Shutdown requested over HTTP."));
             ShutdownCause::Requested
         }
     }
@@ -6838,6 +6819,7 @@ mod tests {
             fail_writes: std::sync::atomic::AtomicBool::new(true),
             fail_list: std::sync::atomic::AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
+            fail_list_global: std::sync::atomic::AtomicBool::new(false),
         });
         rig.state = state_with_store(&rig.root, vec![], flaky.clone()).await;
         rig.deliver();

@@ -37,6 +37,7 @@ use super::StoreLimits;
 use super::SystemConfig;
 use super::WalSide;
 use super::ALIAS_MIGRATION_STATE_TABLE;
+use super::LATCHED_CLOSE_OPEN_HINT;
 use super::STAGING_TTL_SECS;
 
 impl LadybugStore {
@@ -164,25 +165,20 @@ impl LadybugStore {
             }
         };
         if let Some(active) = &preserved.active {
-            eprintln!(
+            // Through stderr_line, like every store print, so these lines
+            // cannot panic on a full disk behind stderr.
+            crate::util::stderr_line(format_args!(
                 "WARNING: the last shutdown was not clean -- a {} byte write-ahead log was left behind. Recovering what it still holds.",
                 std::fs::metadata(active).map(|m| m.len()).unwrap_or(0)
-            );
-            eprintln!(
+            ));
+            crate::util::stderr_line(format_args!(
                 "A copy was kept at {:?} in case recovery is incomplete.",
                 active
-            );
-            // A checkpoint that ran out of buffer pool latches checkpointing
-            // off for the rest of that process (#198, #211), so a clean close
-            // then leaves exactly this WAL behind. The shutdown was not
-            // unclean, so name the likelier cause with its recovery step.
-            eprintln!(
-                "If that process logged `checkpoints_stopped` or a checkpoint running out of \
-                 buffer pool, it stopped checkpointing on purpose and this log is what it left. \
-                 Restart with a larger pool (NEUROSTRATA_BUFFER_POOL_BYTES or \
-                 store.buffer_pool_bytes; 0 lets the engine size it) so the replay is \
-                 checkpointed; see docs/features-api/ops/checkpoint-latch.md."
-            );
+            ));
+            // A latched process (#198, #211) leaves exactly this WAL behind
+            // on a clean close. The shutdown was not unclean, so name the
+            // likelier cause with its recovery step.
+            crate::util::stderr_line(format_args!("{}", LATCHED_CLOSE_OPEN_HINT));
         }
         let pre = (
             observe_wal_side(&local_path, WalSide::Active),
