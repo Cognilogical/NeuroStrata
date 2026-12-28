@@ -1169,14 +1169,19 @@ pub async fn merge_doctor_state_fields(
         .get("doctor_state")
         .cloned()
         .unwrap_or(Value::Null);
-    if let Some(obj) = payload.metadata.as_object_mut() {
-        let mut state = match previous.clone() {
-            Value::Object(map) => map,
-            _ => serde_json::Map::new(),
-        };
-        state.extend(fields);
-        obj.insert("doctor_state".to_string(), Value::Object(state));
-    }
+    let Some(obj) = payload.metadata.as_object_mut() else {
+        // Writing the row back unchanged would not record the fields.
+        return Err(DoctorStateMergeError {
+            previous: Some(previous),
+            error: "the registry row's metadata is not an object".to_string(),
+        });
+    };
+    let mut state = match previous.clone() {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    state.extend(fields);
+    obj.insert("doctor_state".to_string(), Value::Object(state));
     if let Err(e) = store.upsert(namespace, &registry_id, vector, payload).await {
         tracing::warn!("failed to persist doctor_state into {namespace}::{registry_id}: {e}");
         return Err(DoctorStateMergeError {
@@ -3619,5 +3624,31 @@ pub(crate) mod tests {
             landed.metadata.get("archived"),
             Some(&serde_json::json!(true))
         );
+    }
+
+    /// A registry row whose metadata is not an object cannot take the
+    /// fields, so the merge says they were not recorded.
+    #[tokio::test]
+    async fn doctor_state_merge_into_non_object_metadata_is_not_recorded() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-doctor-non-object";
+        let cid = registry_row_id(ns);
+        let mut payload = reg_payload(ns, serde_json::json!({}));
+        payload.metadata = serde_json::json!(["not", "an", "object"]);
+        store.upsert(ns, &cid, vec![0.0; 4], payload).await.unwrap();
+
+        let result = merge_doctor_state_fields(
+            &store,
+            ns,
+            serde_json::Map::from_iter([("x".to_string(), serde_json::json!(1))]),
+        )
+        .await;
+        let err = result.expect_err("non-object metadata must not report recorded");
+        assert_eq!(err.previous, Some(Value::Null));
+        assert!(err.error.contains("not an object"), "{}", err.error);
+        let (_v, landed) = store.get(ns, &cid).await.unwrap().unwrap();
+        assert_eq!(landed.metadata, serde_json::json!(["not", "an", "object"]));
     }
 }
