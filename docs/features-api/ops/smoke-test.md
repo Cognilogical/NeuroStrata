@@ -139,8 +139,8 @@ which `--logs /logs` keeps in `smoke/logs` after the container is gone:
 each program's output (up to 20 MB each), the daemon's status, and every
 model request the scripted model answered, except token counts and routes it
 does not serve. Each agent session's model takes at most 200 requests of up to
-4 MB each, 200 MB in all; past that a request is refused, not logged, and
-the session's checks fail with "capture limit reached".
+4 MB each, 200 MB in all; past that a request is refused and logged without
+its body, and the session's checks fail with "capture limit reached".
 
 The logs folder also holds two files for the harness pages (below):
 
@@ -180,9 +180,12 @@ node scripts/harness-pages.mjs --run smoke/logs/neurostrata-smoke-XXXXXX \
 
 The page script needs no container, network or program. It refuses a run
 that was interrupted, used `--skip`, had a session fail to run, or lost
-capture lines; `--partial` makes pages anyway, marked "Partial run". It
-writes all pages in one step and refuses any page holding a path, a key or
-a name from the machine the run used.
+capture lines, or had requests refused at the capture limit; `--partial`
+makes pages anyway, marked "Partial run". Each page names the checks that
+failed for its harness in that run. It writes all pages in one step and
+refuses any page holding a path, a common key shape (`sk-`, `ghp_`,
+`github_pat_`, `AKIA`, long hex or base64) or a user or folder name from
+the machine the run used.
 
 ## What a run costs
 
