@@ -47,6 +47,12 @@ pub(super) const MAX_GOLDEN_RULE_SOURCES: usize = 1024;
 /// [`MAX_GOLDEN_RULE_SOURCES`] when it is over.
 pub(super) const MAX_GOLDEN_RULE_SOURCES_BYTES: usize = 256 * 1024;
 
+/// The most bytes of the session file the plugin reads
+/// (`WORKING_SET_MAX_ACTIVE_SESSION_BYTES`). A write whose file would be
+/// longer leaves [`GOLDEN_RULE_SOURCES_KEY`] out, so the list never makes the
+/// whole file unreadable; the file then does not say which rules it holds.
+pub(super) const SESSION_FILE_READ_LIMIT_BYTES: usize = 1024 * 1024;
+
 /// What the re-read found, resolved against the session file under its lock
 /// by [`RereadRules::resolve`].
 #[derive(Default)]
@@ -411,7 +417,9 @@ fn sources_list(rules: &[GoldenRule], lines: &[String]) -> Value {
 
 /// Re-read the collected Golden Rule rows, each in its own namespace, just
 /// before the shared session file is saved: a rule restricted, retired or no
-/// longer qualifying since it was collected must not be written into it.
+/// longer qualifying between its collection and this read is not written
+/// into it. A change that lands after this read, while the refresh still
+/// runs, is not seen until the next refresh.
 pub(super) async fn reread_public_golden_rules(
     store: &Arc<dyn VectorStore>,
     namespace: &str,

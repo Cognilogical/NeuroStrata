@@ -2682,8 +2682,9 @@ pub fn auto_install_detected_plugins(
     let mut installed = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // No folder on the way to a plugin file, nor the file, may be a symlink:
-    // a checkout cannot point setup at files outside it.
+    // No folder on the way to a plugin file, nor the file, may be a symlink
+    // when checked, so a checkout cannot point setup at files outside it by a
+    // link in place before the check.
     // Returns false when the path was refused as a symlink or could not be
     // written, so the harness is not wired to a file that is not ours.
     let note_write = |path: &Path, content: &str, label: &str, warnings: &mut Vec<String>| {
@@ -2928,8 +2929,9 @@ fn sync_skills_and_agent_rules(
 
     // 3. Idempotently propagate subagent_prompt_injection + Graph-First rule to existing agent .md definitions
     // Each folder with the root its path is checked from. In the project no
-    // folder on the way, nor the agent file, may be a symlink, so a checkout
-    // cannot point setup at files outside it. Home folders are the user's
+    // folder on the way, nor the agent file, may be a symlink when checked,
+    // so a checkout cannot point setup at files outside it by a link in place
+    // before the check. Home folders are the user's
     // own (often symlinked dotfiles): only the agent file itself is checked.
     let mut agent_dirs = vec![
         (
@@ -2972,8 +2974,9 @@ fn sync_skills_and_agent_rules(
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
-            // Checked before the read: a symlink or a non-regular file (a
-            // FIFO would block the read) is never opened.
+            // Checked before the read: an entry that is a symlink or not a
+            // regular file when listed (a FIFO would block the read) is not
+            // opened.
             match entry.file_type() {
                 Ok(kind) if kind.is_file() => {}
                 Ok(kind) if kind.is_symlink() => {

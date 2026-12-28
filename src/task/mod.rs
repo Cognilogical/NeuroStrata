@@ -4349,7 +4349,19 @@ fn persist_session_file_classified(
         }
     }
 
-    if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
+    let mut serialized = serde_json::to_string_pretty(&active);
+    // The plugin reads at most this much of the file: past it, the optional
+    // source list goes first, so it never makes the whole file unreadable.
+    if serialized
+        .as_ref()
+        .is_ok_and(|s| s.len() > rule_reread::SESSION_FILE_READ_LIMIT_BYTES)
+        && active
+            .remove(rule_reread::GOLDEN_RULE_SOURCES_KEY)
+            .is_some()
+    {
+        serialized = serde_json::to_string_pretty(&active);
+    }
+    if let Ok(serialized) = serialized {
         if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
             tracing::warn!(
                 operation = "persist_active_session",

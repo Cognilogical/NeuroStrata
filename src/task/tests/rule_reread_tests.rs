@@ -805,6 +805,36 @@ fn a_source_list_over_the_cap_says_nothing() {
     ));
 }
 
+/// A write whose file would pass the plugin's read limit leaves the source
+/// list out, so the list never makes the whole file unreadable; the rules
+/// and the rest of the file are still written.
+#[test]
+fn a_session_file_past_the_read_limit_leaves_the_source_list_out() {
+    with_store(|base, root| async move {
+        put_rule(&base, "global", "g-a", "rule a", json!({})).await;
+        let collected = collect(&base).await;
+        refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
+        let file = stored_session(root.path());
+        assert!(
+            file.get(rule_reread::GOLDEN_RULE_SOURCES_KEY).is_some(),
+            "{file}"
+        );
+
+        let path = session_events::active_session_path(root.path());
+        let mut padded = file.clone();
+        padded["padding"] = json!("x".repeat(rule_reread::SESSION_FILE_READ_LIMIT_BYTES));
+        std::fs::write(&path, serde_json::to_vec_pretty(&padded).unwrap()).unwrap();
+        refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
+        let file = stored_session(root.path());
+        assert!(
+            file.get("padding").is_some(),
+            "the padding must survive the write"
+        );
+        assert!(file["golden_rules"].to_string().contains("g-a"));
+        assert!(file.get(rule_reread::GOLDEN_RULE_SOURCES_KEY).is_none());
+    });
+}
+
 /// A source list whose ids are long enough to pass the byte cap is not
 /// trusted, even under the entry cap.
 #[test]
