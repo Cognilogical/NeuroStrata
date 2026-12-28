@@ -20,7 +20,7 @@
 The exact nudge text (`{task_id}` is substituted), used by Task 2 and asserted verbatim:
 
 ```text
-If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, in this namespace) so recall can find it; task notes are not searched. Write it so it reads on its own, with its subject and reason. If it waits on work, set metadata.waits_on to that task's id (this task: {task_id}). If the save is refused, or the reply says an existing memory was reused, say so and stop. Keep the memory you saved, whatever the replies suggest. If the reply has no similar_memories list, or says the lookup of nearest memories failed, say so; saving again will not bring the list back. Otherwise read each row of that list once and supersede every rule or fact the ruling changes, including rows that repeat the same old rule, with its whole corrected text, keeping what the ruling does not change, and pass the ruling's reason as reason. Rows that supersede replies list are not part of this ruling. If a supersede fails, say which row and why.
+If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, in this namespace) so recall can find it; task notes are not searched. Write it so it reads on its own, with its subject and reason. If it waits on work, set metadata.waits_on to that task's id (this task: {task_id}). If the save is refused, or the reply says an existing memory was reused, say so and stop. Keep the memory you saved, whatever the replies suggest. If the reply has no similar_memories list, or says the lookup of nearest memories failed, say so; saving again will not bring the list back. Otherwise read each row of that list once and supersede every rule or fact the ruling changes, including rows that repeat the same old rule, with its whole corrected text, keeping what the ruling does not change, and pass the ruling's reason as reason. Of the rows a supersede reply lists, supersede only those that repeat an old rule this ruling changes. If a supersede fails, say which row and why.
 ```
 
 ## Review Focus
@@ -61,7 +61,7 @@ Pure move; no behavior change.
 
 - Modify: `src/task/ruling_text.rs` (whole file shrinks)
 - Modify: `src/task/mod.rs:26-28,236-645` (delete), `:11643-11713` (call site)
-- Modify: `src/traits.rs:300` (`put_best_ranked_first` loses `pub`)
+- Modify: `src/traits.rs:289-320` (`put_meaning_kept_first` loses its unused filter argument and absorbs `put_best_ranked_first`)
 - Delete: `src/task/tests/ruling_nudge_tests.rs`; delete the nudge tests left in `ruling_reader_check_tests.rs` (`ruling_nudge_hides_a_restricted_rule_from_a_non_reader`, `ruling_nudge_drops_a_row_restricted_between_the_search_and_the_reread`, `update_reply_for_reader`) and the file if empty; nudge cases in `src/task/tests/hybrid_meaning_tests.rs` (~7-124) and `src/task/tests/golden_rules_tests.rs` (~192-235); their `mod` lines and unused imports
 - Modify: `src/store/ladybug/turn_holder_tests.rs` spawn allowlist (drop the `tokio::spawn(async move {` entry for `ruling_nudge_tests.rs` and the `src/task/mod.rs` embed-worker entry)
 - Test: new `src/task/tests/ruling_nudge_text_tests.rs`
@@ -75,7 +75,7 @@ Pure move; no behavior change.
 ```rust
 #[tokio::test]
 async fn a_ruling_note_gets_the_save_text_and_the_nudge_embeds_nothing() {
-    // CountingEmbedder (embed calls); a claimed task in "MyProj".
+    // CountingEmbedder (embed calls); a task in "MyProj" (the nudge does not depend on a claim).
     // ruling_nudge(task_id, note) takes no store, so it cannot search.
     // note-only update with "Owner said: reply only on #465".
     assert_eq!(reply["ruling_nudge"], json!(EXPECTED_TEXT.replace("{task_id}", &id)));

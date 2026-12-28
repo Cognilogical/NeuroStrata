@@ -33,18 +33,20 @@ changes come from that save. One path, not two.
 - Correcting a listed rule uses the tools as they are: supersede every
   rule or fact the ruling changes, including rows that repeat the same old
   rule, with its whole corrected text and the ruling's reason. The saved
-  ruling is kept; the nudge never asks for an archive (owner, 28 Dec, after
+  ruling is kept: the nudge asks the agent to keep it and never asks for an archive (owner, 28 Dec, after
   panel round 2). The nudge spells out these steps (Change 2). No new
-  argument on any memory tool. Known cost, accepted: the ruling stays live
-  beside the corrected rule that contains it, so search may return both.
-  Correcting several repeats of one old rule leaves that many live corrected
-  copies. In exchange the ruling keeps its `waits_on` and is never lost; a
-  missed, refused or failed supersede still leaves the old rule live beside
-  it, and the nudge asks the agent to report a failed one.
+  argument on any memory tool. Known costs, accepted: the ruling may stay
+  live beside the corrected rule that contains it, so search may return
+  both; correcting several repeats of one old rule may leave several live
+  corrected copies; a reworded copy of an existing rule that the ruling
+  does not change may stay live beside it; and a missed, refused or failed
+  supersede may leave the old rule live. In exchange the nudge never asks
+  for the ruling to be archived, so it keeps its `waits_on`, and it asks the
+  agent to report a failed supersede.
 - Private rows the caller may read can be listed even when the caller may not
   correct them; supersede then refuses, and the agent reports it.
-- `related_rulings` on claim/get stays unchanged: it stops agents duplicating
-  existing tasks and memories. It uses `detect_ruling_signals`,
+- `related_rulings` on claim/get stays unchanged: it helps agents avoid
+  duplicating existing tasks and memories. It uses `detect_ruling_signals`,
   `truncate_ruling_preview` and its own `RELATED_RULINGS_*` constants, all
   kept. No related_rulings code changes; its existing tests, unchanged, pin its output across the change.
 - PR text says this simplifies our own feature (the nudge began in #659/#499)
@@ -91,7 +93,8 @@ nudges, so they are not counted.
    nothing newly saved, stop), an empty list after a failed lookup (nothing
    to correct), several changed rows and repeats of one old rule (supersede
    each), a refused or failed supersede (reported), and facts as well as
-   rules, as today's nudge covers both. The save is always kept.
+   rules, as today's nudge covers both. The nudge asks the agent to keep
+   the save in every case.
 3. `task_update` tool description (`src/server.rs`): replace the sentence about
    the nudge naming three rules with the same save-then-correct flow.
 4. Docs: `docs/features-api/mcp-and-http-api.md` line 84 loses the search
@@ -144,7 +147,7 @@ nudges, so they are not counted.
 | Error class: task save refused or failed             | no nudge (error reply)                                       | same                                                  | unchanged                                                                              |
 | Await: after the task is saved and its lock released | up to 3 s of embed, search rounds and re-read                | none: the nudge is built from the note in memory      | cause removed                                                                          |
 | Await: a title change with the note                  | the title embed, then the nudge's embed                      | the title embed only                                  | cause removed (test pins one embed call)                                               |
-| Agent misses or fails a correction step              | (option B) an archive could drop the ruling                  | the saved ruling is always kept                       | cause removed: the nudge asks for no archive                                           |
+| Agent misses or fails a correction step              | (option B) an archive could drop the ruling                  | the nudge never asks to archive the ruling            | cause removed: the nudge asks for no archive                                           |
 
 Every review finding in this design that touched the nudge's own steps was
 settled in its text; findings in add_memory or supersede were filed as their
@@ -158,8 +161,10 @@ Checked every function, constant and store call the nudge search uses:
   `ruling_preview`, `ruling_inert`, `is_format_char`, `RULING_ID_MAX_CHARS`,
   the owner-attribution code in `intent.rs`, the nudge tests and the two
   spawn-allowlist entries listed above, and the doc lines in Change 4.
-- `crate::traits::put_best_ranked_first` loses its only outside caller; it
-  becomes private to `traits.rs`, where `put_meaning_kept_first` uses it.
+- `crate::traits::put_best_ranked_first` loses its only outside caller, and
+  `put_meaning_kept_first` loses the only caller that filtered (task
+  context passes every row). The filter argument goes, and
+  `put_meaning_kept_first` absorbs `put_best_ranked_first`.
 - Kept, other callers remain: `reader_may_see` (task setup),
   `truncate_ruling_preview` and `detect_ruling_signals` (related_rulings),
   `put_meaning_kept_first`, `meaning_rank`, `MEANING_KEPT`,
@@ -185,8 +190,9 @@ Checked every function, constant and store call the nudge search uses:
 - Search-first and a `waits_on` argument on supersede: dropped (decision B).
 - Test files hold unrelated coverage: kept and moved; the removal list names
   the mixed files.
-- A test must prove the search is gone, and one must cover the correction
-  end to end: both added.
+- The search is gone: `ruling_nudge` takes no store or embedder, so it
+  cannot search, and a test pins that the update embeds nothing for the
+  nudge. One test covers the correction end to end.
 - Eligibility differs (old search skipped private rows; add_memory lists rows
   the caller may read): add_memory's existing behavior, accepted.
 - Stale catalog and test comment: updated.

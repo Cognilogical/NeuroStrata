@@ -6850,7 +6850,7 @@ async fn build_task_graph_context_with_rules(
     // to the size.
     let mut kept_hits: Vec<(bool, String)> = Vec::new();
     // The cut to five below must not drop the rows closest by meaning.
-    crate::traits::put_meaning_kept_first(&mut eligible_hits, |_| true);
+    crate::traits::put_meaning_kept_first(&mut eligible_hits);
     for r in eligible_hits {
         let snippet: String = r.payload.content.chars().take(140).collect();
         let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
