@@ -176,6 +176,8 @@ podman run ... node /scripts/smoke-test.mjs ... --logs /logs --keep
 # 2. The pages, from that folder as the host sees it (under smoke/logs).
 node scripts/harness-pages.mjs --run smoke/logs/neurostrata-smoke-XXXXXX \
   --out docs/features-api/harness-specs
+# 3. Format them as the rest of the docs are.
+npx prettier --write docs/features-api/harness-specs
 ```
 
 The page script needs no container, network or program. It refuses a run
