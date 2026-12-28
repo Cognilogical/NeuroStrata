@@ -303,9 +303,10 @@ fn capped_note(note: &str) -> &str {
 fn ruling_query(note: &str) -> String {
     let mut query = String::new();
     for sentence in note_sentences(note) {
+        // The earliest marker in the text, whatever the detector's order.
         let Some(sig) = crate::task::intent::detect_ruling_signals(sentence)
             .into_iter()
-            .next()
+            .min_by_key(|sig| sig.start)
         else {
             continue;
         };
@@ -354,10 +355,12 @@ fn ruling_query(note: &str) -> String {
 /// `!`, `?` or `;` followed by whitespace, except after an abbreviation that
 /// does not end a sentence there, so a version such as `0.24.1` does not
 /// split one. A sentence that reads as a ruling and ends in `:` takes the
-/// rest of its paragraph, whole, so "Owner ruled:" keeps the list or lines
-/// under it, and so does a marker that ends its line over a list item
-/// ("Owner wants" over "- signed releases"). A blank line always ends a
-/// sentence.
+/// rest of its paragraph, whole, so "Owner ruled:" keeps the lines under it.
+/// When the line under it is a list item, it takes the list alone: items
+/// and indented lines, up to the first line that is neither, so a status
+/// line right under the list stays out. A marker that ends its line over a
+/// list item ("Owner wants" over "- signed releases") takes its list the
+/// same way. A blank line always ends a sentence.
 fn note_sentences(note: &str) -> Vec<&str> {
     // Logical lines as byte spans, with the paragraph each belongs to and,
     // for a line joined after an open marker, where that marker's line ends.
@@ -427,12 +430,37 @@ fn note_sentences(note: &str) -> Vec<&str> {
                 out.push(text);
                 continue;
             }
-            let mut rest_end = if open_at.is_some() { end } else { e };
-            while k + 1 < lines.len() && lines[k + 1].2 == para {
-                k += 1;
-                rest_end = lines[k].1;
+            let mut para_end = if open_at.is_some() { end } else { e };
+            let mut j = k;
+            while j + 1 < lines.len() && lines[j + 1].2 == para {
+                j += 1;
+                para_end = lines[j].1;
             }
+            let list_start = match open_at {
+                Some(at) => Some(at),
+                None if j > k && is_list_item(&note[lines[k + 1].0..lines[k + 1].1]) => {
+                    Some(lines[k + 1].0)
+                }
+                None => None,
+            };
+            let rest_end = match list_start {
+                Some(from) => list_end(note, from, para_end),
+                None => para_end,
+            };
             out.push(note[s..rest_end].trim());
+            // Lines after the list are read as sentences of their own; a
+            // line joined onto the last item is split off at the list's end.
+            let mut m = k + 1;
+            while m <= j && lines[m].1 <= rest_end {
+                m += 1;
+            }
+            if m <= j && lines[m].0 < rest_end {
+                for (a, b) in split_sentences(note, rest_end, lines[m].1) {
+                    out.push(note[a..b].trim());
+                }
+                m += 1;
+            }
+            k = m - 1;
         }
         k += 1;
     }
@@ -486,6 +514,20 @@ fn ends_at_open_marker(line: &str) -> bool {
             before.is_empty() || !before.ends_with(|c: char| c.is_alphanumeric())
         })
     })
+}
+
+/// Where the list starting at `from` ends, within `note[..to]`: after its
+/// last line that is a list item or indented (a wrapped item). The first
+/// line is always in the list.
+fn list_end(note: &str, from: usize, to: usize) -> usize {
+    let mut end = from;
+    for (n, line) in note[from..to].split_inclusive('\n').enumerate() {
+        if n > 0 && !(is_list_item(line) || line.starts_with([' ', '\t'])) {
+            break;
+        }
+        end += line.len();
+    }
+    end
 }
 
 /// Whether a line starts a list item: `-`, `*`, `+` or `•` then a space, or

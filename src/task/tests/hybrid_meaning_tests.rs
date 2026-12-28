@@ -513,6 +513,53 @@ fn ruling_query_keeps_every_item_under_an_open_marker() {
     assert_eq!(query, "Owner wants\n1. Signed releases\n2. No changelog");
 }
 
+/// A list under a ruling ends at the first line that is neither an item nor
+/// indented: wrapped and multi-sentence items stay, a status line right
+/// under the list stays out, and a ruling after the list is still read.
+#[test]
+fn ruling_query_ends_a_ruling_list_at_its_last_item() {
+    assert_eq!(
+        ruling_query(
+            "Owner wants\n- signed releases\n- no changelog\nDatabase migration completed."
+        ),
+        "Owner wants\n- signed releases\n- no changelog"
+    );
+    assert_eq!(
+        ruling_query("Owner ruled:\n- one file\nGate 32 green, pool ok"),
+        "Owner ruled:\n- one file"
+    );
+    assert_eq!(
+        ruling_query("Owner ruled:\n- signed releases\nmigration completed"),
+        "Owner ruled:\n- signed releases"
+    );
+    assert_eq!(
+        ruling_query("Owner wants\n- signed\n  releases\n- mandatory CI"),
+        "Owner wants\n- signed\n  releases\n- mandatory CI"
+    );
+    assert_eq!(
+        ruling_query("Owner wants\n- Sign releases. Check signatures.\n- Require CI"),
+        "Owner wants\n- Sign releases. Check signatures.\n- Require CI"
+    );
+    assert_eq!(
+        ruling_query("Owner ruled:\n- one file\nOwner said keep CI."),
+        "Owner ruled:\n- one file\nOwner said keep CI."
+    );
+}
+
+/// An overlong ruling is cut from its earliest marker.
+#[test]
+fn ruling_query_cuts_an_overlong_ruling_at_its_earliest_marker() {
+    let note = format!(
+        "Owner wants signed releases {} decided today",
+        "x ".repeat(1_100)
+    );
+    assert!(
+        ruling_query(&note).starts_with("Owner wants signed releases"),
+        "{}",
+        &ruling_query(&note)[..80]
+    );
+}
+
 /// "vs." never ends the sentence.
 #[test]
 fn ruling_query_reads_through_vs() {
