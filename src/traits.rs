@@ -636,11 +636,11 @@ pub enum DedupCandidateScope {
     /// done tasks before its limit, so they never take a row of the page.
     /// `LadybugStore` matches the status as metadata text, so it also drops a
     /// task whose metadata holds `"status":"done"` under any other key; task
-    /// tools never write one. On
-    /// the rows it reads, the store then drops tasks with a damaged status or
-    /// metadata that cannot be parsed, and the rows every raw-distance scope
-    /// drops (retired, archived, mesh-conflicting, registry, inactive
-    /// generation, and rows written by `auto-ingestor`), and keeps reading
+    /// tools never write one. On the rows it reads, the store then drops
+    /// tasks with a damaged status or metadata that cannot be parsed, task
+    /// rows written by `auto-ingestor` (the `Procedure` scope keeps those),
+    /// and the rows every raw-distance scope drops (retired, archived,
+    /// mesh-conflicting, registry, inactive generation), and keeps reading
     /// until the page is full or the rows run out.
     // Built only by tests until a caller uses the Task scope.
     #[cfg_attr(not(test), allow(dead_code))]
