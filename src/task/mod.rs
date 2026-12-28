@@ -747,6 +747,7 @@ pub(crate) fn is_automatic_note(entry: &Value, note: &str) -> bool {
 
 /// The latest note a person or agent wrote on a task's history: where a
 /// Breath or handoff note lands. The daemon's own notes are skipped.
+#[allow(dead_code)]
 pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
     payload
         .metadata
@@ -765,6 +766,57 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
                     .map(str::to_string)
             })
         })
+}
+
+/// Compaction lifecycle handoffs are the only automatic handoffs that may
+/// displace a real agent note (they carry the fresh transition record).
+fn is_compaction_handoff_reason(reason: &str) -> bool {
+    // Narrow allowlist: daemon default "compact" and known compaction reasons.
+    // Every other lifecycle handoff reason (end/ended/clear/deleted/logout,
+    // prompt_input_exit, bypass_permissions_disabled, other, harness-specific)
+    // is treated as end-like: never displaces an agent note and is fallback only
+    // when no eligible note exists.
+    reason.eq_ignore_ascii_case("compact")
+        || reason.eq_ignore_ascii_case("manual")
+        || reason.eq_ignore_ascii_case("auto")
+}
+
+/// The latest note that should seed a session handoff. Pick the newest of a
+/// compaction lifecycle handoff (`handoff (...)`, compaction reason) or a real
+/// agent note. Non-compaction lifecycle handoffs are automatic end-like markers
+/// that never displace an agent note; they are kept only as a fallback when no
+/// eligible note exists. Bare replacement notes and other automatic notes are
+/// skipped.
+pub(crate) fn latest_session_handoff_note(payload: &MemoryPayload) -> Option<String> {
+    let history = payload
+        .metadata
+        .get("task")
+        .and_then(|t| t.get("history"))
+        .and_then(Value::as_array)?;
+    let mut end_like_fallback: Option<String> = None;
+    for entry in history.iter().rev() {
+        let Some(note) = entry
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+        else {
+            continue;
+        };
+        if let Some((reason, _, _)) = session_events::handoff_parts(note) {
+            if is_compaction_handoff_reason(reason) {
+                return Some(note.to_string());
+            }
+            if end_like_fallback.is_none() {
+                end_like_fallback = Some(note.to_string());
+            }
+            continue;
+        }
+        if !is_automatic_note(entry, note) {
+            return Some(note.to_string());
+        }
+    }
+    end_like_fallback
 }
 
 /// Pack Golden Rules into a byte budget, whole rules only, in list order.
@@ -4170,7 +4222,7 @@ fn persist_session_file_classified(
                 .and_then(Value::as_str)
                 .map(String::from)
         } else {
-            latest_task_note(payload)
+            latest_session_handoff_note(payload)
         };
         if !demotes_newer {
             active.insert("task_id".to_string(), json!(tid));
@@ -6513,11 +6565,14 @@ async fn refresh_session_file_with_proof(
 /// After a note is saved on `task`: refresh each session file whose top level
 /// names it, so the next session start shows that note. A file that names
 /// another task, or an earlier holder of this one, is left as it is.
+/// `session_hint` matches an ended-claim case where the task no longer carries
+/// the session id but the session file still does.
 async fn refresh_handoff_after_note(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task: &Task,
     roots: &[std::path::PathBuf],
+    session_hint: Option<&str>,
 ) {
     let registry_root = match registry_project_root(store, namespace).await {
         Ok(r) => r,
@@ -6541,7 +6596,12 @@ async fn refresh_handoff_after_note(
                 .ok()
                 .flatten()
                 .is_some_and(|(named, session)| {
-                    named == task.id && file_names_current_claim(session.as_deref(), task)
+                    named == task.id
+                        && (file_names_current_claim(session.as_deref(), task)
+                            || session
+                                .as_deref()
+                                .zip(session_hint)
+                                .is_some_and(|(file, hint)| file == hint))
                 })
         })
         .collect();
@@ -6575,6 +6635,90 @@ async fn refresh_handoff_after_note(
             None,
         )
         .await;
+    }
+}
+
+/// Refresh `.NeuroStrata/active_session.json` after a durable memory mutation
+/// (add/supersede/archive). Resolves candidate roots like task_update:
+/// explicit root arg plus the namespace registry root, deduped, then applies
+/// the same denied/authorized guards before writing.
+pub(crate) async fn refresh_session_file_after_memory_mutation(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    arguments: &Value,
+) {
+    let explicit_root = explicit_root_arg(arguments).map(std::path::PathBuf::from);
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                namespace = %namespace,
+                error = %e,
+                "refusing session-file refresh after memory mutation: registry root ambiguous/unreadable"
+            );
+            return;
+        }
+    };
+
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<(std::path::PathBuf, bool)> = Vec::new();
+    if let Some(root) = explicit_root {
+        if seen.insert(root.join(".NeuroStrata")) {
+            candidates.push((root, true));
+        }
+    }
+    if let Some(root) = registry_root.clone() {
+        if seen.insert(root.join(".NeuroStrata")) {
+            candidates.push((root, false));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let homes = session_home_dirs();
+    let mut targets: Vec<std::path::PathBuf> = Vec::new();
+    for (root, explicit) in candidates {
+        if let Some(reason) =
+            session_root_denied(&root, namespace, registry_root.as_deref(), &homes)
+        {
+            tracing::warn!(
+                operation = "refresh_session_file_after_memory_mutation",
+                path = %root.display(),
+                reason = %reason,
+                "refusing to refresh the session file after memory mutation: root does not belong to this namespace"
+            );
+            continue;
+        }
+        if !session_root_authorized(&root, namespace, registry_root.as_deref(), explicit) {
+            tracing::warn!(
+                operation = "refresh_session_file_after_memory_mutation",
+                path = %root.display(),
+                "refusing to refresh the session file after memory mutation: root not positively authorized"
+            );
+            continue;
+        }
+        targets.push(root);
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    let golden = match try_collect_golden_rules_public(store, namespace).await {
+        Ok(g) => g,
+        Err(err) => {
+            tracing::warn!(
+                operation = "refresh_session_file_after_memory_mutation",
+                namespace = %namespace,
+                error = %err,
+                "could not read Golden Rules; leaving session file unchanged after memory mutation"
+            );
+            return;
+        }
+    };
+
+    for root in targets {
+        refresh_active_session_file(store, &root, namespace, &golden, None, None).await;
     }
 }
 
@@ -12063,7 +12207,7 @@ pub async fn handle_task_update(
             }
         }
     } else if note.is_some() && task.status() == Status::InProgress {
-        refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
+        refresh_handoff_after_note(&store, &namespace, &task, &session_roots, None).await;
     }
     drop(_claim_guard);
     let event_id = arg_str(&args, "event_id")
@@ -32608,6 +32752,67 @@ mod tests {
         assert!(rules.contains("public-refresh"), "{file}");
         assert!(!rules.contains("secret-refresh"), "{file}");
         assert!(!rules.contains("secret refresh rule"), "{file}");
+    }
+
+    #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
+    async fn memory_mutation_refreshes_session_file_for_authorized_root_and_skips_denied() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        store
+            .upsert(
+                "MyProj",
+                "golden-rule",
+                StubEmbedder.embed("ALWAYS: golden").await.unwrap(),
+                MemoryPayload {
+                    content: "ALWAYS: golden".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
+
+        refresh_session_file_after_memory_mutation(
+            &store,
+            "MyProj",
+            &json!({ "project_root": root.path().to_string_lossy() }),
+        )
+        .await;
+        let file = stored_session(root.path());
+        assert!(
+            file["golden_rules"].to_string().contains("ALWAYS: golden"),
+            "{file}"
+        );
+
+        // A foreign root (marker for another namespace) must not be written.
+        let foreign = git_checkout();
+        std::fs::create_dir_all(foreign.path().join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            foreign.path().join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"OtherProj"}"#,
+        )
+        .unwrap();
+        refresh_session_file_after_memory_mutation(
+            &store,
+            "MyProj",
+            &json!({ "project_root": foreign.path().to_string_lossy() }),
+        )
+        .await;
+        assert!(
+            !foreign
+                .path()
+                .join(".NeuroStrata/active_session.json")
+                .exists(),
+            "foreign root must not receive session file"
+        );
     }
 
     /// A failing row read while refreshing the session file drops every
