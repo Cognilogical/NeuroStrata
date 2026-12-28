@@ -426,7 +426,7 @@ export function pieces(request, run, prev) {
     const m = markers.find((v) => text.includes(v))
     return (m && markerKind(m)) ?? 'result'
   }
-  const scan = (text, where, part) => {
+  const scan = (text, where, part, framesOnly = false) => {
     let rest = text
     const frames = [
       /\[NeuroStrata Active Context\][\s\S]*?\[NeuroStrata End Active Context\]/g,
@@ -444,6 +444,8 @@ export function pieces(request, run, prev) {
         })
         rest = rest.replace(m[0], '')
       }
+    // A loose marker would take the size of the whole text around it.
+    if (framesOnly) return
     const looseSig = (kind) =>
       markers
         .filter((v) => rest.includes(v) && (markerKind(v) ?? 'task') === kind)
@@ -481,7 +483,14 @@ export function pieces(request, run, prev) {
         : content
       if (Array.isArray(content))
         for (const c of content.filter(isReminder))
-          scan(c.text, `result:${id}`, part)
+          scan(
+            c.text
+              .replace(/^\s*<system-reminder>\s*/, '')
+              .replace(/\s*<\/system-reminder>\s*$/, ''),
+            `result:${id}`,
+            part,
+            true
+          )
       const text = JSON.stringify(own)
       found.push({
         kind: kindIn(text),

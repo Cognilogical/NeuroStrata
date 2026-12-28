@@ -1816,7 +1816,9 @@ test("a harness's own reminder in a call result is not counted", () => {
       ]
     })
     const r = run.scenarios.get('claude/plain/live').requests[0]
-    return pieces(r, run).find((p) => p.where === 'result:c1').bytes
+    return pieces(r, run).find(
+      (p) => p.where === 'result:c1' && p.delivery === 'call result'
+    ).bytes
   }
   assert.equal(sizeWith([reminder('a long list of tools')]), sizeWith([]))
   assert.equal(sizeWith([reminder('1 token left')]), sizeWith([]))
@@ -1856,5 +1858,68 @@ test('a NeuroStrata frame inside a harness reminder is still a piece', () => {
   const r = run.scenarios.get('claude/plain/live').requests[0]
   assert.ok(
     pieces(r, run).some((p) => p.kind === 'frame' && p.where === 'result:c1')
+  )
+})
+
+const reminderRun = (reminder, markers = []) => {
+  const run = fakeRun({
+    markers,
+    scenarios: [
+      {
+        key: 'claude/plain/live',
+        requests: [
+          {
+            body: anthropic('s', [
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'c1',
+                    content: [
+                      { type: 'text', text: '{"count":2}' },
+                      { type: 'text', text: reminder }
+                    ]
+                  }
+                ]
+              }
+            ])
+          }
+        ],
+        calls: [{ callId: 'c1', neurostrata: true }]
+      }
+    ]
+  })
+  return pieces(run.scenarios.get('claude/plain/live').requests[0], run)
+}
+
+test('a handoff inside a harness reminder is measured without its tags', () => {
+  const handoff = '[NeuroStrata Handoffs] t-1: note'
+  const [inReminder] = reminderRun(
+    `<system-reminder>\n${handoff}\n</system-reminder>`
+  ).filter((p) => p.kind === 'handoff')
+  const plain = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/x',
+        requests: [{ body: anthropic('s', [user(handoff)]) }]
+      }
+    ]
+  })
+  const [bare] = pieces(
+    plain.scenarios.get('claude/plain/x').requests[0],
+    plain
+  ).filter((p) => p.kind === 'handoff')
+  assert.equal(inReminder.bytes, bare.bytes)
+})
+
+test('a loose marker inside a harness reminder is not a piece', () => {
+  const found = reminderRun(
+    '<system-reminder>\nrule0123456789ab and 1 token left\n</system-reminder>',
+    [{ kind: 'rule', value: 'rule0123456789ab' }]
+  )
+  assert.deepEqual(
+    found.filter((p) => p.delivery !== 'call result').map((p) => p.kind),
+    []
   )
 })
