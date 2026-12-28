@@ -1268,6 +1268,13 @@ async fn a_handover_by_another_principal_signs_no_proof() {
     let id =
         crate::server::with_authenticated_principal("alice", claim_for_worktree(&f, "ses-a", &wt))
             .await;
+    // A second claim recorded in the start folder itself: its refresh there
+    // must not sign the new session either.
+    let local = crate::server::with_authenticated_principal(
+        "alice",
+        claim_for_worktree(&f, "ses-a", &f.root()),
+    )
+    .await;
     let now = chrono::Utc::now().timestamp();
     let ended = send(&f, "mallory", event("end", "ses-a", &f.root()), now).await;
     assert_eq!(ended["skipped"], Value::Null, "{ended}");
@@ -1276,10 +1283,15 @@ async fn a_handover_by_another_principal_signs_no_proof() {
     start["replaced_ended"] = json!(true);
     send(&f, "mallory", start, now + 1).await;
     assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-v");
+    assert_eq!(claim_of(&f.store, &local).await.holder.session_id, "ses-v");
     let file = session_file(f.repo.path());
     assert!(
         !file["sessions"]["ses-v"]["attestation"].is_string(),
         "another principal got ses-v signed into the start folder: {file}"
+    );
+    assert!(
+        !(file["session_id"] == json!("ses-v") && file["session_attestation"].is_string()),
+        "the start folder's top-level entry was signed for ses-v: {file}"
     );
     // The handover leaves alice as the claim's principal, so mallory's repeat
     // claim for ses-v with the start folder as `cwd` signs nothing there
@@ -1298,10 +1310,40 @@ async fn a_handover_by_another_principal_signs_no_proof() {
         !file["sessions"]["ses-v"]["attestation"].is_string(),
         "mallory's repeat claim signed ses-v after the handover: {file}"
     );
-    let compact = send(&f, "anonymous", event("compact", "ses-v", &f.root()), now + 2).await;
+    let compact = send(
+        &f,
+        "anonymous",
+        event("compact", "ses-v", &f.root()),
+        now + 2,
+    )
+    .await;
     assert_eq!(
         compact["skipped"],
         json!("caller is not authorized for this session event"),
         "{compact}"
     );
+    // alice is still the claim's principal: her repeat claim signs ses-v in
+    // the start folder, and its compaction from there passes.
+    let repeat = crate::server::with_authenticated_principal(
+        "alice",
+        super::super::super::handle_task_claim(
+            json!({ "namespace": NS, "id": id, "session_id": "ses-v", "worktree": wt, "cwd": f.root() }),
+            f.store.clone(),
+        ),
+    )
+    .await;
+    assert!(!repeat.starts_with("ERROR"), "{repeat}");
+    let file = session_file(f.repo.path());
+    assert!(
+        file["sessions"]["ses-v"]["attestation"].is_string(),
+        "alice's repeat claim did not sign ses-v: {file}"
+    );
+    let compact = send(
+        &f,
+        "anonymous",
+        event("compact", "ses-v", &f.root()),
+        now + 3,
+    )
+    .await;
+    assert_eq!(compact["skipped"], Value::Null, "{compact}");
 }
