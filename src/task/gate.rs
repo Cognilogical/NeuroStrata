@@ -356,10 +356,15 @@ pub fn task_status_of(metadata: &Value) -> Status {
 }
 
 /// A task row's status from its metadata, telling a damaged value apart: an
-/// absent status reads as open (rows written before the field existed), and
-/// a status that is present but not a known string is `None`.
+/// absent `task` object or an absent status reads as open (rows written
+/// before the fields existed); a `task` that is not an object, or a status
+/// that is present but not a known string, is `None`.
 pub fn stored_task_status(metadata: &Value) -> Option<Status> {
-    match metadata.get("task").and_then(|t| t.get("status")) {
+    let Some(task) = metadata.get("task") else {
+        return Some(Status::Open);
+    };
+    let task = task.as_object()?;
+    match task.get("status") {
         None => Some(Status::Open),
         Some(value) => value.as_str().and_then(Status::parse),
     }

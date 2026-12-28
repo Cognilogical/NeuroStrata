@@ -807,11 +807,36 @@ async fn task_scope_query_drops_done_tasks_before_its_limit() {
         .await
         .expect("task lookup answers");
     let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids, vec!["t-open"], "the query left the done rows out");
+    assert_eq!(ids, vec!["t-open"], "the done rows did not fill the page");
     assert!(
         page.exhausted,
         "the one row that is not done was all there was"
     );
+
+    // The query condition itself leaves the done rows out, so they never
+    // reach the Rust filters (which would also drop them).
+    let condition = crate::store::ladybug::search::task_not_done_sql();
+    let (all_tasks, not_done) = store
+        .with_conn(move |conn| {
+            let count = |query: &str| -> Result<usize> {
+                let mut count = 0usize;
+                for row in conn.query(query)? {
+                    row.row_result()?;
+                    count += 1;
+                }
+                Ok(count)
+            };
+            Ok((
+                count("MATCH (m:Memory) WHERE m.namespace = 'probe' AND m.memory_type = 'task' RETURN m.id")?,
+                count(&format!(
+                    "MATCH (m:Memory) WHERE m.namespace = 'probe' AND m.memory_type = 'task' AND {condition} RETURN m.id"
+                ))?,
+            ))
+        })
+        .await
+        .expect("count task rows");
+    assert_eq!(all_tasks, 31);
+    assert_eq!(not_done, 1, "the query condition drops every done row");
 }
 
 #[tokio::test]
@@ -840,6 +865,8 @@ async fn task_scope_drops_a_damaged_status_and_keeps_a_missing_one() {
         json!({"task": {"status": null}}),
     )
     .await;
+    put_task_row(&store, "t-task-number", v.clone(), json!({"task": 42})).await;
+    put_task_row(&store, "t-task-null", v.clone(), json!({"task": null})).await;
     // The done text inside a string value is escaped when stored, so the
     // query's text match does not drop this open task.
     put_task_row(
@@ -855,7 +882,13 @@ async fn task_scope_drops_a_damaged_status_and_keeps_a_missing_one() {
         .expect("task lookup answers");
     let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["t-missing", "t-quoted"]);
-    for id in ["t-unknown", "t-number", "t-null"] {
+    for id in [
+        "t-unknown",
+        "t-number",
+        "t-null",
+        "t-task-number",
+        "t-task-null",
+    ] {
         assert!(
             store
                 .task_row_still_eligible("probe", id)
