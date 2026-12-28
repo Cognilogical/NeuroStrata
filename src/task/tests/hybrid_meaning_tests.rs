@@ -546,6 +546,30 @@ fn ruling_query_ends_a_ruling_list_at_its_last_item() {
     );
 }
 
+/// A negated marker over a list does not take the list; a ruling item in
+/// it is still read on its own.
+#[test]
+fn ruling_query_leaves_a_list_under_a_negated_marker_out() {
+    assert_eq!(
+        ruling_query("Not sure what owner wants\n- Database migrated\n- Owner said require CI"),
+        "- Owner said require CI"
+    );
+}
+
+/// A note of many ruling lists in one paragraph is read in linear time.
+#[test]
+fn ruling_query_reads_many_ruling_lists_quickly() {
+    let note = "Owner ruled:\n- require CI\n".repeat(20_000);
+    let started = std::time::Instant::now();
+    let query = ruling_query(&note);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(query.starts_with("Owner ruled:\n- require CI"), "{query}");
+}
+
 /// An overlong ruling is cut from its earliest marker.
 #[test]
 fn ruling_query_cuts_an_overlong_ruling_at_its_earliest_marker() {

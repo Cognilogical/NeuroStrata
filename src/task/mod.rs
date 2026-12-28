@@ -370,6 +370,7 @@ fn note_sentences(note: &str) -> Vec<&str> {
     // The previous physical line: each line is scanned once, so a long note
     // costs time linear in its length.
     let mut prev_line = "";
+    let mut prev_start = 0;
     // Whether the logical line built so far reads as a ruling, carried
     // across joins ("No need to" + "rerun CI" is one).
     let mut logical_is_ruling = false;
@@ -396,7 +397,15 @@ fn note_sentences(note: &str) -> Vec<&str> {
                 || open_marker);
         match lines.last_mut() {
             Some(last) if joins => {
-                if open_marker && last.3.is_none() && is_list_item(text) {
+                // The detector's own negation check decides whether the
+                // marker over the list is a ruling ("Not sure what owner
+                // wants" over a list is not).
+                if open_marker
+                    && last.3.is_none()
+                    && is_list_item(text)
+                    && !crate::task::intent::detect_ruling_signals(&note[prev_start..offset])
+                        .is_empty()
+                {
                     last.3 = Some(start);
                 }
                 last.1 = offset;
@@ -410,6 +419,17 @@ fn note_sentences(note: &str) -> Vec<&str> {
         };
         blank_before = false;
         prev_line = text;
+        prev_start = start;
+    }
+    // The last logical line of each line's paragraph, found in one pass from
+    // the end, so a note of many lists reads in linear time.
+    let mut para_last = vec![0; lines.len()];
+    for i in (0..lines.len()).rev() {
+        para_last[i] = if i + 1 < lines.len() && lines[i + 1].2 == lines[i].2 {
+            para_last[i + 1]
+        } else {
+            i
+        };
     }
     let mut out = Vec::new();
     let mut k = 0;
@@ -430,12 +450,14 @@ fn note_sentences(note: &str) -> Vec<&str> {
                 out.push(text);
                 continue;
             }
-            let mut para_end = if open_at.is_some() { end } else { e };
-            let mut j = k;
-            while j + 1 < lines.len() && lines[j + 1].2 == para {
-                j += 1;
-                para_end = lines[j].1;
-            }
+            let j = para_last[k];
+            let para_end = if j > k {
+                lines[j].1
+            } else if open_at.is_some() {
+                end
+            } else {
+                e
+            };
             let list_start = match open_at {
                 Some(at) => Some(at),
                 None if j > k && is_list_item(&note[lines[k + 1].0..lines[k + 1].1]) => {
