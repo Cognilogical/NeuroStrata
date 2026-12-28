@@ -255,11 +255,16 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
                 _ => failed = true,
             }
         }
-        let inspected = !failed;
         // Successful Git inspection is authoritative, including deletion-only
-        // diffs. New/untracked files, or any comparison that failed, fall back
-        // to the whole file.
-        if tracked && inspected {
+        // diffs. If any comparison failed, the whole file counts, together
+        // with what the comparisons that worked found (a line the commits
+        // added may be gone from the working file). New/untracked files fall
+        // back to the whole file.
+        if tracked && !failed {
+            return added.join("\n");
+        }
+        if failed {
+            added.push(std::fs::read_to_string(root.join(rel_path)).unwrap_or_default());
             return added.join("\n");
         }
     }

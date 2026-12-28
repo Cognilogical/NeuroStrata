@@ -45,9 +45,10 @@ if [ -z "$RANGE" ]; then
         RANGE="HEAD~1..HEAD"
     elif [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
         # A shallow boundary is not a first commit: the history needed to find
-        # the branch's own changes is missing, so say so and check nothing.
-        echo "task-coverage-gate: history is shallow and has no baseline — check skipped"
-        exit 0
+        # the branch's own changes is missing. Say so and scan an empty range;
+        # the doc-manifest check below still runs.
+        echo "task-coverage-gate: history is shallow and has no baseline — Markdown and Lean checks skipped"
+        RANGE="HEAD..HEAD"
     else
         # A first commit has no parent: judge it against the empty tree.
         RANGE="$(git hash-object -t tree /dev/null)..HEAD"
