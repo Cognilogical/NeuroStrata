@@ -6835,12 +6835,10 @@ mod tests {
     async fn session_report_partial_compact_through_mcp() {
         use std::sync::atomic::Ordering;
         let mut rig = ReportRig::new("report-partial-mcp").await;
-        let flaky = Arc::new(crate::task::session_events::tests::FlakyStore {
-            inner: rig.store.clone(),
-            fail_writes: std::sync::atomic::AtomicBool::new(true),
-            fail_list: std::sync::atomic::AtomicBool::new(false),
-            fail_write_id: std::sync::Mutex::new(None),
-        });
+        let flaky = Arc::new(crate::task::session_events::tests::FlakyStore::over(
+            rig.store.clone(),
+        ));
+        flaky.fail_writes.store(true, Ordering::SeqCst);
         rig.state = state_with_store(&rig.root, vec![], flaky.clone()).await;
         rig.deliver();
         let reply = rig
