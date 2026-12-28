@@ -26937,6 +26937,15 @@ mod tests {
             .unwrap()
             .expect("old row kept");
         assert_eq!(old.metadata["superseded_reason"], json!("owner exception"));
+        assert_eq!(
+            old.metadata["superseded_by"],
+            json!(successor_id),
+            "the old rule is retired"
+        );
+        assert!(
+            old.metadata.get("valid_to").is_some(),
+            "the old rule is no longer live"
+        );
         let (_, successor) = store
             .get("probe", &successor_id)
             .await

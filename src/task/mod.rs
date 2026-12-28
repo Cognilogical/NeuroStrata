@@ -26593,6 +26593,22 @@ mod tests {
     /// A late ruling in a long note must survive the 2048-byte preview cap:
     /// the detector scans the whole note, so the excerpt keeps the matched
     /// clause instead of only the prefix.
+    /// A long note whose early sentences use curly apostrophes still keeps
+    /// its late ruling clause in the bounded related_rulings preview (kept
+    /// from the removed nudge excerpt test, #1065).
+    #[test]
+    fn truncate_ruling_preview_keeps_a_late_clause_across_curly_apostrophes() {
+        let prefix = "I haven\u{2019}t decided yet. ".repeat(200);
+        let note = format!("{prefix}Owner ruled: keep the late clause.");
+        let (preview, cut) = truncate_ruling_preview(&note, RELATED_RULINGS_TEXT_MAX_BYTES);
+        assert!(cut, "long note must be flagged as truncated");
+        assert!(
+            preview.contains("Owner ruled: keep the late clause."),
+            "bounded preview must keep the late ruling clause: {preview:?}"
+        );
+        assert!(preview.len() <= RELATED_RULINGS_TEXT_MAX_BYTES);
+    }
+
     #[tokio::test]
     async fn related_rulings_keeps_late_ruling_clause_in_bounded_note_preview() {
         let store = store_with_namespace("MyProj").await;

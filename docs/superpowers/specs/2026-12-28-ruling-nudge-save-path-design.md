@@ -39,7 +39,7 @@ changes come from that save. One path, not two.
 - `related_rulings` on claim/get stays unchanged: it stops agents duplicating
   existing tasks and memories. It uses `detect_ruling_signals`,
   `truncate_ruling_preview` and its own `RELATED_RULINGS_*` constants, all
-  kept. A test pins claim/get `related_rulings` output across the change.
+  kept. No related_rulings code changes; its existing tests, unchanged, pin its output across the change.
 - PR text says this simplifies our own feature (the nudge began in #659/#499)
   and credits the maintainer's hardening in #712/#727.
 
@@ -140,14 +140,14 @@ nudges, so they are not counted.
 
 ## Edge cases (rule 3c482d97)
 
-| Case | Before | After | Cause removed or guard added |
-| --- | --- | --- | --- |
-| Round trip: `ruling_nudge` field | string or null | string or null, same key | unchanged shape; clients that read it as text keep working |
-| Round trip: stored rows quoted in the reply | store text quoted, sanitized for bidi and control characters | no store text in the nudge | cause removed: nothing from the store reaches the nudge, so the sanitizer goes with it |
-| Error class: embed or store failure in the nudge | logged, the nudge went out naming no row | cannot happen: the nudge makes no embed or store call | cause removed |
-| Error class: task save refused or failed | no nudge (error reply) | same | unchanged |
-| Await: after the task is saved and its lock released | up to 3 s of embed, search rounds and re-read | none: the nudge is built from the note in memory | cause removed |
-| Await: a title change with the note | the title embed, then the nudge's embed | the title embed only | cause removed (test pins one embed call) |
+| Case                                                 | Before                                                       | After                                                 | Cause removed or guard added                                                           |
+| ---------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Round trip: `ruling_nudge` field                     | string or null                                               | string or null, same key                              | unchanged shape; clients that read it as text keep working                             |
+| Round trip: stored rows quoted in the reply          | store text quoted, sanitized for bidi and control characters | no store text in the nudge                            | cause removed: nothing from the store reaches the nudge, so the sanitizer goes with it |
+| Error class: embed or store failure in the nudge     | logged, the nudge went out naming no row                     | cannot happen: the nudge makes no embed or store call | cause removed                                                                          |
+| Error class: task save refused or failed             | no nudge (error reply)                                       | same                                                  | unchanged                                                                              |
+| Await: after the task is saved and its lock released | up to 3 s of embed, search rounds and re-read                | none: the nudge is built from the note in memory      | cause removed                                                                          |
+| Await: a title change with the note                  | the title embed, then the nudge's embed                      | the title embed only                                  | cause removed (test pins one embed call)                                               |
 
 Every review finding in this design that touched the nudge's own steps was
 settled in its text; findings in add_memory or supersede were filed as their
