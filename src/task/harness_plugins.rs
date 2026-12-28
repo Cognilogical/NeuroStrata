@@ -2682,8 +2682,9 @@ pub fn auto_install_detected_plugins(
     let mut installed = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // No folder on the way to a plugin file, nor the file, may be a symlink:
-    // a checkout cannot point setup at files outside it.
+    // No folder on the way to a plugin file, nor the file, may be a symlink
+    // when checked, so a checkout cannot point setup at files outside it by a
+    // link in place before the check.
     // Returns false when the path was refused as a symlink or could not be
     // written, so the harness is not wired to a file that is not ours.
     let note_write = |path: &Path, content: &str, label: &str, warnings: &mut Vec<String>| {
@@ -2707,8 +2708,9 @@ pub fn auto_install_detected_plugins(
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
             .unwrap_or(true);
-        // Temp file plus rename: a symlink planted after the check is
-        // replaced, never written through.
+        // Temp file plus rename: a symlink planted at the file itself after
+        // the check is replaced, not written through. A parent folder
+        // swapped after the check is not caught.
         if needs_write {
             if let Err(e) = write_plugin_code(path, content) {
                 warnings.push(format!("{label} {}: {e}", path.display()));
@@ -2771,8 +2773,8 @@ pub fn auto_install_detected_plugins(
             "write harness runner",
             &mut warnings,
         );
-        // Only a runner written above gets its mode: a refused or failed one
-        // is not ours to change.
+        // A runner written above, or already holding the current content,
+        // gets its mode; a refused or failed one is not ours to change.
         #[cfg(unix)]
         if runner_ok {
             use std::os::unix::fs::PermissionsExt;
@@ -2927,8 +2929,9 @@ fn sync_skills_and_agent_rules(
 
     // 3. Idempotently propagate subagent_prompt_injection + Graph-First rule to existing agent .md definitions
     // Each folder with the root its path is checked from. In the project no
-    // folder on the way, nor the agent file, may be a symlink, so a checkout
-    // cannot point setup at files outside it. Home folders are the user's
+    // folder on the way, nor the agent file, may be a symlink when checked,
+    // so a checkout cannot point setup at files outside it by a link in place
+    // before the check. Home folders are the user's
     // own (often symlinked dotfiles): only the agent file itself is checked.
     let mut agent_dirs = vec![
         (
@@ -2971,8 +2974,9 @@ fn sync_skills_and_agent_rules(
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
-            // Checked before the read: a symlink or a non-regular file (a
-            // FIFO would block the read) is never opened.
+            // Checked before the read: an entry that is a symlink or not a
+            // regular file when listed (a FIFO would block the read) is not
+            // opened.
             match entry.file_type() {
                 Ok(kind) if kind.is_file() => {}
                 Ok(kind) if kind.is_symlink() => {
