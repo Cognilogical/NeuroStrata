@@ -609,7 +609,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "principal": { "type": "string", "description": "Principal to check row-level visible_to against. Honored only when the request runs as admin; otherwise the request's own principal is used." },
                                 "limit": {
                                     "type": "integer",
-                                    "description": "Maximum candidates to return, 1 to 100. Default 20; a whole number below 1 counts as 1 and one above 100 as 100.",
+                                    "description": "Maximum candidates to return, 1 to 100. Default 20.",
                                     "default": 20,
                                     "minimum": 1,
                                     "maximum": 100

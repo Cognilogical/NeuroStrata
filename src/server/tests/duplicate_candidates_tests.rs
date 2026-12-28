@@ -256,9 +256,9 @@ async fn excluded_types_are_never_paired_and_are_filtered_by_the_store() {
         pairs_as("admin", &store).await,
         vec![pair("live-1", "live-2")]
     );
-    assert_eq!(mock.list_calls(), 0, "no plain list of the namespace");
     let calls = mock.excluding_types_calls();
     assert_eq!(calls.len(), 1, "one filtered read: {calls:?}");
+    assert_eq!(mock.list_calls(), 1, "and no other read of the namespace");
     let mut asked: Vec<String> = calls[0].clone();
     asked.sort();
     let mut expected: Vec<String> = EXCLUDED_TYPES.iter().map(|t| t.to_string()).collect();
@@ -580,6 +580,11 @@ async fn the_threshold_is_inclusive_with_a_model() {
     assert!(
         reply["candidates"][0].get("duplicate_score").is_some(),
         "the model was used: {reply}"
+    );
+    assert_eq!(
+        reply["candidates"][0]["text_similarity"].as_f64(),
+        Some(0.9),
+        "the model path shows the f64 similarity: {reply}"
     );
 }
 

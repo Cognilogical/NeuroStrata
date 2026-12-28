@@ -224,7 +224,8 @@ impl MockStore {
         self.get_calls.load(Ordering::SeqCst)
     }
 
-    /// The number of `list` calls this store has served.
+    /// The number of whole-namespace reads (`list` and
+    /// `list_excluding_types`) this store has served.
     pub fn list_calls(&self) -> usize {
         self.list_calls.load(Ordering::SeqCst)
     }
@@ -588,14 +589,17 @@ impl VectorStore for MockStore {
         })))
     }
 
-    /// The trait default's filter, without going through `list`, so a test
-    /// can tell the two reads apart; it records each call and can fail.
+    /// The trait default's filter, without going through `list`; it records
+    /// each call's `exclude` list and can fail. It still counts in
+    /// [`Self::list_calls`], since it reads the whole namespace as the
+    /// default's `list` call did.
     async fn list_excluding_types(
         &self,
         namespace: &str,
         exclude: &[&str],
         unless_metadata_mentions: &[&str],
     ) -> Result<Vec<SearchResult>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
         self.excluding_types_calls
             .lock()
             .expect("mock store lock")
