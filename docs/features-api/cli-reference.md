@@ -399,7 +399,7 @@ neurostrata-mcp doc-gate [--root <path>] [--json]
 - **Exit `0`:** All tiers pass; required files present; no prohibited substrings.
 - **Exit `1`:** Manifest violation (missing required files, prohibited substrings, surface-diff failures).
 - `--json`: Machine-readable report for CI integration.
-- A watched file counts as touched for `require_co_change_on_touch` only when its change is more than test code. A test file (under `tests/`, `*_test.rs`, `tests.rs`) needs no doc update, nor does a `.rs` file whose code outside its `#[cfg(test)] mod name { ... }` bodies is line-for-line unchanged. Other `#[cfg(test)]` items do not count as test code. The committed change and any uncommitted edit on top are judged apart; with no committed range (no `origin/main` and no upstream), the uncommitted edit alone is judged. Anything the gate cannot classify for sure, including an added or deleted file, still counts (task neurostrata-yayj).
+- A watched file counts as touched for `require_co_change_on_touch` only when its change is more than test code. A test file (under `tests/`, `*_test.rs`, `tests.rs`) needs no doc update, nor does a `.rs` file whose code outside its `#[cfg(test)] mod name { ... }` bodies is line-for-line unchanged. A module counts only when its `{` ends its line, its `}` stands alone on a line, and it is not inside a macro call; other `#[cfg(test)]` items do not count as test code. The committed change and any uncommitted edit on top are judged apart; with no committed range (no `origin/main` and no upstream), the uncommitted edit alone is judged. Anything the gate cannot classify for sure, including an added or deleted file, still counts (task neurostrata-yayj).
 
 #### Poisoned-lock policy
 

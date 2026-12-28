@@ -157,7 +157,9 @@ impl WorkflowConnector for GitWorkflowConnector {
         // committed_diff_range): a clean/committed checkout — CI, a merged
         // PR, the strict task gate — must not report an empty changed set.
         if let Some(range) = committed_diff_range(root) {
-            if let Some(out) = run_git(root, &["diff", "--name-only", &range]) {
+            // --no-renames: a rename reports both its old and new path, so a
+            // watched file renamed away still counts as changed.
+            if let Some(out) = run_git(root, &["diff", "--name-only", "--no-renames", &range]) {
                 if out.status.success() {
                     for line in String::from_utf8_lossy(&out.stdout).lines() {
                         let norm = normalize_path(line);
@@ -168,24 +170,15 @@ impl WorkflowConnector for GitWorkflowConnector {
                 }
             }
         }
-        if let Some(out) = run_git(root, &["status", "--porcelain"]) {
+        if let Some(out) = run_git(root, &["status", "--porcelain", "--no-renames"]) {
             if out.status.success() {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
                     if line.len() < 4 {
                         continue;
                     }
-                    let path = &line[3..];
-                    if let Some(arrow) = path.find(" -> ") {
-                        let new = &path[arrow + 4..];
-                        let norm = normalize_path(new);
-                        if !norm.is_empty() {
-                            paths.insert(norm);
-                        }
-                    } else {
-                        let norm = normalize_path(path);
-                        if !norm.is_empty() {
-                            paths.insert(norm);
-                        }
+                    let norm = normalize_path(&line[3..]);
+                    if !norm.is_empty() {
+                        paths.insert(norm);
                     }
                 }
             }

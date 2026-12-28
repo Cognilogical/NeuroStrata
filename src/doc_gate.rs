@@ -368,7 +368,10 @@ fn mask_rust_literals(text: &str) -> Option<Vec<char>> {
 /// holding its `{` and before the one holding the matching `}`. Only test
 /// modules count, not other `#[cfg(test)]` items, so the header never holds
 /// generics or expressions to misread. The attribute, the `mod` line and the
-/// closing line are never inside a range. `None` when brackets do not match.
+/// closing line are never inside a range. A module counts only when its `{`
+/// ends its line and its `}` stands alone on its line, so every line outside
+/// the ranges keeps its meaning, and only outside macro brackets, since a
+/// macro may drop the attribute. `None` when brackets do not match.
 fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
     const ATTR: &str = "#[cfg(test)]";
     let masked = mask_rust_literals(text)?;
@@ -402,11 +405,43 @@ fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
             }
         }
     };
+    // Whether each position sits inside the brackets of a macro call
+    // (`name! ( ... )`, `[...]` or `{...}`).
+    let mut in_macro = vec![false; len];
+    let mut stack: Vec<bool> = Vec::new();
+    for k in 0..len {
+        in_macro[k] = stack.iter().any(|&m| m);
+        match masked[k] {
+            '(' | '[' | '{' => {
+                let before = masked[..k].iter().rev().find(|ch| !ch.is_whitespace());
+                stack.push(before == Some(&'!'));
+            }
+            ')' | ']' | '}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    // Only whitespace between `from` and the end of its line (or `to` and
+    // the start of its line, walking back).
+    let blank_to_eol = |from: usize| {
+        masked[from..]
+            .iter()
+            .take_while(|&&ch| ch != '\n')
+            .all(|ch| ch.is_whitespace())
+    };
+    let blank_from_bol = |to: usize| {
+        masked[..to]
+            .iter()
+            .rev()
+            .take_while(|&&ch| ch != '\n')
+            .all(|ch| ch.is_whitespace())
+    };
     let attr: Vec<char> = ATTR.chars().collect();
     let mut ranges = Vec::new();
     let mut i = 0;
     while i + attr.len() <= len {
-        if masked[i..i + attr.len()] != attr[..] {
+        if masked[i..i + attr.len()] != attr[..] || in_macro[i] {
             i += 1;
             continue;
         }
@@ -429,14 +464,15 @@ fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
         } else {
             String::new()
         };
-        let open = skip_ws(skip_ws(after_mod) + name.len());
+        let open = skip_ws(skip_ws(after_mod) + name.chars().count());
         if name.is_empty() || masked.get(open) != Some(&'{') {
             i += attr.len();
             continue;
         }
         let end = past_group(open, '{', '}')?;
         let (open_line, close_line) = (line_of(open), line_of(end - 1));
-        if close_line > open_line + 1 {
+        let own_lines = blank_to_eol(open + 1) && blank_from_bol(end - 1) && blank_to_eol(end);
+        if own_lines && close_line > open_line + 1 {
             ranges.push((open_line + 1, close_line - 1));
         }
         i = end;
@@ -451,7 +487,7 @@ fn production_lines(text: &str) -> Option<Vec<&str>> {
     Some(
         text.lines()
             .enumerate()
-            .filter(|(i, _)| !ranges.iter().any(|&(a, b)| a <= i + 1 && i + 1 <= b))
+            .filter(|(i, _)| !ranges.iter().any(|&(a, b)| a <= i + 1 && *i < b))
             .map(|(_, line)| line)
             .collect(),
     )
@@ -1380,6 +1416,16 @@ mod tests {
         // A raw C string is blanked like any other literal.
         let c_str = "const X: &CStr = cr#\" \" #[cfg(test)] mod fake {\npayload\n} \" \"#;\n";
         assert_eq!(cfg_test_line_ranges(c_str), Some(vec![]));
+        // A non-ASCII module name is measured in characters, not bytes.
+        let unicode = "#[cfg(test)]\nmod 测试模块名{}\nfn f() {\n    work();\n}\n";
+        assert_eq!(cfg_test_line_ranges(unicode), Some(vec![]));
+        // A module whose `{` or `}` shares its line with other code does not
+        // count, so a line outside the ranges cannot change meaning.
+        let shared = "#[cfg(test)]\nmod tests {\n    fn t() {}\n} pub fn live() {}\n";
+        assert_eq!(cfg_test_line_ranges(shared), Some(vec![]));
+        // Inside a macro call the attribute may be stripped.
+        let in_macro = "strip! {\n#[cfg(test)]\nmod t {\n    pub fn live() {}\n}\n}\n";
+        assert_eq!(cfg_test_line_ranges(in_macro), Some(vec![]));
     }
 
     #[test]
@@ -1399,6 +1445,26 @@ mod tests {
         run_git(root, &["commit", "-q", "-am", "expose live"]);
 
         let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn renaming_a_watched_file_away_still_needs_a_doc_update() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture_with_test_module(root);
+        run_git(root, &["mv", "src/server.rs", "src/service.rs"]);
+        run_git(root, &["commit", "-q", "-m", "rename the watched file"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(report.changed_paths.iter().any(|p| p == "src/server.rs"));
         assert!(
             report
                 .violations
