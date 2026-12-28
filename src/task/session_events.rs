@@ -61,8 +61,8 @@ const REASON_MAX_CHARS: usize = 64;
 /// the plugin reads it as a report to drop, not to retry.
 pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
 
-/// Why a report was skipped when the folder's session file is there but
-/// cannot be read: whose it is cannot be shown, so nothing is applied, the
+/// Why a report was skipped when the folder's session file could not be
+/// read, or its path could not be checked: whose it is cannot be shown, so nothing is applied, the
 /// folder is not reported as unauthorized, and the reply's `error` makes
 /// the plugin send the report again.
 pub const SESSION_FILE_UNREADABLE: &str = "active_session.json could not be read";

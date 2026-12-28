@@ -1,12 +1,14 @@
 //! The Golden Rule re-read just before the shared session file is saved.
 //!
-//! Every hook and the OpenCode prefix read their rules from
-//! `.NeuroStrata/active_session.json`, so a failed re-read never writes the
-//! file with no rules (rule 361a8ae3). When every namespace's read works the
+//! Hooks and the OpenCode prefix read their rules from
+//! `.NeuroStrata/active_session.json`, so a failed re-read never removes the
+//! rules a readable file already holds (rule 361a8ae3); a file that is absent
+//! or not JSON stays without them. When every namespace's read works the
 //! rechecked rows are written. When one fails, the rule fields come from the
-//! file alone: its lines as written, less the rules a working read shows are
-//! no longer public Golden Rules. Nothing collected is added and no line is
-//! rewritten, so a rule nothing has checked never reaches the file.
+//! file: its lines as written, less the rules a working read shows are no
+//! longer public Golden Rules. Nothing collected is added and no rule line is
+//! rewritten, so a rule nothing has checked never reaches the file; only the
+//! closing notice may be re-rendered in its count-only form.
 
 use super::{golden_rule_candidates_public, golden_rule_line, golden_rules_among_public};
 use super::{golden_rules_ids_notice, golden_rules_short_notice};
@@ -263,11 +265,13 @@ fn is_rendered_notice(line: &str, named: &[&str]) -> bool {
 
 /// The rules a session file says its `golden_rules` list holds. `None` when
 /// it does not say: the key or the list is missing or malformed; an entry has
-/// a field other than `namespace`, `id` and `line`, a blank namespace or id,
+/// a field other than `namespace`, `id`, `type` and `line` or lacks one, a
+/// blank namespace or id, a `type` that is not a string,
 /// names a namespace other than `global` and
 /// `namespace` (no read would ever recheck it), names an id twice (in any namespaces), or claims
 /// a line that does
-/// not exist, another entry's line, or a line that is not its rule's; or the
+/// not exist, another entry's line, or a line that does not open with
+/// `[<type>] <id>: ` from its own entry; or the
 /// lines no entry claims are not exactly a closing notice, rendered for the
 /// count and ids of the rules left out, when a rule is left out, and none
 /// when no rule is.

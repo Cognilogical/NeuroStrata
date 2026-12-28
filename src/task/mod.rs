@@ -3846,7 +3846,8 @@ fn persist_session_file_classified(
         );
         return;
     }
-    // A failed rule read takes the rule fields from the file alone; when the
+    // A failed rule read takes the rule fields from the file (less rules a
+    // working namespace read shows are no longer public); when the
     // file cannot say what it holds, they stay as they are (absent with no
     // readable file) and the rest of the file is still written.
     // A proof is extra: it never replaces a session file it cannot parse,
@@ -5718,8 +5719,8 @@ pub(crate) fn session_root_denied(
 pub(crate) enum RootDenial {
     /// The root is provably not this project's, or is unsafe to use.
     Foreign(String),
-    /// Its session file is there but could not be read, so whose it is
-    /// cannot be shown.
+    /// Its session file could not be read, or its path could not be
+    /// checked, so whose it is cannot be shown.
     UnreadableSessionFile(String),
 }
 
@@ -6058,7 +6059,10 @@ pub(crate) async fn refresh_active_session_file(
 
 /// [`refresh_active_session_file`] where the Golden Rules may not have been
 /// collected: with `None` the task fields, `sessions` and attestation are
-/// written as usual, and the file's rule fields stay as it has them.
+/// written as usual, and the file's rule lines are kept (a line moves into the
+/// count-only notice only when the new handoff note leaves too little room;
+/// a file that does not say which rules it holds keeps its rule fields as
+/// they are).
 pub(crate) async fn refresh_active_session_file_or_keep_rules(
     store: &Arc<dyn VectorStore>,
     project_root: &std::path::Path,
@@ -6233,7 +6237,8 @@ async fn refresh_session_file_with_proof(
     // retired or no longer qualifying since it was collected must not be
     // written into the shared file. A namespace whose read fails keeps the
     // rules the file already holds for it, resolved under the file lock;
-    // `None` (the collection itself failed) keeps them all.
+    // `None` (the collection itself failed) keeps every rule the file holds,
+    // subject to the handoff note's room.
     let golden_rules = match golden_rules {
         Some(collected) => reread_public_golden_rules(store, namespace, collected).await,
         None => RereadRules::unread(namespace),
