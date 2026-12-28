@@ -1973,20 +1973,13 @@ async fn hand_over_session(
         }
         // A claim in the start folder is written into its session file
         // signed for `new`, so the same rule holds: another principal's
-        // handover moves the claim but signs nothing there.
+        // handover moves the claim but writes nothing there. A refresh would
+        // sign an entry for `new` that names the claim, whoever wrote it.
         if !may_sign {
             tracing::warn!(
                 task_id = %task.id,
-                "handover by another principal than the claim's: start folder not signed"
+                "handover by another principal than the claim's: start folder not written"
             );
-            // Still refresh the start folder unsigned for `new`, so the old
-            // session's entry for the moved claim is dropped there.
-            if !elsewhere
-                .iter()
-                .any(|e| crate::paths::same_location(e, &root_str))
-            {
-                elsewhere.push(root_str.clone());
-            }
             continue;
         }
         moved.push(SearchResult {

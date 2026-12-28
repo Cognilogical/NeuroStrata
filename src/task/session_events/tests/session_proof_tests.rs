@@ -1282,6 +1282,12 @@ async fn a_handover_by_another_principal_signs_no_proof() {
     let now = chrono::Utc::now().timestamp();
     let ended = send(&f, "mallory", event("end", "ses-a", &f.root()), now).await;
     assert_eq!(ended["skipped"], Value::Null, "{ended}");
+    // mallory plants an unsigned entry for the new session naming the local
+    // claim: the handover must not sign it once the claim moves to ses-v.
+    let mut planted = session_file(f.repo.path());
+    planted["sessions"][NEW_SESSION] =
+        json!({ "task_id": local, "updated_at": chrono::Utc::now().timestamp_millis() });
+    std::fs::write(active_session_path(f.repo.path()), planted.to_string()).unwrap();
     let mut start = event("start", "ses-v", &f.root());
     start["replaces"] = json!("ses-a");
     start["replaced_ended"] = json!(true);
@@ -1297,11 +1303,6 @@ async fn a_handover_by_another_principal_signs_no_proof() {
         // The session file's own top-level holder field, not a task row.
         !(file.get(TOP_HOLDER) == Some(&json!("ses-v")) && file["session_attestation"].is_string()),
         "the start folder's top-level entry was signed for ses-v: {file}"
-    );
-    assert_ne!(
-        file["sessions"]["ses-a"]["task_id"],
-        json!(local),
-        "the old session's entry for the moved claim stayed: {file}"
     );
     // The handover leaves alice as the claim's principal, so mallory's repeat
     // claim for ses-v with the start folder as `cwd` signs nothing there
@@ -1327,11 +1328,9 @@ async fn a_handover_by_another_principal_signs_no_proof() {
         now + 2,
     )
     .await;
-    assert_eq!(
-        compact["skipped"],
-        json!("caller is not authorized for this session event"),
-        "{compact}"
-    );
+    // Refused: the folder holds only mallory's unsigned entry for ses-v.
+    assert!(compact["skipped"].is_string(), "{compact}");
+    assert_eq!(compact["did"], json!([]), "{compact}");
     // alice is still the claim's principal: her repeat claim signs ses-v in
     // the start folder, and its compaction from there passes.
     let repeat = crate::server::with_authenticated_principal(
