@@ -8,7 +8,9 @@
 //! ordinary rows); workload 4 uses 500 synthetic pinned rules with long
 //! qualified ids, long custom types and some large texts; workload 5 makes
 //! sustained calls in one epoch on those rules to measure ledger growth, and a
-//! failed gate fails the bench. Each sample is the
+//! failed gate fails the bench, as does any failed trigger call (a failed
+//! claim is only counted: two concurrent claims may meet "database busy").
+//! Each sample is the
 //! whole MCP call through the daemon's dispatcher, from the request to the
 //! serialized response, after 20 untimed warm-ups; the fixture is restored
 //! outside the timed interval. Per-sample rows go to a JSONL file whose path
@@ -467,6 +469,7 @@ async fn golden_rules_latency_bench() {
     let mut report: Vec<String> = Vec::new();
     let mut trigger_p95_max: f64 = 0.0;
     let mut failures_total = 0usize;
+    let mut trigger_failures = 0usize;
 
     let real_keys = ranked_meta_keys(&store, REAL_NS).await;
     let synth_keys = ranked_meta_keys(&store, SYNTH_NS).await;
@@ -517,6 +520,7 @@ async fn golden_rules_latency_bench() {
             }
             trigger_p95_max = trigger_p95_max.max(series.pct(95.0));
             failures_total += series.failures();
+            trigger_failures += series.failures();
             say(
                 &mut report,
                 series.line(&format!("{workload} trigger {state} ({callers} callers)")),
@@ -556,6 +560,7 @@ async fn golden_rules_latency_bench() {
         }
         trigger_p95_max = trigger_p95_max.max(series.pct(95.0));
         failures_total += series.failures();
+        trigger_failures += series.failures();
         say(
             &mut report,
             series.line("w3 trigger 4096 requests, 64+64 give-backs"),
@@ -709,6 +714,7 @@ async fn golden_rules_latency_bench() {
         }
         trigger_p95_max = trigger_p95_max.max(trig.pct(95.0));
         failures_total += trig.failures() + claim_mixed.failures() + claim_base.failures();
+        trigger_failures += trig.failures();
         let ratio = claim_mixed.pct(95.0) / claim_base.pct(95.0);
         claim_ratio_max = claim_ratio_max.max(ratio);
         say(
@@ -818,7 +824,10 @@ async fn golden_rules_latency_bench() {
             }
         ),
     );
-    say(&mut report, format!("failed samples: {failures_total}"));
+    say(
+        &mut report,
+        format!("failed samples: {failures_total} ({trigger_failures} trigger)"),
+    );
     say(
         &mut report,
         format!("per-sample log: {}", log_path.display()),
@@ -831,6 +840,8 @@ async fn golden_rules_latency_bench() {
     assert!(trigger_p95_max <= 250.0, "trigger p95 gate failed");
     assert!(claim_ratio_max <= 1.2, "claim p95 ratio gate failed");
     assert!(ledger_peak < 1 << 20, "ledger growth gate failed");
+    // A failed trigger reply is fast and would pass the latency gate.
+    assert_eq!(trigger_failures, 0, "a timed trigger call failed");
 }
 
 /// Keep a report line and print it at once, so a later failure keeps it.

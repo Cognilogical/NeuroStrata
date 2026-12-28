@@ -1509,7 +1509,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
                                 "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless. golden_rules: the same, and pending is checked before stateless, so pending without request_id is refused even when stateless." },
                                 "stateless": { "type": "boolean", "description": "file_touch and golden_rules: nothing is left out or recorded as delivered. file_touch: session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch and golden_rules: request_id values of pending calls whose reply reached the agent; what they sent now counts as delivered." },
+                                "settled": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) of pending calls whose reply reached the agent; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch and golden_rules: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments. golden_rules: required when pending is true, stateless or not; this id and every settled and forget_request entry is trimmed of spaces and tabs and must then be non-blank printable ASCII of at most 128 bytes, with at most 64 entries per array." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session and refuses the record of a call still in flight, a recovery path when a caller lost a request_id." },
                                 "give_back_only": { "type": "boolean", "default": false, "description": "golden_rules only: apply settled and forget_request, then return an empty reply without reading or recording any rule." }
@@ -3566,6 +3566,21 @@ pub(crate) async fn file_touch_plan(
                 .iter()
                 .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
         });
+    // A pending touch holds its memories back from other touches; without a
+    // request id nothing could ever settle or give it back, so it would
+    // silently become a settled record (#702). Refuse only when the call
+    // would actually record: no scope records nothing (stateless included),
+    // and a control-only give-back call (settle/forget only, no file lookup
+    // that could record new keys) is honored as a give-back (#716 P2-1, #746).
+    // Checked before any give-back or settlement: a refused call changes
+    // nothing in the ledger.
+    let control_only_give_back = has_give_back && !has_files;
+    if pending && request.is_none() && scope.is_some() && !control_only_give_back {
+        return refuse(
+            "pending requires request_id: a pending touch holds its memories back, and without a request id those memories could never be settled or given back"
+                .to_string(),
+        );
+    }
     let mut epoch = None;
     let mut forget_generation = None;
     if let Some(scope) = &scope {
@@ -3626,19 +3641,6 @@ pub(crate) async fn file_touch_plan(
     // touch's record instead of being adopted by it.
     let resolved_namespace = resolve_namespace(store, namespace).await;
     let namespace = resolved_namespace.as_str();
-    // A pending touch holds its memories back from other touches; without a
-    // request id nothing could ever settle or give it back, so it would
-    // silently become a settled record (#702). Refuse only when the call
-    // would actually record: no scope records nothing (stateless included),
-    // and a control-only give-back call (settle/forget only, no file lookup
-    // that could record new keys) is honored as a give-back (#716 P2-1, #746).
-    let control_only_give_back = has_give_back && !has_files;
-    if pending && request.is_none() && scope.is_some() && !control_only_give_back {
-        return refuse(
-            "pending requires request_id: a pending touch holds its memories back, and without a request id those memories could never be settled or given back"
-                .to_string(),
-        );
-    }
     // A caller whose known_epoch differs may hold a stale view of the
     // context (a clear or compaction from another process): suppress nothing
     // for this reply so its stale view cannot hide memories.
@@ -37930,6 +37932,39 @@ mod context_plan_tests {
         );
     }
 
+    /// A refused touch changes nothing: pending without request_id is
+    /// refused before its forget_request or settled reaches the ledger.
+    #[tokio::test]
+    async fn file_touch_refused_touch_keeps_existing_deliveries() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let held = touch_scope("s1");
+        let epoch = ledger.begin_epoch(&held, EpochStart::Resume);
+        let key = crate::context::delivered::delivery_key("rule:a", "rule a");
+        let _ = ledger.record(
+            &held,
+            Some(epoch),
+            Some("r1"),
+            false,
+            std::slice::from_ref(&key),
+        );
+        for give_back in [
+            json!({"forget_request": "*"}),
+            json!({"forget_request": ["r1"]}),
+        ] {
+            let mut extra = json!({"session_id": "s1", "pending": true});
+            extra
+                .as_object_mut()
+                .unwrap()
+                .extend(give_back.as_object().unwrap().clone());
+            let reply = touch(&store, &ledger, &["src/one.rs"], extra).await;
+            assert_eq!(reply["ok"], json!(false), "{reply}");
+            assert!(
+                ledger.suppresses_delivery(&held, &key),
+                "{give_back}: still held"
+            );
+        }
+    }
+
     /// Slash spellings fold and `..` stays honest on every host.
     #[test]
     fn file_touch_path_key_folds_slash_spellings() {
@@ -39012,11 +39047,12 @@ mod context_plan_tests {
         assert_ids(&after, "memories", &["rule:a"]);
     }
 
-    /// #746 P2: when a pending file-touch is refused for having files but no
-    /// request id, the give-back it carried has already run: the named request
-    /// is released, so a later settle of it records nothing.
+    /// When a pending file-touch is refused for having files but no request
+    /// id, the give-back it carried is not applied (#746 P2 pinned the
+    /// opposite): the named request stays pending, so a later settle of it
+    /// still marks its key delivered.
     #[tokio::test]
-    async fn file_touch_refusal_keeps_the_give_back_it_applied() {
+    async fn file_touch_refusal_applies_no_give_back() {
         let (_tmp, store, ledger) = touch_fixture().await;
         let first = touch(
             &store,
@@ -39040,8 +39076,7 @@ mod context_plan_tests {
         .await;
         assert_eq!(refused["ok"], false, "{refused}");
 
-        // Had the give-back not run, settling r1 would now mark the key
-        // delivered; it was forgotten, so settling is a no-op.
+        // The give-back did not run, so settling r1 marks the key delivered.
         touch(
             &store,
             &ledger,
@@ -39050,8 +39085,8 @@ mod context_plan_tests {
         )
         .await;
         assert!(
-            !ledger.is_delivered(&touch_scope("s1"), &key),
-            "the refused call's forget_request released r1"
+            ledger.is_delivered(&touch_scope("s1"), &key),
+            "the refused call's forget_request must not release r1"
         );
     }
 

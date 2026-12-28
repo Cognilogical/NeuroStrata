@@ -80,11 +80,13 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
             _ => return Err("forget_request must be a string or an array".to_string()),
         };
     }
+    // Same forms as file touch and the ledger: a bare string or an array.
     if let Some(v) = object.get("settled") {
-        let Value::Array(entries) = v else {
-            return Err("settled must be an array".to_string());
+        args["settled"] = match v {
+            Value::String(_) => Value::String(trimmed_id(v, "settled")?),
+            Value::Array(entries) => trimmed_ids(entries, "settled")?,
+            _ => return Err("settled must be a string or an array".to_string()),
         };
-        args["settled"] = trimmed_ids(entries, "settled")?;
     }
     let give_back_only = object
         .get("give_back_only")
@@ -552,9 +554,17 @@ mod tests {
         assert_refused_naming(with("forget_request", json!(" ")), "forget_request");
     }
 
+    /// `settled` takes a bare string or an array, as file touch and the
+    /// ledger do; a string is trimmed like an array entry.
     #[test]
-    fn golden_rules_args_settled_not_array_refused() {
-        assert_refused_naming(with("settled", json!("r1")), "settled");
+    fn golden_rules_args_settled_string_or_array() {
+        let got = validate_golden_args(&with("settled", json!(" r1\t"))).expect("string ok");
+        assert_eq!(got.args["settled"], json!("r1"));
+        let got = validate_golden_args(&with("settled", json!(["r1"]))).expect("array ok");
+        assert_eq!(got.args["settled"], json!(["r1"]));
+        assert_refused_naming(with("settled", json!(9)), "settled");
+        assert_refused_naming(with("settled", json!({})), "settled");
+        assert_refused_naming(with("settled", json!(" ")), "settled");
     }
 
     #[test]
@@ -2036,6 +2046,25 @@ mod plan_tests {
         .await;
         assert_eq!(refused["ok"], json!(false));
         assert_eq!(refused["give_backs_applied"], json!(false));
+    }
+
+    /// A bare-string `settled` settles as the array form does.
+    #[tokio::test]
+    async fn golden_rules_settled_string_settles_like_array() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        let pending = merged(tracked("p1"), json!({"pending": true}));
+        assert_eq!(
+            shown(&call(&store, &ledger, pending).await),
+            strings(&["gr-1"])
+        );
+        let settle = merged(tracked("r2"), json!({"settled": " p1 "}));
+        let settled = call(&store, &ledger, settle).await;
+        assert!(
+            shown(&settled).is_empty(),
+            "string settled holds it: {settled}"
+        );
     }
 
     #[tokio::test]

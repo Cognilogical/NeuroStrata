@@ -804,7 +804,9 @@ impl DeliveredLedger {
             if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
                 return Ok(None);
             }
-            let epoch = inner.begin(&scope, EpochStart::Resume);
+            // Give-backs and settlements before the epoch's prune, as file
+            // touch orders them: the first settlement after a pending
+            // request's expiry settles it instead of losing it.
             for r in strings("forget_request").iter().filter(|r| !r.is_empty()) {
                 if wildcard && r == "*" {
                     inner.forget_all(&scope);
@@ -818,6 +820,7 @@ impl DeliveredLedger {
             for r in strings("settled") {
                 inner.settle(&scope, &r);
             }
+            let epoch = inner.begin(&scope, EpochStart::Resume);
             let generation = inner.scopes.get(&scope).map_or(0, |s| s.forget_generation);
             (epoch, generation)
         };
@@ -1863,6 +1866,27 @@ mod tests {
             l.is_delivered(&s, "m1#a"),
             "a string settled settles instead of silently doing nothing"
         );
+    }
+
+    /// The first settlement after a pending request's expiry settles it, as
+    /// file touch does: the epoch's prune runs after the settlements.
+    #[test]
+    fn open_reply_settles_an_expired_pending_request_before_pruning() {
+        let window = Duration::from_millis(20);
+        let l = DeliveredLedger::with_timing(8, SESSION_IDLE_EXPIRY, window, REQUEST_RETENTION);
+        let s = scope("s1", None);
+        l.begin_session_epoch(&s, EpochStart::Resume);
+        let e = l.epoch(&s);
+        let _ = l.record(&s, Some(e), Some("p1"), true, &keys("m1#a"));
+        age_request(&l, &s, "p1", window + Duration::from_millis(20));
+        let _ = l
+            .open_reply(
+                &serde_json::json!({"session_id":"s1","settled":["p1"]}),
+                "ns",
+            )
+            .unwrap()
+            .expect("lease");
+        assert!(l.is_delivered(&s, "m1#a"), "settled before the prune");
     }
 
     /// A crashed plugin leaves its pending request behind; after the expiry
