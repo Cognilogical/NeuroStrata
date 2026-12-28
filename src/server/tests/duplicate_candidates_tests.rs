@@ -243,8 +243,8 @@ async fn retired_archived_and_conflicting_rows_are_not_paired() {
     assert_eq!(sorted(pairs_as("admin", &store).await), live_pairs());
 }
 
-/// Every excluded type is filtered through `list_excluding_types`, never a
-/// plain `list` of the whole namespace.
+/// The handler reads through `list_excluding_types` with every excluded type,
+/// not through a plain `list`.
 #[tokio::test]
 async fn excluded_types_are_never_paired_and_are_filtered_by_the_store() {
     let (mock, store) = mock();
@@ -304,7 +304,8 @@ async fn legacy_registry_rows_are_not_paired_but_the_canonical_id_alone_is_not_t
     );
 }
 
-/// Pairs no longer depend on the order rows come back from the store.
+/// The pairs returned do not depend on the order rows come back from the
+/// store.
 #[tokio::test]
 async fn every_pair_comes_back_whatever_the_id_order() {
     let (_, store) = mock();
@@ -408,8 +409,8 @@ fn top_candidates_holds_at_most_limit_and_matches_a_full_sort() {
 const NINE: &str = "alpha bravo charlie delta echo foxtrot golf hotel india";
 const TEN: &str = "alpha bravo charlie delta echo foxtrot golf hotel india juliet";
 
-/// A pair whose similarity is exactly the threshold (9 of 10 tokens at 0.9)
-/// is admitted; one just below the threshold is not.
+/// Without a model, a pair whose similarity is exactly the threshold (9 of 10
+/// tokens at 0.9) is admitted; one just below the threshold is not.
 #[tokio::test]
 async fn the_threshold_is_inclusive_and_exact_without_a_model() {
     let (_, store) = mock();
@@ -455,8 +456,8 @@ async fn ladybug(dir: &std::path::Path) -> Arc<dyn VectorStore> {
     store
 }
 
-/// The same rows are left out on the real store, where the type filter runs
-/// in the query.
+/// On the real store, where the type filter runs in the query, dead rows and
+/// excluded types are left out too.
 #[tokio::test]
 async fn the_real_store_leaves_out_the_same_rows() {
     let dir = tempfile::tempdir().expect("temp dir");

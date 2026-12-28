@@ -603,13 +603,13 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
                                 "threshold": {
                                     "type": "number",
-                                    "description": "Admission threshold [0.0, 1.0], inclusive. A pair is admitted when its text similarity, or with a trained KGE model the larger of text similarity and combined score, reaches it. Admitted pairs are ranked by combined score, then ids, and cut at limit. Default 0.85.",
+                                    "description": "Admission threshold [0.0, 1.0], inclusive. Only rows of the same memory type are paired. A pair is admitted when its text similarity, or with a trained KGE model the larger of text similarity and combined score, reaches it. Admitted pairs are ranked by combined score, then ids, and cut at limit. Default 0.85.",
                                     "default": 0.85
                                 },
-                                "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks. Honored only when the request runs as admin. The local surface defaults to 'admin'." },
+                                "principal": { "type": "string", "description": "Principal to check row-level visible_to against. Honored only when the request runs as admin; otherwise the request's own principal is used." },
                                 "limit": {
                                     "type": "integer",
-                                    "description": "Maximum candidates to return, 1 to 100. Default 20; a value below 1 counts as 1.",
+                                    "description": "Maximum candidates to return, 1 to 100. Default 20; a whole number below 1 counts as 1 and one above 100 as 100.",
                                     "default": 20,
                                     "minimum": 1,
                                     "maximum": 100
@@ -14226,9 +14226,9 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
     // the caller could not fetch itself.
     let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
 
-    // The type filter runs in the query: the types every duplicate check
-    // skips, plus the rows search leaves out by default and the guard's audit
-    // records.
+    // The store filters these types (LadybugStore in its query): the types
+    // the domain-scoped duplicate checks skip, plus the rows search leaves out
+    // by default and the guard's audit records.
     let mut excluded = crate::store::ladybug::dedup_excluded_memory_types();
     excluded.extend(DUPLICATE_CANDIDATE_EXTRA_EXCLUDED_TYPES);
     let rows = match store.list_excluding_types(namespace, &excluded, &[]).await {
@@ -14250,7 +14250,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         return empty_json.to_string();
     }
 
-    // Sorted by id, so every pair is visited once as (smaller id, larger id)
+    // Sorted by id, so each same-type pair is visited once as (smaller id, larger id)
     // and the directional relation distance is computed in the order shown.
     eligible.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -14277,9 +14277,10 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
                 let (a, b) = (&eligible[ia], &eligible[ib]);
                 // Text similarity is compared, and shown, in f64 on both paths,
                 // so a pair exactly at the threshold (9 of 10 tokens at 0.9) is
-                // admitted and shows 0.9, and nothing below it is. The model
-                // takes it as f32, and its combined score is compared as the
-                // model computes it.
+                // admitted and shows 0.9. Below the threshold, a pair is
+                // admitted only when the model's combined score reaches it. The
+                // model takes text similarity as f32, and its combined score is
+                // compared as the model computes it.
                 let sim64 = token_set_jaccard(&tokens[ia], &tokens[ib]).clamp(0.0, 1.0);
                 let sim = sim64 as f32;
                 if let Some(ref model) = kge_model {
@@ -14338,8 +14339,7 @@ const DUPLICATE_CANDIDATE_EXTRA_EXCLUDED_TYPES: [&str; 3] =
 
 /// Whether find_duplicate_candidates may pair this row: live (the shared
 /// inactive check), not the domain registry, not ingested, not a recorded
-/// failed attempt, and readable by `principal`. Failed attempts are left out
-/// here only: the write-side duplicate checks compare them with each other.
+/// failed attempt, and readable by `principal`.
 fn duplicate_candidate_eligible(
     sr: &SearchResult,
     namespace: &str,
@@ -14404,8 +14404,8 @@ impl TopCandidates {
     }
 }
 
-/// Token Jaccard of two token sets, in f64 so a ratio such as 9/10 compares
-/// equal to the threshold the caller typed.
+/// Token Jaccard of two token sets, in f64, so 9/10 compares equal to a
+/// typed 0.9 (an f32 ratio would fall just short of it).
 fn token_set_jaccard(
     set_a: &std::collections::HashSet<String>,
     set_b: &std::collections::HashSet<String>,
