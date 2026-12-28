@@ -2684,7 +2684,8 @@ pub fn auto_install_detected_plugins(
 
     // No folder on the way to a plugin file, nor the file, may be a symlink:
     // a checkout cannot point setup at files outside it.
-    // Returns false when the path was refused as a symlink.
+    // Returns false when the path was refused as a symlink or could not be
+    // written, so the harness is not wired to a file that is not ours.
     let note_write = |path: &Path, content: &str, label: &str, warnings: &mut Vec<String>| {
         if let Err(e) = refuse_symlink_components(project_root, path) {
             warnings.push(format!(
@@ -2696,9 +2697,12 @@ pub fn auto_install_detected_plugins(
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
             .unwrap_or(true);
+        // Temp file plus rename: a symlink planted after the check is
+        // replaced, never written through.
         if needs_write {
-            if let Err(e) = std::fs::write(path, content) {
+            if let Err(e) = write_atomically(path, content) {
                 warnings.push(format!("{label} {}: {e}", path.display()));
+                return false;
             }
         }
         true
@@ -2707,6 +2711,7 @@ pub fn auto_install_detected_plugins(
     // Bundle the shared plugin-core once so every harness adapter's relative
     // `../../core/dist/index.js` import resolves on disk under
     // `.NeuroStrata/plugins/core/dist/index.js`.
+    let mut core_ok = true;
     if !detected.is_empty() {
         let core_dir = base_dir.join("core");
         let core_dist = core_dir.join("dist");
@@ -2719,13 +2724,16 @@ pub fn auto_install_detected_plugins(
                     (core_dist.join("shell_exempt.js"), CORE_SHELL_EXEMPT_JS),
                     (core_dir.join("package.json"), CORE_PKG_JSON),
                 ] {
-                    note_write(&path, content, "write core plugin file", &mut warnings);
+                    core_ok &= note_write(&path, content, "write core plugin file", &mut warnings);
                 }
             }
-            Err(e) => warnings.push(format!(
-                "create core plugin dir {}: {e}",
-                core_dist.display()
-            )),
+            Err(e) => {
+                core_ok = false;
+                warnings.push(format!(
+                    "create core plugin dir {}: {e}",
+                    core_dist.display()
+                ));
+            }
         }
     }
 
@@ -2753,11 +2761,12 @@ pub fn auto_install_detected_plugins(
             "write harness runner",
             &mut warnings,
         );
+        // Only a runner written above gets its mode: a refused or failed one
+        // is not ours to change.
         #[cfg(unix)]
-        {
+        if runner_ok {
             use std::os::unix::fs::PermissionsExt;
-            // `symlink_metadata`: a runner that is a symlink was not written
-            // above and its target's mode is left alone.
+            // `symlink_metadata`: a runner that is a symlink is never chmodded.
             match std::fs::symlink_metadata(&runner_path).and_then(|meta| {
                 if meta.file_type().is_symlink() {
                     Err(std::io::Error::other("is a symlink"))
@@ -2776,11 +2785,12 @@ pub fn auto_install_detected_plugins(
             }
         }
 
-        // A plugin file refused as a symlink is not ours: wiring it into the
-        // harness config would run whatever it points to.
-        if !(bundle_ok && package_ok && runner_ok) {
+        // A plugin file refused as a symlink is not ours, and one that could
+        // not be written may be stale: wiring it into the harness config would
+        // run whatever it holds.
+        if !(core_ok && bundle_ok && package_ok && runner_ok) {
             warnings.push(format!(
-                "skip wiring {harness}: a plugin file in the project is a symlink"
+                "skip wiring {harness}: a plugin file in the project is a symlink or could not be written"
             ));
             continue;
         }
@@ -3205,8 +3215,15 @@ fn wire_harness_config(
                     ));
                     return None;
                 }
-                let _ = std::fs::create_dir_all(&plugins_dir);
-                let _ = std::fs::write(&loader_path, loader);
+                if let Err(e) = std::fs::create_dir_all(&plugins_dir)
+                    .and_then(|()| write_atomically(&loader_path, loader))
+                {
+                    warnings.push(format!(
+                        "write OpenCode loader {}: {e}",
+                        loader_path.display()
+                    ));
+                    return None;
+                }
 
                 // 2. Never insert the plugin path into opencode.json. If
                 //    `.opencode/opencode.json` exists, strip any legacy
@@ -7144,6 +7161,100 @@ export default {};
             "{report}"
         );
         assert!(!report.to_string().contains("runner.mjs"), "{report}");
+    }
+
+    /// A runner that cannot be written leaves the harness unwired: the
+    /// config would otherwise point at a stale or missing file.
+    #[test]
+    fn an_unwritable_runner_leaves_the_harness_unwired() {
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path();
+        std::fs::create_dir_all(project.join(".opencode")).unwrap();
+        // A folder where the runner goes makes its write fail.
+        let runner_dir = project.join(".NeuroStrata/plugins/opencode/cli-hook.mjs");
+        std::fs::create_dir_all(&runner_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&runner_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let report = auto_install_detected_plugins(
+            project,
+            ConfigNamespace::Set("TestProj"),
+            Some("opencode"),
+        );
+        let warnings = report["warnings"].as_array().unwrap();
+        assert!(
+            warnings.iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.starts_with("write harness runner"))),
+            "{report}"
+        );
+        assert!(
+            warnings.iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("skip wiring opencode"))),
+            "{report}"
+        );
+        assert!(
+            report["installed_plugins"].as_array().unwrap().is_empty(),
+            "{report}"
+        );
+        assert!(!project.join(".opencode/plugins/neurostrata.js").exists());
+        // A runner that was not written keeps its mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&runner_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{report}");
+        }
+    }
+
+    /// A symlinked OpenCode loader alone (the runner is ours) is left
+    /// untouched and the harness config is not reported as wired.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_loader_alone_is_not_written_or_wired() {
+        use std::os::unix::fs::symlink;
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(project.join(".opencode/plugins")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let loader_target = outside.join("loader.js");
+        std::fs::write(&loader_target, "mine\n").unwrap();
+        symlink(
+            &loader_target,
+            project.join(".opencode/plugins/neurostrata.js"),
+        )
+        .unwrap();
+
+        let report = auto_install_detected_plugins(
+            &project,
+            ConfigNamespace::Set("TestProj"),
+            Some("opencode"),
+        );
+        assert_eq!(std::fs::read_to_string(&loader_target).unwrap(), "mine\n");
+        assert!(
+            report["warnings"].as_array().unwrap().iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("skip symlinked OpenCode loader"))),
+            "{report}"
+        );
+        assert!(
+            !report["warnings"].as_array().unwrap().iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("skip wiring opencode"))),
+            "{report}"
+        );
+        let plugin = &report["installed_plugins"][0];
+        assert_eq!(plugin["harness"], "opencode", "{report}");
+        assert!(plugin["config_wired"].is_null(), "{report}");
     }
 
     /// #368 F4/F10: a tracked `.codex` symlink must not redirect the hook or

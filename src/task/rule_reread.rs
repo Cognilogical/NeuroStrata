@@ -31,6 +31,12 @@ pub(crate) struct GoldenRule {
 /// alone, so the file carries it once.
 pub(super) const GOLDEN_RULE_SOURCES_KEY: &str = "golden_rule_sources";
 
+/// The most rules a session file lists in [`GOLDEN_RULE_SOURCES_KEY`]. With
+/// more pinned rules the key is left out, so the file stays far below the
+/// plugin's 1 MiB read limit; the file then does not say which rules it
+/// holds, and a failed re-read leaves its rule fields as they are.
+pub(super) const MAX_GOLDEN_RULE_SOURCES: usize = 1024;
+
 /// What the re-read found, resolved against the session file under its lock
 /// by [`RereadRules::resolve`].
 #[derive(Default)]
@@ -248,9 +254,11 @@ fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRu
         .iter()
         .map(|line| line.as_str().map(str::to_string))
         .collect::<Option<_>>()?;
-    let sources: Vec<WrittenSource> = file
-        .get(GOLDEN_RULE_SOURCES_KEY)?
-        .as_array()?
+    let listed = file.get(GOLDEN_RULE_SOURCES_KEY)?.as_array()?;
+    if listed.len() > MAX_GOLDEN_RULE_SOURCES {
+        return None;
+    }
+    let sources: Vec<WrittenSource> = listed
         .iter()
         .map(|entry| {
             // Exactly `namespace`, `id` and `line`: an entry with any other
@@ -363,15 +371,21 @@ pub(super) async fn reread_public_golden_rules(
         }
     }
     for ns in namespaces {
-        let mine: Vec<&GoldenRule> = collected.iter().filter(|g| g.namespace == ns).collect();
-        let ids: Vec<String> = mine.iter().map(|g| g.rule.id.clone()).collect();
+        let scores: std::collections::HashMap<&str, f32> = collected
+            .iter()
+            .filter(|g| g.namespace == ns)
+            .map(|g| (g.rule.id.as_str(), g.rule.score))
+            .collect();
+        // Ids in collection order, so the re-read keeps the rules' rank order.
+        let ids: Vec<String> = collected
+            .iter()
+            .filter(|g| g.namespace == ns)
+            .map(|g| g.rule.id.clone())
+            .collect();
         match store.get_many(&[ns], &ids).await {
             Ok(rows) => {
                 for (id, payload) in rows {
-                    let score = mine
-                        .iter()
-                        .find(|g| g.rule.id == id)
-                        .map_or(0.0, |g| g.rule.score);
+                    let score = scores.get(id.as_str()).copied().unwrap_or(0.0);
                     out.reread.push(GoldenRule {
                         namespace: ns.to_string(),
                         rule: SearchResult {

@@ -447,6 +447,70 @@ fn a_failed_reread_still_writes_the_claim() {
     });
 }
 
+/// Through the claim handler itself: a claim whose global re-read fails
+/// records the claim and keeps the rule text the file holds, never the text
+/// collected since.
+#[test]
+fn a_claim_with_a_failed_reread_keeps_the_files_rules() {
+    with_store(|base, root| async move {
+        put_rule(&base, "global", "g-a", "first text", json!({})).await;
+        refresh_active_session_file(&base, root.path(), NS, &collect(&base).await, None, None)
+            .await;
+        assert!(file_rules(root.path()).contains("first text"));
+        put_rule(&base, "global", "g-a", "second text", json!({})).await;
+        let id = create_task(&base, NS, "claim with a failing re-read", 2).await;
+        let faulty = failing_get_in(&base, "global");
+
+        handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "assignee": "agent-entry",
+                "session_id": "ses-entry", "worktree": root.path().to_string_lossy()
+            }),
+            faulty,
+        )
+        .await;
+
+        let file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(id), "{file}");
+        assert_eq!(
+            file["sessions"]["ses-entry"]["task_id"],
+            json!(id),
+            "{file}"
+        );
+        let rules = file["golden_rules"].to_string();
+        assert!(rules.contains("first text"), "{file}");
+        assert!(!rules.contains("second text"), "{file}");
+    });
+}
+
+/// A source list longer than the cap is not trusted: the file does not say
+/// which rules it holds. One at the cap still does.
+#[test]
+fn a_source_list_over_the_cap_says_nothing() {
+    let file_with = |count: usize| {
+        let lines: Vec<String> = (0..count)
+            .map(|k| format!("[rule] r-{k}: rule text {k}"))
+            .collect();
+        let sources: Vec<Value> = (0..count)
+            .map(|k| json!({ "namespace": "global", "id": format!("r-{k}"), "line": k }))
+            .collect();
+        let mut file = json!({ "namespace": NS, "golden_rules": lines });
+        file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = json!(sources);
+        file
+    };
+    let cap = rule_reread::MAX_GOLDEN_RULE_SOURCES;
+    let at_cap = file_with(cap);
+    assert!(rule_reread::says_which_rules(
+        at_cap.as_object().unwrap(),
+        NS
+    ));
+    let over = file_with(cap + 1);
+    assert!(!rule_reread::says_which_rules(
+        over.as_object().unwrap(),
+        NS
+    ));
+}
+
 /// A failed re-read keeps a rule in the text the file holds for it: a rule
 /// edited after the file was written and then restricted never reaches the
 /// file through the collection taken between the two.
