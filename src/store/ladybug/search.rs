@@ -35,8 +35,12 @@ use serde_json::Value;
 
 /// Whether a vector is unit length within float tolerance. The optional
 /// exact dot-product prefilter is only meaningful for unit vectors.
-fn is_unit_vector(v: &[f32]) -> bool {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+pub(super) fn is_unit_vector(v: &[f32]) -> bool {
+    is_unit_norm(v.iter().map(|x| x * x).sum::<f32>().sqrt())
+}
+
+/// Whether a vector length is 1 within the store's tolerance (1e-3).
+pub(super) fn is_unit_norm(norm: f32) -> bool {
     (norm - 1.0).abs() <= 1e-3
 }
 
@@ -1890,6 +1894,35 @@ pub(super) const STRUCTURAL_MEMORY_TYPES: [&str; 10] = [
     "action_type",
     "action_receipt",
 ];
+
+/// The Rust-side row filters of the raw-distance dedup lookup, stated once:
+/// the lookup and the fresh point read of a task row both call this.
+pub(super) fn raw_distance_row_passes(
+    id: &str,
+    namespace: &str,
+    user_id: &str,
+    memory_type: &str,
+    metadata: &Value,
+    active: &ActiveGenerations,
+    now: i64,
+) -> bool {
+    if is_retired_at(metadata, now) || is_archived(metadata) {
+        return false;
+    }
+    if is_mesh_conflicting(metadata) || crate::registry::is_registry_row(metadata) {
+        return false;
+    }
+    if memory_type != "procedure" && user_id == "auto-ingestor" {
+        return false;
+    }
+    // A task row whose metadata could not be parsed has no readable
+    // lifecycle, so it is not offered as a live task.
+    if memory_type == "task" && crate::rebac::is_damaged_metadata(metadata) {
+        return false;
+    }
+    // ns-748: exclude superseded/staged-unpublished scoped rows.
+    active.reaches(id, namespace, memory_type, metadata)
+}
 
 /// Row-class predicates for filtering at the store seam.
 /// These are applied BEFORE the candidate budget is spent.
