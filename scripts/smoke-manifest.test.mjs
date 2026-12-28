@@ -136,3 +136,10 @@ test('end records the capture line count', () => {
   assert.equal(read(dir).capture_lines, 7)
   fs.rmSync(dir, { recursive: true, force: true })
 })
+
+test('end records the failed checks', () => {
+  const dir = tmp()
+  started(dir).end('complete', { failedChecks: ['claude rules'] })
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  fs.rmSync(dir, { recursive: true, force: true })
+})

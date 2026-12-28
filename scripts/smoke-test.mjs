@@ -196,10 +196,11 @@ const logs = dir('logs')
 // For scripts/harness-pages.mjs: what ran, and every request, call and event.
 const capture = new CaptureLog(logs)
 const manifest = new RunManifest(logs)
-const finish = (state) =>
+const finish = (state, failedChecks) =>
   manifest.end(state, {
     captureIncomplete: capture.incomplete,
-    captureLines: capture.lines
+    captureLines: capture.lines,
+    failedChecks
   })
 const models = options.cache ?? dir('models')
 
@@ -2884,7 +2885,10 @@ await stopAll()
 // A planned session that never started (a check it needs failed) is skipped.
 for (const { key } of planned)
   if (!manifest.data.outcomes[key]) manifest.ran(key, 'skipped')
-finish('complete')
+finish(
+  'complete',
+  [...results].filter(([, r]) => r === 'FAIL').map(([name]) => name)
+)
 const count = (r) => [...results.values()].filter((x) => x === r).length
 console.log(
   `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped in ${Math.round((Date.now() - began) / 1000)}s`
