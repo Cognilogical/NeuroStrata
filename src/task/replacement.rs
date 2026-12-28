@@ -61,12 +61,16 @@ pub(crate) fn refuse_other_row(
     read: &str,
     id: &str,
 ) -> Option<String> {
-    locks.filter(|l| l.locked != read).map(|_| {
-        format!(
-            "Memory {} changed while it was read; nothing was changed. Retry the supersede.",
-            id
-        )
-    })
+    locks
+        .filter(|l| l.locked != read)
+        .map(|_| changed_while_read(id, "supersede"))
+}
+
+/// The refusal of a task write whose row changed between its reads (another
+/// row read under the lock, or a live task found only on the second read):
+/// nothing was written, and the same call may simply be sent again.
+pub(crate) fn changed_while_read(id: &str, verb: &str) -> String {
+    format!("Task {id} changed while it was read; nothing was changed. Retry the {verb}.")
 }
 
 /// Takes a task supersede's locks. A task's replacement copies the old row,
@@ -140,9 +144,7 @@ impl LockedRead {
     pub(super) fn refusal(self, id: &str, verb: &str) -> String {
         match self {
             LockedRead::Failed(e) => e,
-            LockedRead::Elsewhere(_) => format!(
-                "Task {id} changed while it was read; nothing was changed. Retry the {verb}."
-            ),
+            LockedRead::Elsewhere(_) => changed_while_read(id, verb),
         }
     }
 }

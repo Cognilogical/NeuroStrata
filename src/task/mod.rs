@@ -24,8 +24,10 @@ pub mod routing;
 mod ruling_text;
 pub mod session_events;
 
+pub(crate) use replacement::{
+    changed_while_read, lock_task_supersede, refuse_other_row, replaced_by,
+};
 use replacement::{load_locked, refuse_write_to_replaced, LockedRead};
-pub(crate) use replacement::{lock_task_supersede, refuse_other_row, replaced_by};
 use ruling_text::ruling_nudge;
 #[cfg(test)]
 use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
@@ -5382,37 +5384,46 @@ fn file_names_current_claim(file_session: Option<&str>, task: &Task) -> bool {
 /// The row of task `id` read fresh: `Ok(Some)` when it is in progress and a
 /// snapshot would show it (not archived, expired or mesh-conflicting),
 /// `Ok(None)` when it is not, `Err` when the store could not be read. A read
-/// error is never taken as "finished".
+/// error is never taken as "finished". A replaced task is read as its
+/// replacement, which carries its claim on: the returned task's id is the
+/// replacement's, and the caller's holder and folder checks run on it.
 async fn in_progress_task(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
 ) -> Result<Option<Task>, ()> {
-    let payload = match store.get(namespace, id).await {
-        Ok(Some((_, payload))) => payload,
-        Ok(None) => return Ok(None),
-        Err(err) => {
-            tracing::warn!(
-                operation = "in_progress_task",
-                task_id = %id,
-                error = %err,
-                "could not read the task; keeping what the session file says about it"
-            );
-            return Err(());
+    let now = chrono::Utc::now().timestamp();
+    let mut id = id.to_string();
+    // A short chain is followed; a longer one (or a loop) shows nothing.
+    for _ in 0..4 {
+        let payload = match store.get(namespace, &id).await {
+            Ok(Some((_, payload))) => payload,
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                tracing::warn!(
+                    operation = "in_progress_task",
+                    task_id = %id,
+                    error = %err,
+                    "could not read the task; keeping what the session file says about it"
+                );
+                return Err(());
+            }
+        };
+        if let Some(next) = replaced_by(&payload, now) {
+            id = next.to_string();
+            continue;
         }
-    };
-    // Retired by an expiry or by a replacement named in `superseded_by`.
-    let expired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
-    let task = Task {
-        id: id.to_string(),
-        payload,
-    };
-    let shown = task.payload.memory_type == "task"
-        && task.status() == Status::InProgress
-        && !expired
-        && !crate::handlers::archive_memory::is_archived(&task.payload)
-        && !crate::synaptic_mesh::conflict::is_conflicting(&task.payload);
-    Ok(shown.then_some(task))
+        // Retired by an expiry, or replaced by a marker that names no task.
+        let expired = gate::is_retired(&payload.metadata, now);
+        let task = Task { id, payload };
+        let shown = task.payload.memory_type == "task"
+            && task.status() == Status::InProgress
+            && !expired
+            && !crate::handlers::archive_memory::is_archived(&task.payload)
+            && !crate::synaptic_mesh::conflict::is_conflicting(&task.payload);
+        return Ok(shown.then_some(task));
+    }
+    Ok(None)
 }
 
 /// Why `root` may not receive `namespace`'s session file, or `None` when the
@@ -9746,10 +9757,6 @@ pub(crate) async fn claim_into(
     now: i64,
     takeover: Option<Takeover<'_>>,
 ) -> Result<ClaimOutcome, String> {
-    // The work goes on in the replacement; a claim here would hold history.
-    if let Some(refused) = refuse_write_to_replaced(&task.id, &task.payload, now, "Claim") {
-        return Err(refused);
-    }
     let session = holder.session_id.clone();
     let real = claim::is_session(Some(&session));
     // A caller without a session keeps main's path, which has no takeover.

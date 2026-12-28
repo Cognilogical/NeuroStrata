@@ -616,7 +616,7 @@ async fn a_task_supersede_stops_when_its_id_resolves_to_another_row() {
     assert_eq!(
         reply,
         format!(
-            "Memory {legacy} changed while it was read; nothing was changed. Retry the supersede."
+            "Task {legacy} changed while it was read; nothing was changed. Retry the supersede."
         )
     );
     let (_, after) = store.get("probe", &canonical).await.unwrap().unwrap();

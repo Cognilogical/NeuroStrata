@@ -13277,10 +13277,7 @@ async fn handle_supersede_memory(
     // Every other reason the task locks were not taken is refused above, so a
     // live task without them became one between the two reads.
     if old_payload.memory_type == "task" && task_locks.is_none() {
-        return format!(
-            "Memory {} changed while it was read; nothing was changed. Retry the supersede.",
-            id
-        );
+        return crate::task::changed_while_read(id, "supersede");
     }
 
     // Capture any future expiry to transfer to the replacement, keeping the
