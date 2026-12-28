@@ -26946,6 +26946,13 @@ mod tests {
             .unwrap()
             .expect("successor stored");
         assert_eq!(successor.metadata["supersedes"], json!(rule_id));
+        for key in ["archived", "valid_to", "superseded_by"] {
+            assert!(
+                successor.metadata.get(key).is_none(),
+                "the corrected rule is live: {key} in {:?}",
+                successor.metadata
+            );
+        }
         assert_eq!(
             successor.content, corrected,
             "the successor holds the corrected rule"

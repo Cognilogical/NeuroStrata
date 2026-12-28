@@ -12,7 +12,8 @@ and searches the guess for rules it may change. The guess loses context
 guess let status text back in (#1001, and six review rounds on #1060).
 
 `add_memory` already does the second half on better text. When it saves a
-rule or fact, its reply lists the 3 nearest live rules and facts and says how
+rule or fact, its reply lists up to 3 of the nearest live rules and facts it
+may list (best effort, from a bounded search) and says how
 to keep one row when one says the same (`similar_memories`). That text is
 written by the agent, with its subject, and it is stored.
 
@@ -26,7 +27,8 @@ changes come from that save. One path, not two.
   a4024703). No search before the save, no `ruling` field, no other second
   path.
 - Delete all of the nudge's search code, not work around it.
-- Discovery is best effort: a changed rule outside the 3 nearest is missed.
+- Discovery is best effort: a changed rule that is not among the up to 3
+  rows listed is missed, even an eligible near one.
   The nudge is advisory, as it is today.
 - Correcting a listed rule uses the tools as they are: supersede every
   rule or fact the ruling changes, including rows that repeat the same old
@@ -35,8 +37,10 @@ changes come from that save. One path, not two.
   panel round 2). The nudge spells out these steps (Change 2). No new
   argument on any memory tool. Known cost, accepted: the ruling stays live
   beside the corrected rule that contains it, so search may return both.
-  In exchange the ruling keeps its `waits_on`, and a step the agent gets
-  wrong leaves an extra row, never a lost ruling or a stale rule in force.
+  Correcting several repeats of one old rule leaves that many live corrected
+  copies. In exchange the ruling keeps its `waits_on` and is never lost; a
+  missed, refused or failed supersede still leaves the old rule live beside
+  it, and the nudge asks the agent to report a failed one.
 - Private rows the caller may read can be listed even when the caller may not
   correct them; supersede then refuses, and the agent reports it.
 - `related_rulings` on claim/get stays unchanged: it stops agents duplicating
@@ -112,18 +116,21 @@ nudges, so they are not counted.
    - Keep the trigger tests in `src/task/intent.rs`, the ranking tests in
      `hybrid_meaning_tests.rs` and the Golden Rule tests that are not about
      the nudge.
-   - New: a note-only ruling `task_update` makes no embed call and no store
-     search (counting embedder and store); the handler test asserts the
-     exact nudge text above, which names no row.
-   - New, handler level: a stored rule; a ruling note; add_memory of the
+   - New: `ruling_nudge` takes only the task id and the note, no store or
+     embedder, so it cannot search. Tests pin the exact nudge text (from
+     the plan's Global Constraints, naming no row) and count embed calls: a
+     note-only ruling update makes none, and a rename with a ruling note
+     makes one, for the title.
+   - New, handler level: a stored rule; add_memory of the
      ruling (an exception to a broader rule) lists the rule in
      `similar_memories`; supersede it with the whole corrected rule. The
-     corrected rule is live, with `supersedes` naming the old id and text
+     corrected rule is live (not archived, no `valid_to` or
+     `superseded_by`), with `supersedes` naming the old id and text
      that keeps the broader rule's other parts, and the saved ruling is
      still live (not archived, no `valid_to`). The tools are unchanged, so
      this pins the flow the nudge describes, not new behavior.
-   - New: claim/get `related_rulings` for a fixed set of tasks is the same
-     as before the change.
+   - `related_rulings` on claim/get: its existing tests, unchanged, pin its
+     output across the change.
    - Keep and adjust
      `a_ruling_saved_as_the_nudge_asks_is_listed_when_its_task_completes`.
 
@@ -166,13 +173,15 @@ Checked every function, constant and store call the nudge search uses:
 - Reverse-rank evidence is not a replay, and the Codex parser matched
   nothing: wording above says so.
 - `similar_memories` is conditional (exact reuse leaves it out, a failed
-  lookup gives `[]` with a warning): the prompt says "if the reply includes".
+  lookup gives `[]` with a warning): the prompt covers a missing list and a
+  failed lookup.
 - Supersede writes the successor before retiring the old row; a failure or a
   race can leave two live rows. That is supersede's behavior today, with its
   own error messages; the nudge stays advisory and promises nothing more.
 - Exact reuse in add_memory merges `extracted_from` but not `waits_on`: an
   add_memory issue for every save, filed as its own task, not changed here.
-- Several rules changed by one ruling: the prompt says "for each one".
+- Several rules changed by one ruling: the prompt says to supersede every
+  rule or fact the ruling changes.
 - Search-first and a `waits_on` argument on supersede: dropped (decision B).
 - Test files hold unrelated coverage: kept and moved; the removal list names
   the mixed files.
@@ -193,7 +202,7 @@ Checked every function, constant and store call the nudge search uses:
   reported. Supersede of a row another session archived meanwhile carries the
   tombstone forward: an existing supersede gap (it checks retirement, not
   `archived`), narrow, filed as its own task (rule 88b09bfc), not fixed here.
-- Round 8: a duplicate-only save follows add_memory's own dedup advice; each
+- Round 8: each
   supersede passes the reason as `reason`, so retirement history keeps it.
   Not changed here, as narrow cases of tools this PR does not touch (rule
   88b09bfc): a folded ruling inherits the old rule's access list; a write or
@@ -216,7 +225,9 @@ Checked every function, constant and store call the nudge search uses:
   name the others" left stale repeats live. The owner dropped the archive
   step: the save is kept, and every row the ruling changes is superseded,
   repeats included. That removes the archive conditions instead of adding
-  another guard. Earlier rounds' archive settlements above are history.
+  another guard. Earlier rounds' settlements above that mention an archive
+  or quote older prompt wording are history; the plan's Global Constraints
+  hold the current text.
 
 ## Not changed
 

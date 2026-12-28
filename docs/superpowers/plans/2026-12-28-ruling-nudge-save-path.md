@@ -27,7 +27,7 @@ If this note records a decision, save it with neurostrata_add_memory (memory_typ
 
 1. A note with a ruling plus a title change: the title still re-embeds; only the nudge's embed goes (Task 2 test uses a note-only update and a separate rename+note update).
 2. A task_update with no note or a status-only change: `ruling_nudge` stays null (existing `task_update_plain_note_has_null_ruling_nudge` keeps passing).
-3. A ruling note on a store with no rules: the nudge text is the same; no store search runs (Task 2 counting test).
+3. A ruling note on a store with no rules: the nudge text is the same; `ruling_nudge` takes no store, so it cannot search (Task 2 embed-count test).
 4. `related_rulings` on claim/get for a sibling task's ruling note: unchanged (existing `related_rulings_*` and `*_sends_a_related_ruling_once_per_context` tests, untouched).
 5. A namespace where the caller cannot read a rule: task setup still hides it (moved `task_setup_hides_a_restricted_rule_from_a_non_reader`).
 
@@ -74,20 +74,18 @@ Pure move; no behavior change.
 
 ```rust
 #[tokio::test]
-async fn a_ruling_note_gets_the_save_text_and_runs_no_search() {
-    // CountingEmbedder (embed calls) and a store wrapper counting search /
-    // search_hybrid_with_domain / get_many; a claimed task in "MyProj".
+async fn a_ruling_note_gets_the_save_text_and_the_nudge_embeds_nothing() {
+    // CountingEmbedder (embed calls); a claimed task in "MyProj".
+    // ruling_nudge(task_id, note) takes no store, so it cannot search.
     // note-only update with "Owner said: reply only on #465".
     assert_eq!(reply["ruling_nudge"], json!(EXPECTED_TEXT.replace("{task_id}", &id)));
     assert_eq!(embed_calls(), 0);
-    assert_eq!(search_calls(), 0);
 }
 
 #[tokio::test]
 async fn a_rename_with_a_ruling_note_embeds_only_the_title() {
     // same task; update with title + the ruling note
     assert_eq!(embed_calls(), 1);
-    assert_eq!(search_calls(), 0);
 }
 
 #[test]
@@ -150,7 +148,7 @@ async fn a_ruling_that_changes_a_stored_rule_leaves_the_corrected_rule_and_the_r
 Also in `a_ruling_saved_as_the_nudge_asks_is_listed_when_its_task_completes`, replace the `contains("memory_type rule or fact")` check with `contains("If the reply has no similar_memories list")`.
 
 - [ ] **Step 2:** Run filter `-- a_ruling_that_changes a_ruling_saved_as`. Expected: both pass (the new one pins the flow on unchanged tools; the edited one matches Task 2's text).
-- [ ] **Step 3:** Replace the last sentence of the `neurostrata_task_update` description ("When a note reads as a ruling, the reply's ruling_nudge also names up to three ...") with: "When a note reads as a ruling, the reply's ruling_nudge says how to save it and correct the rules it changes from the add_memory reply." In `mcp-and-http-api.md` line 84 replace everything from "The nudge also runs the hybrid search" through "the nudge goes without that sentence." with one sentence giving the nudge's steps (save; stop on refusal or reuse; on no list or failed lookup keep the save; supersede each changed or same-saying rule or fact with whole text and reason; archive the save only after all succeed); on line 50 delete the sentence starting "The ruling nudge in `neurostrata_task_update` names first". In `feature-catalog.md:82` replace ", naming the stored rules or facts the ruling may change (vector-only fallback on backends without hybrid search)" with ", and to correct the rules it changes from the add_memory reply". In `meaning_ranks.rs:224` drop "(the ruling nudge)".
+- [ ] **Step 3:** Replace the last sentence of the `neurostrata_task_update` description ("When a note reads as a ruling, the reply's ruling_nudge also names up to three ...") with: "When a note reads as a ruling, the reply's ruling_nudge says how to save it and correct the rules it changes from the add_memory reply." In `mcp-and-http-api.md` line 84 replace everything from "The nudge also runs the hybrid search" through "the nudge goes without that sentence." with one sentence giving the nudge's steps (save; stop on refusal or reuse; always keep the save; report no list or a failed lookup; supersede every rule or fact the ruling changes, repeats included, with whole text and reason; report a failed supersede); on line 50 delete the sentence starting "The ruling nudge in `neurostrata_task_update` names first". In `feature-catalog.md:82` replace ", naming the stored rules or facts the ruling may change (vector-only fallback on backends without hybrid search)" with ", and to correct the rules it changes from the add_memory reply". In `meaning_ranks.rs:224` drop "(the ruling nudge)".
 - [ ] **Step 4:** Run filters `-- a_ruling_ tool_description tools_list`. Expected: pass.
 - [ ] **Step 5:** Commit `docs(task): describe the save-and-correct ruling nudge`.
 
