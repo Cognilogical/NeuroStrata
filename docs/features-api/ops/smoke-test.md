@@ -198,26 +198,13 @@ The three agent programs are installed from npm on each run.
 
 ## Known results
 
-These checks fail on main today because of open bugs, not because of the
-script:
-
-- `rules` and `corrected-rule`, in every agent: session start reads the
-  pinned rules from `.NeuroStrata/active_session.json`, which is not rewritten
-  when a rule is added or corrected.
-- `opencode next` and `opencode-code next`: an OpenCode session does not show
-  the last handoff note.
-- `opencode after-compact` and `opencode-code after-compact`: after OpenCode
-  compacts, the next request does not
-  carry the handoff note. Claude Code and Codex do.
-- `mid-rule`, in every agent: NeuroStrata does not yet send a corrected
-  rule to sessions that are already running.
-- `worktree-compact` and `worktree-end`, in Claude Code and OpenCode: the
-  daemon refuses the compaction and end reports of a session whose claim names
-  another worktree, so no note is written and the claim stays live.
-- `codex cold-start`: when the session's MCP program has to start the daemon,
-  Codex answers the first NeuroStrata call with `unsupported call`, as if the
-  tool did not exist. A later call in the same session works, and Claude Code
-  and OpenCode pass.
+A full isolated run with `--skip claude --keep` on 2026-12-27 passed all 68
+enabled checks (20 Claude Code checks skipped). Codex, OpenCode and OpenCode
+Code passed their enabled rules, memory, handoff, next, cold-start, subagent
+and session checks; OpenCode also passed `worktree-*`, and `upgrade` and
+`upgrade-hooks` passed. The file-memory epoch and mid-rule push checks
+ran and passed for codex, opencode, and opencode-code. Claude Code was
+not run in that pass, so its checks remain unverified here.
 
 v1.19.1 writes `storage_hygiene.buffer_pool_mb` into every new config, and
 newer programs refuse that megabyte key by design. Before `upgrade` starts the
