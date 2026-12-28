@@ -13,6 +13,10 @@ fi
 
 command -v git >/dev/null 2>&1 || { echo "task-coverage-gate: no git — skipping"; exit 0; }
 
+# Path lists come back unquoted, so a non-ASCII Markdown name still ends in .md
+# and is scanned (task neurostrata-c40q).
+git() { command git -c core.quotePath=false "$@"; }
+
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 cd "$ROOT" || exit 0
 

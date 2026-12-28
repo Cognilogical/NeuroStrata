@@ -155,6 +155,24 @@ if [ "$pushed_status" -eq 0 ] || ! grep -q 'feat.md.*TODO: untracked and already
     exit 1
 fi
 
+# A Markdown file with a non-ASCII name is still scanned. Under git's default
+# core.quotePath the name comes back quoted ("caf\303\251.md"), which the .md
+# filter used to drop (task neurostrata-c40q).
+unicode_repo="$TMP/unicode-name"
+new_repo "$unicode_repo"
+git -C "$unicode_repo" config core.quotePath true
+printf 'TODO: work item in a non-ASCII file name\n' > "$unicode_repo/café.md"
+git -C "$unicode_repo" add -A
+git -C "$unicode_repo" commit -q -m 'unicode name'
+set +e
+unicode_output=$(cd "$unicode_repo" && bash "$GATE" 2>&1)
+unicode_status=$?
+set -e
+if [ "$unicode_status" -eq 0 ] || ! grep -q 'TODO: work item in a non-ASCII file name' <<< "$unicode_output"; then
+    printf 'FAIL: a Markdown file with a non-ASCII name must be scanned\n%s\n' "$unicode_output" >&2
+    exit 1
+fi
+
 # The Lean gate opens on the shell classifier too. The pre-existing proof debt
 # sits below origin/main, so only src/formal_kernel_shell.rs is in the range:
 # without the classifier in the watch list the gate never looks and exits 0.
