@@ -554,6 +554,17 @@ fn ruling_query_leaves_a_list_under_a_negated_marker_out() {
         ruling_query("Not sure what owner wants\n- Database migrated\n- Owner said require CI"),
         "- Owner said require CI"
     );
+    let query =
+        ruling_query("Not sure what owner wants\n- Owner said require CI\n- Database migrated");
+    assert!(!query.contains("Database migrated"), "{query}");
+    assert!(query.contains("Owner said require CI"), "{query}");
+}
+
+/// Text joined onto the marker's line after its list ends is still read.
+#[test]
+fn ruling_query_reads_a_ruling_joined_after_a_list() {
+    let query = ruling_query("Owner wants\n- Verify what owner said\nOwner ruled: require CI.");
+    assert!(query.contains("Owner ruled: require CI."), "{query}");
 }
 
 /// A note of many ruling lists in one paragraph is read in linear time.

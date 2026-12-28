@@ -399,12 +399,14 @@ fn note_sentences(note: &str) -> Vec<&str> {
             Some(last) if joins => {
                 // The detector's own negation check decides whether the
                 // marker over the list is a ruling ("Not sure what owner
-                // wants" over a list is not).
+                // wants" over a list is not): a signal must start on the
+                // marker's line, not in the item under it.
                 if open_marker
                     && last.3.is_none()
                     && is_list_item(text)
-                    && !crate::task::intent::detect_ruling_signals(&note[prev_start..offset])
-                        .is_empty()
+                    && crate::task::intent::detect_ruling_signals(&note[prev_start..offset])
+                        .iter()
+                        .any(|sig| sig.start < start - prev_start)
                 {
                     last.3 = Some(start);
                 }
@@ -434,7 +436,7 @@ fn note_sentences(note: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut k = 0;
     while k < lines.len() {
-        let (start, end, para, open_at) = lines[k];
+        let (start, end, _, open_at) = lines[k];
         // Over a list, only the open marker's own line is split: the
         // sentence holding the marker takes the list whole, so an item
         // ("1. signed releases") is never cut at its number.
@@ -472,6 +474,11 @@ fn note_sentences(note: &str) -> Vec<&str> {
             out.push(note[s..rest_end].trim());
             // Lines after the list are read as sentences of their own; a
             // line joined onto the last item is split off at the list's end.
+            if rest_end < end {
+                for (a, b) in split_sentences(note, rest_end, end) {
+                    out.push(note[a..b].trim());
+                }
+            }
             let mut m = k + 1;
             while m <= j && lines[m].1 <= rest_end {
                 m += 1;
