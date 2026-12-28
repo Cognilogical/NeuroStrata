@@ -1895,6 +1895,17 @@ pub(super) const STRUCTURAL_MEMORY_TYPES: [&str; 10] = [
     "action_receipt",
 ];
 
+/// The query condition that drops done task rows before a task query's
+/// LIMIT, so they never take a row of the page. A task's status has no column
+/// of its own yet; it lives in the metadata JSON, matched as text by
+/// [`crate::task::machine::Status::metadata_text`].
+pub(super) fn task_not_done_sql() -> String {
+    format!(
+        "(m.metadata IS NULL OR NOT m.metadata CONTAINS '{}')",
+        escape_ladybug_string(&crate::task::machine::Status::Done.metadata_text())
+    )
+}
+
 /// The Rust-side row filters of the raw-distance dedup lookup, stated once:
 /// the lookup and the fresh point read of a task row both call this.
 pub(super) fn raw_distance_row_passes(
@@ -1920,10 +1931,15 @@ pub(super) fn raw_distance_row_passes(
     if memory_type == "task" && crate::rebac::is_damaged_metadata(metadata) {
         return false;
     }
-    // Only open work is offered: a done task is dropped here, before the
-    // caller's limit, so every task row returned is one that is not done.
+    // Only work that is not done is offered. The query drops done rows
+    // already ([`task_not_done_sql`]); this check also catches a status that
+    // is present but damaged, which the text match cannot see, and any row
+    // whose metadata was stored in another layout.
     if memory_type == "task"
-        && crate::task::gate::task_status_of(metadata) == crate::task::machine::Status::Done
+        && !matches!(
+            crate::task::gate::stored_task_status(metadata),
+            Some(status) if status != crate::task::machine::Status::Done
+        )
     {
         return false;
     }

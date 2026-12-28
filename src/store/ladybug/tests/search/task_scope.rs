@@ -153,8 +153,8 @@ async fn task_scope_exhaustion_needs_both_conditions() {
 async fn task_scope_sql_cut_before_filters_not_exhausted() {
     let store = retired_test_store().await;
     let near = vec![1.0, 0.0, 0.0, 0.0];
-    // limit 20 -> SQL fetches 200 rows. 250 retired rows sit nearer than the
-    // one open task, so the SQL cut hides it and every fetched row is filtered.
+    // limit 20 -> the query reads 21 rows. 250 retired rows sit nearer than
+    // the one open task, so the cut hides it and every row read is filtered.
     for i in 0..250 {
         put_task_row(
             &store,
@@ -758,4 +758,104 @@ async fn task_scope_skips_done_tasks_before_the_limit() {
         .await
         .expect("re-read answers")
         .is_none());
+}
+
+#[tokio::test]
+async fn task_scope_query_drops_done_tasks_before_its_limit() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    // limit 2 -> the query reads 3 rows. 30 done tasks sit nearer than the
+    // open one; a filter after the read would see only done rows.
+    for i in 0..30 {
+        put_task_row(
+            &store,
+            &format!("t-done-{i:02}"),
+            v.clone(),
+            json!({"task": {"status": "done", "priority": 1}}),
+        )
+        .await;
+    }
+    put_task_row(
+        &store,
+        "t-open",
+        vec![0.6, 0.8, 0.0, 0.0],
+        json!({"task": {"status": "open"}}),
+    )
+    .await;
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(2))
+        .await
+        .expect("task lookup answers");
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-open"], "the query left the done rows out");
+    assert!(
+        page.exhausted,
+        "the one row that is not done was all there was"
+    );
+}
+
+#[tokio::test]
+async fn task_scope_drops_a_damaged_status_and_keeps_a_missing_one() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    put_task_row(&store, "t-missing", v.clone(), json!({})).await;
+    put_task_row(
+        &store,
+        "t-unknown",
+        v.clone(),
+        json!({"task": {"status": "bogus"}}),
+    )
+    .await;
+    put_task_row(
+        &store,
+        "t-number",
+        v.clone(),
+        json!({"task": {"status": 42}}),
+    )
+    .await;
+    put_task_row(
+        &store,
+        "t-null",
+        v.clone(),
+        json!({"task": {"status": null}}),
+    )
+    .await;
+    // The done text inside a string value is escaped when stored, so the
+    // query's text match does not drop this open task.
+    put_task_row(
+        &store,
+        "t-quoted",
+        v.clone(),
+        json!({"task": {"status": "open", "note": "\"status\":\"done\""}}),
+    )
+    .await;
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(10))
+        .await
+        .expect("task lookup answers");
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-missing", "t-quoted"]);
+    for id in ["t-unknown", "t-number", "t-null"] {
+        assert!(
+            store
+                .task_row_still_eligible("probe", id)
+                .await
+                .expect("re-read answers")
+                .is_none(),
+            "{id}: a damaged status is not open"
+        );
+    }
+    assert!(store
+        .task_row_still_eligible("probe", "t-quoted")
+        .await
+        .expect("re-read answers")
+        .is_some());
+}
+
+#[test]
+fn done_metadata_text_matches_how_the_store_writes_metadata() {
+    let stored =
+        serde_json::to_string(&json!({"task": {"history": [], "priority": 1, "status": "done"}}))
+            .unwrap();
+    assert!(stored.contains(&crate::task::machine::Status::Done.metadata_text()));
 }

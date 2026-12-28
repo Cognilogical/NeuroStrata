@@ -632,10 +632,12 @@ pub enum DedupCandidateScope {
     Procedure {
         trigger: String,
     },
-    /// Open task rows (`memory_type = 'task'`). Before its limit the store drops
-    /// done tasks, rows whose metadata cannot be parsed, and the rows every
-    /// raw-distance scope drops (retired, archived, mesh-conflicting, registry,
-    /// inactive generation).
+    /// Task rows that are not done (`memory_type = 'task'`). The query drops
+    /// done tasks before its limit, so they never take a row of the page. On
+    /// the rows it reads, the store then drops tasks with a damaged status or
+    /// metadata that cannot be parsed, and the rows every raw-distance scope
+    /// drops (retired, archived, mesh-conflicting, registry, inactive
+    /// generation); those can leave a page short of the limit.
     // Built only by tests until a caller uses the Task scope.
     #[cfg_attr(not(test), allow(dead_code))]
     Task,

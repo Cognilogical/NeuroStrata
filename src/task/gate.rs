@@ -352,12 +352,17 @@ pub fn task_status(result: &SearchResult) -> Status {
 /// A task row's status from its metadata, with the same default as
 /// [`task_status`] (absent or unknown reads as open).
 pub fn task_status_of(metadata: &Value) -> Status {
-    metadata
-        .get("task")
-        .and_then(|t| t.get("status"))
-        .and_then(|s| s.as_str())
-        .and_then(Status::parse)
-        .unwrap_or(Status::Open)
+    stored_task_status(metadata).unwrap_or(Status::Open)
+}
+
+/// A task row's status from its metadata, telling a damaged value apart: an
+/// absent status reads as open (rows written before the field existed), and
+/// a status that is present but not a known string is `None`.
+pub fn stored_task_status(metadata: &Value) -> Option<Status> {
+    match metadata.get("task").and_then(|t| t.get("status")) {
+        None => Some(Status::Open),
+        Some(value) => value.as_str().and_then(Status::parse),
+    }
 }
 
 /// The worktree the task's claim stamped, if any, also after its session's

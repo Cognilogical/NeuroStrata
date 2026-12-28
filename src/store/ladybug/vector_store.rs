@@ -5,10 +5,10 @@ use super::{
     guarded_checkpoint, is_archived, is_mesh_conflicting, is_retired_at, memory_payload_from_row,
     parse_metadata_or_warn, raw_distance_row_passes, reconcile_contains_parents_on,
     reconcile_declared_edges_on, reject_embedded_namespace, reject_quarantine_namespace,
-    search_inner, search_lexical_paged, vector_from_value, write_timeout, write_turn_budget,
-    ActiveGenerations, CheckpointRun, DomainSearchOutcome, DomainSearchRequest, HashMap, HashSet,
-    HybridDomainSearchRequest, LadybugStore, LexicalSearchRequest, MemoryPayload, ProvenancedEdge,
-    RelocateOutcome, RowResult, SearchInnerRequest, SearchResult, VectorStore,
+    search_inner, search_lexical_paged, task_not_done_sql, vector_from_value, write_timeout,
+    write_turn_budget, ActiveGenerations, CheckpointRun, DomainSearchOutcome, DomainSearchRequest,
+    HashMap, HashSet, HybridDomainSearchRequest, LadybugStore, LexicalSearchRequest, MemoryPayload,
+    ProvenancedEdge, RelocateOutcome, RowResult, SearchInnerRequest, SearchResult, VectorStore,
     QUARANTINE_NAMESPACE, READ_TURN_BUDGET, STRUCTURAL_MEMORY_TYPES,
 };
 use anyhow::Result;
@@ -319,8 +319,15 @@ impl VectorStore for LadybugStore {
             // writes or be linked as existing memories.
             let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
+            // The task scope drops done rows in the query itself, so it reads
+            // one row past the limit: enough to tell whether more rows exist.
+            // The other scopes still filter in Rust and read ten times over.
             const FETCH_MULTIPLIER: usize = 10;
-            let fetch_limit = limit.max(1).saturating_mul(FETCH_MULTIPLIER);
+            let fetch_limit = if is_task_scope {
+                limit.saturating_add(1)
+            } else {
+                limit.max(1).saturating_mul(FETCH_MULTIPLIER)
+            };
 
             // Excluded memory types for Domain scope (structural + task + procedure + symbol/code_ast).
             // Procedure scope restricts to memory_type = 'procedure' instead.
@@ -346,7 +353,7 @@ impl VectorStore for LadybugStore {
             let type_filter = if is_procedure_scope {
                 "AND m.memory_type = 'procedure'".to_string()
             } else if is_task_scope {
-                "AND m.memory_type = 'task'".to_string()
+                format!("AND m.memory_type = 'task' AND {}", task_not_done_sql())
             } else {
                 format!("AND NOT m.memory_type IN [{}]", excluded_types_str)
             };
@@ -1625,9 +1632,10 @@ fn task_row_still_eligible_in_conn(
     now: i64,
 ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
     let query = format!(
-        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' AND m.memory_type = 'task' RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata LIMIT 1",
+        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' AND m.memory_type = 'task' AND {} RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata LIMIT 1",
         escape_ladybug_string(namespace),
-        escape_ladybug_string(id)
+        escape_ladybug_string(id),
+        task_not_done_sql()
     );
     let mut result = conn.query(&query)?;
     let Some(row) = result.next().map(|r| r.row_result()).transpose()? else {
