@@ -60,9 +60,12 @@ fn assert_sources_match(file: &Value) {
     for s in sources {
         if let Some(line) = s["line"].as_u64() {
             let line = usize::try_from(line).unwrap();
-            let id = s["id"].as_str().unwrap();
+            let (id, ty) = (s["id"].as_str().unwrap(), s["type"].as_str().unwrap());
             assert!(
-                lines[line].as_str().unwrap().contains(&format!("] {id}: ")),
+                lines[line]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("[{ty}] {id}: ")),
                 "{file}"
             );
             assert!(!std::mem::replace(&mut claimed[line], true), "{file}");
@@ -655,66 +658,70 @@ fn a_handover_with_a_failed_rule_collection_writes_the_new_session() {
     });
 }
 
-/// A line written for a custom memory type (empty, or with spaces or
-/// brackets) is read back as its rule's line. A type holding `] ` is never
-/// listed: the writer leaves the source list out. A line that only mentions a source's id is not its line.
+/// Every memory type the store keeps (empty, or with spaces, brackets or
+/// even `] <id>: `) is written into its source entry and read back, so the
+/// file says which rules it holds. A line is its source's only when it opens
+/// with that entry's `[<type>] <id>: `: another type, or a line that only
+/// mentions the id, is not.
 #[test]
 fn a_custom_memory_type_line_is_read_back() {
-    let file_for = |line: String, id: &str| {
+    let file_for = |line: String, ty: &str, id: &str| {
         let mut file =
             json!({ "namespace": NS, "golden_rules": [line, "[rule] r-plain: plain rule"] });
         file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = json!([
-            { "namespace": "global", "id": id, "line": 0 },
-            { "namespace": "global", "id": "r-plain", "line": 1 },
+            { "namespace": "global", "id": id, "type": ty, "line": 0 },
+            { "namespace": "global", "id": "r-plain", "type": "rule", "line": 1 },
         ]);
         file
     };
-    for memory_type in ["release checklist", "rule [v2]", "rule", ""] {
-        let file = file_for(
-            format!("[{memory_type}] r-custom: ship only from main"),
-            "r-custom",
-        );
+    for memory_type in [
+        "release checklist",
+        "rule [v2]",
+        "a] b",
+        "rule",
+        "",
+        "] r-custom: custom",
+    ] {
+        let rule = GoldenRule {
+            namespace: "global".to_string(),
+            rule: SearchResult {
+                id: "r-custom".to_string(),
+                score: 0.0,
+                payload: MemoryPayload {
+                    content: "ship only from main".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: memory_type.to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+                evidence: None,
+            },
+        };
+        let lines = vec![format!("[{memory_type}] r-custom: ship only from main")];
+        let sources = rule_reread::sources_value(&[rule], &lines).expect(memory_type);
+        let mut file = json!({ "namespace": NS, "golden_rules": lines });
+        file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = sources;
         assert!(
             rule_reread::says_which_rules(file.as_object().unwrap(), NS),
             "{memory_type}"
         );
     }
-    // The reader may misplace the id after such a type, so the writer
-    // leaves the source list out for it.
-    for memory_type in ["a] b", "] r-custom: custom"] {
-        let mut payload = MemoryPayload {
-            content: "ship only from main".to_string(),
-            user_id: "kenton".to_string(),
-            memory_type: memory_type.to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({}),
-        };
-        let rule = |payload: MemoryPayload| GoldenRule {
-            namespace: "global".to_string(),
-            rule: SearchResult {
-                id: "r-custom".to_string(),
-                score: 0.0,
-                payload,
-                evidence: None,
-            },
-        };
-        let lines = vec![format!("[{memory_type}] r-custom: ship only from main")];
-        assert!(
-            rule_reread::sources_value(&[rule(payload.clone())], &lines).is_none(),
-            "{memory_type}"
-        );
-        payload.memory_type = "rule".to_string();
-        let lines = vec!["[rule] r-custom: ship only from main".to_string()];
-        assert!(rule_reread::sources_value(&[rule(payload)], &lines).is_some());
-    }
+    let line = || "[a] b] r-custom: ship only from main".to_string();
+    assert!(rule_reread::says_which_rules(
+        file_for(line(), "a] b", "r-custom").as_object().unwrap(),
+        NS
+    ));
+    // The same line under another type is not its line.
+    assert!(!rule_reread::says_which_rules(
+        file_for(line(), "a", "r-custom").as_object().unwrap(),
+        NS
+    ));
     // A line that does not open with its source's id is not its line, even
     // when its text mentions that id the way a line opens.
     for line in ["[rule] r-y: text", "[rule] r-y: see [rule] r-x: text"] {
-        let mut file = json!({ "namespace": NS, "golden_rules": [line] });
-        file[rule_reread::GOLDEN_RULE_SOURCES_KEY] =
-            json!([{ "namespace": "global", "id": "r-x", "line": 0 }]);
+        let file = file_for(line.to_string(), "rule", "r-x");
         assert!(
             !rule_reread::says_which_rules(file.as_object().unwrap(), NS),
             "{line}"
@@ -729,6 +736,15 @@ fn a_custom_memory_type_line_is_read_back() {
 #[test]
 fn an_os_permission_error_on_the_session_path_is_retried_not_refused() {
     use std::os::unix::fs::PermissionsExt;
+    // The check itself, which needs no file permissions (root ignores them).
+    use super::super::{is_unsafe_session_path, session_lock_denied};
+    assert!(!is_unsafe_session_path(&std::io::Error::from(
+        std::io::ErrorKind::PermissionDenied
+    )));
+    assert!(!is_unsafe_session_path(&std::io::Error::from_raw_os_error(
+        13
+    )));
+    assert!(is_unsafe_session_path(&session_lock_denied("x")));
     let root = git_checkout();
     let ns_dir = root.path().join(".NeuroStrata");
     std::fs::create_dir_all(&ns_dir).unwrap();
@@ -767,7 +783,7 @@ fn a_source_list_over_the_cap_says_nothing() {
             .map(|k| format!("[rule] r-{k}: rule text {k}"))
             .collect();
         let sources: Vec<Value> = (0..count)
-            .map(|k| json!({ "namespace": "global", "id": format!("r-{k}"), "line": k }))
+            .map(|k| json!({ "namespace": "global", "id": format!("r-{k}"), "type": "rule", "line": k }))
             .collect();
         let mut file = json!({ "namespace": NS, "golden_rules": lines });
         file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = json!(sources);
@@ -796,7 +812,7 @@ fn a_source_list_over_the_byte_cap_says_nothing() {
         .map(|k| format!("[rule] {long}-{k}: rule text {k}"))
         .collect();
     let sources: Vec<Value> = (0..count)
-        .map(|k| json!({ "namespace": "global", "id": format!("{long}-{k}"), "line": k }))
+        .map(|k| json!({ "namespace": "global", "id": format!("{long}-{k}"), "type": "rule", "line": k }))
         .collect();
     let mut file = json!({ "namespace": NS, "golden_rules": lines });
     file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = json!(sources);
@@ -814,7 +830,7 @@ fn an_id_ending_in_an_ellipsis_is_read_back_from_the_notice() {
     let notice = super::super::golden_rules_ids_notice(1, id);
     let mut file = json!({ "namespace": NS, "golden_rules": [notice] });
     file[rule_reread::GOLDEN_RULE_SOURCES_KEY] =
-        json!([{ "namespace": NS, "id": id, "line": null }]);
+        json!([{ "namespace": NS, "id": id, "type": "rule", "line": null }]);
     assert!(rule_reread::says_which_rules(file.as_object().unwrap(), NS));
 }
 
@@ -870,16 +886,15 @@ fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
         assert_eq!(
             written[rule_reread::GOLDEN_RULE_SOURCES_KEY],
             json!([
-                { "namespace": "global", "id": "g-a", "line": 0 },
-                { "namespace": "global", "id": "g-b", "line": 1 },
+                { "namespace": "global", "id": "g-a", "type": "rule", "line": 0 },
+                { "namespace": "global", "id": "g-b", "type": "rule", "line": 1 },
             ])
         );
         assert!(rule_reread::says_which_rules(
             written.as_object().unwrap(),
             NS
         ));
-        let entry =
-            |ns: &str, id: &str, line: Value| json!({ "namespace": ns, "id": id, "line": line });
+        let entry = |ns: &str, id: &str, line: Value| json!({ "namespace": ns, "id": id, "type": "rule", "line": line });
         let faulty = failing_get_in(&base, "global");
         let path = session_events::active_session_path(root.path());
         let mut accepted: Vec<String> = Vec::new();
@@ -914,7 +929,7 @@ fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
                 entry("global", "g-b", json!(1))
             ]),
             json!([
-                { "namespace": "global", "id": "g-a", "line": 0, "content": "ALWAYS: rule a" },
+                { "namespace": "global", "id": "g-a", "type": "rule", "line": 0, "content": "ALWAYS: rule a" },
                 entry("global", "g-b", json!(1))
             ]),
             json!([{ "namespace": "global", "id": "g-a" }, entry("global", "g-b", json!(1))]),
@@ -994,8 +1009,7 @@ fn a_malformed_closing_notice_does_not_say_which_rules() {
         let written = stored_session(root.path());
         let line_a = written["golden_rules"][0].clone();
         let line_b = written["golden_rules"][1].clone();
-        let entry =
-            |id: &str, line: Value| json!({ "namespace": "global", "id": id, "line": line });
+        let entry = |id: &str, line: Value| json!({ "namespace": "global", "id": id, "type": "rule", "line": line });
         let b_named = json!([entry("g-a", json!(0)), entry("g-b", Value::Null)]);
         let both_shown = json!([entry("g-a", json!(0)), entry("g-b", json!(1))]);
         let says = |lines: Value, sources: &Value| {
@@ -1379,7 +1393,7 @@ fn the_sources_carry_no_rule_text() {
         assert_eq!(sources.len(), 5, "{file}");
         for s in sources {
             let keys: Vec<&String> = s.as_object().unwrap().keys().collect();
-            assert_eq!(keys.len(), 3, "{s}");
+            assert_eq!(keys.len(), 4, "{s}");
             assert!(!s.to_string().contains("yyy"), "{s}");
         }
         let size = std::fs::read(session_events::active_session_path(root.path()))

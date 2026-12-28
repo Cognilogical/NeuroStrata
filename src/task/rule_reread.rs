@@ -24,8 +24,10 @@ pub(crate) struct GoldenRule {
     pub(crate) rule: SearchResult,
 }
 
-/// Session-file key: one `{"namespace", "id", "line"}` entry per rule the
-/// file's `golden_rules` list was written from, in order. `line` is the
+/// Session-file key: one `{"namespace", "id", "type", "line"}` entry per
+/// rule the file's `golden_rules` list was written from, in order. `type` is
+/// the rule's memory type as stored, so its line's opening
+/// `[<type>] <id>: ` is known exactly whatever the type holds. `line` is the
 /// index of the rule's whole line in `golden_rules`, or `null` for a rule
 /// only named in the closing notice. The rule text lives in `golden_rules`
 /// alone, so the file carries it once.
@@ -121,6 +123,7 @@ impl RereadRules {
 struct WrittenSource {
     namespace: String,
     id: String,
+    memory_type: String,
     line: Option<usize>,
 }
 
@@ -169,6 +172,7 @@ impl WrittenRules {
             sources.push(json!({
                 "namespace": source.namespace,
                 "id": source.id,
+                "type": source.memory_type,
                 "line": line,
             }));
         }
@@ -282,9 +286,9 @@ fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRu
     let sources: Vec<WrittenSource> = listed
         .iter()
         .map(|entry| {
-            // Exactly `namespace`, `id` and `line`: an entry with any other
-            // field was not written by this build.
-            if entry.as_object()?.len() != 3 {
+            // Exactly `namespace`, `id`, `type` and `line`: an entry with any
+            // other field was not written by this build.
+            if entry.as_object()?.len() != 4 {
                 return None;
             }
             let text = |key: &str| {
@@ -301,6 +305,8 @@ fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRu
             Some(WrittenSource {
                 namespace: text("namespace").filter(|ns| ns == "global" || ns == namespace)?,
                 id: text("id")?,
+                // Stored as given, so any string, even an empty one.
+                memory_type: entry.get("type")?.as_str()?.to_string(),
                 line,
             })
         })
@@ -315,14 +321,8 @@ fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRu
         }
         if let Some(line) = s.line {
             // `golden_rule_line`'s shape: `[<memory type>] <id>: <text>`.
-            // The writer lists sources only when no type holds `] `, so the
-            // type ends at the first `] ` and the id comes right after it.
-            let is_its_line = lines
-                .get(line)?
-                .strip_prefix('[')
-                .and_then(|rest| rest.split_once("] "))
-                .and_then(|(_, tail)| tail.strip_prefix(s.id.as_str()))
-                .is_some_and(|t| t.starts_with(": "));
+            let opening = format!("[{}] {}: ", s.memory_type, s.id);
+            let is_its_line = lines.get(line)?.starts_with(&opening);
             if !is_its_line || std::mem::replace(&mut claimed[line], true) {
                 return None;
             }
@@ -358,14 +358,9 @@ pub(super) fn says_which_rules(file: &Map<String, Value>, namespace: &str) -> bo
 /// the whole-rule lines are the rules' renderings in list order, some left
 /// out, so each rule's line is found walking forward.
 /// `None` when the list would be over [`MAX_GOLDEN_RULE_SOURCES`] entries
-/// or [`MAX_GOLDEN_RULE_SOURCES_BYTES`] bytes, or when a rule's type holds
-/// `] ` (its line could not be read back): the key is then left out.
+/// or [`MAX_GOLDEN_RULE_SOURCES_BYTES`] bytes: the key is then left out.
 pub(super) fn sources_value(rules: &[GoldenRule], lines: &[String]) -> Option<Value> {
-    if rules.len() > MAX_GOLDEN_RULE_SOURCES
-        || rules
-            .iter()
-            .any(|g| g.rule.payload.memory_type.contains("] "))
-    {
+    if rules.len() > MAX_GOLDEN_RULE_SOURCES {
         return None;
     }
     let value = sources_list(rules, lines);
@@ -397,7 +392,12 @@ fn sources_list(rules: &[GoldenRule], lines: &[String]) -> Value {
                 next += 1;
                 next - 1
             });
-            json!({ "namespace": g.namespace, "id": r.id, "line": line })
+            json!({
+                "namespace": g.namespace,
+                "id": r.id,
+                "type": r.payload.memory_type,
+                "line": line,
+            })
         })
         .collect::<Vec<_>>())
 }
