@@ -1021,7 +1021,7 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "the blocking producer walks and parses files",
         ),
         (
-            "src/task/tests/ruling_nudge_tests.rs",
+            "src/task/tests/delivery_hook_tests.rs",
             "std::thread::spawn(move || {",
             "a test thread with its own runtime, to show hooks stay per runtime",
         ),

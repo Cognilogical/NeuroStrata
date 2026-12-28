@@ -17457,6 +17457,8 @@ mod tests {
     mod restricted_non_rule_tests;
     mod ruling_nudge_tests;
     mod ruling_reader_check_tests;
+    mod task_setup_reader_tests;
+    mod delivery_hook_tests;
     mod visibility_tests;
     use super::*;
 
