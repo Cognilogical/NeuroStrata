@@ -6180,8 +6180,20 @@ async fn refresh_session_file_with_proof(
         .chain(scan.verified_live.iter().cloned())
         .chain(scan.unverified.iter().cloned())
         .collect();
-    if let Some(mut file) = read_session_object(&session_events::active_session_path(project_root))
-    {
+    // As at every read in a refresh, an I/O error leaves the file as it is.
+    let under_lock = match read_session_file(&session_events::active_session_path(project_root)) {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(
+                operation = "refresh_active_session",
+                path = %project_root.display(),
+                error = %err,
+                "could not read the session file; leaving it as it is"
+            );
+            return;
+        }
+    };
+    if let Some(mut file) = under_lock {
         let canonical_root = session_attestation_canonical_root(project_root);
         for (session, entry) in take_session_claims(&mut file) {
             if scanned.contains(session.as_str()) {
