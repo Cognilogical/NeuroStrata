@@ -553,6 +553,108 @@ fn an_update_claim_with_a_failed_rule_collection_writes_the_claim() {
     });
 }
 
+/// A store whose `global` list fails, so the rule collection fails.
+fn failing_collection(base: &Arc<dyn VectorStore>) -> Arc<dyn VectorStore> {
+    let mut faulty = FaultStore::new(base.clone());
+    faulty.fail_list_namespace = Some("global".to_string());
+    Arc::new(faulty)
+}
+
+/// A note on a held task while the rule collection fails still writes the
+/// note into the session file; the rule fields stay as the file has them.
+#[test]
+fn a_note_with_a_failed_rule_collection_writes_the_note() {
+    with_store(|base, root| async move {
+        put_rule(&base, "global", "g-a", "first text", json!({})).await;
+        let id = create_task(&base, NS, "note with a failing collection", 2).await;
+        let (sid, agent) = ("ses-note", "agent-note");
+        handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "assignee": agent,
+                "session_id": sid, "worktree": root.path().to_string_lossy()
+            }),
+            base.clone(),
+        )
+        .await;
+        let before = stored_session(root.path());
+        put_rule(&base, "global", "g-b", "added later", json!({})).await;
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": NS, "id": id, "session_id": sid,
+                "note": "stopped at the parser"
+            }),
+            emb(),
+            failing_collection(&base),
+        )
+        .await;
+
+        let file = stored_session(root.path());
+        assert!(
+            file["handoff_note"]
+                .to_string()
+                .contains("stopped at the parser"),
+            "{reply}\n{file}"
+        );
+        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
+    });
+}
+
+/// A start that takes over an ended session's claim while the rule
+/// collection fails still writes the new session's entry; the rule fields
+/// stay as the file has them.
+#[test]
+fn a_handover_with_a_failed_rule_collection_writes_the_new_session() {
+    with_store(|base, root| async move {
+        put_rule(&base, "global", "g-a", "first text", json!({})).await;
+        let id = create_task(&base, NS, "handover with a failing collection", 2).await;
+        let folder = root.path().to_string_lossy().into_owned();
+        let (old, agent) = ("ses-before", "agent-before");
+        handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "assignee": agent,
+                "session_id": old, "worktree": folder
+            }),
+            base.clone(),
+        )
+        .await;
+        let send = |store: Arc<dyn VectorStore>, body: Value| async move {
+            session_events::handle_session_event(
+                session_events::SessionEvent::from_json(&body),
+                store,
+                "admin",
+            )
+            .await
+        };
+        let ended = send(
+            base.clone(),
+            json!({ "namespace": NS, "session_id": old, "folder": folder, "kind": "end" }),
+        )
+        .await;
+        let before = stored_session(root.path());
+        put_rule(&base, "global", "g-b", "added later", json!({})).await;
+
+        let new = "ses-after";
+        let started = send(
+            failing_collection(&base),
+            json!({
+                "namespace": NS, "session_id": new, "folder": folder,
+                "kind": "start", "replaces": old
+            }),
+        )
+        .await;
+
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["sessions"][new]["task_id"],
+            json!(id),
+            "{ended}\n{started}\n{file}"
+        );
+        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
+        assert!(!file["golden_rules"].to_string().contains("added later"));
+    });
+}
+
 /// A source list longer than the cap is not trusted: the file does not say
 /// which rules it holds. One at the cap still does.
 #[test]
