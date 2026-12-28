@@ -673,6 +673,7 @@ use self::search::is_registry_row;
 use self::search::prefilter_query;
 #[cfg(test)]
 use self::search::push_bounded_score;
+use self::search::raw_distance_row_passes;
 #[cfg(test)]
 use self::search::recheck_rows;
 use self::search::rows_by_id;
