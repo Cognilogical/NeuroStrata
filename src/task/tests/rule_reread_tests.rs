@@ -603,29 +603,42 @@ fn a_note_with_a_failed_rule_collection_writes_the_note() {
     });
 }
 
-/// A start that takes over an ended session's claim while the rule
-/// collection fails still writes the new session's entry; the rule fields
 /// A memory write's refresh while the rule collection fails still writes
-/// the session file, as every other refresh path does; it has no rule fields
-/// to keep here, so none are written.
+/// the session file, as every other refresh path does: with no file it writes
+/// no rule fields, and a file with rules keeps them as they are.
 #[test]
 fn a_memory_write_refresh_with_a_failed_rule_collection_writes_the_file() {
     with_store(|base, root| async move {
         put_rule(&base, "global", "g-a", "rule a", json!({})).await;
         let path = session_events::active_session_path(root.path());
+        let args = json!({ "project_root": root.path().to_string_lossy() });
         assert!(!path.exists());
         crate::task::refresh_session_file_after_memory_mutation(
             &failing_collection(&base),
             NS,
-            &json!({ "project_root": root.path().to_string_lossy() }),
+            &args,
         )
         .await;
         let file = stored_session(root.path());
         assert_eq!(file["namespace"], json!(NS), "{file}");
         assert!(file.get("golden_rules").is_none(), "{file}");
+
+        crate::task::refresh_session_file_after_memory_mutation(&base, NS, &args).await;
+        let before = rule_fields(root.path());
+        assert!(before.0.contains("g-a"), "{before:?}");
+        put_rule(&base, "global", "g-b", "added later", json!({})).await;
+        crate::task::refresh_session_file_after_memory_mutation(
+            &failing_collection(&base),
+            NS,
+            &args,
+        )
+        .await;
+        assert_eq!(rule_fields(root.path()), before);
     });
 }
 
+/// A start that takes over an ended session's claim while the rule
+/// collection fails still writes the new session's entry; the rule fields
 /// stay as the file has them.
 #[test]
 fn a_handover_with_a_failed_rule_collection_writes_the_new_session() {

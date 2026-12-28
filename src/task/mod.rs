@@ -43817,8 +43817,8 @@ mod tests {
         assert_eq!(parsed["suggested_rules"][0]["memory_type"], json!("rule"));
 
         // A matching rule, or a row that counts as a Golden Rule, is quoted
-        // whole in `similar_existing` and `conflicts`; other rows keep the
-        // 160-character preview.
+        // whole in `similar_existing`; `conflicts` lists only `rule` rows.
+        // Other rows keep the 160-character preview.
         let long_rule = format!(
             "Install from the lockfile {} and never skip the package scripts before pushing.",
             "and keep the scripts green ".repeat(10)
