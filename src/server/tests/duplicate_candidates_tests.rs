@@ -576,6 +576,38 @@ async fn the_threshold_is_inclusive_with_a_model() {
     );
 }
 
+/// With a model, a pair admitted by its combined score alone is admitted
+/// exactly at the threshold and not just above it: 4 of 5 shared words (0.8)
+/// and identical embeddings give 0.5 * 0.8 + 0.5 = 0.9.
+#[tokio::test]
+async fn the_combined_score_is_compared_exactly() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = ladybug(dir.path()).await;
+    save_model(&store, &["five", "four"], vec![0.0; 8]);
+    seed(&store, "four", |row| {
+        row.content = "alpha bravo charlie delta".to_string()
+    })
+    .await;
+    seed(&store, "five", |row| {
+        row.content = "alpha bravo charlie delta echo".to_string()
+    })
+    .await;
+    let at = reply_as(
+        "admin",
+        serde_json::json!({ "namespace": "probe", "threshold": 0.9 }),
+        &store,
+    )
+    .await;
+    assert_eq!(pairs_of(&at), vec![pair("five", "four")], "{at}");
+    let above = reply_as(
+        "admin",
+        serde_json::json!({ "namespace": "probe", "threshold": 0.9000001 }),
+        &store,
+    )
+    .await;
+    assert!(pairs_of(&above).is_empty(), "{above}");
+}
+
 /// With a trained model, the shown pair's relation distance is the forward
 /// one (a + r - b for a < b) whatever order the rows were stored in, and an
 /// entity the model does not know shows a null distance, as before.

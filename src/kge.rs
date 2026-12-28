@@ -541,10 +541,11 @@ impl KgeModel {
     }
 
     /// Duplicate-candidate scoring: 0.5 text_sim + 0.5 (1 - normalized_struct_dist)
-    /// (spec §5.7). Higher = more likely duplicate.
-    pub fn duplicate_score(&self, text_similarity: f32, a: &str, b: &str) -> f32 {
+    /// (spec §5.7). Higher = more likely duplicate. In f64, so a score that
+    /// works out to the caller's threshold compares equal to it.
+    pub fn duplicate_score(&self, text_similarity: f64, a: &str, b: &str) -> f64 {
         let text_sim = text_similarity.clamp(0.0, 1.0);
-        let norm_struct = self.normalized_structural_distance(a, b);
+        let norm_struct = f64::from(self.normalized_structural_distance(a, b));
         0.5 * text_sim + 0.5 * (1.0 - norm_struct)
     }
 }
