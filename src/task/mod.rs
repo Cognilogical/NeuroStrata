@@ -36271,7 +36271,7 @@ mod tests {
         persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            &[],
+            &RereadRules::default(),
             Some(("t-sub", &taken)),
             &SessionClaimScan {
                 stale: Vec::new(),
