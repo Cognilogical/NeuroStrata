@@ -5672,8 +5672,8 @@ pub(crate) fn session_root_denied(
 pub(crate) enum RootDenial {
     /// The root is provably not this project's, or is unsafe to use.
     Foreign(String),
-    /// Its session file is there but could not be read, so whose it is
-    /// cannot be shown.
+    /// Its session file could not be read, or its path could not be
+    /// checked, so whose it is cannot be shown.
     UnreadableSessionFile(String),
 }
 

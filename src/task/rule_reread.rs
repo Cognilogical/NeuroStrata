@@ -263,7 +263,8 @@ fn is_rendered_notice(line: &str, named: &[&str]) -> bool {
 
 /// The rules a session file says its `golden_rules` list holds. `None` when
 /// it does not say: the key or the list is missing or malformed; an entry has
-/// a field other than `namespace`, `id` and `line`, a blank namespace or id,
+/// a field other than `namespace`, `id`, `type` and `line` or lacks one, a
+/// blank namespace or id, a `type` that is not a string,
 /// names a namespace other than `global` and
 /// `namespace` (no read would ever recheck it), names an id twice (in any namespaces), or claims
 /// a line that does

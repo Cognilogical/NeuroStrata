@@ -658,11 +658,14 @@ fn a_handover_with_a_failed_rule_collection_writes_the_new_session() {
     });
 }
 
-/// Every memory type the store keeps (empty, or with spaces, brackets or
-/// even `] <id>: `) is written into its source entry and read back, so the
-/// file says which rules it holds. A line is its source's only when it opens
-/// with that entry's `[<type>] <id>: `: another type, or a line that only
-/// mentions the id, is not.
+/// A memory type (empty, or with spaces, brackets or even `] <id>: `) is
+/// written into its source entry and read back, within the source list's
+/// bounds, so the file says which rules it holds. The reader checks that the
+/// line opens with the entry's `[<type>] <id>: ` as literal text: a line
+/// that does not open with it (another type, or a line that only mentions
+/// the id) is refused. The text is not stored, so a line that happens to
+/// open with that prefix is accepted; the writer gives each entry the index
+/// of a line equal to its own whole rendering.
 #[test]
 fn a_custom_memory_type_line_is_read_back() {
     let file_for = |line: String, ty: &str, id: &str| {
@@ -713,7 +716,7 @@ fn a_custom_memory_type_line_is_read_back() {
         file_for(line(), "a] b", "r-custom").as_object().unwrap(),
         NS
     ));
-    // The same line under another type is not its line.
+    // The same line under a type it does not open with is refused.
     assert!(!rule_reread::says_which_rules(
         file_for(line(), "a", "r-custom").as_object().unwrap(),
         NS
