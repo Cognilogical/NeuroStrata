@@ -264,7 +264,10 @@ pub async fn golden_rules_plan(
         None => select(&|_| false),
         Some(rc) => {
             // Held from the held check through the record, never across an
-            // await, so two calls for one scope never pick the same rules.
+            // await, so two calls for one scope in one epoch never both pick
+            // a rule the first recorded as delivered. A pending record
+            // suppresses nothing until settled, so two pending calls can both
+            // pick it (golden_rules_pending_duplicates_until_settled).
             let _turn = delivered.reply_turn();
             let chosen = select(&|e| delivered.is_delivered(&rc.scope, &golden_rule_meta_key(e)));
             if delivered.epoch(&rc.scope) != rc.epoch {
@@ -647,6 +650,13 @@ mod tests {
             with("forget_request", json!(["r\u{2003}"])),
             "forget_request",
         );
+    }
+
+    #[test]
+    fn golden_rules_args_wildcard_request_id_refused() {
+        assert_refused_naming(with("request_id", json!("*")), "request_id");
+        assert_refused_naming(with("request_id", json!(" *\t")), "request_id");
+        assert!(validate_golden_args(&with("forget_request", json!("*"))).is_ok());
     }
 
     #[test]
@@ -2054,8 +2064,28 @@ mod plan_tests {
         assert_eq!(refused["give_backs_applied"], json!(false));
     }
 
-    /// A bare-string `settled` settles as the array form does.
+    /// `request_id: "*"` beside a give-back is refused before the give-back
+    /// runs: the delivered rule stays delivered.
     #[tokio::test]
+    async fn golden_rules_wildcard_request_id_applies_nothing() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "one").await;
+        let ledger = started();
+        assert_eq!(
+            shown(&call(&store, &ledger, tracked("r1")).await),
+            strings(&["gr-1"])
+        );
+        for id in ["*", " * ", "\t*\t"] {
+            let args = json!({"session_id": "s1", "request_id": id, "forget_request": ["r1"]});
+            let refused = call(&store, &ledger, args).await;
+            assert_eq!(refused["ok"], json!(false), "{refused}");
+            assert_eq!(refused["give_backs_applied"], json!(false), "{refused}");
+        }
+        let after = call(&store, &ledger, tracked("r2")).await;
+        assert!(shown(&after).is_empty(), "r1 still delivered: {after}");
+    }
+
+    /// A bare-string `settled` settles as the array form does.
     async fn golden_rules_settled_string_settles_like_array() {
         let (_tmp, store) = temp_store().await;
         pinned(&store, "gr-1", "one").await;

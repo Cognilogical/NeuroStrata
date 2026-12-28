@@ -1510,7 +1510,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless. golden_rules: the same, and pending is checked before stateless, so pending without request_id is refused even when stateless." },
                                 "stateless": { "type": "boolean", "description": "file_touch and golden_rules: nothing is left out or recorded as delivered. file_touch: session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
                                 "settled": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) of pending calls whose reply reached the agent; what they sent now counts as delivered." },
-                                "request_id": { "type": "string", "description": "file_touch and golden_rules: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments. golden_rules: required when pending is true, stateless or not; this id and every settled and forget_request entry is trimmed of spaces and tabs and must then be non-blank printable ASCII without spaces (0x21-0x7E) of at most 128 bytes, with at most 64 entries per array; request_id may not be \"*\"." },
+                                "request_id": { "type": "string", "description": "file_touch and golden_rules: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments. golden_rules: required when pending is true, stateless or not; this id and every settled and forget_request entry is trimmed of spaces and tabs and must then be non-blank printable ASCII without spaces (0x21-0x7E) of at most 128 bytes, with at most 64 entries per array; request_id may not be \"*\" (file_touch too: \"*\" is the wildcard give-back)." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session and refuses the record of a call still in flight, a recovery path when a caller lost a request_id." },
                                 "give_back_only": { "type": "boolean", "default": false, "description": "golden_rules only: apply settled and forget_request, then return an empty reply without reading or recording any rule." }
                             },
@@ -3533,6 +3533,11 @@ pub(crate) async fn file_touch_plan(
         }
     };
     let request = text_arg("request_id");
+    // "*" is the wildcard give-back: a touch recorded under it could never be
+    // given back on its own, only with everything else.
+    if request == Some("*") {
+        return refuse("request_id \"*\" is reserved for the wildcard give-back".to_string());
+    }
     let known_epoch = match arguments.get("known_epoch") {
         None | Some(Value::Null) => None,
         Some(value) => match value.as_u64() {
@@ -39258,6 +39263,44 @@ mod context_plan_tests {
 
     /// #716 P3-2: request ids are trimmed, and a blank one names no request:
     /// with pending it is refused instead of opening a key.
+    #[tokio::test]
+    async fn file_touch_refuses_the_wildcard_as_request_id() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        assert!(
+            !first["files"][0]["memories"].as_array().unwrap().is_empty(),
+            "{first}"
+        );
+        for id in ["*", " * "] {
+            let refused = touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s1", "request_id": id, "forget_request": ["r1"]}),
+            )
+            .await;
+            assert_eq!(refused["ok"], false, "{refused}");
+        }
+        // r1 was not given back: its memory is still held.
+        let again = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert!(
+            again["files"][0]["memories"].as_array().unwrap().is_empty(),
+            "{again}"
+        );
+    }
+
     #[tokio::test]
     async fn file_touch_trims_and_rejects_a_blank_request_id() {
         let (_tmp, store, ledger) = touch_fixture().await;

@@ -12,9 +12,11 @@
 //! claim is only counted: two concurrent claims may meet "database busy").
 //! Each sample is the
 //! whole MCP call through the daemon's dispatcher, from the request to the
-//! serialized response, after 20 untimed warm-ups; the fixture is restored
-//! outside the timed interval. Per-sample rows go to a JSONL file whose path
-//! is printed with the summary.
+//! serialized response; the fixture is restored outside the timed interval.
+//! Workloads 1-3 discard 20 untimed warm-ups, workload 4 three warm-up
+//! rounds per state; workload 5 takes no latency samples: it measures
+//! ledger growth from each session's first call. Per-sample rows go to a
+//! JSONL file whose path is printed with the summary.
 
 use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
 use crate::server::as_principal;
