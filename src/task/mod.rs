@@ -246,6 +246,9 @@ const RULING_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const RULING_REREAD_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 /// Max note chars used for embed/lexical search input.
 const RULING_NOTE_MAX_CHARS: usize = 2000;
+/// The longest sentence a pronoun ruling takes in as its subject: a longer
+/// one is a log or a status line, not the subject.
+const RULING_SUBJECT_MAX_CHARS: usize = 300;
 /// The largest cosine distance between the ruling sentences and a stored row
 /// that still lets the nudge name the row. Without it the nudge always named
 /// three rows, however unrelated (neurostrata-9s2a); naming none is right
@@ -299,8 +302,9 @@ fn capped_note(note: &str) -> &str {
 /// note order, capped at [`RULING_NOTE_MAX_CHARS`]. The rest of the note is
 /// left out: a long status note covers many topics, and searching all of it
 /// named rows that matched those topics, not the ruling (neurostrata-9s2a).
-/// A ruling that points back with a pronoun ("Owner said split it.") also
-/// takes the sentence before it in its paragraph, which names the subject.
+/// A ruling that ends on a pronoun ("Owner said split it.") also takes the
+/// sentence before it in its paragraph, which names the subject, when that
+/// sentence is short and both fit under the cap.
 /// A note with no such sentence falls back to the capped note.
 fn ruling_query(note: &str) -> String {
     let mut query = String::new();
@@ -313,12 +317,6 @@ fn ruling_query(note: &str) -> String {
         else {
             continue;
         };
-        if n > 0 && !taken[n - 1] && sentences[n - 1].1 == para && refers_back(sentence) {
-            if !query.is_empty() {
-                query.push('\n');
-            }
-            query.push_str(sentences[n - 1].0);
-        }
         taken[n] = true;
         // A sentence longer than the cap starts at its ruling marker, so
         // the cap never cuts the ruling off.
@@ -327,6 +325,19 @@ fn ruling_query(note: &str) -> String {
         } else {
             sentence
         };
+        if n > 0 && !taken[n - 1] && sentences[n - 1].1 == para && refers_back(sentence) {
+            let subject = sentences[n - 1].0;
+            let len = subject.chars().count();
+            if len <= RULING_SUBJECT_MAX_CHARS
+                && query.chars().count() + len + sentence.chars().count() + 2
+                    <= RULING_NOTE_MAX_CHARS
+            {
+                if !query.is_empty() {
+                    query.push('\n');
+                }
+                query.push_str(subject);
+            }
+        }
         if !query.is_empty() {
             query.push('\n');
         }
@@ -351,15 +362,19 @@ fn ruling_query(note: &str) -> String {
     }
 }
 
-/// Whether a ruling sentence points back at an earlier subject with a
-/// pronoun ("Owner said split it.").
+/// Whether a ruling sentence points back at an earlier subject: its last
+/// word is a pronoun ("Owner said split it."). A pronoun earlier in the
+/// sentence ("it's fine", "this release") leaves the subject in the ruling.
 fn refers_back(sentence: &str) -> bool {
-    sentence.split(|c: char| !c.is_alphanumeric()).any(|w| {
-        matches!(
-            w.to_ascii_lowercase().as_str(),
-            "it" | "this" | "them" | "these" | "those"
-        )
-    })
+    sentence
+        .split(|c: char| !c.is_alphanumeric())
+        .rfind(|w| !w.is_empty())
+        .is_some_and(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "it" | "this" | "them" | "these" | "those"
+            )
+        })
 }
 
 /// Whether a line starts a list item: `-`, `*`, `+` or `•` then a space, or
@@ -382,9 +397,11 @@ fn note_sentences(note: &str) -> Vec<&str> {
 }
 
 /// The note's sentences, trimmed and non-empty, with the paragraph each
-/// belongs to, as the ruling search reads them. Lines are joined into logical lines first: a line continues the
-/// one before when it starts in lower case after a line that did not end a
-/// sentence and neither the line so far nor this line reads as a ruling, or
+/// belongs to, as the ruling search reads them. Lines are joined into
+/// logical lines first: a line continues the one before when it starts in
+/// lower case after a line that did not end a sentence and neither the line
+/// so far nor this line reads as a ruling (onto a list item, only when the
+/// line is indented, as a wrapped item is), or
 /// when the line before ends right at a marker that needs an object ("Owner
 /// wants", "No need to"). A ruling wrapped mid-clause after its object began
 /// ("Owner wants to require" / "CI checks") keeps only its first line, and a
@@ -396,7 +413,7 @@ fn note_sentences(note: &str) -> Vec<&str> {
 /// does not end a sentence there, so a version such as `0.24.1` does not
 /// split one. A sentence that reads as a ruling and ends in `:` takes the
 /// line under it and the list items after that ("Owner ruled:" keeps its
-/// list), and a ruling whose marker ended a line ("Owner wants" over a list
+/// list; a second plain line under it is left out), and a ruling whose marker ended a line ("Owner wants" over a list
 /// item) takes the list items after it; a line that is not a list item ends
 /// the ruling, so a status line under the list stays out. A blank line
 /// always ends a sentence.
@@ -413,6 +430,10 @@ fn note_sentence_spans(note: &str) -> Vec<(&str, usize)> {
     // Whether the logical line built so far reads as a ruling, carried
     // across joins ("No need to" + "rerun CI" is one).
     let mut logical_is_ruling = false;
+    // Whether the logical line is a list item: a lower-case line continues
+    // it only when indented, so "migration completed" under "- signed
+    // releases" stays a line of its own.
+    let mut logical_is_list = false;
     let mut offset = 0;
     for line in note.split_inclusive('\n') {
         let start = offset;
@@ -432,7 +453,8 @@ fn note_sentence_spans(note: &str) -> Vec<(&str, usize)> {
             && ((text.starts_with(|c: char| c.is_lowercase())
                 && !prev_line.ends_with(['.', '!', '?', ';', ':'])
                 && !logical_is_ruling
-                && !is_ruling)
+                && !is_ruling
+                && (!logical_is_list || line.starts_with([' ', '\t'])))
                 || open_marker);
         match lines.last_mut() {
             Some(last) if joins => {
@@ -449,6 +471,9 @@ fn note_sentence_spans(note: &str) -> Vec<(&str, usize)> {
         } else {
             is_ruling
         };
+        if !joins || open_marker {
+            logical_is_list = is_list_item(text);
+        }
         blank_before = false;
         prev_line = text;
     }
@@ -490,18 +515,33 @@ fn note_sentence_spans(note: &str) -> Vec<(&str, usize)> {
 
 /// The sentence spans of `note[start..end]`, split at `.`, `!`, `?` or `;`
 /// followed by whitespace or the end, except after an abbreviation that
-/// does not end a sentence there.
+/// does not end a sentence there or after a list number at a line's start
+/// ("1. signed releases").
 fn split_sentences(note: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
     let unit = &note[start..end];
     let mut out = Vec::new();
     let mut from = 0;
+    let mut line_start = 0;
     let mut chars = unit.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
+        if c == '\n' {
+            line_start = i + 1;
+            continue;
+        }
         if !matches!(c, '.' | '!' | '?' | ';') {
             continue;
         }
         let at_break = chars.peek().is_none_or(|(_, next)| next.is_whitespace());
         if !at_break || (c == '.' && abbreviation_continues(&unit[from..i], &unit[i + 1..])) {
+            continue;
+        }
+        // A list number is short, so this check stays cheap on long lines.
+        let number = unit[line_start..i].trim_start();
+        if c == '.'
+            && i - line_start <= 12
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+        {
             continue;
         }
         let to = i + c.len_utf8();
