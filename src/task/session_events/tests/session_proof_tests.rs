@@ -1360,33 +1360,34 @@ async fn a_handover_by_another_principal_signs_no_proof() {
 
 /// A claim with no principal recorded for its cycle (taken by an older
 /// daemon, or through a claim route that records none) is handed over as
-/// before: the new session is signed in its start folder, so its own
-/// compaction from there passes.
+/// before for an anonymous reporter, the default setup: the new session is
+/// signed in its start folder and its compaction from there passes. A named
+/// principal gets no signature for it.
 #[tokio::test]
-async fn a_handover_of_a_claim_with_no_recorded_principal_still_signs() {
+async fn a_handover_of_a_claim_with_no_recorded_principal_signs_only_for_anonymous() {
     ensure_test_credential_tokens();
-    let f = fixture().await;
-    let wt = side_worktree(&f);
-    let id = claim_for_worktree(&f, "ses-a", &wt).await;
-    let (mut task, vector) = load_task(&f.store, NS, &id).await.unwrap();
-    task_obj_mut(&mut task.payload).remove(super::super::super::CLAIM_PRINCIPAL_KEY);
-    save_task(&f.store, NS, &id, vector, task.payload)
-        .await
-        .unwrap();
-    let now = chrono::Utc::now().timestamp();
-    let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
-    assert_eq!(ended["skipped"], Value::Null, "{ended}");
-    let mut start = event("start", "ses-b", &f.root());
-    start["replaces"] = json!("ses-a");
-    start["replaced_ended"] = json!(true);
-    send(&f, "local-user", start, now + 1).await;
-    assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
-    let compact = send(
-        &f,
-        "local-user",
-        event("compact", "ses-b", &f.root()),
-        now + 2,
-    )
-    .await;
-    assert_eq!(compact["skipped"], Value::Null, "{compact}");
+    for (reporter, signed) in [("anonymous", true), ("mallory", false)] {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let id = claim_for_worktree(&f, "ses-a", &wt).await;
+        let (mut task, vector) = load_task(&f.store, NS, &id).await.unwrap();
+        task_obj_mut(&mut task.payload).remove(super::super::super::CLAIM_PRINCIPAL_KEY);
+        save_task(&f.store, NS, &id, vector, task.payload)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let ended = send(&f, reporter, event("end", "ses-a", &f.root()), now).await;
+        assert_eq!(ended["skipped"], Value::Null, "{reporter}: {ended}");
+        let mut start = event("start", "ses-b", &f.root());
+        start["replaces"] = json!("ses-a");
+        start["replaced_ended"] = json!(true);
+        send(&f, reporter, start, now + 1).await;
+        assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
+        let file = session_file(f.repo.path());
+        assert_eq!(
+            file["sessions"]["ses-b"]["attestation"].is_string(),
+            signed,
+            "{reporter}: {file}"
+        );
+    }
 }
