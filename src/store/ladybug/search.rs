@@ -1891,6 +1891,15 @@ pub(super) const STRUCTURAL_MEMORY_TYPES: [&str; 10] = [
     "action_receipt",
 ];
 
+/// The memory types a duplicate check never compares: the structural types
+/// above, tasks, procedures (they have their own trigger-scoped check), and the
+/// ingested code graph.
+pub(crate) fn dedup_excluded_memory_types() -> Vec<&'static str> {
+    let mut types = STRUCTURAL_MEMORY_TYPES.to_vec();
+    types.extend(["task", "procedure", "symbol", "code_ast"]);
+    types
+}
+
 /// Row-class predicates for filtering at the store seam.
 /// These are applied BEFORE the candidate budget is spent.
 pub(super) fn is_archived(metadata: &Value) -> bool {

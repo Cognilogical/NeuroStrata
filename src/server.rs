@@ -596,16 +596,17 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_find_duplicate_candidates",
-                        "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs.",
+                        "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs of live rows the caller may read; structural, task, ingested, registry and failed-attempt rows are not paired.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
                                 "threshold": {
                                     "type": "number",
-                                    "description": "Combined score threshold [0.0, 1.0]. Default 0.85.",
+                                    "description": "Admission threshold [0.0, 1.0], inclusive. A pair is admitted when its text similarity, or with a trained KGE model the larger of text similarity and combined score, reaches it. Admitted pairs are ranked by combined score, then ids, and cut at limit. Default 0.85.",
                                     "default": 0.85
                                 },
+                                "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks. Honored only when the request runs as admin. The local surface defaults to 'admin'." },
                                 "limit": {
                                     "type": "integer",
                                     "description": "Maximum candidates to return. Default 20, max 100.",
@@ -14219,26 +14220,26 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         .unwrap_or_else(|| std::path::PathBuf::from(".NeuroStrata/db"));
     let kge_model = crate::kge::load_for_scope(&db_path, namespace);
 
-    // List all memories in the namespace, filtering to active non-structural ones
-    let all_memories = match store.list(namespace, None, None).await {
+    // Only rows the caller may read are paired, so a reply never names a row
+    // the caller could not fetch itself.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
+
+    // The type filter runs in the query: the types every duplicate check
+    // skips, plus the rows search leaves out by default and the guard's audit
+    // records.
+    let mut excluded = crate::store::ladybug::dedup_excluded_memory_types();
+    excluded.extend(DUPLICATE_CANDIDATE_EXTRA_EXCLUDED_TYPES);
+    let rows = match store.list_excluding_types(namespace, &excluded, &[]).await {
         Ok(rows) => rows,
         Err(e) => return format!("Failed to list memories: {e}"),
     };
-
-    let non_structural_memories: Vec<SearchResult> = all_memories
+    let now = chrono::Utc::now().timestamp();
+    let mut eligible: Vec<SearchResult> = rows
         .into_iter()
-        .filter(|sr| {
-            sr.payload.memory_type != "directory"
-                && sr.payload.memory_type != "file"
-                && sr.payload.memory_type != "markdown"
-                && sr.payload.memory_type != "freshness_flag"
-                && sr.payload.memory_type != "guard_event"
-                && sr.payload.memory_type != "community_summary"
-                && sr.payload.memory_type != "task"
-        })
+        .filter(|sr| duplicate_candidate_eligible(sr, namespace, &principal, now))
         .collect();
 
-    if non_structural_memories.is_empty() {
+    if eligible.is_empty() {
         let empty_json = serde_json::json!({
             "namespace": namespace,
             "threshold": threshold,
@@ -14247,29 +14248,25 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         return empty_json.to_string();
     }
 
+    // Sorted by id, so every pair is visited once as (smaller id, larger id)
+    // and the directional relation distance is computed in the order shown.
+    eligible.sort_by(|a, b| a.id.cmp(&b.id));
+
     // Group memories by memory_type so we only compare pairs of the same type
-    let mut by_type: std::collections::HashMap<String, Vec<&SearchResult>> =
-        std::collections::HashMap::new();
-    for sr in &non_structural_memories {
+    let mut by_type: std::collections::BTreeMap<&str, Vec<&SearchResult>> =
+        std::collections::BTreeMap::new();
+    for sr in &eligible {
         by_type
-            .entry(sr.payload.memory_type.clone())
+            .entry(sr.payload.memory_type.as_str())
             .or_default()
             .push(sr);
     }
 
-    let mut candidates: Vec<serde_json::Value> = Vec::new();
+    let mut top = TopCandidates::new(limit);
 
-    for (_memory_type, group) in by_type {
-        if group.len() < 2 {
-            continue;
-        }
-        for i in 0..group.len() {
-            let a = group[i];
-            for j in (i + 1)..group.len() {
-                let b = group[j];
-                if a.id >= b.id {
-                    continue;
-                }
+    for group in by_type.values() {
+        for (i, &a) in group.iter().enumerate() {
+            for &b in &group[i + 1..] {
                 let sim =
                     compute_token_jaccard(&a.payload.content, &b.payload.content).clamp(0.0, 1.0);
                 if let Some(ref model) = kge_model {
@@ -14279,7 +14276,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
                         model.relation_distance(&a.id, crate::kge::EdgeType::RelatesTo, &b.id);
                     let combined_score = model.duplicate_score(sim, &a.id, &b.id) as f64;
                     if (f64::from(sim)).max(combined_score) >= threshold {
-                        candidates.push(serde_json::json!({
+                        top.push(serde_json::json!({
                             "memory_a": a.id,
                             "memory_b": b.id,
                             "text_similarity": sim,
@@ -14297,7 +14294,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
                     // unreachable.
                     let combined_score = sim;
                     if combined_score >= threshold as f32 {
-                        candidates.push(serde_json::json!({
+                        top.push(serde_json::json!({
                             "memory_a": a.id,
                             "memory_b": b.id,
                             "text_similarity": sim,
@@ -14311,25 +14308,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         }
     }
 
-    candidates.sort_by(|x, y| {
-        let sx = x["combined_score"].as_f64().unwrap_or(0.0);
-        let sy = y["combined_score"].as_f64().unwrap_or(0.0);
-        sy.partial_cmp(&sx)
-            .unwrap_or(Ordering::Equal)
-            .then(
-                x["memory_a"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(y["memory_a"].as_str().unwrap_or("")),
-            )
-            .then(
-                x["memory_b"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(y["memory_b"].as_str().unwrap_or("")),
-            )
-    });
-    let candidates = &candidates[..candidates.len().min(limit)];
+    let candidates = top.kept;
 
     let result = serde_json::json!({
         "namespace": namespace,
@@ -14337,6 +14316,77 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         "candidates": candidates
     });
     result.to_string()
+}
+
+/// Types find_duplicate_candidates leaves out beyond the shared duplicate-check
+/// list: doc sections (search leaves them out by default) and the guard's
+/// audit records.
+const DUPLICATE_CANDIDATE_EXTRA_EXCLUDED_TYPES: [&str; 3] =
+    ["doc_section", "guard_event_drop", "guard_event_quarantine"];
+
+/// Whether find_duplicate_candidates may pair this row: live (the shared
+/// inactive check), not the domain registry, not ingested, not a recorded
+/// failed attempt, and readable by `principal`. Failed attempts are left out
+/// here only: the write-side duplicate checks compare them with each other.
+fn duplicate_candidate_eligible(
+    sr: &SearchResult,
+    namespace: &str,
+    principal: &str,
+    now: i64,
+) -> bool {
+    let payload = &sr.payload;
+    !crate::registry::index_row_is_inactive(&payload.metadata, now)
+        && !crate::registry::is_registry_row_payload(&sr.id, namespace, payload)
+        && payload.user_id != "auto-ingestor"
+        && !crate::attempt::is_failed_attempt(&payload.metadata)
+        && crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
+}
+
+/// Reply order: combined score, highest first, then the two ids.
+fn duplicate_candidate_order(x: &Value, y: &Value) -> Ordering {
+    let sx = x["combined_score"].as_f64().unwrap_or(0.0);
+    let sy = y["combined_score"].as_f64().unwrap_or(0.0);
+    sy.partial_cmp(&sx)
+        .unwrap_or(Ordering::Equal)
+        .then(
+            x["memory_a"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(y["memory_a"].as_str().unwrap_or("")),
+        )
+        .then(
+            x["memory_b"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(y["memory_b"].as_str().unwrap_or("")),
+        )
+}
+
+/// The best `limit` candidates in reply order, kept as they are scored so the
+/// pairs held never exceed `limit`, however many pass the threshold.
+struct TopCandidates {
+    limit: usize,
+    kept: Vec<Value>,
+}
+
+impl TopCandidates {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            kept: Vec::with_capacity(limit),
+        }
+    }
+
+    fn push(&mut self, candidate: Value) {
+        let at = self
+            .kept
+            .partition_point(|k| duplicate_candidate_order(k, &candidate) != Ordering::Greater);
+        if at >= self.limit {
+            return;
+        }
+        self.kept.insert(at, candidate);
+        self.kept.truncate(self.limit);
+    }
 }
 
 fn compute_token_jaccard(content_a: &str, content_b: &str) -> f32 {
@@ -22552,6 +22602,7 @@ mod tests {
         assert_eq!(parsed["path"], serde_json::json!("src/lib.rs"));
     }
 
+    mod duplicate_candidates_tests;
     mod lookup_tests;
 
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
