@@ -279,8 +279,21 @@ git -C "$deep_repo" commit -q -m 'unrelated'
 shallow_repo="$TMP/shallow-clone"
 git clone -q --depth 1 "file://$deep_repo" "$shallow_repo"
 git -C "$shallow_repo" remote remove origin
-if ! shallow_output=$(cd "$shallow_repo" && bash "$GATE" 2>&1) || ! grep -q 'history is shallow' <<< "$shallow_output"; then
-    printf 'FAIL: a shallow clone must be reported, not scanned against the empty tree\n%s\n' "$shallow_output" >&2
+# The doc-manifest check must still run there: a stub doc gate that fails
+# has to fail the push.
+mkdir -p "$shallow_repo/docs" "$TMP/stub-bin"
+printf '{}\n' > "$shallow_repo/docs/manifest.json"
+cat > "$TMP/stub-bin/neurostrata-mcp" <<'STUB'
+#!/usr/bin/env bash
+[ "${2:-}" = "--help" ] && exit 0
+echo "stub doc gate ran"
+exit 1
+STUB
+chmod +x "$TMP/stub-bin/neurostrata-mcp"
+if shallow_output=$(cd "$shallow_repo" && PATH="$TMP/stub-bin:$PATH" bash "$GATE" 2>&1) \
+    || ! grep -q 'history is shallow' <<< "$shallow_output" \
+    || ! grep -q 'stub doc gate ran' <<< "$shallow_output"; then
+    printf 'FAIL: a shallow clone must be reported and still run the doc gate\n%s\n' "$shallow_output" >&2
     exit 1
 fi
 

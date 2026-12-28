@@ -97,20 +97,15 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 /// never blocks the gate. Outside a git worktree (temp-dir unit tests), every
 /// markdown file under `docs/` is scanned.
 fn collect_doc_markdown_files(root: &Path) -> Vec<std::path::PathBuf> {
+    // `-z` names are never quoted, so a non-ASCII name matches as it is.
     let tracked: Option<std::collections::BTreeSet<String>> = if root.join(".git").exists() {
-        std::process::Command::new("git")
-            .args(["ls-files", "--", "docs"])
-            .current_dir(root)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| {
-                String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .map(|line| line.trim().replace('\\', "/"))
-                    .filter(|line| !line.is_empty())
-                    .collect()
-            })
+        git_stdout(root, &["ls-files", "-z", "--", "docs"]).map(|out| {
+            String::from_utf8_lossy(&out)
+                .split('\0')
+                .filter(|name| !name.is_empty())
+                .map(String::from)
+                .collect()
+        })
     } else {
         None
     };
@@ -127,7 +122,13 @@ fn collect_doc_markdown_files(root: &Path) -> Vec<std::path::PathBuf> {
             let Ok(rel) = p.strip_prefix(root) else {
                 return false;
             };
-            let rel = rel.to_string_lossy().replace('\\', "/");
+            // Join components with `/`, as git names them; a backslash inside
+            // a Unix file name stays part of the name.
+            let rel = rel
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
             tracked.contains(&rel)
         })
         .collect()
@@ -254,18 +255,16 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
                 None => failed = true,
             }
         }
-        // Successful Git inspection is authoritative, including deletion-only
-        // diffs. If any comparison failed, the whole file counts, together
-        // with what the comparisons that worked found (a line the commits
-        // added may be gone from the working file). New/untracked files fall
-        // back to the whole file.
+        // Successful Git inspection of a tracked file is authoritative,
+        // including deletion-only diffs. Otherwise (a comparison failed, or
+        // the file is new, untracked or deleted from the index) the whole
+        // working file counts, together with what the comparisons found: a
+        // line the commits added may be gone from the working file.
         if tracked && !failed {
             return added.join("\n");
         }
-        if failed {
-            added.push(std::fs::read_to_string(root.join(rel_path)).unwrap_or_default());
-            return added.join("\n");
-        }
+        added.push(std::fs::read_to_string(root.join(rel_path)).unwrap_or_default());
+        return added.join("\n");
     }
     std::fs::read_to_string(root.join(rel_path)).unwrap_or_default()
 }
@@ -1229,6 +1228,58 @@ mod tests {
         );
     }
 
+    /// A repo whose commits since `origin/main` add `pub fn gone_api()` to
+    /// `src/api.rs`.
+    fn committed_api_fixture(root: &Path) {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("api.rs"), "fn keep() {}\n").unwrap();
+        init_git_repo(root);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(
+            root.join("src").join("api.rs"),
+            "fn keep() {}\npub fn gone_api() {}\n",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "new api"]);
+    }
+
+    #[test]
+    fn a_staged_deletion_keeps_the_committed_additions() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        committed_api_fixture(root);
+        run_git(root, &["rm", "-q", "src/api.rs"]);
+
+        let added = watched_added_lines(root, "src/api.rs");
+        assert!(
+            added.contains("pub fn gone_api()"),
+            "committed addition lost after git rm: {added:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_comparison_keeps_the_additions_the_others_found() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        committed_api_fixture(root);
+        // The working file drops the API again, and a corrupt index makes the
+        // HEAD-to-working-tree comparison fail; the committed range still works.
+        std::fs::write(root.join("src").join("api.rs"), "fn keep() {}\n").unwrap();
+        std::fs::write(root.join(".git").join("index"), "not an index").unwrap();
+
+        let added = watched_added_lines(root, "src/api.rs");
+        assert!(
+            added.contains("pub fn gone_api()"),
+            "committed addition lost when a comparison failed: {added:?}"
+        );
+        assert!(
+            added.contains("fn keep()"),
+            "whole file not counted: {added:?}"
+        );
+    }
+
     #[test]
     fn a_reused_old_name_is_not_scanned_as_part_of_a_committed_rename() {
         let tmp_dir = tempfile::tempdir().unwrap();
@@ -1373,6 +1424,37 @@ mod tests {
                 .iter()
                 .any(|v| v.kind == "maintainer_machine_path"),
             "tracked doc with machine path must be flagged: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn machine_path_rule_flags_a_tracked_doc_with_a_non_ascii_name() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        let docs_dir = root.join("docs");
+        std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("features-api")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("extend")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("superpowers")).unwrap();
+        write_manifest_support_dirs(&docs_dir, r#"["docs/superpowers"]"#);
+        std::fs::write(
+            docs_dir.join("superpowers").join("caf\u{e9}.md"),
+            "run from /home/kenton/worktree/<id>",
+        )
+        .unwrap();
+        init_git_repo(root);
+        run_git(root, &["config", "core.quotePath", "true"]);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "maintainer_machine_path"),
+            "tracked non-ASCII doc with machine path must be flagged: {:?}",
             report.violations
         );
     }
