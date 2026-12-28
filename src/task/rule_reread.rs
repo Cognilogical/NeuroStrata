@@ -31,6 +31,12 @@ pub(crate) struct GoldenRule {
 /// alone, so the file carries it once.
 pub(super) const GOLDEN_RULE_SOURCES_KEY: &str = "golden_rule_sources";
 
+/// The most rules a session file lists in [`GOLDEN_RULE_SOURCES_KEY`]. With
+/// more pinned rules the key is left out, so the file stays far below the
+/// plugin's 1 MiB read limit; the file then does not say which rules it
+/// holds, and a failed re-read leaves its rule fields as they are.
+pub(super) const MAX_GOLDEN_RULE_SOURCES: usize = 1024;
+
 /// What the re-read found, resolved against the session file under its lock
 /// by [`RereadRules::resolve`].
 #[derive(Default)]
@@ -248,9 +254,11 @@ fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRu
         .iter()
         .map(|line| line.as_str().map(str::to_string))
         .collect::<Option<_>>()?;
-    let sources: Vec<WrittenSource> = file
-        .get(GOLDEN_RULE_SOURCES_KEY)?
-        .as_array()?
+    let listed = file.get(GOLDEN_RULE_SOURCES_KEY)?.as_array()?;
+    if listed.len() > MAX_GOLDEN_RULE_SOURCES {
+        return None;
+    }
+    let sources: Vec<WrittenSource> = listed
         .iter()
         .map(|entry| {
             // Exactly `namespace`, `id` and `line`: an entry with any other

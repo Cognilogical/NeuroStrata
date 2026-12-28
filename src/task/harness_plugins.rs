@@ -2697,8 +2697,10 @@ pub fn auto_install_detected_plugins(
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
             .unwrap_or(true);
+        // Temp file plus rename: a symlink planted after the check is
+        // replaced, never written through.
         if needs_write {
-            if let Err(e) = std::fs::write(path, content) {
+            if let Err(e) = write_atomically(path, content) {
                 warnings.push(format!("{label} {}: {e}", path.display()));
                 return false;
             }
@@ -2759,11 +2761,12 @@ pub fn auto_install_detected_plugins(
             "write harness runner",
             &mut warnings,
         );
+        // Only a runner written above gets its mode: a refused or failed one
+        // is not ours to change.
         #[cfg(unix)]
-        {
+        if runner_ok {
             use std::os::unix::fs::PermissionsExt;
-            // `symlink_metadata`: a runner that is a symlink was not written
-            // above and its target's mode is left alone.
+            // `symlink_metadata`: a runner that is a symlink is never chmodded.
             match std::fs::symlink_metadata(&runner_path).and_then(|meta| {
                 if meta.file_type().is_symlink() {
                     Err(std::io::Error::other("is a symlink"))
@@ -3213,7 +3216,7 @@ fn wire_harness_config(
                     return None;
                 }
                 if let Err(e) = std::fs::create_dir_all(&plugins_dir)
-                    .and_then(|()| std::fs::write(&loader_path, loader))
+                    .and_then(|()| write_atomically(&loader_path, loader))
                 {
                     warnings.push(format!(
                         "write OpenCode loader {}: {e}",
@@ -7170,8 +7173,13 @@ export default {};
         let project = tmp.path();
         std::fs::create_dir_all(project.join(".opencode")).unwrap();
         // A folder where the runner goes makes its write fail.
-        std::fs::create_dir_all(project.join(".NeuroStrata/plugins/opencode/cli-hook.mjs"))
-            .unwrap();
+        let runner_dir = project.join(".NeuroStrata/plugins/opencode/cli-hook.mjs");
+        std::fs::create_dir_all(&runner_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&runner_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
 
         let report = auto_install_detected_plugins(
             project,
@@ -7196,6 +7204,13 @@ export default {};
             "{report}"
         );
         assert!(!project.join(".opencode/plugins/neurostrata.js").exists());
+        // A runner that was not written keeps its mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&runner_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{report}");
+        }
     }
 
     /// A symlinked OpenCode loader alone (the runner is ours) is left
