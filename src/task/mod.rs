@@ -3781,6 +3781,23 @@ fn persist_session_file_classified(
             return;
         }
     };
+    // The ownership check before the lock read the file separately; a file
+    // that names another namespace now is never written over.
+    if let Some(other) = existing
+        .as_ref()
+        .and_then(|file| file.get("namespace"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|other| !other.is_empty() && !other.eq_ignore_ascii_case(namespace))
+    {
+        tracing::warn!(
+            operation = "persist_active_session",
+            path = %session_path.display(),
+            other = %other,
+            "the session file belongs to another namespace; leaving it as it is"
+        );
+        return;
+    }
     // A failed rule read takes the rule fields from the file alone; when the
     // file cannot say what it holds, they stay as they are (absent with no
     // readable file) and the rest of the file is still written.
@@ -5331,6 +5348,21 @@ fn read_session_file(
     {
         return Err(std::io::Error::other("injected session-file read failure"));
     }
+    #[cfg(test)]
+    {
+        let mut nth = FAILING_SESSION_READ_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((path, left)) = nth.as_mut() {
+            if path == session_path {
+                if *left == 0 {
+                    *nth = None;
+                    return Err(std::io::Error::other("injected session-file read failure"));
+                }
+                *left -= 1;
+            }
+        }
+    }
     let bytes = match std::fs::read(session_path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -5346,18 +5378,31 @@ fn read_session_file(
 static FAILING_SESSION_READS: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Test seam: the session file whose read fails once, after this many reads
+/// of it succeed.
+#[cfg(test)]
+static FAILING_SESSION_READ_AT: std::sync::Mutex<Option<(std::path::PathBuf, usize)>> =
+    std::sync::Mutex::new(None);
+
 /// The task id the session file at `project_root` currently names, if any,
 /// and the session id written with it.
-fn session_file_task_id(project_root: &std::path::Path) -> Option<(String, Option<String>)> {
-    let value = read_session_object(&session_events::active_session_path(project_root))?;
-    let task_id = value.get("task_id").and_then(|v| v.as_str())?.to_string();
-    Some((
-        task_id,
+/// `Err` when the file is there but cannot be read.
+fn session_file_task_id(
+    project_root: &std::path::Path,
+) -> std::io::Result<Option<(String, Option<String>)>> {
+    let Some(value) = read_session_file(&session_events::active_session_path(project_root))? else {
+        return Ok(None);
+    };
+    let Some(task_id) = value.get("task_id").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        task_id.to_string(),
         value
             .get("session_id")
             .and_then(|v| v.as_str())
             .map(String::from),
-    ))
+    )))
 }
 
 /// Whether a session file's claim is still the task row's claim: the same
@@ -5466,7 +5511,17 @@ pub(crate) fn session_root_denied(
         }
         marker_matches = true;
     }
-    if let Some(active) = read_session_object(&session_path) {
+    // A file that is there but cannot be read now cannot show whose it is:
+    // nothing is written to it.
+    let active = match read_session_file(&session_path) {
+        Ok(active) => active,
+        Err(err) => {
+            return Some(format!(
+                "an active_session.json that could not be read ({err})"
+            ))
+        }
+    };
+    if let Some(active) = active {
         if let Some(existing) = active.get("namespace").and_then(Value::as_str) {
             let existing = existing.trim();
             if !existing.is_empty() && !existing.eq_ignore_ascii_case(namespace) {
@@ -5758,7 +5813,20 @@ pub(crate) async fn refresh_active_session_file(
     // expiry and liveness checks still bound its authority. Entries whose row
     // could not be read are carried too, so persist neither drops their claim
     // nor strips their evidence on uncertain evidence.
-    let mut scan = scan_session_claims(store, namespace, project_root).await;
+    // A file that cannot be read now is not taken as one with no entries:
+    // that would strip other live sessions' attestations.
+    let mut scan = match scan_session_claims(store, namespace, project_root).await {
+        Ok(scan) => scan,
+        Err(err) => {
+            tracing::warn!(
+                operation = "refresh_active_session",
+                path = %project_root.display(),
+                error = %err,
+                "could not read the session file; leaving it as it is"
+            );
+            return;
+        }
+    };
     let _session_guard = SESSION_FILE_LOCK.lock().await;
     // The file is only ever this namespace's: a root that carries another
     // project's marker or session state -- including a different git checkout
@@ -5830,7 +5898,20 @@ pub(crate) async fn refresh_active_session_file(
             .worktree
             .is_some_and(|w| !w.is_empty() && crate::paths::same_location(w, &root))
     };
-    let named = session_file_task_id(project_root);
+    // A file that cannot be read now is not taken as one that names no task:
+    // that would clear a live claim from it.
+    let named = match session_file_task_id(project_root) {
+        Ok(named) => named,
+        Err(err) => {
+            tracing::warn!(
+                operation = "refresh_active_session",
+                path = %project_root.display(),
+                error = %err,
+                "could not read the session file; leaving it as it is"
+            );
+            return;
+        }
+    };
     // The file's own task comes first: a claim in this worktree that landed
     // after the snapshot listed the tasks is newer than the snapshot's pick.
     let candidates = named
@@ -5930,9 +6011,12 @@ async fn refresh_handoff_after_note(
                 && session_root_authorized(root, namespace, registry_root.as_deref(), true)
         })
         .filter(|root| {
-            session_file_task_id(root).is_some_and(|(named, session)| {
-                named == task.id && file_names_current_claim(session.as_deref(), task)
-            })
+            session_file_task_id(root)
+                .ok()
+                .flatten()
+                .is_some_and(|(named, session)| {
+                    named == task.id && file_names_current_claim(session.as_deref(), task)
+                })
         })
         .collect();
     if roots.is_empty() {
@@ -5981,14 +6065,14 @@ async fn scan_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     project_root: &std::path::Path,
-) -> SessionClaimScan {
-    let Some(mut active) = read_session_object(&session_events::active_session_path(project_root))
+) -> std::io::Result<SessionClaimScan> {
+    let Some(mut active) = read_session_file(&session_events::active_session_path(project_root))?
     else {
-        return SessionClaimScan {
+        return Ok(SessionClaimScan {
             stale: Vec::new(),
             verified_live: std::collections::HashSet::new(),
             unverified: std::collections::HashSet::new(),
-        };
+        });
     };
     let claims = take_session_claims(&mut active);
     let entries = claims
@@ -5998,7 +6082,7 @@ async fn scan_session_claims(
             (session.clone(), task.to_string())
         })
         .collect();
-    classify_session_claims(store, namespace, entries).await
+    Ok(classify_session_claims(store, namespace, entries).await)
 }
 
 /// Classify `(session, task)` entries as stale or verified-live. An entry
@@ -42335,6 +42419,7 @@ mod tests {
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
         // set; sibling tests set it under this lock.
         let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let root = std::env::temp_dir().join(format!("ns-setup-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(root.join(".beads")).unwrap();
@@ -42452,6 +42537,7 @@ mod tests {
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
         // set; sibling tests set it under this lock.
         let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let root = std::env::temp_dir().join(format!("ns-setup-clean-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::write(root.join("package.json"), "{}").unwrap();
@@ -46664,6 +46750,7 @@ mod tests {
         // set, and sibling tests set it under this lock. Take the same lock so
         // a concurrent test cannot hand this caller another test's boundary.
         let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
         let repo = base.join("example-project");

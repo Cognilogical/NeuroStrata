@@ -1464,7 +1464,13 @@ fn exclude_local_file(project_root: &Path, rel: &str) {
         }
     }
     let anchored = format!("/{rel}");
-    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    // An exclude file that is there but cannot be read is left alone:
+    // writing over it would erase the user's own lines.
+    let existing = match std::fs::read_to_string(&exclude) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
     if existing
         .lines()
         .any(|line| line.trim() == anchored || line.trim() == rel)
@@ -2676,7 +2682,16 @@ pub fn auto_install_detected_plugins(
     let mut installed = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
+    // No folder on the way to a plugin file, nor the file, may be a symlink:
+    // a checkout cannot point setup at files outside it.
     let note_write = |path: &Path, content: &str, label: &str, warnings: &mut Vec<String>| {
+        if let Err(e) = refuse_symlink_components(project_root, path) {
+            warnings.push(format!(
+                "skip symlinked plugin path {}: {e}",
+                path.display()
+            ));
+            return;
+        }
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
             .unwrap_or(true);
@@ -2693,7 +2708,9 @@ pub fn auto_install_detected_plugins(
     if !detected.is_empty() {
         let core_dir = base_dir.join("core");
         let core_dist = core_dir.join("dist");
-        match std::fs::create_dir_all(&core_dist) {
+        match refuse_symlink_components(project_root, &core_dist)
+            .and_then(|()| std::fs::create_dir_all(&core_dist))
+        {
             Ok(()) => {
                 for (path, content) in [
                     (core_dist.join("index.js"), CORE_INDEX_JS),
@@ -2716,7 +2733,9 @@ pub fn auto_install_detected_plugins(
         };
         let plugin_dir = base_dir.join(harness);
         let dist_dir = plugin_dir.join("dist");
-        if let Err(e) = std::fs::create_dir_all(&dist_dir) {
+        if let Err(e) = refuse_symlink_components(project_root, &dist_dir)
+            .and_then(|()| std::fs::create_dir_all(&dist_dir))
+        {
             warnings.push(format!("create plugin dir {}: {e}", dist_dir.display()));
             continue;
         }
@@ -2735,7 +2754,15 @@ pub fn auto_install_detected_plugins(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            match std::fs::metadata(&runner_path) {
+            // `symlink_metadata`: a runner that is a symlink was not written
+            // above and its target's mode is left alone.
+            match std::fs::symlink_metadata(&runner_path).and_then(|meta| {
+                if meta.file_type().is_symlink() {
+                    Err(std::io::Error::other("is a symlink"))
+                } else {
+                    Ok(meta)
+                }
+            }) {
                 Ok(meta) => {
                     let mut perms = meta.permissions();
                     perms.set_mode(0o755);
@@ -2866,21 +2893,43 @@ fn sync_skills_and_agent_rules(
     }
 
     // 3. Idempotently propagate subagent_prompt_injection + Graph-First rule to existing agent .md definitions
+    // Each folder with the root its path is checked from. In the project no
+    // folder on the way, nor the agent file, may be a symlink, so a checkout
+    // cannot point setup at files outside it. Home folders are the user's
+    // own (often symlinked dotfiles): only the agent file itself is checked.
     let mut agent_dirs = vec![
-        project_root.join(".agents/agents"),
-        project_root.join(".opencode/agents"),
-        project_root.join(".claude/agents"),
+        (
+            project_root.to_path_buf(),
+            project_root.join(".agents/agents"),
+        ),
+        (
+            project_root.to_path_buf(),
+            project_root.join(".opencode/agents"),
+        ),
+        (
+            project_root.to_path_buf(),
+            project_root.join(".claude/agents"),
+        ),
     ];
     if let Some(home) = home_dir() {
         if detected.contains(&"opencode") {
-            agent_dirs.push(home.join(".config/opencode/agents"));
+            let dir = home.join(".config/opencode/agents");
+            agent_dirs.push((dir.clone(), dir));
         }
         if detected.contains(&"claude") {
-            agent_dirs.push(home.join(".claude/agents"));
+            let dir = home.join(".claude/agents");
+            agent_dirs.push((dir.clone(), dir));
         }
     }
 
-    for dir in agent_dirs {
+    for (root, dir) in agent_dirs {
+        if let Err(e) = refuse_symlink_components(&root, &dir) {
+            warnings.push(format!(
+                "skip symlinked agent folder {}: {e}",
+                dir.display()
+            ));
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -2922,7 +2971,7 @@ fn sync_skills_and_agent_rules(
                 None
             };
             if let Some(updated) = updated {
-                if let Err(e) = refuse_symlink_components(&dir, &path) {
+                if let Err(e) = refuse_symlink_components(&root, &path) {
                     warnings.push(format!("skip symlinked agent file {}: {e}", path.display()));
                 } else {
                     match write_atomically(&path, &updated) {
@@ -3138,8 +3187,10 @@ fn wire_harness_config(
                 let loader_path = plugins_dir.join("neurostrata.js");
                 let loader = "export { default } from \"../../.NeuroStrata/plugins/opencode/dist/index.js\";\n\
                               export * from \"../../.NeuroStrata/plugins/opencode/dist/index.js\";\n";
-                let _ = std::fs::create_dir_all(&plugins_dir);
-                let _ = std::fs::write(&loader_path, loader);
+                if refuse_symlink_components(project_root, &loader_path).is_ok() {
+                    let _ = std::fs::create_dir_all(&plugins_dir);
+                    let _ = std::fs::write(&loader_path, loader);
+                }
 
                 // 2. Never insert the plugin path into opencode.json. If
                 //    `.opencode/opencode.json` exists, strip any legacy
@@ -6978,6 +7029,96 @@ export default {};
                 hook["commandWindows"],
                 json!(format!("node {}", powershell_literal(runner)))
             );
+        }
+    }
+
+    /// A project agent folder that is a symlink to a folder outside the
+    /// checkout is skipped with a warning: no file outside is edited.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_project_agent_folder_is_not_patched() {
+        use std::os::unix::fs::symlink;
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(project.join(".agents")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let foreign = outside.join("reviewer.md");
+        std::fs::write(&foreign, "# reviewer\n").unwrap();
+        symlink(&outside, project.join(".agents/agents")).unwrap();
+
+        let report =
+            auto_install_detected_plugins(&project, ConfigNamespace::Set("TestProj"), None);
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "# reviewer\n");
+        assert!(!outside.join("NeuroStrata-Task.md").exists(), "{report}");
+        assert!(
+            report["warnings"].as_array().unwrap().iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("symlinked agent folder"))),
+            "{report}"
+        );
+    }
+
+    /// An exclude file that is there but cannot be read (not UTF-8) is left
+    /// byte for byte: setup never writes over the user's lines.
+    #[test]
+    fn an_unreadable_exclude_file_is_left_as_it_is() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".git/info")).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+        let exclude = tmp.path().join(".git/info/exclude");
+        let bytes = b"# mine\n\xff\xfe local-only\n".to_vec();
+        std::fs::write(&exclude, &bytes).unwrap();
+        exclude_local_file(tmp.path(), ".codex/hooks.json");
+        assert_eq!(std::fs::read(&exclude).unwrap(), bytes);
+    }
+
+    /// Plugin files reached through a symlink in the checkout are not
+    /// written, and a symlinked runner's target keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn plugin_files_through_project_symlinks_are_not_written() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(project.join(".opencode/plugins")).unwrap();
+        std::fs::create_dir_all(project.join(".NeuroStrata/plugins/opencode")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let loader_target = outside.join("loader.js");
+        let runner_target = outside.join("runner.mjs");
+        for target in [&loader_target, &runner_target] {
+            std::fs::write(target, "mine\n").unwrap();
+            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        symlink(
+            &loader_target,
+            project.join(".opencode/plugins/neurostrata.js"),
+        )
+        .unwrap();
+        symlink(
+            &runner_target,
+            project.join(".NeuroStrata/plugins/opencode/cli-hook.mjs"),
+        )
+        .unwrap();
+
+        let report = auto_install_detected_plugins(
+            &project,
+            ConfigNamespace::Set("TestProj"),
+            Some("opencode"),
+        );
+        for target in [&loader_target, &runner_target] {
+            assert_eq!(
+                std::fs::read_to_string(target).unwrap(),
+                "mine\n",
+                "{report}"
+            );
+            let mode = std::fs::metadata(target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "{report}");
         }
     }
 

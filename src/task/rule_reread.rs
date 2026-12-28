@@ -74,7 +74,7 @@ impl RereadRules {
                 proj_rows,
             ));
         }
-        let Some(written) = existing.and_then(written_rules) else {
+        let Some(written) = existing.and_then(|file| written_rules(file, &self.namespace)) else {
             return RuleFields::AsTheFileHas;
         };
         // The one qualify test, without the duplicate drop: a kept line is
@@ -200,20 +200,48 @@ fn is_rendered_notice(line: &str, named: &[&str]) -> bool {
     if line == golden_rules_short_notice(n) {
         return true;
     }
-    (1..=n).any(|k| {
-        let more = if k < n { ", ..." } else { "" };
-        line == golden_rules_ids_notice(n, &format!("{}{more}", named[..k].join(", ")))
-    })
+    // The ids form, checked in one pass: the frame is rendered once around a
+    // marker, then the listed ids are matched against `named` in order.
+    const MARK: &str = "\u{0}";
+    let frame = golden_rules_ids_notice(n, MARK);
+    let Some((head, tail)) = frame.split_once(MARK) else {
+        return false;
+    };
+    let Some(listed) = line
+        .strip_prefix(head)
+        .and_then(|rest| rest.strip_suffix(tail))
+    else {
+        return false;
+    };
+    let (mut rest, truncated) = match listed.strip_suffix(", ...") {
+        Some(listed) => (listed, true),
+        None => (listed, false),
+    };
+    for (k, id) in named.iter().enumerate() {
+        let sep = if k == 0 { "" } else { ", " };
+        let Some(after) = rest.strip_prefix(sep).and_then(|r| r.strip_prefix(id)) else {
+            return false;
+        };
+        rest = after;
+        if rest.is_empty() {
+            // `k + 1` ids listed: all of them, or fewer with ", ...".
+            return truncated == (k + 1 < n);
+        }
+    }
+    false
 }
 
 /// The rules a session file says its `golden_rules` list holds. `None` when
 /// it does not say: the key or the list is missing or malformed; an entry has
-/// a blank namespace or id, names a rule twice, or claims a line that does
+/// a field other than `namespace`, `id` and `line`, a blank namespace or id,
+/// names a namespace other than `global` and
+/// `namespace` (no read would ever recheck it), names an id twice (in any namespaces), or claims
+/// a line that does
 /// not exist, another entry's line, or a line that is not its rule's; or the
 /// lines no entry claims are not exactly a closing notice, rendered for the
 /// count and ids of the rules left out, when a rule is left out, and none
 /// when no rule is.
-fn written_rules(file: &Map<String, Value>) -> Option<WrittenRules> {
+fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRules> {
     let lines: Vec<String> = file
         .get("golden_rules")?
         .as_array()?
@@ -225,6 +253,11 @@ fn written_rules(file: &Map<String, Value>) -> Option<WrittenRules> {
         .as_array()?
         .iter()
         .map(|entry| {
+            // Exactly `namespace`, `id` and `line`: an entry with any other
+            // field was not written by this build.
+            if entry.as_object()?.len() != 3 {
+                return None;
+            }
             let text = |key: &str| {
                 entry
                     .get(key)?
@@ -237,24 +270,26 @@ fn written_rules(file: &Map<String, Value>) -> Option<WrittenRules> {
                 v => Some(usize::try_from(v.as_u64()?).ok()?),
             };
             Some(WrittenSource {
-                namespace: text("namespace")?,
+                namespace: text("namespace").filter(|ns| ns == "global" || ns == namespace)?,
                 id: text("id")?,
                 line,
             })
         })
         .collect::<Option<_>>()?;
-    let mut ids: HashSet<(&str, &str)> = HashSet::new();
+    // The writer keeps one rule per id across namespaces, so an id named
+    // twice, in any namespaces, was not written by it.
+    let mut ids: HashSet<&str> = HashSet::new();
     let mut claimed = vec![false; lines.len()];
     for s in &sources {
-        if !ids.insert((&s.namespace, &s.id)) {
+        if !ids.insert(&s.id) {
             return None;
         }
         if let Some(line) = s.line {
-            let is_its_line = lines
-                .get(line)?
-                .split_once("] ")?
-                .1
-                .starts_with(&format!("{}: ", s.id));
+            // `golden_rule_line`'s shape: `[<memory type>] <id>: <text>`.
+            let (memory_type, rest) = lines.get(line)?.strip_prefix('[')?.split_once("] ")?;
+            let is_its_line = !memory_type.is_empty()
+                && !memory_type.contains(|c: char| c.is_whitespace() || c == '[' || c == ']')
+                && rest.starts_with(&format!("{}: ", s.id));
             if !is_its_line || std::mem::replace(&mut claimed[line], true) {
                 return None;
             }
@@ -282,8 +317,8 @@ fn written_rules(file: &Map<String, Value>) -> Option<WrittenRules> {
 
 /// Whether a session file says which rules its `golden_rules` list holds.
 #[cfg(test)]
-pub(super) fn says_which_rules(file: &Map<String, Value>) -> bool {
-    written_rules(file).is_some()
+pub(super) fn says_which_rules(file: &Map<String, Value>, namespace: &str) -> bool {
+    written_rules(file, namespace).is_some()
 }
 
 /// The [`GOLDEN_RULE_SOURCES_KEY`] value for `rules`, written as `lines`:
