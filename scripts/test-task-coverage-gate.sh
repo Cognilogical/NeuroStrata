@@ -247,6 +247,43 @@ if [ "$first_status" -eq 0 ] || ! grep -q 'TODO: work item in the first commit' 
     exit 1
 fi
 
+# Forced colours do not hide added lines from the scan.
+color_repo="$TMP/forced-color"
+new_repo "$color_repo"
+git -C "$color_repo" config color.ui always
+git -C "$color_repo" config color.diff always
+printf 'TODO: work item under forced colour\n' >> "$color_repo/old.md"
+git -C "$color_repo" commit -q -am 'coloured work item'
+set +e
+color_output=$(cd "$color_repo" && bash "$GATE" 2>&1)
+color_status=$?
+set -e
+if [ "$color_status" -eq 0 ] || ! grep -q 'TODO: work item under forced colour' <<< "$color_output"; then
+    printf 'FAIL: forced colour must not hide a work item\n%s\n' "$color_output" >&2
+    exit 1
+fi
+
+# A depth-one clone with no baseline is not a first commit: the gate says the
+# history is shallow instead of flagging inherited docs.
+deep_repo="$TMP/deep-source"
+mkdir -p "$deep_repo"
+git -C "$deep_repo" init -q
+git -C "$deep_repo" config user.email test@example.com
+git -C "$deep_repo" config user.name test
+printf 'TODO: inherited from long ago\n' > "$deep_repo/old-notes.md"
+git -C "$deep_repo" add old-notes.md
+git -C "$deep_repo" commit -q -m 'old'
+printf 'x\n' > "$deep_repo/other.txt"
+git -C "$deep_repo" add other.txt
+git -C "$deep_repo" commit -q -m 'unrelated'
+shallow_repo="$TMP/shallow-clone"
+git clone -q --depth 1 "file://$deep_repo" "$shallow_repo"
+git -C "$shallow_repo" remote remove origin
+if ! shallow_output=$(cd "$shallow_repo" && bash "$GATE" 2>&1) || ! grep -q 'history is shallow' <<< "$shallow_output"; then
+    printf 'FAIL: a shallow clone must be reported, not scanned against the empty tree\n%s\n' "$shallow_output" >&2
+    exit 1
+fi
+
 # The Lean gate opens on the shell classifier too. The pre-existing proof debt
 # sits below origin/main, so only src/formal_kernel_shell.rs is in the range:
 # without the classifier in the watch list the gate never looks and exits 0.

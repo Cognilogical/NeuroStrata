@@ -178,6 +178,7 @@ fn rename_source(root: &Path, range: &str, rel_path: &str) -> Option<String> {
     let out = std::process::Command::new("git")
         .args([
             "diff",
+            "--no-color",
             "-M",
             "-z",
             "--name-status",
@@ -213,64 +214,51 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
             .map(|out| out.status.success())
             .unwrap_or(false);
         let mut added = Vec::new();
-        let mut inspected = false;
         // Shared committed baseline (connector::committed_diff_range):
         // merge-base(origin/main, HEAD)..HEAD, else @{u}..HEAD, else no
         // committed range — deliberately no silent HEAD~1..HEAD degradation.
         let range = crate::workflow::connector::committed_diff_range(root);
-        let mut diff_paths = vec![rel_path.to_string()];
-        if let Some(source) = range
-            .as_deref()
-            .and_then(|range| rename_source(root, range, rel_path))
-            .or_else(|| rename_source(root, "HEAD", rel_path))
-        {
-            // Both endpoints are required for Git to recognize pure renames.
-            diff_paths.insert(0, source);
-        }
-        let mut diffs: Vec<Vec<String>> = Vec::new();
-        if let Some(range) = &range {
-            let mut args = vec![
-                "--literal-pathspecs".into(),
-                "diff".into(),
-                "-U0".into(),
-                "-M".into(),
-                range.clone(),
-                "--".into(),
-            ];
-            args.extend(diff_paths.clone());
-            diffs.push(args);
-        }
-        let mut args = vec![
-            "--literal-pathspecs".into(),
-            "diff".into(),
-            "-U0".into(),
-            "-M".into(),
-            "HEAD".into(),
-            "--".into(),
-        ];
-        args.extend(diff_paths);
-        diffs.push(args);
-        for args in diffs
-            .iter()
-            .map(|v| v.iter().map(|s| s.as_str()).collect::<Vec<_>>())
-        {
-            if let Ok(out) = std::process::Command::new("git")
+        // The committed range (when known), then HEAD against the working
+        // tree. Each comparison finds its own rename source: a name renamed
+        // away in the commits may be reused by an unrelated working file.
+        let comparisons: Vec<&str> = range.as_deref().into_iter().chain(["HEAD"]).collect();
+        let mut failed = false;
+        for spec in comparisons {
+            let mut args: Vec<String> = [
+                "--literal-pathspecs",
+                "diff",
+                "--no-color",
+                "-U0",
+                "-M",
+                spec,
+                "--",
+            ]
+            .map(String::from)
+            .to_vec();
+            if let Some(source) = rename_source(root, spec, rel_path) {
+                // Both endpoints are required for Git to recognize pure renames.
+                args.push(source);
+            }
+            args.push(rel_path.to_string());
+            match std::process::Command::new("git")
                 .args(&args)
                 .current_dir(root)
                 .output()
             {
-                if out.status.success() {
-                    inspected = true;
+                Ok(out) if out.status.success() => {
                     for line in String::from_utf8_lossy(&out.stdout).lines() {
                         if line.starts_with('+') && !line.starts_with("+++") {
                             added.push(line[1..].to_string());
                         }
                     }
                 }
+                _ => failed = true,
             }
         }
+        let inspected = !failed;
         // Successful Git inspection is authoritative, including deletion-only
-        // diffs. Only new/untracked files or failed Git inspection fall back.
+        // diffs. New/untracked files, or any comparison that failed, fall back
+        // to the whole file.
         if tracked && inspected {
             return added.join("\n");
         }
@@ -549,7 +537,7 @@ fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
     // A revision's copy of the file; `None` is the working tree.
     let text_at = |rev: Option<&str>| match rev {
         Some(rev) => std::process::Command::new("git")
-            .args(["show", &format!("{rev}:{rel_path}")])
+            .args(["show", "--no-color", &format!("{rev}:{rel_path}")])
             .current_dir(root)
             .output()
             .ok()
@@ -1723,6 +1711,62 @@ mod tests {
         assert!(
             added.is_empty(),
             "pure rename from a quoted name treated the source as added: {added:?}"
+        );
+    }
+
+    #[test]
+    fn forced_git_colors_do_not_hide_added_lines() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("api.rs"), "fn keep() {}\n").unwrap();
+        init_git_repo(root);
+        run_git(root, &["config", "color.ui", "always"]);
+        run_git(root, &["config", "color.diff", "always"]);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(
+            root.join("src").join("api.rs"),
+            "fn keep() {}\npub fn new_api() {}\n",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "new api"]);
+
+        let added = watched_added_lines(root, "src/api.rs");
+        assert!(
+            added.contains("pub fn new_api()"),
+            "added lines lost to color: {added:?}"
+        );
+    }
+
+    #[test]
+    fn a_reused_old_name_is_not_scanned_as_part_of_a_committed_rename() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src").join("old.rs"),
+            "pub trait LegacyTrait {}\n",
+        )
+        .unwrap();
+        init_git_repo(root);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run_git(root, &["mv", "src/old.rs", "src/server.rs"]);
+        run_git(root, &["commit", "-q", "-m", "pure rename"]);
+        std::fs::write(root.join("src").join("old.rs"), "pub trait Unrelated {}\n").unwrap();
+        run_git(root, &["add", "src/old.rs"]);
+
+        let added = watched_added_lines(root, "src/server.rs");
+        assert!(
+            !added.contains("Unrelated"),
+            "an unrelated file was scanned: {added:?}"
+        );
+        assert!(
+            !added.contains("LegacyTrait"),
+            "the pure rename was scanned: {added:?}"
         );
     }
 

@@ -17,7 +17,8 @@ command -v git >/dev/null 2>&1 || { echo "task-coverage-gate: no git — skippin
 # and is scanned (task neurostrata-c40q).
 # --literal-pathspecs: a file name such as `:notes.md` is a name, not
 # pathspec magic.
-git() { command git -c core.quotePath=false --literal-pathspecs "$@"; }
+# No colour: the scan reads raw `+` lines.
+git() { command git -c core.quotePath=false -c color.ui=never -c color.diff=never --literal-pathspecs "$@"; }
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 cd "$ROOT" || exit 0
@@ -42,6 +43,11 @@ if [ -z "$RANGE" ]; then
         RANGE="@{u}..HEAD"
     elif git rev-parse --verify --quiet 'HEAD~1' >/dev/null 2>&1; then
         RANGE="HEAD~1..HEAD"
+    elif [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
+        # A shallow boundary is not a first commit: the history needed to find
+        # the branch's own changes is missing, so say so and check nothing.
+        echo "task-coverage-gate: history is shallow and has no baseline — check skipped"
+        exit 0
     else
         # A first commit has no parent: judge it against the empty tree.
         RANGE="$(git hash-object -t tree /dev/null)..HEAD"
