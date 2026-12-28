@@ -2872,7 +2872,7 @@ fn sync_skills_and_agent_rules(
             .map(|existing| existing != content)
             .unwrap_or(true);
         if needs_write {
-            if let Err(e) = write_atomically(path, content) {
+            if let Err(e) = write_plugin_code(path, content) {
                 warnings.push(format!("write skill/agent file {}: {e}", path.display()));
                 return false;
             }
@@ -7336,8 +7336,9 @@ export default {};
         assert!(!project.join(".opencode/plugins/neurostrata.js").exists());
     }
 
-    /// Fresh plugin code files are readable by the harness's user, not owner
-    /// only: 0644 less the umask, as a plain file create gives.
+    /// Fresh plugin code, loader and skill files are readable by the
+    /// harness's user, not owner only: 0644 less the umask, as a plain file
+    /// create gives.
     #[cfg(unix)]
     #[test]
     fn fresh_plugin_code_files_are_not_owner_only() {
@@ -7361,6 +7362,7 @@ export default {};
             ".NeuroStrata/plugins/opencode/dist/index.js",
             ".NeuroStrata/plugins/core/dist/index.js",
             ".opencode/plugins/neurostrata.js",
+            ".agents/skills/neurostrata/SKILL.md",
         ] {
             let mode = std::fs::metadata(project.join(rel))
                 .unwrap_or_else(|e| panic!("{rel}: {e}: {report}"))
