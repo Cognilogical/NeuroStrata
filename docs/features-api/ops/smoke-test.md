@@ -142,6 +142,48 @@ does not serve. Each agent session's model takes at most 200 requests of up to
 4 MB each, 200 MB in all; past that a request is refused, not logged, and
 the session's checks fail with "capture limit reached".
 
+The logs folder also holds two files for the harness pages (below):
+
+- `run.json`: the versions, each harness's package and mode, the planned
+  sessions and whether each ran, the markers the run used, and whether the
+  run ended or was interrupted, plus hashes and lengths of the machine's
+  user and folder names for the pages' privacy check. It holds no check
+  verdicts.
+- `capture.jsonl`: one line per model request on every route (token counts
+  and unserved routes too), per call the model made, per call result, and
+  per driver event (a prompt, `/clear`, a compaction, a subagent spawn, an
+  end, a daemon restart). It has its own budget, 20,000 lines and 20 MB; past
+  that `run.json` says the capture is incomplete. It never changes a check.
+
+The cache-key fields (`prompt_cache_key`, `metadata.user_id` and
+`cache_control` ids) are hashed in the copies written to the logs, and only
+an allowlist of headers is kept. Other ids in a request body are not
+hashed, so keep the logs local.
+
+A run that passes deletes its logs unless `--keep` is given.
+
+## Harness pages
+
+`docs/features-api/harness-specs/` holds one page per harness and mode
+(`claude-code.md`, `codex.md`, `opencode.md`, `opencode-code.md`). Each page
+says, per session, what reached the model: where the harness puts its own
+instructions, the tools it offers, each piece of NeuroStrata text with where
+it landed and its size, and what changed between requests. To make them:
+
+```sh
+# 1. A full run with no --skip, keeping the logs; it prints the run folder.
+podman run ... node /scripts/smoke-test.mjs ... --logs /logs --keep
+# 2. The pages, from that folder as the host sees it (under smoke/logs).
+node scripts/harness-pages.mjs --run smoke/logs/neurostrata-smoke-XXXXXX \
+  --out docs/features-api/harness-specs
+```
+
+The page script needs no container, network or program. It refuses a run
+that was interrupted, used `--skip`, had a session fail to run, or lost
+capture lines; `--partial` makes pages anyway, marked "Partial run". It
+writes all pages in one step and refuses any page holding a path, a key or
+a name from the machine the run used.
+
 ## What a run costs
 
 With the model already in the volume, a full run took about six minutes on a
@@ -163,9 +205,6 @@ script:
 - `opencode after-compact` and `opencode-code after-compact`: after OpenCode
   compacts, the next request does not
   carry the handoff note. Claude Code and Codex do.
-- `claude file-memory` and `codex file-memory`: the plugin sends a known epoch
-  of 0 from a process that has seen none, and Claude Code and Codex start a new
-  process for every hook, so the fact is sent again on every touch.
 - `mid-rule`, in every agent: NeuroStrata does not yet send a corrected
   rule to sessions that are already running.
 - `worktree-compact` and `worktree-end`, in Claude Code and OpenCode: the

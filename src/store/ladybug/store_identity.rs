@@ -788,6 +788,14 @@ async fn raw_distance_queries_check_the_persisted_marker() {
         format!("{error:#}").contains("persisted embedding marker"),
         "the raw-distance refusal names the marker: {error:#}"
     );
+    let error = store
+        .task_row_still_eligible("probe", "m1")
+        .await
+        .expect_err("the task-row re-read under another model is refused");
+    assert!(
+        format!("{error:#}").contains("persisted embedding marker"),
+        "the re-read refusal names the marker: {error:#}"
+    );
 }
 
 #[tokio::test]

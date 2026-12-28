@@ -12,6 +12,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { parseArgs, isDeepStrictEqual } from 'node:util'
+import { Model } from './smoke-model.mjs'
+import { CaptureLog } from './smoke-capture.mjs'
+import { RunManifest, markerKind, scenarioKey } from './smoke-manifest.mjs'
 
 const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PATH
            [--model-cache DIR] [--skip NAME[,NAME]] [--keep] [--logs DIR]
@@ -48,12 +51,14 @@ const HANDOFF_CHECKS = [
 ]
 const MINUTE = 60_000
 const MAX_LOG = 20 * 1024 * 1024
-const MAX_REQUESTS = 200
-const MAX_REQUEST_BYTES = 4 * 1024 * 1024
-const MAX_CAPTURE_BYTES = 200 * 1024 * 1024
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const marker = (prefix) => prefix + randomBytes(6).toString('hex')
+const marker = (prefix) => {
+  const value = prefix + randomBytes(6).toString('hex')
+  const kind = markerKind(value)
+  if (kind) manifest.marker(kind, value)
+  return value
+}
 const need = (ok, why) => {
   if (!ok) throw new Error(why)
 }
@@ -188,6 +193,14 @@ const dir = (...parts) => {
   return p
 }
 const logs = dir('logs')
+// For scripts/harness-pages.mjs: what ran, and every request, call and event.
+const capture = new CaptureLog(logs)
+const manifest = new RunManifest(logs)
+const finish = (state) =>
+  manifest.end(state, {
+    captureIncomplete: capture.incomplete,
+    captureLines: capture.lines
+  })
 const models = options.cache ?? dir('models')
 
 function program(name, { source }) {
@@ -734,354 +747,6 @@ async function readTask(mcp, home, p) {
   }
 }
 
-// ------------------------------------------------------------ scripted model
-
-/** Answers one agent session from a fixed list of turns and keeps what the
- *  agent sent. A turn is {say}, {tool, args} or a function returning one. */
-class Model {
-  static async start(name, turns) {
-    const m = new Model()
-    Object.assign(m, {
-      name,
-      turns,
-      requests: [],
-      bytes: 0,
-      calls: 0,
-      memoryCalls: new Set(),
-      callOf: {},
-      compacting: false,
-      overLimit: false
-    })
-    m.server = http.createServer((req, res) =>
-      m.answer(req, res).catch((e) => {
-        m.failure ??= e
-        res.destroy()
-      })
-    )
-    await new Promise((ok) => m.server.listen(0, '127.0.0.1', ok))
-    m.url = `http://127.0.0.1:${m.server.address().port}`
-    return m
-  }
-  get work() {
-    return this.requests.filter((r) => r.kind === 'work')
-  }
-  /** Positions, in work request `at`, of the messages after the answer to
-   *  the call made in request `index` that carry `word` outside the model's
-   *  own calls: a fresh copy delivered with or after that answer. */
-  after(at, index, word) {
-    const id = this.callOf[index]
-    const list = this.work[at]?.body.messages ?? this.work[at]?.body.input ?? []
-    const has = (v) =>
-      v && typeof v === 'object'
-        ? (v.tool_use_id ?? v.call_id ?? v.tool_call_id) === id ||
-          Object.values(v).some(has)
-        : false
-    const from = list.findIndex(has)
-    if (from < 0) return []
-    return list
-      .map((m, i) => [i, i >= from ? this.countIn(m, word) : 0])
-      .filter(([, n]) => n > 0)
-      .map(([i]) => i)
-  }
-  /** The answer to the call the model made in work request `index`, as it
-   *  stands in a later request: { text, error }, or null when absent. */
-  replyTo(index) {
-    const id = this.callOf[index]
-    let found = null
-    const look = (v) => {
-      if (found || !v || typeof v !== 'object') return
-      if ((v.tool_use_id ?? v.call_id ?? v.tool_call_id) === id && !v.name) {
-        const text = JSON.stringify(v.content ?? v.output ?? '')
-        found = {
-          text,
-          error: v.is_error === true || /^"?\s*error\b/i.test(text)
-        }
-        return
-      }
-      Object.values(v).forEach(look)
-    }
-    for (const r of this.work.slice(index + 1))
-      look(r.body.messages ?? r.body.input)
-    return found
-  }
-  stop() {
-    this.server.closeAllConnections()
-    this.server.close()
-  }
-  async answer(req, res) {
-    const chunks = []
-    let size = 0
-    for await (const c of req) {
-      size += c.length
-      if (size <= MAX_REQUEST_BYTES) chunks.push(c)
-    }
-    const route = req.url.split('?')[0]
-    const json = (code, value) => {
-      res.writeHead(code, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(value))
-    }
-    if (route.endsWith('/count_tokens')) return json(200, { input_tokens: 100 })
-    const format = [
-      ['/messages', anthropicReply],
-      ['/responses', responsesReply],
-      ['/chat/completions', chatReply]
-    ].find(([end]) => route.endsWith(end))?.[1]
-    if (req.method !== 'POST' || !format)
-      return json(404, { error: { message: 'not served here' } })
-    this.bytes += size
-    if (
-      size > MAX_REQUEST_BYTES ||
-      this.bytes > MAX_CAPTURE_BYTES ||
-      this.requests.length >= MAX_REQUESTS
-    ) {
-      this.overLimit = true
-      return json(400, { error: { message: 'capture limit reached' } })
-    }
-    const body = JSON.parse(Buffer.concat(chunks).toString())
-    const kind = this.compacting
-      ? 'summary'
-      : (body.tools ?? []).length > 0
-        ? 'work'
-        : 'other'
-    this.requests.push({ kind, body })
-    fs.appendFileSync(
-      path.join(logs, `${this.name}-requests.jsonl`),
-      JSON.stringify({ kind, body }) + '\n'
-    )
-    let turn = { say: 'ok' }
-    if (kind === 'summary') {
-      turn = { say: '<summary>Some files were read.</summary>' }
-      if (this.compactsItself) this.compacting = false
-    } else if (kind === 'work') {
-      turn = this.turns.shift() ?? { say: 'Done.' }
-      if (typeof turn === 'function') turn = await turn(this.work.length - 1)
-    }
-    if (turn.fillsContext) this.compacting = this.compactsItself = true
-    const id = `smoke${++this.calls}`
-    if (turn.memoryCall || /neurostrata_/.test(turn.tool ?? ''))
-      this.memoryCalls.add(`call_${id}`)
-    if (kind === 'work' && turn.tool)
-      this.callOf[this.work.length - 1] = `call_${id}`
-    const reply = format(id, body, turn)
-    if (!body.stream) return json(200, reply.whole)
-    res.writeHead(200, { 'content-type': 'text/event-stream' })
-    for (const [event, data] of reply.events)
-      res.write(
-        `${event ? `event: ${event}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`
-      )
-    res.end()
-  }
-  /** How often `word` stands in work request `index`, outside the model's own
-   *  calls and the replies of the NeuroStrata tools it called: that leaves
-   *  what a hook or plugin added. */
-  added(index, word) {
-    const body = this.work[index]?.body
-    return body
-      ? this.countIn(body.messages ?? body.input, word) +
-          this.countIn(body.system ?? body.instructions, word)
-      : 0
-  }
-  /** Counts of `word` (see `added`) in every request of any kind that came
-   *  after work request `from` and before work request `to`, such as the
-   *  compaction request. */
-  addedBetween(from, to, word) {
-    const at = (i) => this.requests.indexOf(this.work[i])
-    const end = to < this.work.length ? at(to) : this.requests.length
-    return this.requests
-      .slice(at(from) + 1, end)
-      .map(
-        (r) =>
-          this.countIn(r.body.messages ?? r.body.input, word) +
-          this.countIn(r.body.system ?? r.body.instructions, word)
-      )
-  }
-  /** Whether one string added to work request `index` (see `added`) holds
-   *  every one of `words`: a note delivered whole, not cut. */
-  addedTogether(index, ...words) {
-    const body = this.work[index]?.body
-    let found = false
-    const walk = (v) => {
-      if (found) return
-      if (typeof v === 'string') {
-        found = words.every((w) => v.includes(w))
-        return
-      }
-      if (!v || typeof v !== 'object') return
-      if (/^(tool_use|function_call|custom_tool_call)$/.test(v.type)) return
-      if (this.memoryCalls.has(v.tool_use_id ?? v.call_id ?? v.tool_call_id))
-        return
-      for (const [key, x] of Object.entries(v))
-        if (key !== 'tool_calls') walk(x)
-    }
-    if (body)
-      for (const v of [
-        body.messages ?? body.input,
-        body.system ?? body.instructions
-      ])
-        walk(v)
-    return found
-  }
-  /** How often `word` stands in `v`, leaving out the model's own calls and
-   *  the replies of the NeuroStrata tools it called. */
-  countIn(v, word) {
-    if (typeof v === 'string') return v.split(word).length - 1
-    if (!v || typeof v !== 'object') return 0
-    if (/^(tool_use|function_call|custom_tool_call)$/.test(v.type)) return 0
-    const answers = v.tool_use_id ?? v.call_id ?? v.tool_call_id
-    if (this.memoryCalls.has(answers)) return 0
-    return Object.entries(v).reduce(
-      (n, [key, x]) => n + (key === 'tool_calls' ? 0 : this.countIn(x, word)),
-      0
-    )
-  }
-}
-
-/** `fillsContext` also expects the agent to compact before its next model
- *  call; `reportsFull` only reports the size, for an agent that compacts
- *  between prompts. */
-const tokensFor = (turn) =>
-  turn.fillsContext || turn.reportsFull ? 60_000 : 100
-
-function anthropicReply(id, body, turn) {
-  const usage = { input_tokens: tokensFor(turn), output_tokens: 10 }
-  const block = turn.tool
-    ? { type: 'tool_use', id: `call_${id}`, name: turn.tool, input: turn.args }
-    : { type: 'text', text: turn.say }
-  const stop_reason = turn.tool ? 'tool_use' : 'end_turn'
-  const message = {
-    id: `msg_${id}`,
-    type: 'message',
-    role: 'assistant',
-    model: body.model,
-    content: [],
-    stop_reason: null,
-    stop_sequence: null,
-    usage
-  }
-  const events = [
-    { type: 'message_start', message },
-    {
-      type: 'content_block_start',
-      index: 0,
-      content_block: turn.tool
-        ? { ...block, input: {} }
-        : { ...block, text: '' }
-    },
-    {
-      type: 'content_block_delta',
-      index: 0,
-      delta: turn.tool
-        ? { type: 'input_json_delta', partial_json: JSON.stringify(turn.args) }
-        : { type: 'text_delta', text: turn.say }
-    },
-    { type: 'content_block_stop', index: 0 },
-    {
-      type: 'message_delta',
-      delta: { stop_reason, stop_sequence: null },
-      usage
-    },
-    { type: 'message_stop' }
-  ]
-  return {
-    whole: { ...message, content: [block], stop_reason },
-    events: events.map((e) => [e.type, e])
-  }
-}
-
-function responsesReply(id, body, turn) {
-  const call = { call_id: `call_${id}`, name: turn.tool, status: 'completed' }
-  const item = turn.patch
-    ? { ...call, type: 'custom_tool_call', id: `ctc_${id}`, input: turn.patch }
-    : turn.tool
-      ? {
-          ...call,
-          type: 'function_call',
-          id: `fc_${id}`,
-          ...(turn.server ? { namespace: turn.server } : {}),
-          arguments: JSON.stringify(turn.args)
-        }
-      : {
-          type: 'message',
-          id: `msg_${id}`,
-          role: 'assistant',
-          status: 'completed',
-          content: [{ type: 'output_text', text: turn.say, annotations: [] }]
-        }
-  const input_tokens = tokensFor(turn)
-  const response = {
-    id: `resp_${id}`,
-    object: 'response',
-    created_at: 1,
-    model: body.model,
-    status: 'completed',
-    output: [item],
-    usage: {
-      input_tokens,
-      input_tokens_details: { cached_tokens: 0 },
-      output_tokens: 10,
-      output_tokens_details: { reasoning_tokens: 0 },
-      total_tokens: input_tokens + 10
-    }
-  }
-  const events = [
-    {
-      type: 'response.created',
-      response: { ...response, status: 'in_progress', output: [], usage: null }
-    },
-    { type: 'response.output_item.added', output_index: 0, item },
-    { type: 'response.output_item.done', output_index: 0, item },
-    { type: 'response.completed', response }
-  ]
-  return { whole: response, events: events.map((e) => [e.type, e]) }
-}
-
-function chatReply(id, body, turn) {
-  const message = turn.tool
-    ? {
-        role: 'assistant',
-        content: null,
-        tool_calls: [
-          {
-            index: 0,
-            id: `call_${id}`,
-            type: 'function',
-            function: { name: turn.tool, arguments: JSON.stringify(turn.args) }
-          }
-        ]
-      }
-    : { role: 'assistant', content: turn.say }
-  const finish_reason = turn.tool ? 'tool_calls' : 'stop'
-  const base = { id: `chat_${id}`, created: 1, model: body.model }
-  const prompt_tokens = tokensFor(turn)
-  const usage = {
-    prompt_tokens,
-    completion_tokens: 10,
-    total_tokens: prompt_tokens + 10
-  }
-  const chunk = (choice, more) => [
-    '',
-    {
-      ...base,
-      object: 'chat.completion.chunk',
-      choices: [{ index: 0, ...choice }],
-      ...more
-    }
-  ]
-  return {
-    whole: {
-      ...base,
-      object: 'chat.completion',
-      choices: [{ index: 0, message, finish_reason }],
-      usage
-    },
-    events: [
-      chunk({ delta: message, finish_reason: null }),
-      chunk({ delta: {}, finish_reason }, { usage }),
-      ['', '[DONE]']
-    ]
-  }
-}
-
 // ------------------------------------------------------------ agent programs
 //
 // `setup` writes only what a user adds by hand: the model's address, the MCP
@@ -1110,6 +775,7 @@ const claude = {
     args
   }),
   spawn: (p) => ({
+    spawns: true,
     tool: 'Agent',
     args: {
       description: 'Look',
@@ -1185,21 +851,25 @@ const claude = {
     const say = async (content) => {
       const before = answered
       const message = { role: 'user', content }
+      model.note(content === '/compact' ? 'compaction' : 'prompt', 'requested')
       c.stdin.write(JSON.stringify({ type: 'user', message }) + '\n')
       const ok = await poll(() => answered > before || ended, MINUTE)
       need(ok && !ended, `no answer to "${content}": ${lastLines(c.tail, 1)}`)
     }
+    if ((session.then ?? []).includes('/clear')) model.session = 'before-clear'
     await say('Please start.')
     for (const said of session.then ?? []) {
       if (said === '/clear') {
         // A /clear asks the model nothing, and its answer is no result.
         const message = { role: 'user', content: said }
+        model.note('/clear', 'requested')
         c.stdin.write(JSON.stringify({ type: 'user', message }) + '\n')
         const ids = session.ids.length
         need(
           await poll(() => session.ids.length > ids || ended, MINUTE),
           `no new session after /clear: ${lastLines(c.tail, 1)}`
         )
+        model.session = 'after-clear'
       } else await say(said)
     }
     if (whole) {
@@ -1251,6 +921,7 @@ const codex = {
   // subagent runs beside its parent, which `codex exec` refuses to wait for
   // with wait_agent, so the parent sleeps meanwhile.
   spawn: (p) => ({
+    spawns: true,
     tool: 'spawn_agent',
     server: 'collaboration',
     args: {
@@ -1259,7 +930,11 @@ const codex = {
       fork_turns: 'none'
     }
   }),
-  waitChild: { tool: 'exec_command', args: { cmd: 'sleep 15' } },
+  waitChild: {
+    tool: 'exec_command',
+    args: { cmd: 'sleep 15' },
+    driverWait: true
+  },
   encryptsTasks: true,
   edit: (p, file, from, to) => ({
     tool: 'apply_patch',
@@ -1292,6 +967,7 @@ trust_level = "trusted"
     )
   },
   async drive(p, model, session) {
+    model.note('prompt', 'requested')
     const c = child(
       path.join(bins('codex'), 'codex'),
       ['exec', '--json', '--dangerously-bypass-hook-trust', 'Please start.'],
@@ -1323,6 +999,7 @@ const opencode = {
   },
   memory: (tool, args) => ({ tool: `neurostrata_neurostrata_${tool}`, args }),
   spawn: (p) => ({
+    spawns: true,
     tool: 'subagent',
     args: {
       agent: 'general',
@@ -1419,6 +1096,7 @@ const opencode = {
         return id
       }
       const prompt = async (id, text) => {
+        model.note('prompt', 'requested')
         await api('POST', `/session/${id}/prompt`, { text })
         await api('POST', `/experimental/session/${id}/wait`)
       }
@@ -1429,9 +1107,11 @@ const opencode = {
       if (!session.plan) await prompt(session.id, 'Please start.')
       if (whole && !session.plan) {
         model.compacting = true
+        model.note('compaction', 'requested')
         await api('POST', `${at}/compact`, {})
         await wait()
         model.compacting = false
+        model.note('prompt', 'requested')
         await api('POST', `${at}/prompt`, { text: 'Please go on.' })
         await wait()
         // A plain exit reports no end; deleting the session does.
@@ -1512,17 +1192,48 @@ async function runSession(
 ) {
   // `late`: a session of the checks after `upgrade`, which run on purpose.
   need(!movedOn || more.late, 'the run moved on')
-  const model = await Model.start(`${a.name}${label}`, turns)
+  const key = scenarioKey((a.sameInstallAs ?? a).name, !!a.sameInstallAs, label)
+  const model = await Model.start(`${a.name}${label}`, turns, {
+    logDir: logs,
+    capture
+  })
+  model.scenario = key
+  // OpenCode compacts inside one session: a shorter history shows it.
+  // Not in a subagent session: a child's shorter history is no compaction.
+  model.infersCompaction =
+    (a.sameInstallAs ?? a).name === 'opencode' && label !== '-child'
   more.onModel?.(model)
   const session = { model, at: {}, id: undefined, ids: [], trouble: null }
   Object.assign(session, more)
-  session.sawEnd = async () => (await readTask(client, HOME, p)).ended
+  let endSeen = false
+  session.sawEnd = async () => {
+    const ended = (await readTask(client, HOME, p)).ended
+    if (ended && !endSeen) {
+      endSeen = true
+      model.note('end', 'observed')
+    }
+    return ended
+  }
+  let ranOk = true
   try {
     a.setup(p, model.url)
     await within(a.drive(p, model, session, whole), 5 * MINUTE, 'it hung')
   } catch (e) {
     session.trouble = `${a.title}: ${e.message}`
+    ranOk = false
   }
+  // A session that reached the model ran, whatever its checks find later.
+  // A session whose driver threw after reaching the model ran only in part.
+  manifest.ran(
+    key,
+    // No request reached the model: the session did not run, however its
+    // driver ended.
+    model.requests.length === 0
+      ? 'failed to run'
+      : ranOk
+        ? 'ran'
+        : 'ran with trouble'
+  )
   if (model.failure)
     session.trouble = `${model.failure.message}${session.trouble ? ` (${session.trouble})` : ''}`
   // A program that hung past its limit is still running: stop its whole
@@ -1936,6 +1647,7 @@ async function liveSession(a) {
   await daemon.shutdown()
   const s = { at: {} }
   const list = () => a.memory('task_list', { namespace: p.ns })
+  let live
   const turns = [
     (index) => {
       s.at.first = index
@@ -1960,12 +1672,18 @@ async function liveSession(a) {
       client = await Mcp.open(HOME, NEW, MINUTE)
       await client.call('neurostrata_list_namespaces', {}, ownProject.ns)
       await daemon.adopt(HOME, NEW)
+      live?.note('daemon-restart', 'observed')
       return list()
     },
     { say: 'Done.' }
   ]
   try {
-    return Object.assign(await runSession(a, p, turns, false, '-live'), s)
+    return Object.assign(
+      await runSession(a, p, turns, false, '-live', {
+        onModel: (m) => (live = m)
+      }),
+      s
+    )
   } finally {
     // Whoever started the daemon now, the next check talks to it.
     client = await Mcp.open(HOME, NEW, MINUTE)
@@ -2129,18 +1847,25 @@ async function twoSessions(a) {
       return { say: 'Done.' }
     }
   ]
+  let model
   const plan = async ({ api, newSession, prompt }) => {
     const first = await newSession()
     s.firstId = first
+    model.session = 'A'
     await prompt(first, 'Please start.')
     const second = await newSession()
+    model.session = 'B'
     await prompt(second, 'Hello.')
+    model.session = 'A'
     await prompt(first, 'Please go on.')
     await api('DELETE', `/session/${second}`)
     await api('DELETE', `/session/${first}`)
   }
   return Object.assign(
-    await runSession(a, p, turns, false, '-two', { plan }),
+    await runSession(a, p, turns, false, '-two', {
+      plan,
+      onModel: (m) => (model = m)
+    }),
     s
   )
 }
@@ -2868,6 +2593,7 @@ process.on('uncaughtException', async (e) => {
   failing = true
   try {
     console.log(`the script failed: ${e.stack}`)
+    finish('interrupted')
     await stopAll().catch(() => {})
     console.log(`logs are in ${saveLogs()}`)
   } finally {
@@ -2880,11 +2606,13 @@ for (const signal of ['SIGINT', 'SIGTERM'])
   process.on(signal, async () => {
     if (stopping) return
     stopping = true
+    finish('interrupted')
     await stopAll()
     console.log(`stopped by ${signal}; logs are in ${saveLogs()}`)
     process.exit(1)
   })
 process.on('exit', () => {
+  if (manifest.data?.state === 'running') finish('interrupted')
   for (const p of children) killGroup(p, 'SIGKILL')
   for (const pid of ownProcesses())
     try {
@@ -2953,6 +2681,59 @@ console.log(`testing  ${newVersion.text}  sha256 ${options.binary.digest}`)
 console.log(`older    ${oldVersion.text}  sha256 ${options.old.digest}`)
 if (agents.length)
   console.log(`agents   ${agents.map((a) => a.pkg).join('  ')}`)
+
+// The scenarios the main flow below runs, for the manifest: each is one
+// runSession label per harness and mode.
+const HANDOFF_SCENARIOS = ['clear', 'worktree', 'child', 'gate', 'two', 'auto']
+const planned = [
+  ['first', [claude, codex, opencode, opencodeCode]],
+  ['next', [claude, codex, opencode, opencodeCode]],
+  ['live', [claude, codex, opencode, opencodeCode]],
+  ['clear', [claude]],
+  ['worktree', [claude, opencode]],
+  ['child', [claude, codex, opencode]],
+  ['gate', [codex, opencode]],
+  ['two', [opencode]],
+  ['auto', [opencode]],
+  ['upgraded', [claude]]
+].flatMap(([scenario, list]) =>
+  list
+    .filter(
+      (a) =>
+        agents.includes(a) &&
+        !(
+          options.skip.has('handoff') &&
+          (HANDOFF_SCENARIOS.includes(scenario) || scenario === 'upgraded')
+        ) &&
+        !(options.skip.has('upgrade') && scenario === 'upgraded')
+    )
+    .map((a) => {
+      const harness = (a.sameInstallAs ?? a).name
+      const key = scenarioKey(harness, !!a.sameInstallAs, `-${scenario}`)
+      const mode = a.sameInstallAs ? 'code' : 'plain'
+      return { key, harness, mode, scenario }
+    })
+)
+const userName = () => {
+  try {
+    return os.userInfo().username
+  } catch {
+    return undefined
+  }
+}
+manifest.start({
+  newVersion,
+  oldVersion,
+  harnesses: agents.map((a) => ({
+    name: (a.sameInstallAs ?? a).name,
+    package: a.pkg.slice(0, a.pkg.lastIndexOf('@')),
+    version: a.pkg.slice(a.pkg.lastIndexOf('@') + 1),
+    mode: a.sameInstallAs ? 'code' : 'plain'
+  })),
+  planned,
+  privateNames: [userName(), path.basename(os.homedir()), path.basename(root)],
+  options: { skip: [...options.skip].sort() }
+})
 
 const installing = install(agents)
 
@@ -3100,6 +2881,10 @@ await check(
 
 await Promise.race([installing, sleep(1000)])
 await stopAll()
+// A planned session that never started (a check it needs failed) is skipped.
+for (const { key } of planned)
+  if (!manifest.data.outcomes[key]) manifest.ran(key, 'skipped')
+finish('complete')
 const count = (r) => [...results.values()].filter((x) => x === r).length
 console.log(
   `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped in ${Math.round((Date.now() - began) / 1000)}s`

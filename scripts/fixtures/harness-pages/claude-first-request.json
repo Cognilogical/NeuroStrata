@@ -1,0 +1,156 @@
+{
+  "model": "claude-sonnet-4-5",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "[NeuroStrata Active Context] Namespace: smoke-claude | Active Task: - [-] | Epoch: 0 | Turn: 0\n[NeuroStrata Working Set]\n[NeuroStrata End Active Context]"
+        },
+        {
+          "type": "text",
+          "text": "text of 841 bytes"
+        },
+        {
+          "type": "text",
+          "text": "text of 168 bytes"
+        },
+        {
+          "type": "text",
+          "text": "text of 3609 bytes"
+        },
+        {
+          "type": "text",
+          "text": "text of 2081 bytes"
+        },
+        {
+          "type": "text",
+          "text": "text of 6797 bytes"
+        },
+        {
+          "type": "text",
+          "text": "text of 86 bytes"
+        },
+        {
+          "type": "text",
+          "text": "text of 596 bytes"
+        },
+        {
+          "type": "text",
+          "text": "text of 64 bytes"
+        },
+        {
+          "type": "text",
+          "text": "text of 585 bytes"
+        },
+        {
+          "type": "text",
+          "text": "text of 13 bytes"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "text of 11 bytes",
+          "name": "Read",
+          "input": {
+            "file_path": "text of 58 bytes"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "tool_use_id": "text of 11 bytes",
+          "type": "tool_result",
+          "content": "[NeuroStrata Active Context] Namespace: smoke-claude | Active Task: - [-] | Epoch: 0 | Turn: 0\n[NeuroStrata Working Set]\n[Root] file:path#1 | src/plain.rs | expand:neurostrata_memories_for_file\n[NeuroStrata End Active Context]",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "system": [
+    {
+      "type": "text",
+      "text": "text of 74 bytes"
+    },
+    {
+      "type": "text",
+      "text": "text of 62 bytes",
+      "cache_control": {
+        "type": "ephemeral"
+      }
+    },
+    {
+      "type": "text",
+      "text": "text of 28378 bytes",
+      "cache_control": {
+        "type": "ephemeral"
+      }
+    }
+  ],
+  "tools": [
+    {
+      "name": "Agent"
+    },
+    {
+      "name": "Bash"
+    },
+    {
+      "name": "Edit"
+    },
+    {
+      "name": "ListAgents"
+    },
+    {
+      "name": "Read"
+    },
+    {
+      "name": "ReportFindings"
+    },
+    {
+      "name": "ScheduleWakeup"
+    },
+    {
+      "name": "Skill"
+    },
+    {
+      "name": "ToolSearch"
+    },
+    {
+      "name": "Workflow"
+    },
+    {
+      "name": "DeferredToolPlaceholder"
+    },
+    {
+      "name": "Write"
+    }
+  ],
+  "metadata": {
+    "user_id": "text of 12 bytes"
+  },
+  "max_tokens": 32000,
+  "thinking": {
+    "budget_tokens": 31999,
+    "type": "enabled",
+    "display": "text of 7 bytes"
+  },
+  "context_management": {
+    "edits": [
+      {
+        "type": "clear_thinking_20251015",
+        "keep": "text of 3 bytes"
+      }
+    ]
+  },
+  "stream": true
+}
