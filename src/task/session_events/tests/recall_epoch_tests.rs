@@ -184,6 +184,7 @@ async fn session_report_partial_compact_clears_and_a_retry_clears_again() {
         fail_writes: AtomicBool::new(true),
         fail_list: AtomicBool::new(false),
         fail_write_id: std::sync::Mutex::new(None),
+        fail_list_global: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn VectorStore> = flaky.clone();
     let ledger = crate::context::delivered::DeliveredLedger::default();

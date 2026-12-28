@@ -6821,6 +6821,7 @@ mod tests {
             fail_writes: std::sync::atomic::AtomicBool::new(true),
             fail_list: std::sync::atomic::AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
+            fail_list_global: std::sync::atomic::AtomicBool::new(false),
         });
         rig.state = state_with_store(&rig.root, vec![], flaky.clone()).await;
         rig.deliver();

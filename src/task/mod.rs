@@ -3443,7 +3443,19 @@ fn session_attestation_key_from_disk(created: &str, on_disk: Option<String>) -> 
 /// The key a VERIFY uses. Read-only and fail-closed: a missing, empty, or
 /// unreadable `operator.token` yields `None` and never creates a replacement.
 fn session_attestation_key_verify() -> Option<[u8; 32]> {
+    #[cfg(test)]
+    if VERIFY_KEY_UNREADABLE.with(std::cell::Cell::get) {
+        return None;
+    }
     session_attestation_subkey(&crate::daemon::read_operator_token()?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the verify key unreadable on this thread, as an unreadable
+    /// `operator.token` would.
+    pub(super) static VERIFY_KEY_UNREADABLE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// How long a daemon-minted attestation stays usable. It bounds replay of
@@ -3592,6 +3604,41 @@ pub(super) fn verify_session_attestation_at(
     constant_time_eq(expected.as_bytes(), presented.trim().as_bytes())
 }
 
+/// Whether `presented` is a MAC this daemon minted for the namespace, session
+/// and root, at any age. Authentic is not
+/// fresh: only [`verify_session_attestation`] authorizes a report. A refresh
+/// uses this to renew the daemon's own taskless proof past its TTL while the
+/// session holds a claim, as it renews an entry that names a held task.
+/// `None` when the verify key cannot be read, or when the MAC is the daemon's
+/// but stamped more than a minute ahead of the clock (the clock went back):
+/// no evidence either way. The key is read once, so a failed read is never
+/// mistaken for a forged MAC.
+pub(super) fn session_attestation_authentic(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    presented: &str,
+) -> Option<bool> {
+    let key = session_attestation_key_verify()?;
+    let Some((issued_at, _)) = presented.trim().split_once('.') else {
+        return Some(false);
+    };
+    let Ok(issued_at) = issued_at.parse::<i64>() else {
+        return Some(false);
+    };
+    let expected = session_attestation_tag(&key, namespace, session, canonical_root, issued_at);
+    if !constant_time_eq(expected.as_bytes(), presented.trim().as_bytes()) {
+        return Some(false);
+    }
+    // A MAC this daemon minted with a stamp ahead of the clock means the
+    // clock went back: no evidence either way until it catches up, so the
+    // entry is kept as it is rather than dropped for good.
+    if issued_at > chrono::Utc::now().timestamp().saturating_add(60) {
+        return None;
+    }
+    Some(true)
+}
+
 pub(super) fn verify_session_attestation(
     namespace: &str,
     session: &str,
@@ -3654,6 +3701,7 @@ fn persist_session_file_classified(
     stale_observed_at: Option<i64>,
     homes: &[std::path::PathBuf],
 ) {
+    let proof = scan.proof.as_ref();
     if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
         tracing::warn!(
             operation = "persist_active_session",
@@ -3686,7 +3734,40 @@ fn persist_session_file_classified(
             return;
         }
     };
-    let mut active: Map<String, Value> = read_session_object(&session_path).unwrap_or_default();
+    // A proof is extra: it never replaces a session file it cannot read,
+    // which may hold state a person or a plugin can still recover. The one
+    // validated read is the state it writes from; only a missing file starts
+    // empty.
+    let mut active: Map<String, Value> = if proof.is_some() {
+        let parsed = match std::fs::read_to_string(&session_path) {
+            Ok(text) => serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .filter(|o| {
+                    o.get(SESSION_CLAIMS_KEY)
+                        .is_none_or(|m| m.is_object() || m.is_null())
+                })
+                // Checked again under the lock: another namespace's file may
+                // have landed since the folder check.
+                .filter(|o| {
+                    o.get("namespace")
+                        .is_none_or(|n| n.as_str() == Some(namespace))
+                }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Map::new()),
+            Err(_) => None,
+        };
+        let Some(parsed) = parsed else {
+            tracing::warn!(
+                operation = "persist_active_session",
+                path = %session_path.display(),
+                "the session file is unreadable or malformed; leaving it as it is and writing no session proof"
+            );
+            return;
+        };
+        parsed
+    } else {
+        read_session_object(&session_path).unwrap_or_default()
+    };
 
     active.insert("namespace".to_string(), json!(namespace));
     let mut claims = take_session_claims(&mut active);
@@ -3707,7 +3788,17 @@ fn persist_session_file_classified(
         // shelters a genuinely stale one. An entry without a readable stamp
         // cannot be proven older than the scan, so it is sheltered too:
         // dropping it could erase a claim that just landed.
-        if let Some(observed) = stale_observed_at {
+        // An entry that names no task is sheltered only when the daemon
+        // signed it (a proof written during the scan): an unsigned one, with
+        // any stamp, was not written by the daemon and is dropped.
+        let unsigned_taskless = session_entry_task_ids(&entry).is_empty()
+            && entry_signed(
+                namespace,
+                session,
+                &session_attestation_canonical_root(project_root),
+                &entry,
+            ) == Some(false);
+        if let Some(observed) = stale_observed_at.filter(|_| !unsigned_taskless) {
             match session_updated_at(entry.get("updated_at")) {
                 Some(ts) if ts < observed => {}
                 _ => {
@@ -3733,6 +3824,30 @@ fn persist_session_file_classified(
                     .unwrap_or_default()
             });
         task_ids.retain(|id| id != stale_task.as_str());
+        // A proof signed into the entry since the scan is kept as it stands:
+        // its attestation too, like a sheltered entry's.
+        let became = scan.proof_at_scan.get(session).is_some_and(|at_read| {
+            became_proof(
+                namespace,
+                session,
+                &session_attestation_canonical_root(project_root),
+                &entry,
+                at_read.as_deref(),
+            )
+        });
+        if became {
+            sheltered.insert(session.clone());
+        }
+        if task_ids.is_empty() && (became || scan.verified_live.contains(session.as_str())) {
+            // A signed entry of a session that still holds a claim in
+            // another worktree: its task goes, the proof stays.
+            let mut next = entry.as_object().cloned().unwrap_or_default();
+            for key in ["task_id", "task_ids", "status", "task_updated_at"] {
+                next.remove(key);
+            }
+            claims.insert(session.clone(), Value::Object(next));
+            continue;
+        }
         if task_ids.is_empty() {
             claims.remove(session);
             continue;
@@ -3797,6 +3912,17 @@ fn persist_session_file_classified(
                     });
                 task_ids.retain(|id| id != tid);
                 if task_ids.is_empty() {
+                    // A proof the daemon wrote stays without the task: whether
+                    // its session still holds a claim elsewhere is the scan's
+                    // call, and the signing below keeps, renews or strips its
+                    // attestation by it.
+                    if entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) == Some(true) {
+                        let mut next = entry.as_object().cloned().unwrap_or_default();
+                        for key in ["task_id", "task_ids", "status", "task_updated_at"] {
+                            next.remove(key);
+                        }
+                        claims.insert(session, Value::Object(next));
+                    }
                     continue;
                 }
                 let mut next = entry.as_object().cloned().unwrap_or_default();
@@ -3875,6 +4001,26 @@ fn persist_session_file_classified(
             next.insert("task_ids".to_string(), json!(task_ids));
             claims.insert(holder.to_string(), Value::Object(next));
         }
+    }
+    // The proof entry adds no task: an entry the session already has keeps
+    // its tasks, and a new one names none, so the folder shows only its own
+    // work. Its stamp shelters it from a cleanup that scanned before it.
+    if let Some(session) = proof.map(|p| p.session.as_str()) {
+        let mut entry = claims
+            .get(session)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        // An entry that names tasks keeps its stamp: the cleanup reads a
+        // newer one as a reclaim of those tasks and would skip a finished one.
+        if session_entry_task_ids(&Value::Object(entry.clone())).is_empty() {
+            entry.insert(
+                "updated_at".to_string(),
+                json!(chrono::Utc::now().timestamp_millis()),
+            );
+        }
+        entry.insert(SESSION_PROOF_KEY.to_string(), json!(true));
+        claims.insert(session.to_string(), Value::Object(entry));
     }
     put_session_claims(&mut active, claims);
 
@@ -3975,7 +4121,9 @@ fn persist_session_file_classified(
             active.remove("handoff_note");
         }
     }
-    active.insert("golden_rules".to_string(), json!(golden_strings));
+    if !proof.is_some_and(|p| p.keep_rules) {
+        active.insert("golden_rules".to_string(), json!(golden_strings));
+    }
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
     // so a planted file cannot authorize End/Compact (#746). It carries an
@@ -4025,12 +4173,38 @@ fn persist_session_file_classified(
     }
     if let Some(sessions) = active.get_mut("sessions").and_then(Value::as_object_mut) {
         let session_ids: Vec<String> = sessions.keys().cloned().collect();
+        // Entries that name no task and that the daemon did not sign, as they
+        // stand under the lock: they prove nothing and go.
+        let mut unsigned_taskless: Vec<String> = Vec::new();
         for sid in session_ids {
             let live = scan.verified_live.contains(sid.as_str())
                 || active_holder.as_deref() == Some(sid.as_str());
-            let uncertain =
+            let mut uncertain =
                 sheltered.contains(sid.as_str()) || scan.unverified.contains(sid.as_str());
             if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
+                // A taskless entry is signed again only as it stands now, under
+                // the lock, and only when that copy verifies: one replaced
+                // since the scan is not renewed, and one that cannot be checked
+                // now is kept as it is (the proof this write adds is checked
+                // already).
+                let now_signed = if proof.is_none_or(|p| p.session != sid)
+                    && session_entry_task_ids(&Value::Object(entry.clone())).is_empty()
+                {
+                    entry_signed(
+                        namespace,
+                        &sid,
+                        &canonical_root,
+                        &Value::Object(entry.clone()),
+                    )
+                } else {
+                    Some(true)
+                };
+                if now_signed == Some(false) {
+                    unsigned_taskless.push(sid.clone());
+                    continue;
+                }
+                uncertain |= live && now_signed.is_none();
+                let live = live && now_signed == Some(true);
                 if live {
                     if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
                         entry.insert("attestation".to_string(), json!(att));
@@ -4045,6 +4219,9 @@ fn persist_session_file_classified(
                     entry.remove("attestation");
                 }
             }
+        }
+        for sid in unsigned_taskless {
+            sessions.remove(&sid);
         }
     }
 
@@ -5617,6 +5794,169 @@ pub(crate) async fn refresh_active_session_file(
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
 ) {
+    refresh_session_file_with_proof(
+        store,
+        project_root,
+        namespace,
+        golden_rules,
+        claimed,
+        candidate,
+        None,
+    )
+    .await;
+}
+
+/// A claim for another worktree writes its signed session entry only into
+/// that worktree's session file, so a lifecycle report from the folder the
+/// session runs in had no proof of the session and the end/compact identity
+/// gate (#746 D-P2-4) refused it. This refreshes the session file of that
+/// folder (`root`) with an entry for `session` that names no task, signed
+/// with the same attestation as every other entry. The entry gives no
+/// authority by itself: the gate still requires the claim to be held, and a
+/// refresh drops the entry once the session holds no claim.
+///
+/// `task_ids` are claims `session` holds for other worktrees; the first that
+/// is still its claim under the file lock is the one the proof stands for (a
+/// handover may move several, and one may finish meanwhile). A write that
+/// does not land is tried once more, then logged: the claim reply has no
+/// field for it. Returns whether the folder now holds a fresh proof.
+async fn write_session_proof(
+    store: &Arc<dyn VectorStore>,
+    root: &std::path::Path,
+    namespace: &str,
+    task_ids: &[&str],
+    session: &str,
+) -> bool {
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, path = %root.display(), error = %e, "no session proof written: the registry root is ambiguous or unreadable");
+            return false;
+        }
+    };
+    // The same folder proof a lifecycle report from `root` must pass: no
+    // entry where the report would be refused anyway.
+    if session_root_denied(
+        root,
+        namespace,
+        registry_root.as_deref(),
+        &session_home_dirs(),
+    )
+    .is_some()
+        || !session_root_authorized(root, namespace, registry_root.as_deref(), true)
+    {
+        tracing::warn!(namespace = %namespace, path = %root.display(), "no session proof written: the folder does not belong to this namespace");
+        return false;
+    }
+    // Rules that cannot be read are left as the file has them: the proof
+    // is still written, and this folder's rules are not emptied.
+    let (golden, keep_rules) = match try_collect_golden_rules_public(store, namespace).await {
+        Ok(rules) => (rules, false),
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, error = %e, "could not read the Golden Rules; the session proof keeps the folder's rules");
+            (Vec::new(), true)
+        }
+    };
+    let write = ProofWrite {
+        session: session.to_string(),
+        keep_rules,
+    };
+    for _attempt in 0..2 {
+        for task_id in task_ids {
+            refresh_session_file_with_proof(
+                store,
+                root,
+                namespace,
+                &golden,
+                None,
+                None,
+                Some((task_id, &write)),
+            )
+            .await;
+            if session_proof_present(root, namespace, session) {
+                return true;
+            }
+        }
+    }
+    tracing::warn!(
+        namespace = %namespace,
+        path = %root.display(),
+        session = %session,
+        "could not write the session's proof into the folder it runs in; its end and compaction reports from there will be refused"
+    );
+    false
+}
+
+/// Whether the session file at `root` holds the session's proof: an entry
+/// marked as one, with a fresh attestation the end/compact identity gate
+/// would accept. An unmarked entry (a task the session holds in this folder)
+/// goes with that task, so it does not count.
+fn session_proof_present(root: &std::path::Path, namespace: &str, session: &str) -> bool {
+    let canonical_root = session_attestation_canonical_root(root);
+    read_session_object(&session_events::active_session_path(root))
+        .and_then(|file| file.get(SESSION_CLAIMS_KEY)?.get(session).cloned())
+        .filter(|entry| entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) == Some(true))
+        .and_then(|entry| entry.get("attestation")?.as_str().map(str::to_string))
+        .is_some_and(|att| verify_session_attestation(namespace, session, &canonical_root, &att))
+}
+
+/// The task field that records the principal a claim was taken under.
+pub(super) const CLAIM_PRINCIPAL_KEY: &str = "claim_principal";
+
+/// The record of the principal a claim was taken under: `{principal,
+/// claimed_at}`. The claim's own `claimed_at` binds it to that claim cycle, so
+/// a later claim of the task (through `task_update`, after a release) that did
+/// not write it again finds a record of another cycle and is not matched.
+pub(super) fn claim_principal_record(principal: &str, task: &Value) -> Value {
+    let claim = claim::read_claim(task);
+    json!({
+        "principal": principal,
+        "session": claim.as_ref().map(|c| c.holder.session_id.clone()),
+        "claimed_at": claim.and_then(|c| c.claimed_at),
+    })
+}
+
+/// The principal the task's current claim was taken under, when recorded for
+/// this claim cycle.
+fn claim_principal(payload: &MemoryPayload) -> Option<&str> {
+    let task = payload.metadata.get("task")?;
+    let record = task.get(CLAIM_PRINCIPAL_KEY)?;
+    let current = claim::read_claim(task)?;
+    let same_cycle = current.claimed_at.is_some()
+        && record.get("claimed_at").and_then(Value::as_str) == current.claimed_at.as_deref()
+        && record.get("session").and_then(Value::as_str)
+            == Some(current.holder.session_id.as_str());
+    same_cycle
+        .then(|| record.get("principal")?.as_str())
+        .flatten()
+}
+
+/// The folder the claim came from (its `cwd`, which the stdio proxy stamps
+/// with the harness's folder) when the claim names another root for its
+/// session file; `None` when they are the same folder or no `cwd` is given.
+fn claim_caller_root(
+    args: &Value,
+    session_root: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let cwd = arg_str(args, "cwd")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let caller = resolve_session_root_dir(std::path::Path::new(cwd));
+    let differs = session_root.is_none_or(|root| {
+        !crate::paths::same_location(&root.to_string_lossy(), &caller.to_string_lossy())
+    });
+    differs.then_some(caller)
+}
+
+async fn refresh_session_file_with_proof(
+    store: &Arc<dyn VectorStore>,
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: &[SearchResult],
+    claimed: Option<(&str, &MemoryPayload)>,
+    candidate: Option<&str>,
+    proof: Option<(&str, &ProofWrite)>,
+) {
     // Re-read the Golden Rule rows just before saving: a rule restricted,
     // retired or no longer qualifying since it was collected must not be
     // written into the shared file.
@@ -5652,6 +5992,8 @@ pub(crate) async fn refresh_active_session_file(
     // could not be read are carried too, so persist neither drops their claim
     // nor strips their evidence on uncertain evidence.
     let mut scan = scan_session_claims(store, namespace, project_root).await;
+    #[cfg(test)]
+    run_stale_read_hook("after-scan");
     let _session_guard = SESSION_FILE_LOCK.lock().await;
     // The file is only ever this namespace's: a root that carries another
     // project's marker or session state -- including a different git checkout
@@ -5669,6 +6011,35 @@ pub(crate) async fn refresh_active_session_file(
             "refusing to refresh the session file in a root that does not belong to this namespace"
         );
         return;
+    }
+    // An entry another write added between the scan and this lock (a claim
+    // in this folder, or a session's proof) is kept as that write left it:
+    // unclassified, the persist would strip its attestation, and classifying
+    // it here would read the store under the lock (#517). The next refresh
+    // classifies it. A taskless one the daemon did not sign needs no store
+    // read to judge: it goes, as at any refresh.
+    let scanned: std::collections::HashSet<String> = scan
+        .stale
+        .iter()
+        .map(|(s, _)| s.clone())
+        .chain(scan.verified_live.iter().cloned())
+        .chain(scan.unverified.iter().cloned())
+        .collect();
+    if let Some(mut file) = read_session_object(&session_events::active_session_path(project_root))
+    {
+        let canonical_root = session_attestation_canonical_root(project_root);
+        for (session, entry) in take_session_claims(&mut file) {
+            if scanned.contains(session.as_str()) {
+                continue;
+            }
+            if session_entry_task_ids(&entry).is_empty()
+                && entry_signed(namespace, &session, &canonical_root, &entry) == Some(false)
+            {
+                scan.stale.push((session, String::new()));
+            } else {
+                scan.unverified.insert(session);
+            }
+        }
     }
     if let Some((claimed_id, claimed_payload)) = claimed {
         // A completion may land between the claim's save and this lock. Re-read
@@ -5705,6 +6076,17 @@ pub(crate) async fn refresh_active_session_file(
             .await;
         }
         return;
+    }
+    // A proof is written only while the session still holds the claim it
+    // stands for, read under the lock as the claimed path above does.
+    if let Some((task_id, write)) = proof {
+        match in_progress_task(store, namespace, task_id).await {
+            Ok(Some(task)) if file_names_current_claim(Some(&write.session), &task) => {
+                scan.verified_live.insert(write.session.clone());
+                scan.proof = Some(write.clone());
+            }
+            _ => return,
+        }
     }
     enum SnapshotOwnership {
         /// The task the file already names, with the session id it names.
@@ -5864,6 +6246,21 @@ struct SessionClaimScan {
     /// claims and attestations are left untouched -- a read error proves
     /// nothing, and stripping evidence on uncertainty is a false deny (#746).
     unverified: std::collections::HashSet<String>,
+    /// A proof to write with this persist (see [`write_session_proof`]).
+    proof: Option<ProofWrite>,
+    /// Each scanned session's entry as a proof when the scan read it (see
+    /// [`proof_state`], [`became_proof`]).
+    proof_at_scan: std::collections::HashMap<String, Option<String>>,
+}
+
+/// A session the caller verified as a live holder of a claim in another
+/// worktree: the persist gives it an entry here that names no task, so a
+/// report from this folder can prove the session. `keep_rules` leaves the
+/// file's Golden Rules as they are, when they could not be read.
+#[derive(Default, Clone)]
+struct ProofWrite {
+    session: String,
+    keep_rules: bool,
 }
 
 /// The per-session entries of the session file at `project_root` classified
@@ -5881,31 +6278,107 @@ async fn scan_session_claims(
             stale: Vec::new(),
             verified_live: std::collections::HashSet::new(),
             unverified: std::collections::HashSet::new(),
+            proof: None,
+            proof_at_scan: std::collections::HashMap::new(),
         };
     };
     let claims = take_session_claims(&mut active);
-    let entries = claims
-        .keys()
-        .map(|session| {
+    let canonical_root = session_attestation_canonical_root(project_root);
+    let entries: Vec<(String, String, Option<bool>)> = claims
+        .iter()
+        .map(|(session, entry)| {
             let task = session_claim_task(&claims, session).unwrap_or("");
-            (session.clone(), task.to_string())
+            let signed = entry_signed(namespace, session, &canonical_root, entry);
+            (session.clone(), task.to_string(), signed)
         })
         .collect();
-    classify_session_claims(store, namespace, entries).await
+    let proof_at_scan = claims
+        .iter()
+        .map(|(session, entry)| (session.clone(), proof_state(entry)))
+        .collect();
+    SessionClaimScan {
+        proof_at_scan,
+        ..classify_session_claims(store, namespace, entries).await
+    }
 }
 
-/// Classify `(session, task)` entries as stale or verified-live. An entry
-/// whose row cannot be read is kept out of both sets so callers neither drop
-/// nor attest it on uncertain evidence.
+/// An entry as a proof, for [`became_proof`]: its attestation when it carries
+/// the proof mark, else `None`.
+fn proof_state(entry: &Value) -> Option<String> {
+    (entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) == Some(true))
+        .then(|| entry.get("attestation")?.as_str().map(str::to_string))
+        .flatten()
+}
+
+/// Under the session-file lock: whether a proof write signed `entry` since it
+/// was read without the lock -- it is now marked and verifies, and its proof
+/// state differs from the one read (`at_read`, see [`proof_state`]), whether
+/// it was no proof then or one signed earlier. A proof write checked its claim
+/// under this lock, so the entry is kept as the session's proof without a
+/// store read (#517). The one rule for every write that planned from an
+/// earlier read.
+fn became_proof(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    entry: &Value,
+    at_read: Option<&str>,
+) -> bool {
+    proof_state(entry).as_deref() != at_read
+        && entry_signed(namespace, session, canonical_root, entry) == Some(true)
+}
+
+/// The key a proof write sets on the entry it writes (see
+/// [`write_session_proof`]). Only a marked entry may stay as the session's
+/// proof once it names no task: an entry a claim wrote for its task in this
+/// folder goes with that task, as before.
+const SESSION_PROOF_KEY: &str = "proof";
+
+/// Whether a session entry is a proof the daemon wrote: marked as one and
+/// carrying an attestation this daemon minted for this namespace, session and
+/// folder, at any age. Only such an entry may stay as the session's proof
+/// without a task: a refresh never signs an entry whose shape alone a folder
+/// writer could have planted, and renews an expired one it wrote itself.
+///
+/// `None` when the entry carries an attestation that cannot be checked now
+/// (the verify key is unreadable): that is no evidence either way, so the
+/// entry is kept as it is, not renewed and not dropped.
+fn entry_signed(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    entry: &Value,
+) -> Option<bool> {
+    if entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) != Some(true) {
+        return Some(false);
+    }
+    let Some(att) = entry.get("attestation").and_then(Value::as_str) else {
+        return Some(false);
+    };
+    session_attestation_authentic(namespace, session, canonical_root, att)
+}
+
+/// Classify `(session, task, signed)` entries as stale or verified-live. An
+/// entry whose row cannot be read is kept out of both sets so callers neither
+/// drop nor attest it on uncertain evidence.
+///
+/// An entry whose task is not (or no longer) the session's claim here is
+/// still the session's proof in this folder when it carries a valid
+/// attestation (`signed`) and the session holds a claim in another worktree:
+/// it is then live (signed again) and, when it names a task, stale for that
+/// task, so the write keeps it without the task. An unsigned one goes as
+/// stale, as before.
 async fn classify_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-    entries: Vec<(String, String)>,
+    entries: Vec<(String, String, Option<bool>)>,
 ) -> SessionClaimScan {
     let mut stale = Vec::new();
     let mut verified_live = std::collections::HashSet::new();
     let mut unverified = std::collections::HashSet::new();
-    for (session, task_id) in entries {
+    // Read once per scan, and only when an entry needs it.
+    let mut holders: Option<Result<std::collections::HashSet<String>, String>> = None;
+    for (session, task_id, signed) in entries {
         #[cfg(test)]
         run_stale_read_hook("scan");
         let held = if task_id.is_empty() {
@@ -5921,6 +6394,30 @@ async fn classify_session_claims(
             Ok(true) => {
                 verified_live.insert(session);
             }
+            Ok(false) if signed.is_none() => {
+                unverified.insert(session);
+            }
+            Ok(false) if signed == Some(true) => {
+                if holders.is_none() {
+                    holders = Some(session_events::claim_holders(store, namespace).await);
+                }
+                match holders
+                    .as_ref()
+                    .map(|h| h.as_ref().map(|set| set.contains(&session)))
+                    .unwrap_or(Ok(false))
+                {
+                    Ok(true) => {
+                        verified_live.insert(session.clone());
+                        if !task_id.is_empty() {
+                            stale.push((session, task_id));
+                        }
+                    }
+                    Ok(false) => stale.push((session, task_id)),
+                    Err(_) => {
+                        unverified.insert(session);
+                    }
+                }
+            }
             Ok(false) => stale.push((session, task_id)),
             Err(()) => {
                 unverified.insert(session);
@@ -5931,6 +6428,8 @@ async fn classify_session_claims(
         stale,
         verified_live,
         unverified,
+        proof: None,
+        proof_at_scan: std::collections::HashMap::new(),
     }
 }
 
@@ -5943,6 +6442,12 @@ type StaleReadHook = Box<dyn Fn(&'static str) + Send + Sync>;
 
 #[cfg(test)]
 static STALE_READ_HOOK: std::sync::Mutex<Option<StaleReadHook>> = std::sync::Mutex::new(None);
+
+/// Held by every test that installs [`STALE_READ_HOOK`]: there is one hook
+/// for the whole test binary, so two such tests running at once would
+/// replace or clear each other's.
+#[cfg(test)]
+pub(super) static STALE_READ_HOOK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 fn run_stale_read_hook(site: &'static str) {
@@ -5962,6 +6467,12 @@ type ClearPhaseHook = Box<dyn Fn(&std::path::Path) + Send + Sync>;
 
 #[cfg(test)]
 static CLEAR_PHASE_HOOK: std::sync::Mutex<Option<ClearPhaseHook>> = std::sync::Mutex::new(None);
+
+/// Held by every test that installs [`CLEAR_PHASE_HOOK`]: there is one hook
+/// for the whole test binary, so two such tests running at once would
+/// replace or clear each other's.
+#[cfg(test)]
+static CLEAR_PHASE_HOOK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 fn set_clear_phase_hook(hook: Option<ClearPhaseHook>) {
@@ -6072,8 +6583,9 @@ pub(crate) async fn clear_finished_task_from_session_file(
         session_path: std::path::PathBuf,
         ns_dir: std::path::PathBuf,
         clear_top: Option<Option<String>>,
-        drop_plans: Vec<(String, Vec<String>)>,
+        drop_plans: Vec<(String, Vec<String>, bool, Option<String>)>,
         observed_at: i64,
+        attest_root: String,
     }
     let mut plans: Vec<CleanupPlan> = Vec::new();
 
@@ -6089,10 +6601,15 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let read_ns_dir = ns_dir.clone();
         let read_path = session_path.clone();
         let read_task = task_id.to_string();
+        let read_namespace = namespace.to_string();
+        let read_root = session_attestation_canonical_root(root);
         // The top-level claim (`Some` with the session id it names, when it
         // names this task) and the sessions whose own entry names this task,
         // each with the task ids that entry currently holds.
-        type Named = (Option<Option<String>>, Vec<(String, Vec<String>)>);
+        type Named = (
+            Option<Option<String>>,
+            Vec<(String, Vec<String>, bool, Option<String>)>,
+        );
         let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {
             // A root with no session file has nothing to clear: do not
             // create the `.NeuroStrata` folder or its lock file just to
@@ -6114,13 +6631,16 @@ pub(crate) async fn clear_finished_task_from_session_file(
                         .map(String::from)
                 });
             let claims = take_session_claims(&mut active);
-            let sessions: Vec<(String, Vec<String>)> = claims
+            let sessions: Vec<(String, Vec<String>, bool, Option<String>)> = claims
                 .iter()
                 .filter_map(|(session, entry)| {
                     let ids = session_entry_task_ids(entry);
-                    ids.iter()
-                        .any(|id| id == read_task.as_str())
-                        .then(|| (session.clone(), ids))
+                    ids.iter().any(|id| id == read_task.as_str()).then(|| {
+                        // An entry that cannot be checked now is kept.
+                        let signed = entry_signed(&read_namespace, session, &read_root, entry)
+                            .unwrap_or(true);
+                        (session.clone(), ids, signed, proof_state(entry))
+                    })
                 })
                 .collect();
             if top.is_none() && sessions.is_empty() {
@@ -6174,16 +6694,14 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // again. When the finished task is removed, a sibling is promoted only
         // if it is still in progress: a finished task must never be
         // resurrected as the session's active claim (#517).
-        let mut drop_plans: Vec<(String, Vec<String>)> = Vec::new();
-        for (session, held_ids) in named_sessions {
+        // The flag keeps an entry left with no task as the session's proof in
+        // this folder while it still holds a claim in another worktree.
+        let mut drop_plans: Vec<(String, Vec<String>, bool, Option<String>)> = Vec::new();
+        for (session, held_ids, signed, at_read) in named_sessions {
             if still_held(Some(session.as_str())) {
                 continue;
             }
             let remaining: Vec<String> = held_ids.into_iter().filter(|id| id != task_id).collect();
-            if remaining.is_empty() {
-                drop_plans.push((session, Vec::new()));
-                continue;
-            }
             let mut kept = Vec::with_capacity(remaining.len());
             for sibling in remaining {
                 #[cfg(test)]
@@ -6198,7 +6716,15 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     Ok(None) => {}
                 }
             }
-            drop_plans.push((session, kept));
+            // Only a signed entry stays as the proof. A failed lookup keeps
+            // it too: the entry gives no authority by itself, and a later
+            // refresh drops it once the session holds no claim.
+            let proof = kept.is_empty()
+                && signed
+                && session_events::session_holds_claim(store, namespace, &session)
+                    .await
+                    .unwrap_or(true);
+            drop_plans.push((session, kept, proof, at_read));
         }
         plans.push(CleanupPlan {
             session_path,
@@ -6206,6 +6732,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
             clear_top,
             drop_plans,
             observed_at,
+            attest_root: session_attestation_canonical_root(root),
         });
     }
     // Phase 2, under the lock: only file re-reads and writes. The guards
@@ -6218,6 +6745,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         clear_top,
         drop_plans,
         observed_at,
+        attest_root,
     } in plans
     {
         // Tests swap the state between the two phases here; production builds
@@ -6230,6 +6758,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let write_path = session_path.clone();
         let write_ns_dir = ns_dir.clone();
         let write_task = task_id.to_string();
+        let write_namespace = namespace.to_string();
         match tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             // The file may have been removed or replaced since the read
             // phase: nothing to clear, and never recreate state to look. A
@@ -6285,7 +6814,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 }
             }
             let mut claims = take_session_claims(&mut active);
-            for (session, kept) in drop_plans {
+            for (session, kept, proof, at_read) in drop_plans {
                 let Some(entry) = claims.get(session.as_str()).cloned() else {
                     continue;
                 };
@@ -6303,7 +6832,27 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 // `kept` was validated in the async phase: only the finished
                 // task is removed, and a sibling is promoted only if it is
                 // still in progress.
-                if kept.is_empty() {
+                // A proof a claim elsewhere signed into this entry after the
+                // read (the entry was not a proof then) stays too: that write
+                // checked its claim under the lock, and the entry as it is now
+                // needs no store read to judge (#517).
+                let proof = proof
+                    || became_proof(
+                        &write_namespace,
+                        &session,
+                        &attest_root,
+                        &entry,
+                        at_read.as_deref(),
+                    );
+                if kept.is_empty() && proof {
+                    // Still the session's proof for its claim elsewhere: the
+                    // tasks go, the entry and its attestation stay.
+                    let mut next = entry.as_object().cloned().unwrap_or_default();
+                    for key in ["task_id", "task_ids", "status", "task_updated_at"] {
+                        next.remove(key);
+                    }
+                    claims.insert(session, Value::Object(next));
+                } else if kept.is_empty() {
                     claims.remove(session.as_str());
                 } else {
                     let mut next = entry.as_object().cloned().unwrap_or_default();
@@ -9900,15 +10449,44 @@ pub async fn task_claim_with_delivery(
                     );
                 }
             };
-            let session_root = if let Some(ref exp) = explicit_root {
-                scope
+            // A repeat that names no worktree or project root keeps the claim
+            // where it is recorded: its `cwd` (the proxy's folder) is where
+            // the session runs, not where the task belongs.
+            let names_root = ["worktree", "project_root"]
+                .iter()
+                .any(|key| arg_str(&args, key).is_some_and(|v| !v.trim().is_empty()));
+            let retained = task
+                .claim_fields()
+                .worktree
+                .filter(|w| !w.trim().is_empty())
+                .map(std::path::PathBuf::from);
+            let session_root = match (&explicit_root, retained) {
+                (Some(_), Some(retained)) if !names_root => Some(retained),
+                (Some(exp), _) => scope
                     .worktree
                     .as_deref()
                     .map(std::path::PathBuf::from)
-                    .or_else(|| Some(resolve_session_root_dir(exp)))
-            } else {
-                registry_root.clone()
+                    .or_else(|| Some(resolve_session_root_dir(exp))),
+                (None, _) => registry_root.clone(),
             };
+            // A repeat claim signs the session's proof in its own folder
+            // again, as it re-signs the worktree's entry below. A session id
+            // is no credential: only the principal the claim was taken under
+            // (or an admin/owner) may have a new folder signed for it.
+            let principal = crate::server::current_authenticated_principal();
+            let may_sign = is_admin_or_owner(&principal)
+                || claim_principal(&task.payload) == Some(principal.as_str());
+            if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
+                if may_sign {
+                    write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], &session)
+                        .await;
+                } else {
+                    tracing::warn!(
+                        task_id = %id,
+                        "repeat claim by another principal than the claim's: no session proof written"
+                    );
+                }
+            }
             if let Some(root) = session_root {
                 if session_root_denied(
                     &root,
@@ -10005,6 +10583,13 @@ pub async fn task_claim_with_delivery(
             "subagent_prompt_injection".to_string(),
             json!(public_prompt),
         );
+        // The principal the claim is taken under: a later repeat of the
+        // claim may sign a new folder for its session only as this principal.
+        let record = claim_principal_record(
+            &crate::server::current_authenticated_principal(),
+            &Value::Object(obj.clone()),
+        );
+        obj.insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
     }
     // Sanitize before saving: drop entries whose row visibility/retirement
     // cannot be verified.
@@ -10043,6 +10628,12 @@ pub async fn task_claim_with_delivery(
         registry_root.clone()
     };
     let hint_root = explicit_root.clone().or_else(|| session_root.clone());
+    // A claim for another worktree: the folder the session runs in gets the
+    // session's signed proof too, so its compaction and end reports pass the
+    // #746 identity gate there.
+    if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
+        write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], &session).await;
+    }
     if let Some(root) = session_root {
         // The negative guards only: an explicit non-registry cwd keeps its
         // established behavior, but a root that provably belongs to another
@@ -10687,7 +11278,22 @@ pub async fn handle_task_update(
                             };
                         }
                     }
-                    Ok(ClaimOutcome::Claimed { .. }) => {}
+                    // As on task_claim: a later repeat of this claim may sign
+                    // a new folder for its session only as this principal.
+                    Ok(ClaimOutcome::Claimed { .. }) => {
+                        let claimed = task
+                            .payload
+                            .metadata
+                            .get("task")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let record = claim_principal_record(
+                            &crate::server::current_authenticated_principal(),
+                            &claimed,
+                        );
+                        task_obj_mut(&mut task.payload)
+                            .insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
+                    }
                 }
             } else {
                 // The machine releases the holder's marks with the move.
@@ -10952,6 +11558,13 @@ pub async fn handle_task_update(
                 );
             }
         };
+        // An update that claims for another worktree is a claim route too:
+        // the folder the session runs in gets its proof, as in task_claim.
+        if let (true, Some(holder)) = (caller_matches_holder, effective_session.as_deref()) {
+            if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
+                write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], holder).await;
+            }
+        }
         if let Some(root) = session_root {
             let denied = session_root_denied(
                 &root,
@@ -31730,6 +32343,7 @@ mod tests {
     // dropping it at an await would let parallel tests race the environment.
     #[allow(clippy::await_holding_lock)]
     async fn the_stale_entry_check_reads_rows_outside_the_session_file_lock() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
@@ -32049,12 +32663,116 @@ mod tests {
         );
     }
 
+    /// A proof a claim for another worktree signs into the entry between the
+    /// cleanup's read and its write survives the cleanup of the entry's
+    /// local task: the task goes, the signed proof stays.
+    #[tokio::test]
+    async fn a_proof_signed_during_cleanup_survives_it() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
+        ensure_test_credential_tokens();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let session_path = test_session_path(root.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let entry = json!({
+            "task_id": "t-local", "task_ids": ["t-local"], "status": "in_progress",
+            "updated_at": 1
+        });
+        std::fs::write(
+            &session_path,
+            json!({ "namespace": "MyProj", "sessions": { "ses-a": entry } }).to_string(),
+        )
+        .unwrap();
+        let canonical = session_attestation_canonical_root(root.path());
+        let att = session_attestation("MyProj", "ses-a", &canonical).unwrap();
+        // Between the phases the proof write signs the entry and keeps its
+        // stamp, as it does for an entry that names tasks.
+        let (hook_path, hook_att) = (session_path.clone(), att.clone());
+        set_clear_phase_hook(Some(Box::new(move |path: &std::path::Path| {
+            if path != hook_path.as_path() {
+                return;
+            }
+            let mut signed = entry.clone();
+            signed["attestation"] = json!(hook_att);
+            signed["proof"] = json!(true);
+            std::fs::write(
+                path,
+                json!({ "namespace": "MyProj", "sessions": { "ses-a": signed } }).to_string(),
+            )
+            .unwrap();
+        })));
+        let _guard = ClearPhaseHookGuard;
+        clear_finished_task_from_session_file(
+            &store,
+            "MyProj",
+            "t-local",
+            &[root.path().to_path_buf()],
+        )
+        .await;
+        let stored = stored_session(root.path());
+        let kept = &stored["sessions"]["ses-a"];
+        assert!(kept.get("task_id").is_none(), "{stored}");
+        assert_eq!(kept["attestation"], json!(att), "{stored}");
+    }
+
+    /// A proof that was already signed at the cleanup's read, for a session
+    /// holding no claim then, and that a claim elsewhere signs again before
+    /// the write, survives the cleanup with the new signature.
+    #[tokio::test]
+    async fn a_proof_signed_again_during_cleanup_survives_it() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
+        ensure_test_credential_tokens();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let session_path = test_session_path(root.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let canonical = session_attestation_canonical_root(root.path());
+        let aged = chrono::Utc::now().timestamp() - 600;
+        let old = session_attestation_at("MyProj", "ses-a", &canonical, aged).unwrap();
+        let entry = json!({
+            "task_id": "t-local", "task_ids": ["t-local"], "status": "in_progress",
+            "updated_at": 1, "proof": true, "attestation": old
+        });
+        std::fs::write(
+            &session_path,
+            json!({ "namespace": "MyProj", "sessions": { "ses-a": entry } }).to_string(),
+        )
+        .unwrap();
+        let fresh = session_attestation("MyProj", "ses-a", &canonical).unwrap();
+        let (hook_path, hook_att) = (session_path.clone(), fresh.clone());
+        set_clear_phase_hook(Some(Box::new(move |path: &std::path::Path| {
+            if path != hook_path.as_path() {
+                return;
+            }
+            let mut signed = entry.clone();
+            signed["attestation"] = json!(hook_att);
+            std::fs::write(
+                path,
+                json!({ "namespace": "MyProj", "sessions": { "ses-a": signed } }).to_string(),
+            )
+            .unwrap();
+        })));
+        let _guard = ClearPhaseHookGuard;
+        clear_finished_task_from_session_file(
+            &store,
+            "MyProj",
+            "t-local",
+            &[root.path().to_path_buf()],
+        )
+        .await;
+        let stored = stored_session(root.path());
+        let kept = &stored["sessions"]["ses-a"];
+        assert!(kept.get("task_id").is_none(), "{stored}");
+        assert_eq!(kept["attestation"], json!(fresh), "{stored}");
+    }
+
     /// A same-session reclaim that lands between the cleanup's row read and
     /// its write keeps its claim: the stamps carry millisecond resolution,
     /// so a reclaim inside the same second still reads as newer than the
     /// observation (#517).
     #[tokio::test]
     async fn a_same_second_reclaim_survives_cleanup() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let root = git_checkout();
@@ -32137,6 +32855,7 @@ mod tests {
     // dropping it at an await would let parallel tests race the environment.
     #[allow(clippy::await_holding_lock)]
     async fn a_reclaim_between_scan_and_write_survives_the_stale_drop() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
@@ -32230,6 +32949,7 @@ mod tests {
     /// (#517).
     #[tokio::test]
     async fn cleanup_reads_rows_outside_the_session_file_lock() {
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let sibling = create_task(&store, "MyProj", "held sibling", 2).await;
@@ -33246,6 +33966,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn session_file_cleanup_surfaces_a_write_phase_lock_error() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let dir = tempfile::tempdir().unwrap();
@@ -33300,6 +34021,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn session_file_cleanup_ignores_a_file_swapped_to_a_symlink_between_phases() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let dir = tempfile::tempdir().unwrap();
@@ -33345,6 +34067,7 @@ mod tests {
     /// error and never a reason to recreate it.
     #[tokio::test]
     async fn session_file_cleanup_tolerates_a_file_removed_between_phases() {
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let dir = tempfile::tempdir().unwrap();
@@ -34815,6 +35538,8 @@ mod tests {
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -34849,6 +35574,8 @@ mod tests {
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -34904,6 +35631,8 @@ mod tests {
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -34958,6 +35687,8 @@ mod tests {
                 stale: vec![("ses-b".to_string(), "neurostrata-b".to_string())],
                 verified_live: std::collections::HashSet::new(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(observed_at),
             // not verified live (scan said stale)
@@ -35037,6 +35768,8 @@ mod tests {
                     stale: vec![("ses-b".to_string(), "neurostrata-b".to_string())],
                     verified_live: std::collections::HashSet::new(),
                     unverified: std::collections::HashSet::new(),
+                    proof: None,
+                    proof_at_scan: std::collections::HashMap::new(),
                 },
                 Some(observed_at),
                 &session_home_dirs(),
@@ -35114,6 +35847,8 @@ mod tests {
                 stale: Vec::new(),
                 verified_live: std::collections::HashSet::new(),
                 unverified: unverified.clone(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
@@ -35149,8 +35884,12 @@ mod tests {
             &faulty,
             "NeuroStrata",
             vec![
-                ("ses-unreadable".to_string(), "t-unreadable".to_string()),
-                ("ses-empty".to_string(), String::new()),
+                (
+                    "ses-unreadable".to_string(),
+                    "t-unreadable".to_string(),
+                    Some(false),
+                ),
+                ("ses-empty".to_string(), String::new(), Some(false)),
             ],
         )
         .await;
@@ -35171,6 +35910,194 @@ mod tests {
             scan.stale,
             vec![("ses-empty".to_string(), String::new())],
             "an entry with no task id is stale"
+        );
+    }
+
+    /// A proof write whose Golden Rules read fails keeps the folder's rules
+    /// as they are and still writes the proof.
+    #[tokio::test]
+    async fn a_proof_write_keeps_the_folder_rules_when_they_cannot_be_read() {
+        ensure_test_credential_tokens();
+        let inner = store_with_namespace("MyProj").await;
+        let caller = git_checkout();
+        let work = git_checkout();
+        let id = create_task(&inner, "MyProj", "work elsewhere", 2).await;
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj", "id": id, "session_id": "ses-a",
+                "cwd": work.path().to_string_lossy()
+            }),
+            inner.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let path = test_session_path(caller.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({ "namespace": "MyProj", "golden_rules": ["keep me"] }).to_string(),
+        )
+        .unwrap();
+        let faulty: Arc<dyn VectorStore> = Arc::new(FaultStore {
+            fail_list_namespace: Some("global".to_string()),
+            ..FaultStore::new(inner)
+        });
+        assert!(
+            write_session_proof(&faulty, caller.path(), "MyProj", &[id.as_str()], "ses-a").await
+        );
+        let file = stored_session(caller.path());
+        assert_eq!(file["golden_rules"], json!(["keep me"]), "{file}");
+        assert!(
+            file["sessions"]["ses-a"]["attestation"].is_string(),
+            "{file}"
+        );
+    }
+
+    /// A store failure while the cleanup asks whether the session still
+    /// holds a claim elsewhere keeps the session's signed proof: the entry
+    /// loses the finished task, not its attestation. A later refresh drops it
+    /// once the session holds nothing.
+    #[tokio::test]
+    async fn a_failed_claim_lookup_keeps_the_signed_proof_at_cleanup() {
+        ensure_test_credential_tokens();
+        let inner = store_with_namespace("MyProj").await;
+        let faulty: Arc<dyn VectorStore> = Arc::new(FaultStore {
+            fail_list: true,
+            ..FaultStore::new(inner)
+        });
+        let root = tempfile::tempdir().unwrap();
+        let canonical = session_attestation_canonical_root(root.path());
+        let att = session_attestation("MyProj", "ses-a", &canonical).expect("attestation");
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "MyProj",
+                "sessions": { "ses-a": {
+                    "task_id": "t-done", "task_ids": ["t-done"], "status": "in_progress",
+                    "attestation": att, "updated_at": 0, "proof": true
+                } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        clear_finished_task_from_session_file(
+            &faulty,
+            "MyProj",
+            "t-done",
+            &[root.path().to_path_buf()],
+        )
+        .await;
+        let file: Value = serde_json::from_str(
+            &std::fs::read_to_string(ns_dir.join("active_session.json")).unwrap(),
+        )
+        .unwrap();
+        let entry = &file["sessions"]["ses-a"];
+        assert!(entry.get("task_id").is_none(), "{file}");
+        assert_eq!(entry["attestation"], json!(att), "{file}");
+    }
+
+    /// A takeover of the last task in a session's proof entry keeps the entry
+    /// without the task when the scan could not tell whether that session
+    /// still holds a claim elsewhere: its attestation stays as it is.
+    #[test]
+    fn a_takeover_keeps_an_unverified_sessions_proof() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = session_attestation_canonical_root(root.path());
+        let att = session_attestation("NeuroStrata", "ses-a", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "sessions": { "ses-a": {
+                    "task_id": "t-sub", "task_ids": ["t-sub"], "status": "in_progress",
+                    "attestation": att, "updated_at": 1, "proof": true
+                } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let taken = MemoryPayload {
+            content: "sub".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-b","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        let mut unverified = std::collections::HashSet::new();
+        unverified.insert("ses-a".to_string());
+        persist_session_file_classified(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("t-sub", &taken)),
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: std::collections::HashSet::new(),
+                unverified,
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
+            },
+            None,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        let entry = &stored["sessions"]["ses-a"];
+        assert!(entry.get("task_id").is_none(), "{stored}");
+        assert_eq!(entry["attestation"], json!(att), "{stored}");
+    }
+
+    /// The write signs a taskless proof again only when its copy under the
+    /// lock verifies: one that cannot be checked now (the verify key is
+    /// unreadable) is kept as it stands, not renewed, even though the scan
+    /// verified the session.
+    #[test]
+    fn persist_keeps_a_taskless_proof_it_cannot_verify_under_the_lock() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let fabricated = format!("{}.{}", chrono::Utc::now().timestamp(), "0".repeat(64));
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "sessions": { "ses-a": {
+                    "attestation": fabricated, "updated_at": 1, "proof": true
+                } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-a".to_string());
+        VERIFY_KEY_UNREADABLE.with(|c| c.set(true));
+        persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            None,
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: live,
+                unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
+            },
+            None,
+            &session_home_dirs(),
+        );
+        VERIFY_KEY_UNREADABLE.with(|c| c.set(false));
+        let stored = stored_session(root.path());
+        assert_eq!(
+            stored["sessions"]["ses-a"]["attestation"],
+            json!(fabricated),
+            "{stored}"
         );
     }
 
@@ -35220,6 +36147,8 @@ mod tests {
                 stale: vec![("ses-stale".to_string(), "neurostrata-old".to_string())],
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -35299,6 +36228,8 @@ mod tests {
                 stale: Vec::new(),
                 verified_live: std::collections::HashSet::new(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -35330,6 +36261,8 @@ mod tests {
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -35448,6 +36381,8 @@ mod tests {
                     stale: Vec::new(),
                     verified_live: live.clone(),
                     unverified: std::collections::HashSet::new(),
+                    proof: None,
+                    proof_at_scan: std::collections::HashMap::new(),
                 },
                 None,
                 &session_home_dirs(),
@@ -35519,6 +36454,8 @@ mod tests {
                 stale: Vec::new(),
                 verified_live: live.clone(),
                 unverified: std::collections::HashSet::new(),
+                proof: None,
+                proof_at_scan: std::collections::HashMap::new(),
             },
             None,
             &session_home_dirs(),
