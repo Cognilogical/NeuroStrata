@@ -364,7 +364,7 @@ impl LadybugStore {
                     if let Err(e) = conn.query(&sql) {
                         let msg = e.to_string();
                         if !msg.contains("already has property") && !msg.contains("already exists") {
-                            eprintln!("[neurostrata:schema] edge provenance migration failed for {}.{}: {}", table, col, msg);
+                            crate::util::stderr_line(format_args!("[neurostrata:schema] edge provenance migration failed for {}.{}: {}", table, col, msg));
                         }
                     }
                 }

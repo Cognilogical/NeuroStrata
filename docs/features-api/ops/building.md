@@ -467,6 +467,56 @@ flags already set, and restores the variable afterwards. The workflows set the
 same flag. If you call cargo directly, add `-DNOMINMAX` to `CXXFLAGS` yourself and
 keep any flags it already has.
 
+**zstd must match lbug's bundled copy.** The static `lbug.lib` carries its own
+zstd (1.5.7 in lbug 0.24.1), and `zstd-sys` (under the `zstd` crate that tantivy
+and `src/compression` use) builds another. MSVC keeps the first definition of
+each duplicated `ZSTD_` symbol (`warning LNK4006`) and takes the rest from
+`zstd-sys`, so different releases end up mixed in one binary. `Cargo.lock` pins
+`zstd`, `zstd-safe` and `zstd-sys` to the releases that build lbug's zstd.
+
+The engine lbug links is the prebuilt archive `LBUG_VERSION` names (unset, lbug
+downloads the newest release), and its zstd is the one that counts. So
+`.cargo/config.toml` sets `LBUG_VERSION` for every cargo build, local or CI,
+with `force = true`, to the lbug release in `Cargo.lock`. Move it with the lbug
+crate. Cargo reads that file from the directory it runs in and its parents, so
+run cargo from inside the checkout: `--manifest-path` from elsewhere skips it,
+and lbug fetches the newest engine. A higher-priority Cargo config (such as a
+`--config` table on the command line) can still override it; a `--config
+env.LBUG_VERSION="..."` string conflicts with it. A build without `--locked`
+can resolve a newer lbug than the pin; CI's `--locked` builds
+and the check below keep the two equal.
+
+CI runs `scripts/check-zstd-match.py`, which fails when lbug's zstd and
+`zstd-sys`'s differ or when the config pin names another lbug than `Cargo.lock`.
+Because the config is the one place the engine is chosen, it also fails when a
+workflow, `scripts/build.sh` or `scripts/build.ps1` names `LBUG_VERSION` at all,
+or any of `LBUG_PRECOMPILED_RUN_ID`, `LBUG_LIBRARY_DIR`, `LBUG_SOURCE_DIR` and
+`LBUG_GITHUB_REPOSITORY`, which pick another archive or source tree (in any
+case, comments included), and when the config sets one of those. It also fails on
+`ZSTD_SYS_USE_PKG_CONFIG` or a zstd-sys `pkg-config` / `rust-backend` feature,
+which link a zstd other than the vendored copy it reads (`pkg-config` is allowed
+with `vendored`, which wins). A plain source
+build (`LBUG_BUILD_FROM_SOURCE`) compiles the same bundled zstd, so it is
+allowed. When a lbug or zstd bump trips
+it, pick the `zstd-sys` release `<v>+zstd.<lbug's zstd>`, a `zstd-safe` whose
+`zstd-sys` requirement allows it, and a `zstd` whose `zstd-safe` requirement
+allows that, then pin all three from the top: `cargo update -p zstd --precise
+<a>`, then `zstd-safe`, then `zstd-sys`. Pinning `zstd-sys` alone fails to
+resolve when the `zstd-safe` above it requires a newer one. The LNK4006 warnings
+remain; with matching releases the duplicates are the same zstd release, not the
+same build. zstd-sys enables legacy (pre-1.0 format) decoding, which tantivy's
+default zstd features turn on, and lbug's copy does not; that changes the layout
+of zstd's decompression state. In the Windows build at this pin, every LNK4006
+warning names zstd-sys's `zstd_compress` object, which suggests decompression
+runs on lbug's copy alone; a link map has not confirmed it. Neither build is
+multithreaded or uses assembly, so the compressor's layout matches. If a future link pulls in
+zstd-sys's decompression objects too, the two copies would disagree on that
+layout, and a legacy (pre-1.0) frame already fails to decode on Windows, since
+lbug's decoder has no legacy support. After a zstd or lbug bump, check which
+zstd-sys objects the linker takes, from a link map (`-C link-arg=/MAP`) or a
+library trace (`-C link-arg=/VERBOSE:LIB`), not only from the LNK4006 warnings:
+an object that adds only new symbols is linked without a warning.
+
 **A debug build does not link.** `cargo build` without `--release` compiles the
 vendored C++ with full debug info, and the resulting static `lbug.lib` passes the
 4 GiB ceiling for a COFF image:

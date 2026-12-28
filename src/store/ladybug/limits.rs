@@ -190,17 +190,27 @@ pub(super) fn resolved_store_limits() -> StoreLimits {
     );
     SAID.call_once(|| {
         for note in &notes {
-            eprintln!("WARNING: {note}");
+            crate::util::stderr_line(format_args!("WARNING: {note}"));
         }
         if limits.buffer_pool_bytes == 0 {
-            eprintln!("Buffer pool: sized by the engine (store.buffer_pool_bytes = 0)");
+            crate::util::stderr_line(format_args!(
+                "Buffer pool: sized by the engine (store.buffer_pool_bytes = 0)"
+            ));
         } else {
-            eprintln!("Buffer pool: capped at {} bytes", limits.buffer_pool_bytes);
+            crate::util::stderr_line(format_args!(
+                "Buffer pool: capped at {} bytes",
+                limits.buffer_pool_bytes
+            ));
         }
         if limits.max_db_bytes == 0 {
-            eprintln!("Store size cap: none (store.max_db_bytes = 0)");
+            crate::util::stderr_line(format_args!(
+                "Store size cap: none (store.max_db_bytes = 0)"
+            ));
         } else {
-            eprintln!("Store size cap: {} bytes", limits.max_db_bytes);
+            crate::util::stderr_line(format_args!(
+                "Store size cap: {} bytes",
+                limits.max_db_bytes
+            ));
         }
     });
     limits
