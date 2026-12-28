@@ -41,7 +41,8 @@ async fn session_event_authorizes_the_folder_like_the_session_file() {
 }
 
 /// A session file that is there but cannot be read skips the report with its
-/// own reason: nothing is applied, and the folder is not called unauthorized.
+/// own reason and an `error`, so the plugin sends it again: nothing is
+/// applied, and the folder is not called unauthorized.
 #[tokio::test]
 async fn an_unreadable_session_file_skips_the_report_without_refusing_the_folder() {
     let f = fixture().await;
@@ -64,8 +65,15 @@ async fn an_unreadable_session_file_skips_the_report_without_refusing_the_folder
         json!(SESSION_FILE_UNREADABLE),
         "{skipped}"
     );
-    assert_ne!(skipped["skipped"], json!(FOLDER_NOT_AUTHORIZED));
+    // The `error` makes the plugin keep the report and send it again.
+    assert!(skipped["error"].is_string(), "{skipped}");
     assert!(claim_of(&f.store, "t-unreadable").await.ended.is_none());
+
+    // Sent again once the file reads, the report is applied.
+    let applied = send(&f, "admin", event("end", "ses-u", &wt), NOW + 6).await;
+    assert!(applied["error"].is_null(), "{applied}");
+    assert!(applied["skipped"].is_null(), "{applied}");
+    assert!(claim_of(&f.store, "t-unreadable").await.ended.is_some());
 }
 
 #[cfg(test)]

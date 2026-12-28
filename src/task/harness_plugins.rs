@@ -2959,6 +2959,19 @@ fn sync_skills_and_agent_rules(
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
+            // Checked before the read: a symlink or a non-regular file (a
+            // FIFO would block the read) is never opened.
+            match entry.file_type() {
+                Ok(kind) if kind.is_file() => {}
+                Ok(kind) if kind.is_symlink() => {
+                    warnings.push(format!(
+                        "skip symlinked agent file {}: is a symlink",
+                        path.display()
+                    ));
+                    continue;
+                }
+                _ => continue,
+            }
             let Ok(content) = std::fs::read_to_string(&path) else {
                 continue;
             };

@@ -62,8 +62,9 @@ const REASON_MAX_CHARS: usize = 64;
 pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
 
 /// Why a report was skipped when the folder's session file is there but
-/// cannot be read: whose it is cannot be shown, so nothing is applied, and
-/// the folder is not reported as unauthorized.
+/// cannot be read: whose it is cannot be shown, so nothing is applied, the
+/// folder is not reported as unauthorized, and the reply's `error` makes
+/// the plugin send the report again.
 pub const SESSION_FILE_UNREADABLE: &str = "active_session.json could not be read";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,12 +303,11 @@ pub(crate) async fn handle_report(
                 });
                 json!({"ok": true, "recall_only": true})
             }
-            Err(reason) => json!({
-                "ok": reason != FOLDER_NOT_AUTHORIZED,
-                "did": [],
-                "skipped": reason,
-                "recall_only": true,
-            }),
+            Err(reason) => {
+                let mut out = reply(vec![], Some(reason));
+                out["recall_only"] = json!(true);
+                out
+            }
         };
     }
     let reply = handle_session_event(event.clone(), store.clone(), principal).await;
@@ -331,11 +331,17 @@ pub(crate) async fn handle_report(
 }
 
 fn reply(did: Vec<Value>, skipped: Option<&str>) -> Value {
-    json!({
+    let mut out = json!({
         "ok": skipped != Some(FOLDER_NOT_AUTHORIZED),
         "did": did,
         "skipped": skipped,
-    })
+    });
+    // A passing read failure: the `error` makes the plugin keep the report
+    // and send it again.
+    if skipped == Some(SESSION_FILE_UNREADABLE) {
+        out["error"] = json!(SESSION_FILE_UNREADABLE);
+    }
+    out
 }
 
 /// What a report did, and the store failures that kept it from finishing.

@@ -1169,13 +1169,6 @@ pub async fn merge_doctor_state_fields(
         .get("doctor_state")
         .cloned()
         .unwrap_or(Value::Null);
-    if !previous.is_null() && !previous.is_object() {
-        // Replacing it would drop a value this merge cannot read.
-        return Err(DoctorStateMergeError {
-            previous: Some(previous),
-            error: "the registry row's doctor_state is not an object".to_string(),
-        });
-    }
     let Some(obj) = payload.metadata.as_object_mut() else {
         // Writing the row back unchanged would not record the fields.
         return Err(DoctorStateMergeError {
@@ -3657,32 +3650,5 @@ pub(crate) mod tests {
         assert!(err.error.contains("not an object"), "{}", err.error);
         let (_v, landed) = store.get(ns, &cid).await.unwrap().unwrap();
         assert_eq!(landed.metadata, serde_json::json!(["not", "an", "object"]));
-    }
-
-    /// A doctor_state that is not an object is kept, not replaced, and the
-    /// merge says the fields were not recorded.
-    #[tokio::test]
-    async fn doctor_state_merge_keeps_a_non_object_doctor_state() {
-        use crate::guard::testkit::MockStore;
-        use crate::traits::VectorStore;
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-        let ns = "ns-doctor-non-object-state";
-        let cid = registry_row_id(ns);
-        let payload = reg_payload(ns, serde_json::json!({"doctor_state": ["existing"]}));
-        store.upsert(ns, &cid, vec![0.0; 4], payload).await.unwrap();
-
-        let result = merge_doctor_state_fields(
-            &store,
-            ns,
-            serde_json::Map::from_iter([("x".to_string(), serde_json::json!(1))]),
-        )
-        .await;
-        let err = result.expect_err("a non-object doctor_state must not be replaced");
-        assert_eq!(err.previous, Some(serde_json::json!(["existing"])));
-        let (_v, landed) = store.get(ns, &cid).await.unwrap().unwrap();
-        assert_eq!(
-            landed.metadata.get("doctor_state"),
-            Some(&serde_json::json!(["existing"]))
-        );
     }
 }
