@@ -106,12 +106,15 @@ async fn a_failed_evidence_read_is_retried_like_the_folder_check_read() {
         );
     }
 
-    // A start that replaces a session moves nothing on a failed second read.
+    // A start that replaces an ended session moves nothing on a failed
+    // second read, and moves the claim once the read works.
     seed(&f.store, "t-evidence-start", ("ses-old", None), &wt, NOW).await;
+    send(&f, "admin", event("end", "ses-old", &wt), NOW + 1).await;
+    assert!(claim_of(&f.store, "t-evidence-start").await.ended.is_some());
     let mut start = event("start", "ses-new", &wt);
     start["replaces"] = json!("ses-old");
     crate::task::fail_session_read_at(&path, 1);
-    let skipped = send(&f, "admin", start, NOW + 5).await;
+    let skipped = send(&f, "admin", start.clone(), NOW + 5).await;
     crate::task::session_read_failure_fired(&path);
     assert_eq!(
         skipped["skipped"],
@@ -125,6 +128,16 @@ async fn a_failed_evidence_read_is_retried_like_the_folder_check_read() {
             .holder
             .session_id,
         "ses-old"
+    );
+    let moved = send(&f, "admin", start, NOW + 6).await;
+    assert!(moved["error"].is_null(), "{moved}");
+    assert_eq!(
+        claim_of(&f.store, "t-evidence-start")
+            .await
+            .holder
+            .session_id,
+        "ses-new",
+        "{moved}"
     );
 }
 
