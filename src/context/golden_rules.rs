@@ -177,34 +177,19 @@ pub async fn golden_rules_plan(
     };
     // Opened before any await, on the caller's spelling (a scope folds
     // case), so a compaction during resolution or the read ends this epoch.
-    // open_reply would take file touch's wildcard "*" as a literal id, so
-    // the give-backs are applied after it, as file touch applies them.
-    let mut open_args = golden.args.clone();
-    let forget = open_args
-        .as_object_mut()
-        .and_then(|o| o.remove("forget_request"));
-    let mut reply = match delivered.open_reply(&open_args, &golden.namespace) {
+    // Opened with file touch's wildcard: "*" forgets everything this
+    // context holds and refuses the records of calls still in flight. The
+    // give-backs, settlements and this reply's generation are taken under
+    // the epoch's lock, so neither a compaction nor another call's "*" can
+    // land between them.
+    let reply = match delivered.open_reply_wildcard(&golden.args, &golden.namespace) {
         Ok(r) => r,
         Err(e) => return plan_error(&e, false),
     };
-    if let Some(rc) = reply.as_mut() {
-        #[cfg(test)]
+    #[cfg(test)]
+    if reply.is_some() {
         if let Some(hook) = take_hook(HookPoint::Open) {
             hook();
-        }
-        // This call's own wildcard must not refuse its own record; another
-        // call's wildcard, even one landing now, still must. So only the
-        // generation this call's "*" left is adopted, read under its lock.
-        // Scoped to the context this reply opened: once it is emptied the
-        // wildcard has nothing of it left to give back, while an End and
-        // Resume keep the set it must still clear.
-        if let Some(generation) = crate::server::apply_forget_requests(
-            delivered,
-            &rc.scope,
-            forget.as_ref(),
-            Some(rc.emptied_at),
-        ) {
-            rc.generation = generation;
         }
     }
     let applied = reply.is_some();
@@ -2554,28 +2539,28 @@ mod plan_tests {
         assert_eq!(shown(&call(&store, &ledger, tracked("r3")).await), both);
     }
 
-    /// Only a call's own `"*"` moves its generation: a plain give-back
-    /// leaves it, and the generation a wildcard returns is the one it left,
-    /// so another call's later wildcard still differs from it.
+    /// The open takes this call's own `"*"` before reading its generation,
+    /// under one lock: a plain give-back leaves the generation, a wildcard's
+    /// is the one it left, and another call's later wildcard differs from it.
     #[test]
-    fn golden_rules_adopts_only_its_own_wildcard_generation() {
-        let ledger = DeliveredLedger::default();
-        ledger.begin_session_epoch(&scope(), EpochStart::Startup);
+    fn golden_rules_open_takes_its_own_wildcard_generation() {
+        let ledger = started();
         let before = ledger.forget_generation(&scope());
-        let plain =
-            crate::server::apply_forget_requests(&ledger, &scope(), Some(&json!("r1")), None);
-        assert_eq!(plain, None);
-        assert_eq!(ledger.forget_generation(&scope()), before);
-        let own = crate::server::apply_forget_requests(
-            &ledger,
-            &scope(),
-            Some(&json!(["r1", "*"])),
-            None,
-        )
-        .expect("own wildcard");
-        assert_eq!(own, ledger.forget_generation(&scope()));
+        let plain = merged(tracked("r1"), json!({"forget_request": "r0"}));
+        let rc = ledger
+            .open_reply_wildcard(&plain, NS)
+            .expect("open")
+            .expect("tracked");
+        assert_eq!(rc.generation, before);
+        let own = merged(tracked("r2"), json!({"forget_request": ["r0", "*"]}));
+        let rc = ledger
+            .open_reply_wildcard(&own, NS)
+            .expect("open")
+            .expect("tracked");
+        assert_eq!(rc.generation, ledger.forget_generation(&scope()));
+        assert_ne!(rc.generation, before);
         ledger.forget_all(&scope());
-        assert_ne!(own, ledger.forget_generation(&scope()));
+        assert_ne!(rc.generation, ledger.forget_generation(&scope()));
     }
 
     /// A wildcard recovery between the epoch check and `record` (a stale
@@ -2656,32 +2641,6 @@ mod plan_tests {
         ledger.begin_session_epoch(&scope(), EpochStart::Resume);
         let both = strings(&["gr-1", "gr-2"]);
         assert_eq!(shown(&call(&store, &ledger, tracked("r3")).await), both);
-    }
-
-    /// A `"*"` sent for a context that has since been compacted leaves what
-    /// the new context was sent.
-    #[test]
-    fn golden_rules_wildcard_for_a_compacted_context_keeps_the_new_one() {
-        let ledger = started();
-        let old = ledger.epoch(&scope());
-        ledger.begin_session_epoch(&scope(), EpochStart::Compact);
-        let new = ledger.epoch(&scope());
-        let key = "gr-1#new".to_string();
-        let _ = ledger.record(
-            &scope(),
-            Some(new),
-            Some("b1"),
-            false,
-            std::slice::from_ref(&key),
-        );
-        let stale =
-            crate::server::apply_forget_requests(&ledger, &scope(), Some(&json!("*")), Some(old));
-        assert_eq!(stale, None);
-        assert!(ledger.is_delivered(&scope(), &key));
-        let current =
-            crate::server::apply_forget_requests(&ledger, &scope(), Some(&json!("*")), Some(new));
-        assert!(current.is_some());
-        assert!(!ledger.is_delivered(&scope(), &key));
     }
 
     /// `forget_request: "*"`, alone or in an array, with or without a read,

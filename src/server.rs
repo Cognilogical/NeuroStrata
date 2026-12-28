@@ -3494,17 +3494,11 @@ fn file_touch_path_key(path: &str) -> String {
 /// (give-backs that failed earlier are resent together with the next call).
 /// `"*"` forgets everything the scope recorded this epoch and refuses the
 /// records of calls still in flight; any other id gives back that request.
-/// Shared by the `file_touch` and `golden_rules` triggers. With
-/// `Some(emptied_at)` ([`crate::context::delivered::ReplyContext::emptied_at`]), a `"*"` clears only
-/// while the context has not been emptied since. Returns the generation this call's own last `"*"` left, if it
-/// cleared anything.
 pub(crate) fn apply_forget_requests(
     delivered: &crate::context::delivered::DeliveredLedger,
     scope: &crate::context::delivered::SessionScope,
     forget_request: Option<&Value>,
-    emptied_at: Option<u64>,
-) -> Option<u64> {
-    let mut own_generation = None;
+) {
     let given_back: Vec<&str> = match forget_request {
         Some(Value::String(r)) => vec![r.as_str()],
         Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
@@ -3516,14 +3510,11 @@ pub(crate) fn apply_forget_requests(
         .filter(|r| !r.is_empty())
     {
         if request == "*" {
-            own_generation = delivered
-                .forget_all_in(scope, emptied_at)
-                .or(own_generation);
+            delivered.forget_all(scope);
         } else {
             delivered.forget_request(scope, request);
         }
     }
-    own_generation
 }
 
 /// `neurostrata_context_plan` with `trigger: "file_touch"`: the governing
@@ -3607,7 +3598,7 @@ pub(crate) async fn file_touch_plan(
     let mut epoch = None;
     let mut forget_generation = None;
     if let Some(scope) = &scope {
-        let _ = apply_forget_requests(delivered, scope, arguments.get("forget_request"), None);
+        apply_forget_requests(delivered, scope, arguments.get("forget_request"));
         // Pending calls the guard allowed: their keys now count.
         match arguments.get("settled") {
             Some(Value::String(r)) if !r.trim().is_empty() => delivered.settle(scope, r.trim()),

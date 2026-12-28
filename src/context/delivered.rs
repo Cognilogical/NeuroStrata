@@ -139,10 +139,6 @@ pub struct OnceOnlyPlanIndexed {
 pub struct ReplyContext {
     pub scope: SessionScope,
     pub epoch: u64,
-    /// The epoch in which the context this reply was opened for was last
-    /// emptied: a wildcard give-back applies while it still matches, across
-    /// an End and Resume, and never to a context emptied since.
-    pub emptied_at: u64,
     /// The scope's wildcard-recovery generation when this reply was opened:
     /// [`DeliveredLedger::record_with_generation`] refuses the record if a
     /// `forget_request: "*"` landed while the reply was being planned.
@@ -282,11 +278,6 @@ struct RequestRecord {
 #[derive(Default)]
 struct ScopeState {
     epoch: u64,
-    /// The epoch in which this context was last emptied (startup, clear,
-    /// compaction). End advances `epoch` but keeps the delivered set for a
-    /// later Resume, so it leaves this alone. Epochs are never reused, so a
-    /// recreated scope never matches an old value.
-    emptied_at: u64,
     /// Bumped by wildcard recovery (`forget_all`), which keeps the epoch but
     /// invalidates every reply that was already being planned: its record
     /// must not re-add keys the recovery just released.
@@ -423,7 +414,6 @@ impl ScopeState {
     /// request id in the new one (F0376/V14).
     fn reset(&mut self, epoch: u64) {
         self.epoch = epoch;
-        self.emptied_at = epoch;
         self.delivered.clear();
         self.requests.clear();
     }
@@ -444,6 +434,47 @@ struct Inner {
 }
 
 impl Inner {
+    /// See [`DeliveredLedger::settle`].
+    fn settle(&mut self, scope: &SessionScope, request: &str) {
+        if let Some(state) = self.scopes.get_mut(scope) {
+            if let Some(record) = state.requests.get_mut(request) {
+                if let Request::Recorded(_, pending) = &mut record.what {
+                    *pending = false;
+                }
+            }
+        }
+    }
+
+    /// See [`DeliveredLedger::forget_all`].
+    fn forget_all(&mut self, scope: &SessionScope) {
+        if let Some(state) = self.scopes.get_mut(scope) {
+            state.delivered.clear();
+            state.requests.clear();
+            state.forget_generation = state.forget_generation.wrapping_add(1);
+        }
+    }
+
+    /// See [`DeliveredLedger::forget_request`].
+    fn forget_request(&mut self, scope: &SessionScope, request: &str) {
+        let max_requests = self.max_requests;
+        let state = self.touch(scope);
+        let held = state
+            .requests
+            .get(request)
+            .and_then(|record| match &record.what {
+                Request::Recorded(keys, _) => Some(keys.clone()),
+                Request::GivenUp => None,
+            });
+        match held {
+            Some(keys) => {
+                state.give_back(request, &keys);
+                state.remember(request, Request::GivenUp, max_requests);
+            }
+            None if state.requests.contains_key(request) => {}
+            None => state.remember(request, Request::GivenUp, max_requests),
+        }
+    }
+
     /// Marks `scope` most recently used, evicting the oldest scopes past the
     /// cap when it is new, and returns its state.
     fn touch(&mut self, scope: &SessionScope) -> &mut ScopeState {
@@ -687,6 +718,26 @@ impl DeliveredLedger {
         args: &serde_json::Value,
         namespace: &str,
     ) -> Result<Option<ReplyContext>, String> {
+        self.open(args, namespace, false)
+    }
+
+    /// [`Self::open_reply`] where `forget_request: "*"` is file touch's
+    /// wildcard recovery ([`Self::forget_all`]), not a literal request id.
+    /// The `golden_rules` trigger opens its replies this way.
+    pub fn open_reply_wildcard(
+        &self,
+        args: &serde_json::Value,
+        namespace: &str,
+    ) -> Result<Option<ReplyContext>, String> {
+        self.open(args, namespace, true)
+    }
+
+    fn open(
+        &self,
+        args: &serde_json::Value,
+        namespace: &str,
+        wildcard: bool,
+    ) -> Result<Option<ReplyContext>, String> {
         use crate::task::{arg_str, caller_session_id};
         let pending = args.get("pending").and_then(serde_json::Value::as_bool) == Some(true);
         let request = arg_str(args, "request_id")
@@ -716,55 +767,48 @@ impl DeliveredLedger {
             return Ok(None);
         }
         let scope = SessionScope::new(namespace, &session, None);
-        // One lock for both: a clear between the check and the epoch would
-        // hand this reply the new context's epoch. (#758)
-        let (epoch, emptied_at) = {
+        // One lock for the check, the epoch, the give-backs, the
+        // settlements and the generation: a clear between the check and the
+        // epoch would hand this reply the new context's epoch (#758), and a
+        // compaction or another call's wildcard between the epoch and the
+        // give-backs or the generation would let them reach the new context
+        // or let this reply adopt that wildcard.
+        let strings = |key: &str| -> Vec<String> {
+            match args.get(key) {
+                Some(serde_json::Value::String(r)) => vec![r.trim().to_string()],
+                Some(serde_json::Value::Array(rs)) => rs
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|r| r.trim().to_string())
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let (epoch, generation) = {
             let mut inner = self.lock();
             if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
                 return Ok(None);
             }
             let epoch = inner.begin(&scope, EpochStart::Resume);
-            let emptied_at = inner.scopes.get(&scope).map_or(0, |s| s.emptied_at);
-            (epoch, emptied_at)
+            for r in strings("forget_request").iter().filter(|r| !r.is_empty()) {
+                if wildcard && r == "*" {
+                    inner.forget_all(&scope);
+                } else {
+                    inner.forget_request(&scope, r);
+                }
+            }
+            // Same forms as forget_request: a bare string or an array. A
+            // string settled silently doing nothing would leave a pending
+            // request held until it expires.
+            for r in strings("settled") {
+                inner.settle(&scope, &r);
+            }
+            let generation = inner.scopes.get(&scope).map_or(0, |s| s.forget_generation);
+            (epoch, generation)
         };
-        match args.get("forget_request") {
-            Some(serde_json::Value::String(r)) if !r.trim().is_empty() => {
-                self.forget_request(&scope, r.trim())
-            }
-            Some(serde_json::Value::Array(rs)) => {
-                for r in rs
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|r| !r.is_empty())
-                {
-                    self.forget_request(&scope, r);
-                }
-            }
-            _ => {}
-        }
-        // Same forms as forget_request: a bare string or an array. A string
-        // settled silently doing nothing would leave a pending request held
-        // until it expires.
-        match args.get("settled") {
-            Some(serde_json::Value::String(r)) => self.settle(&scope, r.trim()),
-            Some(serde_json::Value::Array(settled)) => {
-                for r in settled
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|r| !r.is_empty())
-                {
-                    self.settle(&scope, r);
-                }
-            }
-            _ => {}
-        }
-        let generation = self.forget_generation(&scope);
         Ok(Some(ReplyContext {
             scope,
             epoch,
-            emptied_at,
             generation,
             request,
             pending,
@@ -814,13 +858,7 @@ impl DeliveredLedger {
 
     /// The guard allowed a pending request: its keys now count.
     pub fn settle(&self, scope: &SessionScope, request: &str) {
-        if let Some(state) = self.lock().scopes.get_mut(scope) {
-            if let Some(record) = state.requests.get_mut(request) {
-                if let Request::Recorded(_, pending) = &mut record.what {
-                    *pending = false;
-                }
-            }
-        }
+        self.lock().settle(scope, request);
     }
 
     /// Records `keys` as sent.
@@ -905,54 +943,16 @@ impl DeliveredLedger {
     /// Forget everything recorded for this scope in its current epoch (the
     /// `forget_request: "*"` recovery path when a caller lost a request id):
     /// the next touch sends its memories again. Keeps the epoch and lifecycle
-    /// state. Returns the scope's generation after it, read under the same
-    /// lock, so a caller that adopts it cannot adopt another call's later
-    /// wildcard by mistake.
-    #[cfg(test)]
-    pub fn forget_all(&self, scope: &SessionScope) -> u64 {
-        self.forget_all_in(scope, None).unwrap_or(0)
-    }
-
-    /// [`Self::forget_all`], but with `Some(emptied_at)` only while the
-    /// context is the one that value names ([`ReplyContext::emptied_at`]),
-    /// checked under the same lock: a wildcard sent for a context that has
-    /// since been emptied must not erase what the new context was sent,
-    /// while one that raced an End still clears the set a Resume keeps.
-    /// `None` when nothing was forgotten.
-    pub fn forget_all_in(&self, scope: &SessionScope, emptied_at: Option<u64>) -> Option<u64> {
-        let mut inner = self.lock();
-        let state = inner.scopes.get_mut(scope)?;
-        if emptied_at.is_some_and(|e| e != state.emptied_at) {
-            return None;
-        }
-        state.delivered.clear();
-        state.requests.clear();
-        state.forget_generation = state.forget_generation.wrapping_add(1);
-        Some(state.forget_generation)
+    /// state.
+    pub fn forget_all(&self, scope: &SessionScope) {
+        self.lock().forget_all(scope);
     }
 
     /// The caller gave up waiting for `request`, or the agent never got its
     /// reply (the guard denied the call): forget what it recorded, or, when
     /// it has not finished yet, make it record nothing.
     pub fn forget_request(&self, scope: &SessionScope, request: &str) {
-        let mut inner = self.lock();
-        let max_requests = inner.max_requests;
-        let state = inner.touch(scope);
-        let held = state
-            .requests
-            .get(request)
-            .and_then(|record| match &record.what {
-                Request::Recorded(keys, _) => Some(keys.clone()),
-                Request::GivenUp => None,
-            });
-        match held {
-            Some(keys) => {
-                state.give_back(request, &keys);
-                state.remember(request, Request::GivenUp, max_requests);
-            }
-            None if state.requests.contains_key(request) => {}
-            None => state.remember(request, Request::GivenUp, max_requests),
-        }
+        self.lock().forget_request(scope, request);
     }
 }
 
