@@ -1247,8 +1247,11 @@ impl EventOutbox {
     /// `Ok(false)`, which the caller treats as retired too.
     ///
     /// The check, the log write and the acknowledgment run in one
-    /// [`Self::with_instance_lock`] section, so a lock timeout happens before
-    /// anything is written and a retry never adds a second line.
+    /// [`Self::with_instance_lock`] section, and the check reads the disk
+    /// state, so a lock timeout writes nothing and an entry another handle
+    /// already retired is not written again. A failed offsets write after the
+    /// line is logged leaves the entry pending, so a later retry can log it
+    /// again: delivery is at least once.
     pub fn dead_letter(
         &self,
         class: EventClass,
@@ -1264,12 +1267,23 @@ impl EventOutbox {
         seq: u64,
         attempts: u32,
     ) -> Result<bool, EventOutboxError> {
-        let Some(entry) = self
-            .pending_limited(class, usize::MAX)
-            .into_iter()
-            .find(|entry| entry.seq == seq)
-        else {
-            return Ok(false);
+        // Read the disk state first: another handle may already have retired
+        // this entry, and this handle's copy would still show it pending. A
+        // poisoned `inner` is an error, not "already retired".
+        let entry = {
+            let mut inner = self.lock()?;
+            self.merge_disk_state(&mut inner);
+            if seq <= inner.offsets.get(class) || inner.acked(class).contains(&seq) {
+                return Ok(false);
+            }
+            match inner
+                .entries
+                .iter()
+                .find(|entry| entry.class == class && entry.seq == seq)
+            {
+                Some(entry) => entry.clone(),
+                None => return Ok(false),
+            }
         };
         let record = serde_json::json!({
             "v": entry.v,
@@ -1977,6 +1991,28 @@ mod tests {
             .dead_letter(EventClass::Mesh, seq, 3)
             .expect("retire"));
         let lines = std::fs::read_to_string(&log).expect("dead-letter log");
+        assert_eq!(lines.lines().count(), 1, "one line: {lines}");
+    }
+
+    /// An entry another handle already retired is not written again: the
+    /// check reads the disk state, not this handle's stale copy.
+    #[test]
+    fn dead_letter_on_a_second_handle_does_not_write_a_second_line() {
+        let dir = scratch("dead-letter-two-handles");
+        let first = EventOutbox::open(&dir).expect("the first handle opens");
+        let seq = first
+            .append(EventClass::Mesh, &created("stuck"))
+            .expect("append");
+        let second = EventOutbox::open(&dir).expect("the second handle opens");
+        assert!(first.dead_letter(EventClass::Mesh, seq, 3).expect("retire"));
+        assert!(
+            !second
+                .dead_letter(EventClass::Mesh, seq, 3)
+                .expect("second call"),
+            "already retired by the first handle"
+        );
+        let lines = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter log");
         assert_eq!(lines.lines().count(), 1, "one line: {lines}");
     }
 
