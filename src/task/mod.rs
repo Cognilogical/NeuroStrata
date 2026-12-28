@@ -6975,7 +6975,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         .await
         {
             Ok(Ok(named)) => named,
-            Ok(Err(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Ok(Err(err)) if is_unsafe_session_path(&err) => {
                 tracing::warn!(
                     operation = "clear_finished_task",
                     path = %session_path.display(),
