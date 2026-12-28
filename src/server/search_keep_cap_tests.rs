@@ -154,6 +154,8 @@ fn child_domain_rows_take_no_place_when_the_domain_is_not_expanded() {
 /// direct match. A search for rules drops every fact, yet the fact still
 /// leads to the rule that governs it, which reaches the reply (the fact's id
 /// shows only in the rule's evidence path).
+/// The facts sit clearly farther than the governed fact, so it is the
+/// closest row by meaning on every engine build.
 #[test]
 fn a_dropped_direct_match_still_leads_to_the_rule_that_governs_it() {
     block_on(async {
@@ -166,7 +168,7 @@ fn a_dropped_direct_match_still_leads_to_the_rule_that_governs_it() {
             .await
             .unwrap();
         lb(&store)
-            .create_rows_for_test(ns, "filler-fact", 1100, &tilt(0.01), &fact)
+            .create_rows_for_test(ns, "filler-fact", 1100, &tilt(0.2), &fact)
             .await
             .unwrap();
         let mut rule = payload(NO_KEYWORD);

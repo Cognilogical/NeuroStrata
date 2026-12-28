@@ -57,12 +57,13 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 }
 
 /// The scan is incomplete in every case. Without the far rows the reply
-/// shows three rows and says so; with them the page is full and the reply
-/// says nothing about the scan.
-fn check_the_line(domain: &str) {
+/// shows three rows and says so; with them the page is full, and the reply
+/// says so only when `full_page_line`: the page fell back from the asked
+/// domain, whose rows may lie past the bound.
+fn check_the_line(domain: &str, full_page_line: bool) {
     block_on(async {
         let ns = "probe";
-        for (far, rows, line) in [(true, 5, false), (false, 3, true)] {
+        for (far, rows, line) in [(true, 5, full_page_line), (false, 3, true)] {
             let store = seed_beyond_the_bound(ns, far).await;
             for mode in ["hybrid", "vector"] {
                 let args = serde_json::json!({
@@ -83,11 +84,12 @@ fn check_the_line(domain: &str) {
 /// A domain filter that finds few rows by meaning, with the page filled.
 #[test]
 fn a_domain_search_with_a_full_page_says_nothing_about_the_scan() {
-    check_the_line("release-flow");
+    check_the_line("release-flow", false);
 }
 
-/// A domain no row carries falls back to rows of other domains.
+/// A domain no row carries falls back to rows of other domains: the scan
+/// reached its bound, so even a full page says it is incomplete.
 #[test]
-fn a_domain_search_that_falls_back_to_a_full_page_says_nothing_about_the_scan() {
-    check_the_line("absent-domain");
+fn a_domain_search_that_falls_back_at_the_bound_says_the_scan_is_incomplete() {
+    check_the_line("absent-domain", true);
 }
