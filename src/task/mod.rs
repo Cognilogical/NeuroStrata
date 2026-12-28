@@ -5413,9 +5413,31 @@ async fn in_progress_task(
     namespace: &str,
     id: &str,
 ) -> Result<Option<Task>, ()> {
+    let Some((id, payload)) = follow_replacements(store, namespace, id).await? else {
+        return Ok(None);
+    };
+    // Retired by an expiry, or replaced by a marker that names no task.
+    let expired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
+    let task = Task { id, payload };
+    let shown = task.payload.memory_type == "task"
+        && task.status() == Status::InProgress
+        && !expired
+        && !crate::handlers::archive_memory::is_archived(&task.payload)
+        && !crate::synaptic_mesh::conflict::is_conflicting(&task.payload);
+    Ok(shown.then_some(task))
+}
+
+/// The row at the end of `id`'s replacement chain, with its id: `id`'s own
+/// row when nothing replaced it. `Ok(None)` when a row in the chain is gone
+/// or the chain loops, `Err` when the store could not be read. The one
+/// follow the session file's scan, promotion and cleanup share.
+async fn follow_replacements(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+) -> Result<Option<(String, MemoryPayload)>, ()> {
     let now = chrono::Utc::now().timestamp();
     let mut id = id.to_string();
-    // The chain is followed to its live end; a loop shows nothing.
     let mut seen = std::collections::HashSet::new();
     while seen.insert(id.clone()) {
         let payload = match store.get(namespace, &id).await {
@@ -5423,7 +5445,7 @@ async fn in_progress_task(
             Ok(None) => return Ok(None),
             Err(err) => {
                 tracing::warn!(
-                    operation = "in_progress_task",
+                    operation = "follow_replacements",
                     task_id = %id,
                     error = %err,
                     "could not read the task; keeping what the session file says about it"
@@ -5431,19 +5453,10 @@ async fn in_progress_task(
                 return Err(());
             }
         };
-        if let Some(next) = replaced_by(&payload, now) {
-            id = next.to_string();
-            continue;
+        match replaced_by(&payload, now) {
+            Some(next) => id = next.to_string(),
+            None => return Ok(Some((id, payload))),
         }
-        // Retired by an expiry, or replaced by a marker that names no task.
-        let expired = gate::is_retired(&payload.metadata, now);
-        let task = Task { id, payload };
-        let shown = task.payload.memory_type == "task"
-            && task.status() == Status::InProgress
-            && !expired
-            && !crate::handlers::archive_memory::is_archived(&task.payload)
-            && !crate::synaptic_mesh::conflict::is_conflicting(&task.payload);
-        return Ok(shown.then_some(task));
     }
     Ok(None)
 }
@@ -6305,12 +6318,16 @@ async fn scan_session_claims(
     };
     let claims = take_session_claims(&mut active);
     let canonical_root = session_attestation_canonical_root(project_root);
-    let entries: Vec<(String, String, Option<bool>)> = claims
+    let entries: Vec<ScanEntry> = claims
         .iter()
         .map(|(session, entry)| {
             let task = session_claim_task(&claims, session).unwrap_or("");
             let signed = entry_signed(namespace, session, &canonical_root, entry);
-            (session.clone(), task.to_string(), signed)
+            let others = session_entry_task_ids(entry)
+                .into_iter()
+                .filter(|id| id != task)
+                .collect();
+            (session.clone(), task.to_string(), signed, others)
         })
         .collect();
     let proof_at_scan = claims
@@ -6389,10 +6406,14 @@ fn entry_signed(
 /// it is then live (signed again) and, when it names a task, stale for that
 /// task, so the write keeps it without the task. An unsigned one goes as
 /// stale, as before.
+/// A session entry for the scan: the session, the task its entry names first,
+/// whether it is signed, and the other task ids it holds.
+type ScanEntry = (String, String, Option<bool>, Vec<String>);
+
 async fn classify_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-    entries: Vec<(String, String, Option<bool>)>,
+    entries: Vec<ScanEntry>,
 ) -> SessionClaimScan {
     let mut stale = Vec::new();
     let mut verified_live = std::collections::HashSet::new();
@@ -6400,9 +6421,18 @@ async fn classify_session_claims(
     let mut moved = Vec::new();
     // Read once per scan, and only when an entry needs it.
     let mut holders: Option<Result<std::collections::HashSet<String>, String>> = None;
-    for (session, task_id, signed) in entries {
+    for (session, task_id, signed, others) in entries {
         #[cfg(test)]
         run_stale_read_hook("scan");
+        // Every other id the entry holds is followed too, so a replaced one
+        // is swapped for the replacement the session holds.
+        for id in others {
+            if let Ok(Some(task)) = in_progress_task(store, namespace, &id).await {
+                if task.id != id && file_names_current_claim(Some(session.as_str()), &task) {
+                    moved.push((session.clone(), id, task.id));
+                }
+            }
+        }
         let held = if task_id.is_empty() {
             Ok(None)
         } else {
@@ -6617,6 +6647,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         drop_plans: Vec<(String, Vec<String>, bool, Option<String>)>,
         observed_at: i64,
         attest_root: String,
+        aliases: HashSet<String>,
     }
     let mut plans: Vec<CleanupPlan> = Vec::new();
 
@@ -6631,14 +6662,14 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // names, which may legitimately be absent.
         let read_ns_dir = ns_dir.clone();
         let read_path = session_path.clone();
-        let read_task = task_id.to_string();
         let read_namespace = namespace.to_string();
         let read_root = session_attestation_canonical_root(root);
-        // The top-level claim (`Some` with the session id it names, when it
-        // names this task) and the sessions whose own entry names this task,
-        // each with the task ids that entry currently holds.
+        // The top-level claim (its task id and the session id it names) and
+        // every session entry, each with the task ids it currently holds.
+        // Which of them name this task is decided after the read, once each
+        // id's replacement chain is known.
         type Named = (
-            Option<Option<String>>,
+            Option<(String, Option<String>)>,
             Vec<(String, Vec<String>, bool, Option<String>)>,
         );
         let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {
@@ -6654,19 +6685,16 @@ pub(crate) async fn clear_finished_task_from_session_file(
             let Some(mut active) = read_session_object(&read_path) else {
                 return Ok(None);
             };
-            let top = (active.get("task_id").and_then(|v| v.as_str()) == Some(read_task.as_str()))
-                .then(|| {
-                    active
-                        .get("session_id")
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                });
+            let top = active.get("task_id").and_then(|v| v.as_str()).map(|task| {
+                let session = active.get("session_id").and_then(|v| v.as_str());
+                (task.to_string(), session.map(String::from))
+            });
             let claims = take_session_claims(&mut active);
             let sessions: Vec<(String, Vec<String>, bool, Option<String>)> = claims
                 .iter()
                 .filter_map(|(session, entry)| {
                     let ids = session_entry_task_ids(entry);
-                    ids.iter().any(|id| id == read_task.as_str()).then(|| {
+                    (!ids.is_empty()).then(|| {
                         // An entry that cannot be checked now is kept.
                         let signed = entry_signed(&read_namespace, session, &read_root, entry)
                             .unwrap_or(true);
@@ -6713,6 +6741,33 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let Some((named_top, named_sessions)) = named else {
             continue;
         };
+        // The finished task, and each id in the file whose replacement chain
+        // ends at it: an entry written before the replacement names the old
+        // id, and no refresh may have swapped it yet.
+        let mut aliases = HashSet::from([task_id.to_string()]);
+        let file_ids: HashSet<String> = named_top
+            .iter()
+            .map(|(id, _)| id.clone())
+            .chain(named_sessions.iter().flat_map(|(_, ids, ..)| ids.clone()))
+            .filter(|id| id != task_id)
+            .collect();
+        for id in file_ids {
+            if let Ok(Some((end, _))) = follow_replacements(store, namespace, &id).await {
+                if end == task_id {
+                    aliases.insert(id);
+                }
+            }
+        }
+        let named_top = named_top
+            .filter(|(id, _)| aliases.contains(id))
+            .map(|(_, session)| session);
+        let named_sessions: Vec<_> = named_sessions
+            .into_iter()
+            .filter(|(_, ids, ..)| ids.iter().any(|id| aliases.contains(id)))
+            .collect();
+        if named_top.is_none() && named_sessions.is_empty() {
+            continue;
+        }
         let observed_at = chrono::Utc::now().timestamp_millis();
         let still_held = |session: Option<&str>| match row.as_ref() {
             Some(Ok(Some(task))) => file_names_current_claim(session, task),
@@ -6732,14 +6787,18 @@ pub(crate) async fn clear_finished_task_from_session_file(
             if still_held(Some(session.as_str())) {
                 continue;
             }
-            let remaining: Vec<String> = held_ids.into_iter().filter(|id| id != task_id).collect();
+            let remaining: Vec<String> = held_ids
+                .into_iter()
+                .filter(|id| !aliases.contains(id))
+                .collect();
             let mut kept = Vec::with_capacity(remaining.len());
             for sibling in remaining {
                 #[cfg(test)]
                 run_stale_read_hook("siblings");
                 match in_progress_task(store, namespace, &sibling).await {
-                    // Confirmed in progress: promotable.
-                    Ok(Some(_)) => kept.push(sibling),
+                    // Confirmed in progress: promotable, as the replacement
+                    // when it was replaced.
+                    Ok(Some(task)) => kept.push(task.id),
                     // Store read failed: keep the claim rather than lose a
                     // sibling to a transient error.
                     Err(()) => kept.push(sibling),
@@ -6755,6 +6814,8 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 && session_events::session_holds_claim(store, namespace, &session)
                     .await
                     .unwrap_or(true);
+            let mut unique = HashSet::new();
+            kept.retain(|id| unique.insert(id.clone()));
             drop_plans.push((session, kept, proof, at_read));
         }
         plans.push(CleanupPlan {
@@ -6764,6 +6825,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
             drop_plans,
             observed_at,
             attest_root: session_attestation_canonical_root(root),
+            aliases,
         });
     }
     // Phase 2, under the lock: only file re-reads and writes. The guards
@@ -6777,6 +6839,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         drop_plans,
         observed_at,
         attest_root,
+        aliases,
     } in plans
     {
         // Tests swap the state between the two phases here; production builds
@@ -6788,7 +6851,6 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // then may be cleared.
         let write_path = session_path.clone();
         let write_ns_dir = ns_dir.clone();
-        let write_task = task_id.to_string();
         let write_namespace = namespace.to_string();
         match tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             // The file may have been removed or replaced since the read
@@ -6825,7 +6887,10 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 // as a reclaim and leave a finished task announced.
                 let reclaimed_after_read = top_updated.is_some_and(|ts| ts > observed_at);
                 if !reclaimed_after_read
-                    && active.get("task_id").and_then(|v| v.as_str()) == Some(write_task.as_str())
+                    && active
+                        .get("task_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| aliases.contains(t))
                     && active
                         .get("session_id")
                         .and_then(|v| v.as_str())
@@ -6851,7 +6916,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 };
                 if !session_entry_task_ids(&entry)
                     .iter()
-                    .any(|id| id == write_task.as_str())
+                    .any(|id| aliases.contains(id))
                 {
                     continue;
                 }
@@ -35956,8 +36021,14 @@ mod tests {
                     "ses-unreadable".to_string(),
                     "t-unreadable".to_string(),
                     Some(false),
+                    Vec::new(),
                 ),
-                ("ses-empty".to_string(), String::new(), Some(false)),
+                (
+                    "ses-empty".to_string(),
+                    String::new(),
+                    Some(false),
+                    Vec::new(),
+                ),
             ],
         )
         .await;

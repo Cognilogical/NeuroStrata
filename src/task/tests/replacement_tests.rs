@@ -227,15 +227,144 @@ async fn a_session_file_entry_names_the_replacement_and_clears_with_it() {
     )
     .await;
     assert!(done.is_ok(), "{done:?}");
-    clear_finished_task_from_session_file(
-        &store,
-        "MyProj",
-        "task-new",
-        &[root.path().to_path_buf()],
-    )
-    .await;
     let file = stored_session(root.path());
     assert!(file["sessions"]["ses_a"].is_null(), "{file}");
+}
+
+/// Complete `id` as `session` through the public handler.
+async fn complete_as(store: &Arc<dyn VectorStore>, id: &str, session: &str) {
+    let done = handle_task_complete(
+        json!({
+            "namespace": "MyProj", "id": id, "session_id": session,
+            "memory": { "content": format!("{id} is finished") }
+        }),
+        emb(),
+        store.clone(),
+        None,
+        quiet_bus(),
+    )
+    .await;
+    assert!(done.is_ok(), "{done:?}");
+}
+
+/// A replacement completed before any refresh swapped its id: the file still
+/// names the old id, and the completion clears it anyway.
+#[tokio::test]
+async fn completing_a_replacement_before_a_refresh_clears_the_old_id() {
+    let store = store_with_namespace("MyProj").await;
+    let root = git_checkout();
+    let old = create_task(&store, "MyProj", "old", 2).await;
+    let claimed = handle_task_claim(
+        json!({
+            "namespace": "MyProj", "id": old, "assignee": "ses_a",
+            "session_id": "ses_a", "worktree": root.path().to_string_lossy()
+        }),
+        store.clone(),
+    )
+    .await;
+    assert!(!claimed.contains("ERROR"), "{claimed}");
+    replace_in_store(&store, &old, "task-new").await;
+    assert_eq!(stored_session(root.path())["task_id"], json!(old));
+
+    complete_as(&store, "task-new", "ses_a").await;
+    let file = stored_session(root.path());
+    assert_ne!(file["task_id"], json!(old), "{file}");
+    assert!(file["sessions"]["ses_a"].is_null(), "{file}");
+}
+
+/// `ses_a` claims a subtask and then its parent in `root`, so the parent is
+/// its entry's first id, and the subtask is replaced by `task-new`; with
+/// `refresh`, `ses_b`'s claim then refreshes the file. Returns the parent.
+async fn parent_and_replaced_subtask(
+    store: &Arc<dyn VectorStore>,
+    root: &std::path::Path,
+    refresh: bool,
+) -> String {
+    let folder = root.to_string_lossy().to_string();
+    let claim = |id: String, session: &'static str| {
+        let store = store.clone();
+        let folder = folder.clone();
+        async move {
+            let reply = handle_task_claim(
+                json!({
+                    "namespace": "MyProj", "id": id, "assignee": session,
+                    "session_id": session, "worktree": folder
+                }),
+                store,
+            )
+            .await;
+            assert!(!reply.contains("ERROR"), "{reply}");
+        }
+    };
+    let parent = create_task(store, "MyProj", "parent", 2).await;
+    let reply = handle_task_create(
+        json!({ "namespace": "MyProj", "title": "sub", "priority": 2, "parent_id": parent }),
+        emb(),
+        store.clone(),
+    )
+    .await;
+    let sub = serde_json::from_str::<Value>(&reply).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    claim(sub.clone(), "ses_a").await;
+    claim(parent.clone(), "ses_a").await;
+    let ids = stored_session(root)["sessions"]["ses_a"]["task_ids"].clone();
+    assert!(
+        ids.as_array().is_some_and(|ids| ids.len() == 2),
+        "the entry holds both tasks: {ids}"
+    );
+    let first = &stored_session(root)["sessions"]["ses_a"]["task_id"];
+    assert_eq!(first, &json!(parent), "the parent is the entry's first id");
+    replace_in_store(store, &sub, "task-new").await;
+    if !refresh {
+        return parent;
+    }
+    let other = create_task(store, "MyProj", "other", 2).await;
+    claim(other, "ses_b").await;
+    let ids = stored_session(root)["sessions"]["ses_a"]["task_ids"].clone();
+    let mut ids: Vec<String> = serde_json::from_value(ids).unwrap();
+    ids.sort();
+    let mut want = vec![parent.clone(), "task-new".to_string()];
+    want.sort();
+    assert_eq!(ids, want, "every replaced id in the entry is swapped");
+    parent
+}
+
+/// With a replaced id that is not the entry's first, a refresh swaps it and
+/// completing the other task promotes the replacement.
+#[tokio::test]
+async fn completing_a_sibling_promotes_the_replacement() {
+    let store = store_with_namespace("MyProj").await;
+    let root = git_checkout();
+    let parent = parent_and_replaced_subtask(&store, root.path(), true).await;
+    complete_as(&store, &parent, "ses_a").await;
+    let file = stored_session(root.path());
+    assert_eq!(
+        file["sessions"]["ses_a"]["task_ids"],
+        json!(["task-new"]),
+        "{file}"
+    );
+    assert_eq!(
+        file["sessions"]["ses_a"]["task_id"],
+        json!("task-new"),
+        "{file}"
+    );
+}
+
+/// The other order: completing the replacement leaves only the parent.
+#[tokio::test]
+async fn completing_the_replacement_leaves_its_sibling() {
+    let store = store_with_namespace("MyProj").await;
+    let root = git_checkout();
+    let parent = parent_and_replaced_subtask(&store, root.path(), true).await;
+    complete_as(&store, "task-new", "ses_a").await;
+    let file = stored_session(root.path());
+    assert_eq!(
+        file["sessions"]["ses_a"]["task_ids"],
+        json!([parent]),
+        "{file}"
+    );
 }
 
 /// A chain of replacements is followed to its live end: the session's
@@ -303,4 +432,20 @@ async fn a_claim_refresh_after_a_supersede_names_the_replacement() {
     .await;
     let file = stored_session(root.path());
     assert_eq!(file["task_id"], json!("task-new"), "{file}");
+}
+
+/// No refresh ran: the entry still names the retired subtask, and completing
+/// the parent promotes its replacement.
+#[tokio::test]
+async fn completing_a_sibling_before_a_refresh_promotes_the_replacement() {
+    let store = store_with_namespace("MyProj").await;
+    let root = git_checkout();
+    let parent = parent_and_replaced_subtask(&store, root.path(), false).await;
+    complete_as(&store, &parent, "ses_a").await;
+    let file = stored_session(root.path());
+    assert_eq!(
+        file["sessions"]["ses_a"]["task_ids"],
+        json!(["task-new"]),
+        "{file}"
+    );
 }
