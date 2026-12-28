@@ -2033,7 +2033,7 @@ pub(crate) async fn file_touch_plan(
     store: &Arc<dyn VectorStore>,
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
-    use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+    use crate::context::delivered::{delivery_key, SessionScope};
     use crate::graph_read::memories_for_file::{DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES};
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
@@ -2110,42 +2110,32 @@ pub(crate) async fn file_touch_plan(
             Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
         };
-        for request in given_back
+        let given_back: Vec<&str> = given_back
             .into_iter()
             .map(str::trim)
             .filter(|r| !r.is_empty())
-        {
-            if request == "*" {
-                delivered.forget_all(scope);
-            } else {
-                delivered.forget_request(scope, request);
-            }
-        }
+            .collect();
         // Pending calls the guard allowed: their keys now count.
-        match arguments.get("settled") {
-            Some(Value::String(r)) if !r.trim().is_empty() => delivered.settle(scope, r.trim()),
-            Some(Value::Array(settled)) => {
-                for request in settled
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|r| !r.is_empty())
-                {
-                    delivered.settle(scope, request);
-                }
-            }
-            _ => {}
-        }
+        let settled: Vec<&str> = match arguments.get("settled") {
+            Some(Value::String(r)) => vec![r.as_str()],
+            Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let settled: Vec<&str> = settled
+            .into_iter()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .collect();
         // A new epoch begins with the session's lifecycle report
         // (`neurostrata_session_report`); here the epoch is kept, or a session's
         // first one opened. A call with nothing to look up and nothing to
         // give back records nothing, so it must not open (and LRU-evict)
-        // a scope either (F0386).
-        if has_files || has_give_back {
-            // One lock for both, so another call's wildcard landing between
-            // them refuses this touch's record instead of being adopted.
-            let (opened, generation) =
-                delivered.begin_epoch_with_generation(scope, EpochStart::Resume);
+        // a scope either (F0386). The give-backs, settlements, epoch and
+        // wildcard generation share one lock, so another call's wildcard
+        // cannot land between them and be adopted by this touch.
+        if let Some((opened, generation)) =
+            delivered.open_touch(scope, &given_back, &settled, has_files || has_give_back)
+        {
             epoch = Some(opened);
             forget_generation = Some(generation);
         }

@@ -653,18 +653,35 @@ impl DeliveredLedger {
         self.lock().begin(scope, start)
     }
 
-    /// [`Self::begin_epoch`] and the scope's wildcard generation, read under
-    /// one lock: a `forget_request: "*"` landing between them would be
-    /// adopted by the reply instead of refusing its record.
-    pub fn begin_epoch_with_generation(
+    /// A file touch's controls and its open, under one lock: the give-backs
+    /// (`"*"` forgets everything), then the settlements, then, when `open`,
+    /// the epoch (kept, or the session's first opened) and the scope's
+    /// wildcard generation. Another call's `forget_request: "*"` can then
+    /// land only before all of it or after the generation is read, where it
+    /// refuses the touch's record; the touch's own `"*"` is already counted.
+    pub fn open_touch(
         &self,
         scope: &SessionScope,
-        start: EpochStart,
-    ) -> (u64, u64) {
+        given_back: &[&str],
+        settled: &[&str],
+        open: bool,
+    ) -> Option<(u64, u64)> {
         let mut inner = self.lock();
-        let epoch = inner.begin(scope, start);
-        let generation = inner.scopes.get(scope).map_or(0, |s| s.forget_generation);
-        (epoch, generation)
+        for request in given_back {
+            if *request == "*" {
+                inner.forget_all(scope);
+            } else {
+                inner.forget_request(scope, request);
+            }
+        }
+        for request in settled {
+            inner.settle(scope, request);
+        }
+        open.then(|| {
+            let epoch = inner.begin(scope, EpochStart::Resume);
+            let generation = inner.scopes.get(scope).map_or(0, |s| s.forget_generation);
+            (epoch, generation)
+        })
     }
 
     /// [`Self::begin_epoch`] for `scope` and every other scope of its
@@ -873,6 +890,7 @@ impl DeliveredLedger {
     }
 
     /// The guard allowed a pending request: its keys now count.
+    #[cfg(test)]
     pub fn settle(&self, scope: &SessionScope, request: &str) {
         self.lock().settle(scope, request);
     }
@@ -960,6 +978,7 @@ impl DeliveredLedger {
     /// `forget_request: "*"` recovery path when a caller lost a request id):
     /// the next touch sends its memories again. Keeps the epoch and lifecycle
     /// state.
+    #[cfg(test)]
     pub fn forget_all(&self, scope: &SessionScope) {
         self.lock().forget_all(scope);
     }
@@ -967,6 +986,7 @@ impl DeliveredLedger {
     /// The caller gave up waiting for `request`, or the agent never got its
     /// reply (the guard denied the call): forget what it recorded, or, when
     /// it has not finished yet, make it record nothing.
+    #[cfg(test)]
     pub fn forget_request(&self, scope: &SessionScope, request: &str) {
         self.lock().forget_request(scope, request);
     }
@@ -2136,6 +2156,50 @@ mod tests {
         assert!(
             !l.is_delivered(&s, "p#b"),
             "a forgotten pending request records nothing when settled"
+        );
+    }
+
+    /// A file touch's controls and open share one lock: its own `"*"` and
+    /// settlements are applied and counted in the generation it returns, so
+    /// its record lands; another call's `"*"` after the open refuses it.
+    #[test]
+    fn open_touch_counts_its_own_wildcard_and_refuses_a_later_one() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        let _ = l.record(&s, Some(e), Some("r1"), false, &keys("m#a"));
+        let _ = l.record(&s, Some(e), Some("p1"), true, &keys("p#b"));
+        assert_eq!(l.open_touch(&s, &[], &[], false), None, "nothing opened");
+        let (epoch, generation) = l.open_touch(&s, &["*"], &["p1"], true).expect("opened");
+        assert_eq!(epoch, e, "the epoch is kept");
+        assert!(!l.is_delivered(&s, "m#a"), "its own wildcard applied");
+        assert!(
+            !l.is_delivered(&s, "p#b"),
+            "p1 was forgotten before it settled"
+        );
+        assert_eq!(
+            l.record_with_generation(
+                &s,
+                Some(epoch),
+                Some(generation),
+                Some("t1"),
+                false,
+                &keys("m#c")
+            ),
+            RecordOutcome::Recorded,
+            "its own wildcard is already counted"
+        );
+        let (epoch, generation) = l.open_touch(&s, &[], &[], true).expect("opened");
+        l.forget_all(&s);
+        assert_eq!(
+            l.record_with_generation(
+                &s,
+                Some(epoch),
+                Some(generation),
+                Some("t2"),
+                false,
+                &keys("m#d")
+            ),
+            RecordOutcome::StaleGeneration
         );
     }
 
