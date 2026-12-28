@@ -307,7 +307,6 @@ fn default_triggers() -> Vec<String> {
 #[derive(Debug, Clone)]
 pub struct ManifestWorkflowConnector {
     pub manifest: WorkflowConnectorManifest,
-    pub manifest_path: PathBuf,
 }
 
 impl ManifestWorkflowConnector {
@@ -324,15 +323,12 @@ impl ManifestWorkflowConnector {
                 "workflow-connector manifest must not declare connector_id \"git\""
             ));
         }
-        Ok(Self {
-            manifest,
-            manifest_path,
-        })
+        Ok(Self { manifest })
     }
 
     pub fn from_file(root: &Path) -> Result<Self> {
         // Check NEUROSTRATA_WORKFLOW_CONNECTOR_FILE env var
-        if let Some(env_path) = std::env::var("NEUROSTRATA_WORKFLOW_CONNECTOR_FILE").ok() {
+        if let Ok(env_path) = std::env::var("NEUROSTRATA_WORKFLOW_CONNECTOR_FILE") {
             let env_path = PathBuf::from(env_path);
             if env_path.is_file() {
                 return Self::load_manifest_file(env_path);
