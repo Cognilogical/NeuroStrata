@@ -1914,6 +1914,11 @@ async fn hand_over_session(
         let folder = claim::scope_of(Some(&task_value(&task)))
             .1
             .filter(|w| !w.is_empty());
+        // The new session's proof in the start folder follows the repeat
+        // claim's rule: only the principal the old claim was taken under (or
+        // an admin/owner) may have a folder signed for the new session id.
+        let may_sign = super::is_admin_or_owner(principal)
+            || super::claim_principal(&task.payload) == Some(principal);
         claim::hand_over(&mut c, to, &at, note.clone());
         let mut noted = annotate(&task, &note_ctx(&task, new, note));
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);
@@ -1933,7 +1938,14 @@ async fn hand_over_session(
         did.did
             .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
         if let Some(w) = folder.filter(|w| !crate::paths::same_location(w, &root_str)) {
-            moved_elsewhere.push(task.id.clone());
+            if may_sign {
+                moved_elsewhere.push(task.id.clone());
+            } else {
+                tracing::warn!(
+                    task_id = %task.id,
+                    "handover by another principal than the claim's: no session proof written"
+                );
+            }
             if !elsewhere.iter().any(|e| crate::paths::same_location(e, &w)) {
                 elsewhere.push(w);
             }

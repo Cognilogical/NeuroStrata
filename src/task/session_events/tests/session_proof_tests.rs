@@ -87,7 +87,13 @@ async fn a_compaction_keeps_its_note_when_the_claim_is_for_another_worktree() {
 async fn an_end_ends_a_claim_for_another_worktree_for_the_clear_handover() {
     let f = fixture().await;
     let wt = side_worktree(&f);
-    let id = claim_for_worktree(&f, "ses-a", &wt).await;
+    // Claimed under the principal that reports the end and the start, as a
+    // plugin does: the handover signs the new session only for it.
+    let id = crate::server::with_authenticated_principal(
+        "local-user",
+        claim_for_worktree(&f, "ses-a", &wt),
+    )
+    .await;
     let now = chrono::Utc::now().timestamp();
     let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
     assert_eq!(ended["skipped"], Value::Null, "{ended}");
@@ -297,7 +303,13 @@ async fn a_proof_written_during_a_refresh_keeps_its_signature() {
 async fn a_failed_rules_read_still_writes_the_handover_proof() {
     let f = fixture().await;
     let wt = side_worktree(&f);
-    let id = claim_for_worktree(&f, "ses-a", &wt).await;
+    // Claimed under the principal that reports the end and the start, as a
+    // plugin does: the handover signs the new session only for it.
+    let id = crate::server::with_authenticated_principal(
+        "local-user",
+        claim_for_worktree(&f, "ses-a", &wt),
+    )
+    .await;
     let now = chrono::Utc::now().timestamp();
     let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
     assert_eq!(ended["skipped"], Value::Null, "{ended}");
@@ -820,10 +832,14 @@ async fn a_repeat_claim_without_a_worktree_keeps_the_task_in_its_worktree() {
     assert_eq!(session_file(Path::new(&wt))["task_id"], json!(id));
 }
 
-/// An unreadable verify key is no evidence: a refresh keeps the proof as
-/// it is, and once the key is back the session's compaction passes.
+/// An unreadable verify key is no evidence: the refresh's scan reads the
+/// proof as unverified and keeps it as it is, and once the key is back the
+/// session's compaction passes. The flag is thread-local and the persist step
+/// runs on a blocking thread, so this covers the scan only;
+/// `persist_keeps_a_taskless_proof_it_cannot_verify_under_the_lock` covers
+/// the keep under the lock.
 #[tokio::test]
-async fn an_unreadable_verify_key_keeps_the_proof() {
+async fn a_refresh_scan_keeps_a_proof_it_cannot_verify() {
     let f = fixture().await;
     let wt = side_worktree(&f);
     claim_for_worktree(&f, "ses-a", &wt).await;
@@ -1237,5 +1253,32 @@ async fn releasing_a_task_drops_its_worktree_entry_while_another_claim_is_held()
     assert!(
         here["sessions"]["ses-a"]["attestation"].is_string(),
         "{here}"
+    );
+}
+
+/// The /clear handover signs the new session in the start folder only for
+/// the principal the old claim was taken under (or an admin/owner), as a
+/// repeat claim does: another principal that reports the old session's end
+/// and the new start moves the claim but gets no proof for the new id.
+#[tokio::test]
+async fn a_handover_by_another_principal_signs_no_proof() {
+    ensure_test_credential_tokens();
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let id =
+        crate::server::with_authenticated_principal("alice", claim_for_worktree(&f, "ses-a", &wt))
+            .await;
+    let now = chrono::Utc::now().timestamp();
+    let ended = send(&f, "mallory", event("end", "ses-a", &f.root()), now).await;
+    assert_eq!(ended["skipped"], Value::Null, "{ended}");
+    let mut start = event("start", "ses-v", &f.root());
+    start["replaces"] = json!("ses-a");
+    start["replaced_ended"] = json!(true);
+    send(&f, "mallory", start, now + 1).await;
+    assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-v");
+    let file = session_file(f.repo.path());
+    assert!(
+        !file["sessions"]["ses-v"]["attestation"].is_string(),
+        "another principal got ses-v signed into the start folder: {file}"
     );
 }
