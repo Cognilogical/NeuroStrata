@@ -264,13 +264,11 @@ fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRu
         .iter()
         .map(|line| line.as_str().map(str::to_string))
         .collect::<Option<_>>()?;
-    let listed = file.get(GOLDEN_RULE_SOURCES_KEY)?.as_array()?;
-    if listed.len() > MAX_GOLDEN_RULE_SOURCES {
+    let raw = file.get(GOLDEN_RULE_SOURCES_KEY)?;
+    if !sources_within_bounds(raw) {
         return None;
     }
-    if serde_json::to_vec(listed).map_or(true, |b| b.len() > MAX_GOLDEN_RULE_SOURCES_BYTES) {
-        return None;
-    }
+    let listed = raw.as_array()?;
     let sources: Vec<WrittenSource> = listed
         .iter()
         .map(|entry| {
@@ -352,8 +350,17 @@ pub(super) fn sources_value(rules: &[GoldenRule], lines: &[String]) -> Option<Va
         return None;
     }
     let value = sources_list(rules, lines);
-    let bytes = serde_json::to_vec(&value).map_or(usize::MAX, |b| b.len());
-    (bytes <= MAX_GOLDEN_RULE_SOURCES_BYTES).then_some(value)
+    sources_within_bounds(&value).then_some(value)
+}
+
+/// Whether a [`GOLDEN_RULE_SOURCES_KEY`] value is within
+/// [`MAX_GOLDEN_RULE_SOURCES`] entries and [`MAX_GOLDEN_RULE_SOURCES_BYTES`]
+/// bytes, the one check the writer and the reader share.
+pub(super) fn sources_within_bounds(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|list| list.len() <= MAX_GOLDEN_RULE_SOURCES)
+        && serde_json::to_vec(value).is_ok_and(|b| b.len() <= MAX_GOLDEN_RULE_SOURCES_BYTES)
 }
 
 fn sources_list(rules: &[GoldenRule], lines: &[String]) -> Value {

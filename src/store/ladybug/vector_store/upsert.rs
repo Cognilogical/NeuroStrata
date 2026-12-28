@@ -1186,7 +1186,7 @@ impl LadybugStore {
                         why: "edge materialization failed".to_string(),
                         skipped: "this edge materialization".to_string(),
                     });
-                    eprintln!("[neurostrata:write-shape] edge query error: {}", e);
+                    crate::util::stderr_line(format_args!("[neurostrata:write-shape] edge query error: {}", e));
                 }
             }
 

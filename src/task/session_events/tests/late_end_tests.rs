@@ -207,6 +207,7 @@ async fn a_retry_after_a_partial_write_ends_the_claim_that_missed_it() {
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(false),
         fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+        fail_list_global: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn VectorStore> = flaky.clone();
     let mut body = event("end", "ses-a", &f.root());
@@ -257,6 +258,7 @@ async fn an_untimed_retry_after_a_partial_write_ends_the_claim_that_missed_it() 
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(false),
         fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+        fail_list_global: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn VectorStore> = flaky.clone();
     let mut body = event("end", "ses-a", &f.root());
