@@ -718,6 +718,16 @@ pub(crate) async fn handle_session_event_at(
                 did: &mut did,
             };
             compact_session(&mut w, session, &handoff, timed_at).await;
+            let rows = match in_progress_tasks(&store, &namespace, now).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    did.failed.push(e);
+                    Vec::new()
+                }
+            };
+            let mut out = did.into_reply();
+            out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy(), now));
+            return out;
         }
     }
     did.into_reply()
@@ -968,7 +978,7 @@ fn untimed_handoff(note: &str) -> Option<(&str, &str)> {
 }
 
 /// A handoff note split as `(reason, stamp, body)`.
-fn handoff_parts(note: &str) -> Option<(&str, &str, &str)> {
+pub(super) fn handoff_parts(note: &str) -> Option<(&str, &str, &str)> {
     let rest = note.strip_prefix("handoff (")?;
     let stamp_len = utc(0).len();
     rest.match_indices("): ").find_map(|(i, _)| {
@@ -1758,10 +1768,21 @@ async fn note_session_tasks(
         }
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
-        if let Err(e) = save_task(w.store, w.namespace, &task.id, vector, task.payload).await {
+        let payload = task.payload.clone();
+        if let Err(e) = save_task(w.store, w.namespace, &task.id, vector, payload).await {
             tracing::warn!("session {session}: handoff on {} not saved: {e}", task.id);
             w.did.failed.push(format!("{}: {e}", task.id));
             continue;
+        }
+        if write_handoff {
+            super::refresh_handoff_after_note(
+                w.store,
+                w.namespace,
+                &task,
+                &[w.root.to_path_buf()],
+                Some(session),
+            )
+            .await;
         }
         if !write_handoff && !ending {
             // Only the event id was recorded: nothing to report.
