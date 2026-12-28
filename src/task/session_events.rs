@@ -587,11 +587,13 @@ pub(crate) async fn handle_session_event_at(
     // caller-identity gate below (#746 P2-8/F0115): the two can never disagree
     // about what the file said.
     let evidence = session_file_evidence(&root, &namespace, session);
+    // Every kind: a start that replaces a session moves claims, and nothing
+    // may change on a file that could not be read.
+    if matches!(evidence, SessionFileEvidence::Unreadable) {
+        tracing::warn!(namespace = %namespace, "session event skipped: the session file could not be read");
+        return reply(vec![], Some(SESSION_FILE_UNREADABLE));
+    }
     if matches!(kind, SessionEventKind::End | SessionEventKind::Compact) {
-        if matches!(evidence, SessionFileEvidence::Unreadable) {
-            tracing::warn!(namespace = %namespace, "session event skipped: the session file could not be read");
-            return reply(vec![], Some(SESSION_FILE_UNREADABLE));
-        }
         match session_authorized_for_mutation(&store, &namespace, evidence, session, principal, now)
             .await
         {
