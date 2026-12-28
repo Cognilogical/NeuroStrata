@@ -1130,14 +1130,29 @@ fn one_failed_session_file_read_never_clears_a_live_claim() {
         assert_eq!(written["task_id"], json!(id), "{written}");
         assert!(written["session_attestation"].is_string(), "{written}");
         let collected = collect(&base).await;
-        for nth in 0..8 {
+        let mut fired = 0;
+        for nth in 0..16 {
+            let before = std::fs::read(&path).unwrap();
             *super::super::FAILING_SESSION_READ_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), nth));
             refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
-            *super::super::FAILING_SESSION_READ_AT
+            // The seam clears itself when the read it names fails.
+            let failed = super::super::FAILING_SESSION_READ_AT
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .is_none();
+            if !failed {
+                // Fewer reads than `nth`: every read was covered.
+                break;
+            }
+            fired += 1;
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "read {nth} failed, yet the file was written"
+            );
             let file = stored_session(root.path());
             assert_eq!(file["task_id"], json!(id), "read {nth}: {file}");
             assert_eq!(
@@ -1150,5 +1165,6 @@ fn one_failed_session_file_read_never_clears_a_live_claim() {
                 "read {nth}: {file}"
             );
         }
+        assert!(fired >= 3, "only {fired} reads were exercised");
     });
 }
