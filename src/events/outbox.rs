@@ -108,8 +108,9 @@ pub const OFFSETS_FILE_NAME: &str = "event-outbox.offsets.json";
 /// (append, acknowledgment, dead-lettering), and released when it ends, not
 /// held for an instance's lifetime. Readers take only `inner`. It serialises
 /// independent handles and daemon processes against the same directory, so
-/// only one of them at a time can allocate sequences and rewrite offsets. Threads on one handle take turns
-/// through the handle's own gate first (`EventOutbox::op_lock`).
+/// only one of them at a time can allocate sequences and rewrite offsets.
+/// Threads on one handle take turns through the handle's own gate first
+/// (`EventOutbox::op_lock`).
 pub const INSTANCE_LOCK_FILE_NAME: &str = "event-outbox.instance.lock";
 
 /// How long a caller waits for its turn and [`INSTANCE_LOCK_FILE_NAME`]
@@ -902,7 +903,7 @@ impl EventOutbox {
     }
 
     /// Serialise one cross-handle / cross-process critical section. The lock
-    /// is per operation, never per instance: a restart can open a second
+    /// is taken per operation, not held per instance: a restart can open a second
     /// handle while the previous bus's dispatcher is still alive. It is not
     /// reentrant: calling it again from inside `f` on the same handle waits
     /// for itself and times out.
