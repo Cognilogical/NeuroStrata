@@ -8393,8 +8393,9 @@ async fn get_snapshot_reading_with_delivery(
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
         // Session file is shared: store public-only Golden Rules, never the
-        // caller's restricted view. A failed read leaves the file as it is
-        // rather than replacing its rules with an empty list.
+        // caller's restricted view. A failed read keeps the file's rules
+        // rather than replacing them with an empty list; the rest of the
+        // file is refreshed as usual.
         match crate::task::try_collect_golden_rules_public_with_local(
             &store,
             namespace,
@@ -8417,8 +8418,17 @@ async fn get_snapshot_reading_with_delivery(
                 tracing::warn!(
                     operation = "get_snapshot",
                     error = %err,
-                    "could not read public Golden Rules; leaving the session file as it is"
+                    "could not read public Golden Rules; the session file keeps its rules"
                 );
+                crate::task::refresh_active_session_file_or_keep_rules(
+                    &store,
+                    std::path::Path::new(root_str),
+                    namespace,
+                    None,
+                    None,
+                    active_task.as_deref(),
+                )
+                .await;
             }
         }
     }
@@ -40252,9 +40262,9 @@ mod snapshot_narrow_read_tests {
         assert_ne!(state["last_run_ts"], json!(last_run_ts), "the doctor ran");
     }
 
-    /// A snapshot whose public Golden Rules read fails leaves the shared
-    /// session file untouched instead of overwriting its rules with an empty
-    /// list.
+    /// A snapshot whose public Golden Rules read fails keeps the shared
+    /// session file's rules instead of overwriting them with an empty list,
+    /// and still refreshes the rest: a task no longer in progress is dropped.
     #[tokio::test]
     async fn a_failed_public_golden_rules_read_keeps_the_session_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -40288,7 +40298,14 @@ mod snapshot_narrow_read_tests {
         );
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
-        assert_eq!(after, before, "a failed read must not clear the rules");
+        assert_eq!(
+            after["golden_rules"], before["golden_rules"],
+            "a failed read must not clear the rules: {after}"
+        );
+        assert!(
+            after.get("task_id").is_none(),
+            "the rest of the file is refreshed: {after}"
+        );
     }
 
     /// When the generation bracket never settles, only the target section is

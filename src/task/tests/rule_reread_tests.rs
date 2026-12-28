@@ -519,6 +519,40 @@ fn a_claim_with_a_failed_rule_collection_writes_the_claim() {
     });
 }
 
+/// The same through `task_update`: an update that claims the task while the
+/// rule collection fails writes the claim and keeps the file's rules.
+#[test]
+fn an_update_claim_with_a_failed_rule_collection_writes_the_claim() {
+    with_store(|base, root| async move {
+        put_rule(&base, "global", "g-a", "first text", json!({})).await;
+        refresh_active_session_file(&base, root.path(), NS, &collect(&base).await, None, None)
+            .await;
+        let before = stored_session(root.path());
+        put_rule(&base, "global", "g-b", "added later", json!({})).await;
+        let id = create_task(&base, NS, "update claim with a failing collection", 2).await;
+        let mut faulty = FaultStore::new(base.clone());
+        faulty.fail_list_namespace = Some("global".to_string());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        let (sid, agent) = ("ses-update", "agent-update");
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": NS, "id": id, "status": "in_progress", "assignee": agent,
+                "session_id": sid, "worktree": root.path().to_string_lossy()
+            }),
+            emb(),
+            faulty,
+        )
+        .await;
+
+        let file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(id), "{reply}\n{file}");
+        assert_eq!(file["sessions"][sid]["task_id"], json!(id), "{file}");
+        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
+        assert!(!file["golden_rules"].to_string().contains("added later"));
+    });
+}
+
 /// A source list longer than the cap is not trusted: the file does not say
 /// which rules it holds. One at the cap still does.
 #[test]
@@ -1265,16 +1299,10 @@ fn one_failed_session_file_read_never_clears_a_live_claim() {
         let mut fired = 0;
         for nth in 0..16 {
             let before = std::fs::read(&path).unwrap();
-            *super::super::FAILING_SESSION_READ_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), nth));
+            super::super::fail_session_read_at(&path, nth);
             refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
             // The seam clears itself when the read it names fails.
-            let failed = super::super::FAILING_SESSION_READ_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .is_none();
+            let failed = super::super::session_read_failure_fired(&path);
             if !failed {
                 // Fewer reads than `nth`: every read was covered.
                 break;

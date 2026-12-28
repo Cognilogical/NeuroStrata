@@ -91,9 +91,9 @@ async fn a_failed_evidence_read_is_retried_like_the_folder_check_read() {
         let session = format!("ses-e{i}");
         seed(&f.store, &task, (session.as_str(), None), &wt, NOW).await;
         // The first read (folder check) works; the second (evidence) fails.
-        *crate::task::FAILING_SESSION_READ_AT.lock().unwrap() = Some((path.clone(), 1));
+        crate::task::fail_session_read_at(&path, 1);
         let skipped = send(&f, principal, event("end", &session, &wt), NOW + 5).await;
-        *crate::task::FAILING_SESSION_READ_AT.lock().unwrap() = None;
+        crate::task::session_read_failure_fired(&path);
         assert_eq!(
             skipped["skipped"],
             json!(SESSION_FILE_UNREADABLE),
@@ -105,6 +105,27 @@ async fn a_failed_evidence_read_is_retried_like_the_folder_check_read() {
             "{principal}"
         );
     }
+
+    // A start that replaces a session moves nothing on a failed second read.
+    seed(&f.store, "t-evidence-start", ("ses-old", None), &wt, NOW).await;
+    let mut start = event("start", "ses-new", &wt);
+    start["replaces"] = json!("ses-old");
+    crate::task::fail_session_read_at(&path, 1);
+    let skipped = send(&f, "admin", start, NOW + 5).await;
+    crate::task::session_read_failure_fired(&path);
+    assert_eq!(
+        skipped["skipped"],
+        json!(SESSION_FILE_UNREADABLE),
+        "{skipped}"
+    );
+    assert!(skipped["error"].is_string(), "{skipped}");
+    assert_eq!(
+        claim_of(&f.store, "t-evidence-start")
+            .await
+            .holder
+            .session_id,
+        "ses-old"
+    );
 }
 
 #[cfg(test)]

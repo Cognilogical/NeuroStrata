@@ -5497,17 +5497,15 @@ pub(crate) fn read_session_bytes(
     }
     #[cfg(test)]
     {
-        let mut nth = FAILING_SESSION_READ_AT
+        let mut slots = FAILING_SESSION_READ_AT
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((path, left)) = nth.as_mut() {
-            if path == session_path {
-                if *left == 0 {
-                    *nth = None;
-                    return Err(std::io::Error::other("injected session-file read failure"));
-                }
-                *left -= 1;
+        if let Some(at) = slots.iter().position(|(path, _)| path == session_path) {
+            if slots[at].1 == 0 {
+                slots.remove(at);
+                return Err(std::io::Error::other("injected session-file read failure"));
             }
+            slots[at].1 -= 1;
         }
     }
     match std::fs::read(session_path) {
@@ -5522,11 +5520,32 @@ pub(crate) fn read_session_bytes(
 static FAILING_SESSION_READS: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Test seam: the session file whose read fails once, after this many reads
-/// of it succeed.
+/// Test seam: session files whose read fails once, each after this many
+/// reads of it succeed. Keyed by path, so parallel tests keep their own.
 #[cfg(test)]
-static FAILING_SESSION_READ_AT: std::sync::Mutex<Option<(std::path::PathBuf, usize)>> =
-    std::sync::Mutex::new(None);
+static FAILING_SESSION_READ_AT: std::sync::Mutex<Vec<(std::path::PathBuf, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Arms [`FAILING_SESSION_READ_AT`] for `path`, replacing its earlier slot.
+#[cfg(test)]
+pub(crate) fn fail_session_read_at(path: &std::path::Path, after: usize) {
+    let mut slots = FAILING_SESSION_READ_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    slots.retain(|(p, _)| p != path);
+    slots.push((path.to_path_buf(), after));
+}
+
+/// Disarms `path`'s slot; true when it had already fired (the slot is gone).
+#[cfg(test)]
+pub(crate) fn session_read_failure_fired(path: &std::path::Path) -> bool {
+    let mut slots = FAILING_SESSION_READ_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let armed = slots.iter().any(|(p, _)| p == path);
+    slots.retain(|(p, _)| p != path);
+    !armed
+}
 
 /// The task id the session file at `project_root` currently names, if any,
 /// and the session id written with it.
