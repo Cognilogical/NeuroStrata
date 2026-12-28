@@ -1358,6 +1358,80 @@ async fn a_handover_by_another_principal_signs_no_proof() {
     assert_eq!(compact["skipped"], Value::Null, "{compact}");
 }
 
+/// The recorded principal of the task's current claim cycle.
+async fn principal_of(f: &Fixture, id: &str) -> Option<String> {
+    let (task, _) = load_task(&f.store, NS, id).await.unwrap();
+    super::super::super::claim_principal(&task.payload).map(str::to_string)
+}
+
+/// An admin or owner may hand over any claim: the new session is signed in
+/// the start folder, and the claim then runs under the reporter.
+#[tokio::test]
+async fn a_handover_by_an_admin_or_owner_signs_the_new_session() {
+    ensure_test_credential_tokens();
+    for reporter in ["admin", "owner"] {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let id = crate::server::with_authenticated_principal(
+            "alice",
+            claim_for_worktree(&f, "ses-a", &wt),
+        )
+        .await;
+        let now = chrono::Utc::now().timestamp();
+        let ended = send(&f, reporter, event("end", "ses-a", &f.root()), now).await;
+        assert_eq!(ended["skipped"], Value::Null, "{reporter}: {ended}");
+        let mut start = event("start", NEW_SESSION, &f.root());
+        start["replaces"] = json!("ses-a");
+        start["replaced_ended"] = json!(true);
+        send(&f, reporter, start, now + 1).await;
+        assert_eq!(claim_of(&f.store, &id).await.holder.session_id, NEW_SESSION);
+        let file = session_file(f.repo.path());
+        assert!(
+            file["sessions"][NEW_SESSION]["attestation"].is_string(),
+            "{reporter}: the new session was not signed: {file}"
+        );
+        assert_eq!(principal_of(&f, &id).await.as_deref(), Some(reporter));
+    }
+}
+
+/// One handover can move claims the reporter may sign and claims it may not:
+/// each claim is judged on its own principal. The reporter's own claim is
+/// signed and runs under the reporter; the other keeps its principal.
+#[tokio::test]
+async fn a_mixed_handover_judges_each_claim_on_its_own_principal() {
+    ensure_test_credential_tokens();
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let own =
+        crate::server::with_authenticated_principal("alice", claim_for_worktree(&f, "ses-a", &wt))
+            .await;
+    let other =
+        crate::server::with_authenticated_principal("bob", claim_for_worktree(&f, "ses-a", &wt))
+            .await;
+    let now = chrono::Utc::now().timestamp();
+    let ended = send(&f, "alice", event("end", "ses-a", &f.root()), now).await;
+    assert_eq!(ended["skipped"], Value::Null, "{ended}");
+    let mut start = event("start", NEW_SESSION, &f.root());
+    start["replaces"] = json!("ses-a");
+    start["replaced_ended"] = json!(true);
+    send(&f, "alice", start, now + 1).await;
+    assert_eq!(
+        claim_of(&f.store, &own).await.holder.session_id,
+        NEW_SESSION
+    );
+    assert_eq!(
+        claim_of(&f.store, &other).await.holder.session_id,
+        NEW_SESSION
+    );
+    let file = session_file(f.repo.path());
+    assert!(
+        file["sessions"][NEW_SESSION]["attestation"].is_string(),
+        "alice's own claim did not get the new session signed: {file}"
+    );
+    assert_eq!(principal_of(&f, &own).await.as_deref(), Some("alice"));
+    assert_eq!(principal_of(&f, &other).await.as_deref(), Some("bob"));
+}
+
 /// A claim with no principal recorded for its cycle (taken by an older
 /// daemon, or through a claim route that records none) is handed over as
 /// before for an anonymous reporter, the default setup: the new session is
