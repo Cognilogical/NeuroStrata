@@ -947,3 +947,22 @@ async fn task_scope_drops_done_text_under_another_key_as_documented() {
         .expect("re-read answers")
         .is_none());
 }
+
+#[tokio::test]
+async fn task_scope_full_slice_that_fills_the_page_is_not_exhausted() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    // limit 2 -> a 3-row slice: one archived row, then two eligible rows fill
+    // the page on the slice's last row; a fourth eligible row is left behind.
+    put_task_row(&store, "t-a-archived", v.clone(), json!({"archived": true})).await;
+    put_task_row(&store, "t-b", vec![0.9, 0.1, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-c", vec![0.8, 0.2, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-d", vec![0.7, 0.3, 0.0, 0.0], json!({})).await;
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(2))
+        .await
+        .expect("task lookup answers");
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-b", "t-c"]);
+    assert!(!page.exhausted, "a full slice may hide more rows");
+}

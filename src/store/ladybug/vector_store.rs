@@ -376,8 +376,13 @@ impl VectorStore for LadybugStore {
                 let mut sql_rows = 0usize;
                 let mut stopped_at_limit = false;
                 for row in result {
-                    // A row that fails to read is an error, never proof that
-                    // another row exists past the limit.
+                    // In the task scope a row that fails to read is an error,
+                    // never proof that another row exists past the limit. The
+                    // other scopes stop at the limit without reading, as before.
+                    if !is_task_scope && out.len() >= limit {
+                        stopped_at_limit = true;
+                        break;
+                    }
                     let row = row.row_result()?;
                     if out.len() >= limit {
                         stopped_at_limit = true;
