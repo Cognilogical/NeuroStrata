@@ -297,7 +297,7 @@ pub fn put_meaning_kept_first(
 
 /// Moves the `MEANING_KEPT` items with the best `rank` to the front, best
 /// first, keeping the order of the rest; items without a rank stay put.
-pub fn put_best_ranked_first<T>(items: &mut Vec<T>, rank: impl Fn(&T) -> Option<usize>) {
+fn put_best_ranked_first<T>(items: &mut Vec<T>, rank: impl Fn(&T) -> Option<usize>) {
     let mut ranked: Vec<(usize, usize)> = items
         .iter()
         .enumerate()
