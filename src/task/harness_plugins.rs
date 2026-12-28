@@ -7281,6 +7281,70 @@ export default {};
         assert!(plugin["config_wired"].is_null(), "{report}");
     }
 
+    /// A shared core file that cannot be written (a folder stands at its
+    /// path), with every adapter file normal, leaves the harness unwired and
+    /// writes no loader: the adapter would import a missing core.
+    #[test]
+    fn an_unwritable_core_file_leaves_the_harness_unwired() {
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path();
+        std::fs::create_dir_all(project.join(".opencode")).unwrap();
+        std::fs::create_dir_all(project.join(".NeuroStrata/plugins/core/dist/index.js")).unwrap();
+
+        let report = auto_install_detected_plugins(
+            project,
+            ConfigNamespace::Set("TestProj"),
+            Some("opencode"),
+        );
+        let warnings = report["warnings"].as_array().unwrap();
+        assert!(
+            warnings.iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("index.js") && s.contains("not a regular file"))),
+            "{report}"
+        );
+        assert!(
+            warnings.iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("skip wiring opencode"))),
+            "{report}"
+        );
+        assert!(
+            report["installed_plugins"].as_array().unwrap().is_empty(),
+            "{report}"
+        );
+        assert!(!project.join(".opencode/plugins/neurostrata.js").exists());
+    }
+
+    /// A loader that cannot be written (a folder stands at its path) is
+    /// reported and leaves OpenCode unwired, as the API doc says.
+    #[test]
+    fn an_unwritable_loader_leaves_opencode_unwired() {
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path();
+        std::fs::create_dir_all(project.join(".opencode/plugins/neurostrata.js")).unwrap();
+
+        let report = auto_install_detected_plugins(
+            project,
+            ConfigNamespace::Set("TestProj"),
+            Some("opencode"),
+        );
+        assert!(
+            report["warnings"].as_array().unwrap().iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("write OpenCode loader"))),
+            "{report}"
+        );
+        assert!(project.join(".opencode/plugins/neurostrata.js").is_dir());
+        let plugin = &report["installed_plugins"][0];
+        assert_eq!(plugin["harness"], "opencode", "{report}");
+        assert!(plugin["config_wired"].is_null(), "{report}");
+    }
+
     /// #368 F4/F10: a tracked `.codex` symlink must not redirect the hook or
     /// metadata write into a user file; the absolute runner path in the
     /// untracked hooks.json is added once to the local git exclude.
