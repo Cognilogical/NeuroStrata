@@ -210,8 +210,10 @@ fi
 # A Markdown name with a newline, or one that looks like pathspec magic
 # (`:notes.md`), is scanned as the file it names. Neither name can exist on
 # Windows, so the cases run only where they can.
+odd_index=0
 for odd in $'a\nb.md' ':notes.md'; do
-    odd_repo="$TMP/odd-name-$RANDOM"
+    odd_index=$((odd_index + 1))
+    odd_repo="$TMP/odd-name-$odd_index"
     new_repo "$odd_repo"
     if ( : > "$odd_repo/$odd" ) 2>/dev/null; then
         printf 'TODO: work item in an odd file name\n' > "$odd_repo/$odd"

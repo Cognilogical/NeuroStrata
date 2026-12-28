@@ -52,8 +52,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// (Git connector `changed_paths`, doc gate `watched_added_lines`).
 ///
 /// Baseline, named deliberately: the branch's own changes,
-/// `<merge-base of origin/main and HEAD>..HEAD`, when `origin/main`
-/// resolves; else `@{u}..HEAD` when an upstream resolves; else `None`.
+/// `<merge-base of origin/main and HEAD>..HEAD`, when `origin/main` and HEAD
+/// have a merge base; else `@{u}..HEAD` when an upstream resolves; else
+/// `None`. `origin/main` is the local remote-tracking ref, as last fetched.
 /// Not `@{u}..HEAD` first: after a merge of main that range holds main's own
 /// changes, and it drops the branch's commits from before its last push (a
 /// doc updated there no longer counts).

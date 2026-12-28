@@ -257,16 +257,24 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
         }
         // Successful Git inspection of a tracked file is authoritative,
         // including deletion-only diffs. Otherwise (a comparison failed, or
-        // the file is new, untracked or deleted from the index) the whole
-        // working file counts, together with what the comparisons found: a
+        // the file is new, untracked or deleted from the index) the working
+        // file as read counts, together with what the comparisons found: a
         // line the commits added may be gone from the working file.
         if tracked && !failed {
             return added.join("\n");
         }
-        added.push(std::fs::read_to_string(root.join(rel_path)).unwrap_or_default());
+        added.push(read_lossy(&root.join(rel_path)));
         return added.join("\n");
     }
-    std::fs::read_to_string(root.join(rel_path)).unwrap_or_default()
+    read_lossy(&root.join(rel_path))
+}
+
+/// A file's text with invalid UTF-8 replaced, so one stray byte does not
+/// hide the rest; a file that cannot be read (missing, no access) is empty.
+fn read_lossy(path: &Path) -> String {
+    std::fs::read(path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
 }
 
 pub fn evaluate_doc_gate(
@@ -1000,8 +1008,8 @@ mod tests {
     #[test]
     fn a_surface_change_merged_in_from_main_is_not_the_branch_change() {
         // main changes the surface without the doc; the branch merges main.
-        // Only the branch's own changes are judged, so main's change is not
-        // charged to it.
+        // Only the branch's own changes against the fetched origin/main are
+        // judged, so main's change is not charged to it.
         let tmp_dir = tempfile::tempdir().unwrap();
         let root = tmp_dir.path();
         co_change_fixture(root);
@@ -1260,23 +1268,50 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_comparison_keeps_the_additions_the_others_found() {
+    fn a_failed_comparison_of_a_tracked_file_counts_the_whole_file() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let root = tmp_dir.path();
         committed_api_fixture(root);
-        // The working file drops the API again, and a corrupt index makes the
-        // HEAD-to-working-tree comparison fail; the committed range still works.
-        std::fs::write(root.join("src").join("api.rs"), "fn keep() {}\n").unwrap();
-        std::fs::write(root.join(".git").join("index"), "not an index").unwrap();
+        // Remove the baseline copy of src/api.rs from the object store: the
+        // committed comparison fails, while the index (so `ls-files`) and the
+        // HEAD-to-working-tree comparison still work.
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "refs/remotes/origin/main:src/api.rs"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let blob = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        std::fs::remove_file(
+            root.join(".git")
+                .join("objects")
+                .join(&blob[..2])
+                .join(&blob[2..]),
+        )
+        .unwrap();
 
         let added = watched_added_lines(root, "src/api.rs");
         assert!(
             added.contains("pub fn gone_api()"),
-            "committed addition lost when a comparison failed: {added:?}"
+            "a failed comparison must count the whole file: {added:?}"
         );
+    }
+
+    #[test]
+    fn a_non_utf8_working_file_is_still_scanned() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        committed_api_fixture(root);
+        run_git(root, &["rm", "-q", "--cached", "src/api.rs"]);
+        std::fs::write(
+            root.join("src").join("api.rs"),
+            b"// caf\xe9\npub trait Hidden {}\n".as_slice(),
+        )
+        .unwrap();
+
+        let added = watched_added_lines(root, "src/api.rs");
         assert!(
-            added.contains("fn keep()"),
-            "whole file not counted: {added:?}"
+            added.contains("pub trait Hidden"),
+            "file not scanned: {added:?}"
         );
     }
 
