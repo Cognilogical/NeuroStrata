@@ -4042,6 +4042,12 @@ fn proxy_client() -> reqwest::Client {
 /// the caller's worktree. Stamp it onto `tools/call` arguments that carry no
 /// explicit root, so downstream task handlers attribute the call to the right
 /// worktree instead of the daemon's global checkout.
+///
+/// A `task_claim` or `task_update` (an update can claim a task) that names
+/// another `worktree` or `project_root` gets the `cwd` too. That root still
+/// decides where the claim is recorded; `cwd` tells the daemon the folder the
+/// session runs in, so it can sign the session's proof there and the
+/// session's own end and compaction reports from that folder are not refused.
 fn inject_proxy_caller_cwd(request: &Value, caller_cwd: Option<&std::path::Path>) -> Value {
     let is_tools_call = request.get("method").and_then(|v| v.as_str()) == Some("tools/call");
     let (Some(cwd_path), true) = (caller_cwd, is_tools_call) else {
@@ -4054,7 +4060,19 @@ fn inject_proxy_caller_cwd(request: &Value, caller_cwd: Option<&std::path::Path>
     else {
         return request.clone();
     };
-    let has_explicit_root = ["cwd", "worktree", "project_root"].iter().any(|key| {
+    let is_claim = matches!(
+        request
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str()),
+        Some("neurostrata_task_claim" | "neurostrata_task_update")
+    );
+    let roots: &[&str] = if is_claim {
+        &["cwd"]
+    } else {
+        &["cwd", "worktree", "project_root"]
+    };
+    let has_explicit_root = roots.iter().any(|key| {
         args.get(*key)
             .and_then(|v| v.as_str())
             .map(|s| !s.is_empty())
@@ -17490,25 +17508,45 @@ mod tests {
         // The request is cloned, never mutated in place.
         assert!(req["params"]["arguments"].get("cwd").is_none());
 
-        for key in ["cwd", "worktree", "project_root"] {
-            let mut args = serde_json::Map::new();
-            args.insert("id".to_string(), serde_json::json!("t"));
-            args.insert(key.to_string(), serde_json::json!("/explicit/root"));
-            let explicit = serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "tools/call",
-                "params": { "name": "neurostrata_task_claim", "arguments": args }
-            });
-            let out = inject_proxy_caller_cwd(&explicit, Some(cwd));
-            assert_eq!(
-                out["params"]["arguments"][key],
-                serde_json::json!("/explicit/root"),
-                "explicit {key} must be preserved"
-            );
-            assert!(
-                out["params"]["arguments"].get("cwd").is_none() || key == "cwd",
-                "no cwd should be injected when {key} is already present"
-            );
+        for tool in [
+            "neurostrata_task_claim",
+            "neurostrata_task_update",
+            "neurostrata_task_get",
+        ] {
+            for key in ["cwd", "worktree", "project_root"] {
+                let mut args = serde_json::Map::new();
+                args.insert("id".to_string(), serde_json::json!("t"));
+                args.insert(key.to_string(), serde_json::json!("/explicit/root"));
+                let explicit = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                });
+                let out = inject_proxy_caller_cwd(&explicit, Some(cwd));
+                assert_eq!(
+                    out["params"]["arguments"][key],
+                    serde_json::json!("/explicit/root"),
+                    "explicit {key} must be preserved"
+                );
+                // A claim naming another root still learns the folder the
+                // session runs in; an explicit cwd is never replaced, and
+                // other tools get no cwd beside an explicit root.
+                let expected = match (tool, key) {
+                    (_, "cwd") => serde_json::json!("/explicit/root"),
+                    ("neurostrata_task_claim" | "neurostrata_task_update", _) => {
+                        serde_json::json!(cwd.to_string_lossy())
+                    }
+                    _ => serde_json::Value::Null,
+                };
+                assert_eq!(
+                    out["params"]["arguments"]
+                        .get("cwd")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                    expected,
+                    "{tool} with {key}"
+                );
+            }
         }
 
         // Non tools/call methods carry no tool arguments to stamp.

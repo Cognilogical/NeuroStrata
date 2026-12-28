@@ -93,9 +93,9 @@ pub(super) fn strict_wal_verification_from(
 ) -> bool {
     if strict == Some("1") {
         if allow_unverified == Some("1") {
-            eprintln!(
+            crate::util::stderr_line(format_args!(
                 "WARN: both NEUROSTRATA_STRICT_WAL=1 and NEUROSTRATA_ALLOW_UNVERIFIED_WAL=1 are set; NEUROSTRATA_STRICT_WAL=1 takes precedence (failing closed)."
-            );
+            ));
         }
         return true;
     }
@@ -516,10 +516,10 @@ pub(super) fn observe_wal_side(
     let scan = match read_wal_prefix(&path, MAX_SCAN_BYTES as usize + 1) {
         Ok(bytes) => Some(scan_wal_with_cap(&bytes, MAX_SCAN_BYTES)),
         Err(e) => {
-            eprintln!(
+            crate::util::stderr_line(format_args!(
                 "WARNING: could not read the write-ahead log at {:?} for accounting: {e}",
                 path
-            );
+            ));
             None
         }
     };
@@ -784,7 +784,7 @@ fn open_after_quarantine(
         for side in [WalSide::Active, WalSide::Frozen] {
             if pending.contains(wal_side_set(side)) {
                 if let Some(set_aside) = quarantine_wal_side(local_path, side, pending_foreign)? {
-                    eprintln!("{}", set_aside.message);
+                    crate::util::stderr_line(format_args!("{}", set_aside.message));
                     quarantined.push(set_aside.artifact);
                     moved = true;
                 }
@@ -935,14 +935,16 @@ pub(super) fn release_handle(
             applied
         }
         Err(e) => {
-            eprintln!("WARNING: could not open a connection to disable checkpoint-on-close ({e}).");
+            crate::util::stderr_line(format_args!(
+                "WARNING: could not open a connection to disable checkpoint-on-close ({e})."
+            ));
             false
         }
     };
     if !applied {
-        eprintln!(
+        crate::util::stderr_line(format_args!(
             "WARNING: could not disable checkpoint-on-close; leaking the recovery handle so ~Database() cannot checkpoint over the preserved WAL (#207)."
-        );
+        ));
         #[cfg(test)]
         LEAKED_RECOVERY_HANDLES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::mem::forget(unverified_db);
@@ -1111,7 +1113,7 @@ pub(super) fn wal_refusal(
         preserved,
         local_path,
     ));
-    eprintln!("ERROR: DATA LOSS. {message}");
+    crate::util::stderr_line(format_args!("ERROR: DATA LOSS. {message}"));
     anyhow::anyhow!(message)
 }
 
@@ -1211,7 +1213,7 @@ fn refuse_unrecognized_wal_failure(
         WalAccounting::CommittedLost { .. } | WalAccounting::Unknown { .. } => "ERROR: DATA LOSS.",
         _ => "ERROR: refusing to open.",
     };
-    eprintln!("{prefix} {message}");
+    crate::util::stderr_line(format_args!("{prefix} {message}"));
     anyhow::anyhow!(message)
 }
 
@@ -1553,15 +1555,15 @@ pub(super) fn recover_from_wal_failure(
         OpenProvenance::UnverifiedWalReplay
     };
     if checksum_mismatch {
-        eprintln!("WARN: DB checksum config mismatch; replaying with the WAL header's checksum setting to checkpoint and drain the WAL.");
+        crate::util::stderr_line(format_args!("WARN: DB checksum config mismatch; replaying with the WAL header's checksum setting to checkpoint and drain the WAL."));
     } else if torn_tail.is_some() {
-        eprintln!("ERROR: the write-ahead log ends in a torn record; retrying with lenient tail truncation.");
+        crate::util::stderr_line(format_args!("ERROR: the write-ahead log ends in a torn record; retrying with lenient tail truncation."));
     } else {
-        eprintln!(
+        crate::util::stderr_line(format_args!(
             "ERROR: the write-ahead log failed verification: {}",
             err_msg
-        );
-        eprintln!("ERROR: retrying WITHOUT strict WAL verification to recover those writes. The records replayed this way are NOT fully authenticated -- if this database may have been tampered with, stop and inspect the preserved copy instead. Set NEUROSTRATA_STRICT_WAL=1 to refuse this fallback.");
+        ));
+        crate::util::stderr_line(format_args!("ERROR: retrying WITHOUT strict WAL verification to recover those writes. The records replayed this way are NOT fully authenticated -- if this database may have been tampered with, stop and inspect the preserved copy instead. Set NEUROSTRATA_STRICT_WAL=1 to refuse this fallback."));
     }
 
     let lenient = if checksum_mismatch {
@@ -1641,9 +1643,9 @@ pub(super) fn recover_from_wal_failure(
     let unverified_db = match lenient {
         Ok(handle) => handle,
         Err(retry_e) => {
-            eprintln!(
+            crate::util::stderr_line(format_args!(
                 "ERROR: the write-ahead log could not be replayed even unverified: {retry_e}"
-            );
+            ));
             // The verdict was computed from the pre-replay scan and the sizes
             // measured right after the attempt; a failed lenient open does not
             // make it irrelevant (`#207` C3).
@@ -1722,9 +1724,9 @@ pub(super) fn recover_from_wal_failure(
                     .get(WalSide::Active)
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| format!("{}.wal.unclean.<none>", local_path.display()));
-                eprintln!(
+                crate::util::stderr_line(format_args!(
                     "The pre-replay write-ahead log was {pre_total} bytes. The preserved copy is kept at {preserved_display} in case any tail records were truncated."
-                );
+                ));
             }
             let db = run_recovery_arm(
                 RecoveryArmId::VerifiedReopen,
@@ -1737,9 +1739,9 @@ pub(super) fn recover_from_wal_failure(
             // The recovery claim is printed only after the verified reopen
             // succeeded: a failed reopen must never leave an operator with a
             // "recovered" message for a database that did not open (`#228`).
-            eprintln!("{recovered_line}");
+            crate::util::stderr_line(format_args!("{recovered_line}"));
             if let Some(note) = verdict.checkpoint_label() {
-                eprintln!("WAL accounting: {note}.");
+                crate::util::stderr_line(format_args!("WAL accounting: {note}."));
             }
             Ok((db, lenient_provenance))
         }
