@@ -898,6 +898,47 @@ fn the_session_file_serializer_leaves_the_source_list_out_past_the_share() {
     assert!(big.get(key).is_none());
 }
 
+/// Clearing a finished task writes the session file through the same size
+/// check as a refresh: past the daemon's share the source list is left out.
+#[test]
+fn clearing_a_finished_task_leaves_the_source_list_out_past_the_share() {
+    with_store(|base, root| async move {
+        put_rule(&base, "global", "g-a", "rule a", json!({})).await;
+        let id = create_task(&base, NS, "clear past the share", 2).await;
+        handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "assignee": "agent-clear",
+                "session_id": "ses-clear", "worktree": root.path().to_string_lossy()
+            }),
+            base.clone(),
+        )
+        .await;
+        let key = rule_reread::GOLDEN_RULE_SOURCES_KEY;
+        let mut file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(id), "{file}");
+        assert!(file.get(key).is_some(), "{file}");
+        let max = rule_reread::SESSION_FILE_DAEMON_MAX_BYTES;
+        file["padding"] = json!("x".repeat(max));
+        let path = session_events::active_session_path(root.path());
+        std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+
+        // Releasing the task ends its claim, which clears it from the file.
+        handle_task_update(
+            json!({
+                "namespace": NS, "id": id, "session_id": "ses-clear",
+                "status": "open", "note": "released"
+            }),
+            emb(),
+            base.clone(),
+        )
+        .await;
+        let file = stored_session(root.path());
+        assert_ne!(file.get("task_id"), Some(&json!(id)), "the task is cleared");
+        assert_eq!(file["padding"].as_str().map(str::len), Some(max));
+        assert!(file.get(key).is_none(), "the list is left out");
+    });
+}
+
 /// A source list whose ids are long enough to pass the byte cap is not
 /// trusted, even under the entry cap.
 #[test]
