@@ -57,7 +57,8 @@ fi
 
 # Include renames so modified renames expose additions; R100 diffs have no added lines.
 # NUL-delimited (-z) names are never quoted or split, and they stay whole in
-# an indexed array, so any .md name is scanned.
+# an indexed array, so an added, modified or renamed .md file outside
+# docs/archive/ is scanned whatever its name.
 CHANGED=()
 while IFS= read -r -d '' file; do
     case "$file" in *.md) CHANGED[${#CHANGED[@]}]="$file" ;; esac

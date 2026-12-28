@@ -1288,11 +1288,48 @@ mod tests {
                 .join(&blob[2..]),
         )
         .unwrap();
+        let committed = std::process::Command::new("git")
+            .args(["diff", "refs/remotes/origin/main..HEAD", "--", "src/api.rs"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            !committed.status.success(),
+            "setup: the committed diff must fail"
+        );
+
+        let added = watched_added_lines(root, "src/api.rs");
+        // `fn keep()` is unchanged context, never an added line: only the
+        // whole-file read puts it here.
+        assert!(
+            added.contains("fn keep()"),
+            "whole file not counted: {added:?}"
+        );
+        assert!(
+            added.contains("pub fn gone_api()"),
+            "file text lost: {added:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_comparison_keeps_the_additions_the_others_found() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        committed_api_fixture(root);
+        // The working file drops the API again, and a corrupt index makes the
+        // HEAD-to-working-tree comparison fail; the committed range still works
+        // and its addition must survive.
+        std::fs::write(root.join("src").join("api.rs"), "fn keep() {}\n").unwrap();
+        std::fs::write(root.join(".git").join("index"), "not an index").unwrap();
 
         let added = watched_added_lines(root, "src/api.rs");
         assert!(
             added.contains("pub fn gone_api()"),
-            "a failed comparison must count the whole file: {added:?}"
+            "committed addition lost when a comparison failed: {added:?}"
+        );
+        assert!(
+            added.contains("fn keep()"),
+            "whole file not counted: {added:?}"
         );
     }
 

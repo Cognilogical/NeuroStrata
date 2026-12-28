@@ -84,7 +84,8 @@ fn normalize_path(p: &str) -> String {
     p.trim_start_matches('/').to_string()
 }
 
-/// Default Git-backed connector preserving the pre-existing hardwired behavior.
+/// Default Git-backed connector. Its committed changes come from
+/// [`committed_diff_range`]; uncommitted ones from `git status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GitWorkflowConnector;
 
