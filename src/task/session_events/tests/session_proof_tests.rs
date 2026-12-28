@@ -1433,13 +1433,14 @@ async fn a_mixed_handover_judges_each_claim_on_its_own_principal() {
 
 /// A claim with no principal recorded for its cycle (taken by an older
 /// daemon, or through a claim route that records none) is handed over as
-/// before for an anonymous reporter, the default setup: the new session is
-/// signed in its start folder and its compaction from there passes. A named
-/// principal gets no signature for it.
+/// before for an anonymous reporter, the default setup, and for an admin:
+/// the new session is signed in its start folder and its compaction from
+/// there passes. Another named principal gets no signature for it, and the
+/// claim keeps no principal.
 #[tokio::test]
-async fn a_handover_of_a_claim_with_no_recorded_principal_signs_only_for_anonymous() {
+async fn a_handover_of_a_claim_with_no_recorded_principal_signs_for_anonymous_or_admin() {
     ensure_test_credential_tokens();
-    for (reporter, signed) in [("anonymous", true), ("mallory", false)] {
+    for (reporter, signed) in [("anonymous", true), ("admin", true), ("mallory", false)] {
         let f = fixture().await;
         let wt = side_worktree(&f);
         let id = claim_for_worktree(&f, "ses-a", &wt).await;
@@ -1462,5 +1463,63 @@ async fn a_handover_of_a_claim_with_no_recorded_principal_signs_only_for_anonymo
             signed,
             "{reporter}: {file}"
         );
+        let compact = send(
+            &f,
+            "anonymous",
+            event("compact", "ses-b", &f.root()),
+            now + 2,
+        )
+        .await;
+        assert_eq!(
+            compact["skipped"].is_null(),
+            signed,
+            "{reporter}: {compact}"
+        );
+        if !signed {
+            assert_eq!(principal_of(&f, &id).await, None, "{reporter}");
+        }
     }
+}
+
+/// A refused handover writes no session file for a claim recorded in
+/// another folder than the start folder either: reporting the start from a
+/// side worktree does not get a planted entry signed in the claim's folder.
+#[tokio::test]
+async fn a_refused_handover_signs_nothing_in_the_claims_own_folder() {
+    ensure_test_credential_tokens();
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let local = crate::server::with_authenticated_principal(
+        "alice",
+        claim_for_worktree(&f, "ses-a", &f.root()),
+    )
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let ended = send(&f, "mallory", event("end", "ses-a", &f.root()), now).await;
+    assert_eq!(ended["skipped"], Value::Null, "{ended}");
+    let mut planted = session_file(f.repo.path());
+    planted["sessions"][NEW_SESSION] =
+        json!({ "task_id": local, "updated_at": chrono::Utc::now().timestamp_millis() });
+    std::fs::write(active_session_path(f.repo.path()), planted.to_string()).unwrap();
+    let mut start = event("start", NEW_SESSION, &wt);
+    start["replaces"] = json!("ses-a");
+    start["replaced_ended"] = json!(true);
+    send(&f, "mallory", start, now + 1).await;
+    assert_eq!(
+        claim_of(&f.store, &local).await.holder.session_id,
+        NEW_SESSION
+    );
+    let file = session_file(f.repo.path());
+    assert!(
+        !file["sessions"][NEW_SESSION]["attestation"].is_string(),
+        "the refused handover signed ses-v in the claim's folder: {file}"
+    );
+    let compact = send(
+        &f,
+        "anonymous",
+        event("compact", NEW_SESSION, &f.root()),
+        now + 2,
+    )
+    .await;
+    assert!(compact["skipped"].is_string(), "{compact}");
 }

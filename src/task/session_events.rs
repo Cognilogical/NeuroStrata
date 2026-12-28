@@ -1957,29 +1957,22 @@ async fn hand_over_session(
         }
         did.did
             .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
-        if let Some(w) = folder.filter(|w| !crate::paths::same_location(w, &root_str)) {
-            if may_sign {
-                moved_elsewhere.push(task.id.clone());
-            } else {
-                tracing::warn!(
-                    task_id = %task.id,
-                    "handover by another principal than the claim's: no session proof written"
-                );
-            }
-            if !elsewhere.iter().any(|e| crate::paths::same_location(e, &w)) {
-                elsewhere.push(w);
-            }
-            continue;
-        }
-        // A claim in the start folder is written into its session file
-        // signed for `new`, so the same rule holds: another principal's
-        // handover moves the claim but writes nothing there. A refresh would
-        // sign an entry for `new` that names the claim, whoever wrote it.
+        // Another principal's handover moves the claim but writes no session
+        // file for it, in the start folder or the claim's own: any write or
+        // refresh there would sign an entry for `new` that names the claim,
+        // whoever wrote it.
         if !may_sign {
             tracing::warn!(
                 task_id = %task.id,
-                "handover by another principal than the claim's: start folder not written"
+                "handover by another principal than the claim's: no session file written"
             );
+            continue;
+        }
+        if let Some(w) = folder.filter(|w| !crate::paths::same_location(w, &root_str)) {
+            moved_elsewhere.push(task.id.clone());
+            if !elsewhere.iter().any(|e| crate::paths::same_location(e, &w)) {
+                elsewhere.push(w);
+            }
             continue;
         }
         moved.push(SearchResult {
