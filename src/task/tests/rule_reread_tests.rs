@@ -480,6 +480,45 @@ fn a_claim_with_a_failed_reread_keeps_the_files_rules() {
     });
 }
 
+/// A claim whose rule collection itself fails (the `global` list) still
+/// writes the task, its session entry and attestation; the rule fields stay
+/// as the file has them.
+#[test]
+fn a_claim_with_a_failed_rule_collection_writes_the_claim() {
+    with_store(|base, root| async move {
+        put_rule(&base, "global", "g-a", "first text", json!({})).await;
+        refresh_active_session_file(&base, root.path(), NS, &collect(&base).await, None, None)
+            .await;
+        let before = stored_session(root.path());
+        put_rule(&base, "global", "g-b", "added later", json!({})).await;
+        let id = create_task(&base, NS, "claim with a failing collection", 2).await;
+        let mut faulty = FaultStore::new(base.clone());
+        faulty.fail_list_namespace = Some("global".to_string());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        let (sid, agent) = ("ses-collect", "agent-collect");
+
+        handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "assignee": agent,
+                "session_id": sid, "worktree": root.path().to_string_lossy()
+            }),
+            faulty,
+        )
+        .await;
+
+        let file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(id), "{file}");
+        assert_eq!(file["sessions"][sid]["task_id"], json!(id), "{file}");
+        assert!(file.get("session_attestation").is_some(), "{file}");
+        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
+        assert_eq!(
+            file[rule_reread::GOLDEN_RULE_SOURCES_KEY],
+            before[rule_reread::GOLDEN_RULE_SOURCES_KEY],
+            "{file}"
+        );
+    });
+}
+
 /// A source list longer than the cap is not trusted: the file does not say
 /// which rules it holds. One at the cap still does.
 #[test]

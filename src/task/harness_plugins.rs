@@ -2710,7 +2710,7 @@ pub fn auto_install_detected_plugins(
         // Temp file plus rename: a symlink planted after the check is
         // replaced, never written through.
         if needs_write {
-            if let Err(e) = write_atomically(path, content) {
+            if let Err(e) = write_plugin_code(path, content) {
                 warnings.push(format!("{label} {}: {e}", path.display()));
                 return false;
             }
@@ -3062,6 +3062,17 @@ fn refuse_symlink_components(root: &Path, path: &Path) -> std::io::Result<()> {
 /// a rename, so a reader (a git hook running `namespace resolve`) sees the old
 /// file or the new one, never a half-written one.
 pub(crate) fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    write_atomically_new_mode(path, contents, 0o600)
+}
+
+/// Plugin code is no secret, and the harness may run as another user than
+/// the daemon: a plugin file this creates is world-readable (0644, less the
+/// umask). An existing file keeps its mode, as with [`write_atomically`].
+fn write_plugin_code(path: &Path, contents: &str) -> std::io::Result<()> {
+    write_atomically_new_mode(path, contents, 0o644)
+}
+
+fn write_atomically_new_mode(path: &Path, contents: &str, new_mode: u32) -> std::io::Result<()> {
     // One lock for every config in this process: a refresh touches a handful,
     // and serializing them is simpler and safer than a per-path lock table.
     let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3077,7 +3088,7 @@ pub(crate) fn write_atomically(path: &Path, contents: &str) -> std::io::Result<(
         std::process::id(),
         ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    write_staged_atomically(&tmp, path, contents)
+    write_staged_atomically(&tmp, path, contents, new_mode)
 }
 
 /// The security-relevant core of [`write_atomically`], with the staged path
@@ -3113,11 +3124,18 @@ fn publish_is_blocked_by_a_reader(err: &std::io::Error) -> bool {
 
 const PUBLISH_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
 
-fn write_staged_atomically(staged: &Path, path: &Path, contents: &str) -> std::io::Result<()> {
+fn write_staged_atomically(
+    staged: &Path,
+    path: &Path,
+    contents: &str,
+    new_mode: u32,
+) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    options.mode(0o600);
+    options.mode(new_mode);
+    #[cfg(not(unix))]
+    let _ = new_mode;
     // Open first: an entry already at `staged` (someone else's) makes this
     // fail, and it is not ours to clean up.
     let mut file = options.open(staged)?;
@@ -3239,7 +3257,7 @@ fn wire_harness_config(
                     return None;
                 }
                 if let Err(e) = std::fs::create_dir_all(&plugins_dir)
-                    .and_then(|()| write_atomically(&loader_path, loader))
+                    .and_then(|()| write_plugin_code(&loader_path, loader))
                 {
                     warnings.push(format!(
                         "write OpenCode loader {}: {e}",
@@ -6009,7 +6027,7 @@ mod tests {
         let staged = dir.join(".config.json.tmp-planted");
         symlink(&victim, &staged).unwrap();
 
-        let result = write_staged_atomically(&staged, &target, "{\"ok\":true}");
+        let result = write_staged_atomically(&staged, &target, "{\"ok\":true}", 0o600);
 
         assert!(
             result.is_err(),
@@ -6286,7 +6304,7 @@ export async function lifecycleHookStep(name, event) {
         let staged = dir.join(".config.json.tmp-taken");
         std::fs::write(&staged, "someone else's").unwrap();
 
-        assert!(write_staged_atomically(&staged, &dir.join("config.json"), "{}").is_err());
+        assert!(write_staged_atomically(&staged, &dir.join("config.json"), "{}", 0o600).is_err());
 
         assert_eq!(std::fs::read_to_string(&staged).unwrap(), "someone else's");
     }
@@ -7316,6 +7334,41 @@ export default {};
             "{report}"
         );
         assert!(!project.join(".opencode/plugins/neurostrata.js").exists());
+    }
+
+    /// Fresh plugin code files are readable by the harness's user, not owner
+    /// only: 0644 less the umask, as a plain file create gives.
+    #[cfg(unix)]
+    #[test]
+    fn fresh_plugin_code_files_are_not_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = no_namespace_env();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".opencode")).unwrap();
+        // What the umask leaves of a plain create, without changing it.
+        let reference = tmp.path().join("reference");
+        std::fs::File::create(&reference).unwrap();
+        let expected = std::fs::metadata(&reference).unwrap().permissions().mode() & 0o644;
+
+        let report = auto_install_detected_plugins(
+            &project,
+            ConfigNamespace::Set("TestProj"),
+            Some("opencode"),
+        );
+        for rel in [
+            ".NeuroStrata/plugins/opencode/dist/index.js",
+            ".NeuroStrata/plugins/core/dist/index.js",
+            ".opencode/plugins/neurostrata.js",
+        ] {
+            let mode = std::fs::metadata(project.join(rel))
+                .unwrap_or_else(|e| panic!("{rel}: {e}: {report}"))
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, expected, "{rel}: {report}");
+        }
     }
 
     /// A loader that cannot be written (a folder stands at its path) is

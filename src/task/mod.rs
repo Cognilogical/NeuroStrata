@@ -5518,6 +5518,20 @@ fn read_session_object(session_path: &std::path::Path) -> Option<Map<String, Val
 fn read_session_file(
     session_path: &std::path::Path,
 ) -> std::io::Result<Option<Map<String, Value>>> {
+    let Some(bytes) = read_session_bytes(session_path)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.as_object().cloned()))
+}
+
+/// The session file's bytes: `Ok(None)` when it is absent, `Err` when it is
+/// there but cannot be read. Every session-file read goes through here, so
+/// the test seams below reach each of them.
+pub(crate) fn read_session_bytes(
+    session_path: &std::path::Path,
+) -> std::io::Result<Option<Vec<u8>>> {
     #[cfg(test)]
     if FAILING_SESSION_READS
         .lock()
@@ -5542,14 +5556,11 @@ fn read_session_file(
             }
         }
     }
-    let bytes = match std::fs::read(session_path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    Ok(serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .and_then(|v| v.as_object().cloned()))
+    match std::fs::read(session_path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Test seam: session files whose read fails as an I/O error would.
@@ -5988,6 +5999,29 @@ pub(crate) async fn refresh_active_session_file(
         store,
         project_root,
         namespace,
+        Some(golden_rules),
+        claimed,
+        candidate,
+        None,
+    )
+    .await;
+}
+
+/// [`refresh_active_session_file`] where the Golden Rules may not have been
+/// collected: with `None` the task fields, `sessions` and attestation are
+/// written as usual, and the file's rule fields stay as it has them.
+pub(crate) async fn refresh_active_session_file_or_keep_rules(
+    store: &Arc<dyn VectorStore>,
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: Option<&[GoldenRule]>,
+    claimed: Option<(&str, &MemoryPayload)>,
+    candidate: Option<&str>,
+) {
+    refresh_session_file_with_proof(
+        store,
+        project_root,
+        namespace,
         golden_rules,
         claimed,
         candidate,
@@ -6057,7 +6091,7 @@ async fn write_session_proof(
                 store,
                 root,
                 namespace,
-                &golden,
+                Some(&golden),
                 None,
                 None,
                 Some((task_id, &write)),
@@ -6142,7 +6176,7 @@ async fn refresh_session_file_with_proof(
     store: &Arc<dyn VectorStore>,
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[GoldenRule],
+    golden_rules: Option<&[GoldenRule]>,
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
     proof: Option<(&str, &ProofWrite)>,
@@ -6150,8 +6184,12 @@ async fn refresh_session_file_with_proof(
     // Re-read the Golden Rule rows just before saving: a rule restricted,
     // retired or no longer qualifying since it was collected must not be
     // written into the shared file. A namespace whose read fails keeps the
-    // rules the file already holds for it, resolved under the file lock.
-    let golden_rules = reread_public_golden_rules(store, namespace, golden_rules).await;
+    // rules the file already holds for it, resolved under the file lock;
+    // `None` (the collection itself failed) keeps them all.
+    let golden_rules = match golden_rules {
+        Some(collected) => reread_public_golden_rules(store, namespace, collected).await,
+        None => RereadRules::unread(namespace),
+    };
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
@@ -6446,24 +6484,32 @@ async fn refresh_handoff_after_note(
         return;
     }
     // The file's rules are replaced with these, so a failed read must not
-    // pass for an empty list. The note is saved on the task either way, and
-    // the next claim or snapshot here writes it to the file.
+    // pass for an empty list: the file then keeps its own rules, and the
+    // note is still written.
     let golden = match try_collect_golden_rules_public(store, namespace).await {
-        Ok(golden) => golden,
+        Ok(golden) => Some(golden),
         Err(err) => {
             tracing::warn!(
                 operation = "refresh_handoff_after_note",
                 task_id = %task.id,
                 error = %err,
-                "could not read the Golden Rules; leaving the session file as it is"
+                "could not read the Golden Rules; the session file keeps its rules"
             );
-            return;
+            None
         }
     };
     for root in roots {
         // Not passed as `claimed`: the refresh re-reads under the lock which
         // task the file names, so a claim that landed meanwhile keeps its place.
-        refresh_active_session_file(store, root, namespace, &golden, None, None).await;
+        refresh_active_session_file_or_keep_rules(
+            store,
+            root,
+            namespace,
+            golden.as_deref(),
+            None,
+            None,
+        )
+        .await;
     }
 }
 
@@ -6852,7 +6898,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
             }
             session_state_is_safe(&read_ns_dir, &read_path)?;
             let _file_lock = SessionFileLock::acquire_blocking(&read_path)?;
-            let Some(mut active) = read_session_object(&read_path) else {
+            let Some(mut active) = read_session_file(&read_path)? else {
                 return Ok(None);
             };
             let top = (active.get("task_id").and_then(|v| v.as_str()) == Some(read_task.as_str()))
@@ -6897,7 +6943,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     operation = "clear_finished_task",
                     path = %session_path.display(),
                     error = %err,
-                    "could not lock the session file to read its claim; leaving it as it is"
+                    "could not lock or read the session file for its claim; leaving it as it is"
                 );
                 continue;
             }
@@ -7012,7 +7058,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
             // through, even between the two phases.
             session_state_is_safe(&write_ns_dir, &write_path)?;
             let _file_lock = SessionFileLock::acquire_blocking(&write_path)?;
-            let Some(mut active) = read_session_object(&write_path) else {
+            let Some(mut active) = read_session_file(&write_path)? else {
                 return Ok(());
             };
             let mut changed = false;
@@ -7120,7 +7166,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     operation = "clear_finished_task",
                     path = %session_path.display(),
                     error = %err,
-                    "could not lock or write the session file to clear its claim; leaving it as it is"
+                    "could not lock or write the session file (or read it) to clear its claim; leaving it as it is"
                 );
             }
             Err(err) => {
@@ -10807,8 +10853,17 @@ pub async fn task_claim_with_delivery(
                                 operation = "task_claim",
                                 task_id = %id,
                                 error = %err,
-                                "could not read Golden Rules; leaving session file unchanged"
+                                "could not read Golden Rules; the session file keeps its rules"
                             );
+                            refresh_active_session_file_or_keep_rules(
+                                &store,
+                                &root,
+                                &namespace,
+                                None,
+                                Some((&id, &task.payload)),
+                                None,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -10962,8 +11017,17 @@ pub async fn task_claim_with_delivery(
                         operation = "task_claim",
                         task_id = %id,
                         error = %err,
-                        "could not read Golden Rules; leaving session file unchanged"
+                        "could not read Golden Rules; the session file keeps its rules"
                     );
+                    refresh_active_session_file_or_keep_rules(
+                        &store,
+                        &root,
+                        &namespace,
+                        None,
+                        Some((&id, &task.payload)),
+                        None,
+                    )
+                    .await;
                 }
             }
         }
@@ -11903,8 +11967,17 @@ pub async fn handle_task_update(
                             operation = "task_update",
                             task_id = %id,
                             error = %err,
-                            "could not read Golden Rules; leaving session file unchanged"
+                            "could not read Golden Rules; the session file keeps its rules"
                         );
+                        refresh_active_session_file_or_keep_rules(
+                            &store,
+                            &root,
+                            &namespace,
+                            None,
+                            Some((&id, &task.payload)),
+                            Some(&id),
+                        )
+                        .await;
                     }
                 }
             }

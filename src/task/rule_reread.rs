@@ -69,6 +69,16 @@ pub(super) enum RuleFields {
 }
 
 impl RereadRules {
+    /// The rules could not be collected at all: every rule the file holds is
+    /// kept, as when each namespace's re-read fails.
+    pub(super) fn unread(namespace: &str) -> Self {
+        RereadRules {
+            namespace: namespace.to_string(),
+            reread: Vec::new(),
+            failed: vec![namespace.to_string(), "global".to_string()],
+        }
+    }
+
     /// The rule fields to write, given the session file as it is now.
     pub(super) fn resolve(&self, existing: Option<&Map<String, Value>>) -> RuleFields {
         let (global_rows, proj_rows): (Vec<GoldenRule>, Vec<GoldenRule>) = self
