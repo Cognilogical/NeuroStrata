@@ -3808,9 +3808,12 @@ fn persist_session_file_classified(
     // missing file starts empty.
     if proof.is_some() {
         let malformed = match &existing {
-            Some(file) => !file
-                .get(SESSION_CLAIMS_KEY)
-                .is_none_or(|m| m.is_object() || m.is_null()),
+            Some(file) => {
+                !file
+                    .get(SESSION_CLAIMS_KEY)
+                    .is_none_or(|m| m.is_object() || m.is_null())
+                    || !file.get("namespace").is_none_or(Value::is_string)
+            }
             None => session_path.exists(),
         };
         if malformed {
