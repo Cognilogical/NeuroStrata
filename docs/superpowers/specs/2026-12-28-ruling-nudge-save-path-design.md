@@ -151,7 +151,7 @@ nudges, so they are not counted.
 
 Every review finding in this design that touched the nudge's own steps was
 settled in its text; findings in add_memory or supersede were filed as their
-own follow-ups, not more design.
+own issues, outside this design.
 
 ## What else the deletion leaves unused (rule b04f5af4)
 
