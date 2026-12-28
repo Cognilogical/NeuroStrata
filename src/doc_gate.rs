@@ -172,11 +172,23 @@ pub fn extract_public_surface_identifiers(text: &str) -> Vec<String> {
     idents.into_iter().collect()
 }
 
+/// Git's stdout for `args` run in `root`; `None` when git cannot start or
+/// exits non-zero.
+fn git_stdout(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
 /// The old path of `rel_path` when the range renames it. Reads `-z` records
 /// (`R<score>`, old, new), whose names git never quotes.
 fn rename_source(root: &Path, range: &str, rel_path: &str) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args([
+    let out = git_stdout(
+        root,
+        &[
             "diff",
             "--no-color",
             "-M",
@@ -184,14 +196,9 @@ fn rename_source(root: &Path, range: &str, rel_path: &str) -> Option<String> {
             "--name-status",
             "--diff-filter=R",
             range,
-        ])
-        .current_dir(root)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+        ],
+    )?;
+    let text = String::from_utf8_lossy(&out);
     let fields: Vec<&str> = text.split('\0').collect();
     fields
         .chunks(3)
@@ -201,18 +208,17 @@ fn rename_source(root: &Path, range: &str, rel_path: &str) -> Option<String> {
 
 fn watched_added_lines(root: &Path, rel_path: &str) -> String {
     if root.join(".git").exists() {
-        let tracked = std::process::Command::new("git")
-            .args([
+        let tracked = git_stdout(
+            root,
+            &[
                 "--literal-pathspecs",
                 "ls-files",
                 "--error-unmatch",
                 "--",
                 rel_path,
-            ])
-            .current_dir(root)
-            .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false);
+            ],
+        )
+        .is_some();
         let mut added = Vec::new();
         // Shared committed baseline (connector::committed_diff_range):
         // merge-base(origin/main, HEAD)..HEAD, else @{u}..HEAD, else no
@@ -224,7 +230,8 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
         let comparisons: Vec<&str> = range.as_deref().into_iter().chain(["HEAD"]).collect();
         let mut failed = false;
         for spec in comparisons {
-            let mut args: Vec<String> = [
+            let source = rename_source(root, spec, rel_path);
+            let mut args = vec![
                 "--literal-pathspecs",
                 "diff",
                 "--no-color",
@@ -232,27 +239,19 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
                 "-M",
                 spec,
                 "--",
-            ]
-            .map(String::from)
-            .to_vec();
-            if let Some(source) = rename_source(root, spec, rel_path) {
-                // Both endpoints are required for Git to recognize pure renames.
-                args.push(source);
-            }
-            args.push(rel_path.to_string());
-            match std::process::Command::new("git")
-                .args(&args)
-                .current_dir(root)
-                .output()
-            {
-                Ok(out) if out.status.success() => {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+            ];
+            // Both endpoints are required for Git to recognize pure renames.
+            args.extend(source.as_deref());
+            args.push(rel_path);
+            match git_stdout(root, &args) {
+                Some(out) => {
+                    for line in String::from_utf8_lossy(&out).lines() {
                         if line.starts_with('+') && !line.starts_with("+++") {
                             added.push(line[1..].to_string());
                         }
                     }
                 }
-                _ => failed = true,
+                None => failed = true,
             }
         }
         // Successful Git inspection is authoritative, including deletion-only
@@ -269,307 +268,6 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
         }
     }
     std::fs::read_to_string(root.join(rel_path)).unwrap_or_default()
-}
-
-/// An integration test file: under the repository's top-level `tests/`
-/// directory, which is never built into the binary. A `tests.rs` or
-/// `tests/` under `src/` is not enough: it is test code only if its `mod`
-/// declaration is `#[cfg(test)]`.
-fn is_test_path(rel_path: &str) -> bool {
-    let mut parts = rel_path.split(['/', '\\']);
-    parts.next() == Some("tests") && parts.next().is_some()
-}
-
-/// `text` with comments and string/char literals blanked to spaces (newlines
-/// kept, so line numbers hold). `None` when a literal or comment never ends.
-fn mask_rust_literals(text: &str) -> Option<Vec<char>> {
-    let c: Vec<char> = text.chars().collect();
-    let mut out = c.clone();
-    let blank = |out: &mut Vec<char>, from: usize, to: usize| {
-        for ch in &mut out[from..to] {
-            if *ch != '\n' {
-                *ch = ' ';
-            }
-        }
-    };
-    let ident = |i: usize| i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '_');
-    let mut i = 0;
-    while i < c.len() {
-        let start = i;
-        if c[i] == '/' && c.get(i + 1) == Some(&'/') {
-            while i < c.len() && c[i] != '\n' {
-                i += 1;
-            }
-        } else if c[i] == '/' && c.get(i + 1) == Some(&'*') {
-            let mut depth = 0usize;
-            loop {
-                match (c.get(i), c.get(i + 1)) {
-                    (Some('/'), Some('*')) => (depth, i) = (depth + 1, i + 2),
-                    (Some('*'), Some('/')) => (depth, i) = (depth - 1, i + 2),
-                    (Some(_), _) => i += 1,
-                    (None, _) => return None,
-                }
-                if depth == 0 {
-                    break;
-                }
-            }
-        } else if c[i] == 'r'
-            && (!ident(i) || (matches!(c[i - 1], 'b' | 'c') && !ident(i - 1)))
-            && matches!(c.get(i + 1), Some('"') | Some('#'))
-        {
-            let mut j = i + 1;
-            while c.get(j) == Some(&'#') {
-                j += 1;
-            }
-            if c.get(j) != Some(&'"') {
-                i += 1;
-                continue;
-            }
-            let hashes = j - i - 1;
-            i = j + 1;
-            loop {
-                if i >= c.len() {
-                    return None;
-                }
-                if c[i] == '"' && (1..=hashes).all(|k| c.get(i + k) == Some(&'#')) {
-                    i += 1 + hashes;
-                    break;
-                }
-                i += 1;
-            }
-        } else if c[i] == '"' {
-            i += 1;
-            loop {
-                match c.get(i) {
-                    Some('\\') => i += 2,
-                    Some('"') => break,
-                    Some(_) => i += 1,
-                    None => return None,
-                }
-            }
-            i += 1;
-        } else if c[i] == '\'' {
-            if c.get(i + 1) == Some(&'\\') {
-                // Past the quote, backslash and escaped char (which may be `'`).
-                i += 3;
-                while i < c.len() && c[i] != '\'' {
-                    i += 1;
-                }
-                if i >= c.len() {
-                    return None;
-                }
-                i += 1;
-            } else if c.get(i + 2) == Some(&'\'') {
-                i += 3;
-            } else {
-                // A lifetime or label, not a literal.
-                i += 1;
-                continue;
-            }
-        } else {
-            i += 1;
-            continue;
-        }
-        blank(&mut out, start, i.min(c.len()));
-    }
-    Some(out)
-}
-
-/// 1-based inclusive line ranges strictly inside the body of a
-/// `#[cfg(test)] mod <name> { ... }` test module: the lines after the one
-/// holding its `{` and before the one holding the matching `}`. Only test
-/// modules count, not other `#[cfg(test)]` items, so the header never holds
-/// generics or expressions to misread. The attribute, the `mod` line and the
-/// closing line are never inside a range. A module counts only when its `{`
-/// ends its line and its `}` stands alone on its line, so every line outside
-/// the ranges keeps its meaning. It counts only at the top level of the file
-/// with no attribute before `#[cfg(test)]`: inside a macro definition or
-/// call, or under an attribute macro, the attribute may not apply. `None`
-/// when any bracket in the file is unmatched.
-fn cfg_test_line_ranges(text: &str) -> Option<Vec<(usize, usize)>> {
-    const ATTR: &str = "#[cfg(test)]";
-    let masked = mask_rust_literals(text)?;
-    let len = masked.len();
-    let line_of = |idx: usize| 1 + masked[..idx].iter().filter(|&&ch| ch == '\n').count();
-    let skip_ws = |mut j: usize| {
-        while j < len && masked[j].is_whitespace() {
-            j += 1;
-        }
-        j
-    };
-    let word_at = |j: usize| -> String {
-        masked[j.min(len)..]
-            .iter()
-            .take_while(|ch| ch.is_alphanumeric() || **ch == '_')
-            .collect()
-    };
-    // Index just past the bracket that closes the one at `j`.
-    let past_group = |mut j: usize, open: char, close: char| -> Option<usize> {
-        let mut depth = 0usize;
-        loop {
-            match masked.get(j) {
-                Some(&ch) if ch == open => depth += 1,
-                Some(&ch) if ch == close => depth -= 1,
-                Some(_) => {}
-                None => return None,
-            }
-            j += 1;
-            if depth == 0 {
-                return Some(j);
-            }
-        }
-    };
-    // Bracket depth at each position; every bracket must close with its own
-    // kind, or the file is not classified.
-    let mut depth_at = vec![0usize; len];
-    let mut stack: Vec<char> = Vec::new();
-    for (k, &ch) in masked.iter().enumerate() {
-        depth_at[k] = stack.len();
-        match ch {
-            '(' => stack.push(')'),
-            '[' => stack.push(']'),
-            '{' => stack.push('}'),
-            ')' | ']' | '}' => {
-                let expected = stack.pop();
-                if expected != Some(ch) {
-                    return None;
-                }
-            }
-            _ => {}
-        }
-    }
-    if !stack.is_empty() {
-        return None;
-    }
-    // Only whitespace between `from` and the end of its line (or `to` and
-    // the start of its line, walking back).
-    let blank_to_eol = |from: usize| {
-        masked[from..]
-            .iter()
-            .take_while(|&&ch| ch != '\n')
-            .all(|ch| ch.is_whitespace())
-    };
-    let blank_from_bol = |to: usize| {
-        masked[..to]
-            .iter()
-            .rev()
-            .take_while(|&&ch| ch != '\n')
-            .all(|ch| ch.is_whitespace())
-    };
-    let attr: Vec<char> = ATTR.chars().collect();
-    let mut ranges = Vec::new();
-    let mut i = 0;
-    while i + attr.len() <= len {
-        if masked[i..i + attr.len()] != attr[..] {
-            i += 1;
-            continue;
-        }
-        let after_attribute = masked[..i].iter().rev().find(|ch| !ch.is_whitespace()) == Some(&']');
-        if depth_at[i] > 0 || after_attribute {
-            i += 1;
-            continue;
-        }
-        let mut j = skip_ws(i + attr.len());
-        while masked.get(j) == Some(&'#') && masked.get(j + 1) == Some(&'[') {
-            j = skip_ws(past_group(j + 1, '[', ']')?);
-        }
-        if word_at(j) == "pub" {
-            j = skip_ws(j + 3);
-            if masked.get(j) == Some(&'(') {
-                j = skip_ws(past_group(j, '(', ')')?);
-            }
-        }
-        // `mod`, whitespace, a name, then the body's `{`.
-        let after_mod = j + 3;
-        let is_mod =
-            word_at(j) == "mod" && masked.get(after_mod).is_some_and(|ch| ch.is_whitespace());
-        let name = if is_mod {
-            word_at(skip_ws(after_mod))
-        } else {
-            String::new()
-        };
-        let open = skip_ws(skip_ws(after_mod) + name.chars().count());
-        if name.is_empty() || masked.get(open) != Some(&'{') {
-            i += attr.len();
-            continue;
-        }
-        let end = past_group(open, '{', '}')?;
-        let (open_line, close_line) = (line_of(open), line_of(end - 1));
-        let own_lines = blank_to_eol(open + 1) && blank_from_bol(end - 1) && blank_to_eol(end);
-        if own_lines && close_line > open_line + 1 {
-            ranges.push((open_line + 1, close_line - 1));
-        }
-        i = end;
-    }
-    Some(ranges)
-}
-
-/// `text` without the lines inside its test-module bodies: the code that is
-/// built outside tests. `None` when the text cannot be classified.
-fn production_lines(text: &str) -> Option<Vec<&str>> {
-    let ranges = cfg_test_line_ranges(text)?;
-    Some(
-        text.lines()
-            .enumerate()
-            .filter(|(i, _)| !ranges.iter().any(|&(a, b)| a <= i + 1 && *i < b))
-            .map(|(_, line)| line)
-            .collect(),
-    )
-}
-
-/// Whether every change to `rel_path` on the branch is test-only, so it
-/// does not count as a touch of the public surface (task neurostrata-yayj):
-/// a test file, or a `.rs` file whose code outside its `#[cfg(test)] mod`
-/// bodies is line-for-line the same before and after. Comparing what is left
-/// (not where the changed lines sit) also catches an edit that moves code
-/// into or out of a test module. The committed change (base against HEAD)
-/// and any uncommitted edit on top (HEAD against the working tree) are
-/// judged apart, so neither can hide the other; with no committed range only
-/// the uncommitted edit is judged. Anything that cannot be classified for
-/// sure, including an added or deleted file, counts as a real change.
-fn change_is_test_only(root: &Path, rel_path: &str) -> bool {
-    if !is_test_path(rel_path) && !rel_path.ends_with(".rs") {
-        return false;
-    }
-    let range = crate::workflow::connector::committed_diff_range(root);
-    let base = match range.as_deref() {
-        Some(range) => match range.split("..").next().filter(|b| !b.is_empty()) {
-            Some(base) => Some(base),
-            None => return false,
-        },
-        None => None,
-    };
-    // A revision's copy of the file; `None` is the working tree.
-    let text_at = |rev: Option<&str>| match rev {
-        Some(rev) => std::process::Command::new("git")
-            .args(["show", "--no-color", &format!("{rev}:{rel_path}")])
-            .current_dir(root)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok()),
-        None => std::fs::read_to_string(root.join(rel_path)).ok(),
-    };
-    let committed = base.map(|base| (Some(base), Some("HEAD")));
-    let mut changed = false;
-    for (old_rev, new_rev) in committed.into_iter().chain([(Some("HEAD"), None)]) {
-        let (Some(old), Some(new)) = (text_at(old_rev), text_at(new_rev)) else {
-            return false;
-        };
-        if old.lines().eq(new.lines()) {
-            continue;
-        }
-        changed = true;
-        // A modified integration test file is test code as a whole.
-        if is_test_path(rel_path) {
-            continue;
-        }
-        match (production_lines(&old), production_lines(&new)) {
-            (Some(a), Some(b)) if a == b => {}
-            _ => return false,
-        }
-    }
-    changed
 }
 
 pub fn evaluate_doc_gate(
@@ -844,7 +542,6 @@ pub fn evaluate_doc_gate(
             rule.watch_paths
                 .iter()
                 .any(|wp| cp == wp || cp.starts_with(wp))
-                && !change_is_test_only(root, cp)
         });
         let doc_changed = changed_paths.iter().any(|cp| cp == &rule.target_doc);
         if watched && !doc_changed {
@@ -1349,153 +1046,11 @@ mod tests {
         );
     }
 
-    const SERVER_WITH_TESTS: &str = "fn v1() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        let s = \"}\";\n        assert_eq!(s.len(), 1);\n    }\n}\n";
-
-    /// The fixture with a `#[cfg(test)]` module in `src/server.rs`, pinned
-    /// as the new `origin/main` baseline.
-    fn co_change_fixture_with_test_module(root: &Path) {
-        co_change_fixture(root);
-        std::fs::write(root.join("src").join("server.rs"), SERVER_WITH_TESTS).unwrap();
-        run_git(root, &["commit", "-q", "-am", "add tests"]);
-        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    }
-
-    #[test]
-    fn a_change_only_inside_a_test_module_needs_no_doc_update() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-        co_change_fixture_with_test_module(root);
-        let changed =
-            SERVER_WITH_TESTS.replace("assert_eq!(s.len(), 1);", "assert!(!s.is_empty());");
-        std::fs::write(root.join("src").join("server.rs"), changed).unwrap();
-        run_git(root, &["commit", "-q", "-am", "test-only change"]);
-
-        let report = evaluate_doc_gate(root, None);
-        assert!(report.changed_paths.iter().any(|p| p == "src/server.rs"));
-        assert!(
-            report.passed,
-            "a test-only change must not need a doc update: {:?}",
-            report.violations
-        );
-    }
-
-    #[test]
-    fn a_change_outside_the_test_module_still_needs_a_doc_update() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-        co_change_fixture_with_test_module(root);
-        let changed = SERVER_WITH_TESTS
-            .replace("fn v1() {}", "fn v2() {}")
-            .replace("assert_eq!(s.len(), 1);", "assert!(!s.is_empty());");
-        std::fs::write(root.join("src").join("server.rs"), changed).unwrap();
-        run_git(root, &["commit", "-q", "-am", "surface and test change"]);
-
-        let report = evaluate_doc_gate(root, None);
-        assert!(
-            report.violations.iter().any(|v| {
-                v.kind == "surface_changed_without_doc_update" && v.rule_id == "test-rule-1"
-            }),
-            "expected co-change violation, got {:?}",
-            report.violations
-        );
-    }
-
-    #[test]
-    fn test_file_paths_are_recognized() {
-        assert!(is_test_path("tests/doc_gate.rs"));
-        assert!(is_test_path("tests/fts/lexical_test.rs"));
-        assert!(!is_test_path("src/foo/tests/mod.rs"));
-        assert!(!is_test_path("src/foo_test.rs"));
-        assert!(!is_test_path("src/foo/tests.rs"));
-        assert!(!is_test_path("src/server.rs"));
-        assert!(!is_test_path("tests"));
-    }
-
-    #[test]
-    fn test_item_lines_skip_braces_in_strings_and_comments() {
-        let text = "fn a() {}\n#[cfg(test)]\nmod t {\n    // }\n    const S: &str = \"}\";\n    const C: char = '}';\n}\nfn b() {}\n";
-        assert_eq!(cfg_test_line_ranges(text), Some(vec![(4, 6)]));
-        assert_eq!(cfg_test_line_ranges("#[cfg(test)]\nmod t {\n"), None);
-    }
-
-    #[test]
-    fn test_item_lines_cover_only_item_bodies() {
-        // On a field, variant, arm or statement the attribute marks no lines,
-        // so the production code after it is never taken for test code.
-        let field = "struct S {\n    #[cfg(test)]\n    f: bool,\n    pub g: bool,\n}\nimpl S {\n    pub fn a() {}\n    pub fn b() {}\n}\n";
-        assert_eq!(cfg_test_line_ranges(field), Some(vec![]));
-        let variant = "enum E {\n    #[cfg(test)]\n    T,\n    P,\n}\nimpl E {\n    fn a() {}\n    fn b() {}\n}\n";
-        assert_eq!(cfg_test_line_ranges(variant), Some(vec![]));
-        let arm = "fn f(x: u8) {\n    match x {\n        #[cfg(test)]\n        1 => {}\n        _ => {\n            run();\n        }\n    }\n}\n";
-        assert_eq!(cfg_test_line_ranges(arm), Some(vec![]));
-        // Only test modules count: a `#[cfg(test)]` fn, impl or struct marks
-        // nothing, and neither does a body-less `mod m;`. `pub(...)` and
-        // stacked attributes before `mod` are fine.
-        let item = "#[cfg(test)]\n#[inline]\npub(crate) async fn f(x: [u8; 1 << 2]) {\n    body();\n}\n#[cfg(test)]\nimpl<T> W<T> {\n    fn t() {}\n}\n#[cfg(test)]\nmod m;\n#[cfg(test)]\n#[rustfmt::skip]\npub(crate) mod t {\n    fn t() {}\n}\n";
-        assert_eq!(cfg_test_line_ranges(item), Some(vec![(15, 15)]));
-        // A keyword used as a name, or `fn` as a field type, is not an item.
-        let named = "struct S {\n    #[cfg(test)]\n    pub union: bool,\n}\nenum E {\n    #[cfg(test)]\n    union,\n    Live {\n        f: u8,\n    },\n}\nstruct H(#[cfg(test)] fn(), u8);\nimpl S {\n    pub fn a() {\n        prod();\n    }\n}\n";
-        assert_eq!(cfg_test_line_ranges(named), Some(vec![]));
-        let generic = "#[cfg(test)]\nstruct S<const N: usize = {\n    4\n}> {\n    f: u8,\n}\n";
-        assert_eq!(cfg_test_line_ranges(generic), Some(vec![]));
-        // A raw C string is blanked like any other literal.
-        let c_str = "const X: &CStr = cr#\" \" #[cfg(test)] mod fake {\npayload\n} \" \"#;\n";
-        assert_eq!(cfg_test_line_ranges(c_str), Some(vec![]));
-        // A non-ASCII module name is measured in characters, not bytes.
-        let unicode = "#[cfg(test)]\nmod 测试模块名{}\nfn f() {\n    work();\n}\n";
-        assert_eq!(cfg_test_line_ranges(unicode), Some(vec![]));
-        // A module whose `{` or `}` shares its line with other code does not
-        // count, so a line outside the ranges cannot change meaning.
-        let shared = "#[cfg(test)]\nmod tests {\n    fn t() {}\n} pub fn live() {}\n";
-        assert_eq!(cfg_test_line_ranges(shared), Some(vec![]));
-        // Inside a macro call or definition, or under another attribute
-        // (which may be a macro), the attribute may not apply.
-        let in_macro = "strip! {\n#[cfg(test)]\nmod t {\n    pub fn live() {}\n}\n}\n";
-        assert_eq!(cfg_test_line_ranges(in_macro), Some(vec![]));
-        let in_rules = "macro_rules! m {\n    (#[cfg(test)]\nmod t {\n    old\n}\n) => { 1 };\n}\n";
-        assert_eq!(cfg_test_line_ranges(in_rules), Some(vec![]));
-        let attributed = "#[strip_cfg]\n#[cfg(test)]\nmod t {\n    pub fn live() {}\n}\n";
-        assert_eq!(cfg_test_line_ranges(attributed), Some(vec![]));
-        // A real source file parses and its test module is found.
-        let ranges = cfg_test_line_ranges(include_str!("doc_gate.rs")).expect("doc_gate.rs parses");
-        assert_eq!(ranges.len(), 1, "one top-level test module: {ranges:?}");
-        // A mismatched bracket anywhere leaves the file unclassified.
-        let broken = "#[cfg(test)]\nmod t {\n    run(];\n}\n";
-        assert_eq!(cfg_test_line_ranges(broken), None);
-    }
-
-    #[test]
-    fn removing_comment_delimiters_inside_a_test_module_still_needs_a_doc_update() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-        co_change_fixture(root);
-        let commented =
-            "fn v1() {}\n#[cfg(test)]\nmod tests {\n/*\n}\npub fn live() {}\nmod next {\n*/\n}\n";
-        std::fs::write(root.join("src").join("server.rs"), commented).unwrap();
-        run_git(root, &["commit", "-q", "-am", "commented code in tests"]);
-        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        // Both deleted lines sat inside the test module, but `live` is now
-        // built outside tests.
-        let exposed = commented.replace("/*\n", "").replace("*/\n", "");
-        std::fs::write(root.join("src").join("server.rs"), exposed).unwrap();
-        run_git(root, &["commit", "-q", "-am", "expose live"]);
-
-        let report = evaluate_doc_gate(root, None);
-        assert!(
-            report
-                .violations
-                .iter()
-                .any(|v| v.kind == "surface_changed_without_doc_update"),
-            "expected co-change violation, got {:?}",
-            report.violations
-        );
-    }
-
     #[test]
     fn renaming_a_watched_file_away_still_needs_a_doc_update() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let root = tmp_dir.path();
-        co_change_fixture_with_test_module(root);
+        co_change_fixture(root);
         run_git(root, &["mv", "src/server.rs", "src/service.rs"]);
         run_git(root, &["commit", "-q", "-m", "rename the watched file"]);
 
@@ -1515,7 +1070,7 @@ mod tests {
     fn an_uncommitted_rename_of_a_watched_file_still_needs_a_doc_update() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let root = tmp_dir.path();
-        co_change_fixture_with_test_module(root);
+        co_change_fixture(root);
         run_git(root, &["mv", "src/server.rs", "src/service.rs"]);
 
         let report = evaluate_doc_gate(root, None);
@@ -1535,78 +1090,12 @@ mod tests {
     fn a_local_branch_named_origin_main_does_not_hide_the_branch_change() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let root = tmp_dir.path();
-        co_change_fixture_with_test_module(root);
-        let changed = SERVER_WITH_TESTS.replace("fn v1() {}", "fn v2() {}");
+        co_change_fixture(root);
+        let changed = "fn v2() {}\n";
         std::fs::write(root.join("src").join("server.rs"), changed).unwrap();
         run_git(root, &["commit", "-q", "-am", "surface change"]);
         // `origin/main` alone would name this local branch, at HEAD.
         run_git(root, &["branch", "origin/main", "HEAD"]);
-
-        let report = evaluate_doc_gate(root, None);
-        assert!(
-            report
-                .violations
-                .iter()
-                .any(|v| v.kind == "surface_changed_without_doc_update"),
-            "expected co-change violation, got {:?}",
-            report.violations
-        );
-    }
-
-    #[test]
-    fn a_test_only_edit_without_a_committed_range_needs_no_doc_update() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-        co_change_fixture_with_test_module(root);
-        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
-        let changed =
-            SERVER_WITH_TESTS.replace("assert_eq!(s.len(), 1);", "assert!(!s.is_empty());");
-        std::fs::write(root.join("src").join("server.rs"), changed).unwrap();
-
-        let report = evaluate_doc_gate(root, None);
-        assert!(report.changed_paths.iter().any(|p| p == "src/server.rs"));
-        assert!(
-            report.passed,
-            "an uncommitted test-only edit must not need a doc update: {:?}",
-            report.violations
-        );
-    }
-
-    #[test]
-    fn an_item_inserted_under_a_test_attribute_still_needs_a_doc_update() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-        co_change_fixture_with_test_module(root);
-        // The attribute moves onto the new item, so the module it governed
-        // is built in production.
-        let changed =
-            SERVER_WITH_TESTS.replace("#[cfg(test)]\n", "#[cfg(test)]\nfn fixture() {}\n");
-        std::fs::write(root.join("src").join("server.rs"), changed).unwrap();
-        run_git(root, &["commit", "-q", "-am", "retarget the attribute"]);
-
-        let report = evaluate_doc_gate(root, None);
-        assert!(
-            report
-                .violations
-                .iter()
-                .any(|v| v.kind == "surface_changed_without_doc_update"),
-            "expected co-change violation, got {:?}",
-            report.violations
-        );
-    }
-
-    #[test]
-    fn an_uncommitted_edit_does_not_hide_a_committed_surface_change() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-        co_change_fixture_with_test_module(root);
-        let test_change =
-            SERVER_WITH_TESTS.replace("assert_eq!(s.len(), 1);", "assert!(!s.is_empty());");
-        let committed = test_change.replace("fn v1() {}", "fn v2() {}");
-        std::fs::write(root.join("src").join("server.rs"), committed).unwrap();
-        run_git(root, &["commit", "-q", "-am", "surface and test change"]);
-        // Uncommitted: the surface change is put back, the test change kept.
-        std::fs::write(root.join("src").join("server.rs"), test_change).unwrap();
 
         let report = evaluate_doc_gate(root, None);
         assert!(
@@ -1773,28 +1262,6 @@ mod tests {
             !added.contains("LegacyTrait"),
             "the pure rename was scanned: {added:?}"
         );
-    }
-
-    #[test]
-    fn an_added_or_deleted_test_file_is_not_test_only() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-        std::fs::create_dir_all(root.join("tests")).unwrap();
-        std::fs::write(root.join("tests").join("kept.rs"), "fn a() {}\n").unwrap();
-        std::fs::write(root.join("tests").join("gone.rs"), "fn b() {}\n").unwrap();
-        init_git_repo(root);
-        run_git(root, &["add", "."]);
-        run_git(root, &["commit", "-q", "-m", "baseline"]);
-        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        std::fs::write(root.join("tests").join("kept.rs"), "fn a2() {}\n").unwrap();
-        std::fs::write(root.join("tests").join("new.rs"), "fn c() {}\n").unwrap();
-        std::fs::remove_file(root.join("tests").join("gone.rs")).unwrap();
-        run_git(root, &["add", "-A"]);
-        run_git(root, &["commit", "-q", "-m", "edit, add and delete tests"]);
-
-        assert!(change_is_test_only(root, "tests/kept.rs"));
-        assert!(!change_is_test_only(root, "tests/new.rs"));
-        assert!(!change_is_test_only(root, "tests/gone.rs"));
     }
 
     #[test]
