@@ -1256,6 +1256,10 @@ async fn releasing_a_task_drops_its_worktree_entry_while_another_claim_is_held()
     );
 }
 
+/// The session file's top-level holder field, and the replacing session.
+const TOP_HOLDER: &str = "session_id";
+const NEW_SESSION: &str = "ses-v";
+
 /// The /clear handover signs the new session in the start folder only for
 /// the principal the old claim was taken under (or an admin/owner), as a
 /// repeat claim does: another principal that reports the old session's end
@@ -1290,7 +1294,8 @@ async fn a_handover_by_another_principal_signs_no_proof() {
         "another principal got ses-v signed into the start folder: {file}"
     );
     assert!(
-        !(file["session_id"] == json!("ses-v") && file["session_attestation"].is_string()),
+        // The session file's own top-level holder field, not a task row.
+        !(file.get(TOP_HOLDER) == Some(&json!("ses-v")) && file["session_attestation"].is_string()),
         "the start folder's top-level entry was signed for ses-v: {file}"
     );
     assert_ne!(
@@ -1304,7 +1309,7 @@ async fn a_handover_by_another_principal_signs_no_proof() {
     let repeat = crate::server::with_authenticated_principal(
         "mallory",
         super::super::super::handle_task_claim(
-            json!({ "namespace": NS, "id": id, "session_id": "ses-v", "worktree": wt, "cwd": f.root() }),
+            json!({ "namespace": NS, "id": id, "session_id": NEW_SESSION, "worktree": wt, "cwd": f.root() }),
             f.store.clone(),
         ),
     )
@@ -1332,7 +1337,7 @@ async fn a_handover_by_another_principal_signs_no_proof() {
     let repeat = crate::server::with_authenticated_principal(
         "alice",
         super::super::super::handle_task_claim(
-            json!({ "namespace": NS, "id": id, "session_id": "ses-v", "worktree": wt, "cwd": f.root() }),
+            json!({ "namespace": NS, "id": id, "session_id": NEW_SESSION, "worktree": wt, "cwd": f.root() }),
             f.store.clone(),
         ),
     )
