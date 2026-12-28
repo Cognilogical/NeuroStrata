@@ -655,34 +655,71 @@ fn a_handover_with_a_failed_rule_collection_writes_the_new_session() {
     });
 }
 
-/// A line written for a custom memory type, which may hold spaces or
-/// brackets, is still read back as its rule's line, so the file says which
-/// rules it holds.
+/// A line written for a custom memory type (empty, or with spaces or
+/// brackets) is read back as its rule's line. A type holding `] ` is never
+/// listed: the writer leaves the source list out. A line that only mentions a source's id is not its line.
 #[test]
 fn a_custom_memory_type_line_is_read_back() {
-    for memory_type in ["release checklist", "rule [v2]", "rule"] {
-        let lines = vec![
-            format!("[{memory_type}] r-custom: ship only from main"),
-            "[rule] r-plain: plain rule".to_string(),
-        ];
-        let mut file = json!({ "namespace": NS, "golden_rules": lines });
+    let file_for = |line: String, id: &str| {
+        let mut file =
+            json!({ "namespace": NS, "golden_rules": [line, "[rule] r-plain: plain rule"] });
         file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = json!([
-            { "namespace": "global", "id": "r-custom", "line": 0 },
+            { "namespace": "global", "id": id, "line": 0 },
             { "namespace": "global", "id": "r-plain", "line": 1 },
         ]);
+        file
+    };
+    for memory_type in ["release checklist", "rule [v2]", "rule", ""] {
+        let file = file_for(
+            format!("[{memory_type}] r-custom: ship only from main"),
+            "r-custom",
+        );
         assert!(
             rule_reread::says_which_rules(file.as_object().unwrap(), NS),
             "{memory_type}"
         );
     }
-    // An empty type is not a line `golden_rule_line` writes.
-    let mut file = json!({ "namespace": NS, "golden_rules": ["[] r-x: text"] });
-    file[rule_reread::GOLDEN_RULE_SOURCES_KEY] =
-        json!([{ "namespace": "global", "id": "r-x", "line": 0 }]);
-    assert!(!rule_reread::says_which_rules(
-        file.as_object().unwrap(),
-        NS
-    ));
+    // The reader may misplace the id after such a type, so the writer
+    // leaves the source list out for it.
+    for memory_type in ["a] b", "] r-custom: custom"] {
+        let mut payload = MemoryPayload {
+            content: "ship only from main".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let rule = |payload: MemoryPayload| GoldenRule {
+            namespace: "global".to_string(),
+            rule: SearchResult {
+                id: "r-custom".to_string(),
+                score: 0.0,
+                payload,
+                evidence: None,
+            },
+        };
+        let lines = vec![format!("[{memory_type}] r-custom: ship only from main")];
+        assert!(
+            rule_reread::sources_value(&[rule(payload.clone())], &lines).is_none(),
+            "{memory_type}"
+        );
+        payload.memory_type = "rule".to_string();
+        let lines = vec!["[rule] r-custom: ship only from main".to_string()];
+        assert!(rule_reread::sources_value(&[rule(payload)], &lines).is_some());
+    }
+    // A line that does not open with its source's id is not its line, even
+    // when its text mentions that id the way a line opens.
+    for line in ["[rule] r-y: text", "[rule] r-y: see [rule] r-x: text"] {
+        let mut file = json!({ "namespace": NS, "golden_rules": [line] });
+        file[rule_reread::GOLDEN_RULE_SOURCES_KEY] =
+            json!([{ "namespace": "global", "id": "r-x", "line": 0 }]);
+        assert!(
+            !rule_reread::says_which_rules(file.as_object().unwrap(), NS),
+            "{line}"
+        );
+    }
 }
 
 /// An OS permission error while checking the session path is a check that
@@ -924,7 +961,11 @@ fn a_failed_reread_keeps_rule_fields_whose_sources_do_not_match() {
         assert_eq!(rule_fields(root.path()), before);
 
         // Well-formed sources over a line not in the `[type] id: text` shape.
-        for broken in ["broken] g-a: rule a", "[] g-a: rule a", "[rule]g-a: rule a"] {
+        for broken in [
+            "broken] g-a: rule a",
+            "[rule]g-a: rule a",
+            "[rule] g-b: rule a",
+        ] {
             let mut file = written.clone();
             file["golden_rules"][0] = json!(broken);
             assert!(

@@ -315,14 +315,14 @@ fn written_rules(file: &Map<String, Value>, namespace: &str) -> Option<WrittenRu
         }
         if let Some(line) = s.line {
             // `golden_rule_line`'s shape: `[<memory type>] <id>: <text>`.
-            // The type is written as stored, so any non-empty type (a custom
-            // one may hold spaces or brackets) comes before the id's marker.
-            let marker = format!("] {}: ", s.id);
+            // The writer lists sources only when no type holds `] `, so the
+            // type ends at the first `] ` and the id comes right after it.
             let is_its_line = lines
                 .get(line)?
                 .strip_prefix('[')
-                .and_then(|rest| rest.find(&marker))
-                .is_some_and(|at| at > 0);
+                .and_then(|rest| rest.split_once("] "))
+                .and_then(|(_, tail)| tail.strip_prefix(s.id.as_str()))
+                .is_some_and(|t| t.starts_with(": "));
             if !is_its_line || std::mem::replace(&mut claimed[line], true) {
                 return None;
             }
@@ -358,9 +358,14 @@ pub(super) fn says_which_rules(file: &Map<String, Value>, namespace: &str) -> bo
 /// the whole-rule lines are the rules' renderings in list order, some left
 /// out, so each rule's line is found walking forward.
 /// `None` when the list would be over [`MAX_GOLDEN_RULE_SOURCES`] entries
-/// or [`MAX_GOLDEN_RULE_SOURCES_BYTES`] bytes: the key is then left out.
+/// or [`MAX_GOLDEN_RULE_SOURCES_BYTES`] bytes, or when a rule's type holds
+/// `] ` (its line could not be read back): the key is then left out.
 pub(super) fn sources_value(rules: &[GoldenRule], lines: &[String]) -> Option<Value> {
-    if rules.len() > MAX_GOLDEN_RULE_SOURCES {
+    if rules.len() > MAX_GOLDEN_RULE_SOURCES
+        || rules
+            .iter()
+            .any(|g| g.rule.payload.memory_type.contains("] "))
+    {
         return None;
     }
     let value = sources_list(rules, lines);
