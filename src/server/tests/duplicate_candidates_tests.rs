@@ -653,8 +653,9 @@ async fn a_trained_model_scores_each_pair_in_the_order_shown() {
         .iter()
         .find(|c| c["memory_b"] == "unknown")
         .unwrap_or_else(|| panic!("a pair with the unknown entity: {reply}"));
-    assert!(
-        with_unknown["relation_distance"].is_null(),
-        "{with_unknown}"
+    assert_eq!(
+        with_unknown.get("relation_distance"),
+        Some(&serde_json::Value::Null),
+        "the field is present and null: {with_unknown}"
     );
 }

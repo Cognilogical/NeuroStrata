@@ -2974,7 +2974,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_find_duplicate_candidates",
-                "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs of live rows the caller may read; ingested-file (directory, file and similar), task, procedure, code, doc_section, guard audit, ingested, registry and failed-attempt rows are not paired.",
+                "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs of live rows the caller may read. Rows of type directory, file, markdown, freshness_flag, guard_event, community_summary, digital_twin, digital_twin_schema, action_type, action_receipt, task, procedure, symbol, code_ast, doc_section, guard_event_drop and guard_event_quarantine are not paired, nor are ingested, registry and failed-attempt rows.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
