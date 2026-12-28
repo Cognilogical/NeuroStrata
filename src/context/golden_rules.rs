@@ -188,12 +188,21 @@ pub async fn golden_rules_plan(
         Err(e) => return plan_error(&e, false),
     };
     if let Some(rc) = reply.as_mut() {
+        #[cfg(test)]
+        if let Some(hook) = take_hook(HookPoint::Open) {
+            hook();
+        }
         // This call's own wildcard must not refuse its own record; another
         // call's wildcard, even one landing now, still must. So only the
         // generation this call's "*" left is adopted, read under its lock.
-        if let Some(generation) =
-            crate::server::apply_forget_requests(delivered, &rc.scope, forget.as_ref())
-        {
+        // Scoped to the epoch this reply opened: after a compaction the
+        // wildcard has nothing of this context left to give back.
+        if let Some(generation) = crate::server::apply_forget_requests(
+            delivered,
+            &rc.scope,
+            forget.as_ref(),
+            Some(rc.epoch),
+        ) {
             rc.generation = generation;
         }
     }
@@ -282,7 +291,7 @@ pub async fn golden_rules_plan(
                     })
                     .collect();
                 #[cfg(test)]
-                if let Some(hook) = take_before_record_hook() {
+                if let Some(hook) = take_hook(HookPoint::Record) {
                     hook();
                 }
                 let outcome = delivered.record_with_generation(
@@ -326,11 +335,19 @@ pub async fn golden_rules_plan(
     plan_reply(golden_rules, not_shown, applied)
 }
 
-/// Test-only hook run after the final epoch check, before `record`. Keyed by
-/// the Tokio runtime that set it, so tests running in parallel never see each
-/// other's hook.
+/// Test-only hooks: `Record` runs after the final epoch check, before
+/// `record`; `Open` runs after the reply is opened, before its give-backs.
+/// Keyed by the Tokio runtime that set them, so tests running in parallel
+/// never see each other's hook.
 #[cfg(test)]
-type BeforeRecordHooks = Vec<(tokio::runtime::Id, Box<dyn FnOnce() + Send>)>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookPoint {
+    Open,
+    Record,
+}
+
+#[cfg(test)]
+type BeforeRecordHooks = Vec<(tokio::runtime::Id, HookPoint, Box<dyn FnOnce() + Send>)>;
 
 #[cfg(test)]
 pub(crate) static BEFORE_RECORD: std::sync::Mutex<BeforeRecordHooks> =
@@ -338,31 +355,43 @@ pub(crate) static BEFORE_RECORD: std::sync::Mutex<BeforeRecordHooks> =
 
 /// Removes this runtime's unused hook on drop.
 #[cfg(test)]
-pub(crate) struct BeforeRecordGuard(tokio::runtime::Id);
+pub(crate) struct BeforeRecordGuard(tokio::runtime::Id, HookPoint);
 
 #[cfg(test)]
 impl Drop for BeforeRecordGuard {
     fn drop(&mut self) {
         let mut hooks = BEFORE_RECORD.lock().unwrap_or_else(|e| e.into_inner());
-        hooks.retain(|(owner, _)| *owner != self.0);
+        hooks.retain(|(owner, point, _)| (*owner, *point) != (self.0, self.1));
     }
 }
 
 #[cfg(test)]
 pub(crate) fn set_before_record_hook(f: impl FnOnce() + Send + 'static) -> BeforeRecordGuard {
-    let runtime = tokio::runtime::Handle::current().id();
-    let mut hooks = BEFORE_RECORD.lock().unwrap_or_else(|e| e.into_inner());
-    hooks.retain(|(owner, _)| *owner != runtime);
-    hooks.push((runtime, Box::new(f)));
-    BeforeRecordGuard(runtime)
+    set_hook(HookPoint::Record, f)
 }
 
 #[cfg(test)]
-fn take_before_record_hook() -> Option<Box<dyn FnOnce() + Send>> {
+pub(crate) fn set_after_open_hook(f: impl FnOnce() + Send + 'static) -> BeforeRecordGuard {
+    set_hook(HookPoint::Open, f)
+}
+
+#[cfg(test)]
+fn set_hook(at: HookPoint, f: impl FnOnce() + Send + 'static) -> BeforeRecordGuard {
     let runtime = tokio::runtime::Handle::current().id();
     let mut hooks = BEFORE_RECORD.lock().unwrap_or_else(|e| e.into_inner());
-    let index = hooks.iter().position(|(owner, _)| *owner == runtime)?;
-    Some(hooks.remove(index).1)
+    hooks.retain(|(owner, point, _)| (*owner, *point) != (runtime, at));
+    hooks.push((runtime, at, Box::new(f)));
+    BeforeRecordGuard(runtime, at)
+}
+
+#[cfg(test)]
+fn take_hook(at: HookPoint) -> Option<Box<dyn FnOnce() + Send>> {
+    let runtime = tokio::runtime::Handle::current().id();
+    let mut hooks = BEFORE_RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    let index = hooks
+        .iter()
+        .position(|(owner, point, _)| (*owner, *point) == (runtime, at))?;
+    Some(hooks.remove(index).2)
 }
 
 #[cfg(test)]
@@ -2532,12 +2561,17 @@ mod plan_tests {
         let ledger = DeliveredLedger::default();
         ledger.begin_session_epoch(&scope(), EpochStart::Startup);
         let before = ledger.forget_generation(&scope());
-        let plain = crate::server::apply_forget_requests(&ledger, &scope(), Some(&json!("r1")));
+        let plain =
+            crate::server::apply_forget_requests(&ledger, &scope(), Some(&json!("r1")), None);
         assert_eq!(plain, None);
         assert_eq!(ledger.forget_generation(&scope()), before);
-        let own =
-            crate::server::apply_forget_requests(&ledger, &scope(), Some(&json!(["r1", "*"])))
-                .expect("own wildcard");
+        let own = crate::server::apply_forget_requests(
+            &ledger,
+            &scope(),
+            Some(&json!(["r1", "*"])),
+            None,
+        )
+        .expect("own wildcard");
         assert_eq!(own, ledger.forget_generation(&scope()));
         ledger.forget_all(&scope());
         assert_ne!(own, ledger.forget_generation(&scope()));
@@ -2557,6 +2591,56 @@ mod plan_tests {
         let reply = call(&store, &ledger, tracked("r2")).await;
         assert_eq!(shown(&reply), both, "{reply}");
         assert_eq!(shown(&call(&store, &ledger, tracked("r3")).await), both);
+    }
+
+    /// Another call's `"*"` landing after this reply opened, before its own
+    /// give-backs, still refuses this reply's record: nothing is held after.
+    #[tokio::test]
+    async fn golden_rules_other_wildcard_after_open_refuses_record() {
+        let (_tmp, store, ledger) = one_held().await;
+        let forget = ledger.clone();
+        let _hook = set_after_open_hook(move || {
+            forget.forget_all(&scope());
+        });
+        let both = strings(&["gr-1", "gr-2"]);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r2")).await), both);
+        assert_eq!(shown(&call(&store, &ledger, tracked("r3")).await), both);
+    }
+
+    /// A call's own `"*"` does not refuse its own record.
+    #[tokio::test]
+    async fn golden_rules_own_wildcard_records() {
+        let (_tmp, store, ledger) = one_held().await;
+        let own = merged(tracked("r2"), json!({"forget_request": "*"}));
+        let both = strings(&["gr-1", "gr-2"]);
+        assert_eq!(shown(&call(&store, &ledger, own).await), both);
+        assert!(shown(&call(&store, &ledger, tracked("r3")).await).is_empty());
+    }
+
+    /// A `"*"` sent for a context that has since been compacted leaves what
+    /// the new context was sent.
+    #[test]
+    fn golden_rules_wildcard_for_a_compacted_context_keeps_the_new_one() {
+        let ledger = started();
+        let old = ledger.epoch(&scope());
+        ledger.begin_session_epoch(&scope(), EpochStart::Compact);
+        let new = ledger.epoch(&scope());
+        let key = "gr-1#new".to_string();
+        let _ = ledger.record(
+            &scope(),
+            Some(new),
+            Some("b1"),
+            false,
+            std::slice::from_ref(&key),
+        );
+        let stale =
+            crate::server::apply_forget_requests(&ledger, &scope(), Some(&json!("*")), Some(old));
+        assert_eq!(stale, None);
+        assert!(ledger.is_delivered(&scope(), &key));
+        let current =
+            crate::server::apply_forget_requests(&ledger, &scope(), Some(&json!("*")), Some(new));
+        assert!(current.is_some());
+        assert!(!ledger.is_delivered(&scope(), &key));
     }
 
     /// `forget_request: "*"`, alone or in an array, with or without a read,

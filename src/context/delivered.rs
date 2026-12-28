@@ -895,17 +895,25 @@ impl DeliveredLedger {
     /// state. Returns the scope's generation after it, read under the same
     /// lock, so a caller that adopts it cannot adopt another call's later
     /// wildcard by mistake.
+    #[cfg(test)]
     pub fn forget_all(&self, scope: &SessionScope) -> u64 {
+        self.forget_all_in(scope, None).unwrap_or(0)
+    }
+
+    /// [`Self::forget_all`], but with `Some(epoch)` only while the scope is
+    /// still in that epoch, checked under the same lock: a wildcard sent for
+    /// a context that has since been compacted must not erase what the new
+    /// context was sent. `None` when nothing was forgotten.
+    pub fn forget_all_in(&self, scope: &SessionScope, epoch: Option<u64>) -> Option<u64> {
         let mut inner = self.lock();
-        match inner.scopes.get_mut(scope) {
-            Some(state) => {
-                state.delivered.clear();
-                state.requests.clear();
-                state.forget_generation = state.forget_generation.wrapping_add(1);
-                state.forget_generation
-            }
-            None => 0,
+        let state = inner.scopes.get_mut(scope)?;
+        if epoch.is_some_and(|e| e != state.epoch) {
+            return None;
         }
+        state.delivered.clear();
+        state.requests.clear();
+        state.forget_generation = state.forget_generation.wrapping_add(1);
+        Some(state.forget_generation)
     }
 
     /// The caller gave up waiting for `request`, or the agent never got its

@@ -3494,12 +3494,15 @@ fn file_touch_path_key(path: &str) -> String {
 /// (give-backs that failed earlier are resent together with the next call).
 /// `"*"` forgets everything the scope recorded this epoch and refuses the
 /// records of calls still in flight; any other id gives back that request.
-/// Shared by the `file_touch` and `golden_rules` triggers. Returns the
-/// generation this call's own last `"*"` left, if it sent one.
+/// Shared by the `file_touch` and `golden_rules` triggers. With
+/// `Some(epoch)`, a `"*"` clears only while the scope is still in that
+/// epoch. Returns the generation this call's own last `"*"` left, if it
+/// cleared anything.
 pub(crate) fn apply_forget_requests(
     delivered: &crate::context::delivered::DeliveredLedger,
     scope: &crate::context::delivered::SessionScope,
     forget_request: Option<&Value>,
+    epoch: Option<u64>,
 ) -> Option<u64> {
     let mut own_generation = None;
     let given_back: Vec<&str> = match forget_request {
@@ -3513,7 +3516,7 @@ pub(crate) fn apply_forget_requests(
         .filter(|r| !r.is_empty())
     {
         if request == "*" {
-            own_generation = Some(delivered.forget_all(scope));
+            own_generation = delivered.forget_all_in(scope, epoch).or(own_generation);
         } else {
             delivered.forget_request(scope, request);
         }
@@ -3602,7 +3605,7 @@ pub(crate) async fn file_touch_plan(
     let mut epoch = None;
     let mut forget_generation = None;
     if let Some(scope) = &scope {
-        let _ = apply_forget_requests(delivered, scope, arguments.get("forget_request"));
+        let _ = apply_forget_requests(delivered, scope, arguments.get("forget_request"), None);
         // Pending calls the guard allowed: their keys now count.
         match arguments.get("settled") {
             Some(Value::String(r)) if !r.trim().is_empty() => delivered.settle(scope, r.trim()),
