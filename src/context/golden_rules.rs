@@ -2086,6 +2086,7 @@ mod plan_tests {
     }
 
     /// A bare-string `settled` settles as the array form does.
+    #[tokio::test]
     async fn golden_rules_settled_string_settles_like_array() {
         let (_tmp, store) = temp_store().await;
         pinned(&store, "gr-1", "one").await;
@@ -2225,7 +2226,7 @@ mod plan_tests {
         pinned(&inner, "gr-1", "one").await;
         let ledger = started();
         call(&inner, &ledger, tracked("r1")).await;
-        // A case variant, and a store that refuses every read.
+        // A case variant, and a store whose catalog, global and pinned reads fail.
         let mut fs = FailStore::wrap(inner.clone());
         fs.fail_namespaces = true;
         fs.fail_list.lock().unwrap().insert("global".to_string());

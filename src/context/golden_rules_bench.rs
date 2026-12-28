@@ -148,7 +148,7 @@ async fn seed_real(store: &Arc<dyn VectorStore>) {
     }
 }
 
-/// 500 pinned rules: ids of about 120 bytes, custom types of about 70 bytes,
+/// 500 pinned rules: ids of about 120 bytes, custom types of about 56 bytes,
 /// texts of 200-600 bytes with every tenth one 3,000-6,000 bytes.
 async fn seed_synth(store: &Arc<dyn VectorStore>) {
     for i in 0..500 {
