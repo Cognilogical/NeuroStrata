@@ -5671,8 +5671,18 @@ pub(crate) fn session_root_denial(
     }
     let ns_dir = root.join(".NeuroStrata");
     let session_path = session_events::active_session_path(root);
-    if let Err(err) = session_state_is_safe(&ns_dir, &session_path) {
-        return Some(Foreign(format!("an unsafe session path ({err})")));
+    match session_state_is_safe(&ns_dir, &session_path) {
+        Ok(()) => {}
+        // An unsafe entry is refused; a check that could not look (another
+        // I/O error) may pass on a resend, as an unreadable file does.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Some(Foreign(format!("an unsafe session path ({err})")));
+        }
+        Err(err) => {
+            return Some(RootDenial::UnreadableSessionFile(format!(
+                "a session path that could not be checked ({err})"
+            )));
+        }
     }
     let marker = match crate::root_marker::find_root_marker(root) {
         Ok(found) => found,
