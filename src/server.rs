@@ -775,7 +775,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge says how to save it and correct the rules or facts it changes from the add_memory reply.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -26827,7 +26827,7 @@ mod tests {
         let nudge = updated["ruling_nudge"]
             .as_str()
             .expect("a ruling note gets the nudge");
-        assert!(nudge.contains("memory_type rule or fact"), "{nudge}");
+        assert!(nudge.contains("If the reply has no similar_memories list"), "{nudge}");
 
         let added = handle_add_memory(
             serde_json::json!({
@@ -26871,6 +26871,69 @@ mod tests {
             .filter_map(|m| m["id"].as_str())
             .collect();
         assert_eq!(listed, vec![ruling_id.as_str()], "{completed}");
+    }
+
+    /// The flow the ruling nudge describes, on the tools as they are: a
+    /// ruling that adds an exception is saved, add_memory lists the broader
+    /// rule it changes, that rule is superseded with its whole corrected
+    /// text and the reason, and the saved ruling is archived. One live row
+    /// remains, linked to the old one and keeping the broader rule (#1065).
+    #[tokio::test]
+    async fn a_ruling_that_changes_a_stored_rule_ends_as_one_corrected_rule() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let rule = "Run the panel before every upstream push.";
+        let rule_id = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert("probe", &rule_id, StubEmbedder.embed(rule).await.unwrap(), payload(rule))
+            .await
+            .expect("seed the broader rule");
+
+        let ruling = "No panel rerun after a main-only merge that leaves the PR diff identical.";
+        let added = handle_add_memory(
+            serde_json::json!({ "content": ruling, "namespace": "probe", "memory_type": "rule" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        let ruling_id = added
+            .lines()
+            .find_map(|l| l.strip_prefix("Memory ID: "))
+            .unwrap_or_else(|| panic!("add_memory saved the ruling: {added}"))
+            .trim()
+            .to_string();
+        assert!(similar_ids_from(&added).contains(&rule_id), "{added}");
+
+        let corrected = "Run the panel before every upstream push, except after a main-only merge that leaves the PR diff identical.";
+        let superseded = handle_supersede_memory(
+            serde_json::json!({ "id": rule_id, "namespace": "probe",
+                "content": corrected, "reason": "owner exception" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        let successor_id = new_id_from(&superseded);
+        let archived = crate::handlers::archive_memory::handle_archive_memory(
+            serde_json::json!({ "id": ruling_id, "namespace": "probe" }),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(!archived.to_lowercase().contains("error"), "{archived}");
+
+        let (_, old) = store.get("probe", &rule_id).await.unwrap().expect("old row kept");
+        assert_eq!(old.metadata["superseded_reason"], json!("owner exception"));
+        let (_, successor) = store
+            .get("probe", &successor_id)
+            .await
+            .unwrap()
+            .expect("successor stored");
+        assert_eq!(successor.metadata["supersedes"], json!(rule_id));
+        assert!(successor.content.contains("before every upstream push"));
+        let (_, saved) = store.get("probe", &ruling_id).await.unwrap().expect("ruling kept");
+        assert_eq!(saved.metadata["archived"], json!(true));
     }
 
     #[tokio::test]

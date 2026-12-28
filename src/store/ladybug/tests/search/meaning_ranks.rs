@@ -221,7 +221,7 @@ fn a_kept_rows_twin_keeps_its_place_after_dedupe() {
     assert_eq!(kept_ids(&page), ["hyb::3::code"]);
 }
 
-/// A caller that picks a few rows of its own kind (the ruling nudge) puts
+/// A caller that picks a few rows of its own kind (task context) puts
 /// the two best by meaning among them first and keeps the rest in order.
 #[test]
 fn put_meaning_kept_first_orders_the_eligible_rows() {
