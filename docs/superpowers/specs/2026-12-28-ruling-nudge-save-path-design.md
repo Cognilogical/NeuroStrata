@@ -1,6 +1,6 @@
 # Ruling nudge: find the rules a ruling changes from the saved rule
 
-Issue: #1065 (follows #1001). Task: neurostrata-8xmc.
+Issue: #1065 (follows #1001).
 
 ## Intent
 
@@ -45,7 +45,7 @@ changes come from that save. One path, not two.
 
 ## Evidence for removing the named rows (rule daae1465)
 
-From Claude Code transcripts (`NeuroStrata-builds/8xmc-evidence/report.md`):
+From Claude Code transcripts:
 290 nudges named rows. In the next 40 tool calls of the same transcript,
 agents superseded a named row after 6 of them (8 rows). For each, a vector
 search over rules and facts with the old row's text puts the agent's own
@@ -151,7 +151,7 @@ nudges, so they are not counted.
 
 Every review finding in this design that touched the nudge's own steps was
 settled in its text; findings in add_memory or supersede were filed as their
-own tasks (vun5, maug), not more design.
+own follow-ups, not more design.
 
 ## What else the deletion leaves unused (rule b04f5af4)
 

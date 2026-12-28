@@ -2,7 +2,7 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The nudge a ruling note gets, with `{task_id}` standing for the task.
-const EXPECTED_TEXT: &str = "If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, in this namespace) so recall can find it; task notes are not searched. Write it so it reads on its own, with its subject and reason. If it waits on work, set metadata.waits_on to that task's id (this task: {task_id}). If the save is refused, or the reply says an existing memory was reused, say so and stop. If the reply has no similar_memories list, or says the lookup of nearest memories failed, say so and keep the saved memory; saving again will not bring the list back. Otherwise read each row of that list once: supersede each rule or fact the ruling changes, or that already says the same, with its whole corrected text, keeping what the ruling does not change, and pass the ruling's reason as reason; if several rows say the same, supersede one and archive the rest. Rows that supersede replies list are not part of this ruling. Archive nothing until all of those are done, whatever the replies suggest. Then archive the memory you saved only if at least one supersede succeeded, none failed, and the superseded rows hold the whole ruling; otherwise keep it and say why. If the archive fails, say so.";
+const EXPECTED_TEXT: &str = "If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, in this namespace) so recall can find it; task notes are not searched. Write it so it reads on its own, with its subject and reason. If it waits on work, set metadata.waits_on to that task's id (this task: {task_id}). If the save is refused, or the reply says an existing memory was reused, say so and stop. If the reply has no similar_memories list, or says the lookup of nearest memories failed, say so and keep the saved memory; saving again will not bring the list back. Otherwise read each row of that list once: supersede each rule or fact the ruling changes, or that already says the same, with its whole corrected text, keeping what the ruling does not change, and pass the ruling's reason as reason; if several rows say the same, supersede one and name the others in your reply. Rows that supersede replies list are not part of this ruling. Archive nothing until all of those are done, whatever the replies suggest. Then archive the memory you saved only if at least one supersede succeeded, none failed, and the superseded rows hold the whole ruling, and none of them expires (valid_to) unless the ruling does; otherwise keep it and say why. If the archive fails, say so.";
 
 /// Counts embed calls: the nudge's old search embedded the note before it
 /// could search, so no embed call means no search ran.
@@ -30,7 +30,7 @@ async fn update(store: &Arc<dyn VectorStore>, args: Value, calls: &Arc<AtomicUsi
 }
 
 #[tokio::test]
-async fn a_ruling_note_gets_the_save_text_and_runs_no_search() {
+async fn a_ruling_note_gets_the_save_text_and_the_nudge_embeds_nothing() {
     let store = store_with_namespace("MyProj").await;
     let id = create_task(&store, "MyProj", "the work", 2).await;
     let calls = Arc::new(AtomicUsize::new(0));

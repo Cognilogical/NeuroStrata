@@ -16,9 +16,6 @@
 - `related_rulings` on claim/get unchanged: `detect_ruling_signals`, `truncate_ruling_preview`, `RELATED_RULINGS_*` stay; every existing `related_rulings_*` test passes untouched.
 - `reader_may_see` stays (task setup uses it).
 - `ruling_nudge` is JSON null when `detect_ruling_signals(note)` is empty or there is no note.
-- Tests only via `bash /c/dev/projects/NeuroStrata-builds/run-locked-test.sh <worktree> 'C:\dev\projects\NeuroStrata-target-0231-b' <log> --bin neurostrata-mcp <filter>`; never `test` as the filter; stop if a log shows `Compiling lbug`.
-- Never run `scripts/check-staged-quality.sh`; never `--no-verify`.
-- Commit messages: `type(scope): summary`, ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 
 The exact nudge text (`{task_id}` is substituted), used by Task 2 and asserted verbatim:
 
@@ -159,6 +156,6 @@ Also in `a_ruling_saved_as_the_nudge_asks_is_listed_when_its_task_completes`, re
 
 ### Task 5: Whole-branch checks
 
-- [ ] **Step 1:** `bash /c/dev/projects/NeuroStrata-builds/scripts-checks.sh /c/dev/projects/NeuroStrata-ruling-save`. Expected: fmt, source-size, impl-spans pass.
-- [ ] **Step 2:** Clippy via the panel prepare on the fork PR (rule 147d3163), then the box full run; record `box-ci/<sha>.json`.
+- [ ] **Step 1:** `cargo fmt --check` and the repo source-size and impl-span scripts. Expected: fmt, source-size, impl-spans pass.
+- [ ] **Step 2:** Clippy and the full test suite.
 - [ ] **Step 3:** `git diff --stat origin/main...HEAD` shows net removal and no change under the `related_rulings` tests.

@@ -19,10 +19,8 @@ pub(super) fn ruling_nudge(task_id: &str, note: Option<&str>) -> Value {
          nearest memories failed, say so and keep the saved memory; saving again will not bring the list \
          back. Otherwise read each row of that list once: supersede each rule or fact the ruling changes, \
          or that already says the same, with its whole corrected text, keeping what the ruling does not \
-         change, and pass the ruling's reason as reason; if several rows say the same, supersede one and \
-         archive the rest. Rows that supersede replies list are not part of this ruling. Archive nothing \
+         change, and pass the ruling's reason as reason; if several rows say the same, supersede one and name the others in your reply. Rows that supersede replies list are not part of this ruling. Archive nothing \
          until all of those are done, whatever the replies suggest. Then archive the memory you saved \
-         only if at least one supersede succeeded, none failed, and the superseded rows hold the whole \
-         ruling; otherwise keep it and say why. If the archive fails, say so."
+         only if at least one supersede succeeded, none failed, and the superseded rows hold the whole ruling, and none of them expires (valid_to) unless the ruling does; otherwise keep it and say why. If the archive fails, say so."
     ))
 }

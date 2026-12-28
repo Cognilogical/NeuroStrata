@@ -26952,7 +26952,10 @@ mod tests {
             .unwrap()
             .expect("successor stored");
         assert_eq!(successor.metadata["supersedes"], json!(rule_id));
-        assert!(successor.content.contains("before every upstream push"));
+        assert_eq!(
+            successor.content, corrected,
+            "the successor holds the corrected rule"
+        );
         let (_, saved) = store
             .get("probe", &ruling_id)
             .await
