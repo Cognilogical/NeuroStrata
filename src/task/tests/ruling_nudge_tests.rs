@@ -1587,6 +1587,30 @@ async fn ruling_nudge_widens_past_far_rules_while_a_close_row_exists() {
     assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
 }
 
+/// The floor's value is pinned to its fit: the farthest rule a ruling
+/// changed sat at 0.281 and the nearest row to a status note at 0.289, so a
+/// rule at 0.282 is named and one at 0.288 is not.
+#[tokio::test]
+async fn ruling_nudge_names_a_rule_just_inside_the_floor_only() {
+    let inner = store_with_namespace("MyProj").await;
+    let canned = vec![
+        ranked("inside-rule", "rule", 1),
+        ranked("outside-rule", "rule", 2),
+    ];
+    let distances = [("inside-rule", 0.282f32), ("outside-rule", 0.288)];
+    let double = HeldTurnSearchStore::new(inner, false, false)
+        .with_canned_search(canned)
+        .with_canned_distances(&distances);
+    let store: Arc<dyn VectorStore> = Arc::new(double);
+    let emb: Arc<dyn Embedder> = Arc::new(UnitEmbedder);
+    let note = "Owner: no need to wait for fork CI; builds are slow";
+    let rows = ruling_candidates(&emb, &store, "MyProj", Some(note), None, ruling_deadline())
+        .await
+        .expect("a ruling note");
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["inside-rule"], "{ids:?}");
+}
+
 /// When the closest row by meaning is beyond the floor, nothing in the
 /// namespace is within it: the search ends after one round.
 #[tokio::test]

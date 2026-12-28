@@ -299,16 +299,27 @@ fn capped_note(note: &str) -> &str {
 /// note order, capped at [`RULING_NOTE_MAX_CHARS`]. The rest of the note is
 /// left out: a long status note covers many topics, and searching all of it
 /// named rows that matched those topics, not the ruling (neurostrata-9s2a).
+/// A ruling that points back with a pronoun ("Owner said split it.") also
+/// takes the sentence before it in its paragraph, which names the subject.
 /// A note with no such sentence falls back to the capped note.
 fn ruling_query(note: &str) -> String {
     let mut query = String::new();
-    for sentence in note_sentences(note) {
+    let sentences = note_sentence_spans(note);
+    let mut taken = vec![false; sentences.len()];
+    for (n, &(sentence, para)) in sentences.iter().enumerate() {
         let Some(sig) = crate::task::intent::detect_ruling_signals(sentence)
             .into_iter()
             .next()
         else {
             continue;
         };
+        if n > 0 && !taken[n - 1] && sentences[n - 1].1 == para && refers_back(sentence) {
+            if !query.is_empty() {
+                query.push('\n');
+            }
+            query.push_str(sentences[n - 1].0);
+        }
+        taken[n] = true;
         // A sentence longer than the cap starts at its ruling marker, so
         // the cap never cuts the ruling off.
         let sentence = if sentence.chars().count() > RULING_NOTE_MAX_CHARS {
@@ -340,8 +351,38 @@ fn ruling_query(note: &str) -> String {
     }
 }
 
-/// The note's sentences, trimmed and non-empty, as the ruling search reads
-/// them. Lines are joined into logical lines first: a line continues the
+/// Whether a ruling sentence points back at an earlier subject with a
+/// pronoun ("Owner said split it.").
+fn refers_back(sentence: &str) -> bool {
+    sentence.split(|c: char| !c.is_alphanumeric()).any(|w| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "it" | "this" | "them" | "these" | "those"
+        )
+    })
+}
+
+/// Whether a line starts a list item: `-`, `*`, `+` or `•` then a space, or
+/// a number then `.` or `)` and a space.
+fn is_list_item(line: &str) -> bool {
+    let t = line.trim_start();
+    if ["- ", "* ", "+ ", "• "].iter().any(|m| t.starts_with(m)) {
+        return true;
+    }
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))
+}
+
+#[cfg(test)]
+fn note_sentences(note: &str) -> Vec<&str> {
+    note_sentence_spans(note)
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect()
+}
+
+/// The note's sentences, trimmed and non-empty, with the paragraph each
+/// belongs to, as the ruling search reads them. Lines are joined into logical lines first: a line continues the
 /// one before when it starts in lower case after a line that did not end a
 /// sentence and neither the line so far nor this line reads as a ruling, or
 /// when the line before ends right at a marker that needs an object ("Owner
@@ -354,11 +395,16 @@ fn ruling_query(note: &str) -> String {
 /// `!`, `?` or `;` followed by whitespace, except after an abbreviation that
 /// does not end a sentence there, so a version such as `0.24.1` does not
 /// split one. A sentence that reads as a ruling and ends in `:` takes the
-/// rest of its paragraph, whole, so "Owner ruled:" keeps the list or lines
-/// under it. A blank line always ends a sentence.
-fn note_sentences(note: &str) -> Vec<&str> {
-    // Logical lines as byte spans, with the paragraph each belongs to.
-    let mut lines: Vec<(usize, usize, usize)> = Vec::new();
+/// line under it and the list items after that ("Owner ruled:" keeps its
+/// list), and a ruling whose marker ended a line ("Owner wants" over a list
+/// item) takes the list items after it; a line that is not a list item ends
+/// the ruling, so a status line under the list stays out. A blank line
+/// always ends a sentence.
+fn note_sentence_spans(note: &str) -> Vec<(&str, usize)> {
+    // Logical lines as byte spans, with the paragraph each belongs to, and
+    // whether a list item was joined to an open marker ("Owner wants" over
+    // "- signed releases"), so the items after it belong to the ruling.
+    let mut lines: Vec<(usize, usize, usize, bool)> = Vec::new();
     let mut paragraph = 0;
     let mut blank_before = true;
     // The previous physical line: each line is scanned once, so a long note
@@ -389,8 +435,14 @@ fn note_sentences(note: &str) -> Vec<&str> {
                 && !is_ruling)
                 || open_marker);
         match lines.last_mut() {
-            Some(last) if joins => last.1 = offset,
-            _ => lines.push((start, offset, paragraph)),
+            Some(last) if joins => {
+                last.1 = offset;
+                // A wrapped item keeps the flag its open-marker join set.
+                if open_marker {
+                    last.3 = is_list_item(text);
+                }
+            }
+            _ => lines.push((start, offset, paragraph, false)),
         }
         logical_is_ruling = if joins {
             logical_is_ruling || is_ruling || open_marker
@@ -403,28 +455,36 @@ fn note_sentences(note: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut k = 0;
     while k < lines.len() {
-        let (start, end, para) = lines[k];
+        let (start, end, para, list_open) = lines[k];
         let sentences = split_sentences(note, start, end);
         let last = sentences.len().saturating_sub(1);
         for (n, &(s, e)) in sentences.iter().enumerate() {
             let text = note[s..e].trim();
-            let takes_rest = n == last
+            let header = n == last
                 && text.ends_with(':')
                 && !crate::task::intent::detect_ruling_signals(text).is_empty();
-            if !takes_rest {
-                out.push(text);
+            if !header && !(n == last && list_open) {
+                out.push((text, para));
                 continue;
             }
             let mut rest_end = e;
-            while k + 1 < lines.len() && lines[k + 1].2 == para {
+            // A ruling header takes the line under it, list item or not.
+            if header && k + 1 < lines.len() && lines[k + 1].2 == para {
                 k += 1;
                 rest_end = lines[k].1;
             }
-            out.push(note[s..rest_end].trim());
+            while k + 1 < lines.len()
+                && lines[k + 1].2 == para
+                && is_list_item(&note[lines[k + 1].0..lines[k + 1].1])
+            {
+                k += 1;
+                rest_end = lines[k].1;
+            }
+            out.push((note[s..rest_end].trim(), para));
         }
         k += 1;
     }
-    out.retain(|s| !s.is_empty());
+    out.retain(|(s, _)| !s.is_empty());
     out
 }
 
@@ -477,7 +537,7 @@ fn ends_at_open_marker(line: &str) -> bool {
 }
 
 /// Whether the full stop after `before` belongs to an abbreviation and the
-/// sentence goes on: "e.g", "i.e" and "cf" never end one; "etc" and "vs" end
+/// sentence goes on: "e.g", "i.e", "cf" and "vs" never end one; "etc" ends
 /// one when the next word starts in upper case.
 fn abbreviation_continues(before: &str, after: &str) -> bool {
     let word = before
@@ -486,8 +546,8 @@ fn abbreviation_continues(before: &str, after: &str) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase();
     match word.as_str() {
-        "e.g" | "i.e" | "cf" => true,
-        "etc" | "vs" => !after.trim_start().starts_with(|c: char| c.is_uppercase()),
+        "e.g" | "i.e" | "cf" | "vs" => true,
+        "etc" => !after.trim_start().starts_with(|c: char| c.is_uppercase()),
         _ => false,
     }
 }
