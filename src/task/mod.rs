@@ -4402,19 +4402,7 @@ fn persist_session_file_classified(
         }
     }
 
-    let mut serialized = serde_json::to_string_pretty(&active);
-    // Past the daemon's share of the file the plugin reads, the optional
-    // source list is left out.
-    if serialized
-        .as_ref()
-        .is_ok_and(|s| s.len() > rule_reread::SESSION_FILE_DAEMON_MAX_BYTES)
-        && active
-            .remove(rule_reread::GOLDEN_RULE_SOURCES_KEY)
-            .is_some()
-    {
-        serialized = serde_json::to_string_pretty(&active);
-    }
-    if let Ok(serialized) = serialized {
+    if let Ok(serialized) = rule_reread::serialize_session_file(&mut active) {
         if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
             tracing::warn!(
                 operation = "persist_active_session",
@@ -7319,7 +7307,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 return Ok(());
             }
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
-            if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
+            if let Ok(serialized) = rule_reread::serialize_session_file(&mut active) {
                 if let Err(err) = harness_plugins::write_atomically(&write_path, &serialized) {
                     tracing::warn!(
                         operation = "clear_finished_task",

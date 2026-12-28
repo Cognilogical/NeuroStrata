@@ -877,6 +877,27 @@ fn a_session_file_past_the_daemons_share_leaves_the_source_list_out() {
     });
 }
 
+/// The daemon's one serializer, used by a refresh and by clearing a finished
+/// task, leaves the source list out only past the daemon's share.
+#[test]
+fn the_session_file_serializer_leaves_the_source_list_out_past_the_share() {
+    let key = rule_reread::GOLDEN_RULE_SOURCES_KEY;
+    let max = rule_reread::SESSION_FILE_DAEMON_MAX_BYTES;
+    let mut small = json!({ "namespace": NS, key: [] })
+        .as_object()
+        .unwrap()
+        .clone();
+    let written = rule_reread::serialize_session_file(&mut small).unwrap();
+    assert!(written.contains(key));
+    let mut big = json!({ "namespace": NS, key: [], "padding": "x".repeat(max) })
+        .as_object()
+        .unwrap()
+        .clone();
+    let written = rule_reread::serialize_session_file(&mut big).unwrap();
+    assert!(!written.contains(key));
+    assert!(big.get(key).is_none());
+}
+
 /// A source list whose ids are long enough to pass the byte cap is not
 /// trusted, even under the entry cap.
 #[test]
