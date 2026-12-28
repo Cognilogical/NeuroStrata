@@ -1498,7 +1498,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
                                 "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
                                 "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
-                                "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the `query` search hits; rows found through `files` are not checked yet. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
+                                "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the `query` search hits and the rows found through `files`. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
                                 "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
                                 "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
                                 "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
@@ -3275,6 +3275,30 @@ async fn handle_context_plan(
                     {
                         Ok(retrieval) => {
                             let hits = retrieval.hits;
+                            // File hits carry no owner, so their rows are
+                            // read again for the caller's read check, as the
+                            // search hits are checked above. A row that is
+                            // gone or cannot be read is left out.
+                            let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+                            let readable: std::collections::HashSet<String> =
+                                match store.get_many(&[effective_ns, "global"], &ids).await {
+                                    Ok(rows) => rows
+                                        .into_iter()
+                                        .filter(|(_, p)| {
+                                            crate::rebac::can_read_memory(
+                                                &principal,
+                                                &p.user_id,
+                                                &p.metadata,
+                                            )
+                                        })
+                                        .map(|(id, _)| id)
+                                        .collect(),
+                                    Err(e) => {
+                                        had_backend_error = true;
+                                        tracing::warn!("context_plan read check failed: {e}");
+                                        continue;
+                                    }
+                                };
                             #[cfg(test)]
                             if !hits.is_empty() {
                                 context_plan_benchmark_instrumentation::record_logical_file_enriched(
@@ -3287,6 +3311,9 @@ async fn handle_context_plan(
                                 || hits.len() >= crate::graph_read::memories_for_file::MAX_LIMIT;
                             let mut file_rules = Vec::new();
                             for hit in hits {
+                                if !readable.contains(&hit.id) {
+                                    continue;
+                                }
                                 // Every hit here governs the requested file,
                                 // so its freshness is computed as governing a
                                 // path, whether or not the search also found
