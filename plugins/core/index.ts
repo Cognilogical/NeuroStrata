@@ -2783,6 +2783,7 @@ const compactionReports = new Map<
     settled?: boolean
     tombstone?: boolean
     hookSeen?: boolean
+    settledAt?: number
   }
 >()
 
@@ -2804,14 +2805,17 @@ function holdContextFor(
     report,
     settled: false as boolean,
     tombstone: tombstoneOnSettle,
-    hookSeen: false as boolean
+    hookSeen: false as boolean,
+    settledAt: 0 as number
   }
   compactionReports.set(sessionId, entry)
   const done = () => {
     const cur = compactionReports.get(sessionId)
     if (cur !== entry) return
-    if (tombstoneOnSettle && !cur.hookSeen) cur.settled = true
-    else compactionReports.delete(sessionId)
+    if (tombstoneOnSettle && !cur.hookSeen) {
+      cur.settled = true
+      cur.settledAt = Date.now()
+    } else compactionReports.delete(sessionId)
   }
   report.then(done, done)
 }
@@ -2821,16 +2825,22 @@ function expectCompactionEvent(sessionId: string): void {
   // Event arrived before hook: keep pending report; consume tombstone/mark seen.
   if (cur && !expectedCompactions.has(sessionId)) {
     if (cur.settled) {
+      // A settled tombstone is a late hook only when recent; an old/stray
+      // tombstone must not eat a real new hook.
+      const age = Date.now() - (cur.settledAt || 0)
       compactionReports.delete(sessionId)
+      if (cur.tombstone && age <= 4000) return
+      // stale stray tombstone: fall through to create a fresh hold for this hook
     } else {
       // Hook arrived while event-first report still pending: consume it so it
       // deletes on settle (no stale tombstone for next compaction).
       cur.hookSeen = true
+      return
     }
-    return
   }
-  // Hook-first (new compaction or replacing an unresolved expected hold).
-  settleExpectedCompaction(sessionId)
+  // Duplicate/late hook while already waiting for the compaction event: keep
+  // the existing hold (dropping it would stall or lose the report association).
+  if (expectedCompactions.has(sessionId)) return
   let resolve!: (report?: Promise<unknown>) => void
   const gate = new Promise<Promise<unknown> | undefined>((r) => {
     resolve = r
@@ -2858,8 +2868,14 @@ function trackCompactionReport(
 ): void {
   // Hook-first: resolve deferred (held report chains to it). No tombstone.
   // Event-first: hold real report with tombstone so late hook can consume.
-  if (!settleExpectedCompaction(sessionId, report))
-    holdContextFor(sessionId, report, true)
+  if (settleExpectedCompaction(sessionId, report)) return
+  const cur = compactionReports.get(sessionId)
+  if (cur && cur.tombstone) {
+    // Duplicate/stray event or failure: don't refresh a tombstone that could
+    // eat the next real hook. Keep the original pending/settled entry.
+    return
+  }
+  holdContextFor(sessionId, report, true)
 }
 
 async function awaitCompactionReport(sessionId: string): Promise<void> {
@@ -2867,13 +2883,26 @@ async function awaitCompactionReport(sessionId: string): Promise<void> {
   if (!held || held.settled) return
   held.wait ??= (async () => {
     let timer: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
     await Promise.race([
       held.report.catch(() => undefined),
       new Promise((resolve) => {
         timer = setTimeout(resolve, 2 * SESSION_EVENT_TIMEOUT_MS)
+        // mark timeout after resolve scheduling not needed; use race result
+      }).then(() => {
+        timedOut = true
       })
     ])
     clearTimeout(timer)
+    // If we timed out waiting for an event that never arrived, drop the hold so
+    // later compactions are not stalled or mis-associated.
+    if (timedOut) {
+      const cur = compactionReports.get(sessionId)
+      if (cur === held && !cur.settled) {
+        settleExpectedCompaction(sessionId)
+        compactionReports.delete(sessionId)
+      }
+    }
   })()
   await held.wait
 }
@@ -3512,6 +3541,8 @@ export class NeuroStrataMCPClient {
       return { ok: false, status: 410 }
     }
     const result = await this.postSessionEvent(body)
+    // Compact clears stale pre-compaction handoffs even on retriable failure;
+    // a later successful flush stores fresh handoffs.
     rememberStartHandoffs(body, result)
     if (entry) {
       if (result.ok || !sessionEventRetriable(result.status)) {
@@ -3594,12 +3625,15 @@ export class NeuroStrataMCPClient {
         continue
       }
       const result = await this.postSessionEvent(body)
+      // A compact clears stale pre-compaction handoffs even when delivery is
+      // deferred/retried; a later successful retry may store fresh handoffs.
+      if (e.body.kind === 'compact') rememberStartHandoffs(e.body, result)
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
         return false
       }
       dropPendingSessionEvent(projectRoot, e.id, now, owned)
-      rememberStartHandoffs(e.body, result)
+      if (e.body.kind !== 'compact') rememberStartHandoffs(e.body, result)
     }
     return true
   }

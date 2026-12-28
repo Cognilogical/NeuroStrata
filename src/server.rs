@@ -7226,6 +7226,10 @@ async fn handle_add_memory(
                         _ => "Memory was not written.".to_string(),
                     };
                 };
+                crate::task::refresh_session_file_after_memory_mutation(
+                    &store, namespace, &arguments,
+                )
+                .await;
                 // Emit site 1 only for a newly inserted memory. Class M
                 // (Wave 3): this pulse is the memory's mesh sync record, so
                 // it goes through `emit_checked` -- a failed durable append
@@ -7247,10 +7251,6 @@ async fn handle_add_memory(
                         upsert.id, namespace, err
                     );
                 }
-                crate::task::refresh_session_file_after_memory_mutation(
-                    &store, namespace, &arguments,
-                )
-                .await;
                 let mut msg = format!("Successfully added memory for namespace: {}", namespace);
                 msg.push_str(&format!("\nMemory ID: {}", upsert.id));
                 if adopted_governs {
@@ -13719,6 +13719,7 @@ async fn handle_supersede_memory(
         );
     }
 
+    crate::task::refresh_session_file_after_memory_mutation(&store, namespace, &arguments).await;
     // Emit site 2. After both writes, not after the first: a pulse published
     // when only the successor existed would tell subscribers the old row was
     // retired while it was still active. Class M (Wave 3): `emit_checked` --
@@ -13740,7 +13741,6 @@ async fn handle_supersede_memory(
             id, new_id, namespace, err
         );
     }
-    crate::task::refresh_session_file_after_memory_mutation(&store, namespace, &arguments).await;
 
     // Looked up after both writes, so the store's own live-row filter already
     // drops the retired original; both ids are still excluded by name. A task
@@ -42036,3 +42036,5 @@ mod domain_registry_handler_tests {
 
 #[cfg(test)]
 mod search_tests;
+#[cfg(test)]
+mod session_refresh_tests;
