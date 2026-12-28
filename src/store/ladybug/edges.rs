@@ -184,7 +184,7 @@ pub(super) fn write_shape_warnings(
 
 /// Emits one shape warning to stderr in the required JSON format.
 pub(super) fn emit_write_shape_warning(namespace: &str, id: &str, warning: &WriteShapeWarning) {
-    eprintln!(
+    crate::util::stderr_line(format_args!(
         "[neurostrata:write-shape] {}",
         serde_json::json!({
             "namespace": namespace,
@@ -193,7 +193,7 @@ pub(super) fn emit_write_shape_warning(namespace: &str, id: &str, warning: &Writ
             "why": warning.why,
             "skipped": warning.skipped,
         })
-    );
+    ));
 }
 
 /// The node an own-namespace `ns::path` target (never a pinned `ns::G::path`)
