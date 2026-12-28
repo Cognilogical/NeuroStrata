@@ -2694,6 +2694,16 @@ pub fn auto_install_detected_plugins(
             ));
             return false;
         }
+        // A FIFO or other special file would block the read: refuse it.
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if !meta.is_file() {
+                warnings.push(format!(
+                    "skip plugin path {}: not a regular file",
+                    path.display()
+                ));
+                return false;
+            }
+        }
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
             .unwrap_or(true);
@@ -2958,6 +2968,19 @@ fn sync_skills_and_agent_rules(
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
+            }
+            // Checked before the read: a symlink or a non-regular file (a
+            // FIFO would block the read) is never opened.
+            match entry.file_type() {
+                Ok(kind) if kind.is_file() => {}
+                Ok(kind) if kind.is_symlink() => {
+                    warnings.push(format!(
+                        "skip symlinked agent file {}: is a symlink",
+                        path.display()
+                    ));
+                    continue;
+                }
+                _ => continue,
             }
             let Ok(content) = std::fs::read_to_string(&path) else {
                 continue;
@@ -7163,8 +7186,9 @@ export default {};
         assert!(!report.to_string().contains("runner.mjs"), "{report}");
     }
 
-    /// A runner that cannot be written leaves the harness unwired: the
-    /// config would otherwise point at a stale or missing file.
+    /// A runner that cannot be written (here a folder stands at its path, so
+    /// it is not a regular file and is never read) leaves the harness
+    /// unwired: the config would otherwise point at a stale or missing file.
     #[test]
     fn an_unwritable_runner_leaves_the_harness_unwired() {
         let _env = no_namespace_env();
@@ -7190,7 +7214,7 @@ export default {};
         assert!(
             warnings.iter().any(|w| w
                 .as_str()
-                .is_some_and(|s| s.starts_with("write harness runner"))),
+                .is_some_and(|s| s.contains("cli-hook.mjs") && s.contains("not a regular file"))),
             "{report}"
         );
         assert!(

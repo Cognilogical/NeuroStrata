@@ -40,6 +40,42 @@ async fn session_event_authorizes_the_folder_like_the_session_file() {
     assert!(!foreign.path().join(".NeuroStrata").exists());
 }
 
+/// A session file that is there but cannot be read skips the report with its
+/// own reason and an `error`, so the plugin sends it again: nothing is
+/// applied, and the folder is not called unauthorized.
+#[tokio::test]
+async fn an_unreadable_session_file_skips_the_report_without_refusing_the_folder() {
+    let f = fixture().await;
+    let wt = f.repo.path().to_string_lossy().into_owned();
+    seed(&f.store, "t-unreadable", ("ses-u", None), &wt, NOW).await;
+    let path = active_session_path(&super::super::super::resolve_session_root_dir(
+        f.repo.path(),
+    ));
+    crate::task::FAILING_SESSION_READS
+        .lock()
+        .unwrap()
+        .push(path.clone());
+    let skipped = send(&f, "admin", event("end", "ses-u", &wt), NOW + 5).await;
+    crate::task::FAILING_SESSION_READS
+        .lock()
+        .unwrap()
+        .retain(|p| p != &path);
+    assert_eq!(
+        skipped["skipped"],
+        json!(SESSION_FILE_UNREADABLE),
+        "{skipped}"
+    );
+    // The `error` makes the plugin keep the report and send it again.
+    assert!(skipped["error"].is_string(), "{skipped}");
+    assert!(claim_of(&f.store, "t-unreadable").await.ended.is_none());
+
+    // Sent again once the file reads, the report is applied.
+    let applied = send(&f, "admin", event("end", "ses-u", &wt), NOW + 6).await;
+    assert!(applied["error"].is_null(), "{applied}");
+    assert!(applied["skipped"].is_null(), "{applied}");
+    assert!(claim_of(&f.store, "t-unreadable").await.ended.is_some());
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn missing_fields_are_skipped_not_errors() {

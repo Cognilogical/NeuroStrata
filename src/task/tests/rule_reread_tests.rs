@@ -460,11 +460,12 @@ fn a_claim_with_a_failed_reread_keeps_the_files_rules() {
         put_rule(&base, "global", "g-a", "second text", json!({})).await;
         let id = create_task(&base, NS, "claim with a failing re-read", 2).await;
         let faulty = failing_get_in(&base, "global");
+        let (sid, agent) = ("ses-entry", "agent-entry");
 
         handle_task_claim(
             json!({
-                "namespace": NS, "id": id, "assignee": "agent-entry",
-                "session_id": "ses-entry", "worktree": root.path().to_string_lossy()
+                "namespace": NS, "id": id, "assignee": agent,
+                "session_id": sid, "worktree": root.path().to_string_lossy()
             }),
             faulty,
         )
@@ -472,11 +473,7 @@ fn a_claim_with_a_failed_reread_keeps_the_files_rules() {
 
         let file = stored_session(root.path());
         assert_eq!(file["task_id"], json!(id), "{file}");
-        assert_eq!(
-            file["sessions"]["ses-entry"]["task_id"],
-            json!(id),
-            "{file}"
-        );
+        assert_eq!(file["sessions"][sid]["task_id"], json!(id), "{file}");
         let rules = file["golden_rules"].to_string();
         assert!(rules.contains("first text"), "{file}");
         assert!(!rules.contains("second text"), "{file}");
@@ -509,6 +506,38 @@ fn a_source_list_over_the_cap_says_nothing() {
         over.as_object().unwrap(),
         NS
     ));
+}
+
+/// A source list whose ids are long enough to pass the byte cap is not
+/// trusted, even under the entry cap.
+#[test]
+fn a_source_list_over_the_byte_cap_says_nothing() {
+    let long = "x".repeat(rule_reread::MAX_GOLDEN_RULE_SOURCES_BYTES / 8);
+    let count = 10;
+    let lines: Vec<String> = (0..count)
+        .map(|k| format!("[rule] {long}-{k}: rule text {k}"))
+        .collect();
+    let sources: Vec<Value> = (0..count)
+        .map(|k| json!({ "namespace": "global", "id": format!("{long}-{k}"), "line": k }))
+        .collect();
+    let mut file = json!({ "namespace": NS, "golden_rules": lines });
+    file[rule_reread::GOLDEN_RULE_SOURCES_KEY] = json!(sources);
+    assert!(!rule_reread::says_which_rules(
+        file.as_object().unwrap(),
+        NS
+    ));
+}
+
+/// The ids notice lists an id ending in ", ..." whole, and the file still
+/// says which rules it holds.
+#[test]
+fn an_id_ending_in_an_ellipsis_is_read_back_from_the_notice() {
+    let id = "MyProj::notes, ...";
+    let notice = super::super::golden_rules_ids_notice(1, id);
+    let mut file = json!({ "namespace": NS, "golden_rules": [notice] });
+    file[rule_reread::GOLDEN_RULE_SOURCES_KEY] =
+        json!([{ "namespace": NS, "id": id, "line": null }]);
+    assert!(rule_reread::says_which_rules(file.as_object().unwrap(), NS));
 }
 
 /// A failed re-read keeps a rule in the text the file holds for it: a rule

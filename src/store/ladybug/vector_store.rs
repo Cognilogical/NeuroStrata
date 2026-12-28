@@ -587,6 +587,11 @@ impl VectorStore for LadybugStore {
         // copies below. An external writer (another process, or the same
         // store without this instance's lock) can still mutate the source
         // mid-copy; the metadata bracket on the copy catches that.
+        // Decided before the turn, as in `checkpoint`: a busy store must not
+        // hide a latched skip behind a busy error (#211).
+        if self.checkpoints.skips_before_admission() {
+            anyhow::bail!("{}", self.checkpoints.skip_message());
+        }
         let mut turn = self
             .acquire_write_turn_within(
                 "exporting the database",
@@ -612,10 +617,7 @@ impl VectorStore for LadybugStore {
         match checkpoint_run {
             // A skip is not a failed checkpoint: nothing was attempted (#211).
             CheckpointRun::Skipped => {
-                anyhow::bail!(
-                    "checkpoint skipped: an earlier one ran out of buffer pool and a retry would \
-                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_BYTES and restart"
-                );
+                anyhow::bail!("{}", self.checkpoints.skip_message());
             }
             CheckpointRun::Attempted(result) => {
                 crate::storage::snapshot::record_checkpoint_outcome(
@@ -637,6 +639,13 @@ impl VectorStore for LadybugStore {
         // survive, and clearing afterwards would drop its mark.
         let had_writes = self.dirty.take();
 
+        if self.checkpoints.skips_before_admission() {
+            if had_writes {
+                self.dirty.mark();
+            }
+            anyhow::bail!("{}", self.checkpoints.skip_message());
+        }
+
         // The duration and success of every real checkpoint is recorded so
         // `compute_storage_status` reports actual hygiene, not constants.
         let started = std::time::Instant::now();
@@ -651,10 +660,7 @@ impl VectorStore for LadybugStore {
                 if had_writes {
                     self.dirty.mark();
                 }
-                anyhow::bail!(
-                    "checkpoint skipped: an earlier one ran out of buffer pool and a retry would \
-                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_BYTES and restart"
-                );
+                anyhow::bail!("{}", self.checkpoints.skip_message());
             }
             Ok(CheckpointRun::Attempted(result)) => {
                 crate::storage::snapshot::record_checkpoint_outcome(

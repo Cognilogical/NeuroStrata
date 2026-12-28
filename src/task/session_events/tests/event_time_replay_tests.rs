@@ -374,6 +374,7 @@ async fn a_partial_write_failure_lands_the_rest_on_replay() {
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(false),
         fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+        fail_list_global: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn VectorStore> = flaky.clone();
     let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
@@ -414,6 +415,7 @@ async fn a_partial_end_retry_keeps_the_handoff_on_the_original_target() {
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(false),
         fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+        fail_list_global: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn VectorStore> = flaky.clone();
     let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));

@@ -61,6 +61,12 @@ const REASON_MAX_CHARS: usize = 64;
 /// the plugin reads it as a report to drop, not to retry.
 pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
 
+/// Why a report was skipped when the folder's session file is there but
+/// cannot be read: whose it is cannot be shown, so nothing is applied, the
+/// folder is not reported as unauthorized, and the reply's `error` makes
+/// the plugin send the report again.
+pub const SESSION_FILE_UNREADABLE: &str = "active_session.json could not be read";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEventKind {
     Start,
@@ -218,9 +224,15 @@ pub(crate) async fn report_namespace_checked(
         }
     };
     let homes = super::session_home_dirs();
-    if super::session_root_denied(&root, &namespace, registry_root.as_deref(), &homes).is_some()
-        || !super::session_root_authorized(&root, &namespace, registry_root.as_deref(), true)
-    {
+    match super::session_root_denial(&root, &namespace, registry_root.as_deref(), &homes) {
+        Some(super::RootDenial::UnreadableSessionFile(reason)) => {
+            tracing::warn!(namespace = %namespace, reason = %reason, "session event skipped: the session file could not be read");
+            return Err(SESSION_FILE_UNREADABLE);
+        }
+        Some(super::RootDenial::Foreign(_)) => return Err(FOLDER_NOT_AUTHORIZED),
+        None => {}
+    }
+    if !super::session_root_authorized(&root, &namespace, registry_root.as_deref(), true) {
         return Err(FOLDER_NOT_AUTHORIZED);
     }
     Ok(namespace)
@@ -291,12 +303,11 @@ pub(crate) async fn handle_report(
                 });
                 json!({"ok": true, "recall_only": true})
             }
-            Err(reason) => json!({
-                "ok": reason != FOLDER_NOT_AUTHORIZED,
-                "did": [],
-                "skipped": reason,
-                "recall_only": true,
-            }),
+            Err(reason) => {
+                let mut out = reply(vec![], Some(reason));
+                out["recall_only"] = json!(true);
+                out
+            }
         };
     }
     let reply = handle_session_event(event.clone(), store.clone(), principal).await;
@@ -320,11 +331,17 @@ pub(crate) async fn handle_report(
 }
 
 fn reply(did: Vec<Value>, skipped: Option<&str>) -> Value {
-    json!({
+    let mut out = json!({
         "ok": skipped != Some(FOLDER_NOT_AUTHORIZED),
         "did": did,
         "skipped": skipped,
-    })
+    });
+    // A passing read failure: the `error` makes the plugin keep the report
+    // and send it again.
+    if skipped == Some(SESSION_FILE_UNREADABLE) {
+        out["error"] = json!(SESSION_FILE_UNREADABLE);
+    }
+    out
 }
 
 /// What a report did, and the store failures that kept it from finishing.
@@ -713,12 +730,22 @@ async fn replace_session(
     now: i64,
     did: &mut Outcome,
 ) {
-    let (moved, elsewhere) = hand_over_session(
+    let (moved, elsewhere, moved_elsewhere) = hand_over_session(
         store, namespace, root, old, new, reason, principal, now, did,
     )
     .await;
     if moved.is_empty() && elsewhere.is_empty() {
         return;
+    }
+    // A claim moved in another folder is recorded there, so the start folder
+    // gets `new`'s proof (no task), as a claim for another worktree does:
+    // the new session's own compaction and end from here must pass too. Any
+    // moved claim still `new`'s under the file lock will do: one may finish
+    // between the handover and this write. It comes first: the proof reads
+    // its own rules and registry root, so a failed read below cannot skip it.
+    if !moved_elsewhere.is_empty() {
+        let ids: Vec<&str> = moved_elsewhere.iter().map(String::as_str).collect();
+        super::write_session_proof(store, root, namespace, &ids, new).await;
     }
     let golden = match super::try_collect_golden_rules_public(store, namespace).await {
         Ok(g) => g,
@@ -1358,6 +1385,47 @@ fn held_claim(task: &Task, session: &str) -> Option<claim::Claim> {
         .filter(|c| c.ended.is_none() && c.holder.session_id == session)
 }
 
+/// Whether `session` holds a live in-progress claim anywhere in `namespace`
+/// (the held-claim test the end/compact gate runs), or one its own end closed
+/// that it may still revive. A session entry that names no task is only a
+/// proof of the session in a folder, so it is kept and re-signed while this
+/// holds, and dropped once it does not. The gate itself still requires a
+/// live claim.
+pub(super) async fn session_holds_claim(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    session: &str,
+) -> Result<bool, String> {
+    Ok(claim_holders(store, namespace).await?.contains(session))
+}
+
+/// The sessions [`session_holds_claim`] answers yes for, from one listing,
+/// so a refresh with several proofs reads the namespace's tasks once.
+pub(super) async fn claim_holders(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> Result<std::collections::HashSet<String>, String> {
+    let now = chrono::Utc::now().timestamp();
+    // An archived row is no claim a snapshot would show (`in_progress_task`
+    // reads it as finished), so it keeps no proof alive either. A claim its
+    // own session's end closed counts while it may still be revived
+    // (`claim::revive_due`): a resumed session revives it with a working
+    // call, and its proof must still be here then.
+    Ok(in_progress_tasks(store, namespace, now)
+        .await?
+        .iter()
+        .filter(|row| !crate::handlers::archive_memory::is_archived(&row.payload))
+        .filter_map(|row| {
+            let task = row_task(row);
+            claim::read_claim(&task_value(&task)).and_then(|c| {
+                (task.status() == Status::InProgress
+                    && (c.ended.is_none() || claim::revive_due(&c, now)))
+                .then_some(c.holder.session_id)
+            })
+        })
+        .collect())
+}
+
 fn row_task(row: &SearchResult) -> Task {
     Task {
         id: row.id.clone(),
@@ -1778,15 +1846,16 @@ async fn hand_over_session(
     principal: &str,
     now: i64,
     did: &mut Outcome,
-) -> (Vec<SearchResult>, Vec<String>) {
+) -> (Vec<SearchResult>, Vec<String>, Vec<String>) {
     let root_str = root.to_string_lossy().into_owned();
     let mut moved = Vec::new();
     let mut elsewhere: Vec<String> = Vec::new();
+    let mut moved_elsewhere: Vec<String> = Vec::new();
     let mut rows = match in_progress_tasks(store, namespace, now).await {
         Ok(rows) => rows,
         Err(e) => {
             did.failed.push(e);
-            return (moved, elsewhere);
+            return (moved, elsewhere, moved_elsewhere);
         }
     };
     // P3-15: a claim `old` still live-holds in the starting folder has not
@@ -1865,6 +1934,9 @@ async fn hand_over_session(
         claim::hand_over(&mut c, to, &at, note.clone());
         let mut noted = annotate(&task, &note_ctx(&task, new, note));
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);
+        // The claim now runs under the start report's principal.
+        let record = super::claim_principal_record(principal, &task_value(&noted));
+        task_obj_mut(&mut noted.payload).insert(super::CLAIM_PRINCIPAL_KEY.to_string(), record);
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
         if let Err(e) = save_task(store, namespace, &task.id, vector, task.payload.clone()).await {
@@ -1878,6 +1950,7 @@ async fn hand_over_session(
         did.did
             .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
         if let Some(w) = folder.filter(|w| !crate::paths::same_location(w, &root_str)) {
+            moved_elsewhere.push(task.id.clone());
             if !elsewhere.iter().any(|e| crate::paths::same_location(e, &w)) {
                 elsewhere.push(w);
             }
@@ -1890,7 +1963,7 @@ async fn hand_over_session(
             evidence: None,
         });
     }
-    (moved, elsewhere)
+    (moved, elsewhere, moved_elsewhere)
 }
 
 /// The latest handoff note on a task: `{task_id, title, at, reason, note}`,
@@ -1996,6 +2069,7 @@ pub(crate) mod tests {
     mod recall_epoch_tests;
     mod session_file_evidence_tests;
     mod session_file_read_tests;
+    mod session_proof_tests;
     use super::*;
     use crate::guard::testkit::StubEmbedder;
     use crate::traits::{Embedder, MemoryPayload};
@@ -2215,6 +2289,8 @@ pub(crate) mod tests {
         pub(crate) fail_writes: AtomicBool,
         pub(crate) fail_list: AtomicBool,
         pub(crate) fail_write_id: std::sync::Mutex<Option<String>>,
+        /// Fail only the `global` listing, where the Golden Rules are read.
+        pub(crate) fail_list_global: AtomicBool,
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -2339,7 +2415,9 @@ pub(crate) mod tests {
             user_id: Option<&str>,
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-            if self.fail_list.load(Ordering::SeqCst) {
+            if self.fail_list.load(Ordering::SeqCst)
+                || (namespace == "global" && self.fail_list_global.load(Ordering::SeqCst))
+            {
                 anyhow::bail!("injected list failure");
             }
             self.inner.list(namespace, user_id, memory_type).await
