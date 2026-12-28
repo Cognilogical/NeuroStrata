@@ -104,10 +104,11 @@ pub const OUTBOX_FILE_NAME: &str = "event-outbox.jsonl";
 /// The per-class offsets file, sibling of [`OUTBOX_FILE_NAME`].
 pub const OFFSETS_FILE_NAME: &str = "event-outbox.offsets.json";
 
-/// Advisory exclusive lock taken by each outbox operation, never for an
-/// instance's lifetime. It serialises independent handles and daemon
-/// processes against the same directory, so only one of them at a time can
-/// allocate sequences and rewrite offsets. Threads on one handle take turns
+/// Advisory exclusive lock taken by open and by each operation that writes
+/// (append, acknowledgment, dead-lettering), and released when it ends, not
+/// held for an instance's lifetime. Readers take only `inner`. It serialises
+/// independent handles and daemon processes against the same directory, so
+/// only one of them at a time can allocate sequences and rewrite offsets. Threads on one handle take turns
 /// through the handle's own gate first (`EventOutbox::op_lock`).
 pub const INSTANCE_LOCK_FILE_NAME: &str = "event-outbox.instance.lock";
 
@@ -125,9 +126,9 @@ const INSTANCE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_mil
 /// Backoff between non-blocking attempts at the instance lock.
 const INSTANCE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// The pause before the next attempt: the usual backoff, cut short so it ends
-/// at `deadline`. A holder that lets go after the deadline therefore meets a
-/// caller that has already given up, not one that wakes late and gets in.
+/// The pause to request before the next attempt: the usual backoff, capped at
+/// the time left before `deadline`. The OS may still wake the thread later,
+/// and the attempt after the pause can then succeed if the lock is free.
 fn retry_pause(deadline: std::time::Instant) -> std::time::Duration {
     INSTANCE_LOCK_RETRY.min(deadline.saturating_duration_since(std::time::Instant::now()))
 }
@@ -141,8 +142,8 @@ fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
     )
 }
 
-/// Take the outbox instance lock before `deadline`. `limit` is the whole
-/// wait the caller allowed, named in the timeout error.
+/// Take the outbox instance lock, retrying on contention until `deadline`.
+/// `limit` is the whole wait the caller allowed, named in the timeout error.
 fn lock_instance_until(
     lock: &std::fs::File,
     deadline: std::time::Instant,
@@ -921,8 +922,8 @@ impl EventOutbox {
         self.with_instance_lock_until(std::time::Instant::now() + timeout, timeout, f)
     }
 
-    /// [`Self::with_instance_lock`] before `deadline`; `timeout` is the whole
-    /// wait the caller allowed, named in the error.
+    /// [`Self::with_instance_lock`], retrying on contention until `deadline`;
+    /// `timeout` is the whole wait the caller allowed, named in the error.
     fn with_instance_lock_until<T>(
         &self,
         deadline: std::time::Instant,
@@ -1247,11 +1248,12 @@ impl EventOutbox {
     /// `Ok(false)`, which the caller treats as retired too.
     ///
     /// The check, the log write and the acknowledgment run in one
-    /// [`Self::with_instance_lock`] section, and the check reads the disk
-    /// state, so a lock timeout writes nothing and an entry another handle
-    /// already retired is not written again. A failed offsets write after the
-    /// line is logged leaves the entry pending, so a later retry can log it
-    /// again: delivery is at least once.
+    /// [`Self::with_instance_lock`] section, so a lock timeout writes nothing.
+    /// The check reads the disk state, so an entry whose acknowledgment
+    /// another handle has already written is skipped. Delivery is still at
+    /// least once: a failed offsets write after the line is logged, an
+    /// unreadable offsets file, or an acknowledgment evicted from the bounded
+    /// history can each let a later call log the entry again.
     pub fn dead_letter(
         &self,
         class: EventClass,
@@ -1272,16 +1274,22 @@ impl EventOutbox {
         // poisoned `inner` is an error, not "already retired".
         let entry = {
             let mut inner = self.lock()?;
+            let find = |inner: &Inner| {
+                inner
+                    .entries
+                    .iter()
+                    .find(|entry| entry.class == class && entry.seq == seq)
+                    .cloned()
+            };
+            // Kept in case the entry's line on disk no longer parses: an
+            // unacknowledged entry is still retired from this copy.
+            let cached = find(&inner);
             self.merge_disk_state(&mut inner);
             if seq <= inner.offsets.get(class) || inner.acked(class).contains(&seq) {
                 return Ok(false);
             }
-            match inner
-                .entries
-                .iter()
-                .find(|entry| entry.class == class && entry.seq == seq)
-            {
-                Some(entry) => entry.clone(),
+            match find(&inner).or(cached) {
+                Some(entry) => entry,
                 None => return Ok(false),
             }
         };
@@ -1393,7 +1401,7 @@ impl EventOutbox {
     /// are all still pending is left alone -- rewriting it would change
     /// nothing, which is exactly the churn a runtime trigger must not cause.
     ///
-    /// Private: it takes only `inner`, so its callers (open and
+    /// Private: it takes only `inner`, so production callers (open and
     /// acknowledgment) must already hold the instance lock.
     fn compact_if_needed(&self) -> Result<bool, EventOutboxError> {
         let mut inner = self.lock()?;
@@ -1936,8 +1944,8 @@ mod tests {
         fs2::FileExt::unlock(&holder).expect("release the instance lock");
     }
 
-    /// No retry pause runs past the deadline: the last attempt happens at
-    /// the deadline, never one backoff after it.
+    /// The requested retry pause never exceeds the time left before the
+    /// deadline (the OS may still wake the thread later).
     #[test]
     fn a_retry_pause_never_runs_past_the_deadline() {
         let now = std::time::Instant::now();
@@ -1994,8 +2002,8 @@ mod tests {
         assert_eq!(lines.lines().count(), 1, "one line: {lines}");
     }
 
-    /// An entry another handle already retired is not written again: the
-    /// check reads the disk state, not this handle's stale copy.
+    /// An entry whose acknowledgment another handle already wrote is skipped:
+    /// the check reads the disk state, not this handle's stale copy.
     #[test]
     fn dead_letter_on_a_second_handle_does_not_write_a_second_line() {
         let dir = scratch("dead-letter-two-handles");
@@ -2014,6 +2022,51 @@ mod tests {
         let lines = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
             .expect("dead-letter log");
         assert_eq!(lines.lines().count(), 1, "one line: {lines}");
+    }
+
+    /// An entry whose line on disk no longer parses is still retired from this
+    /// handle's copy, not reported as already acknowledged.
+    #[test]
+    fn dead_letter_retires_an_entry_whose_disk_line_is_damaged() {
+        let dir = scratch("dead-letter-damaged");
+        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
+        let seq = outbox
+            .append(EventClass::Mesh, &created("damaged"))
+            .expect("append");
+        std::fs::write(dir.join(OUTBOX_FILE_NAME), b"not json\n").expect("damage the line");
+        assert!(outbox
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("retire"));
+        let lines = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter log");
+        assert_eq!(lines.lines().count(), 1, "one line: {lines}");
+    }
+
+    /// A poisoned `inner` makes dead-lettering fail, not report the entry as
+    /// retired, and writes nothing.
+    #[test]
+    fn dead_letter_fails_on_a_poisoned_inner() {
+        let dir = scratch("dead-letter-poison");
+        let outbox = std::sync::Arc::new(EventOutbox::open(&dir).expect("the outbox opens"));
+        let seq = outbox
+            .append(EventClass::Mesh, &created("poisoned"))
+            .expect("append");
+        let poisoner = {
+            let outbox = outbox.clone();
+            std::thread::spawn(move || {
+                let _held = outbox.inner.lock().expect("take inner");
+                panic!("poison inner");
+            })
+        };
+        assert!(poisoner.join().is_err(), "the panic poisoned inner");
+        let err = outbox
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect_err("a poisoned inner is an error");
+        assert!(matches!(err, EventOutboxError::Poisoned), "{err:?}");
+        assert!(
+            !dir.join(EventOutbox::DEAD_LETTER_FILE).exists(),
+            "nothing written"
+        );
     }
 
     /// The unlock guard releases the OS lock during unwinding: the outbox
@@ -2151,8 +2204,8 @@ mod tests {
                     .expect("report the outcome");
             })
         };
-        // Bounded, and the holder is released before any assertion, so a
-        // waiter that hangs fails the test instead of hanging it.
+        // Bounded, and the holder is told to let go before any assertion, so
+        // a waiter that hangs fails the test instead of hanging it.
         let outcome = waiter_done.recv_timeout(std::time::Duration::from_secs(10));
         let_holder_go.send(()).expect("release the holder");
         let (outcome, elapsed) = outcome.expect("the waiter must give up, not hang");
@@ -2179,9 +2232,9 @@ mod tests {
     /// The gate and the OS lock share one deadline: the OS lock gets only
     /// what is left of it, never a fresh limit. A call whose deadline has
     /// already passed, with the gate free and the OS lock held elsewhere,
-    /// gives up at once. Given a fresh 60 s limit it would wait a minute, so
-    /// the 30 s bound below cannot be missed by a correct run, however slow
-    /// the machine.
+    /// gives up at once. Given a fresh 60 s limit it would still be waiting
+    /// when the test's 30 s bound runs out, so the bound separates the two
+    /// with a wide margin.
     #[test]
     fn the_os_lock_gets_only_what_is_left_of_the_deadline() {
         let dir = scratch("lock-shared-deadline");
