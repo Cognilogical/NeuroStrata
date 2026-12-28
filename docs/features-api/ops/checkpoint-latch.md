@@ -45,7 +45,7 @@ the recovery step.
 
 ### One standalone attempt is still allowed
 
-A buffer-pool failure that comes from a write's *post-commit* checkpoint leaves
+A buffer-pool failure that comes from a write's _post-commit_ checkpoint leaves
 one standalone attempt armed, because that checkpoint runs inside the write with the
 write's memory already held, while a standalone CHECKPOINT afterwards has the
 pool to itself and may well fit. If that one attempt succeeds, the engine's
@@ -97,10 +97,10 @@ for this. The path-only `neurostrata-mcp storage status` cannot see an
 in-process latch, so it reports the defaults; `neurostrata-mcp status` probes
 the daemon/store and does not report these fields.
 
-| Field | Meaning |
-| :--- | :--- |
-| `checkpoints_stopped` | `true` when this process has latched and is not checkpointing. `false` once a checkpoint succeeds again and both engine settings come back on, or after a restart. |
-| `checkpoint_skips` | How many checkpoint requests the latch skipped, for the life of the process. Skips are counted **separately** from `checkpoint_failures`: a skip is not an attempt, so it never moves the failure count. |
+| Field                 | Meaning                                                                                                                                                                                                  |
+| :-------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `checkpoints_stopped` | `true` when this process has latched and is not checkpointing. `false` once a checkpoint succeeds again and both engine settings come back on, or after a restart.                                       |
+| `checkpoint_skips`    | How many checkpoint requests the latch skipped, for the life of the process. Skips are counted **separately** from `checkpoint_failures`: a skip is not an attempt, so it never moves the failure count. |
 
 `checkpoint_failures` counts periodic and explicit checkpoints that failed,
 including one that could not get the store in time; a skip never moves it.
