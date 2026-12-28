@@ -76,6 +76,37 @@ async fn an_unreadable_session_file_skips_the_report_without_refusing_the_folder
     assert!(claim_of(&f.store, "t-unreadable").await.ended.is_some());
 }
 
+/// The folder check's read works and the evidence read after it fails: the
+/// report still gets the retriable `error`, for an anonymous caller and for
+/// admin alike, and nothing is applied.
+#[tokio::test]
+async fn a_failed_evidence_read_is_retried_like_the_folder_check_read() {
+    let f = fixture().await;
+    let wt = f.repo.path().to_string_lossy().into_owned();
+    let path = active_session_path(&super::super::super::resolve_session_root_dir(
+        f.repo.path(),
+    ));
+    for (i, principal) in ["local-user", "admin"].into_iter().enumerate() {
+        let task = format!("t-evidence-{i}");
+        let session = format!("ses-e{i}");
+        seed(&f.store, &task, (session.as_str(), None), &wt, NOW).await;
+        // The first read (folder check) works; the second (evidence) fails.
+        *crate::task::FAILING_SESSION_READ_AT.lock().unwrap() = Some((path.clone(), 1));
+        let skipped = send(&f, principal, event("end", &session, &wt), NOW + 5).await;
+        *crate::task::FAILING_SESSION_READ_AT.lock().unwrap() = None;
+        assert_eq!(
+            skipped["skipped"],
+            json!(SESSION_FILE_UNREADABLE),
+            "{principal}: {skipped}"
+        );
+        assert!(skipped["error"].is_string(), "{principal}: {skipped}");
+        assert!(
+            claim_of(&f.store, &task).await.ended.is_none(),
+            "{principal}"
+        );
+    }
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn missing_fields_are_skipped_not_errors() {
