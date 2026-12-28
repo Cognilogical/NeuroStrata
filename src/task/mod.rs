@@ -3871,13 +3871,7 @@ fn persist_session_file_classified(
             return;
         }
     }
-    // Rules that could not be collected for a proof are left as the file
-    // has them.
-    let rule_fields = if proof.is_some_and(|p| p.keep_rules) {
-        RuleFields::AsTheFileHas
-    } else {
-        rules.resolve(existing.as_ref())
-    };
+    let rule_fields = rules.resolve(existing.as_ref());
     if matches!(rule_fields, RuleFields::AsTheFileHas) {
         tracing::warn!(
             operation = "persist_active_session",
@@ -5723,8 +5717,18 @@ pub(crate) fn session_root_denial(
     }
     let ns_dir = root.join(".NeuroStrata");
     let session_path = session_events::active_session_path(root);
-    if let Err(err) = session_state_is_safe(&ns_dir, &session_path) {
-        return Some(Foreign(format!("an unsafe session path ({err})")));
+    match session_state_is_safe(&ns_dir, &session_path) {
+        Ok(()) => {}
+        // An unsafe entry is refused; a check that could not look (another
+        // I/O error) may pass on a resend, as an unreadable file does.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Some(Foreign(format!("an unsafe session path ({err})")));
+        }
+        Err(err) => {
+            return Some(RootDenial::UnreadableSessionFile(format!(
+                "a session path that could not be checked ({err})"
+            )));
+        }
     }
     let marker = match crate::root_marker::find_root_marker(root) {
         Ok(found) => found,
@@ -6093,16 +6097,15 @@ async fn write_session_proof(
     }
     // Rules that cannot be read are left as the file has them: the proof
     // is still written, and this folder's rules are not emptied.
-    let (golden, keep_rules) = match try_collect_golden_rules_public(store, namespace).await {
-        Ok(rules) => (rules, false),
+    let golden = match try_collect_golden_rules_public(store, namespace).await {
+        Ok(rules) => Some(rules),
         Err(e) => {
             tracing::warn!(namespace = %namespace, error = %e, "could not read the Golden Rules; the session proof keeps the folder's rules");
-            (Vec::new(), true)
+            None
         }
     };
     let write = ProofWrite {
         session: session.to_string(),
-        keep_rules,
     };
     for _attempt in 0..2 {
         for task_id in task_ids {
@@ -6110,7 +6113,7 @@ async fn write_session_proof(
                 store,
                 root,
                 namespace,
-                Some(&golden),
+                golden.as_deref(),
                 None,
                 None,
                 Some((task_id, &write)),
@@ -6552,12 +6555,10 @@ struct SessionClaimScan {
 
 /// A session the caller verified as a live holder of a claim in another
 /// worktree: the persist gives it an entry here that names no task, so a
-/// report from this folder can prove the session. `keep_rules` leaves the
-/// file's Golden Rules as they are, when they could not be read.
+/// report from this folder can prove the session.
 #[derive(Default, Clone)]
 struct ProofWrite {
     session: String,
-    keep_rules: bool,
 }
 
 /// The per-session entries of the session file at `project_root` classified
