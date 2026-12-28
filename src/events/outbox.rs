@@ -1270,11 +1270,23 @@ impl EventOutbox {
         seq: u64,
         attempts: u32,
     ) -> Result<bool, EventOutboxError> {
-        // Read the disk state first: another handle may already have retired
-        // this entry, and this handle's copy would still show it pending. A
-        // poisoned `inner` is an error, not "already retired".
+        // A poisoned `inner` is an error, not "already retired".
         let entry = {
             let mut inner = self.lock()?;
+            // Another handle may already have acknowledged this entry, and
+            // this handle's copy would still show it pending, so check the
+            // offsets on disk too.
+            let disk = read_offsets(&self.dir);
+            let disk_acked = match class {
+                EventClass::Audit => &disk.audit_acked,
+                EventClass::Mesh => &disk.mesh_acked,
+            };
+            if seq <= inner.offsets.get(class).max(disk.get(class))
+                || inner.acked(class).contains(&seq)
+                || disk_acked.contains(&seq)
+            {
+                return Ok(false);
+            }
             let find = |inner: &Inner| {
                 inner
                     .entries
@@ -1282,16 +1294,18 @@ impl EventOutbox {
                     .find(|entry| entry.class == class && entry.seq == seq)
                     .cloned()
             };
-            // Kept in case the entry's line on disk no longer parses: an
-            // unacknowledged entry is still retired from this copy.
-            let cached = find(&inner);
-            self.merge_disk_state(&mut inner);
-            if seq <= inner.offsets.get(class) || inner.acked(class).contains(&seq) {
-                return Ok(false);
-            }
-            match find(&inner).or(cached) {
+            // This handle's own copy comes first: it is the entry whose
+            // delivery failed, and it stays in place if the log write below
+            // fails. Only an entry this handle never loaded is read from disk.
+            match find(&inner) {
                 Some(entry) => entry,
-                None => return Ok(false),
+                None => {
+                    self.merge_disk_state(&mut inner);
+                    match find(&inner) {
+                        Some(entry) => entry,
+                        None => return Ok(false),
+                    }
+                }
             }
         };
         let record = serde_json::json!({
@@ -2041,6 +2055,51 @@ mod tests {
         let lines = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
             .expect("dead-letter log");
         assert_eq!(lines.lines().count(), 1, "one line: {lines}");
+    }
+
+    /// A failed log write leaves this handle's copy in place, so a retry still
+    /// retires an entry whose line on disk no longer parses.
+    #[test]
+    fn dead_letter_retries_a_damaged_entry_after_a_failed_write() {
+        let dir = scratch("dead-letter-damaged-retry");
+        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
+        let seq = outbox
+            .append(EventClass::Mesh, &created("damaged"))
+            .expect("append");
+        std::fs::write(dir.join(OUTBOX_FILE_NAME), b"not json\n").expect("damage the line");
+        let log = dir.join(EventOutbox::DEAD_LETTER_FILE);
+        std::fs::create_dir(&log).expect("block the log with a directory");
+        outbox
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect_err("the log cannot be opened");
+        std::fs::remove_dir(&log).expect("unblock the log");
+        assert!(outbox.dead_letter(EventClass::Mesh, seq, 3).expect("retry"));
+        let lines = std::fs::read_to_string(&log).expect("dead-letter log");
+        assert_eq!(lines.lines().count(), 1, "one line: {lines}");
+    }
+
+    /// When the outbox files are recreated under a live handle and a new
+    /// entry reuses the sequence, the old handle logs its own entry, not the
+    /// new one.
+    #[test]
+    fn dead_letter_logs_this_handles_entry_when_a_sequence_is_reused() {
+        let dir = scratch("dead-letter-reused-seq");
+        let old = EventOutbox::open(&dir).expect("the old handle opens");
+        let seq = old
+            .append(EventClass::Mesh, &created("old-entry"))
+            .expect("append");
+        std::fs::remove_file(dir.join(OUTBOX_FILE_NAME)).expect("remove entries");
+        let _ = std::fs::remove_file(dir.join(OFFSETS_FILE_NAME));
+        let new = EventOutbox::open(&dir).expect("the new handle opens");
+        let reused = new
+            .append(EventClass::Mesh, &created("new-entry"))
+            .expect("append");
+        assert_eq!(reused, seq, "the fresh outbox reuses the sequence");
+        assert!(old.dead_letter(EventClass::Mesh, seq, 3).expect("retire"));
+        let lines = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter log");
+        assert!(lines.contains("old-entry"), "{lines}");
+        assert!(!lines.contains("new-entry"), "{lines}");
     }
 
     /// A poisoned `inner` makes dead-lettering fail, not report the entry as
