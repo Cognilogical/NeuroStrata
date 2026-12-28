@@ -54,7 +54,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// Baseline, named deliberately: the branch's own changes,
 /// `<merge-base of origin/main and HEAD>..HEAD`, when `origin/main` and HEAD
 /// have a merge base; else `@{u}..HEAD` when an upstream resolves; else
-/// `None`. `origin/main` is the local remote-tracking ref, as last fetched.
+/// `refs/remotes/origin/main..HEAD` (a tree diff) when `origin/main` resolves;
+/// else `None`. `origin/main` is the local remote-tracking ref, as last
+/// fetched.
 /// Not `@{u}..HEAD` first: after a merge of main that range holds main's own
 /// changes, and it drops the branch's commits from before its last push (a
 /// doc updated there no longer counts).
@@ -71,10 +73,18 @@ pub(crate) fn committed_diff_range(root: &Path) -> Option<String> {
     if let Some(base) = merge_base {
         return Some(format!("{base}..HEAD"));
     }
-    let upstream = run_git(root, &["rev-parse", "--verify", "--quiet", "@{u}"])
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    upstream.then(|| "@{u}..HEAD".to_string())
+    let resolves = |rev: &str| {
+        run_git(root, &["rev-parse", "--verify", "--quiet", rev])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    if resolves("@{u}") {
+        return Some("@{u}..HEAD".to_string());
+    }
+    // No merge base (a shallow or unrelated history) and no upstream: compare
+    // origin/main's tree with HEAD, as before this range change. A two-dot
+    // diff of two commits compares their trees and needs no shared history.
+    resolves("refs/remotes/origin/main").then(|| "refs/remotes/origin/main..HEAD".to_string())
 }
 
 /// A path from NUL-delimited Git output (`-z`): never quoted, and with

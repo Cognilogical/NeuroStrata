@@ -1073,6 +1073,84 @@ mod tests {
         );
     }
 
+    fn git_out(root: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    fn commit_surface_change(root: &Path) {
+        std::fs::write(root.join("src").join("server.rs"), "fn v2() {}\n").unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface change"]);
+        run_git(root, &["commit", "-q", "--allow-empty", "-m", "later"]);
+    }
+
+    #[test]
+    fn an_unrelated_origin_main_is_compared_by_tree() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        // origin/main holds the same tree with no shared history, as in a
+        // shallow or unrelated clone: there is no merge base.
+        let tree = git_out(root, &["rev-parse", "HEAD^{tree}"]);
+        let orphan = git_out(root, &["commit-tree", &tree, "-m", "unrelated"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", &orphan]);
+        commit_surface_change(root);
+
+        assert_eq!(
+            crate::workflow::connector::committed_diff_range(root).as_deref(),
+            Some("refs/remotes/origin/main..HEAD")
+        );
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn without_origin_main_the_upstream_is_the_range() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        run_git(root, &["branch", "base"]);
+        run_git(root, &["branch", "--set-upstream-to=base"]);
+        commit_surface_change(root);
+
+        assert_eq!(
+            crate::workflow::connector::committed_diff_range(root).as_deref(),
+            Some("@{u}..HEAD")
+        );
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn without_origin_main_or_upstream_there_is_no_committed_range() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+
+        assert_eq!(crate::workflow::connector::committed_diff_range(root), None);
+    }
+
     #[test]
     fn a_local_branch_named_origin_main_does_not_hide_the_branch_change() {
         let tmp_dir = tempfile::tempdir().unwrap();

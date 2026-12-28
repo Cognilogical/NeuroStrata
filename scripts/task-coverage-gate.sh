@@ -26,8 +26,10 @@ cd "$ROOT" || exit 0
 # Determine diff range: the branch's own changes, from its merge-base with the
 # default branch on origin (main, master or develop). Not @{u}..HEAD: after a
 # merge of main that range holds main's own docs, and it misses the branch's
-# earlier commits. Without such a branch, fall back to @{u}..HEAD, then
-# HEAD~1..HEAD, then (a first commit) the empty tree.
+# earlier commits. Without a merge base, fall back to @{u}..HEAD, then the
+# default branch's tree against HEAD (as before this range change; a shallow
+# or unrelated history has no merge base), then HEAD~1..HEAD, then (a first
+# commit) the empty tree.
 RANGE=""
 for branch in main master develop; do
     if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
@@ -41,7 +43,18 @@ done
 if [ -z "$RANGE" ]; then
     if git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
         RANGE="@{u}..HEAD"
-    elif git rev-parse --verify --quiet 'HEAD~1' >/dev/null 2>&1; then
+    fi
+fi
+if [ -z "$RANGE" ]; then
+    for branch in main master develop; do
+        if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+            RANGE="refs/remotes/origin/$branch..HEAD"
+            break
+        fi
+    done
+fi
+if [ -z "$RANGE" ]; then
+    if git rev-parse --verify --quiet 'HEAD~1' >/dev/null 2>&1; then
         RANGE="HEAD~1..HEAD"
     elif [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
         # A shallow boundary is not a first commit: the history needed to find

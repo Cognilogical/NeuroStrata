@@ -230,6 +230,27 @@ for odd in $'a\nb.md' ':notes.md'; do
     fi
 done
 
+# With no merge base (origin/main is an unrelated commit holding the same
+# tree, as in a shallow or unrelated clone) and no upstream, the gate compares
+# origin/main's tree with HEAD, so a work item two commits back is still found.
+unrelated_repo="$TMP/unrelated-main"
+new_repo "$unrelated_repo"
+unrelated_tree=$(git -C "$unrelated_repo" rev-parse 'HEAD^{tree}')
+unrelated_main=$(git -C "$unrelated_repo" commit-tree "$unrelated_tree" -m unrelated)
+git -C "$unrelated_repo" update-ref refs/remotes/origin/main "$unrelated_main"
+printf 'TODO: work item before the last commit\n' > "$unrelated_repo/notes.md"
+git -C "$unrelated_repo" add notes.md
+git -C "$unrelated_repo" commit -q -m 'work item'
+git -C "$unrelated_repo" commit -q --allow-empty -m 'later'
+set +e
+unrelated_output=$(cd "$unrelated_repo" && bash "$GATE" 2>&1)
+unrelated_status=$?
+set -e
+if [ "$unrelated_status" -eq 0 ] || ! grep -q 'TODO: work item before the last commit' <<< "$unrelated_output"; then
+    printf 'FAIL: with no merge base, origin/main must be compared by tree\n%s\n' "$unrelated_output" >&2
+    exit 1
+fi
+
 # A first commit with no remote or upstream is still scanned (against the
 # empty tree), not passed because HEAD~1 does not exist.
 first_repo="$TMP/first-commit"
