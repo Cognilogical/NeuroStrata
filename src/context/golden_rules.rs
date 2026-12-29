@@ -1131,6 +1131,38 @@ mod plan_tests {
         assert_eq!(not_shown(&reply), strings(&["gr-2"]));
     }
 
+    /// A rule over every max_bytes is still reachable: once the rules ranked
+    /// above it are held, a call without max_bytes sends it whole, first.
+    #[tokio::test]
+    async fn golden_rules_oversized_owed_rule_comes_whole_after_held_ones() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", &sized("a", 100)).await;
+        pinned(&store, "gr-2", &sized("b", 9000)).await;
+        let ledger = started();
+        let first = call(
+            &store,
+            &ledger,
+            merged(tracked("r1"), json!({"max_bytes": 6500})),
+        )
+        .await;
+        assert_eq!(shown(&first), strings(&["gr-1"]));
+        assert_eq!(not_shown(&first), strings(&["gr-2"]));
+        let capped = call(
+            &store,
+            &ledger,
+            merged(tracked("r2"), json!({"max_bytes": 6500})),
+        )
+        .await;
+        assert!(shown(&capped).is_empty(), "{capped}");
+        assert_eq!(not_shown(&capped), strings(&["gr-2"]));
+        let whole = call(&store, &ledger, tracked("r3")).await;
+        assert_eq!(shown(&whole), strings(&["gr-2"]));
+        assert_eq!(
+            whole["golden_rules"][0]["text"].as_str().unwrap().len(),
+            9000
+        );
+    }
+
     #[tokio::test]
     async fn golden_rules_max_bytes_hard_limit() {
         let (_tmp, store) = temp_store().await;
