@@ -1630,8 +1630,7 @@ async fn handle_context_plan(
                         )
                         .await
                     }
-                    // The read check runs before the page is cut, so rows the
-                    // caller may not read take none of its `max_items` slots.
+                    // The store applies the read check before it cuts the page.
                     None => store
                         .search_with_domain(crate::traits::DomainSearchRequest {
                             principal: &principal,
