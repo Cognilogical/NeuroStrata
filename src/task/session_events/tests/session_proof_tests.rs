@@ -1254,6 +1254,15 @@ async fn mcp_call(f: &Fixture, tool: &str, arguments: Value) -> Value {
     )
     .await;
     assert!(reply.get("error").is_none(), "{tool}: {reply}");
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        reply["result"]["isError"] != json!(true)
+            && !text.starts_with("ERROR")
+            && !text.starts_with("BLOCKED"),
+        "{tool}: {reply}"
+    );
     reply
 }
 
@@ -1465,6 +1474,10 @@ async fn a_refresh_never_signs_a_planted_top_level_task() {
         file.get("session_attestation").is_none() && !attested_in(f.repo.path(), "ses-a"),
         "the refresh signed the planted top-level task: {file}"
     );
+    assert!(
+        file.get("task_id").is_none() && file.get("session_id").is_none(),
+        "the planted top-level task is dropped: {file}"
+    );
     assert_anonymous_end_refused(&f, "ses-a", f.repo.path()).await;
 }
 
@@ -1569,4 +1582,43 @@ async fn a_held_task_entry_that_cannot_be_checked_is_kept_as_it_is() {
             "{case}: the top level is kept as it is: {file}"
         );
     }
+}
+
+/// A top level that names a held task outside its claim's folder, with an
+/// attestation that cannot be checked now, is kept as it is, while the rest
+/// of the file is refreshed: another session's expired entry of its own is
+/// renewed and a stale planted entry is dropped.
+#[cfg(test)]
+#[tokio::test]
+async fn an_uncheckable_top_level_is_kept_while_the_rest_of_the_file_is_refreshed() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let held = alice_claims_in(&f, "ses-a", &wt).await;
+    let other = claim_from(&f, "ses-b", &wt, &wt).await;
+    let here = super::super::super::session_attestation_canonical_root(f.repo.path());
+    let now = chrono::Utc::now().timestamp();
+    let ahead = super::super::super::session_attestation_at(NS, "ses-a", &here, now + 600).unwrap();
+    let expired =
+        super::super::super::session_attestation_at(NS, "ses-b", &here, now - 30 * 86_400).unwrap();
+    edit_session_file(f.repo.path(), |file| {
+        file["task_id"] = json!(held);
+        file["session_id"] = json!("ses-a");
+        file["session_attestation"] = json!(ahead);
+        file["sessions"]["ses-b"] =
+            json!({ "task_id": other, "attestation": expired, "updated_at": 1 });
+        file["sessions"]["ses-z"] = json!({ "task_id": other, "updated_at": 1 });
+    });
+    memory_write_in(&f, f.repo.path()).await;
+    let file = session_file(f.repo.path());
+    assert!(
+        file["task_id"] == json!(held)
+            && file["session_id"] == json!("ses-a")
+            && file["session_attestation"] == json!(ahead),
+        "the top level is kept as it is: {file}"
+    );
+    assert!(
+        evidenced(f.repo.path(), "ses-b"),
+        "ses-b is renewed: {file}"
+    );
+    assert_dropped(f.repo.path(), "ses-z");
 }

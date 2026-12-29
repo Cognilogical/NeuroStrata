@@ -4146,6 +4146,13 @@ fn persist_session_file_classified(
             }
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
         }
+    } else if scan.keep_top_level {
+        // The top level names a held task whose attestation cannot be checked
+        // now: no evidence either way, so its task fields and handoff stay.
+        handoff = active
+            .get("handoff_note")
+            .and_then(Value::as_str)
+            .map(String::from);
     } else {
         // No task is in progress: drop the fields a finished (completed or
         // released) task left behind, or the session-start hook keeps
@@ -4198,7 +4205,9 @@ fn persist_session_file_classified(
         let task_obj = payload.metadata.get("task");
         claim::holder_of(task_obj).map(str::to_owned)
     });
-    if let Some(sid) = active
+    if scan.keep_top_level && active_task.is_none() {
+        // Kept as it is, with the task fields above.
+    } else if let Some(sid) = active
         .get("session_id")
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -6179,14 +6188,15 @@ async fn refresh_session_file_with_proof(
         run_stale_read_hook("candidates");
         match in_progress_task(store, namespace, &id).await {
             // A held task whose attestation cannot be checked now, outside
-            // its claim's folder: no evidence either way, so the file is
-            // left as it is.
+            // its claim's folder: no evidence either way, so the top level is
+            // kept as it is while the rest of the file is refreshed.
             Ok(Some(task))
                 if matches!(ownership, SnapshotOwnership::File(ref s, None)
                     if file_names_current_claim(s.as_deref(), &task)
                         && !claim_in_folder(&task, project_root)) =>
             {
-                return;
+                scan.keep_top_level = true;
+                break;
             }
             Ok(Some(task)) if still_owned(&ownership, &task) => {
                 active = Some((task, ownership));
@@ -6416,6 +6426,10 @@ struct SessionClaimScan {
     /// Each scanned session's entry as a proof when the scan read it (see
     /// [`proof_state`], [`became_proof`]).
     proof_at_scan: std::collections::HashMap<String, Option<String>>,
+    /// The top level names a held task outside its claim's folder whose
+    /// attestation cannot be checked now: a write with no active task keeps
+    /// its task fields and attestation as they are.
+    keep_top_level: bool,
 }
 
 /// A session the caller verified as a live holder of a claim in another
@@ -6445,6 +6459,7 @@ async fn scan_session_claims(
             unverified: std::collections::HashSet::new(),
             proof: None,
             proof_at_scan: std::collections::HashMap::new(),
+            keep_top_level: false,
         };
     };
     let claims = take_session_claims(&mut active);
@@ -6642,6 +6657,7 @@ async fn classify_session_claims(
         unverified,
         proof: None,
         proof_at_scan: std::collections::HashMap::new(),
+        keep_top_level: false,
     }
 }
 
@@ -35814,6 +35830,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
             },
             None,
             &session_home_dirs(),
@@ -35850,6 +35867,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
             },
             None,
             &session_home_dirs(),
@@ -35907,6 +35925,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
             },
             None,
             &session_home_dirs(),
@@ -35963,6 +35982,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
             },
             Some(observed_at),
             // not verified live (scan said stale)
@@ -36044,6 +36064,7 @@ mod tests {
                     unverified: std::collections::HashSet::new(),
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
+                    keep_top_level: false,
                 },
                 Some(observed_at),
                 &session_home_dirs(),
@@ -36123,6 +36144,7 @@ mod tests {
                 unverified: unverified.clone(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
             },
             None,
             &session_home_dirs(),
@@ -36321,6 +36343,7 @@ mod tests {
                 unverified,
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
             },
             None,
             &session_home_dirs(),
@@ -36366,6 +36389,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
             },
             None,
             &session_home_dirs(),
@@ -36427,6 +36451,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36508,6 +36533,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36541,6 +36567,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36661,6 +36688,7 @@ mod tests {
                     unverified: std::collections::HashSet::new(),
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
+                    keep_top_level: false,
                 },
                 None,
                 &session_home_dirs(),
@@ -36734,6 +36762,7 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
             },
             None,
             &session_home_dirs(),
