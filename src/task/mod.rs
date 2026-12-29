@@ -33610,8 +33610,8 @@ mod tests {
     }
 
     /// A claiming update that names `worktree` records that worktree and its
-    /// branch, as task_claim does, even when the proxy's `cwd` names the
-    /// registry checkout (#1063).
+    /// branch, as task_claim does, even when `project_root` and the proxy's
+    /// `cwd` name the registry checkout (#1063).
     #[test]
     fn a_claiming_update_records_the_worktree_it_names() {
         run_under_env_lock(a_claiming_update_records_the_worktree_it_names_body());
@@ -33626,6 +33626,7 @@ mod tests {
             json!({
                 "namespace": "MyProj", "id": id, "status": "in_progress",
                 "session_id": "ses_upd", "worktree": worktree.to_string_lossy(),
+                "project_root": repo.path().to_string_lossy(),
                 "cwd": repo.path().to_string_lossy()
             }),
             emb(),
