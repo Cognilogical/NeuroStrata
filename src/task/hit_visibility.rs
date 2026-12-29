@@ -64,11 +64,17 @@ pub(super) async fn drop_unreadable_evidence(
     } else {
         vec![namespace, "global"]
     };
+    // An id may name a row here and another in `global` (a custom store can
+    // hold both): every row with it must be admitted, so a readable copy never
+    // lets a restricted one through.
     let admitted: Option<HashMap<String, bool>> =
         store.get_many(&namespaces, &ids).await.ok().map(|rows| {
-            rows.into_iter()
-                .map(|(id, payload)| (id, rule_hit_is_visible(visibility, &payload)))
-                .collect()
+            let mut admitted: HashMap<String, bool> = HashMap::new();
+            for (id, payload) in rows {
+                let visible = rule_hit_is_visible(visibility, &payload);
+                *admitted.entry(id).or_insert(true) &= visible;
+            }
+            admitted
         });
     for hit in hits.iter_mut() {
         let own = hit.id.clone();
@@ -208,6 +214,39 @@ mod tests {
             assert!(!text.contains("foreign-restricted"), "{label}: {text}");
             assert!(text.contains("public-seed"), "{label}: {text}");
             assert!(text.contains("direct"), "{label}: {text}");
+        }
+    }
+
+    /// An id with a restricted row here and a public row in `global` (which a
+    /// custom store can hold) keeps its path only for a reader of both: the
+    /// public row, read last, does not overwrite the restricted row's answer.
+    #[tokio::test]
+    async fn a_public_global_twin_does_not_admit_a_restricted_row() {
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        for (namespace, metadata) in [
+            ("VisNs", json!({"visible_to": ["alice"]})),
+            ("global", json!({})),
+        ] {
+            store
+                .upsert(
+                    namespace,
+                    "twin",
+                    vec![0.5f32; 4],
+                    payload("twin", metadata),
+                )
+                .await
+                .expect("upsert");
+        }
+        let cases = [
+            ("bob", RuleHitVisibility::Principal("bob"), false),
+            ("public", RuleHitVisibility::Public, false),
+            ("alice", RuleHitVisibility::Principal("alice"), true),
+        ];
+        for (label, visibility, keeps) in cases {
+            let mut hits = vec![hit_via("readable-rule", "twin")];
+            drop_unreadable_evidence(&store, "VisNs", visibility, &mut hits).await;
+            let text = serde_json::to_string(&hits[0].evidence).expect("serialize");
+            assert_eq!(text.contains("twin"), keeps, "{label}: {text}");
         }
     }
 }
