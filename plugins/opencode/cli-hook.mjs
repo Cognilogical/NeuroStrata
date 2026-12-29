@@ -324,6 +324,7 @@ async function main() {
   if (['PreToolUse', 'Stop', 'SubagentStop'].includes(name)) {
     if (typeof handler === 'function') {
       const out = await handler(event)
+      await mod.addHookRules?.(HARNESS, name, event, out)
       await writeStdout(JSON.stringify(out))
       await mod.hookReplyWritten?.()
       return
@@ -367,6 +368,7 @@ async function main() {
   } else {
     out = noOpReply(name)
   }
+  await mod.addHookRules?.(HARNESS, name, event, out)
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }

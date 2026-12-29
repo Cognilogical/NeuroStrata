@@ -35,6 +35,7 @@ import {
   under,
   writeMarker
 } from '../../tests/fixtures/root-marker-layout.mjs'
+import { trackedRules } from '../../tests/fixtures/golden-rules-daemon.mjs'
 import {
   sessionReportCall,
   sessionReportReply
@@ -776,63 +777,6 @@ describe('Golden Rule delivery invariants', () => {
     assert.ok(frame.text.includes(esc(lines[0])), frame.text.slice(0, 300))
   })
 
-  it('cursor: a planted mark without a valid MAC never moves the window at the gate', async () => {
-    const root = canonicalTempDir('ns-gr-inv-cursor-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { lines, parent } = sessionRules(Array(8).fill(700))
-      const windows = deliver(core, wsState(scope), parent)
-      // The planted mark names the second-to-last window; only its MAC is bad.
-      wsParent(
-        root,
-        wsState(scope, {
-          golden_injected_fingerprint: windows.at(-2).goldenFingerprint,
-          golden_injected_mac: 'f'.repeat(64)
-        }),
-        { golden_rules: parent.golden_rules }
-      )
-      const text = await core.workingSetInjection(scope, { changed: true })
-      assert.ok(
-        text.includes(esc(lines[0])),
-        'the head window, not the last one'
-      )
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('session start: after a compaction or resume every rule arrives whole again', async () => {
-    const root = canonicalTempDir('ns-gr-inv-start-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { lines, parent } = sessionRules(Array(8).fill(700))
-      wsParent(root, wsState(scope), { golden_rules: parent.golden_rules })
-      const run = async (sessionStart) => {
-        const seen = new Set()
-        for (let call = 0; call < 20; call++) {
-          const text = await core.workingSetInjection(
-            scope,
-            { changed: false },
-            call === 0 && sessionStart ? { sessionStart: true } : undefined
-          )
-          lines.forEach((line, i) => {
-            if (text.includes(`| ${esc(line)}\n`)) seen.add(i)
-          })
-        }
-        return seen
-      }
-      assert.equal((await run(true)).size, lines.length)
-      // Rested: an ordinary call has nothing new to send.
-      assert.equal((await run(false)).size, 0)
-      // Compaction: the session-start hook restarts at the list head.
-      assert.equal((await run(true)).size, lines.length)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
   it("notices: the session file's not-shown lines are never rendered as rules", async () => {
     const core = await import('./dist/index.js')
     const scope = wsScope(REPO_ROOT)
@@ -1410,16 +1354,280 @@ describe('Golden Rules asked from the daemon', () => {
     )
   })
 
+  describe('rules for one hook', () => {
+    const HOOK = { namespace: NS, sessionId: 's1' }
+    const rule = (id, size, char = 'x') => ({ id, text: char.repeat(size) })
+    /** One hook process at a time: `written` is the good stdout write. */
+    const withHook = (rules, run) => {
+      const daemon = trackedRules(rules)
+      return withDaemon(
+        daemon.answer,
+        async ({ core }) => {
+          core.deferHookReplyConfirmation()
+          try {
+            await run({ core, daemon, written: () => core.hookReplyWritten() })
+          } finally {
+            core.deferHookReplyConfirmation(false)
+          }
+        },
+        { giveBack: daemon.answer }
+      )
+    }
+    /** Every request that recorded rules was settled or given back, once. */
+    const assertAllAnswered = (daemon) =>
+      assert.deepEqual(
+        [...daemon.settled, ...daemon.givenBack].sort(),
+        [...daemon.recorded].sort()
+      )
+
+    it('hookRoom uses the limit of each harness, and 0 where no text is read', async () => {
+      const { hookRoom } = await import('./dist/index.js')
+      assert.equal(hookRoom('claude', 'SessionStart'), 10000)
+      assert.equal(hookRoom('codex', 'PostToolUse'), 7500)
+      assert.equal(hookRoom('github-cli', 'postToolUse'), 6500)
+      assert.equal(hookRoom('github-cli', 'preToolUse'), 0)
+      for (const name of ['Stop', 'SubagentStop', 'SessionEnd', 'PreCompact'])
+        assert.equal(hookRoom('claude', name), 0, name)
+    })
+
+    it('a 4,000-byte plain rule arrives in a hook with 9,000 bytes free', () =>
+      withHook([rule('r1', 4000)], async ({ core, daemon, written }) => {
+        const text = await core.rulesForHook({ ...HOOK, room: 9000 })
+        assert.ok(text.includes('x'.repeat(4000)))
+        assert.equal(daemon.calls.length, 1)
+        assert.equal(daemon.calls[0].max_bytes, 6500)
+        await written()
+        assertAllAnswered(daemon)
+      }))
+
+    it('an escape-heavy rule takes the one retry and never a second', () =>
+      withHook(
+        [rule('r1', 2500, '['), rule('r2', 900, '[')],
+        async ({ core, daemon, written }) => {
+          const text = await core.rulesForHook({ ...HOOK, room: 6000 })
+          assert.deepEqual(
+            daemon.calls.map((call) => call.max_bytes),
+            [6000, 2000]
+          )
+          assert.ok(text.includes('r2 | %5B'), text.slice(0, 200))
+          assert.ok(Buffer.byteLength(text) <= 6000)
+          await written()
+          assert.deepEqual(daemon.settled, [daemon.calls[1].request_id])
+          assertAllAnswered(daemon)
+        }
+      ))
+
+    it('a hook that dies before writing never settles', () =>
+      withHook([RULE], async ({ core, daemon }) => {
+        assert.match(await core.rulesForHook({ ...HOOK, room: 9000 }), /Claim/)
+        assert.deepEqual(daemon.settled, [])
+      }))
+
+    it('no room makes no call', () =>
+      withHook([RULE], async ({ core, daemon, written }) => {
+        for (const room of [0, -5, NaN])
+          assert.equal(await core.rulesForHook({ ...HOOK, room }), '')
+        const reply = {
+          hookSpecificOutput: { additionalContext: 'h'.repeat(10000) }
+        }
+        const event = { session_id: 's1' }
+        await core.addHookRules('claude', 'PostToolUse', event, reply)
+        assert.equal(
+          reply.hookSpecificOutput.additionalContext,
+          'h'.repeat(10000)
+        )
+        await written()
+        assert.deepEqual(daemon.calls, [])
+      }))
+
+    it('text added after rendering (handoffs) is counted before rules are asked for', () =>
+      withHook([RULE], async ({ core, daemon }) => {
+        const handoffs = 'h'.repeat(9000)
+        const reply = { hookSpecificOutput: { additionalContext: handoffs } }
+        const event = { session_id: 's1', source: 'startup' }
+        await core.addHookRules('claude', 'SessionStart', event, reply)
+        assert.equal(daemon.calls[0].max_bytes, 1000)
+        const text = reply.hookSpecificOutput.additionalContext
+        assert.match(text, /Claim a task first/)
+        assert.ok(text.endsWith(handoffs))
+        assert.ok(text.length <= 10000)
+      }))
+
+    it('session start reports, then asks, inside one deadline', () =>
+      withHook([RULE], async ({ core, daemon }) => {
+        const reply = {}
+        const event = { session_id: 's1', source: 'startup' }
+        const started = performance.now() - 1500
+        await core.addHookRules('codex', 'SessionStart', event, reply, started)
+        assert.equal(reply.additionalContext, blockOf(LINE))
+        assert.deepEqual(daemon.calls, [])
+      }))
+
+    it('a subagent start without an agent id leaves the rules to the parent', () =>
+      withHook([RULE], async ({ core, daemon }) => {
+        const reply = { additionalContext: 'brief' }
+        const event = { sessionId: 's1' }
+        await core.addHookRules('github-cli', 'subagentStart', event, reply)
+        assert.deepEqual(reply, { additionalContext: 'brief' })
+        assert.deepEqual(daemon.calls, [])
+      }))
+
+    it('a placeholder session id is not tracked', () =>
+      withHook([RULE], async ({ core, daemon }) => {
+        const event = { session_id: 'unknown' }
+        await core.addHookRules('claude', 'PostToolUse', event, {})
+        assert.deepEqual(daemon.calls, [])
+        await core.addHookRules('claude', 'SessionStart', event, {})
+        assert.equal(daemon.calls[0].stateless, true)
+      }))
+
+    it('a rule over the free room comes whole on the call without max_bytes', () =>
+      withHook([rule('r1', 7000)], async ({ core, daemon, written }) => {
+        const text = await core.rulesForHook({ ...HOOK, room: 9000 })
+        assert.ok(text.includes('x'.repeat(7000)))
+        assert.deepEqual(
+          daemon.calls.map((call) => call.max_bytes),
+          [6500, undefined]
+        )
+        await written()
+        assert.deepEqual(daemon.settled, [daemon.calls[1].request_id])
+        assertAllAnswered(daemon)
+      }))
+
+    it('several rules that do not fit together: the first is sent alone', () =>
+      withHook(
+        [rule('r1', 3000), rule('r2', 3000)],
+        async ({ core, daemon, written }) => {
+          const text = await core.rulesForHook({
+            ...HOOK,
+            room: 2000,
+            hardRoom: 4000
+          })
+          assert.ok(text.includes('r1 | xxx') && !text.includes('r2 | xxx'))
+          assert.deepEqual(
+            daemon.calls.map((call) => call.max_bytes),
+            [2000, undefined, 3010]
+          )
+          await written()
+          assertAllAnswered(daemon)
+          // What was dropped is still owed.
+          const next = await core.rulesForHook({ ...HOOK, room: 4000 })
+          assert.ok(next.includes('r2 | xxx') && !next.includes('r1 | xxx'))
+        }
+      ))
+
+    it('a rule over the harness limit is given back and named on every hook', () =>
+      withHook([rule('r1', 12000)], async ({ core, daemon, written }) => {
+        for (let hook = 0; hook < 2; hook++) {
+          const text = await core.rulesForHook({ ...HOOK, room: 10000 })
+          assert.match(text, /r1\b.*read it with neurostrata_get_memory/)
+          assert.ok(!text.includes('xxx'))
+          await written()
+        }
+        assert.deepEqual(daemon.settled, [])
+        assertAllAnswered(daemon)
+      }))
+
+    it('a deadline in the middle gives back what was not shown', async () => {
+      const daemon = trackedRules([rule('r1', 2500, '[')])
+      let asks = 0
+      const answer = (args) => {
+        const reply = daemon.answer(args)
+        return ++asks === 2 ? null : reply
+      }
+      await withDaemon(
+        answer,
+        async ({ core }) => {
+          core.deferHookReplyConfirmation()
+          const text = await core.rulesForHook({
+            ...HOOK,
+            room: 6000,
+            deadlineMs: 400
+          })
+          assert.equal(text, blockOf(LINE))
+          await core.hookReplyWritten()
+          core.deferHookReplyConfirmation(false)
+          assert.deepEqual(daemon.settled, [])
+          // The unanswered ask carried the first give-back, so it is repeated.
+          assert.deepEqual(
+            new Set(daemon.givenBack),
+            new Set(daemon.calls.map((call) => call.request_id))
+          )
+        },
+        { giveBack: daemon.answer }
+      )
+    })
+
+    it('a failure shows the could-not-be-loaded line', () =>
+      withDaemon(
+        () => ({ http: 503 }),
+        async ({ core }) => {
+          assert.equal(
+            await core.rulesForHook({ ...HOOK, room: 9000 }),
+            blockOf(LINE)
+          )
+        }
+      ))
+
+    it('file memory makes room for a rule that only fits without it, and is given back', async () => {
+      const daemon = trackedRules([rule('r1', 6000)])
+      const touch = (args) => {
+        const reply = daemon.answer(args)
+        if (!args.files?.length) return reply
+        return {
+          files: args.files.map((path) => ({
+            path,
+            memories: [
+              {
+                id: 'mem-1',
+                delivery_key: 'mem-1#a',
+                memory_type: 'rule',
+                content: 'm'.repeat(5000)
+              }
+            ]
+          }))
+        }
+      }
+      await withDaemon(
+        daemon.answer,
+        async ({ core, calls }) => {
+          core.deferHookReplyConfirmation()
+          const event = {
+            hook_event_name: 'PreToolUse',
+            session_id: 's1',
+            tool_name: 'Read',
+            tool_input: { file_path: join(tmpdir(), 'a.ts') }
+          }
+          const reply = await core.handleHookEvent(event)
+          const output = reply.hookSpecificOutput
+          assert.match(output.additionalContext, /mmm/)
+          const touched = calls.find((call) => call.files?.length).request_id
+          await core.addHookRules('claude', 'PreToolUse', event, reply)
+          assert.ok(output.additionalContext.includes('x'.repeat(6000)))
+          assert.ok(!output.additionalContext.includes('mmm'))
+          assert.equal(reply.systemMessage, undefined)
+          assert.equal(output.permissionDecision, 'allow')
+          await core.hookReplyWritten()
+          core.deferHookReplyConfirmation(false)
+          assert.ok(daemon.givenBack.includes(touched))
+          assert.ok(!daemon.settled.includes(touched))
+          assert.deepEqual(daemon.settled, [daemon.calls.at(-1).request_id])
+        },
+        { giveBack: touch }
+      )
+    })
+  })
+
   it('max_bytes is kept within 1 to 6,500', async () => {
     await withDaemon(
       () => okReply(),
       async ({ core, calls }) => {
-        for (const maxBytes of [6501, Infinity, 6500, 10.5, 1, 0, -5])
+        for (const maxBytes of [6501, Infinity, 6500, 10.5, 1, 0, -5, NaN])
           await core.fetchGoldenRules({ ...tracked, maxBytes })
         await core.fetchGoldenRules(tracked)
         assert.deepEqual(
           calls.map((args) => args.max_bytes),
-          [6500, 6500, 6500, 10, 1, 1, 1, undefined]
+          [6500, 6500, 6500, 10, 1, 1, 1, 1, undefined]
         )
         assert.equal('max_bytes' in calls.at(-1), false)
       }

@@ -5,6 +5,7 @@ import {
   RULES_CLOSE,
   RULES_FAILED_BLOCK,
   RULES_OPEN,
+  hookRunnerRulesTests,
   startRulesDaemon,
   wholeListHostTests
 } from '../../tests/fixtures/golden-rules-daemon.mjs'
@@ -995,6 +996,10 @@ test('hook runner injects the working-set context at SessionStart', async () => 
         golden_rules: ['cli golden rule']
       })
     )
+    writeFileSync(
+      join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
+      JSON.stringify({ endpoint: 'http://127.0.0.1:1/mcp' })
+    )
     const env = { ...process.env }
     delete env.NEUROSTRATA_NAMESPACE
     delete env.NEUROSTRATA_HOOK_EVENT
@@ -1012,48 +1017,7 @@ test('hook runner injects the working-set context at SessionStart', async () => 
     assert.equal(run.status, 0, run.stderr)
     const reply = JSON.parse(run.stdout)
     assert.equal(reply.hookSpecificOutput.hookEventName, 'SessionStart')
-    assert.match(reply.hookSpecificOutput.additionalContext, /cli golden rule/)
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('hook runner sends Golden Rules once per session start, not on every tool call', async () => {
-  const { spawnSync } = await import('node:child_process')
-  const { fileURLToPath } = await import('node:url')
-  const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
-  const root = canonicalTempDir('ns-oc-gr-once-')
-  try {
-    writeOpenCodeWorkingSetParent(root, 'claim before editing')
-    const env = { ...process.env }
-    delete env.NEUROSTRATA_NAMESPACE
-    delete env.NEUROSTRATA_HOOK_EVENT
-    const run = (event) => {
-      const r = spawnSync(process.execPath, [runner], {
-        input: JSON.stringify({ session_id: 'ses-gc', cwd: root, ...event }),
-        cwd: root,
-        env,
-        encoding: 'utf8',
-        timeout: 30000
-      })
-      assert.equal(r.status, 0, r.stderr)
-      return JSON.parse(r.stdout).hookSpecificOutput?.additionalContext ?? ''
-    }
-    const start = () => run({ hook_event_name: 'SessionStart' })
-    const touch = (id, file) =>
-      run({
-        hook_event_name: 'PostToolUse',
-        tool_name: 'Read',
-        tool_use_id: id,
-        tool_input: { file_path: file },
-        tool_response: 'ok'
-      })
-    assert.match(start(), /claim before editing/)
-    assert.ok(!touch('t1', 'src/a.ts').includes('claim before editing'))
-    assert.ok(!touch('t2', 'src/b.ts').includes('claim before editing'))
-    assert.match(start(), /claim before editing/)
-    writeOpenCodeWorkingSetParent(root, 'changed opencode rule')
-    assert.match(touch('t3', 'src/c.ts'), /changed opencode rule/)
+    assert.match(reply.hookSpecificOutput.additionalContext, /task:task-oc-cli/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1100,113 +1064,6 @@ test('a subagent PostToolUse does not consume the parent working-set frame', asy
       tool_response: 'ok'
     })
     assert.match(parent, /src\/sub\.ts/)
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('hook runner rotates the deferred Golden Rules window on PostToolUse', async () => {
-  const { spawnSync } = await import('node:child_process')
-  const { fileURLToPath } = await import('node:url')
-  const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
-  const root = canonicalTempDir('ns-oc-cli-tool-')
-  try {
-    writeMarker(root, 'gc-opencode')
-    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
-    const projectId = __workingSetTest.projectId(root)
-    const mkRule = (i) => {
-      const id = `rule:deferred-${i}-${'x'.repeat(900)}`
-      const summary = 's'.repeat(512)
-      const expand = 'neurostrata_get_snapshot'
-      const node = {
-        id,
-        kind: 'golden_rule',
-        label: `r${i}`,
-        summary,
-        governing_ids: [],
-        byte_cost: 0,
-        last_touched_turn: 0,
-        expand_tool: expand
-      }
-      node.byte_cost = Buffer.byteLength(
-        `[Root] ${id} | ${summary} | expand:${expand}\n`
-      )
-      return node
-    }
-    writeFileSync(
-      join(root, '.NeuroStrata', 'active_session.json'),
-      JSON.stringify({
-        namespace: 'gc-opencode',
-        session_id: 'ses-oc-cli',
-        task_id: 'task-oc-cli',
-        status: 'in_progress',
-        working_set: {
-          version: 1,
-          project_id: projectId,
-          namespace: 'gc-opencode',
-          session_id: 'ses-oc-cli',
-          epoch: 0,
-          turn_seq: 0,
-          rule_window_seq: 0,
-          active_turn_id: null,
-          recent_event_ids: [],
-          max_frame_bytes: 4096,
-          max_idle_turns: 3,
-          used_frame_bytes: 0,
-          frame_fingerprint: '0'.repeat(64),
-          last_injected_fingerprint: '0'.repeat(64),
-          roots: Array.from({ length: 5 }, (_, i) => mkRule(i)),
-          young_gen: [],
-          evicted_stubs: [],
-          edges: [],
-          tool_output_stubs: [],
-          tool_output_digests: []
-        }
-      })
-    )
-    const env = { ...process.env }
-    delete env.NEUROSTRATA_NAMESPACE
-    delete env.NEUROSTRATA_HOOK_EVENT
-    const run = (toolUseId) => {
-      const call = spawnSync(process.execPath, [runner], {
-        input: JSON.stringify({
-          hook_event_name: 'PostToolUse',
-          session_id: 'ses-oc-cli',
-          cwd: root,
-          tool_name: 'Bash',
-          tool_input: { command: 'true' },
-          tool_response: 'ok\n',
-          tool_use_id: toolUseId
-        }),
-        cwd: root,
-        env,
-        encoding: 'utf8',
-        timeout: 30000
-      })
-      assert.equal(call.status, 0, call.stderr)
-      return JSON.parse(call.stdout).hookSpecificOutput.additionalContext
-    }
-    const shown = (frame) =>
-      (frame ?? '').split('\n').filter((line) => line.startsWith('  - rule:'))
-    const seen = new Set()
-    const frames = []
-    for (let i = 1; i <= 6; i++) {
-      const frame = run(`call-${i}`)
-      frames.push(frame)
-      for (const line of shown(frame)) {
-        // Every rule sent is whole, never cut.
-        assert.match(line, /^  - rule:deferred-\d-x{900} \| s{512}$/)
-        seen.add(line.match(/deferred-(\d)/)[1])
-      }
-    }
-    assert.doesNotMatch(frames[0], /\[NeuroStrata Golden Rule Manifest\]/)
-    assert.match(frames[0], /\[NeuroStrata Golden Rules Not Shown\]/)
-    assert.notEqual(shown(frames[0])[0], shown(frames[1])[0])
-    assert.equal(seen.size, 5, `rules sent: ${[...seen]}`)
-    const saved = JSON.parse(
-      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
-    )
-    assert.equal(saved.working_set.turn_seq, 0)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -3596,4 +3453,58 @@ test('a PreToolUse through the runner, in the OpenCode spelling, skips the task 
     })
   })
   assertLeanPreToolUse(assert, run, 'ses-oc-lean')
+})
+
+hookRunnerRulesTests({
+  label: 'opencode',
+  reports: false,
+  runner: () => fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
+  event: (hook_event_name) => ({
+    hook_event_name,
+    session_id: 'ses-rules',
+    ...(hook_event_name === 'SessionStart' ? { source: 'startup' } : {}),
+    ...(hook_event_name === 'UserPromptSubmit' ? { prompt: 'go on' } : {}),
+    ...(hook_event_name.endsWith('ToolUse')
+      ? {
+          tool_name: 'Bash',
+          tool_input: { command: 'npm test' },
+          tool_response: 'ok'
+        }
+      : {})
+  })
+})
+
+// The runner the installer writes for the harnesses without one of their own.
+hookRunnerRulesTests({
+  label: 'embedded runner',
+  runner: (root) => {
+    const source = readFileSync(
+      new URL('../../src/task/harness_plugins.rs', import.meta.url),
+      'utf8'
+    ).replace(/\r\n/g, '\n')
+    const start = source.indexOf(
+      'r#"',
+      source.indexOf('CLI_HOOK_RUNNER_MJS: &str = r#"')
+    )
+    const dir = join(root, '.NeuroStrata', 'plugins', 'opencode')
+    mkdirSync(join(dir, 'dist'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), '{"type":"module"}')
+    writeFileSync(
+      join(dir, 'cli-hook.mjs'),
+      source.slice(start + 3, source.indexOf('"#;', start))
+    )
+    writeFileSync(
+      join(dir, 'dist', 'index.js'),
+      readFileSync(new URL('./dist/index.js', import.meta.url))
+    )
+    return join(dir, 'cli-hook.mjs')
+  },
+  event: (hook_event_name) => ({
+    hook_event_name,
+    session_id: 'ses-rules',
+    ...(hook_event_name === 'SessionStart' ? { source: 'startup' } : {}),
+    ...(hook_event_name.endsWith('ToolUse')
+      ? { tool_name: 'Bash', tool_input: { command: 'npm test' } }
+      : {})
+  })
 })

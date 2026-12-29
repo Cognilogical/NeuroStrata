@@ -272,6 +272,7 @@ async function main() {
       // dirs diverge from the standalone hook.
       const out =
         name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
+      await mod.addHookRules?.(HARNESS, name, event, out);
       await writeStdout(JSON.stringify(out));
       await mod.hookReplyWritten?.();
       return;
@@ -289,6 +290,7 @@ async function main() {
   // follow `/clear`, handoffs are written); a failed report never changes
   // the reply.
   let lifecycleText = "";
+  const startedAt = performance.now();
   // Codex names no earlier session on `/clear`; its own process pairs them
   // (P2-14). Only the codex install carries that env.
   const lifecycleEnv =
@@ -303,7 +305,9 @@ async function main() {
   if (name === "SessionStart" && typeof lifecycleText === "string" && lifecycleText) {
     reply.hookSpecificOutput.additionalContext = lifecycleText;
   }
+  await mod.addHookRules?.(HARNESS, name, event, reply, startedAt);
   await writeStdout(JSON.stringify(reply));
+  await mod.hookReplyWritten?.();
 }
 main().catch(async (err) => {
   const reason = String(err);
@@ -1500,7 +1504,7 @@ const COPILOT_HOOKS_REL: &str = ".github/hooks/neurostrata.json";
 /// reply carries no text on an allowed call. subagentStart is the launch's
 /// Golden Rules route: its reply is a top-level `additionalContext`. It has
 /// no agent id, and the general-purpose agent may not fire it.
-/// preToolUse and postToolUse are wired only for a bundle that handles them
+/// preToolUse is wired only for a bundle that handles it
 /// ([`copilot_hook_events`]).
 const COPILOT_HOOK_EVENTS: [&str; 6] = [
     "sessionStart",
@@ -1512,17 +1516,15 @@ const COPILOT_HOOK_EVENTS: [&str; 6] = [
 ];
 
 /// The Copilot events wired for the plugin bundle the installer ships:
-/// preToolUse only when the bundle exports `copilotPreToolUseReply`, and
-/// postToolUse only when it exports `handlePostToolUseEvent`. A bundle
-/// without the first answers preToolUse in a shape Copilot ignores; without
-/// the second the runner answers `{}`. Either way the hook would only start
-/// node on every tool call.
+/// preToolUse only when the bundle exports `copilotPreToolUseReply`. A bundle
+/// without it answers in a shape Copilot ignores, so the hook would only
+/// start node on every tool call. postToolUse is always wired: a session gets
+/// a corrected Golden Rule there.
 fn copilot_hook_events(bundle: &str) -> impl Iterator<Item = &'static str> + '_ {
     COPILOT_HOOK_EVENTS
         .into_iter()
         .filter(move |event| match *event {
             "preToolUse" => bundle_exports(bundle, "copilotPreToolUseReply"),
-            "postToolUse" => bundle_exports(bundle, "handlePostToolUseEvent"),
             _ => true,
         })
 }
@@ -7769,13 +7771,10 @@ export default {};
                 "env": { "NEUROSTRATA_HOOK_EVENT": "sessionEnd" }
             }])
         );
-        // postToolUse gets our entry only when the shipped bundle handles it.
-        let post_tool_use = if bundle_exports(GITHUB_CLI_INDEX_JS, "handlePostToolUseEvent") {
+        assert_eq!(
+            doc["hooks"]["postToolUse"],
             json!([user_entry.clone(), ours("postToolUse")])
-        } else {
-            json!([user_entry.clone()])
-        };
-        assert_eq!(doc["hooks"]["postToolUse"], post_tool_use);
+        );
         assert_eq!(doc["other"], json!(true));
 
         for left_alone in ["not json", r#"{"version": 2, "hooks": {}}"#] {
@@ -7801,25 +7800,51 @@ export default {};
         }
     }
 
-    /// postToolUse is wired only for a bundle that exports
-    /// `handlePostToolUseEvent`; otherwise the runner would answer `{}` after
+    /// A session gets a corrected Golden Rule on postToolUse, so it is wired
+    /// for the bundle the installer ships.
+    #[test]
+    fn copilot_wires_post_tool_use_for_the_shipped_bundle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".github")).unwrap();
+        let _ = auto_install_detected_plugins(
+            tmp.path(),
+            ConfigNamespace::Set("TestProj"),
+            Some("github-cli"),
+        );
+        let doc = read_copilot_hooks(tmp.path());
+        let mut events: Vec<&String> = doc["hooks"].as_object().unwrap().keys().collect();
+        events.sort_unstable();
+        assert_eq!(
+            events,
+            [
+                "postToolUse",
+                "preCompact",
+                "sessionEnd",
+                "sessionStart",
+                "subagentStart"
+            ]
+        );
+    }
+
+    /// preToolUse is wired only for a bundle that exports
+    /// `copilotPreToolUseReply`; otherwise the runner would answer `{}` after
     /// starting node on every tool call. For a bundle without it, the
     /// runner's commands leave an entry the installer wrote earlier (dropped
     /// when no command is left, then the emptied list); a user's own entries
     /// and commands stay.
     #[test]
-    fn copilot_post_tool_use_hook_follows_the_bundle() {
+    fn copilot_pre_tool_use_entries_follow_the_bundle() {
         let handles =
-            "export async function handlePostToolUseEvent(event, dialect = 'copilot') {\n}\n";
-        let lacks = "// handlePostToolUseEvent is only mentioned here\n\
-                     export async function handlePostToolUseEventLater() {}\n\
+            "export async function copilotPreToolUseReply(event, dialect = 'copilot') {\n}\n";
+        let lacks = "// copilotPreToolUseReply is only mentioned here\n\
+                     export async function copilotPreToolUseReplyLater() {}\n\
                      export async function handleHookEvent(event) {}\n";
-        assert!(bundle_exports(handles, "handlePostToolUseEvent"));
+        assert!(bundle_exports(handles, "copilotPreToolUseReply"));
         assert!(bundle_exports(
-            "export const handlePostToolUseEvent = async () => ({});",
-            "handlePostToolUseEvent"
+            "export const copilotPreToolUseReply = async () => ({});",
+            "copilotPreToolUseReply"
         ));
-        assert!(!bundle_exports(lacks, "handlePostToolUseEvent"));
+        assert!(!bundle_exports(lacks, "copilotPreToolUseReply"));
 
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(tmp.path().join(".github")).unwrap();
@@ -7837,7 +7862,7 @@ export default {};
             "type": "command",
             "bash": bash,
             "powershell": format!("node {}", powershell_literal(&runner)),
-            "env": { "NEUROSTRATA_HOOK_EVENT": "postToolUse" }
+            "env": { "NEUROSTRATA_HOOK_EVENT": "preToolUse" }
         });
         let wire = |bundle: &str| {
             let mut warnings = Vec::new();
@@ -7847,11 +7872,11 @@ export default {};
         };
 
         let mut doc = wire(handles);
-        assert_eq!(doc["hooks"]["postToolUse"], json!([ours.clone()]));
-        assert!(wire(lacks)["hooks"].get("postToolUse").is_none());
+        assert_eq!(doc["hooks"]["preToolUse"], json!([ours.clone()]));
+        assert!(wire(lacks)["hooks"].get("preToolUse").is_none());
 
         let user_entry = json!({ "type": "command", "bash": "echo hi", "powershell": "echo hi" });
-        doc["hooks"]["postToolUse"] = json!([
+        doc["hooks"]["preToolUse"] = json!([
             user_entry.clone(),
             ours.clone(),
             { "type": "command", "bash": bash, "powershell": "echo custom" }
@@ -7865,10 +7890,10 @@ export default {};
             user_entry,
             { "type": "command", "powershell": "echo custom" }
         ]);
-        assert_eq!(wire(lacks)["hooks"]["postToolUse"], users);
+        assert_eq!(wire(lacks)["hooks"]["preToolUse"], users);
         let mut with_ours = users.as_array().unwrap().clone();
         with_ours.push(ours);
-        assert_eq!(wire(handles)["hooks"]["postToolUse"], json!(with_ours));
+        assert_eq!(wire(handles)["hooks"]["preToolUse"], json!(with_ours));
     }
 
     /// preToolUse is wired only for a bundle that exports
@@ -8704,17 +8729,29 @@ export default {};
             let doc: Value = serde_json::from_str(&first).unwrap();
             assert_eq!(doc["version"], json!(1));
             assert_eq!(doc["other"], json!(true));
-            // The shipped bundle gates preToolUse/postToolUse on its own
-            // exports; sessionStart/sessionEnd/preCompact are always wired.
+            // The shipped bundle gates preToolUse on its own export; the
+            // other events are always wired.
             assert_eq!(
                 event_keys(&doc),
-                ["preCompact", "sessionEnd", "sessionStart", "subagentStart"]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect()
+                [
+                    "postToolUse",
+                    "preCompact",
+                    "sessionEnd",
+                    "sessionStart",
+                    "subagentStart"
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
             );
             assert_eq!(doc["hooks"]["sessionStart"][0], foreign);
-            for event in ["preCompact", "sessionEnd", "sessionStart", "subagentStart"] {
+            for event in [
+                "postToolUse",
+                "preCompact",
+                "sessionEnd",
+                "sessionStart",
+                "subagentStart",
+            ] {
                 let entries = doc["hooks"][event].as_array().unwrap();
                 let owned = entries
                     .iter()

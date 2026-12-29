@@ -345,6 +345,7 @@ async function main() {
     return
   }
   let out
+  const startedAt = performance.now()
   const lifecycleText =
     typeof mod.lifecycleHookStep === 'function'
       ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
@@ -410,6 +411,7 @@ async function main() {
 ${lifecycleText}`
       : lifecycleText
   }
+  await mod.addHookRules?.(HARNESS, name, event, out, startedAt)
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }

@@ -1,3 +1,4 @@
+import { hookRunnerRulesTests } from '../../tests/fixtures/golden-rules-daemon.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -876,65 +877,7 @@ test('working-set GC PostToolUse adds context and leaves the result whole', () =
   }
 })
 
-test('Golden Rules go out once per session start, not on every tool call', () => {
-  const root = canonicalTempDir('ns-claude-gr-once-')
-  try {
-    writeClaudeWorkingSetParent(root, 'claim before editing')
-    const start = runClaudeReply(
-      {
-        hook_event_name: 'SessionStart',
-        session_id: 'ses-claude-gc',
-        source: 'startup',
-        cwd: root
-      },
-      root
-    )
-    assert.match(
-      start.hookSpecificOutput.additionalContext,
-      /claim before editing/
-    )
-    const touch = (id, file) =>
-      runClaudeReply(
-        {
-          hook_event_name: 'PostToolUse',
-          session_id: 'ses-claude-gc',
-          tool_name: 'Read',
-          tool_use_id: id,
-          tool_input: { file_path: file },
-          tool_response: 'ok',
-          cwd: root
-        },
-        root
-      )
-    const a = touch('t1', 'src/a.ts')
-    const b = touch('t2', 'src/b.ts')
-    for (const r of [a, b]) {
-      const ctx = r.hookSpecificOutput.additionalContext ?? ''
-      assert.ok(!ctx.includes('claim before editing'))
-    }
-    const compact = runClaudeReply(
-      {
-        hook_event_name: 'SessionStart',
-        session_id: 'ses-claude-gc',
-        source: 'compact',
-        cwd: root
-      },
-      root
-    )
-    assert.match(
-      compact.hookSpecificOutput.additionalContext,
-      /claim before editing/
-    )
-    writeClaudeWorkingSetParent(root, 'changed claude rule')
-    const c = touch('t3', 'src/c.ts')
-    assert.match(c.hookSpecificOutput.additionalContext, /changed claude rule/)
-  } finally {
-    resetModuleState()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('a subagent PostToolUse gets a changed rule but the main agent still does too', () => {
+test('a subagent PostToolUse gets a changed frame but the main agent still does too', () => {
   const root = canonicalTempDir('ns-claude-gr-sub-')
   try {
     writeClaudeWorkingSetParent(root, 'claim before editing')
@@ -961,29 +904,22 @@ test('a subagent PostToolUse gets a changed rule but the main agent still does t
         },
         root
       )
-    writeClaudeWorkingSetParent(root, 'subagent-visible rule')
     const sub = touch('s1', 'src/s.ts', {
       agent_id: 'agent-1',
       agent_type: 'general-purpose'
     })
-    assert.match(
-      sub.hookSpecificOutput.additionalContext,
-      /subagent-visible rule/
-    )
+    assert.match(sub.hookSpecificOutput.additionalContext, /src\/s\.ts/)
     // A host that names the parent call but no agent id is still a subagent:
-    // if it were classified as main, the assertion below would lose the rule.
+    // if it were classified as main, the assertion below would lose the frame.
     const subByParent = touch('s2', 'src/s2.ts', {
       parent_tool_use_id: 'call-9'
     })
     assert.match(
       subByParent.hookSpecificOutput.additionalContext,
-      /subagent-visible rule/
+      /src\/s2\.ts/
     )
     const main = touch('m1', 'src/m.ts')
-    assert.match(
-      main.hookSpecificOutput.additionalContext,
-      /subagent-visible rule/
-    )
+    assert.match(main.hookSpecificOutput.additionalContext, /src\/s2\.ts/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -1013,12 +949,12 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
 
     // Claude Code turns Stop additionalContext into a new model turn, so a
     // changed frame must wait for the next tool call instead of waking the
-    // agent with no user message. Only the rule changes: the working set
+    // agent with no user message. Only the note changes: the working set
     // written by SessionStart stays, as in a real session.
     const sessionFile = join(root, '.NeuroStrata', 'active_session.json')
     const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
     const injectedAtStart = session.working_set.last_injected_fingerprint
-    session.golden_rules = ['changed claude rule']
+    session.handoff_note = 'changed claude note'
     writeFileSync(sessionFile, JSON.stringify(session))
     const stop = runClaudeReply(
       { hook_event_name: 'Stop', session_id: 'ses-claude-gc', cwd: root },
@@ -1049,16 +985,16 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
     )
     assert.match(
       next.hookSpecificOutput.additionalContext ?? '',
-      /changed claude rule/
+      /changed claude note/
     )
 
     // Even when Stop carries a turn/event id that advances the turn boundary
-    // while a rule changed, both fingerprints stay unchanged and the next tool
+    // while the note changed, both fingerprints stay unchanged and the next tool
     // call still delivers the changed frame (#668 acceptance criteria).
     const session2 = JSON.parse(readFileSync(sessionFile, 'utf8'))
     const injectedBeforeTurnStop =
       session2.working_set.last_injected_fingerprint
-    session2.golden_rules = ['second changed claude rule']
+    session2.handoff_note = 'second changed claude note'
     writeFileSync(sessionFile, JSON.stringify(session2))
     const stopWithTurn = runClaudeReply(
       {
@@ -1096,7 +1032,7 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
     )
     assert.match(
       nextAfterTurnStop.hookSpecificOutput.additionalContext ?? '',
-      /second changed claude rule/
+      /second changed claude note/
     )
 
     const subagent = runClaudeReply(
@@ -1858,4 +1794,22 @@ test('a PreToolUse through the runner, in the Claude Code spelling, skips the ta
     env: (root) => ({ CLAUDE_PROJECT_DIR: root })
   })
   assertLeanPreToolUse(assert, run, 'ses-claude-lean')
+})
+
+hookRunnerRulesTests({
+  label: 'claude',
+  runner: () => RUNNER,
+  event: (hook_event_name) => ({
+    hook_event_name,
+    session_id: 'ses-rules',
+    ...(hook_event_name === 'SessionStart' ? { source: 'startup' } : {}),
+    ...(hook_event_name === 'UserPromptSubmit' ? { prompt: 'go on' } : {}),
+    ...(hook_event_name.endsWith('ToolUse')
+      ? {
+          tool_name: 'Bash',
+          tool_input: { command: 'npm test' },
+          tool_response: 'ok'
+        }
+      : {})
+  })
 })

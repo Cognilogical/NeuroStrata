@@ -1,3 +1,4 @@
+import { hookRunnerRulesTests } from '../../tests/fixtures/golden-rules-daemon.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -644,56 +645,7 @@ test('working-set GC PostToolUse records context without unsupported fields', ()
   }
 })
 
-test('Golden Rules go out once per session start, not on every tool call', () => {
-  const root = canonicalTempDir('ns-codex-gr-once-')
-  try {
-    writeCodexWorkingSetParent(root, 'claim before editing')
-    const session = () =>
-      runCodexReply(
-        {
-          hook_event_name: 'SessionStart',
-          session_id: 'ses-codex-gc',
-          cwd: root
-        },
-        root
-      ).reply
-    const touch = (id, file) =>
-      runCodexReply(
-        {
-          hook_event_name: 'PostToolUse',
-          session_id: 'ses-codex-gc',
-          tool_name: 'Read',
-          tool_use_id: id,
-          tool_input: { file_path: file },
-          tool_response: 'ok',
-          cwd: root
-        },
-        root
-      ).reply
-    assert.match(
-      session().hookSpecificOutput.additionalContext,
-      /claim before editing/
-    )
-    for (const r of [touch('t1', 'src/a.ts'), touch('t2', 'src/b.ts')]) {
-      const ctx = r.hookSpecificOutput.additionalContext ?? ''
-      assert.ok(!ctx.includes('claim before editing'))
-    }
-    assert.match(
-      session().hookSpecificOutput.additionalContext,
-      /claim before editing/
-    )
-    writeCodexWorkingSetParent(root, 'changed codex rule')
-    assert.match(
-      touch('t3', 'src/c.ts').hookSpecificOutput.additionalContext,
-      /changed codex rule/
-    )
-  } finally {
-    resetModuleState()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('a Codex subagent gets a changed rule and the main agent still gets it', () => {
+test('a Codex subagent gets a changed frame and the main agent still gets it', () => {
   const root = canonicalTempDir('ns-codex-gr-sub-')
   try {
     writeCodexWorkingSetParent(root, 'claim before editing')
@@ -721,17 +673,10 @@ test('a Codex subagent gets a changed rule and the main agent still gets it', ()
         },
         root
       ).reply
-    writeCodexWorkingSetParent(root, 'subagent-visible rule')
     const sub = touch('s1', 'src/s.ts', { agent_id: 'agent-1' })
-    assert.match(
-      sub.hookSpecificOutput.additionalContext,
-      /subagent-visible rule/
-    )
+    assert.match(sub.hookSpecificOutput.additionalContext, /src\/s\.ts/)
     const main = touch('m1', 'src/m.ts')
-    assert.match(
-      main.hookSpecificOutput.additionalContext,
-      /subagent-visible rule/
-    )
+    assert.match(main.hookSpecificOutput.additionalContext, /src\/s\.ts/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -769,9 +714,16 @@ test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes',
       },
       root
     ).reply
-    assert.equal(repeat.hookSpecificOutput.additionalContext, undefined)
+    // No daemon answers here, so only the line that says so is left.
+    assert.doesNotMatch(
+      repeat.hookSpecificOutput.additionalContext,
+      /Active Context/
+    )
 
-    writeCodexWorkingSetParent(root, 'changed codex rule')
+    const sessionFile = join(root, '.NeuroStrata', 'active_session.json')
+    const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
+    session.handoff_note = 'changed codex note'
+    writeFileSync(sessionFile, JSON.stringify(session))
     const prompt = runCodexReply(
       {
         hook_event_name: 'UserPromptSubmit',
@@ -784,7 +736,7 @@ test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes',
     assert.equal(prompt.hookSpecificOutput.hookEventName, 'UserPromptSubmit')
     assert.match(
       prompt.hookSpecificOutput.additionalContext,
-      /changed codex rule/
+      /changed codex note/
     )
     assert.deepEqual(
       runCodexReply(
@@ -804,7 +756,7 @@ test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes',
   }
 })
 
-test('a Stop with a pending rule advances the turn but preserves the sent marks (F0512)', () => {
+test('a Stop with a pending frame advances the turn but preserves the sent marks (F0512)', () => {
   const root = canonicalTempDir('ns-codex-ws-stop-')
   try {
     writeCodexWorkingSetParent(root)
@@ -833,13 +785,13 @@ test('a Stop with a pending rule advances the turn but preserves the sent marks 
     ).reply
     assert.match(
       start.hookSpecificOutput.additionalContext,
-      /claim before editing/
+      /task:task-codex-gc/
     )
     touch('t1', 'src/a.ts')
     const before = read()
-    // A rule lands after the frame was rendered: the Stop frame is stale.
+    // A note lands after the frame was rendered: the Stop frame is stale.
     const parent = JSON.parse(readFileSync(path, 'utf8'))
-    parent.golden_rules = ['pending stop rule']
+    parent.handoff_note = 'pending stop note'
     writeFileSync(path, JSON.stringify(parent))
     assert.deepEqual(
       runCodexReply(
@@ -870,19 +822,19 @@ test('a Stop with a pending rule advances the turn but preserves the sent marks 
     const next = touch('t2', 'src/b.ts')
     assert.match(
       next.hookSpecificOutput.additionalContext,
-      /pending stop rule/,
-      'the pending rule is still owed after Stop'
+      /pending stop note/,
+      'the pending frame is still owed after Stop'
     )
     const delivered = read()
     assert.notEqual(
-      delivered.golden_injected_fingerprint,
-      before.golden_injected_fingerprint
+      delivered.last_injected_fingerprint,
+      before.last_injected_fingerprint
     )
-    // The delivered rules are marked: a quiet tool call adds no second copy.
-    const quiet = touch('t3', 'src/c.ts')
+    // The delivered frame is marked: a quiet tool call adds no second copy.
+    const quiet = touch('t2', 'src/b.ts')
     assert.ok(
       !(quiet.hookSpecificOutput.additionalContext ?? '').includes(
-        'pending stop rule'
+        'pending stop note'
       )
     )
   } finally {
@@ -1187,4 +1139,32 @@ test('session start, compact and end through the runner each post one neurostrat
     assert.equal(reports.length, 1, `${hook}: ${JSON.stringify(run.calls)}`)
     assert.equal(reports[0].args.kind, kind, hook)
   }
+})
+
+const codexHooks = hookRunnerRulesTests({
+  label: 'codex',
+  runner: () => CODEX_RUNNER,
+  event: (hook_event_name) => ({
+    hook_event_name,
+    session_id: 'ses-rules',
+    ...(hook_event_name === 'SessionStart' ? { source: 'startup' } : {}),
+    ...(hook_event_name === 'UserPromptSubmit' ? { prompt: 'go on' } : {}),
+    ...(hook_event_name.endsWith('ToolUse')
+      ? {
+          tool_name: 'Bash',
+          tool_input: { command: 'npm test' },
+          tool_response: 'ok'
+        }
+      : {})
+  })
+})
+
+test('session start reports, then asks, inside one deadline', async () => {
+  await codexHooks(async ({ state, hook }) => {
+    state.stallReports = true
+    const shown = (await hook('SessionStart')).hookSpecificOutput
+      .additionalContext
+    assert.match(shown, /Golden Rules could not be loaded/)
+    assert.deepEqual(state.calls, [])
+  })
 })

@@ -1,5 +1,7 @@
 import http from 'node:http'
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { test } from 'node:test'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { canonicalTempDir, writeMarker } from './root-marker-layout.mjs'
@@ -356,4 +358,277 @@ export function wholeListHostTests(
       assert.ok(!text.includes(RULES_OPEN), text)
     })
   })
+}
+
+const ruleBytes = (rule) =>
+  Buffer.byteLength(rule.id) + Buffer.byteLength(rule.text) + 8
+
+/** The daemon's record of which context holds which rule: `answer(args)` is
+ *  its reply to a context_plan call. A pending rule is not owed until it is
+ *  given back; `settled` lists the requests that were settled. */
+export function trackedRules(rules) {
+  const state = {
+    rules,
+    calls: [],
+    recorded: [],
+    settled: [],
+    givenBack: [],
+    held: new Map()
+  }
+  state.answer = (args) => {
+    const rulesCall = args.trigger === 'golden_rules'
+    const key = `${args.session_id}|${args.agent_id ?? ''}`
+    const held = state.held.get(key) ?? new Map()
+    state.held.set(key, held)
+    for (const id of args.forget_request ?? []) {
+      state.givenBack.push(id)
+      for (const [rule, request] of held)
+        if (id === '*' || id === request) held.delete(rule)
+    }
+    state.settled.push(...(args.settled ?? []))
+    if (!rulesCall) return { files: [] }
+    state.calls.push(args)
+    const max = args.max_bytes
+    const chosen = []
+    const notShown = []
+    let used = 0
+    for (const rule of state.rules) {
+      if (!args.stateless && held.has(`${rule.id}#${rule.text}`)) continue
+      const size = ruleBytes(rule)
+      const first = max === undefined && chosen.length === 0
+      if (first || used + size <= (max ?? 6500)) {
+        chosen.push(rule)
+        used += size
+      } else notShown.push({ id: rule.id })
+    }
+    if (!args.stateless && chosen.length > 0)
+      state.recorded.push(args.request_id)
+    if (!args.stateless)
+      for (const rule of chosen)
+        held.set(`${rule.id}#${rule.text}`, args.request_id)
+    return {
+      ok: true,
+      trigger: 'golden_rules',
+      golden_rules: chosen.map((rule) => ({ ...rule, memory_type: 'rule' })),
+      not_shown: notShown,
+      give_backs_applied: !args.stateless,
+      tracked: !args.stateless
+    }
+  }
+  return state
+}
+
+/**
+ * What every per-hook runner must do with the daemon's rules, each hook in a
+ * process of its own. `runner(root)` is the script to run. `event(name,
+ * extra)` is the hook input as the host spells it, for `SessionStart`,
+ * `PostToolUse`, `PreToolUse` and, with `prompt`, `UserPromptSubmit`; `env`
+ * adds to the runner's environment. `text(reply)` is what the model sees.
+ * `reports`: the runner reports session starts.
+ */
+export function hookRunnerRulesTests({
+  label,
+  runner,
+  event,
+  env = () => ({}),
+  text = (reply) => reply.hookSpecificOutput?.additionalContext ?? '',
+  prompt = true,
+  preTool = true,
+  reports = true
+}) {
+  const RULE = { id: 'rule-1', text: 'claim a task first' }
+  const FILE_RULE = 'a rule only the session file has'
+
+  async function withHooks(run) {
+    const state = trackedRules([RULE])
+    state.log = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (chunk) => (raw += chunk))
+      req.on('end', () => {
+        const report = sessionReportCall(raw)
+        const rpc = JSON.parse(raw)
+        const args = rpc.params?.arguments ?? {}
+        if (report) state.log.push('report')
+        if (report && state.stallReports) return
+        const name = rpc.params?.name
+        if (args.trigger === 'golden_rules') state.log.push('rules')
+        if (args.settled) state.log.push('settled')
+        const body =
+          name === 'neurostrata_context_plan'
+            ? state.answer(args)
+            : name === 'neurostrata_guard_validate'
+              ? (state.guard ?? { verdict: { bucket: 'Pass' } })
+              : { tasks: [] }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify(
+            report
+              ? sessionReportReply(report.id, { ok: true })
+              : {
+                  jsonrpc: '2.0',
+                  id: rpc.id,
+                  result: {
+                    content: [{ type: 'text', text: JSON.stringify(body) }]
+                  }
+                }
+          )
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const root = canonicalTempDir('ns-hook-rules-')
+    const sessionFile = join(root, '.NeuroStrata', 'active_session.json')
+    try {
+      mkdirSync(join(root, '.git'))
+      writeMarker(root, 'hook-rules')
+      writeFileSync(
+        join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
+        JSON.stringify({
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          strictMode: true
+        })
+      )
+      const script = runner(root)
+      const hook = (name, extra = {}, { closeStdout = false } = {}) =>
+        new Promise((done, fail) => {
+          const childEnv = { ...process.env }
+          for (const key of [
+            'NEUROSTRATA_NAMESPACE',
+            'NEUROSTRATA_HOOK_EVENT',
+            'CLAUDE_PROJECT_DIR',
+            'CLAUDE_PID'
+          ])
+            delete childEnv[key]
+          const child = spawn(process.execPath, [script], {
+            cwd: root,
+            env: { ...childEnv, ...env(name) },
+            stdio: ['pipe', 'pipe', 'pipe']
+          })
+          let stdout = ''
+          let stderr = ''
+          if (closeStdout) child.stdout.destroy()
+          else child.stdout.on('data', (chunk) => (stdout += chunk))
+          child.stderr.on('data', (chunk) => (stderr += chunk))
+          child.on('error', fail)
+          child.on('close', () => {
+            if (closeStdout) return done(undefined)
+            try {
+              done(JSON.parse(stdout))
+            } catch {
+              fail(new Error(`not JSON: ${stdout}; stderr: ${stderr}`))
+            }
+          })
+          child.stdin.end(
+            JSON.stringify({ cwd: root, ...event(name, root), ...extra })
+          )
+        })
+      await run({ state, hook, sessionFile, root })
+    } finally {
+      server.closeAllConnections()
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  test(`${label}: a rule is sent once, then left out, across two hook processes`, () =>
+    withHooks(async ({ state, hook }) => {
+      // No session file and no active task.
+      const shown = text(await hook('PostToolUse'))
+      assert.equal(shown.split(RULE.text).length, 2, shown)
+      assert.equal(state.calls[0].reports_resets, true)
+      assert.equal(state.calls[0].pending, true)
+      assert.deepEqual(state.settled, [state.calls[0].request_id])
+      assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
+      state.rules = [{ id: 'rule-1', text: 'the corrected rule' }]
+      const name = prompt ? 'UserPromptSubmit' : 'PostToolUse'
+      assert.ok(text(await hook(name)).includes('the corrected rule'))
+      assert.equal(state.settled.length, 2)
+      assert.deepEqual(state.givenBack, [])
+    }))
+
+  test(`${label}: startup, clear and compact send the wildcard; resume does not`, () =>
+    withHooks(async ({ state, hook }) => {
+      for (const source of ['startup', 'clear', 'compact']) {
+        const shown = text(await hook('SessionStart', { source }))
+        assert.ok(shown.includes(RULE.text), `${source}: ${shown}`)
+        assert.deepEqual(state.calls.at(-1).forget_request, ['*'], source)
+      }
+      assert.deepEqual(state.log.slice(0, reports ? 3 : 2), [
+        ...(reports ? ['report'] : []),
+        'rules',
+        'settled'
+      ])
+      const resumed = text(await hook('SessionStart', { source: 'resume' }))
+      assert.ok(!resumed.includes(RULE.text))
+      assert.equal(state.calls.at(-1).forget_request, undefined)
+      assert.equal(state.settled.length, 3)
+    }))
+
+  test(`${label}: a failed stdout write never settles`, () =>
+    withHooks(async ({ state, hook }) => {
+      await hook('PostToolUse', {}, { closeStdout: true })
+      assert.equal(state.calls.length, 1)
+      assert.deepEqual(state.settled, [])
+    }))
+
+  test(`${label}: a subagent hook sends its agent_id and leaves the parent's rule owed`, () =>
+    withHooks(async ({ state, hook }) => {
+      const sub = text(await hook('PostToolUse', { agent_id: 'agent-1' }))
+      assert.ok(sub.includes(RULE.text), sub)
+      assert.equal(state.calls[0].agent_id, 'agent-1')
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+      assert.equal(state.calls[1].agent_id, undefined)
+    }))
+
+  test(`${label}: hooks show no rule from the session file and leave another session's working set alone`, () =>
+    withHooks(async ({ root, hook, sessionFile }) => {
+      const other = wsState(
+        wsScope(root, { namespace: 'hook-rules', sessionId: 'ses-other' })
+      )
+      writeFileSync(
+        sessionFile,
+        JSON.stringify({
+          namespace: 'hook-rules',
+          golden_rules: [`[rule] mem-file: ${FILE_RULE}`],
+          working_set: other
+        })
+      )
+      const names = ['SessionStart', 'PostToolUse']
+      if (prompt) names.push('UserPromptSubmit')
+      for (const name of names) {
+        const shown = text(await hook(name))
+        assert.ok(!shown.includes(FILE_RULE), `${name}: ${shown}`)
+        assert.deepEqual(
+          JSON.parse(readFileSync(sessionFile, 'utf8')).working_set,
+          other,
+          name
+        )
+      }
+    }))
+
+  if (preTool)
+    test(`${label}: a denied tool gives the rules request back and keeps the denial and its reason`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.guard = {
+          verdict: {
+            bucket: 'DeterministicReject',
+            reasons: ['not on my watch']
+          },
+          reasons: ['not on my watch']
+        }
+        const reply = await hook('PreToolUse')
+        const decision = reply.hookSpecificOutput
+        assert.equal(decision.permissionDecision, 'deny')
+        assert.match(decision.permissionDecisionReason, /not on my watch/)
+        assert.deepEqual(state.settled, [])
+        assert.deepEqual(state.givenBack, [state.calls[0].request_id])
+        state.guard = undefined
+        const allowed = await hook('PreToolUse')
+        assert.equal(allowed.hookSpecificOutput.permissionDecision, 'allow')
+        assert.ok(text(allowed).includes(RULE.text))
+        assert.deepEqual(state.settled, [state.calls[1].request_id])
+      }))
+  return withHooks
 }

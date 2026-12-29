@@ -951,18 +951,11 @@ interface WorkingSetInjectionCycle {
     goldenFingerprint?: string;
 }
 /**
- * Decide what a hook appends for the working-set frame. Golden Rule text is
- * sent whole at session start and again only when the rule lines themselves
- * change; every other changed frame omits the rules section.
- *
- * A subagent shares its parent's session id, so it must never take the only
- * copy of a changed rule: with `subagent` it gets the full frame on a changed
- * cycle or at its own session start, records nothing, and gets '' otherwise.
- * Rules not yet marked sent go out on the main agent's next call, changed
- * cycle or not.
- *
- * It never throws: a Stop hook that fails blocks the turn end, so any error
- * falls back to the cycle's own frame, rules included.
+ * What a hook appends for the working-set frame: the frame without the Golden
+ * Rules (`addHookRules` adds those) at a session start and on a changed cycle.
+ * A subagent shares its parent's session id, so with `subagent` nothing is
+ * recorded as sent. It never throws: a Stop hook that fails blocks the turn
+ * end, so any error falls back to the cycle's own frame.
  */
 export declare function workingSetInjection(scope: WorkingSetScope, cycle: WorkingSetInjectionCycle, options?: {
     sessionStart?: boolean;
@@ -1103,6 +1096,38 @@ export declare function fetchGoldenRules(opts: {
  *  null, check `reply.status` to tell a failed read from rules that do not
  *  fit. `stale` puts the may-be-out-of-date line above the rules. */
 export declare function renderGoldenRules(reply: GoldenRulesReply, room: number, stale?: boolean): string | null;
+/** Bytes of text one reply to `event` may carry to the model; 0 when the host
+ *  shows the model none. Claude Code takes 10,000 characters and Codex about
+ *  2,500 tokens, counted here as 3 bytes each. Copilot CLI and the OpenCode
+ *  CLI name no limit: they get the largest block the runners send already. */
+export declare function hookRoom(harness: string, event: string): number;
+/**
+ * The Golden Rules block a hook adds to its reply; empty when this context
+ * holds every rule. At most four asks, all inside `deadlineMs`: the free room;
+ * a third of it when escaping made the block too long; without a limit when
+ * no owed rule fits the free room; the first of several rules alone. The last
+ * two may take `hardRoom`, for which the caller drops other text. A rule over
+ * that stays owed and is named on every hook. What is shown is settled once
+ * the reply is written; everything else, and all of it with `undelivered`, is
+ * given back then.
+ */
+export declare function rulesForHook(opts: {
+    namespace: string;
+    sessionId?: string;
+    agentId?: string;
+    room: number;
+    hardRoom?: number;
+    contextEmptied?: boolean;
+    deadlineMs?: number;
+    undelivered?: boolean;
+}): Promise<string>;
+/**
+ * Puts the owed Golden Rules above the text of a finished hook reply, so that
+ * the room left is known. File memory gives way to a rule that fits only
+ * without it. `startedAt` (`performance.now()`) is when a session start began:
+ * its report and its rules share one deadline. Changes and returns `reply`.
+ */
+export declare function addHookRules<T extends object>(harness: string, name: string, event: Record<string, unknown>, reply: T, startedAt?: number): Promise<T>;
 /** The Golden Rules block for a host that rebuilds its prompt on every model
  *  call: the newest whole list held once this call's own read ends. Calls
  *  count in the order they started, so a late reply never replaces a newer

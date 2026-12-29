@@ -4394,14 +4394,25 @@ function wsRefusesStaleScope(sessionPath, scope) {
  *  messages only when it is continuing its own frame, never when it just took
  *  the shared slot over. */
 function wsHasOwnPersistedState(scope) {
+    return wsSlotOwner(scope) === scope.sessionId;
+}
+/** The session whose working set is in this session's slot, if any. */
+function wsSlotOwner(scope) {
     const loaded = wsReadParent(scope);
     if (loaded.status !== 'valid' || !loaded.parent)
-        return false;
+        return undefined;
     const raw = wsUsesOwnWorkingSetSlot(scope.sessionId)
         ? wsChildWorkingSetRaw(loaded.parent, scope.sessionId)
         : loaded.parent.working_set;
-    const owner = wsRecord(raw);
-    return owner !== null && owner.session_id === scope.sessionId;
+    return asString(wsRecord(raw)?.session_id);
+}
+/** Whether saving would only put an empty working set over another session's:
+ *  `frame` is this one's, without rules. */
+function wsLeavesSlotAlone(scope, frame) {
+    if (workingSetFrameHasContent(frame))
+        return false;
+    const owner = wsSlotOwner(scope);
+    return owner !== undefined && owner !== scope.sessionId;
 }
 function wsReadBounded(path) {
     let fd = null;
@@ -6328,7 +6339,9 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
         final.state.last_injected_fingerprint = before.last_injected_fingerprint;
         final.state.used_frame_bytes = before.used_frame_bytes;
     }
-    await persistWorkingSet(scope, final.state);
+    // A hook's Stop shows nothing, so with nothing to save it writes nothing.
+    if (!preserveFingerprints || !wsLeavesSlotAlone(scope, final.frame))
+        await persistWorkingSet(scope, final.state);
     if (preserveFingerprints)
         return {
             // Nothing was delivered: return the persisted identity, not the
@@ -6398,7 +6411,7 @@ async function runWorkingSetContextCycleInternal(scopeInput, markInjected, omitG
 }
 /** Render current state without advancing turns or marking touches. */
 export async function runWorkingSetContextCycle(scopeInput, eventId) {
-    return runWorkingSetContextCycleInternal(scopeInput, true);
+    return runWorkingSetContextCycleInternal(scopeInput, true, true);
 }
 /** Linear, bounded extraction of explicit prompt anchors (no model parsing). */
 function wsPromptAnchors(promptText, projectRoot) {
@@ -6498,10 +6511,11 @@ export async function runWorkingSetPromptCycle(input) {
     if (newTurn)
         state.active_turn_id = input.turnId;
     const parent = wsActiveParent(scope);
-    const final = wsFinalize(state, scope, parent);
+    const final = wsFinalize(state, scope, parent, true);
     const changed = final.fingerprint !== before.frame_fingerprint ||
         final.state.turn_seq !== before.turn_seq;
-    await persistWorkingSet(scope, final.state);
+    if (!wsLeavesSlotAlone(scope, final.frame))
+        await persistWorkingSet(scope, final.state);
     return {
         frame: final.frame,
         fingerprint: final.fingerprint,
@@ -6572,8 +6586,9 @@ export async function markWorkingSetTouches(scopeInput, touched, eventId) {
         else
             state.young_gen.push(node);
     }
-    const final = wsFinalize(state, scope, parent);
-    await persistWorkingSet(scope, final.state);
+    const final = wsFinalize(state, scope, parent, true);
+    if (!wsLeavesSlotAlone(scope, final.frame))
+        await persistWorkingSet(scope, final.state);
 }
 /** Shared tool cycle: observe touches, record the read, and return one frame. */
 export async function runWorkingSetToolCycle(input) {
@@ -6596,13 +6611,14 @@ export async function runWorkingSetToolCycle(input) {
         // finalize and persist here, and report "changed" from the same
         // not-injected rule the live path uses (F0521).
         const parent = wsActiveParent(scope);
-        const final = wsFinalize(current, scope, parent);
+        const final = wsFinalize(current, scope, parent, true);
         const changed = final.fingerprint !== beforeInjected;
         if (changed && !input.advanceTurn && !input.subagent) {
             final.state.last_injected_fingerprint = final.fingerprint;
             rememberWorkingSetInjection(scope, final.fingerprint);
         }
-        await persistWorkingSet(scope, final.state);
+        if (!wsLeavesSlotAlone(scope, final.frame))
+            await persistWorkingSet(scope, final.state);
         return {
             frame: final.frame,
             fingerprint: final.fingerprint,
@@ -6637,7 +6653,7 @@ export async function runWorkingSetToolCycle(input) {
     }
     const state = await loadWorkingSet(scope);
     const parent = wsActiveParent(scope);
-    const final = wsFinalize(state, scope, parent);
+    const final = wsFinalize(state, scope, parent, true);
     // The send decision is "this frame was never injected", nothing else: a
     // stale frame_fingerprint leg must not resend an already-injected frame
     // (F0471), and an unsent frame must go out even when the frame itself is
@@ -6652,7 +6668,8 @@ export async function runWorkingSetToolCycle(input) {
         final.state.last_injected_fingerprint = final.fingerprint;
         rememberWorkingSetInjection(scope, final.fingerprint);
     }
-    await persistWorkingSet(scope, final.state);
+    if (!wsLeavesSlotAlone(scope, final.frame))
+        await persistWorkingSet(scope, final.state);
     return {
         frame: final.frame,
         fingerprint: final.fingerprint,
@@ -6663,101 +6680,38 @@ export async function runWorkingSetToolCycle(input) {
     };
 }
 /**
- * Decide what a hook appends for the working-set frame. Golden Rule text is
- * sent whole at session start and again only when the rule lines themselves
- * change; every other changed frame omits the rules section.
- *
- * A subagent shares its parent's session id, so it must never take the only
- * copy of a changed rule: with `subagent` it gets the full frame on a changed
- * cycle or at its own session start, records nothing, and gets '' otherwise.
- * Rules not yet marked sent go out on the main agent's next call, changed
- * cycle or not.
- *
- * It never throws: a Stop hook that fails blocks the turn end, so any error
- * falls back to the cycle's own frame, rules included.
+ * What a hook appends for the working-set frame: the frame without the Golden
+ * Rules (`addHookRules` adds those) at a session start and on a changed cycle.
+ * A subagent shares its parent's session id, so with `subagent` nothing is
+ * recorded as sent. It never throws: a Stop hook that fails blocks the turn
+ * end, so any error falls back to the cycle's own frame.
  */
 export async function workingSetInjection(scope, cycle, options) {
+    const sessionStart = !!options?.sessionStart;
+    if (!cycle.changed && !sessionStart)
+        return '';
     try {
-        return await workingSetInjectionInner(scope, cycle, options);
+        const active = wsScope(scope);
+        if (!active)
+            return '';
+        const state = await loadWorkingSet(active);
+        const rulesSent = wsTrustedRulesMark(active, state);
+        const lean = renderWorkingSetFrame(state, wsActiveParent(active), {
+            omitGoldenRules: true,
+            rulesSent
+        });
+        if (!options?.subagent && !wsLeavesSlotAlone(active, lean.text))
+            await persistInjectionMarks(active, rulesSent || wsEmptyFingerprint(), sessionStart ? lean.fingerprint : null, state, wsSha(lean.text));
+        return lean.text;
     }
     catch (error) {
-        // Never lose an owed rule to a failed state read: when the cycle names a
-        // non-empty Golden Rule mark, send its frame even if `changed` is false
-        // (a duplicate beats a lost rule). Both silent outcomes are logged, one
-        // flattened bounded line each (F0593).
-        const hasRules = typeof cycle.goldenFingerprint === 'string' &&
-            cycle.goldenFingerprint !== wsNoRulesFingerprint();
-        const send = cycle.changed || !!options?.sessionStart || hasRules;
-        const text = send && typeof cycle.frame === 'string' ? cycle.frame : '';
+        const text = typeof cycle.frame === 'string' ? cycle.frame : '';
         const detail = String(error?.message ?? error ?? 'unknown error')
             .replace(/[\r\n]+/gu, ' ')
             .slice(0, 200);
         console.error(`[NeuroStrata] warning: working-set injection failed (${detail}); ${text ? 'sending the cycle frame' : 'no frame to send'}`);
         return text;
     }
-}
-async function workingSetInjectionInner(scope, cycle, options) {
-    const active = wsScope(scope);
-    if (!active)
-        return '';
-    const subagent = !!options?.subagent;
-    const sessionStart = !!options?.sessionStart;
-    if (subagent && !sessionStart && !cycle.changed)
-        return '';
-    const state = await loadWorkingSet(active);
-    const parent = wsActiveParent(active);
-    // A session start (startup, resume, /clear, compaction) restarts the rule
-    // windows at the list head: the frames that carried the earlier windows
-    // may be gone from the context, so every rule is sent whole again.
-    const rulesSent = sessionStart ? '' : wsTrustedRulesMark(active, state);
-    const full = renderWorkingSetFrame(state, parent, { rulesSent });
-    // Send the cycle's own frame only when its fingerprint is the hash of that
-    // very text: a caller-supplied HEX64 that does not name the frame is
-    // rejected and the fresh render is used instead (F0526/F0590). At a
-    // session start the cycle's frame is used only when it carries the rule
-    // window at the list head; a later window is rendered afresh.
-    const useCycle = typeof cycle.frame === 'string' &&
-        cycle.frame !== '' &&
-        typeof cycle.fingerprint === 'string' &&
-        HEX64.test(cycle.fingerprint) &&
-        cycle.fingerprint === wsSha(cycle.frame) &&
-        typeof cycle.goldenFingerprint === 'string' &&
-        HEX64.test(cycle.goldenFingerprint) &&
-        (!sessionStart || cycle.goldenFingerprint === full.goldenFingerprint);
-    const fullText = useCycle ? cycle.frame : full.text;
-    const fullFingerprint = useCycle ? cycle.fingerprint : full.fingerprint;
-    const golden = useCycle ? cycle.goldenFingerprint : full.goldenFingerprint;
-    // A persisted mark suppresses the rules only when it carries the MAC the
-    // project key produces for this session. A bare HEX64 a local writer planted
-    // is not trusted, and the refusal is said out loud (F0587).
-    const rulesAlreadySent = golden === state.golden_injected_fingerprint &&
-        wsGoldenMarkHasProvenance(active, state.golden_injected_fingerprint, state.golden_injected_mac);
-    if (!sessionStart && golden === state.golden_injected_fingerprint) {
-        if (!rulesAlreadySent)
-            warnSessionFile(`golden-mark-provenance:${active.projectRoot}:${active.sessionId}`, 'the Golden Rule mark in the session file has no valid provenance; it is not trusted and the rules will be sent again.');
-        else if (!cycle.changed)
-            // A subagent's cycle can take the frame change that carried a new rule;
-            // the main agent still owes that rule, so an unchanged cycle sends it.
-            // A trusted mark means the rules are already in the conversation: an
-            // unchanged cycle has nothing to add.
-            return '';
-    }
-    if (!sessionStart && golden === wsNoRulesFingerprint() && !cycle.changed)
-        return '';
-    if (subagent)
-        return fullText;
-    if (!sessionStart && rulesAlreadySent) {
-        const omitted = renderWorkingSetFrame(state, parent, {
-            omitGoldenRules: true,
-            rulesSent
-        });
-        // The lean text is what is delivered, so record a mark for that exact
-        // text: the rules mark describes only the rules it omits (F0524/F0591).
-        await persistInjectionMarks(active, golden, null, state, wsSha(omitted.text));
-        return omitted.text;
-    }
-    await persistInjectionMarks(active, golden, sessionStart ? fullFingerprint : null, state);
-    return fullText;
 }
 /**
  * Write only the injection fingerprints inside the session file lock, so a
@@ -7496,7 +7450,8 @@ export async function fetchGoldenRules(opts) {
             ...(whole ? { whole_list: true } : { reports_resets: true }),
             ...(!whole && opts.maxBytes !== undefined
                 ? {
-                    max_bytes: Math.max(1, Math.min(GOLDEN_RULES_MAX_BYTES, Math.floor(opts.maxBytes)))
+                    // NaN is no room either.
+                    max_bytes: Math.max(1, Math.min(GOLDEN_RULES_MAX_BYTES, Math.floor(opts.maxBytes) || 1))
                 }
                 : {})
         }, left(), whole)));
@@ -7549,8 +7504,190 @@ export function renderGoldenRules(reply, room, stale = false) {
         return '';
     if (stale)
         lines = `${GOLDEN_RULES_STALE_LINE}\n${lines}`;
-    const block = `${WORKING_SET_TIER0_OPEN}\n${lines}${WORKING_SET_TIER0_CLOSE}\n`;
+    const block = goldenRulesBlock(lines);
     return Buffer.byteLength(block) > room ? null : block;
+}
+function goldenRulesBlock(lines) {
+    return `${WORKING_SET_TIER0_OPEN}\n${lines}${WORKING_SET_TIER0_CLOSE}\n`;
+}
+/** Bytes of text one reply to `event` may carry to the model; 0 when the host
+ *  shows the model none. Claude Code takes 10,000 characters and Codex about
+ *  2,500 tokens, counted here as 3 bytes each. Copilot CLI and the OpenCode
+ *  CLI name no limit: they get the largest block the runners send already. */
+export function hookRoom(harness, event) {
+    const name = event.toLowerCase();
+    // Copilot's own preToolUse reply carries a decision only.
+    if (!HOOKS_WITH_TEXT.has(name) ||
+        (harness === 'github-cli' && event === 'preToolUse'))
+        return 0;
+    if (harness === 'claude')
+        return 10_000;
+    return harness === 'codex' ? 7500 : PREFETCH_MAX_CHARS;
+}
+const HOOKS_WITH_TEXT = new Set([
+    'sessionstart',
+    'userpromptsubmit',
+    'pretooluse',
+    'posttooluse',
+    'subagentstart'
+]);
+/** How long a give-back after the reply may take: the pending record it
+ *  removes expires by itself. */
+const HOOK_GIVE_BACK_WAIT_MS = 500;
+/**
+ * The Golden Rules block a hook adds to its reply; empty when this context
+ * holds every rule. At most four asks, all inside `deadlineMs`: the free room;
+ * a third of it when escaping made the block too long; without a limit when
+ * no owed rule fits the free room; the first of several rules alone. The last
+ * two may take `hardRoom`, for which the caller drops other text. A rule over
+ * that stays owed and is named on every hook. What is shown is settled once
+ * the reply is written; everything else, and all of it with `undelivered`, is
+ * given back then.
+ */
+export async function rulesForHook(opts) {
+    const { namespace, sessionId, agentId, deadlineMs, room } = opts;
+    if (!(room >= 1))
+        return '';
+    const hardRoom = Math.max(room, opts.hardRoom ?? 0);
+    const free = Math.min(room, GOLDEN_RULES_MAX_BYTES);
+    const started = performance.now();
+    const session = sessionId
+        ? touchSession(sessionId, agentId)
+        : {};
+    const key = giveBackKey(namespace, session);
+    // The next ask carries it; after the last one the reply's confirmation does.
+    const giveBack = (reply) => {
+        if (reply.status === 'ok' && reply.request)
+            queueGiveBacks(key, [reply.request]);
+    };
+    let contextEmptied = opts.contextEmptied;
+    const ask = async (maxBytes) => {
+        const left = deadlineMs === undefined
+            ? undefined
+            : deadlineMs - (performance.now() - started);
+        if (left !== undefined && left <= 0)
+            return { status: 'failed', reason: 'no_answer' };
+        const reply = await fetchGoldenRules({
+            namespace,
+            sessionId,
+            agentId,
+            mode: 'tracked',
+            maxBytes,
+            contextEmptied,
+            deadlineMs: left
+        });
+        contextEmptied = false;
+        return reply;
+    };
+    const settle = (reply) => confirmAfterWrite({}, async () => {
+        if (reply.status === 'ok' && reply.request)
+            await settleRequests(namespace, session, [reply.request]);
+    });
+    const choose = async () => {
+        let reply = await ask(free);
+        let text = renderGoldenRules(reply, room);
+        if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
+            giveBack(reply);
+            reply = await ask(Math.max(1, Math.floor(free / 3)));
+            text = renderGoldenRules(reply, room);
+        }
+        if (reply.status === 'ok' &&
+            (text === null || reply.rules.length === 0) &&
+            reply.rules.length + reply.notShown.length > 0) {
+            giveBack(reply);
+            reply = await ask();
+            text = renderGoldenRules(reply, hardRoom);
+            if (text === null && reply.status === 'ok' && reply.rules.length > 1) {
+                const { id, text: rule } = reply.rules[0];
+                const alone = Buffer.byteLength(id) + Buffer.byteLength(rule) + 8;
+                // A longer one can't be asked for alone, and is named below.
+                if (alone <= GOLDEN_RULES_MAX_BYTES) {
+                    giveBack(reply);
+                    reply = await ask(alone);
+                    text = renderGoldenRules(reply, hardRoom);
+                }
+            }
+            if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
+                giveBack(reply);
+                const id = wsEscapeManifestId(reply.rules[0].id);
+                text = goldenRulesBlock(`Golden Rule ${id} is too long for this hook; read it with neurostrata_get_memory\n`);
+                return Buffer.byteLength(text) > hardRoom ? '' : text;
+            }
+        }
+        if (reply.status === 'failed')
+            return renderGoldenRules(reply, hardRoom) ?? '';
+        if (opts.undelivered)
+            giveBack(reply);
+        else
+            await settle(reply);
+        return text ?? '';
+    };
+    const text = await choose();
+    await confirmAfterWrite({}, async () => {
+        const owed = failedGiveBacks.get(key);
+        if (!owed)
+            return;
+        failedGiveBacks.delete(key);
+        await giveBackRequests(namespace, session, owed, HOOK_GIVE_BACK_WAIT_MS);
+    });
+    return text;
+}
+/** How long the rules may hold up a hook, and all of a Codex session start. */
+const HOOK_RULES_WAIT_MS = 1500;
+/**
+ * Puts the owed Golden Rules above the text of a finished hook reply, so that
+ * the room left is known. File memory gives way to a rule that fits only
+ * without it. `startedAt` (`performance.now()`) is when a session start began:
+ * its report and its rules share one deadline. Changes and returns `reply`.
+ */
+export async function addHookRules(harness, name, event, reply, startedAt = performance.now()) {
+    const limit = hookRoom(harness, name);
+    const kind = name.toLowerCase();
+    const named = asString(event.session_id ?? event.sessionId ?? event.sessionID);
+    // A placeholder is no session: two of them would share one record.
+    const sessionId = named === 'unknown' ? undefined : named;
+    const agentId = asString(event.agent_id) ?? asString(event.agentId);
+    // Without a session nothing records what was sent, so only a start asks. A
+    // launch that names no agent would use up its parent's rules; its brief has
+    // them.
+    if (limit === 0 ||
+        (!sessionId && kind !== 'sessionstart') ||
+        (!agentId && kind === 'subagentstart'))
+        return reply;
+    const out = reply;
+    const target = out.hookSpecificOutput ?? out;
+    const context = asString(target.additionalContext) ?? '';
+    const memory = replyConfirmations.find((entry) => entry.memory && context.startsWith(entry.memory.text));
+    const room = limit -
+        Buffer.byteLength(context) -
+        Buffer.byteLength(asString(target.permissionDecisionReason) ?? '');
+    const hardRoom = room + (memory?.memory ? Buffer.byteLength(memory.memory.text) : 0);
+    if (hardRoom < 1)
+        return reply;
+    const caller = sessionId ? callerSession(sessionId, agentId) : undefined;
+    const start = kind === 'sessionstart';
+    const budget = start && harness !== 'codex' ? 2 * HOOK_RULES_WAIT_MS : HOOK_RULES_WAIT_MS;
+    const text = await rulesForHook({
+        namespace: config.namespace,
+        sessionId: caller?.sessionId,
+        agentId: caller?.agentId,
+        room: Math.max(1, room),
+        hardRoom,
+        contextEmptied: start && asString(event.source) !== 'resume',
+        deadlineMs: budget - (start ? performance.now() - startedAt : 0),
+        undelivered: target.permissionDecision === 'deny'
+    });
+    if (text === '')
+        return reply;
+    let rest = context;
+    if (memory?.memory && Buffer.byteLength(text) > room) {
+        rest = context.slice(memory.memory.text.length).trimStart();
+        if (out.systemMessage === memory.memory.text)
+            delete out.systemMessage;
+        memory.confirm = memory.memory.giveBack;
+    }
+    target.additionalContext = text + rest;
+    return reply;
 }
 /** How long a model call waits for its rules. A daemon that takes the
  *  connection and never answers costs every call this much. */
@@ -8160,9 +8297,9 @@ export function deferHookReplyConfirmation(on = true) {
     if (!on)
         replyConfirmations.length = 0;
 }
-async function confirmAfterWrite(reply, confirm) {
+async function confirmAfterWrite(reply, confirm, memory) {
     if (deferReplyConfirmations)
-        replyConfirmations.push(confirm);
+        replyConfirmations.push({ confirm, memory });
     else
         await confirm();
     return reply;
@@ -8171,7 +8308,7 @@ async function confirmAfterWrite(reply, confirm) {
  *  is accepted for callers that pass the reply; it is not needed. */
 export async function hookReplyWritten(_reply) {
     const pending = replyConfirmations.splice(0);
-    for (const confirm of pending)
+    for (const { confirm } of pending)
         await confirm();
 }
 /**
@@ -10802,7 +10939,12 @@ export async function handleHookEvent(event) {
                 updatedInput: toolInput,
                 ...(agentContext ? { additionalContext: agentContext } : {})
             }
-        }, () => confirmPrefetchDelivery(config.namespace, recalls));
+        }, () => confirmPrefetchDelivery(config.namespace, recalls), recallBlock
+            ? {
+                text: recallBlock,
+                giveBack: () => restorePrefetchDelivery(config.namespace, recalls)
+            }
+            : undefined);
     }
     if (['Stop', 'SubagentStop'].includes(hookEventName)) {
         const transcript = asString(event.transcript) ??
