@@ -5789,13 +5789,14 @@ pub(crate) async fn refresh_active_session_file(
 const PLUGIN_REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the session file at `root` must keep its rule lines: a plugin
-/// installed there still reads them and could not be refreshed. Called before
+/// that serves this folder still reads them and was not refreshed. Called before
 /// any session-file lock, since the refresh writes the plugin files, and only
 /// for a folder that [`session_root_denied`] lets this namespace write.
-async fn session_file_keeps_rules(root: &std::path::Path, namespace: &str) -> bool {
-    let (folder, ns) = (root.to_path_buf(), namespace.to_string());
-    let refresh =
-        tokio::task::spawn_blocking(move || harness_plugins::refresh_old_plugins(&folder, &ns));
+async fn session_file_keeps_rules(root: &std::path::Path) -> bool {
+    let folder = root.to_path_buf();
+    let refresh = tokio::task::spawn_blocking(move || {
+        harness_plugins::refresh_old_plugins(&folder, std::time::Instant::now())
+    });
     let reason = match tokio::time::timeout(PLUGIN_REFRESH_WAIT, refresh).await {
         Ok(Ok(Ok(current))) => return !current,
         Ok(Ok(Err(reason))) => reason,
@@ -5805,7 +5806,7 @@ async fn session_file_keeps_rules(root: &std::path::Path, namespace: &str) -> bo
     tracing::warn!(
         path = %root.display(),
         reason = %reason,
-        "an old NeuroStrata plugin here could not be refreshed; the session file keeps its Golden Rule lines"
+        "an old NeuroStrata plugin was not refreshed; the session file keeps its Golden Rule lines"
     );
     true
 }
@@ -5983,7 +5984,7 @@ async fn refresh_session_file_with_proof(
     if refused() {
         return;
     }
-    let keep_rules = session_file_keeps_rules(project_root, namespace).await;
+    let keep_rules = session_file_keeps_rules(project_root).await;
     // The per-session entries are checked before the lock for the same
     // reason: one row read per entry, none under it (#517). An entry whose
     // task is re-claimed between the scan and the write is re-added by the
@@ -6847,7 +6848,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 &session_home_dirs(),
             )
             .is_some()
-                || session_file_keeps_rules(root, namespace).await,
+                || session_file_keeps_rules(root).await,
         });
     }
     // Phase 2, under the lock: only file re-reads and writes. The guards

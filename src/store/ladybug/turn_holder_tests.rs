@@ -1030,6 +1030,11 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "tokio::spawn(async move {",
             "a test double that clears its busy flag after a delay",
         ),
+        (
+            "src/task/mod.rs",
+            "let refresh = tokio::task::spawn_blocking(move || {",
+            "refreshing old plugin files in a project folder",
+        ),
     ];
 
 /// Child modules a file declares as `#[cfg(test)] mod name;`. Their files are

@@ -1450,11 +1450,7 @@ async fn task_list_with_briefs_says_whether_the_rules_read_failed() {
         .await
         .expect("seed rule");
     let id = create_task(&store, "MyProj", "fix the gate", 2).await;
-    handle_task_claim(
-        json!({ "namespace": "MyProj", "id": id, "assignee": "agent", "session_id": "s1" }),
-        store.clone(),
-    )
-    .await;
+    claim_from(&store, &id, "s1", git_checkout().path()).await;
     let some = listed(&store, true).await;
     assert_eq!(some["golden_rules_read_failed"], json!(false), "{some}");
     // A partial read is a failed one: the rules that were read still come.

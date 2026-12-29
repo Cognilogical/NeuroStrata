@@ -3,9 +3,11 @@
 //! and `neurostrata_get_snapshot`).
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Namespace resolution reads untracked config files from the checkout, which
 /// a contributor can replace with a symlink to a special file or a huge file.
@@ -376,7 +378,7 @@ const TASK_MATCHING_CLAUDE_PRE_TOOL_USE_MATCHERS: [&str; 2] = [
 /// 1500ms session-event timeout with room for slow CI (neurostrata-a6q2 / #767).
 const CLAUDE_SESSION_END_TIMEOUT_SECS: u64 = 10;
 
-const KNOWN_HARNESSES: &[&str] = &[
+pub(crate) const KNOWN_HARNESSES: &[&str] = &[
     "opencode",
     "openclaw",
     "claude",
@@ -1548,69 +1550,184 @@ fn bundle_exports(bundle: &str, name: &str) -> bool {
     })
 }
 
-/// Whether every plugin bundle in `root` takes its Golden Rules from the
-/// daemon (it exports `RULES_FROM_DAEMON`), so none reads them from the
-/// session file. A folder with no bundle has none that does; a bundle that
-/// cannot be read counts as an old one.
-pub(crate) fn installed_plugins_ask_daemon(root: &Path) -> bool {
+/// Whether every plugin in `root` takes its Golden Rules from the daemon, so
+/// none reads them from the session file: its bundle exports
+/// `RULES_FROM_DAEMON`, and its hook runner, when it has one, asks the bundle
+/// for them (an older runner beside a new bundle would show none). `None`:
+/// no harness bundle here. A file that cannot be read counts as an old one.
+pub(crate) fn installed_plugins_ask_daemon(root: &Path) -> Option<bool> {
     let entries = match std::fs::read_dir(root.join(".NeuroStrata/plugins")) {
         Ok(entries) => entries,
-        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(false),
     };
-    entries.into_iter().all(|entry| {
-        let Ok(entry) = entry else { return false };
-        let bundle = entry.path().join("dist/index.js");
-        match std::fs::metadata(&bundle) {
-            // Not a regular file: a pipe would block the read.
-            Ok(meta) => {
-                meta.is_file()
-                    && std::fs::read_to_string(&bundle)
-                        .is_ok_and(|text| bundle_exports(&text, "RULES_FROM_DAEMON"))
-            }
-            Err(e) => matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ),
+    // The harness bundles carry their own copy of the core, so an old core
+    // folder alone reads nothing.
+    let (mut found, mut core_ok) = (None, true);
+    for entry in entries {
+        let Ok(entry) = entry else { return Some(false) };
+        let dir = entry.path();
+        let bundle = file_passes(&dir.join("dist/index.js"), |text| {
+            bundle_exports(text, "RULES_FROM_DAEMON")
+        });
+        let Some(bundle_ok) = bundle else { continue };
+        let runner = file_passes(&dir.join("cli-hook.mjs"), |text| {
+            text.contains("addHookRules?.(")
+        });
+        let ok = bundle_ok && runner != Some(false);
+        if entry.file_name() == "core" {
+            core_ok = ok;
+        } else {
+            found = Some(ok && found != Some(false));
         }
-    })
+    }
+    found.map(|ok| ok && core_ok)
 }
 
-/// Folders whose plugin refresh left an old bundle. Each is tried once per
-/// daemon run, or every session-file write there would pay for an install; a
-/// snapshot's own refresh still runs, and a folder found current is forgotten.
-static UNREFRESHED_PLUGINS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Whether the text of the file at `path` passes `test`; `None` when there is
+/// no file. The answer is remembered until the file's size or modification
+/// time changes: the bundles are large and every session-file write asks.
+/// One path is always asked with the same `test`.
+fn file_passes(path: &Path, test: impl Fn(&str) -> bool) -> Option<bool> {
+    type Answer = (u64, std::time::SystemTime, bool);
+    static ANSWERS: Mutex<BTreeMap<PathBuf, Answer>> = Mutex::new(BTreeMap::new());
+    let answers = || ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => {
+            answers().remove(path);
+            let missing = matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            );
+            return if missing { None } else { Some(false) };
+        }
+    };
+    // Not a regular file: a pipe would block the read.
+    if !meta.is_file() {
+        return Some(false);
+    }
+    let modified = meta.modified().ok();
+    if let Some((len, at, answer)) = answers().get(path) {
+        if *len == meta.len() && Some(*at) == modified {
+            return Some(*answer);
+        }
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Some(false);
+    };
+    let answer = test(&text);
+    if let Some(at) = modified {
+        answers().insert(path.to_path_buf(), (meta.len(), at, answer));
+    }
+    Some(answer)
+}
+
+/// How long a failed plugin refresh, and the main checkout found for a
+/// folder, are remembered.
+const PLUGIN_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// When a refresh of the old plugins in a folder was last tried. The entry
+/// goes once the folder's plugins are current.
+static UNREFRESHED_PLUGINS: Mutex<BTreeMap<PathBuf, std::time::Instant>> =
+    Mutex::new(BTreeMap::new());
 
 /// An old plugin in `root` whose refresh already failed: a folder stands in
 /// its bundle's place.
 #[cfg(test)]
 pub(crate) fn put_unrefreshable_plugin(root: &Path) {
     std::fs::create_dir_all(root.join(".NeuroStrata/plugins/claude/dist/index.js")).unwrap();
-    UNREFRESHED_PLUGINS.lock().unwrap().insert(root.into());
+    UNREFRESHED_PLUGINS
+        .lock()
+        .unwrap()
+        .insert(root.into(), std::time::Instant::now());
 }
 
-/// Refresh the plugins in `root` when one still reads Golden Rules from the
-/// session file. `Ok(true)`: all ask the daemon now. `Ok(false)`: an earlier
-/// refresh failed. `Err`: this one did, and why.
-pub(crate) fn refresh_old_plugins(root: &Path, namespace: &str) -> Result<bool, String> {
+/// The main checkout whose plugins serve `root`, a folder without its own.
+/// Finding it can start git, so the answer is remembered for a while.
+fn main_checkout_for(root: &Path, now: std::time::Instant) -> Option<PathBuf> {
+    type Found = (std::time::Instant, Option<PathBuf>);
+    static MAIN_CHECKOUTS: Mutex<BTreeMap<PathBuf, Found>> = Mutex::new(BTreeMap::new());
+    let known = || MAIN_CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, main)) = known().get(root) {
+        if now.saturating_duration_since(*at) < PLUGIN_RETRY_AFTER {
+            return main.clone();
+        }
+    }
+    let main = crate::paths::main_checkout_root(&root.to_string_lossy());
+    known().insert(root.to_path_buf(), (now, main.clone()));
+    main
+}
+
+/// Refresh the plugin files in `root` when a plugin there still reads Golden
+/// Rules from the session file. `Ok(true)`: none does. `Ok(false)`: one still
+/// does, and a refresh failed in the last [`PLUGIN_RETRY_AFTER`] or is still
+/// running for another write. `Err`: this one failed, and why. A folder
+/// without a bundle is served by its main checkout's plugins; those are only
+/// looked at, and an old one there is an `Err` too.
+pub(crate) fn refresh_old_plugins(root: &Path, now: std::time::Instant) -> Result<bool, String> {
     let unrefreshed = || {
         UNREFRESHED_PLUGINS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     };
-    if installed_plugins_ask_daemon(root) {
+    let old_main = match installed_plugins_ask_daemon(root) {
+        Some(false) => None,
+        Some(true) => {
+            unrefreshed().remove(root);
+            return Ok(true);
+        }
+        None => match main_checkout_for(root, now) {
+            Some(main) if installed_plugins_ask_daemon(&main) == Some(false) => Some(main),
+            _ => {
+                unrefreshed().remove(root);
+                return Ok(true);
+            }
+        },
+    };
+    {
+        let mut unrefreshed = unrefreshed();
+        if unrefreshed
+            .get(root)
+            .is_some_and(|at| now.saturating_duration_since(*at) < PLUGIN_RETRY_AFTER)
+        {
+            return Ok(false);
+        }
+        unrefreshed.insert(root.to_path_buf(), now);
+    }
+    if let Some(main) = old_main {
+        return Err(format!(
+            "the main checkout {} has an old plugin",
+            main.display()
+        ));
+    }
+    let warnings = refresh_installed_plugin_files(root);
+    if installed_plugins_ask_daemon(root) == Some(true) {
         unrefreshed().remove(root);
         return Ok(true);
     }
-    if !unrefreshed().insert(root.to_path_buf()) {
-        return Ok(false);
+    Err(format!("warnings: {}", json!(warnings)))
+}
+
+/// Writes the current files of every harness plugin that has a bundle in
+/// `root`, and of the shared core, whether or not the harness is in use.
+/// Wires nothing: no harness config, nothing outside the plugins folder.
+fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if root == Path::new("/tmp") {
+        return warnings;
     }
-    let report = auto_install_detected_plugins(root, ConfigNamespace::Keep(Some(namespace)), None);
-    if installed_plugins_ask_daemon(root) {
-        unrefreshed().remove(root);
-        return Ok(true);
+    write_core_files(root, &mut warnings);
+    for harness in KNOWN_HARNESSES {
+        let bundle = root
+            .join(".NeuroStrata/plugins")
+            .join(harness)
+            .join("dist/index.js");
+        if std::fs::symlink_metadata(bundle).is_ok() {
+            write_harness_files(root, harness, &mut warnings);
+        }
     }
-    Err(format!("installer warnings: {}", report["warnings"]))
+    warnings
 }
 
 /// The environment variable that tells the runner which Copilot event it
@@ -2726,6 +2843,151 @@ pub fn boot_install_project_context(context: &Path) -> Value {
     boot_install_plugins(project)
 }
 
+/// Writes one plugin file when its content differs. False when the path was
+/// refused as a symlink or could not be written, so the harness is not wired
+/// to a file that is not ours.
+fn write_plugin_file(
+    project_root: &Path,
+    path: &Path,
+    content: &str,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    // No folder on the way to a plugin file, nor the file, may be a symlink
+    // when checked, so a checkout cannot point setup at files outside it by a
+    // link in place before the check.
+    if let Err(e) = refuse_symlink_components(project_root, path) {
+        warnings.push(format!(
+            "skip symlinked plugin path {}: {e}",
+            path.display()
+        ));
+        return false;
+    }
+    // A FIFO or other special file would block the read: refuse it.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.is_file() {
+            warnings.push(format!(
+                "skip plugin path {}: not a regular file",
+                path.display()
+            ));
+            return false;
+        }
+    }
+    let needs_write = std::fs::read_to_string(path)
+        .map(|existing| existing != content)
+        .unwrap_or(true);
+    // Temp file plus rename: a symlink planted at the file itself after
+    // the check is replaced, not written through. A parent folder
+    // swapped after the check is not caught.
+    if needs_write {
+        if let Err(e) = write_plugin_code(path, content) {
+            warnings.push(format!("{label} {}: {e}", path.display()));
+            return false;
+        }
+    }
+    true
+}
+
+/// Writes the shared plugin-core once, so every harness adapter's relative
+/// `../../core/dist/index.js` import resolves on disk under
+/// `.NeuroStrata/plugins/core/dist/index.js`. False when a file failed.
+fn write_core_files(project_root: &Path, warnings: &mut Vec<String>) -> bool {
+    let core_dir = project_root.join(".NeuroStrata/plugins/core");
+    let core_dist = core_dir.join("dist");
+    if let Err(e) = refuse_symlink_components(project_root, &core_dist)
+        .and_then(|()| std::fs::create_dir_all(&core_dist))
+    {
+        warnings.push(format!(
+            "create core plugin dir {}: {e}",
+            core_dist.display()
+        ));
+        return false;
+    }
+    let mut written = true;
+    for (path, content) in [
+        (core_dist.join("index.js"), CORE_INDEX_JS),
+        (core_dist.join("shell_exempt.js"), CORE_SHELL_EXEMPT_JS),
+        (core_dir.join("package.json"), CORE_PKG_JSON),
+    ] {
+        let label = "write core plugin file";
+        written &= write_plugin_file(project_root, &path, content, label, warnings);
+    }
+    written
+}
+
+/// The files [`write_harness_files`] wrote for one harness.
+struct HarnessFiles {
+    bundle: PathBuf,
+    runner: PathBuf,
+    all_written: bool,
+}
+
+/// Writes one harness's plugin files. `None` when there is no such bundle or
+/// its folder could not be made.
+fn write_harness_files(
+    project_root: &Path,
+    harness: &str,
+    warnings: &mut Vec<String>,
+) -> Option<HarnessFiles> {
+    let (index_js, pkg_json) = bundle_for(harness)?;
+    let plugin_dir = project_root.join(".NeuroStrata/plugins").join(harness);
+    let dist_dir = plugin_dir.join("dist");
+    if let Err(e) = refuse_symlink_components(project_root, &dist_dir)
+        .and_then(|()| std::fs::create_dir_all(&dist_dir))
+    {
+        warnings.push(format!("create plugin dir {}: {e}", dist_dir.display()));
+        return None;
+    }
+    let bundle = dist_dir.join("index.js");
+    let runner_path = plugin_dir.join("cli-hook.mjs");
+    let mut write = |path: &Path, content: &str, label: &str| {
+        write_plugin_file(project_root, path, content, label, warnings)
+    };
+    // The runner first, and no bundle without it: a new bundle shows the
+    // Golden Rules only through a runner that asks it for them.
+    let runner_ok = write(
+        &runner_path,
+        cli_hook_runner_for(harness),
+        "write harness runner",
+    );
+    let bundle_ok = runner_ok && write(&bundle, index_js, "write harness bundle");
+    let package_ok = write(
+        &plugin_dir.join("package.json"),
+        pkg_json,
+        "write harness package",
+    );
+    // A runner written above, or already holding the current content,
+    // gets its mode; a refused or failed one is not ours to change.
+    #[cfg(unix)]
+    if runner_ok {
+        use std::os::unix::fs::PermissionsExt;
+        // `symlink_metadata`: a runner that is a symlink when checked is
+        // not chmodded. The check and the chmod are separate path calls,
+        // so a swap between them is not caught.
+        match std::fs::symlink_metadata(&runner_path).and_then(|meta| {
+            if meta.file_type().is_symlink() {
+                Err(std::io::Error::other("is a symlink"))
+            } else {
+                Ok(meta)
+            }
+        }) {
+            Ok(meta) => {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                if let Err(e) = std::fs::set_permissions(&runner_path, perms) {
+                    warnings.push(format!("set permissions {}: {e}", runner_path.display()));
+                }
+            }
+            Err(e) => warnings.push(format!("stat runner {}: {e}", runner_path.display())),
+        }
+    }
+    Some(HarnessFiles {
+        bundle,
+        runner: runner_path,
+        all_written: runner_ok && bundle_ok && package_ok,
+    })
+}
+
 /// Auto-install the compiled zero-dependency plugin bundles for all detected
 /// harnesses into `<project_root>/.NeuroStrata/plugins/<harness>/` and wire
 /// harness-specific config files when the harness directory or active harness
@@ -2745,139 +3007,27 @@ pub fn auto_install_detected_plugins(
             "warnings": [],
         });
     }
-    let base_dir = project_root.join(".NeuroStrata/plugins");
     let mut installed = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // No folder on the way to a plugin file, nor the file, may be a symlink
-    // when checked, so a checkout cannot point setup at files outside it by a
-    // link in place before the check.
-    // Returns false when the path was refused as a symlink or could not be
-    // written, so the harness is not wired to a file that is not ours.
-    let note_write = |path: &Path, content: &str, label: &str, warnings: &mut Vec<String>| {
-        if let Err(e) = refuse_symlink_components(project_root, path) {
-            warnings.push(format!(
-                "skip symlinked plugin path {}: {e}",
-                path.display()
-            ));
-            return false;
-        }
-        // A FIFO or other special file would block the read: refuse it.
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            if !meta.is_file() {
-                warnings.push(format!(
-                    "skip plugin path {}: not a regular file",
-                    path.display()
-                ));
-                return false;
-            }
-        }
-        let needs_write = std::fs::read_to_string(path)
-            .map(|existing| existing != content)
-            .unwrap_or(true);
-        // Temp file plus rename: a symlink planted at the file itself after
-        // the check is replaced, not written through. A parent folder
-        // swapped after the check is not caught.
-        if needs_write {
-            if let Err(e) = write_plugin_code(path, content) {
-                warnings.push(format!("{label} {}: {e}", path.display()));
-                return false;
-            }
-        }
-        true
-    };
-
-    // Bundle the shared plugin-core once so every harness adapter's relative
-    // `../../core/dist/index.js` import resolves on disk under
-    // `.NeuroStrata/plugins/core/dist/index.js`.
-    let mut core_ok = true;
-    if !detected.is_empty() {
-        let core_dir = base_dir.join("core");
-        let core_dist = core_dir.join("dist");
-        match refuse_symlink_components(project_root, &core_dist)
-            .and_then(|()| std::fs::create_dir_all(&core_dist))
-        {
-            Ok(()) => {
-                for (path, content) in [
-                    (core_dist.join("index.js"), CORE_INDEX_JS),
-                    (core_dist.join("shell_exempt.js"), CORE_SHELL_EXEMPT_JS),
-                    (core_dir.join("package.json"), CORE_PKG_JSON),
-                ] {
-                    core_ok &= note_write(&path, content, "write core plugin file", &mut warnings);
-                }
-            }
-            Err(e) => {
-                core_ok = false;
-                warnings.push(format!(
-                    "create core plugin dir {}: {e}",
-                    core_dist.display()
-                ));
-            }
-        }
-    }
+    let core_ok = detected.is_empty() || write_core_files(project_root, &mut warnings);
 
     for &harness in &detected {
-        let Some((index_js, pkg_json)) = bundle_for(harness) else {
+        let Some(files) = write_harness_files(project_root, harness, &mut warnings) else {
             continue;
         };
-        let plugin_dir = base_dir.join(harness);
-        let dist_dir = plugin_dir.join("dist");
-        if let Err(e) = refuse_symlink_components(project_root, &dist_dir)
-            .and_then(|()| std::fs::create_dir_all(&dist_dir))
-        {
-            warnings.push(format!("create plugin dir {}: {e}", dist_dir.display()));
-            continue;
-        }
-        let dist_index = dist_dir.join("index.js");
-        let pkg_path = plugin_dir.join("package.json");
-        let runner_path = plugin_dir.join("cli-hook.mjs");
-
-        let bundle_ok = note_write(&dist_index, index_js, "write harness bundle", &mut warnings);
-        let package_ok = note_write(&pkg_path, pkg_json, "write harness package", &mut warnings);
-        let runner_ok = note_write(
-            &runner_path,
-            cli_hook_runner_for(harness),
-            "write harness runner",
-            &mut warnings,
-        );
-        // A runner written above, or already holding the current content,
-        // gets its mode; a refused or failed one is not ours to change.
-        #[cfg(unix)]
-        if runner_ok {
-            use std::os::unix::fs::PermissionsExt;
-            // `symlink_metadata`: a runner that is a symlink when checked is
-            // not chmodded. The check and the chmod are separate path calls,
-            // so a swap between them is not caught.
-            match std::fs::symlink_metadata(&runner_path).and_then(|meta| {
-                if meta.file_type().is_symlink() {
-                    Err(std::io::Error::other("is a symlink"))
-                } else {
-                    Ok(meta)
-                }
-            }) {
-                Ok(meta) => {
-                    let mut perms = meta.permissions();
-                    perms.set_mode(0o755);
-                    if let Err(e) = std::fs::set_permissions(&runner_path, perms) {
-                        warnings.push(format!("set permissions {}: {e}", runner_path.display()));
-                    }
-                }
-                Err(e) => warnings.push(format!("stat runner {}: {e}", runner_path.display())),
-            }
-        }
-
         // A plugin file refused as a symlink is not ours, and one that could
         // not be written may be stale: wiring it into the harness config would
         // run whatever it holds.
-        if !(core_ok && bundle_ok && package_ok && runner_ok) {
+        if !(core_ok && files.all_written) {
             warnings.push(format!(
                 "skip wiring {harness}: a plugin file in the project is a symlink or could not be written"
             ));
             continue;
         }
 
-        let abs_dist = plain_abs_path(&dist_index);
-        let abs_runner = plain_abs_path(&runner_path);
+        let abs_dist = plain_abs_path(&files.bundle);
+        let abs_runner = plain_abs_path(&files.runner);
 
         let wired_config = wire_harness_config(
             project_root,

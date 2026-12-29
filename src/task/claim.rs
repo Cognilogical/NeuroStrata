@@ -2665,8 +2665,14 @@ mod tests {
         (
             "src/context/delivered.rs",
             "agent_id:",
-            3,
-            "SessionScope field, constructor parameter and init",
+            4,
+            "SessionScope field, constructor parameter and init; has_ended names a subagent's session scope",
+        ),
+        (
+            "src/context/delivered.rs",
+            "scope.agent_id",
+            1,
+            "a subagent's scope has also ended when its session's scope has",
         ),
         (
             "src/context/delivered.rs",

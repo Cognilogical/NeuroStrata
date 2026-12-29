@@ -63,12 +63,33 @@ fn put_bundle(root: &std::path::Path, harness: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-/// A home folder of its own, so a plugin refresh writes nothing outside the
-/// test's folders.
-fn temp_home() -> (tempfile::TempDir, crate::rebac::tests::EnvGuard) {
-    let home = tempfile::tempdir().unwrap();
-    let guard = crate::rebac::tests::EnvGuard::set("HOME", &home.path().to_string_lossy());
-    (home, guard)
+fn runner_path(root: &std::path::Path, harness: &str) -> std::path::PathBuf {
+    root.join(".NeuroStrata/plugins")
+        .join(harness)
+        .join("cli-hook.mjs")
+}
+
+/// Whether no bundle in `root` reads its rules from the session file.
+fn current(root: &std::path::Path) -> bool {
+    harness_plugins::installed_plugins_ask_daemon(root) != Some(false)
+}
+
+/// Every file under `dir`, by path, with its bytes.
+fn files_under(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(next) = dirs.pop() {
+        for entry in std::fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let name = path.strip_prefix(dir).unwrap().to_string_lossy();
+                found.insert(name.replace('\\', "/"), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
 }
 
 /// Fields of the session file no write here owns.
@@ -128,7 +149,7 @@ fn rule_lines(file: &Value) -> String {
     format!("{}{}", file["golden_rules"], file["golden_rule_sources"])
 }
 
-/// Claim, note, memory change, release and completion each take the rule
+/// Claim, note, memory change, release, an update that claims, and completion each take the rule
 /// fields out and leave every other field, and the other session's record.
 #[test]
 fn a_write_removes_rules_and_the_brief_copy() {
@@ -170,7 +191,15 @@ fn a_write_removes_rules_and_the_brief_copy() {
         assert_no_rules(root, "release");
         assert!(stored_session(root)["sessions"].get("s1").is_none());
 
-        claim_from(&store, &id, "s1", root).await;
+        put_old_fields(root);
+        let args = json!({
+            "namespace": NS, "id": id, "session_id": SID, "assignee": SID,
+            "status": "in_progress", "worktree": root.to_string_lossy()
+        });
+        handle_task_update(args, emb(), store.clone()).await;
+        assert_no_rules(root, "an update that claims");
+        assert_eq!(stored_session(root)["sessions"]["s1"]["task_id"], json!(id));
+
         put_old_fields(root);
         complete_with(&store, &id, json!({ "session_id": SID }))
             .await
@@ -239,7 +268,7 @@ fn a_memory_change_writes_no_rule() {
 #[test]
 fn an_old_bundle_is_refreshed_and_the_lines_go_in_the_same_write() {
     with_store(|store, root| async move {
-        let (_home, _guard) = temp_home();
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let root = root.path();
         std::fs::create_dir_all(root.join(".claude")).unwrap();
         for step in ["claim", "completion"] {
@@ -250,7 +279,7 @@ fn an_old_bundle_is_refreshed_and_the_lines_go_in_the_same_write() {
             put_bundle(root, "claude", OLD_BUNDLE);
             put_bundle(root, "opencode", OLD_BUNDLE);
             put_old_fields(root);
-            assert!(!harness_plugins::installed_plugins_ask_daemon(root));
+            assert!(!current(root));
             if step == "claim" {
                 claim_from(&store, &id, "s1", root).await;
             } else {
@@ -258,10 +287,7 @@ fn an_old_bundle_is_refreshed_and_the_lines_go_in_the_same_write() {
                     .await
                     .unwrap();
             }
-            assert!(
-                harness_plugins::installed_plugins_ask_daemon(root),
-                "{step}"
-            );
+            assert!(current(root), "{step}");
             assert_no_rules(root, step);
         }
     });
@@ -269,17 +295,17 @@ fn an_old_bundle_is_refreshed_and_the_lines_go_in_the_same_write() {
 
 /// A plugin that cannot be refreshed (its bundle is a symlink, which the
 /// installer refuses) still finds its rules, byte for byte. The refresh runs
-/// and warns once, not on each write; once the bundle is current the lines go.
+/// and warns once in ten minutes, not on each write; once the bundle is
+/// current the lines go.
 #[cfg(unix)]
 #[test]
 fn a_failed_refresh_keeps_the_lines() {
     with_store(|store, root| async move {
-        let (_home, _guard) = temp_home();
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let logs = crate::util::CapturedLogs::default();
         let _logs = tracing::dispatcher::set_default(&logs.warn_dispatch());
         let root = root.path();
-        std::fs::create_dir_all(root.join(".claude")).unwrap();
-        put_bundle(root, "codex", CURRENT_BUNDLE);
+        put_bundle(root, "codex", OLD_BUNDLE);
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("index.js");
         std::fs::write(&target, OLD_BUNDLE).unwrap();
@@ -295,8 +321,10 @@ fn a_failed_refresh_keeps_the_lines() {
         assert_other_fields(&file, "claim");
         // The brief stays the claimed task's own, never another task's.
         assert_ne!(file["subagent_prompt_injection"], json!("### an old brief"));
-        let refreshed = root.join(".agents/skills/neurostrata/SKILL.md");
-        std::fs::remove_file(&refreshed).expect("the refresh ran");
+        // The refresh ran: it made the other old bundle current.
+        let codex = || std::fs::read_to_string(bundle_path(root, "codex")).unwrap();
+        assert_ne!(codex(), OLD_BUNDLE);
+        put_bundle(root, "codex", OLD_BUNDLE);
 
         note_on(&store, &id, "s1", "Next: write the parser").await;
         let file = stored_session(root);
@@ -308,10 +336,19 @@ fn a_failed_refresh_keeps_the_lines() {
         let file = stored_session(root);
         assert_eq!(rule_lines(&file), rule_lines(&before));
         assert!(file.get("task_id").is_none(), "{file}");
-        assert!(!refreshed.exists(), "a later write ran the refresh again");
+        assert_eq!(codex(), OLD_BUNDLE, "a later write ran the refresh again");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), OLD_BUNDLE);
         let warnings = logs.text().matches("keeps its Golden Rule lines").count();
         assert_eq!(warnings, 1, "{}", logs.text());
+
+        // Ten minutes after a failure the refresh is tried again, once.
+        let later = |secs| std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        let refresh = |now| harness_plugins::refresh_old_plugins(root, now);
+        assert_eq!(refresh(later(540)), Ok(false));
+        assert_eq!(codex(), OLD_BUNDLE);
+        assert!(refresh(later(601)).is_err());
+        assert_ne!(codex(), OLD_BUNDLE);
+        assert_eq!(refresh(later(1140)), Ok(false));
 
         std::fs::remove_file(&bundle).unwrap();
         put_bundle(root, "claude", CURRENT_BUNDLE);
@@ -324,9 +361,9 @@ fn a_failed_refresh_keeps_the_lines() {
 #[test]
 fn an_unreadable_bundle_counts_as_old() {
     with_store(|store, root| async move {
-        let (_home, _guard) = temp_home();
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let root = root.path();
-        let current = || harness_plugins::installed_plugins_ask_daemon(root);
+        let current = || current(root);
         assert!(current(), "no plugin at all");
         put_bundle(root, "codex", CURRENT_BUNDLE);
         std::fs::create_dir_all(root.join(".NeuroStrata/plugins/hermes")).unwrap();
@@ -347,11 +384,170 @@ fn an_unreadable_bundle_counts_as_old() {
     });
 }
 
+/// Old plugins are refreshed whether or not their harness is in use here,
+/// and only their files: no harness config, nothing in the home folder.
+#[test]
+fn undetected_harnesses_are_refreshed_and_no_config_is_touched() {
+    with_store(|store, root| async move {
+        let home = crate::rebac::tests::HomeGuard::empty();
+        let home_dir = crate::util::home_dir().unwrap();
+        let root = root.path();
+        for harness in ["codex", "hermes"] {
+            put_bundle(root, harness, OLD_BUNDLE);
+            std::fs::write(runner_path(root, harness), "// old runner\n").unwrap();
+        }
+        put_old_fields(root);
+        let id = create_task(&store, NS, "the work", 2).await;
+        let (at_home, here) = (files_under(&home_dir), files_under(root));
+        claim_from(&store, &id, "s1", root).await;
+        assert!(current(root));
+        assert_no_rules(root, "claim");
+        for harness in ["codex", "hermes"] {
+            let bundle = std::fs::read_to_string(bundle_path(root, harness)).unwrap();
+            assert_ne!(bundle, OLD_BUNDLE, "{harness}");
+        }
+        assert_eq!(files_under(&home_dir), at_home);
+        let others = |files: std::collections::BTreeMap<String, Vec<u8>>| {
+            let ours = |name: &str| {
+                name.starts_with(".NeuroStrata/plugins/")
+                    || name.starts_with(".NeuroStrata/active_session.json")
+            };
+            files
+                .into_iter()
+                .filter(|(name, _)| !ours(name))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(others(files_under(root)), others(here));
+        assert!(!root.join(".NeuroStrata/plugins/claude").exists());
+        drop(home);
+    });
+}
+
+/// What this program ships counts as current, for every harness.
+#[test]
+fn every_shipped_bundle_and_runner_counts_as_current() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let now = std::time::Instant::now();
+    for harness in harness_plugins::KNOWN_HARNESSES {
+        put_bundle(root, harness, OLD_BUNDLE);
+        assert!(!current(root), "{harness}");
+        assert_eq!(
+            harness_plugins::refresh_old_plugins(root, now),
+            Ok(true),
+            "{harness}"
+        );
+        assert!(runner_path(root, harness).is_file(), "{harness}");
+        assert!(current(root), "{harness}");
+    }
+}
+
+/// The runner is what asks for the rules, so an older one beside a current
+/// bundle is an old plugin: refreshed when it can be, else the lines stay.
+#[test]
+fn a_runner_that_cannot_be_written_keeps_the_lines() {
+    with_store(|store, root| async move {
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let root = root.path();
+        put_bundle(root, "codex", CURRENT_BUNDLE);
+        assert!(current(root), "a bundle without a runner");
+        std::fs::write(runner_path(root, "codex"), "// old runner\n").unwrap();
+        assert!(!current(root), "an old runner beside a current bundle");
+        put_old_fields(root);
+        let id = create_task(&store, NS, "the work", 2).await;
+        claim_from(&store, &id, "s1", root).await;
+        assert!(current(root));
+        assert_no_rules(root, "claim");
+
+        // A folder in the runner's place cannot be replaced. The bundle is
+        // left old beside it, by this refresh and by a snapshot's.
+        put_bundle(root, "claude", OLD_BUNDLE);
+        std::fs::create_dir_all(runner_path(root, "claude")).unwrap();
+        let before = put_old_fields(root);
+        note_on(&store, &id, "s1", "Next: write the parser").await;
+        assert_eq!(rule_lines(&stored_session(root)), rule_lines(&before));
+        let bundle = || std::fs::read_to_string(bundle_path(root, "claude")).unwrap();
+        assert_eq!(bundle(), OLD_BUNDLE);
+        harness_plugins::auto_install_detected_plugins(
+            root,
+            harness_plugins::ConfigNamespace::Keep(None),
+            Some("claude"),
+        );
+        assert_eq!(bundle(), OLD_BUNDLE);
+
+        put_bundle(root, "claude", CURRENT_BUNDLE);
+        assert!(!current(root), "a runner that cannot be read");
+    });
+}
+
+/// A linked worktree without plugins is served by the main checkout's: while
+/// those are old, the worktree's lines stay, and nothing there is changed.
+#[test]
+fn a_worktree_without_a_bundle_keeps_lines_for_the_main_checkouts_old_plugin() {
+    with_store(|store, root| async move {
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let base = dunce::canonicalize(root.path()).unwrap();
+        let (main, linked) = (base.join("main"), base.join("linked"));
+        std::fs::create_dir_all(&main).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(&main)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        let folder = linked.to_string_lossy().to_string();
+        git(&["worktree", "add", "-q", "-b", "linked", &folder]);
+
+        put_bundle(&main, "claude", OLD_BUNDLE);
+        let mains = files_under(&main.join(".NeuroStrata"));
+        let before = put_old_fields(&linked);
+        let id = create_task(&store, NS, "the work", 2).await;
+        claim_from(&store, &id, "s1", &linked).await;
+        let file = stored_session(&linked);
+        assert_eq!(file["task_id"], json!(id), "{file}");
+        assert_eq!(rule_lines(&file), rule_lines(&before));
+        assert_eq!(files_under(&main.join(".NeuroStrata")), mains);
+
+        put_bundle(&main, "claude", CURRENT_BUNDLE);
+        note_on(&store, &id, "s1", "Next: write the parser").await;
+        assert_no_rules(&linked, "once the main checkout's plugin is current");
+        assert!(!linked.join(".NeuroStrata/plugins").exists());
+    });
+}
+
+/// A bundle is read again only when its size or modification time changed.
+#[test]
+fn a_bundle_is_read_again_only_after_it_changed() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let path = bundle_path(root, "claude");
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let put = |text: &str, at| {
+        put_bundle(root, "claude", text);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    put(CURRENT_BUNDLE, at);
+    assert!(current(root));
+    let same_size = "x".repeat(CURRENT_BUNDLE.len());
+    put(&same_size, at);
+    assert!(current(root), "the remembered answer");
+    put(&same_size, at + std::time::Duration::from_secs(1));
+    assert!(!current(root), "a new modification time");
+    put(CURRENT_BUNDLE, at + std::time::Duration::from_secs(2));
+    assert!(current(root));
+}
+
 /// A write that names another project's folder refreshes nothing there.
 #[test]
 fn another_projects_plugins_are_not_refreshed() {
     with_store(|store, root| async move {
-        let (_home, _guard) = temp_home();
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let root = root.path();
         std::fs::create_dir_all(root.join(".claude")).unwrap();
         put_bundle(root, "claude", OLD_BUNDLE);
