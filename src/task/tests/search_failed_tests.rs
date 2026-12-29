@@ -64,11 +64,19 @@ async fn a_failed_memory_search_is_named_in_the_task_block() {
 
 /// A claim keeps the block on the task, so it keeps the line too. A listing
 /// builds the block again and follows its own search.
-#[tokio::test]
-// The process-global test lock must stay held across the whole async test.
-#[allow(clippy::await_holding_lock)]
-async fn a_failed_memory_search_is_named_by_a_claim_and_a_listing() {
+#[test]
+fn a_failed_memory_search_is_named_by_a_claim_and_a_listing() {
+    // The process-wide guard is taken outside the runtime, so no lock is
+    // held across an await.
     let _env_guard = crate::daemon::project_root_env_test_lock();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(claim_and_listing_name_a_failed_search());
+}
+
+async fn claim_and_listing_name_a_failed_search() {
     let store = store_with_fact().await;
     let root = git_checkout();
     let id = create_task(&store, "MyProj", "always use podman", 2).await;
