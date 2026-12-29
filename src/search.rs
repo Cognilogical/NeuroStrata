@@ -345,7 +345,7 @@ pub fn append_search_contract_line(
 /// reply showing a full page (`shown` rows of a `page`-row page) holds every
 /// row it can show, so it does not carry the line, unless the asked domain
 /// `fell_back` to other domains' rows: rows of the asked domain may lie past
-/// the bound.
+/// the bound, or be the row that was lost.
 pub fn append_scan_incomplete_line(
     mut report: String,
     incomplete: bool,

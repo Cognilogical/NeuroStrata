@@ -291,15 +291,39 @@ async fn a_public_global_row_with_the_same_id_does_not_admit_a_restricted_file_r
         .await
         .unwrap();
     let ids = vec!["same-id".to_string(), "public-only".to_string()];
-    let bob = readable_file_hit_ids(&store, ns, &ids, "bob")
+    let bob = readable_file_hit_rows(&store, ns, &ids, "bob")
         .await
         .unwrap();
     assert_eq!(
-        bob,
-        std::collections::HashSet::from(["public-only".to_string()])
+        bob.keys().collect::<Vec<_>>(),
+        vec!["public-only"],
+        "{bob:?}"
     );
-    let alice = readable_file_hit_ids(&store, ns, &ids, "alice")
+    let alice = readable_file_hit_rows(&store, ns, &ids, "alice")
         .await
         .unwrap();
     assert_eq!(alice.len(), 2, "{alice:?}");
+}
+
+/// A file hit is shown as the read check read it: when a restricted rule is
+/// made public with new text between the lookup and the check, the caller
+/// gets the new public text, never the restricted text the lookup copied.
+#[test]
+fn a_file_hit_is_shown_as_the_read_check_read_it() {
+    let hit = crate::graph_read::memories_for_file::MemoryHit {
+        id: "r".to_string(),
+        memory_type: "rule".to_string(),
+        content: "RESTRICTED_OLD_TEXT".to_string(),
+        match_kind: crate::graph_read::memories_for_file::GraphMatchKind::Related,
+        access_count: 0,
+        explanation: String::new(),
+        metadata: serde_json::json!({ "visible_to": ["alice"] }),
+        conceptual_bridges: Vec::new(),
+        linked_files: 0,
+    };
+    let checked = fact("public new text", "kenton", serde_json::json!({}));
+    let shown = hit_as_checked(hit, &checked);
+    assert_eq!(shown.content, "public new text");
+    assert_eq!(shown.memory_type, "fact");
+    assert_eq!(shown.metadata, serde_json::json!({}));
 }
