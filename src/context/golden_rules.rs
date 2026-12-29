@@ -155,16 +155,26 @@ fn trimmed_ids(entries: &[Value], field: &str) -> Result<Value, String> {
 
 /// The trigger's reply: owed rules whole, the owed ids left out, and whether
 /// the call's give-backs were applied. The daemon adds no frame and escapes
-/// nothing; a rule's text carries claim's provenance banners.
-fn plan_reply(golden_rules: Vec<Value>, not_shown: Vec<Value>, applied: bool) -> String {
-    serde_json::json!({
+/// nothing; a rule's text carries claim's provenance banners. `echoes` tell
+/// the caller which optional arguments the daemon applied: a daemon that does
+/// not know an argument ignores it and echoes nothing.
+fn plan_reply(
+    golden_rules: Vec<Value>,
+    not_shown: Vec<Value>,
+    applied: bool,
+    echoes: &[(&str, bool)],
+) -> String {
+    let mut reply = serde_json::json!({
         "ok": true,
         "golden_rules": golden_rules,
         "not_shown": not_shown,
         "give_backs_applied": applied,
         "trigger": "golden_rules",
-    })
-    .to_string()
+    });
+    for (field, value) in echoes {
+        reply[*field] = Value::Bool(*value);
+    }
+    reply.to_string()
 }
 
 fn plan_error(error: &str, applied: bool) -> String {
@@ -193,7 +203,7 @@ pub async fn golden_rules_plan(
     use crate::task::{golden_rule_entry, golden_rule_meta_key, select_golden_rules};
 
     if !has_request_id {
-        return plan_reply(Vec::new(), Vec::new(), false);
+        return plan_reply(Vec::new(), Vec::new(), false, &[]);
     }
     let golden = match validate_golden_args(arguments) {
         Ok(g) => g,
@@ -218,7 +228,7 @@ pub async fn golden_rules_plan(
     }
     let applied = reply.is_some();
     if golden.give_back_only {
-        return plan_reply(Vec::new(), Vec::new(), applied);
+        return plan_reply(Vec::new(), Vec::new(), applied, &[]);
     }
     // A failed catalog or candidate read is an error, never a guess.
     let namespace = match crate::server::try_resolve_namespace(store, &golden.namespace).await {
@@ -347,24 +357,11 @@ pub async fn golden_rules_plan(
         .iter()
         .map(|&i| serde_json::json!({"id": id_of(&entries[i])}))
         .collect();
-    let reply = plan_reply(golden_rules, not_shown, applied);
+    let mut echoes = Vec::new();
     if golden.whole_list {
-        echo_whole_list(reply)
-    } else {
-        reply
+        echoes.push(("whole_list", true));
     }
-}
-
-/// Tells the caller the daemon applied `whole_list`: one that does not know
-/// the argument would ignore it and send a budgeted batch.
-fn echo_whole_list(reply: String) -> String {
-    match serde_json::from_str::<Value>(&reply) {
-        Ok(mut value) => {
-            value["whole_list"] = Value::Bool(true);
-            value.to_string()
-        }
-        Err(_) => reply,
-    }
+    plan_reply(golden_rules, not_shown, applied, &echoes)
 }
 
 /// Test-only hooks: `Record` runs after the final epoch check, before
@@ -2891,6 +2888,45 @@ mod plan_tests {
         for rule in reply["golden_rules"].as_array().expect("rules") {
             assert_eq!(rule["text"].as_str().expect("text").len(), 2000, "{rule}");
         }
+    }
+
+    /// Naming a session does not make the call tracked: a later tracked call
+    /// still owes every rule.
+    #[tokio::test]
+    async fn whole_list_with_a_session_records_nothing() {
+        let (_tmp, store) = three_rules().await;
+        let ledger = started();
+        let listed = call(
+            &store,
+            &ledger,
+            merged(
+                tracked("r1"),
+                json!({"stateless": true, "whole_list": true}),
+            ),
+        )
+        .await;
+        assert_ok(&listed, false);
+        assert_eq!(shown(&listed).len(), 3, "{listed}");
+        let next = call(&store, &ledger, tracked("r2")).await;
+        assert_eq!(shown(&next), shown(&listed), "{next}");
+    }
+
+    #[tokio::test]
+    async fn whole_list_hides_a_restricted_rule() {
+        let (_tmp, store) = store_with_restricted().await;
+        let ledger = DeliveredLedger::default();
+        let list = json!({"stateless": true, "whole_list": true});
+        let reply = call_as("bob-gr", &store, &ledger, list.clone()).await;
+        assert_eq!(shown(&reply), strings(&["gr-1"]), "{reply}");
+        let encoded = reply.to_string();
+        assert!(
+            !encoded.contains("secret")
+                && !encoded.contains(SECRET_PROJ)
+                && !encoded.contains(SECRET_GLOBAL),
+            "{encoded}"
+        );
+        let reply = call_as("alice-gr", &store, &ledger, list).await;
+        assert_eq!(shown(&reply).len(), 3, "{reply}");
     }
 
     #[tokio::test]
