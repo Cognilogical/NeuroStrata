@@ -4,7 +4,7 @@
 
 **Goal:** `task_update`'s ruling nudge stops searching the note and instead tells the agent to save the ruling with `add_memory` and correct the rules it changes from that reply.
 
-**Architecture:** Delete the nudge's whole search path in `src/task/mod.rs` and its quoting in `src/task/ruling_text.rs`; `ruling_nudge` becomes a fixed text gated by `detect_ruling_signals`. Tests that cover other code move to their own files first. Owner-attribution code and other code the deletion leaves unused go too (rule b04f5af4).
+**Architecture:** Delete the nudge's whole search path in `src/task/mod.rs` and its quoting in `src/task/ruling_text.rs`; `ruling_nudge` becomes a fixed text gated by `detect_ruling_signals`. Tests that cover other code move to their own files first. Owner-attribution code and other code the deletion leaves unused go too.
 
 **Tech Stack:** Rust (tokio), NeuroStrata MCP handlers, LadybugDB store.
 

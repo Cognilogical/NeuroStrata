@@ -23,8 +23,7 @@ changes come from that save. One path, not two.
 ## Decisions (collaborator, 28 Dec)
 
 - Save first: the agent writes the ruling and saves it with `add_memory`; the
-  rules it may change come from `similar_memories` on that text (rule
-  a4024703). No search before the save, no `ruling` field, no other second
+  rules it may change come from `similar_memories` on that text. No search before the save, no `ruling` field, no other second
   path.
 - Delete all of the nudge's search code, not work around it.
 - Discovery is best effort: a changed rule that is not among the up to 3
@@ -33,8 +32,7 @@ changes come from that save. One path, not two.
 - Correcting a listed rule uses the tools as they are: supersede every
   rule or fact the ruling changes, including rows that repeat the same old
   rule, with its whole corrected text and the ruling's reason. The saved
-  ruling is kept: the nudge asks the agent to keep it and never asks for an archive (owner, 28 Dec, after
-  panel round 2). The nudge spells out these steps (Change 2). No new
+  ruling is kept: the nudge asks the agent to keep it and never asks for an archive (collaborator, 28 Dec). The nudge spells out these steps (Change 2). No new
   argument on any memory tool. Known costs, accepted: the ruling may stay
   live beside the corrected rule that contains it, so search may return
   both; correcting several repeats of one old rule may leave several live
@@ -52,7 +50,7 @@ changes come from that save. One path, not two.
 - PR text says this simplifies our own feature (the nudge began in #659/#499)
   and credits the maintainer's hardening in #712/#727.
 
-## Evidence for removing the named rows (rule daae1465)
+## Evidence for removing the named rows
 
 From Claude Code transcripts:
 290 nudges named rows. In the next 40 tool calls of the same transcript,
@@ -88,7 +86,7 @@ nudges, so they are not counted.
    asserted verbatim by a test; this design does not repeat it, so the two
    cannot drift.
    Why the nudge carries these steps: add_memory's own instruction covers a
-   row that says the same thing, not one the ruling changes (Codex round 6).
+   row that says the same thing, not one the ruling changes.
    The conditions match the cases the reviews raised: no list (exact reuse:
    nothing newly saved, stop), an empty list after a failed lookup (nothing
    to correct), several changed rows and repeats of one old rule (supersede
@@ -137,7 +135,7 @@ nudges, so they are not counted.
    - Keep and adjust
      `a_ruling_saved_as_the_nudge_asks_is_listed_when_its_task_completes`.
 
-## Edge cases (rule 3c482d97)
+## Edge cases
 
 | Case                                                 | Before                                                       | After                                                 | Cause removed or guard added                                                           |
 | ---------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -153,7 +151,7 @@ Every review finding in this design that touched the nudge's own steps was
 settled in its text; findings in add_memory or supersede were filed as their
 own issues, outside this design.
 
-## What else the deletion leaves unused (rule b04f5af4)
+## What else the deletion leaves unused
 
 Checked every function, constant and store call the nudge search uses:
 
@@ -173,67 +171,33 @@ Checked every function, constant and store call the nudge search uses:
   `is_registry_row`, `is_conflicting`. No store method is used only by the
   nudge.
 
-## Review findings settled (Codex, 3 rounds, 28 Dec)
+## Review findings settled
 
-- Reverse-rank evidence is not a replay, and the Codex parser matched
-  nothing: wording above says so.
-- `similar_memories` is conditional (exact reuse leaves it out, a failed
-  lookup gives `[]` with a warning): the prompt covers a missing list and a
-  failed lookup.
-- Supersede writes the successor before retiring the old row; a failure or a
-  race can leave two live rows. That is supersede's behavior today, with its
-  own error messages; the nudge stays advisory and promises nothing more.
+- The reverse-rank evidence is not a replay, and the Codex log parser matched
+  nothing: the evidence section says so.
+- `similar_memories` is conditional (exact reuse leaves it out; a failed
+  lookup gives `[]` with a warning): the nudge covers a missing list and a
+  failed lookup, and says saving again can hit exact reuse.
+- Supersede writes the successor before retiring the old row, so a failure
+  or a race can leave two live rows. That is supersede's behavior today; the
+  nudge is advisory and promises nothing more.
 - Exact reuse in add_memory merges `extracted_from` but not `waits_on`: an
-  add_memory issue for every save, filed as its own task, not changed here.
-- Several rules changed by one ruling: the prompt says to supersede every
-  rule or fact the ruling changes.
-- Search-first and a `waits_on` argument on supersede: dropped (decision B).
-- Test files hold unrelated coverage: kept and moved; the removal list names
-  the mixed files.
+  add_memory gap for every save, outside this change.
+- A supersede of a row another session archived meanwhile carries the
+  archive marker forward: an existing supersede gap, outside this change.
+- Several rules changed by one ruling, and repeats of one old rule: the
+  nudge says to supersede every rule or fact the ruling changes.
+- Search before the save, and a `waits_on` argument on supersede: dropped.
+- Test files that hold unrelated coverage: kept and moved.
 - The search is gone: `ruling_nudge` takes no store or embedder, so it
-  cannot search, and a test pins that the update embeds nothing for the
-  nudge. One test covers the correction end to end.
-- Eligibility differs (old search skipped private rows; add_memory lists rows
-  the caller may read): add_memory's existing behavior, accepted.
-- Stale catalog and test comment: updated.
-- Rounds 4-6 found archive and scope cases in the correction steps: archive
-  with nothing corrected, an early archive across several corrections, exact
-  reuse, a changed (not duplicate) rule, facts. Settled in the nudge text
-  (Change 2): conditional on the list, every changed rule or fact, whole
-  corrected text, archive only after all succeed, else keep. An inherited
-  expiry on a superseded rule is supersede's behavior today, left as is.
-- Round 7: an empty list or unrelated rows no longer allow an archive (at
-  least one correction must succeed); archive advice in the add_memory and
-  supersede replies waits until all corrections are done; a refused save is
-  reported. Supersede of a row another session archived meanwhile carries the
-  tombstone forward: an existing supersede gap (it checks retirement, not
-  `archived`), narrow, filed as its own task (rule 88b09bfc), not fixed here.
-- Round 8: each
-  supersede passes the reason as `reason`, so retirement history keeps it.
-  Not changed here, as narrow cases of tools this PR does not touch (rule
-  88b09bfc): a folded ruling inherits the old rule's access list; a write or
-  archive that commits but reports an error. The nudge is advisory and
-  cannot cover every tool outcome; the end-to-end test covers the main
-  flow, and the reply-shape tests of add_memory and supersede stay.
-- Round 9 (wording): archive advice from either reply waits until all
-  corrections are done, duplicates included; a failed lookup is reported and
-  the save kept, since saving again can hit exact reuse; the minimum of one
-  successful correction is stated; "say why" covers both a failed correction
-  and corrections that hold only part of the ruling.
-- Round 10 (wording): a duplicate is consolidated the same way (supersede it
-  with the ruling's wording, then archive the save), so duplicate-only and
-  changed rows share one condition; exact reuse or a refused save stops the
-  flow with nothing archived; a failed archive is reported; the reply-size
-  claim is dropped. The owner-attribution and spawn-allowlist removals are listed in
-  full; the reply-size claim is qualified.
-- Panel round 2 found that the archive conditions added in round 1 could
-  not be followed (no reply shows a rule's expiry) and that "supersede one,
-  name the others" left stale repeats live. The owner dropped the archive
-  step: the save is kept, and every row the ruling changes is superseded,
-  repeats included. That removes the archive conditions instead of adding
-  another guard. Earlier rounds' settlements above that mention an archive
-  or quote older prompt wording are history; the plan's Global Constraints
-  hold the current text.
+  cannot search; a test pins that the update embeds nothing for the nudge,
+  and one test covers the correction end to end.
+- Eligibility differs (the old search skipped private rows; add_memory lists
+  rows the caller may read): add_memory's existing behavior, accepted.
+- An earlier draft archived the saved ruling once every correction
+  succeeded. Its conditions could not be followed (no reply shows a rule's
+  expiry), so the step was dropped: the nudge asks the agent to keep the
+  save. That removes those conditions instead of guarding them.
 
 ## Not changed
 
@@ -248,7 +212,7 @@ Whether a given reply gets shorter depends on how long the quoted rows were;
 not measured. The agent is still told to save
 the ruling, and now told where the rules it changes come from and how to
 correct them. This changes what agents receive; the collaborator approved it, and the
-PR says so (rule f6ce94bb).
+PR says so.
 
 ## #1060 review points this removes
 
