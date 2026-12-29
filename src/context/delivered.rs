@@ -653,11 +653,13 @@ impl DeliveredLedger {
         self.lock().begin(scope, start)
     }
 
-    /// A file touch's open and its controls, under one lock: when `open`,
-    /// the epoch (kept, or the session's first opened) before the
-    /// give-backs (`"*"` forgets everything) and the settlements, as a
-    /// trigger reply does, so a session's first give-back is not wiped by
-    /// the reset that opens its epoch; then the scope's wildcard generation. Another call's `forget_request: "*"` can then
+    /// A file touch's controls and its open, under one lock: the
+    /// settlements first, before opening prunes a pending record past its
+    /// settle window (a scope with no epoch has nothing to settle); then,
+    /// when `open`, the epoch (kept, or the session's first opened); then
+    /// the give-backs (`"*"` forgets everything), after the reset that
+    /// opens a first epoch so it cannot wipe them; then the scope's
+    /// wildcard generation. Another call's `forget_request: "*"` can then
     /// land only before all of it or after the generation is read, where it
     /// refuses the touch's record; the touch's own `"*"` is already counted.
     pub fn open_touch(
@@ -668,6 +670,9 @@ impl DeliveredLedger {
         open: bool,
     ) -> Option<(u64, u64)> {
         let mut inner = self.lock();
+        for request in settled {
+            inner.settle(scope, request);
+        }
         let epoch = open.then(|| inner.begin(scope, EpochStart::Resume));
         for request in given_back {
             if *request == "*" {
@@ -675,9 +680,6 @@ impl DeliveredLedger {
             } else {
                 inner.forget_request(scope, request);
             }
-        }
-        for request in settled {
-            inner.settle(scope, request);
         }
         epoch.map(|epoch| {
             let generation = inner.scopes.get(scope).map_or(0, |s| s.forget_generation);
@@ -2175,7 +2177,7 @@ mod tests {
         assert!(!l.is_delivered(&s, "m#a"), "its own wildcard applied");
         assert!(
             !l.is_delivered(&s, "p#b"),
-            "p1 was forgotten before it settled"
+            "the wildcard clears p1 after it settled"
         );
         assert_eq!(
             l.record_with_generation(
@@ -2202,6 +2204,27 @@ mod tests {
             ),
             RecordOutcome::StaleGeneration
         );
+    }
+
+    /// A settlement that comes after its record's settle window, on the
+    /// session's next touch, still counts: it is applied before opening the
+    /// epoch prunes pending records.
+    #[test]
+    fn open_touch_settles_a_late_record_before_pruning() {
+        let l = DeliveredLedger::with_timing(
+            8,
+            SESSION_IDLE_EXPIRY,
+            Duration::from_millis(20),
+            REQUEST_RETENTION,
+        );
+        let s = scope("s1", None);
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        let _ = l.record(&s, Some(e), Some("p1"), true, &keys("m#a"));
+        age_request(&l, &s, "p1", Duration::from_millis(40));
+        let _ = l.open_touch(&s, &[], &["p1"], true).expect("opened");
+        assert!(l.is_delivered(&s, "m#a"), "the late settlement counted");
+        let _ = l.open_touch(&s, &["p1"], &[], true).expect("opened");
+        assert!(!l.is_delivered(&s, "m#a"), "a give-back still takes it back");
     }
 
     /// A session's first call may be a give-back alone (its reply never
