@@ -34,9 +34,6 @@ impl Holder {
     }
 }
 
-// HandedOver is written once hand over records its reason; until then only
-// tests and older rows carry it. SessionEnded is written at session end.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
@@ -1029,8 +1026,6 @@ fn archive(claim: &mut Claim, ended: Ended) {
 }
 
 /// Moves the claim to `to`, recording the previous holder as handed over.
-// Called once the hand-over tool lands; tested here so its record is fixed.
-#[allow(dead_code)]
 pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
     let ended = Ended {
         reason: EndReason::HandedOver,
