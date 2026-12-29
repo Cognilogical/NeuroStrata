@@ -33716,8 +33716,8 @@ mod tests {
         );
     }
 
-    /// An update that does not claim leaves the claim's recorded scope as it
-    /// is, whatever `worktree` and `branch` it names.
+    /// A note-only update leaves the claim's recorded scope as it is,
+    /// whatever `worktree` and `branch` it names.
     #[test]
     fn a_note_update_keeps_the_recorded_scope() {
         run_under_env_lock(a_note_update_keeps_the_recorded_scope_body());
