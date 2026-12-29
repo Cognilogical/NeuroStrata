@@ -201,8 +201,9 @@ async fn create_claim_and_listing_name_a_failed_search() {
     }
 
     // A rename builds and stores the block again, through the same search.
+    let holder = "s1";
     let renamed = handle_task_update(
-        json!({ "namespace": "MyProj", "id": id, "title": "always use podman, renamed", "session_id": "s1" }),
+        json!({ "namespace": "MyProj", "id": id, "title": "always use podman, renamed", "session_id": holder }),
         emb(),
         failing.clone(),
     )
