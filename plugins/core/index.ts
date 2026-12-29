@@ -9038,6 +9038,8 @@ export async function rulesForHook(opts: {
   undelivered?: boolean
   start?: boolean
   waitForStart?: boolean
+  /** Runs when the read worked and nothing is owed. */
+  onNone?: () => void
 }): Promise<string> {
   const { namespace, sessionId, agentId, deadlineMs, room, noHardLimit } = opts
   const hardRoom = Math.max(room, opts.hardRoom ?? 0)
@@ -9126,6 +9128,7 @@ export async function rulesForHook(opts: {
     }
     if (reply.status === 'failed')
       return renderGoldenRules(reply, hardRoom) ?? ''
+    if (reply.rules.length + reply.notShown.length === 0) opts.onNone?.()
     const { request } = reply
     if (opts.undelivered) giveBack(reply)
     else if (request)
@@ -9196,8 +9199,11 @@ export async function addHookRules<T extends object>(
   const out = reply as Record<string, any>
   const target = out.hookSpecificOutput ?? out
   const shown = asString(target.additionalContext) ?? ''
-  // Out of the way of the rules this hook asks for; it stays when none come.
-  const context = shown.replace(LAUNCH_RULES_FAILED_BLOCK, '')
+  // Out of the way of the rules a launch asks for; it stays when that fails.
+  const context =
+    kind === 'subagentstart'
+      ? shown.replace(LAUNCH_RULES_FAILED_BLOCK.trimEnd(), '').trimStart()
+      : shown
   const memory = replyConfirmations.find(
     (entry) => entry.memory && context.startsWith(entry.memory.text)
   )
@@ -9214,6 +9220,7 @@ export async function addHookRules<T extends object>(
   const caller = sessionId ? callerSession(sessionId, agentId) : undefined
   const budget =
     start && harness !== 'codex' ? 2 * HOOK_RULES_WAIT_MS : HOOK_RULES_WAIT_MS
+  let none = false
   const text = await rulesForHook({
     namespace: config.namespace,
     sessionId: caller?.sessionId,
@@ -9230,11 +9237,23 @@ export async function addHookRules<T extends object>(
       start &&
       HOOK_HOSTS_STARTING_DAEMON.has(harness) &&
       event.source !== 'clear' &&
-      event.source !== 'compact'
+      event.source !== 'compact',
+    onNone: () => (none = true)
   })
   if (noRoom && start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
     target.additionalContext = HOOK_RULES_LATER_LINE + context
-  if (text === '' || (context !== shown && text === RULES_FAILED_BLOCK))
+  if (none && context !== shown) {
+    if (context) target.additionalContext = context
+    else delete target.additionalContext
+  }
+  // A failed read says nothing new to a launch whose brief says it already,
+  // or in a tool hook: those run many times in an outage, with the rules
+  // still in the conversation.
+  if (
+    text === '' ||
+    (text === RULES_FAILED_BLOCK &&
+      (context !== shown || kind === 'pretooluse' || kind === 'posttooluse'))
+  )
     return reply
   // A block without a rule line only names rules, so the brief's line stays if
   // there is room for both.

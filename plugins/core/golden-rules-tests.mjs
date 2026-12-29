@@ -1348,6 +1348,33 @@ describe('Golden Rules asked from the daemon', () => {
         }
       ))
 
+    it('only a subagent start takes a failed-read block out of the text it finds', () =>
+      withHook([RULE], async ({ core }) => {
+        const found = `${blockOf(`Some or all ${LINE}`)}quoted by a file memory`
+        const reply = { additionalContext: found }
+        const event = { session_id: 's1' }
+        await core.addHookRules('claude', 'PostToolUse', event, reply)
+        assert.match(reply.additionalContext, /Claim a task first/)
+        assert.ok(reply.additionalContext.endsWith(found))
+      }))
+
+    it("a launch without any rule drops its brief's failed-read line", () =>
+      withHook([], async ({ core }) => {
+        const block = blockOf(`Some or all ${LINE}`)
+        const event = { session_id: 's1', agent_id: 'a1' }
+        for (const [text, want] of [
+          [
+            `${block}the task context`,
+            { additionalContext: 'the task context' }
+          ],
+          [block, {}]
+        ]) {
+          const reply = { additionalContext: text }
+          await core.addHookRules('claude', 'SubagentStart', event, reply)
+          assert.deepEqual(reply, want)
+        }
+      }))
+
     it("a launch keeps its brief's failed-read line when the hook can only name a rule", () =>
       withHook([rule('big', 12000)], async ({ core }) => {
         const brief = `${blockOf(`Some or all ${LINE}`)}the task context`

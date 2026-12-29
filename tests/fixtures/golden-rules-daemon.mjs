@@ -769,6 +769,32 @@ export function hookRunnerRulesTests({
       assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
     }))
 
+  test(`${label}: tool hooks say nothing of a failed rules read, a prompt does`, () =>
+    withHooks(async ({ state, daemon, hook }) => {
+      const quiet = async () => {
+        const names = ['PostToolUse']
+        if (preTool) names.push('PreToolUse')
+        for (const name of names)
+          for (const extra of [{}, { agent_id: 'agent-1' }]) {
+            const shown = text(await hook(name, extra))
+            assert.ok(!shown.includes('could not be loaded'), shown)
+          }
+        if (prompt)
+          assert.ok(
+            text(await hook('UserPromptSubmit')).includes(RULES_FAILED_LINE)
+          )
+      }
+      const answer = state.answer
+      state.answer = () => ({ ok: false, trigger: 'golden_rules' })
+      await quiet()
+      state.answer = answer
+      await daemon.stop()
+      await quiet()
+      daemon.startIn(0)
+      await new Promise((done) => setTimeout(done, 100))
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+    }))
+
   test(`${label}: a failed stdout write never settles`, () =>
     withHooks(async ({ state, hook }) => {
       await hook('PostToolUse', {}, { closeStdout: true })
@@ -855,6 +881,11 @@ export function hookRunnerRulesTests({
         assert.equal(shown.split(RULE.text).length, 2, shown)
         assert.ok(!shown.includes('could not be loaded'), shown)
         assert.ok(shown.includes(brief), shown)
+        state.rules = []
+        assert.equal(
+          text(await hook('SubagentStart', { agent_id: 'agent-2' })),
+          brief
+        )
       }))
 
   if (preTool)

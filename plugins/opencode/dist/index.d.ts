@@ -1404,6 +1404,8 @@ export declare function rulesForHook(opts: {
     undelivered?: boolean;
     start?: boolean;
     waitForStart?: boolean;
+    /** Runs when the read worked and nothing is owed. */
+    onNone?: () => void;
 }): Promise<string>;
 /**
  * Puts the owed Golden Rules above the text of a finished hook reply, so that

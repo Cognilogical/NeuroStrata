@@ -1965,6 +1965,7 @@ const bothChecks = {
 
 /** The line a plugin that shows the whole list puts above rules it holds
  *  from before the daemon went away (plugins/core/index.ts). */
+const FAILED_WORDS = 'Golden Rules could not be loaded'
 const STALE_LINE =
   'NeuroStrata is not answering; these rules may be out of date.'
 
@@ -2025,6 +2026,11 @@ const outageChecks = {
         s,
         lines === want,
         `request ${i} held the not-answering line ${lines} times, not ${want}`
+      )
+      judge(
+        s,
+        s.model.added(i, FAILED_WORDS) === 0,
+        `request ${i} said "${FAILED_WORDS}"`
       )
     }
   },
