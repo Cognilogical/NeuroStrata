@@ -194,7 +194,8 @@ pub fn contains_custom_neurostrata_function(query_str: &str) -> bool {
 
 /// Projects a federated dataset for `namespace`, excluding private,
 /// access-restricted, structural, task, retired, archived, mesh-conflicting
-/// and registry rows, and filtering out raw `ns:metadata` quads.
+/// and registry rows, and filtering out raw `ns:metadata` and `ns:visibleTo`
+/// quads.
 pub async fn project_federated_sparql_dataset_async(
     namespace: &str,
     store: &crate::store::ladybug::LadybugStore,
@@ -770,7 +771,7 @@ mod tests {
         let subjects: Vec<String> = dataset.iter().map(|q| q.subject.to_string()).collect();
         let served = |id: &str| {
             let iri = format!("<urn:neurostrata:memory:{id}>");
-            subjects.iter().any(|s| *s == iri)
+            subjects.contains(&iri)
         };
         let visible_to = crate::rdf::namespace::ns_predicate("visibleTo");
         assert!(
