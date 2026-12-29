@@ -14652,7 +14652,7 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
         }
         // Advisory surface: a busy store omits the block instead of failing the
         // gate, but the error is surfaced rather than read as "no warnings".
-        match ls.shape_warnings(&namespace).await {
+        match ls.shape_warnings_for(&namespace, &memories).await {
             Ok(sw) => {
                 if let Some(obj) = json.as_object_mut() {
                     obj.insert("shape_warnings".to_string(), serde_json::Value::Array(sw));

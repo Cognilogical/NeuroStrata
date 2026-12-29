@@ -72,14 +72,29 @@ async fn mention_symbol_ids_behind_a_held_turn_report_busy() {
 async fn shape_warnings_behind_a_held_turn_report_busy() {
     let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
     let (_dir, store) = fresh_store().await;
+    // A caller that already listed the rows still reads the link targets.
+    let row = serde_json::json!({
+        "content": "a", "user_id": "u", "location": "", "location_lines": "",
+        "memory_type": "fact", "metadata": { "related_to": ["b"] },
+    });
+    let row = SearchResult {
+        id: "a".to_string(),
+        score: 0.0,
+        payload: serde_json::from_value(row).unwrap(),
+        evidence: None,
+    };
     let held = Arc::clone(&store.write_lock).lock_owned().await;
 
-    let err = match store.shape_warnings("probe").await {
-        Ok(warnings) => panic!("a held turn returned shape warnings {warnings:?}"),
-        Err(e) => e,
-    };
-
-    assert!(is_store_busy(&err), "{err:?}");
+    for reply in [
+        store.shape_warnings("probe").await,
+        store.shape_warnings_for("probe", &[row]).await,
+    ] {
+        let err = match reply {
+            Ok(warnings) => panic!("a held turn returned shape warnings {warnings:?}"),
+            Err(e) => e,
+        };
+        assert!(is_store_busy(&err), "{err:?}");
+    }
     drop(held);
 }
 

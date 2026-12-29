@@ -4,7 +4,9 @@ use super::escape_ladybug_string;
 #[cfg(test)]
 use super::estimate_bulk_delete_bytes;
 use super::estimate_maintenance_wal_bytes;
+use super::edges::EdgeSpec;
 use super::exact_target_exists;
+use super::existing_nodes;
 use super::hygiene_partial_error;
 use super::hygiene_repair_chunk;
 use super::hygiene_target_resolves;
@@ -14,7 +16,7 @@ use super::parse_metadata_or_warn;
 use super::plan_hygiene_row;
 use super::reject_embedded_namespace;
 use super::reject_quarantine_namespace;
-use super::resolve_target_on_write;
+use super::resolve_declared_targets;
 use super::split_scoped_id;
 use super::ActiveGenerations;
 use super::Connection;
@@ -644,101 +646,65 @@ impl LadybugStore {
 
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
-            // Collect active memory ids + metadata.
+            // Active memory ids, and the links the active memories declare.
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' RETURN m.id, m.metadata",
                 escape_ladybug_string(&namespace)
             );
-            let res = conn.query(&query)?;
-            let mut rows: Vec<(String, String)> = Vec::new();
             let now = chrono::Utc::now().timestamp();
-            for row in res {
+            let mut known_ids = std::collections::BTreeSet::new();
+            let mut declared: Vec<(String, EdgeSpec)> = Vec::new();
+            for row in conn.query(&query)? {
                 let row = row.row_result()?;
-                let id = if let lbug::Value::String(s) = &row[0] {
-                    s.clone()
-                } else {
+                let (lbug::Value::String(id), lbug::Value::String(meta)) = (&row[0], &row[1])
+                else {
                     continue;
                 };
-                let meta = if let lbug::Value::String(s) = &row[1] {
-                    s.clone()
-                } else {
-                    continue;
-                };
-                let parsed_meta: serde_json::Value =
-                    serde_json::from_str(&meta).unwrap_or(serde_json::json!({}));
-                if is_archived(&parsed_meta) || is_retired_at(&parsed_meta, now) {
-                    continue;
-                }
-                rows.push((id, meta));
-            }
-
-            let mut known_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for (id, _) in &rows {
-                known_ids.insert(id.clone());
-            }
-
-            let mut out: Vec<serde_json::Value> = Vec::new();
-            for (declaring_id, meta_str) in &rows {
                 let meta: serde_json::Value =
-                    serde_json::from_str(meta_str).unwrap_or(serde_json::json!({}));
-                // Skip registry rows.
-                if meta.get("domain_registry").is_some() {
+                    serde_json::from_str(meta).unwrap_or(serde_json::json!({}));
+                if is_archived(&meta) || is_retired_at(&meta, now) {
                     continue;
                 }
-                let specs = edge_specs(&meta);
-                for spec in specs {
-                    let mut resolution = if spec
-                        .target_id
-                        .contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                    {
-                        match exact_target_exists(conn, &spec.target_id) {
-                            Ok(true) => {
-                                crate::traits::TargetResolution::Resolved(spec.target_id.clone())
-                            }
-                            Ok(false) => {
-                                if let Some(stripped) = spec.target_id.strip_prefix(&format!(
-                                    "{}{}",
-                                    namespace,
-                                    crate::parser::ingest::NAMESPACE_SEPARATOR
-                                )) {
-                                    resolve_target_on_write(conn, &namespace, stripped)
-                                } else {
-                                    crate::traits::TargetResolution::Missing
-                                }
-                            }
-                            Err(e) => crate::traits::TargetResolution::Failed(e.to_string()),
-                        }
-                    } else {
-                        resolve_target_on_write(conn, &namespace, &spec.target_id)
-                    };
-                    // Unambiguous prefix resolution for short (>=7 char) IDs.
-                    if matches!(resolution, crate::traits::TargetResolution::Missing)
-                        && spec.target_id.len() >= 7
-                    {
-                        let matches: Vec<String> = known_ids
-                            .iter()
-                            .filter(|id| id.starts_with(&spec.target_id))
-                            .cloned()
-                            .collect();
-                        if matches.len() == 1 {
-                            resolution =
-                                crate::traits::TargetResolution::Resolved(matches[0].clone());
-                        }
-                    }
-                    let reason = match resolution {
-                        crate::traits::TargetResolution::Missing => "missing",
-                        crate::traits::TargetResolution::Ambiguous(_) => "ambiguous",
-                        crate::traits::TargetResolution::Failed(_) => "unresolvable",
-                        crate::traits::TargetResolution::Resolved(_) => continue,
-                    };
-                    out.push(serde_json::json!({
-                        "rel_type": spec.rel_type,
-                        "declaring_id": declaring_id,
-                        "declaration_index": spec.declaration_index,
-                        "declared_target": spec.target_id,
-                        "reason": reason,
-                    }));
+                known_ids.insert(id.clone());
+                // Skip registry rows.
+                if meta.get("domain_registry").is_none() {
+                    declared.extend(edge_specs(&meta).into_iter().map(|spec| (id.clone(), spec)));
                 }
+            }
+
+            let resolutions = resolve_declared_targets(
+                conn,
+                &namespace,
+                declared.iter().map(|(_, spec)| spec.target_id.as_str()),
+            );
+            let mut out: Vec<serde_json::Value> = Vec::new();
+            for (declaring_id, spec) in &declared {
+                let target = spec.target_id.as_str();
+                let reason = match &resolutions[target] {
+                    crate::traits::TargetResolution::Resolved(_) => continue,
+                    // Unambiguous prefix resolution for short (>=7 char) IDs.
+                    crate::traits::TargetResolution::Missing
+                        if target.len() >= 7
+                            && known_ids
+                                .range(target.to_string()..)
+                                .take(2)
+                                .filter(|id| id.starts_with(target))
+                                .count()
+                                == 1 =>
+                    {
+                        continue
+                    }
+                    crate::traits::TargetResolution::Missing => "missing",
+                    crate::traits::TargetResolution::Ambiguous(_) => "ambiguous",
+                    crate::traits::TargetResolution::Failed(_) => "unresolvable",
+                };
+                out.push(serde_json::json!({
+                    "rel_type": spec.rel_type,
+                    "declaring_id": declaring_id,
+                    "declaration_index": spec.declaration_index,
+                    "declared_target": target,
+                    "reason": reason,
+                }));
             }
             // Sort by (rel_type, declaring_id, declaration_index, declared_target, reason).
             out.sort_by(|a, b| {
@@ -1207,8 +1173,44 @@ impl LadybugStore {
     }
 
     /// Advisory shape warnings for every row in the namespace (F18). Never blocks.
-    pub async fn shape_warnings(&self, namespace: &str) -> Result<Vec<serde_json::Value>> {
+    #[cfg(test)]
+    pub(super) async fn shape_warnings(&self, namespace: &str) -> Result<Vec<serde_json::Value>> {
         let rows = self.list(namespace, None, None).await?;
+        self.shape_warnings_for(namespace, &rows).await
+    }
+
+    /// `shape_warnings` for a caller that already listed the namespace.
+    pub(crate) async fn shape_warnings_for(
+        &self,
+        namespace: &str,
+        rows: &[SearchResult],
+    ) -> Result<Vec<serde_json::Value>> {
+        // The links each row declares: the metadata key, the relation, and the
+        // namespace and id of the target.
+        let separator = crate::parser::ingest::NAMESPACE_SEPARATOR;
+        let links = |row: &SearchResult| {
+            let mut links = Vec::new();
+            for (key, rel_type) in [
+                ("related_to", "RELATES_TO"),
+                ("contained_by", "CONTAINS"),
+                ("governs", "GOVERNS"),
+                ("extracted_from", "EXTRACTED_FROM"),
+                ("depends_on", "DEPENDS_ON"),
+            ] {
+                let targets = row.payload.metadata.get(key).and_then(|v| v.as_array());
+                for target in targets.into_iter().flatten().filter_map(|v| v.as_str()) {
+                    let (ns, id) = target.split_once(separator).unwrap_or((namespace, target));
+                    links.push((key, rel_type, (ns.to_string(), id.to_string())));
+                }
+            }
+            links
+        };
+        let targets = rows
+            .iter()
+            .flat_map(&links)
+            .map(|(_, _, target)| target)
+            .collect();
+        let types = self.memory_types(targets).await?;
         let mut out = Vec::new();
         for r in rows {
             // shacl validate
@@ -1220,57 +1222,72 @@ impl LadybugStore {
                 }));
             }
             // edge endpoint roles
-            let source_type = r.payload.memory_type.clone();
-            let meta = r.payload.metadata.clone();
-            for (key, rel_type) in [
-                ("related_to", "RELATES_TO"),
-                ("contained_by", "CONTAINS"),
-                ("governs", "GOVERNS"),
-                ("extracted_from", "EXTRACTED_FROM"),
-                ("depends_on", "DEPENDS_ON"),
-            ] {
-                if let Some(arr) = meta.get(key).and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(target) = item.as_str() {
-                            // resolve target namespace
-                            let (ns, tid) =
-                                if target.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
-                                    let pos = target
-                                        .find(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                                        .unwrap();
-                                    let ns = &target[..pos];
-                                    let id = &target
-                                        [pos + crate::parser::ingest::NAMESPACE_SEPARATOR.len()..];
-                                    (ns.to_string(), id.to_string())
-                                } else {
-                                    (namespace.to_string(), target.to_string())
-                                };
-                            // A target that does not exist contributes no
-                            // warning, but a read that failed -- a busy turn
-                            // above all -- must not be read as "no target".
-                            let Some((_, tpayload)) = self.get(&ns, &tid).await? else {
-                                continue;
-                            };
-                            let target_type = tpayload.memory_type;
-                            if !crate::rdf::shacl::endpoint_role_allowed(
-                                rel_type,
-                                &source_type,
-                                &target_type,
-                            ) {
-                                out.push(serde_json::json!({
-                                    "id": r.id,
-                                    "field": format!("metadata.{}", key),
-                                    "why": format!("endpoint role mismatch: {} (source={} target={})", rel_type, source_type, target_type),
-                                }));
-                            }
-                        }
-                    }
+            let source_type = &r.payload.memory_type;
+            for (key, rel_type, target) in links(r) {
+                // A target that does not exist contributes no warning.
+                let Some(target_type) = types.get(&target) else {
+                    continue;
+                };
+                if !crate::rdf::shacl::endpoint_role_allowed(rel_type, source_type, target_type) {
+                    out.push(serde_json::json!({
+                        "id": r.id,
+                        "field": format!("metadata.{}", key),
+                        "why": format!("endpoint role mismatch: {} (source={} target={})", rel_type, source_type, target_type),
+                    }));
                 }
             }
         }
         Ok(out)
     }
 
+    /// The memory type of each (namespace, id) that `get` would find, read
+    /// together by key. A failed read is an error, never a missing row.
+    pub(super) async fn memory_types(
+        &self,
+        wanted: std::collections::BTreeSet<(String, String)>,
+    ) -> Result<HashMap<(String, String), String>> {
+        let mut types = self
+            .memory_types_by_id(wanted.iter().cloned().collect())
+            .await?;
+        // As in `get`: a row an older binary wrote is found through its alias.
+        let mut aliases = Vec::new();
+        for (namespace, id) in wanted {
+            if namespace == QUARANTINE_NAMESPACE
+                || types.contains_key(&(namespace.clone(), id.clone()))
+            {
+                continue;
+            }
+            if let Some(stored) = self.resolve_legacy_alias(&namespace, &id).await? {
+                aliases.push(((namespace.clone(), id), (namespace, stored)));
+            }
+        }
+        if !aliases.is_empty() {
+            let stored = aliases.iter().map(|(_, stored)| stored.clone()).collect();
+            let found = self.memory_types_by_id(stored).await?;
+            for (asked, stored) in aliases {
+                if let Some(memory_type) = found.get(&stored) {
+                    types.insert(asked, memory_type.clone());
+                }
+            }
+        }
+        Ok(types)
+    }
+
+    async fn memory_types_by_id(
+        &self,
+        wanted: HashSet<(String, String)>,
+    ) -> Result<HashMap<(String, String), String>> {
+        self.with_conn(move |conn| {
+            let ids: std::collections::BTreeSet<String> =
+                wanted.iter().map(|(_, id)| id.clone()).collect();
+            Ok(existing_nodes(conn, &ids)?
+                .into_iter()
+                .map(|(id, node)| ((node.namespace, id), node.memory_type))
+                .filter(|(key, _)| wanted.contains(key))
+                .collect())
+        })
+        .await
+    }
     /// Advisory ontology warnings for a namespace (F21). Never blocks.
     pub async fn ontology_warnings(&self, namespace: &str) -> Vec<serde_json::Value> {
         // `#8`: quarantine rows are not tenant facts to validate.
