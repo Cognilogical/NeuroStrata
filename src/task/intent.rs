@@ -202,17 +202,18 @@ pub fn names_an_owner(text: &str) -> bool {
 /// owner named elsewhere in the note does not attribute an unrelated ruling.
 pub fn names_an_owner_for_ruling(text: &str) -> bool {
     let text = &plain_apostrophes(text);
-    // Owner phrases and clause ends are found once, so each marker costs a
-    // lookup instead of a rescan of its clause (#1057).
-    let mut owners: Vec<(usize, usize)> = RULING_OWNER_MARKERS
-        .iter()
-        .flat_map(|marker| marker_phrase_spans(text, marker))
-        .collect();
-    owners.sort_unstable();
-    // earliest_end[i] is the smallest end among owners[i..].
-    let mut earliest_end = vec![usize::MAX; owners.len() + 1];
-    for i in (0..owners.len()).rev() {
-        earliest_end[i] = earliest_end[i + 1].min(owners[i].1);
+    // Owner phrases and clause ends are found once, so each marker costs
+    // constant work instead of a rescan of its clause (#1057).
+    // earliest_end_from[p] is the smallest end of an owner phrase starting at
+    // or after byte p.
+    let mut earliest_end_from = vec![usize::MAX; text.len() + 1];
+    for marker in RULING_OWNER_MARKERS {
+        for (start, end) in marker_phrase_spans(text, marker) {
+            earliest_end_from[start] = earliest_end_from[start].min(end);
+        }
+    }
+    for p in (0..text.len()).rev() {
+        earliest_end_from[p] = earliest_end_from[p].min(earliest_end_from[p + 1]);
     }
     let clause_ends: Vec<usize> = text
         .match_indices(['.', '!', '?', '\n'])
@@ -220,6 +221,9 @@ pub fn names_an_owner_for_ruling(text: &str) -> bool {
         .collect();
     for &marker in RULING_MARKERS {
         let mut scan = RulingClauseScan::new(text);
+        // Index of the first clause end after the current marker; markers
+        // come in increasing order, so it only moves forward.
+        let mut next_end = 0;
         let mut from = 0;
         while let Some(rel) = find_ascii_ci(&text[from..], marker) {
             let idx = from + rel;
@@ -248,15 +252,14 @@ pub fn names_an_owner_for_ruling(text: &str) -> bool {
             }
             // The clause runs to just past the first sentence or line end at
             // or after the marker's end.
-            let clause_end = clause_ends
-                .get(clause_ends.partition_point(|&e| e <= end))
-                .copied()
-                .unwrap_or(text.len());
+            while clause_ends.get(next_end).is_some_and(|&e| e <= end) {
+                next_end += 1;
+            }
+            let clause_end = clause_ends.get(next_end).copied().unwrap_or(text.len());
             // An owner phrase lies wholly in the clause. A clause starts after
             // whitespace and ends after punctuation, so a phrase there is
             // whole in the clause exactly when it is whole in the note.
-            let first = owners.partition_point(|&(s, _)| s < clause_start);
-            if earliest_end[first] <= clause_end {
+            if earliest_end_from[clause_start] <= clause_end {
                 return true;
             }
         }
@@ -360,8 +363,10 @@ const RULING_CLAUSE_SEPARATORS: &[&str] = &[
     " \u{2014} ",
 ];
 
-/// Whether `word` is one of [`RULING_NEGATIONS`]. They are ASCII, so an ASCII
-/// case-insensitive match is the same as lowercasing the word first.
+/// Whether `word` is one of [`RULING_NEGATIONS`]. They are ASCII and none
+/// contains `k`, the only ASCII letter a non-ASCII character (the Kelvin
+/// sign) lowercases to alone, so an ASCII case-insensitive match is the same
+/// as lowercasing the word first.
 fn is_ruling_negation(word: &str) -> bool {
     RULING_NEGATIONS
         .iter()
@@ -820,17 +825,24 @@ mod tests {
         rx.recv_timeout(limit).is_ok()
     }
 
-    /// #1057: a one-line note of 20,000 ruling markers is read a bounded
-    /// number of times per character. Before the fix each marker rescanned
-    /// the whole clause before it, which on these notes took hours, so the
-    /// limit is generous for a loaded test machine and still far below that.
+    /// #1057: one-line notes of 20,000 ruling markers finish within a time
+    /// bound. Before the fix the negated note did not finish in 10 s. The
+    /// negated notes made the old code rescan the clause for every marker in
+    /// both functions; the unowned notes did so in names_an_owner_for_ruling,
+    /// while detect_ruling_signals stops at their first marker.
     #[test]
     fn a_note_of_twenty_thousand_markers_is_scanned_in_linear_time() {
         let limit = std::time::Duration::from_secs(10);
         let negated = format!("not {}", "owner wants ".repeat(20_000));
+        let negated_clauses = "not decided, ".repeat(20_000);
         let unowned = "decided ".repeat(20_000);
-        let plain = "owner wants ".repeat(20_000);
-        for (name, note) in [("negated", negated), ("unowned", unowned), ("plain", plain)] {
+        let unowned_sentences = "decided. ".repeat(20_000);
+        for (name, note) in [
+            ("negated", negated),
+            ("negated clauses", negated_clauses),
+            ("unowned", unowned),
+            ("unowned sentences", unowned_sentences),
+        ] {
             let detect_note = note.clone();
             assert!(
                 finishes_within(limit, move || {
