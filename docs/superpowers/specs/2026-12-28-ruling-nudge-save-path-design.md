@@ -177,7 +177,11 @@ Checked every function, constant and store call the nudge search uses:
   nothing: the evidence section says so.
 - `similar_memories` is conditional (exact reuse leaves it out; a failed
   lookup gives `[]` with a warning): the nudge covers a missing list and a
-  failed lookup, and says saving again can hit exact reuse.
+  failed lookup, and says not to save the ruling again.
+- An exact copy with a missing `extracted_from` task answers "Found an exact
+  copy" instead of "Reused": the nudge stops on either.
+- add_memory's own reply says to archive the new id when a listed row says
+  the same: the nudge says not to archive the saved ruling.
 - Supersede writes the successor before retiring the old row, so a failure
   or a race can leave two live rows. That is supersede's behavior today; the
   nudge is advisory and promises nothing more.

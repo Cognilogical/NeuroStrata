@@ -27281,15 +27281,47 @@ mod tests {
         assert_eq!(listed, vec![ruling_id.as_str()], "{completed}");
     }
 
-    /// The flow the ruling nudge describes, on the tools as they are: a
-    /// ruling that adds an exception is saved, add_memory lists the broader
-    /// rule it changes, that rule is superseded with its whole corrected
-    /// text and the reason, and the saved ruling is kept. The corrected rule
-    /// is linked to the old one and keeps the broader rule; the ruling stays
-    /// live beside it (#1065).
+    /// The flow the ruling nudge describes, through the handlers an agent
+    /// calls: a ruling note on task_update gets the nudge, the ruling that
+    /// adds an exception is saved with its waits_on, add_memory lists the
+    /// broader rule it changes, that rule is superseded with its whole
+    /// corrected text and the reason, and the saved ruling is kept. The
+    /// corrected rule is linked to the old one and keeps the broader rule;
+    /// the ruling stays live beside it with its waits_on (#1065).
     #[tokio::test]
     async fn a_ruling_that_changes_a_stored_rule_leaves_the_corrected_rule_and_the_ruling() {
         let (store, _) = store_with_one_rule("probe").await;
+        let created = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the merge" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create replies with json");
+        let task_id = created["id"].as_str().expect("id").to_string();
+        crate::task::handle_task_claim(
+            serde_json::json!({ "namespace": "probe", "id": task_id, "assignee": "agent-a" }),
+            store.clone(),
+        )
+        .await;
+        let updated = crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": task_id,
+                "note": "Owner: no panel rerun after a main-only merge that leaves the PR diff identical." }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let updated: Value = serde_json::from_str(&updated).expect("update replies with json");
+        let nudge = updated["ruling_nudge"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a ruling note gets the nudge: {updated}"));
+        for step in [
+            "save it with neurostrata_add_memory",
+            "do not archive it",
+            "supersede every rule or fact the ruling changes",
+        ] {
+            assert!(nudge.contains(step), "the nudge says {step:?}: {nudge}");
+        }
         let rule = "Run the panel before every upstream push.";
         let rule_id = uuid::Uuid::new_v4().to_string();
         store
@@ -27304,7 +27336,8 @@ mod tests {
 
         let ruling = "No panel rerun after a main-only merge that leaves the PR diff identical.";
         let added = handle_add_memory(
-            serde_json::json!({ "content": ruling, "namespace": "probe", "memory_type": "rule" }),
+            serde_json::json!({ "content": ruling, "namespace": "probe", "memory_type": "rule",
+                "metadata": { "waits_on": task_id } }),
             Arc::new(StubEmbedder),
             store.clone(),
             None,
@@ -27371,6 +27404,11 @@ mod tests {
             saved.metadata.get("archived").is_none() && saved.metadata.get("valid_to").is_none(),
             "the saved ruling stays live: {:?}",
             saved.metadata
+        );
+        assert_eq!(
+            saved.metadata["waits_on"],
+            json!(task_id),
+            "the saved ruling keeps its waits_on"
         );
     }
 
