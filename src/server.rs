@@ -1802,26 +1802,6 @@ async fn handle_context_plan(
                     {
                         Ok(retrieval) => {
                             let hits = retrieval.hits;
-                            // File hits carry no owner, so their rows are
-                            // read again for the caller's read check, as the
-                            // search hits are checked above. A row that is
-                            // gone or cannot be read is left out.
-                            let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
-                            let readable = match readable_file_hit_rows(
-                                &store,
-                                effective_ns,
-                                &ids,
-                                &principal,
-                            )
-                            .await
-                            {
-                                Ok(readable) => readable,
-                                Err(e) => {
-                                    had_backend_error = true;
-                                    tracing::warn!("context_plan read check failed: {e}");
-                                    continue;
-                                }
-                            };
                             #[cfg(test)]
                             if !hits.is_empty() {
                                 context_plan_benchmark_instrumentation::record_logical_file_enriched(
@@ -1834,13 +1814,6 @@ async fn handle_context_plan(
                                 || hits.len() >= crate::graph_read::memories_for_file::MAX_LIMIT;
                             let mut file_rules = Vec::new();
                             for hit in hits {
-                                // The row the read check passed is the one
-                                // shown, so text written before a change of
-                                // access never goes out under the new access.
-                                let Some(checked) = readable.get(&hit.id) else {
-                                    continue;
-                                };
-                                let hit = hit_as_checked(hit, checked);
                                 // Every hit here governs the requested file,
                                 // so its freshness is computed as governing a
                                 // path, whether or not the search also found
@@ -2041,43 +2014,6 @@ fn file_touch_path_key(path: &str) -> String {
     } else {
         joined
     }
-}
-
-/// `hit` with the content, type and metadata of `checked`, its row as the
-/// read check read it.
-fn hit_as_checked(
-    mut hit: crate::graph_read::memories_for_file::MemoryHit,
-    checked: &MemoryPayload,
-) -> crate::graph_read::memories_for_file::MemoryHit {
-    hit.content = checked.content.clone();
-    hit.memory_type = checked.memory_type.clone();
-    hit.metadata = checked.metadata.clone();
-    hit
-}
-
-/// The rows, read again, of the file hits `ids` found in `namespace` or
-/// `global` that `principal` may read. A file hit carries no owner, so its
-/// row is read again, and the caller shows the row read here, the one the
-/// check passed, not the hit's earlier copy. An id that names any row the
-/// principal may not read is left out, so a readable row with the same id
-/// in the other namespace cannot let it through.
-async fn readable_file_hit_rows(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    ids: &[String],
-    principal: &str,
-) -> anyhow::Result<std::collections::HashMap<String, MemoryPayload>> {
-    let mut allowed = std::collections::HashMap::new();
-    let mut denied = std::collections::HashSet::new();
-    for (id, payload) in store.get_many(&[namespace, "global"], ids).await? {
-        if crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata) {
-            allowed.entry(id).or_insert(payload);
-        } else {
-            denied.insert(id);
-        }
-    }
-    allowed.retain(|id, _| !denied.contains(id));
-    Ok(allowed)
 }
 
 /// `neurostrata_context_plan` with `trigger: "file_touch"`: the governing
@@ -3960,7 +3896,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
                         "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
                         "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
-                        "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the `query` search hits and the rows found through `files` (not with trigger `file_touch`, whose rows are not checked yet). Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
+                        "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the `query` search hits (the rows found through `files` are not checked yet). Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
                         "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
                         "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
                         "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
