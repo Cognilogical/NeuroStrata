@@ -8167,7 +8167,7 @@ async fn snapshot_full_rows(
     let mut rows = store
         .list(namespace, None, None)
         .await
-        .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+        .map_err(|e| format!("Failed to list memories: {e}"))?;
     rows.retain(|r| {
         crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
     });
@@ -8360,7 +8360,7 @@ async fn get_snapshot_reading_with_delivery(
             .list_excluding_types(namespace, SNAPSHOT_BULK_TYPES, SNAPSHOT_BULK_KEYS)
             .await
     }
-    .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    .map_err(|e| format!("Failed to list memories: {e}"))?;
     // Visibility gate before any caller-facing derivation (root/hooks/domains/
     // lists/communities). Admin/owner unchanged by can_read_memory.
     all_memories.retain(|r| {
@@ -21638,6 +21638,28 @@ mod tests {
             0,
             "get_snapshot consulted catalog"
         );
+    }
+
+    /// A failed store listing in get_snapshot reports the store's error, not
+    /// a guess that the namespace may not exist (#1072).
+    #[tokio::test]
+    async fn get_snapshot_reports_the_store_error_when_listing_fails() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.fail_list(
+            "probe",
+            "",
+            crate::guard::testkit::ListFailure::Other,
+            usize::MAX,
+        );
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let err = handle_get_snapshot(json!({ "namespace": "probe" }), store)
+            .await
+            .expect_err("a failed listing fails the snapshot");
+        assert!(
+            err.starts_with("Failed to list memories: mock list failure"),
+            "{err}"
+        );
+        assert!(!err.contains("namespace does not exist"), "{err}");
     }
 
     #[tokio::test]

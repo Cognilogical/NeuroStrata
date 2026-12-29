@@ -263,6 +263,7 @@ impl MockStore {
     }
 
     /// Make the next `times` listings of `memory_type` in `namespace` fail.
+    /// An empty `memory_type` fails the untyped listings (all types).
     pub(crate) fn fail_list(
         &self,
         namespace: &str,
@@ -578,7 +579,12 @@ impl VectorStore for MockStore {
         if let Some((ns, listed_type, failure, left)) =
             self.list_failure.lock().expect("mock store lock").as_mut()
         {
-            if ns == namespace && Some(listed_type.as_str()) == memory_type && *left > 0 {
+            let type_matches = if listed_type.is_empty() {
+                memory_type.is_none()
+            } else {
+                Some(listed_type.as_str()) == memory_type
+            };
+            if ns == namespace && type_matches && *left > 0 {
                 *left -= 1;
                 return Err(match failure {
                     ListFailure::Busy => {
