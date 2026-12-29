@@ -12,7 +12,7 @@
  *  - Bug 4: handleHookEvent / handleClaudeHookEvent (PreToolUse guard + subagent + recall)
  *  - Bug 5: prefetchMemoriesForFile + formatFileTouchRecallBlock + recordLocalSessionQuery + execute.after recall delivery
  *  - Enhancement 1: resolveActiveTaskFromDaemon (daemon-backed active task/session state)
- *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / enrichAndInjectSubagentPrompt
+ *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / guardSubagentPromptInjection
  *  - Enhancement 5: shared core architecture across all harness plugins
  */
 import { isFindDeniedArg, isZeroActionExemptShellPayload } from './shell_exempt.js';
@@ -1216,22 +1216,13 @@ export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | '
  * Caches activeTaskId and activeSessionId, never a block: each launch gets the
  * one its own listing carries. The promptInjectionState tells a caller that
  * asked for the block whether it is safe to launch a subagent.
- * `preferredInjection` is the block of `preferredTaskId` itself, whichever
- * task is chosen.
  */
 export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean, sessionId?: string | null, worktree?: string | null, fallbackToActiveTask?: boolean): Promise<{
     taskId: string | null;
     sessionId: string | null;
     promptInjection: string | null;
     promptInjectionState: PromptInjectionState;
-    preferredInjection?: string | null;
 }>;
-/**
- * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
- * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
- * target prompt. Idempotent.
- */
-export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
 /**
  * Strict counterpart of the fail-soft resolution: a caller about to launch a
  * subagent gets either the daemon-built Golden Rules block or a reason to

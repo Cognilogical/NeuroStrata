@@ -1471,3 +1471,84 @@ async fn task_list_with_briefs_says_whether_the_rules_read_failed() {
         assert!(lean.get("golden_rules_read_failed").is_none(), "{lean}");
     }
 }
+
+/// The listing also says a failed read of the project's own pinned rules. A
+/// rule the caller may not read is no failure: it is left out, unsaid.
+#[tokio::test]
+async fn task_list_tells_a_failed_project_read_from_a_rule_the_caller_may_not_read() {
+    let store = store_with_namespace("MyProj").await;
+    let rows = [
+        (
+            "rule-open",
+            "ALWAYS: read the rules first",
+            json!({ "pinned": true }),
+        ),
+        (
+            "rule-secret",
+            "ALWAYS: only alice knows this",
+            json!({ "pinned": true, "visible_to": ["alice"] }),
+        ),
+    ];
+    for (id, content, metadata) in rows {
+        store
+            .upsert(
+                "MyProj",
+                id,
+                StubEmbedder.embed(content).await.unwrap(),
+                MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .expect("seed rule");
+    }
+    let id = create_task(&store, "MyProj", "fix the gate", 2).await;
+    claim_from(&store, &id, "s1", git_checkout().path()).await;
+    let listed = |principal: &'static str, store: Arc<dyn VectorStore>| async move {
+        let args = json!({
+            "namespace": "MyProj",
+            "status": "in_progress",
+            "include_prompt_injection": true
+        });
+        let reply = crate::server::with_authenticated_principal_for_test(
+            principal,
+            handle_task_list(args, store),
+        )
+        .await;
+        serde_json::from_str::<Value>(&reply).expect("json reply")
+    };
+
+    for (principal, sees_secret) in [("alice", true), ("bob", false)] {
+        let reply = listed(principal, store.clone()).await;
+        assert_eq!(reply["golden_rules_read_failed"], json!(false), "{reply}");
+        for brief in [
+            &reply["tasks"][0]["subagent_prompt_injection"],
+            &reply["golden_rules_prompt"],
+        ] {
+            let brief = brief.as_str().expect("a brief");
+            assert!(brief.contains("read the rules first"), "{brief}");
+            assert_eq!(
+                brief.contains("only alice knows this"),
+                sees_secret,
+                "{principal}: {brief}"
+            );
+            assert_eq!(
+                brief.contains("rule-secret"),
+                sees_secret,
+                "{principal}: {brief}"
+            );
+        }
+    }
+
+    let mut faulty = FaultStore::new(store.clone());
+    faulty.fail_pinned_namespace = Some("MyProj".to_string());
+    let reply = listed("bob", Arc::new(faulty)).await;
+    assert_eq!(reply["count"], json!(1), "{reply}");
+    assert_eq!(reply["golden_rules_read_failed"], json!(true), "{reply}");
+}

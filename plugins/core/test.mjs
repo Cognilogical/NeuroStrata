@@ -163,7 +163,6 @@ import {
   buildSubagentContextHeader,
   injectSubagentPrompt,
   extractRepoFilePaths,
-  enrichAndInjectSubagentPrompt,
   guardSubagentPromptInjection,
   resolveActiveTaskFromDaemon,
   createHarnessPlugin,
@@ -2519,16 +2518,11 @@ describe('resolveActiveTaskFromDaemon', () => {
         (before) => before({ tool: 'task', input: { prompt: 'do the work' } })
       ],
       [
-        'subagent prompt, task unknown',
-        true,
-        () => enrichAndInjectSubagentPrompt({ prompt: 'do the work' }, 'ns')
-      ],
-      [
         'subagent prompt, task known',
         true,
         () =>
-          enrichAndInjectSubagentPrompt(
-            { prompt: 'do the work' },
+          guardSubagentPromptInjection(
+            [{ prompt: 'do the work' }],
             'ns',
             'task-d1'
           )
@@ -2585,7 +2579,7 @@ describe('resolveActiveTaskFromDaemon', () => {
       'utf8'
     )
     const lookups = source.match(/await resolveActiveTaskFromDaemon\(/g) ?? []
-    assert.equal(lookups.length, 3)
+    assert.equal(lookups.length, 2)
     assert.doesNotMatch(
       source,
       /withPromptInjection\s*=/,
@@ -3050,16 +3044,16 @@ describe('a subagent launch knows a failed Golden Rules read', () => {
         )
         assert.match(guarded.prompt, /Active Task ID: `second`/)
         assert.match(guarded.prompt, /BRIEF_SECOND/)
-        // The caller names the task here, another session's too.
-        for (const [id, brief] of [
-          ['second', 'BRIEF_SECOND'],
-          ['foreign', 'BRIEF_FOREIGN']
-        ]) {
-          const target = { prompt: 'do the work' }
-          await enrichAndInjectSubagentPrompt(target, 'launch-ns', id)
-          assert.ok(target.prompt.includes(`Active Task ID: \`${id}\``))
-          assert.deepEqual(target.prompt.match(/BRIEF_\w+/g), [brief])
-        }
+        assert.deepEqual(guarded.prompt.match(/BRIEF_\w+/g), ['BRIEF_SECOND'])
+        // Another session's task is not this caller's, even when named.
+        const foreign = { prompt: 'do the work' }
+        await guardSubagentPromptInjection(
+          [foreign],
+          'launch-ns',
+          'foreign',
+          'ses-mine'
+        )
+        assert.doesNotMatch(foreign.prompt, /BRIEF_FOREIGN/)
       }
     ))
 
@@ -3068,11 +3062,16 @@ describe('a subagent launch knows a failed Golden Rules read', () => {
     await withLaunches(
       { returnTask: [task] },
       async ({ preToolUse, executeBefore, subagentStart }) => {
-        const enrich = (target) =>
-          enrichAndInjectSubagentPrompt(target, 'launch-ns', 'mine')
+        const guard = (target) =>
+          guardSubagentPromptInjection(
+            [target],
+            'launch-ns',
+            'mine',
+            'ses-mine'
+          )
         const launchAll = async () => {
           const prompts = []
-          for (const launch of [enrich, preToolUse, executeBefore]) {
+          for (const launch of [guard, preToolUse, executeBefore]) {
             const target = { prompt: 'do the work' }
             await launch(target)
             prompts.push(target.prompt)
@@ -3215,7 +3214,7 @@ describe('extractRepoFilePaths', () => {
   })
 })
 
-describe('enrichAndInjectSubagentPrompt', () => {
+describe('guardSubagentPromptInjection context', () => {
   it('injects header + recalls memories for repo paths (no task id -> resolves daemon)', async () => {
     const { server, url } = await createMockDaemonServer()
     try {
@@ -3233,8 +3232,9 @@ describe('enrichAndInjectSubagentPrompt', () => {
       }
       await initialize(ctx)
       const target = { prompt: 'Touch src/foo.ts please' }
-      const changed = await enrichAndInjectSubagentPrompt(target, 'ns')
-      assert.equal(changed, true)
+      assert.deepEqual(await guardSubagentPromptInjection([target], 'ns'), {
+        ok: true
+      })
       assert.ok(target.prompt.includes('### NeuroStrata Task & Graph Context'))
       assert.ok(target.prompt.includes('[NeuroStrata rule mem-rule-1'))
     } finally {
@@ -3243,13 +3243,28 @@ describe('enrichAndInjectSubagentPrompt', () => {
     }
   })
 
-  it('is idempotent (returns false once marker present)', async () => {
+  it('is idempotent (adds nothing once the current block is there)', async () => {
     const { server, url } = await createMockDaemonServer()
     try {
       resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
       const target = { prompt: 'hello' }
-      assert.equal(await enrichAndInjectSubagentPrompt(target, 'ns'), true)
-      assert.equal(await enrichAndInjectSubagentPrompt(target, 'ns'), false)
+      const launch = () => guardSubagentPromptInjection([target], 'ns')
+      assert.deepEqual(await launch(), { ok: true })
+      const once = target.prompt
+      assert.ok(once.endsWith('hello') && once !== 'hello', once)
+      assert.deepEqual(await launch(), { ok: true })
+      assert.equal(target.prompt, once)
     } finally {
       server.close()
       resetModuleState()
@@ -8270,7 +8285,7 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
     assert.equal(res.note, 'checkpoint')
   })
 
-  it('enrichAndInjectSubagentPrompt resolves daemon injection after native claim and preserves file recall across parent and children', async () => {
+  it('a launch resolves daemon injection after native claim and preserves file recall across parent and children', async () => {
     const { server, url, counters } = await createMockDaemonServer({
       returnTask: [
         {
@@ -8649,7 +8664,12 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
       })
       const launch = async () => {
         const target = { prompt: 'Do something' }
-        await enrichAndInjectSubagentPrompt(target, 'r6-ns', task.id)
+        await guardSubagentPromptInjection(
+          [target],
+          'r6-ns',
+          task.id,
+          task.session_id
+        )
         return target.prompt
       }
       assert.match(await launch(), /### Original daemon injection/)
@@ -11792,7 +11812,7 @@ describe('nb9q FIX2: subagent-aware, harness-aware graph-first injection', () =>
     assert.ok(h.includes('neurostrata_memories_for_file'))
   })
 
-  it('enrichAndInjectSubagentPrompt detects the agent id from tool args', async () => {
+  it('the launch guard detects the agent id from tool args', async () => {
     const { server, url } = await createMockDaemonServer()
     const target = { prompt: 'review the diff', subagent_type: 'checker' }
     try {
@@ -11808,9 +11828,9 @@ describe('nb9q FIX2: subagent-aware, harness-aware graph-first injection', () =>
         tool: { hook: async () => {} },
         hooks: {}
       })
-      assert.equal(
-        await enrichAndInjectSubagentPrompt(target, 'nb9q-sub', 't'),
-        true
+      assert.deepEqual(
+        await guardSubagentPromptInjection([target], 'nb9q-sub', 't'),
+        { ok: true }
       )
       assert.ok(target.prompt.includes('Read-Only Subagent'))
       assert.equal(

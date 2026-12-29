@@ -47933,6 +47933,8 @@ mod tests {
         fail_list: bool,
         /// Fail only the list calls for this namespace.
         fail_list_namespace: Option<String>,
+        /// Fail only the pinned-rows read of this namespace.
+        fail_pinned_namespace: Option<String>,
         /// Fail the bounded task-row lookup instead (F0342): the related-rulings
         /// stage no longer reads the full list, so its error path is injected here.
         fail_task_rows: bool,
@@ -47980,6 +47982,7 @@ mod tests {
                 fail_delete: std::sync::atomic::AtomicBool::new(false),
                 fail_list: false,
                 fail_list_namespace: None,
+                fail_pinned_namespace: None,
                 fail_task_rows: false,
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
@@ -48098,6 +48101,12 @@ mod tests {
             self.inner
                 .reconcile_contains_parents(namespace, child, keep)
                 .await
+        }
+        async fn list_pinned(&self, namespace: &str) -> anyhow::Result<Vec<SearchResult>> {
+            if self.fail_pinned_namespace.as_deref() == Some(namespace) {
+                anyhow::bail!("{}", self.list_failure_message);
+            }
+            self.list(namespace, None, None).await
         }
         async fn list(
             &self,

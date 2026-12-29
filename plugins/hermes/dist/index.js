@@ -348,7 +348,7 @@ export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
  *  - Bug 4: handleHookEvent / handleClaudeHookEvent (PreToolUse guard + subagent + recall)
  *  - Bug 5: prefetchMemoriesForFile + formatFileTouchRecallBlock + recordLocalSessionQuery + execute.after recall delivery
  *  - Enhancement 1: resolveActiveTaskFromDaemon (daemon-backed active task/session state)
- *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / enrichAndInjectSubagentPrompt
+ *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / guardSubagentPromptInjection
  *  - Enhancement 5: shared core architecture across all harness plugins
  */
 // ──────────────────────────────────────────────────────────────────────
@@ -7610,7 +7610,11 @@ export async function rulesForHook(opts) {
     return text;
 }
 const HOOK_RULES_LATER_LINE = 'Golden Rules will be sent on the next hook.\n';
-const HOOK_SMALLEST_BLOCK = Buffer.byteLength(goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`));
+const RULES_FAILED_BLOCK = goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`);
+const HOOK_SMALLEST_BLOCK = Buffer.byteLength(RULES_FAILED_BLOCK);
+/** Heads the brief of a launch whose rules read failed. That brief can still
+ *  hold the rules of a part that was read. */
+const LAUNCH_RULES_FAILED_BLOCK = goldenRulesBlock(`Some or all ${GOLDEN_RULES_FAILED_LINE}\n`);
 /** How long the rules may hold up a hook, and all of a Codex session start. */
 const HOOK_RULES_WAIT_MS = 1500;
 /**
@@ -7635,7 +7639,9 @@ export async function addHookRules(harness, name, event, reply, startedAt = perf
         return reply;
     const out = reply;
     const target = out.hookSpecificOutput ?? out;
-    const context = asString(target.additionalContext) ?? '';
+    const shown = asString(target.additionalContext) ?? '';
+    // Out of the way of the rules this hook asks for; it stays when none come.
+    const context = shown.replace(LAUNCH_RULES_FAILED_BLOCK, '');
     const memory = replyConfirmations.find((entry) => entry.memory && context.startsWith(entry.memory.text));
     const room = limit -
         Buffer.byteLength(context) -
@@ -7661,10 +7667,12 @@ export async function addHookRules(harness, name, event, reply, startedAt = perf
     });
     if (noRoom && start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
         target.additionalContext = HOOK_RULES_LATER_LINE + context;
-    // A launch's brief can say already that the rules could not be loaded.
-    if (text === '' || context.includes(text))
+    if (text === '' || (context !== shown && text === RULES_FAILED_BLOCK))
         return reply;
-    let rest = context;
+    // A block without a rule line only names rules, so the brief's line stays if
+    // there is room for both.
+    const onlyNames = !text.includes('\n  - ') && Buffer.byteLength(text + shown) <= limit;
+    let rest = onlyNames ? shown : context;
     if (memory?.memory && Buffer.byteLength(text) > room) {
         rest = context.slice(memory.memory.text.length).trimStart();
         if (out.systemMessage === memory.memory.text)
@@ -8546,8 +8554,6 @@ function sessionMatches(recSession, recSessionToken, activeSessionId) {
  * Caches activeTaskId and activeSessionId, never a block: each launch gets the
  * one its own listing carries. The promptInjectionState tells a caller that
  * asked for the block whether it is safe to launch a subagent.
- * `preferredInjection` is the block of `preferredTaskId` itself, whichever
- * task is chosen.
  */
 export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId, 
 // false: the caller needs the active task id only. The daemon builds each
@@ -8625,12 +8631,9 @@ fallbackToActiveTask = true) {
         const rulesUnread = requiresBlock && body.golden_rules_read_failed === true;
         const briefOf = (block) => {
             const brief = asString(block) ?? null;
-            return rulesUnread
-                ? goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`) + (brief ?? '')
-                : brief;
+            return rulesUnread ? LAUNCH_RULES_FAILED_BLOCK + (brief ?? '') : brief;
         };
         const goldenRules = briefOf(body.golden_rules_prompt);
-        let preferredInjection = null;
         const projectRoot = worktree
             ? mutationWorktreeRoot(worktree)
             : effectiveProjectRoot(config);
@@ -8643,8 +8646,6 @@ fallbackToActiveTask = true) {
                 continue;
             const rec = item;
             const recId = asString(rec.id);
-            if (recId && recId === preferredTaskId)
-                preferredInjection = briefOf(rec.subagent_prompt_injection);
             const claim = asRecord(rec.claim);
             const recSession = asString(rec.session_id) ?? asString(claim.session_id) ?? null;
             const recSessionToken = asString(rec.session_token) ?? asString(claim.session_token) ?? null;
@@ -8727,8 +8728,7 @@ fallbackToActiveTask = true) {
                         ? promptInjection?.trim()
                             ? 'available'
                             : 'missing'
-                        : 'not_requested',
-                preferredInjection
+                        : 'not_requested'
             };
         }
         // No task belongs to this session. The daemon's Golden Rules are still
@@ -8739,16 +8739,14 @@ fallbackToActiveTask = true) {
                 taskId: null,
                 sessionId: session,
                 promptInjection: goldenRules,
-                promptInjectionState: rulesUnread ? 'rules_unread' : 'available',
-                preferredInjection
+                promptInjectionState: rulesUnread ? 'rules_unread' : 'available'
             };
         }
         return {
             taskId: fallbackTaskId,
             sessionId: session,
             promptInjection: null,
-            promptInjectionState: requiresBlock ? 'missing' : 'not_requested',
-            preferredInjection
+            promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
         };
     }
     catch {
@@ -8763,13 +8761,10 @@ fallbackToActiveTask = true) {
 }
 /**
  * The daemon's Golden Rules block plus the governing memories of repo file
- * paths named in the prompt. Shared by the fail-soft enrichment and the
- * fail-closed launch guard so both carry the same context.
+ * paths named in the prompt, for the launch guard.
  */
 async function collectSubagentExtraContext(prompt, namespace, injection) {
-    const extraLines = [];
-    if (injection)
-        extraLines.push(injection);
+    const extraLines = [injection];
     const files = extractRepoFilePaths(prompt).slice(0, 5);
     const seenInPrompt = new Set();
     for (const fp of files) {
@@ -8782,24 +8777,6 @@ async function collectSubagentExtraContext(prompt, namespace, injection) {
         }
     }
     return extraLines.join('\n');
-}
-/**
- * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
- * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
- * target prompt. Idempotent.
- */
-export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
-    if (typeof target.prompt !== 'string' ||
-        target.prompt.includes(SUBAGENT_CONTEXT_MARKER)) {
-        return false;
-    }
-    const resolved = await resolveActiveTaskFromDaemon(namespace, taskId ?? null, true);
-    const injection = resolved.preferredInjection ?? resolved.promptInjection;
-    const headerOptions = {
-        agentId: resolveSubagentAgentId(target),
-        codeMode: detectCodeMode(pluginCtx, config)
-    };
-    return injectSubagentPrompt(target, namespace, taskId || resolved.taskId, await collectSubagentExtraContext(target.prompt, namespace, injection), headerOptions);
 }
 export async function resolveSubagentPromptInjection(namespace, preferredTaskId, sessionId) {
     const resolved = await resolveActiveTaskFromDaemon(namespace, preferredTaskId ?? null, true, sessionId);

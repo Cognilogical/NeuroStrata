@@ -12,7 +12,7 @@
  *  - Bug 4: handleHookEvent / handleClaudeHookEvent (PreToolUse guard + subagent + recall)
  *  - Bug 5: prefetchMemoriesForFile + formatFileTouchRecallBlock + recordLocalSessionQuery + execute.after recall delivery
  *  - Enhancement 1: resolveActiveTaskFromDaemon (daemon-backed active task/session state)
- *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / enrichAndInjectSubagentPrompt
+ *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / guardSubagentPromptInjection
  *  - Enhancement 5: shared core architecture across all harness plugins
  */
 
@@ -9096,8 +9096,12 @@ export async function rulesForHook(opts: {
 }
 
 const HOOK_RULES_LATER_LINE = 'Golden Rules will be sent on the next hook.\n'
-const HOOK_SMALLEST_BLOCK = Buffer.byteLength(
-  goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`)
+const RULES_FAILED_BLOCK = goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`)
+const HOOK_SMALLEST_BLOCK = Buffer.byteLength(RULES_FAILED_BLOCK)
+/** Heads the brief of a launch whose rules read failed. That brief can still
+ *  hold the rules of a part that was read. */
+const LAUNCH_RULES_FAILED_BLOCK = goldenRulesBlock(
+  `Some or all ${GOLDEN_RULES_FAILED_LINE}\n`
 )
 
 /** How long the rules may hold up a hook, and all of a Codex session start. */
@@ -9133,7 +9137,9 @@ export async function addHookRules<T extends object>(
     return reply
   const out = reply as Record<string, any>
   const target = out.hookSpecificOutput ?? out
-  const context = asString(target.additionalContext) ?? ''
+  const shown = asString(target.additionalContext) ?? ''
+  // Out of the way of the rules this hook asks for; it stays when none come.
+  const context = shown.replace(LAUNCH_RULES_FAILED_BLOCK, '')
   const memory = replyConfirmations.find(
     (entry) => entry.memory && context.startsWith(entry.memory.text)
   )
@@ -9164,9 +9170,13 @@ export async function addHookRules<T extends object>(
   })
   if (noRoom && start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
     target.additionalContext = HOOK_RULES_LATER_LINE + context
-  // A launch's brief can say already that the rules could not be loaded.
-  if (text === '' || context.includes(text)) return reply
-  let rest = context
+  if (text === '' || (context !== shown && text === RULES_FAILED_BLOCK))
+    return reply
+  // A block without a rule line only names rules, so the brief's line stays if
+  // there is room for both.
+  const onlyNames =
+    !text.includes('\n  - ') && Buffer.byteLength(text + shown) <= limit
+  let rest = onlyNames ? shown : context
   if (memory?.memory && Buffer.byteLength(text) > room) {
     rest = context.slice(memory.memory.text.length).trimStart()
     if (out.systemMessage === memory.memory.text) delete out.systemMessage
@@ -10288,8 +10298,6 @@ export type PromptInjectionState =
  * Caches activeTaskId and activeSessionId, never a block: each launch gets the
  * one its own listing carries. The promptInjectionState tells a caller that
  * asked for the block whether it is safe to launch a subagent.
- * `preferredInjection` is the block of `preferredTaskId` itself, whichever
- * task is chosen.
  */
 export async function resolveActiveTaskFromDaemon(
   namespace: string,
@@ -10316,7 +10324,6 @@ export async function resolveActiveTaskFromDaemon(
   sessionId: string | null
   promptInjection: string | null
   promptInjectionState: PromptInjectionState
-  preferredInjection?: string | null
 }> {
   // Only an explicit false is the lean listing. A caller that omits the flag
   // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
@@ -10374,12 +10381,9 @@ export async function resolveActiveTaskFromDaemon(
     const rulesUnread = requiresBlock && body.golden_rules_read_failed === true
     const briefOf = (block: unknown): string | null => {
       const brief = asString(block) ?? null
-      return rulesUnread
-        ? goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`) + (brief ?? '')
-        : brief
+      return rulesUnread ? LAUNCH_RULES_FAILED_BLOCK + (brief ?? '') : brief
     }
     const goldenRules = briefOf(body.golden_rules_prompt)
-    let preferredInjection: string | null = null
     const projectRoot = worktree
       ? mutationWorktreeRoot(worktree)
       : effectiveProjectRoot(config)
@@ -10391,8 +10395,6 @@ export async function resolveActiveTaskFromDaemon(
       if (typeof item !== 'object' || item === null) continue
       const rec = item as Record<string, unknown>
       const recId = asString(rec.id)
-      if (recId && recId === preferredTaskId)
-        preferredInjection = briefOf(rec.subagent_prompt_injection)
       const claim = asRecord(rec.claim)
       const recSession =
         asString(rec.session_id) ?? asString(claim.session_id) ?? null
@@ -10479,8 +10481,7 @@ export async function resolveActiveTaskFromDaemon(
             ? promptInjection?.trim()
               ? 'available'
               : 'missing'
-            : 'not_requested',
-        preferredInjection
+            : 'not_requested'
       }
     }
     // No task belongs to this session. The daemon's Golden Rules are still
@@ -10491,16 +10492,14 @@ export async function resolveActiveTaskFromDaemon(
         taskId: null,
         sessionId: session,
         promptInjection: goldenRules,
-        promptInjectionState: rulesUnread ? 'rules_unread' : 'available',
-        preferredInjection
+        promptInjectionState: rulesUnread ? 'rules_unread' : 'available'
       }
     }
     return {
       taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
-      promptInjectionState: requiresBlock ? 'missing' : 'not_requested',
-      preferredInjection
+      promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
     }
   } catch {
     // fail-soft: daemon unreachable or "Unknown tool"
@@ -10515,16 +10514,14 @@ export async function resolveActiveTaskFromDaemon(
 
 /**
  * The daemon's Golden Rules block plus the governing memories of repo file
- * paths named in the prompt. Shared by the fail-soft enrichment and the
- * fail-closed launch guard so both carry the same context.
+ * paths named in the prompt, for the launch guard.
  */
 async function collectSubagentExtraContext(
   prompt: string,
   namespace: string,
-  injection: string | null
+  injection: string
 ): Promise<string> {
-  const extraLines: string[] = []
-  if (injection) extraLines.push(injection)
+  const extraLines: string[] = [injection]
   const files = extractRepoFilePaths(prompt).slice(0, 5)
   const seenInPrompt = new Set<string>()
   for (const fp of files) {
@@ -10540,41 +10537,6 @@ async function collectSubagentExtraContext(
     }
   }
   return extraLines.join('\n')
-}
-
-/**
- * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
- * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
- * target prompt. Idempotent.
- */
-export async function enrichAndInjectSubagentPrompt(
-  target: Record<string, unknown>,
-  namespace: string,
-  taskId?: string | null
-): Promise<boolean> {
-  if (
-    typeof target.prompt !== 'string' ||
-    target.prompt.includes(SUBAGENT_CONTEXT_MARKER)
-  ) {
-    return false
-  }
-  const resolved = await resolveActiveTaskFromDaemon(
-    namespace,
-    taskId ?? null,
-    true
-  )
-  const injection = resolved.preferredInjection ?? resolved.promptInjection
-  const headerOptions: SubagentHeaderOptions = {
-    agentId: resolveSubagentAgentId(target),
-    codeMode: detectCodeMode(pluginCtx, config)
-  }
-  return injectSubagentPrompt(
-    target,
-    namespace,
-    taskId || resolved.taskId,
-    await collectSubagentExtraContext(target.prompt, namespace, injection),
-    headerOptions
-  )
 }
 
 /**

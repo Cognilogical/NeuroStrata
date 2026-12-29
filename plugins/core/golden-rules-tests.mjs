@@ -62,7 +62,6 @@ import {
   buildSubagentContextHeader,
   injectSubagentPrompt,
   extractRepoFilePaths,
-  enrichAndInjectSubagentPrompt,
   resolveActiveTaskFromDaemon,
   createHarnessPlugin,
   initialize,
@@ -1341,13 +1340,23 @@ describe('Golden Rules asked from the daemon', () => {
       withDaemon(
         () => ({ http: 503 }),
         async ({ core }) => {
-          const brief = `${blockOf(LINE)}the task context`
+          const brief = `${blockOf(`Some or all ${LINE}`)}the task context`
           const reply = { additionalContext: brief }
           const event = { session_id: 's1', agent_id: 'a1' }
           await core.addHookRules('claude', 'SubagentStart', event, reply)
           assert.equal(reply.additionalContext, brief)
         }
       ))
+
+    it("a launch keeps its brief's failed-read line when the hook can only name a rule", () =>
+      withHook([rule('big', 12000)], async ({ core }) => {
+        const brief = `${blockOf(`Some or all ${LINE}`)}the task context`
+        const reply = { additionalContext: brief }
+        const event = { session_id: 's1', agent_id: 'a1' }
+        await core.addHookRules('claude', 'SubagentStart', event, reply)
+        assert.match(reply.additionalContext, /count=1 \| ids:big \|/)
+        assert.ok(reply.additionalContext.endsWith(brief))
+      }))
 
     it('a start without room sends the wildcard after the reply, a resume does not', () =>
       withHook([RULE], async ({ core, daemon, written }) => {

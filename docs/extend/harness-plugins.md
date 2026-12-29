@@ -136,7 +136,7 @@ Hooks that append text (the CLI adapters' `additionalContext`) send each Golden 
 - `rulesForHook` asks at most four times, inside one deadline. A rule that does not fit the free room is asked for without a limit, and file memory is left out (and given back) when the rule fits only without it. A rule over a known hard limit (Claude Code, Codex) stays owed, and every hook with room for one id names it and counts the rules behind it (with less room, a session start says the rules follow on the next hook, and any other hook says nothing); where no limit is known, one longer rule goes whole. A `startup`, `clear` or `compact` start that has no room or time to ask still sends the reset (`forget_request: ["*"]`) once its reply is written.
 - What was shown is settled after stdout is written (`hookReplyWritten`). A denied tool's rules, and every reply that was not shown, are given back. A hook that dies first settles nothing, and the daemon's pending record expires.
 - A subagent's hook sends its `agent_id`, so it never uses up its parent's rules. Where the host names no agent (Copilot CLI's `subagentStart`), the hook does not ask.
-- A read that fails shows "Golden Rules could not be loaded".
+- A read that fails shows "Golden Rules could not be loaded". The brief of a subagent launch whose listing says so (`golden_rules_read_failed`) starts with "Some or all Golden Rules could not be loaded"; when the starting subagent's own hook call brings the rules, that line goes and the rules take its place.
 
 An OpenCode, Hermes or OpenClaw window that was open during an upgrade still runs the old plugin: it keeps its Golden Rules from the session file for 7 days after the upgrade and needs one restart in that time. This holds for project folders whose session file already had the rules; in a new worktree such a window has none until its restart. Plugin files under `.NeuroStrata/plugins/` that a project tracks in git are rewritten on an upgrade and then show as modified.
 
@@ -171,6 +171,7 @@ Anyone changing how Golden Rules reach an agent keeps these points:
 - the options of `renderWorkingSetFrame` (`omitGoldenRules`, `rulesSent`) and its `goldenFingerprint` and `goldenBranch`: a frame never holds rules;
 - the fifth argument of `runWorkingSetTurnBoundary`, and `goldenFingerprint` in the result of every cycle;
 - the `golden` and `fallback` arguments of `persistInjectionMarks`, now `persistInjectionMarks(scope, last, delivered?)`;
+- `enrichAndInjectSubagentPrompt`, and `preferredInjection` in the result of `resolveActiveTaskFromDaemon`: a launch uses `guardSubagentPromptInjection`, which refuses it when the rules cannot be had;
 - the node kind `golden_rule` and the state fields `golden_injected_fingerprint` and `golden_injected_mac`. A `.NeuroStrata/injection.key` file is no longer read and can be deleted.
 
 For the rules themselves use `addHookRules` (hooks that append text) or `currentRulesBlock`, `rulesBlockAfter` and `upsertRulesBlock` (hosts that rebuild their prompt).

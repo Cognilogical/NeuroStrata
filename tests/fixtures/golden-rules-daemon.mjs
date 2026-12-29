@@ -13,6 +13,8 @@ export const RULES_CLOSE = '[NeuroStrata End Immortal Prefix]'
 export const RULES_FAILED_LINE =
   'Golden Rules could not be loaded; they will be sent when NeuroStrata answers.'
 export const RULES_FAILED_BLOCK = `${RULES_OPEN}\n${RULES_FAILED_LINE}\n${RULES_CLOSE}\n`
+// A launch's brief can hold some of the rules after a failed read.
+const LAUNCH_FAILED_BLOCK = `${RULES_OPEN}\nSome or all ${RULES_FAILED_LINE}\n${RULES_CLOSE}\n`
 export const RULES_STALE_LINE =
   'NeuroStrata is not answering; these rules may be out of date.'
 
@@ -701,7 +703,7 @@ export function hookRunnerRulesTests({
           for (const extra of [{}, { agent_id: 'agent-1' }])
             assert.equal(
               text(await hook('SubagentStart', extra)),
-              RULES_FAILED_BLOCK + brief
+              LAUNCH_FAILED_BLOCK + brief
             )
           state.answer = answer
           for (const field of [{}, { golden_rules_read_failed: false }]) {
@@ -709,6 +711,21 @@ export function hookRunnerRulesTests({
             assert.equal(text(await hook('SubagentStart')), brief)
           }
         }
+      }))
+
+  if (launch)
+    test(`${label}: a subagent start whose own rules arrive drops the brief's failed-read line`, () =>
+      withHooks(async ({ state, hook }) => {
+        const brief = 'the brief of this launch'
+        state.listing = {
+          tasks: [],
+          golden_rules_prompt: brief,
+          golden_rules_read_failed: true
+        }
+        const shown = text(await hook('SubagentStart', { agent_id: 'agent-1' }))
+        assert.equal(shown.split(RULE.text).length, 2, shown)
+        assert.ok(!shown.includes('could not be loaded'), shown)
+        assert.ok(shown.includes(brief), shown)
       }))
 
   if (preTool)
