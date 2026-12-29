@@ -1392,7 +1392,10 @@ async fn a_handover_by_an_admin_or_owner_signs_the_new_session() {
         let mut start = event("start", NEW_SESSION, &f.root());
         start["replaces"] = json!("ses-a");
         start["replaced_ended"] = json!(true);
-        send(&f, reporter, start, now + 1).await;
+        let started = send(&f, reporter, start, now + 1).await;
+        let entry = &started["did"][0];
+        assert_eq!(entry["task_id"], json!(id), "{reporter}: {started}");
+        assert!(entry.get("signed").is_none(), "{reporter}: {started}");
         assert_eq!(claim_of(&f.store, &id).await.holder.session_id, NEW_SESSION);
         let file = session_file(f.repo.path());
         assert!(
@@ -1484,7 +1487,15 @@ async fn a_handover_of_a_claim_with_no_recorded_principal_signs_for_anonymous_or
         let mut start = event("start", "ses-b", &f.root());
         start["replaces"] = json!("ses-a");
         start["replaced_ended"] = json!(true);
-        send(&f, reporter, start, now + 1).await;
+        let started = send(&f, reporter, start, now + 1).await;
+        let entry = &started["did"][0];
+        assert_eq!(entry["task_id"], json!(id), "{reporter}: {started}");
+        assert_eq!(entry["action"], "handed_over", "{reporter}: {started}");
+        if signed {
+            assert!(entry.get("signed").is_none(), "{reporter}: {started}");
+        } else {
+            assert_eq!(entry["signed"], json!(false), "{reporter}: {started}");
+        }
         assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
         let file = session_file(f.repo.path());
         assert_eq!(
