@@ -33574,6 +33574,132 @@ mod tests {
         assert_eq!(file["session_id"], json!("ses_wt"), "{file}");
     }
 
+    /// A registry checkout with a linked worktree on its own branch, for the
+    /// claiming-update scope tests (#1063).
+    async fn registry_checkout_with_side_worktree(
+        store: &Arc<dyn VectorStore>,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        let repo = git_checkout_with_commit();
+        crate::registry::cache_project_root(
+            store,
+            Some(&emb()),
+            "MyProj",
+            repo.path().to_str().unwrap(),
+        )
+        .await;
+        let worktree = repo.path().join("side-worktree");
+        let added = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["worktree", "add", "-b", "side", worktree.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(added.success());
+        (repo, worktree)
+    }
+
+    /// A claiming update that names `worktree` records that worktree and its
+    /// branch, as task_claim does, even when the proxy's `cwd` names the
+    /// registry checkout (#1063).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_claiming_update_records_the_worktree_it_names() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let (repo, worktree) = registry_checkout_with_side_worktree(&store).await;
+        let id = create_task(&store, "MyProj", "update claim elsewhere", 2).await;
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_upd", "worktree": worktree.to_string_lossy(),
+                "cwd": repo.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+
+        let expected = gate::GateScope::capture(&worktree);
+        assert_eq!(expected.branch.as_deref(), Some("side"));
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(payload.metadata["task"]["branch"], json!(expected.branch));
+        assert_eq!(
+            payload.metadata["task"]["worktree"],
+            json!(expected.worktree)
+        );
+        assert_eq!(stored_session(&worktree)["task_id"], json!(id));
+    }
+
+    /// An explicit `branch` on a claiming update overrides the folder's branch.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_claiming_update_records_the_branch_it_names() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let (_repo, worktree) = registry_checkout_with_side_worktree(&store).await;
+        let id = create_task(&store, "MyProj", "update claim branch", 2).await;
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_br", "worktree": worktree.to_string_lossy(),
+                "branch": "feature/named"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(payload.metadata["task"]["branch"], json!("feature/named"));
+    }
+
+    /// An update that does not claim ignores `worktree` and `branch`: the
+    /// claim's recorded scope stays.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_note_update_keeps_the_recorded_scope() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let (repo, worktree) = registry_checkout_with_side_worktree(&store).await;
+        let id = create_task(&store, "MyProj", "note keeps scope", 2).await;
+        let claimed = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_note", "worktree": repo.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        let (_, before) = store.get("MyProj", &id).await.unwrap().unwrap();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "note": "still here",
+                "session_id": "ses_note", "worktree": worktree.to_string_lossy(),
+                "branch": "feature/ignored"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(
+            after.metadata["task"]["worktree"],
+            before.metadata["task"]["worktree"]
+        );
+        assert_eq!(
+            after.metadata["task"]["branch"],
+            before.metadata["task"]["branch"]
+        );
+        assert_ne!(after.metadata["task"]["branch"], json!("feature/ignored"));
+    }
+
     /// A refresh from a different git checkout than the namespace's registry
     /// root must be refused before it creates any state there, while a linked
     /// worktree of the same repository is still allowed.
