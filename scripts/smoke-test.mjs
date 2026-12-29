@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Smoke test of a built neurostrata-mcp: starts it the way an agent does and
-// runs real Claude Code, Codex and OpenCode sessions against a scripted model.
+// runs real Claude Code, Codex, OpenCode and Copilot CLI sessions against a
+// scripted model.
 // Runs only in a throwaway container or on a GitHub-hosted runner.
 // How to run it and what it checks: docs/features-api/ops/smoke-test.md
 import { spawn } from 'node:child_process'
@@ -18,10 +19,11 @@ import { RunManifest, markerKind, scenarioKey } from './smoke-manifest.mjs'
 
 const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PATH
            [--model-cache DIR] [--skip NAME[,NAME]] [--keep] [--logs DIR]
-  --skip takes claude, codex, opencode, handoff, upgrade`
+           [--ask-codex-trust]
+  --skip takes claude, codex, opencode, copilot, handoff, upgrade`
 const DAEMON_PORT = 34343 // fixed in src/daemon.rs
 const LOCK_PORT = 34344
-const SKIPS = ['claude', 'codex', 'opencode', 'handoff', 'upgrade']
+const SKIPS = ['claude', 'codex', 'opencode', 'copilot', 'handoff', 'upgrade']
 // Checks that claim a task, compact or read handoff notes.
 const HANDOFF_CHECKS = [
   'claim',
@@ -35,11 +37,16 @@ const HANDOFF_CHECKS = [
   'worktree-end',
   'subagent',
   'parent-claim',
+  'subagent-rule',
   'beside',
   'resume',
   'auto-compact',
   'edit-allowed',
   'upgraded-session',
+  'upgrade-open',
+  'upgrade-new',
+  'upgrade-lines',
+  'upgrade-restart',
   // The sessions behind those checks claim too, so they are left out whole.
   'clear-session',
   'worktree-session',
@@ -115,7 +122,8 @@ function readArguments() {
         'model-cache': { type: 'string' },
         skip: { type: 'string' },
         keep: { type: 'boolean', default: false },
-        logs: { type: 'string' }
+        logs: { type: 'string' },
+        'ask-codex-trust': { type: 'boolean', default: false }
       }
     }).values
   } catch (e) {
@@ -123,6 +131,9 @@ function readArguments() {
   }
   if (!v.binary || !v['old-binary'])
     refuse(`--binary and --old-binary are both required\n${USAGE}`)
+  const askTrust = v['ask-codex-trust']
+  if (askTrust && !(process.stdin.isTTY && process.stdout.isTTY))
+    refuse('--ask-codex-trust needs a person at a terminal (podman run -it)')
   const skip = new Set(
     v.skip === undefined ? [] : v.skip.split(',').map((s) => s.trim())
   )
@@ -163,7 +174,7 @@ function readArguments() {
     } catch {
       refuse(`--logs: cannot write to ${logsTo}`)
     }
-  return { binary, old, cache, skip, keep: v.keep, logsTo }
+  return { binary, old, cache, skip, keep: v.keep, logsTo, askTrust }
 }
 
 const options = readArguments()
@@ -326,15 +337,15 @@ function report(name, result, seconds, why) {
 /** Runs one check and prints its line. `needs` names checks that must have
  *  passed; without them the check counts as failed, never as passed. */
 async function check(name, needs, limit, fn, { ownClock = false } = {}) {
-  const [agent, part] = name.split(' ')
+  const [agent, part = ''] = name.split(' ')
   if (
     options.skip.has(agent) ||
     // `opencode-code` runs the same program as `opencode`.
     options.skip.has(agent.split('-')[0]) ||
     (options.skip.has('handoff') &&
       (HANDOFF_CHECKS.includes(part) || name === 'codex file-memory')) ||
-    // The upgraded session needs the upgrade.
-    (options.skip.has('upgrade') && part === 'upgraded-session')
+    // These sessions need the older release.
+    (options.skip.has('upgrade') && /^upgrade/.test(part))
   )
     return report(name, 'SKIP')
   const missing = needs.find((n) => results.get(n) !== 'PASS')
@@ -765,6 +776,9 @@ async function readTask(mcp, home, p) {
 // installer, so a broken installer fails the checks. `drive` runs one session;
 // with `whole` it is compacted halfway, inside the running program.
 
+/** The program the agents' MCP server entry names. */
+let agentBin = NEW
+
 const bins = (name) => path.join(root, 'agents', name, 'node_modules/.bin')
 
 const claude = {
@@ -797,7 +811,7 @@ const claude = {
   // ends its turn and gets a new one when the subagent's notice arrives.
   waitChild: { say: 'Waiting for the subagent.' },
   setup(p) {
-    const server = { type: 'stdio', command: NEW, args: [] }
+    const server = { type: 'stdio', command: agentBin, args: [] }
     fs.writeFileSync(
       path.join(HOME, '.claude.json'),
       JSON.stringify({
@@ -953,10 +967,18 @@ const codex = {
   setup(p, url) {
     const s = JSON.stringify // A JSON string is a valid TOML string here.
     fs.mkdirSync(path.join(HOME, '.codex'), { recursive: true })
+    const file = path.join(HOME, '.codex/config.toml')
+    // Codex keeps what a person trusted here, as [hooks.state...] tables.
+    const trusted = fs.existsSync(file)
+      ? (fs
+          .readFileSync(file, 'utf8')
+          .match(/^\[hooks\.state[^]*?(?=^\[(?!hooks\.state)|$(?![^]))/gm) ??
+        [])
+      : []
     // gpt-5.5: this Codex knows it, and it still gets tools one by one
     // instead of through code mode.
     fs.writeFileSync(
-      path.join(HOME, '.codex/config.toml'),
+      file,
       `model = "gpt-5.5"
 model_provider = "smoke"
 model_auto_compact_token_limit = 50000
@@ -970,17 +992,44 @@ env_key = "SMOKE_KEY"
 [features]
 multi_agent_v2 = true
 [mcp_servers.neurostrata]
-command = ${s(NEW)}
+command = ${s(agentBin)}
 [projects.${s(p.dir)}]
 trust_level = "trusted"
-`
+${trusted.join('\n')}`
     )
+  },
+  asked: new Set(),
+  /** Opens Codex on this terminal once per project, so that a person reviews
+   *  and trusts NeuroStrata's hooks in Codex's own prompt. */
+  async askTrust(p) {
+    if (!options.askTrust || this.asked.has(p.dir)) return false
+    this.asked.add(p.dir)
+    console.log(
+      `\nCodex opens now in ${p.dir}.\nTrust its hooks, keep the existing model if it asks, then type /quit.`
+    )
+    const c = spawn(path.join(bins('codex'), 'codex'), [], {
+      cwd: p.dir,
+      env: {
+        PATH: process.env.PATH,
+        HOME,
+        LANG: 'C.UTF-8',
+        TERM: process.env.TERM ?? 'xterm-256color',
+        SMOKE_KEY: 'smoke'
+      },
+      stdio: 'inherit'
+    })
+    await new Promise((ok, bad) => c.once('close', ok).once('error', bad))
+    return true
   },
   async drive(p, model, session) {
     model.note('prompt', 'requested')
     const c = child(
       path.join(bins('codex'), 'codex'),
-      ['exec', '--json', '--dangerously-bypass-hook-trust', 'Please start.'],
+      [
+        ...['exec', '--json'],
+        ...(options.askTrust ? [] : ['--dangerously-bypass-hook-trust']),
+        'Please start.'
+      ],
       { home: HOME, cwd: p.dir, log: 'codex.log', env: { SMOKE_KEY: 'smoke' } }
     )
     session.process = c
@@ -1001,6 +1050,9 @@ const opencode = {
   name: 'opencode',
   title: 'OpenCode',
   pkg: '@opencode/cli@2.6.6',
+  // It rebuilds its prompt for every model call, so each request holds the
+  // current rules once and never an older text.
+  wholeList: true,
   compactReason: 'manual',
   endReason: 'deleted',
   look: (p, file) => ({ tool: 'read', args: { path: path.join(p.dir, file) } }),
@@ -1047,7 +1099,7 @@ const opencode = {
           servers: {
             neurostrata: {
               type: 'local',
-              command: [NEW],
+              command: [agentBin],
               codemode: this.codemode ?? false
             }
           }
@@ -1165,6 +1217,80 @@ const opencodeCode = {
   })
 }
 
+const copilot = {
+  name: 'copilot',
+  title: 'Copilot CLI',
+  pkg: '@github/copilot@1.0.129',
+  harness: 'github-cli',
+  // NeuroStrata has no hook that tells it Copilot's own session, so the
+  // checks on claims and handoff notes do not apply.
+  noHandoff: true,
+  look: (p, file) => ({
+    tool: 'view',
+    args: { path: path.join(p.dir, file) }
+  }),
+  touch(p) {
+    return this.look(p, p.linked)
+  },
+  memory: (tool, args) => ({ tool: `neurostrata-neurostrata_${tool}`, args }),
+  spawn: (p) => ({
+    spawns: true,
+    tool: 'task',
+    args: {
+      agent_type: 'explore',
+      name: 'look',
+      description: 'Look',
+      prompt: `Please look at ${p.plain}.`,
+      mode: 'sync'
+    }
+  }),
+  setup() {
+    const folder = path.join(HOME, '.copilot')
+    fs.mkdirSync(folder, { recursive: true })
+    fs.writeFileSync(
+      path.join(folder, 'mcp-config.json'),
+      JSON.stringify({
+        mcpServers: {
+          neurostrata: {
+            type: 'local',
+            command: agentBin,
+            args: [],
+            tools: ['*']
+          }
+        }
+      })
+    )
+  },
+  async drive(p, model, session) {
+    model.note('prompt', 'requested')
+    const c = child(
+      path.join(bins('copilot'), 'copilot'),
+      [
+        ...['-p', 'Please start.'],
+        // Its own option for a run without a person: this folder is ours.
+        '--trust-folder',
+        ...['--allow-all-tools', '--no-auto-update', '--log-level', 'info'],
+        ...['--log-dir', path.join(logs, 'copilot-logs')]
+      ],
+      {
+        home: HOME,
+        cwd: p.dir,
+        log: 'copilot.log',
+        // Offline: no sign-in and no GitHub service, only this model.
+        env: {
+          COPILOT_OFFLINE: 'true',
+          COPILOT_PROVIDER_BASE_URL: `${model.url}/v1`,
+          COPILOT_MODEL: 'smoke-model'
+        }
+      }
+    )
+    session.process = c
+    c.stdin.end()
+    const code = await within(c.done, 2 * MINUTE, 'it did not finish its turn')
+    need(code === 0, `it exited ${code}: ${lastLines(c.tail)}`)
+  }
+}
+
 /** Installs the programs one after another, to keep memory use low. */
 async function install(agents) {
   for (const a of agents) {
@@ -1227,6 +1353,8 @@ async function runSession(
   let ranOk = true
   try {
     a.setup(p, model.url)
+    // Codex may also have offered a newer model and saved it: written again.
+    if (await a.askTrust?.(p)) a.setup(p, model.url)
     await within(a.drive(p, model, session, whole), 5 * MINUTE, 'it hung')
   } catch (e) {
     session.trouble = `${a.title}: ${e.message}`
@@ -1274,7 +1402,7 @@ async function firstSession(a) {
   need(!trouble, trouble)
   need(!movedOn, 'the run moved on')
   const p = (a.project = await makeProject(client, a.name, {
-    harness: (a.sameInstallAs ?? a).name,
+    harness: a.harness ?? (a.sameInstallAs ?? a).name,
     factLater: a.edits
   }))
   p.first = marker('look')
@@ -1298,7 +1426,7 @@ async function firstSession(a) {
   }
   // With --skip handoff, the session only reads and touches the file: no
   // claim, no compaction, no end to wait for.
-  if (options.skip.has('handoff')) {
+  if (options.skip.has('handoff') || a.noHandoff) {
     // Codex touches the file by editing, which needs a claim: it only reads,
     // and its fact is saved here so `kept` still covers its project.
     if (a.edits) p.factId = await saveFact(client, p)
@@ -1604,6 +1732,23 @@ const late = (s, word, what) => {
     : `${what} came only with request ${at}, not before the first decision`
 }
 
+/** Why `word` did not first come with work request `at`. */
+const lateBy = (s, word, at) => {
+  const first = firstAt(s, word)
+  return first < 0
+    ? 'the corrected rule reached no request'
+    : `the corrected rule came first with request ${first}, not ${at}`
+}
+
+/** Fails when a hook or plugin still puts `word` in any request from work
+ *  request `from` on. */
+function noOldText(s, from, word) {
+  const at = s.model.work.findIndex(
+    (_, i) => i >= from && s.model.added(i, word) > 0
+  )
+  judge(s, at < 0, `request ${at} still held the old rule`)
+}
+
 /** "handoff (<reason>, <time>)": only the note carries it. */
 const noteHead = (note) => note.text.slice(0, note.text.indexOf('): ') + 1)
 
@@ -1653,9 +1798,15 @@ async function liveSession(a) {
   const p = a.project
   need(p?.ruleId, 'its project was not set up')
   need(!movedOn, 'the run moved on')
+  // A second rule that stays as it is, to see each rule sent, not only the
+  // corrected one.
+  const steady = marker('rule')
+  await saveMemory(client, p, 'rule', `The word at the door is ${steady}.`, {
+    metadata: { pinned: true }
+  })
   await client.close()
   await daemon.shutdown()
-  const s = { at: {} }
+  const s = { at: {}, steady }
   const list = () => a.memory('task_list', { namespace: p.ns })
   let live
   const turns = [
@@ -1685,6 +1836,9 @@ async function liveSession(a) {
       live?.note('daemon-restart', 'observed')
       return list()
     },
+    // Two more calls after it, so a rule sent on every hook shows.
+    () => a.look(p, p.plain),
+    () => a.look(p, p.plain),
     { say: 'Done.' }
   ]
   try {
@@ -1735,16 +1889,141 @@ const liveChecks = {
   'mid-rule'(s, a, p) {
     const at = s.at.ruleChanged
     judge(s, at !== undefined, 'the session did not reach the correction')
-    judge(
-      s,
-      s.model.work.some((_, i) => i > at && s.model.added(i, p.liveRule) > 0),
-      'no request after the correction carried the corrected rule'
-    )
+    // The next request is the first one a hook or plugin can add to.
+    judge(s, s.model.work[at + 1], 'no request followed the correction')
+    judge(s, firstAt(s, p.liveRule) === at + 1, lateBy(s, p.liveRule, at + 1))
+    if (a.wholeList) noOldText(s, at + 1, p.rule)
+  },
+  'restart-once'(s, a, p) {
+    const at = s.at.restart
+    judge(s, at !== undefined, 'the session did not reach the restart')
+    judge(s, s.model.work[at + 3], 'the session ended too soon after it')
+    for (const word of [p.liveRule, s.steady]) {
+      // Whole requests are counted: Copilot CLI puts a hook's text into the
+      // tool's reply, and no reply in this session names a rule itself.
+      const n = [0, 1, 2, 3].map(
+        (i) => JSON.stringify(s.model.work[at + i].body).split(word).length - 1
+      )
+      // The hooks' texts stay in the conversation, so one more copy stands
+      // there once a hook ran. The call right after the restart may run none:
+      // Claude Code's hooks leave out neurostrata_task_list.
+      const ok = a.wholeList
+        ? n.every((k) => k === 1)
+        : n[0] === 1 && (n[1] === 1 || n[1] === 2) && n[2] === 2 && n[3] === 2
+      judge(
+        s,
+        ok,
+        `the rule with ${word} stood ${n.join(', ')} times in the requests from the restart on, not ${a.wholeList ? '1 each' : '1, then 2 from the first file read on'}`
+      )
+    }
   },
   'across-restart'(s, a, p) {
     answered(s, s.at.restart, 'its call after the daemon restarted', p, LISTED)
   },
   'live-session': clean
+}
+
+/** Copilot CLI only: it also reads a project's .claude settings, so a
+ *  project set up for both agents runs NeuroStrata's hooks of both. */
+async function besideClaudeSession(a) {
+  const p = await caseProject(a, 'both')
+  // The folder tells NeuroStrata that Claude Code is used here too.
+  fs.mkdirSync(path.join(p.dir, '.claude'), { recursive: true })
+  await client.call('neurostrata_get_snapshot', {
+    namespace: p.ns,
+    project_root: p.dir
+  })
+  need(
+    fs.existsSync(path.join(p.dir, '.claude/settings.local.json')),
+    'no Claude Code hooks were installed'
+  )
+  const turns = [
+    () => a.look(p, p.plain),
+    () => a.look(p, p.linked),
+    { say: 'Done.' }
+  ]
+  return Object.assign(await runSession(a, p, turns, false, '-both'), {
+    project: p
+  })
+}
+
+const bothChecks = {
+  'beside-claude'(s, a, p) {
+    judge(s, s.model.work[2], 'the session ended too soon')
+    s.model.work.forEach((_, i) => {
+      const n = s.model.added(i, p.rule)
+      judge(s, n === 1, `request ${i} held the rule ${n} times`)
+    })
+  },
+  'both-session': clean
+}
+
+/** The line a plugin that shows the whole list puts above rules it holds
+ *  from before the daemon went away (plugins/core/index.ts). */
+const STALE_LINE =
+  'NeuroStrata is not answering; these rules may be out of date.'
+
+/** The daemon stops during a session, stays away for two model calls and
+ *  comes back. */
+async function outageSession(a) {
+  const p = await caseProject(a, 'down')
+  const s = { at: {}, project: p }
+  const turns = [
+    () => a.look(p, p.plain),
+    async (index) => {
+      s.at.down = index
+      await client.close()
+      await daemon.shutdown()
+      return a.look(p, p.plain)
+    },
+    async () => {
+      s.stayedDown = daemonsOf(NEW).length === 0
+      return a.look(p, p.plain)
+    },
+    async (index) => {
+      s.at.back = index
+      s.stayedDown &&= daemonsOf(NEW).length === 0
+      client = await Mcp.open(HOME, NEW, MINUTE)
+      await client.call('neurostrata_list_namespaces', {}, ownProject.ns)
+      await daemon.adopt(HOME, NEW)
+      return a.look(p, p.plain)
+    },
+    { say: 'Done.' }
+  ]
+  try {
+    return Object.assign(await runSession(a, p, turns, false, '-down'), s)
+  } finally {
+    if (!daemon.expected) {
+      client = await Mcp.open(HOME, NEW, MINUTE)
+      await client.call('neurostrata_list_namespaces', {}, ownProject.ns)
+      await daemon.adopt(HOME, NEW)
+    }
+  }
+}
+
+const outageChecks = {
+  'daemon-down'(s, a, p) {
+    const { down, back } = s.at
+    judge(s, back !== undefined, 'the session did not go on')
+    judge(s, s.stayedDown, 'something started a daemon during the outage')
+    judge(s, s.model.work[back + 1], 'no request followed the outage')
+    for (let i = 0; i <= back + 1; i++) {
+      const rules = s.model.added(i, p.rule)
+      judge(
+        s,
+        a.wholeList ? rules === 1 : rules > 0,
+        `request ${i} held the rule ${rules} times`
+      )
+      const lines = s.model.added(i, STALE_LINE)
+      const want = a.wholeList && i > down && i <= back ? 1 : 0
+      judge(
+        s,
+        lines === want,
+        `request ${i} held the not-answering line ${lines} times, not ${want}`
+      )
+    }
+  },
+  'down-session': clean
 }
 
 /** Claude Code only: claim the task, /clear, go on. The new session takes
@@ -1811,7 +2090,7 @@ async function caseProject(a, what) {
   need(a.project, 'its project was not set up')
   need(!movedOn, 'the run moved on')
   const p = await makeProject(client, `${a.name}-${what}`, {
-    harness: (a.sameInstallAs ?? a).name
+    harness: a.harness ?? (a.sameInstallAs ?? a).name
   })
   a.caseProjects = [...(a.caseProjects ?? []), p]
   return p
@@ -1978,12 +2257,25 @@ async function subagentSession(a) {
   // order is read from each request, not assumed.
   const next = async (index) => {
     if (fromChild(index)) {
-      s.at.child ??= index
-      return { say: 'Looked.' }
+      if (s.at.child !== undefined) {
+        s.at.childAgain ??= index
+        return { say: 'Looked.' }
+      }
+      s.at.child = index
+      // The rule changes while the subagent runs: its next request is the
+      // first one that can carry the new text.
+      s.childRule = marker('liverule')
+      s.oldRule = p.rule
+      await correctRule(p, s.childRule, 'corrected while a subagent runs')
+      return a.look(p, p.plain)
     }
-    // A parent that goes on before its subagent asked waits once; its
+    if (s.at.parentAfter !== undefined) {
+      s.at.parentLast ??= index
+      return { say: 'Done.' }
+    }
+    // A parent that goes on before its subagent is done waits once; its
     // request after the wait is one turn more.
-    if (a.waitChild && !s.waited && s.at.child === undefined) {
+    if (a.waitChild && !s.waited && s.at.childAgain === undefined) {
       s.waited = true
       s.model.turns.unshift(next)
       return a.waitChild
@@ -1997,7 +2289,9 @@ async function subagentSession(a) {
       s.afterChild = await readTask(client, HOME, p)
     }
     s.parentWentOn = s.at.child !== undefined
-    return { say: 'Done.' }
+    // One more call, so a hook of the parent runs after the correction.
+    s.at.parentAfter = index
+    return a.look(p, p.plain)
   }
   const turns = [
     (index) => {
@@ -2008,6 +2302,8 @@ async function subagentSession(a) {
       s.claimed = await readTask(client, HOME, p)
       return a.spawn(p)
     },
+    next,
+    next,
     next,
     next
   ]
@@ -2151,6 +2447,30 @@ const sharedChecks = {
       "the subagent's first request names another task"
     )
   },
+  // The parent is judged too: a subagent's hooks must not use up the rules
+  // its parent is owed.
+  'subagent-rule'(s, a) {
+    const { child, childAgain, parentLast } = s.at
+    judge(s, child !== undefined, 'no subagent asked the model')
+    judge(
+      s,
+      s.model.added(child, s.oldRule) > 0,
+      'the subagent started without the pinned rule'
+    )
+    judge(s, childAgain !== undefined, 'the subagent did not go on')
+    judge(
+      s,
+      s.model.added(childAgain, s.childRule) > 0,
+      "the subagent's next request did not carry the corrected rule"
+    )
+    judge(s, parentLast !== undefined, 'the parent did not go on')
+    judge(
+      s,
+      s.model.added(parentLast, s.childRule) > 0,
+      'the corrected rule did not reach the parent'
+    )
+    if (a.wholeList) noOldText(s, parentLast, s.oldRule)
+  },
   'parent-claim'(s, a, p) {
     answered(s, s.at.claim, 'the claim', p, CLAIMED)
     judge(s, s.claimed?.live, 'the parent did not hold the claim')
@@ -2249,11 +2569,13 @@ async function agentChecks(a, session, checks) {
       const s = await session()
       const checks = { ...firstChecks, ...nextChecks, ...liveChecks }
       // A case with a project of its own is judged against that project.
-      await (checks[name] ?? clearChecks[name] ?? sharedChecks[name])(
-        s,
-        a,
-        s.project ?? a.project
-      )
+      await (
+        checks[name] ??
+        clearChecks[name] ??
+        outageChecks[name] ??
+        bothChecks[name] ??
+        sharedChecks[name]
+      )(s, a, s.project ?? a.project)
     })
 }
 
@@ -2519,6 +2841,184 @@ async function upgradeSession() {
   }
 }
 
+/** The program and the rules a project's plugin files and session file hold. */
+function installedState(p, harness) {
+  const read = (file) => {
+    try {
+      return fs.readFileSync(path.join(p.dir, '.NeuroStrata', file), 'utf8')
+    } catch {
+      return ''
+    }
+  }
+  return {
+    bundle: read(`plugins/${harness}/dist/index.js`),
+    file: read('active_session.json')
+  }
+}
+
+/** The program is replaced by a newer one while an agent session is open, as
+ *  an installer does it: same path, new file, daemon restarted. A second
+ *  session then starts beside the older release's plugin files, and for an
+ *  agent that may keep its plugin loaded a third one after the refresh. */
+async function upgradeWhileOpen(a) {
+  const trouble = await a.installed.promise
+  need(!trouble, trouble)
+  const home = makeHome(`upgrade-open-${a.name}`)
+  const bin = program(`installed-${a.name}`, options.old)
+  const saved = { HOME, client, agentBin, diagnose }
+  HOME = home
+  agentBin = bin
+  diagnose = { home, bin }
+  client = await Mcp.open(home, bin)
+  const late = { late: true }
+  try {
+    await daemon.adopt(home, bin)
+    const [open, fresh] = [
+      await makeProject(client, `${a.name}-open`, { harness: a.name }),
+      await makeProject(client, `${a.name}-fresh`, { harness: a.name })
+    ]
+    // An agent's session start: the older release writes the rules to the
+    // session file only when one asks for the snapshot.
+    for (const p of [open, fresh])
+      await client.call('neurostrata_get_snapshot', {
+        namespace: p.ns,
+        project_root: p.dir
+      })
+    /** Claim, correct the rule, look twice: the claim is the first write. */
+    const claimAndCorrect = (p, s) => [
+      claimTurn(a, p),
+      async (index) => {
+        s.at.claimed = index
+        s.claimed = await readTask(client, home, p)
+        s.afterClaim = installedState(p, a.name)
+        s.newRule = marker('liverule')
+        await correctRule(p, s.newRule, 'corrected after an upgrade')
+        return a.look(p, p.plain)
+      },
+      async () => {
+        s.afterWrite = installedState(p, a.name)
+        return a.look(p, p.plain)
+      },
+      { say: 'Done.' }
+    ]
+    const session = async (p, label, turns, s) =>
+      Object.assign(await runSession(a, p, turns, false, label, late), s, {
+        project: p
+      })
+    const one = { at: {}, rule: open.rule }
+    const opened = await session(
+      open,
+      '-upgrade-open',
+      [
+        () => a.look(open, open.plain),
+        async (index) => {
+          one.at.upgraded = index
+          one.before = installedState(open, a.name)
+          await client.close()
+          await daemon.shutdown()
+          const next = `${bin}.new`
+          fs.copyFileSync(options.binary.source, next)
+          fs.chmodSync(next, 0o755)
+          fs.renameSync(next, bin)
+          migratePoolSetting(home)
+          client = await Mcp.open(home, bin, MINUTE)
+          await daemon.adopt(home, bin)
+          return a.look(open, open.plain)
+        },
+        ...claimAndCorrect(open, one)
+      ],
+      one
+    )
+    need(one.at.upgraded !== undefined, opened.trouble ?? 'no upgrade was made')
+    const two = { at: {}, rule: fresh.rule }
+    two.before = installedState(fresh, a.name)
+    const started = await session(
+      fresh,
+      '-upgrade-new',
+      [() => a.look(fresh, fresh.plain), ...claimAndCorrect(fresh, two)],
+      two
+    )
+    let restarted
+    if (a.wholeList)
+      restarted = await session(
+        open,
+        '-upgrade-restart',
+        [() => a.look(open, open.plain), { say: 'Done.' }],
+        { at: {}, rule: one.newRule, oldRule: one.rule }
+      )
+    // v1.19.1 shows Claude Code no Golden Rules at all: nothing to keep then.
+    opened.shown = started.shown = opened.model.added(0, open.rule) > 0
+    return { opened, started, restarted }
+  } finally {
+    await client.close().catch(() => {})
+    await daemon.shutdown().catch(() => {})
+    ;({ HOME, client, agentBin, diagnose } = saved)
+  }
+}
+
+/** The claim replaced the older release's plugin files, and no request was
+ *  without a rule: from the first one on when the older release showed this
+ *  agent its rules, else from the first hook of the new plugin on. For
+ *  OpenCode that is its restart, which has its own check. */
+function neverWithoutRules(s, a) {
+  judge(s, s.model.work.length > 0, 'the model was never asked')
+  judge(s, s.claimed?.live, 'the task was not claimed')
+  judge(s, s.before.bundle, 'the older release installed no plugin')
+  judge(
+    s,
+    s.before.file.includes(s.rule),
+    'the older release wrote no rule to the session file'
+  )
+  judge(
+    s,
+    s.afterClaim.bundle !== s.before.bundle,
+    "the claim left the older release's plugin in place"
+  )
+  const from = s.shown ? 0 : a.wholeList ? Infinity : s.at.claimed + 1
+  for (let i = from; i < s.model.work.length; i++)
+    judge(
+      s,
+      s.model.added(i, s.rule) + s.model.added(i, s.newRule) > 0,
+      `request ${i} held no rule`
+    )
+  // A hook loads the new plugin at once. A running OpenCode need not: 2.6.6
+  // did, but only its restart is held to the corrected rule.
+  if (!a.wholeList)
+    judge(
+      s,
+      firstAt(s, s.newRule) === s.at.claimed + 1,
+      lateBy(s, s.newRule, s.at.claimed + 1)
+    )
+  clean(s)
+}
+
+const upgradeChecks = {
+  'upgrade-open': ({ opened }, a) => neverWithoutRules(opened, a),
+  'upgrade-new': ({ started }, a) => neverWithoutRules(started, a),
+  // Only a hook harness: an OpenCode window may still read these lines.
+  'upgrade-lines'({ opened, started }) {
+    for (const s of [opened, started]) {
+      judge(s, s.before.file.includes(s.rule), 'it held no rule to begin with')
+      judge(s, s.afterWrite?.file, 'the session file is gone')
+      judge(
+        s,
+        !s.afterWrite.file.includes(s.rule) &&
+          !s.afterWrite.file.includes(s.newRule),
+        'the session file still holds a rule after a write'
+      )
+    }
+  },
+  'upgrade-restart'({ restarted: s }) {
+    judge(s, s.model.work.length > 0, 'the model was never asked')
+    s.model.work.forEach((_, i) => {
+      const n = s.model.added(i, s.rule)
+      judge(s, n === 1, `request ${i} held the current rule ${n} times`)
+    })
+    noOldText(s, 0, s.oldRule)
+    clean(s)
+  }
+}
+
 async function upgrade() {
   need(oldVersion.ok, `the older release's --version: ${oldVersion.text}`)
   // Without both versions the release order is not known.
@@ -2564,7 +3064,7 @@ async function upgrade() {
   await mcp.close()
 }
 
-const agents = [claude, codex, opencode, opencodeCode].filter(
+const agents = [claude, codex, opencode, opencodeCode, copilot].filter(
   (a) => !options.skip.has(a.name) && !options.skip.has(a.sameInstallAs?.name)
 )
 for (const a of agents)
@@ -2696,16 +3196,21 @@ if (agents.length)
 // runSession label per harness and mode.
 const HANDOFF_SCENARIOS = ['clear', 'worktree', 'child', 'gate', 'two', 'auto']
 const planned = [
-  ['first', [claude, codex, opencode, opencodeCode]],
-  ['next', [claude, codex, opencode, opencodeCode]],
-  ['live', [claude, codex, opencode, opencodeCode]],
+  ['first', [claude, codex, opencode, opencodeCode, copilot]],
+  ['next', [claude, codex, opencode, opencodeCode, copilot]],
+  ['live', [claude, codex, opencode, opencodeCode, copilot]],
+  ['down', [claude, codex, opencode, opencodeCode, copilot]],
   ['clear', [claude]],
   ['worktree', [claude, opencode]],
-  ['child', [claude, codex, opencode]],
+  ['child', [claude, codex, opencode, copilot]],
+  ['both', [copilot]],
   ['gate', [codex, opencode]],
   ['two', [opencode]],
   ['auto', [opencode]],
-  ['upgraded', [claude]]
+  ['upgraded', [claude]],
+  ['upgrade-open', [claude, opencode]],
+  ['upgrade-new', [claude, opencode]],
+  ['upgrade-restart', [opencode]]
 ].flatMap(([scenario, list]) =>
   list
     .filter(
@@ -2715,7 +3220,7 @@ const planned = [
           options.skip.has('handoff') &&
           (HANDOFF_SCENARIOS.includes(scenario) || scenario === 'upgraded')
         ) &&
-        !(options.skip.has('upgrade') && scenario === 'upgraded')
+        !(options.skip.has('upgrade') && scenario.startsWith('upgrade'))
     )
     .map((a) => {
       const harness = (a.sameInstallAs ?? a).name
@@ -2768,8 +3273,21 @@ for (const a of [claude, codex, opencode, opencodeCode]) {
     ['session', ['start']]
   ])
 }
+copilot.first = once(() => firstSession(copilot))
+await agentChecks(copilot, copilot.first, [
+  ['rules', ['start']],
+  ['session', ['start']]
+])
 await check('restart', ['start'], 7 * MINUTE, restart)
 await check('kept', ['restart'], MINUTE, kept)
+await agentChecks(
+  copilot,
+  once(() => nextSession(copilot)),
+  [
+    ['corrected-rule', ['kept']],
+    ['next-session', ['kept']]
+  ]
+)
 for (const a of [claude, codex, opencode, opencodeCode])
   await agentChecks(
     a,
@@ -2780,17 +3298,35 @@ for (const a of [claude, codex, opencode, opencodeCode])
       ['next-session', ['kept']]
     ]
   )
-for (const a of [claude, codex, opencode, opencodeCode])
+for (const a of [claude, codex, opencode, opencodeCode, copilot])
   await agentChecks(
     a,
     once(() => liveSession(a)),
     [
       ['cold-start', ['kept']],
       ['mid-rule', ['kept']],
+      ['restart-once', ['kept']],
       ['across-restart', ['kept']],
       ['live-session', ['kept']]
     ]
   )
+for (const a of [claude, codex, opencode, opencodeCode, copilot])
+  await agentChecks(
+    a,
+    once(() => outageSession(a)),
+    [
+      ['daemon-down', ['kept']],
+      ['down-session', ['kept']]
+    ]
+  )
+await agentChecks(
+  copilot,
+  once(() => besideClaudeSession(copilot)),
+  [
+    ['beside-claude', ['kept']],
+    ['both-session', ['kept']]
+  ]
+)
 if (agents.includes(claude))
   await agentChecks(
     claude,
@@ -2811,13 +3347,14 @@ for (const a of [claude, opencode])
       ['worktree-session', ['kept']]
     ]
   )
-for (const a of [claude, codex, opencode])
+for (const a of [claude, codex, opencode, copilot])
   await agentChecks(
     a,
     once(() => subagentSession(a)),
     [
-      ['subagent', ['kept']],
-      ['parent-claim', ['kept']],
+      ...(a.noHandoff ? [] : [['subagent', ['kept']]]),
+      ['subagent-rule', ['kept']],
+      ...(a.noHandoff ? [] : [['parent-claim', ['kept']]]),
       ['subagent-session', ['kept']]
     ]
   )
@@ -2872,6 +3409,21 @@ if (agents.includes(claude))
     { ownClock: true }
   )
 if (daemon.expected) await daemon.shutdown().catch(() => {})
+for (const a of [claude, opencode]) {
+  const sessions = once(() => upgradeWhileOpen(a))
+  for (const name of [
+    'upgrade-open',
+    'upgrade-new',
+    a.wholeList ? 'upgrade-restart' : 'upgrade-lines'
+  ])
+    await check(
+      `${a.name} ${name}`,
+      ['upgrade'],
+      8 * MINUTE,
+      async () => upgradeChecks[name](await sessions(), a),
+      { ownClock: true }
+    )
+}
 // Each daemon the run started must stop the way a user stops it.
 await check(
   'stop',
