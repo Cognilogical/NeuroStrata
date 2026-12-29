@@ -1688,7 +1688,7 @@ mod plan_tests {
         (tmp, store)
     }
 
-    /// The trigger reads the rules the request's principal may read, as claim
+    /// The trigger reads the rules the authenticated principal may read, as claim
     /// does: a restricted rule reaches the principals allowed to read it, and
     /// no other principal sees it in any field.
     #[tokio::test]

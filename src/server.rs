@@ -40314,9 +40314,10 @@ mod context_plan_tests {
             "{}",
             text("pending")
         );
-        // The reply holds the rules the principal may read, as claim's does.
+        // The reply holds the rules the authenticated principal may read,
+        // through claim's access check.
         assert!(
-            trigger.contains("the request's principal may read")
+            trigger.contains("the authenticated principal may read")
                 && !trigger.contains("without access restrictions"),
             "{trigger}"
         );
