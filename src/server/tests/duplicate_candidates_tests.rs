@@ -281,6 +281,30 @@ async fn a_listing_error_is_reported_not_shown_as_no_pairs() {
     assert!(text.starts_with("Failed to list memories:"), "{text}");
 }
 
+/// A listing failure armed for a type this read includes reaches the tool and
+/// is reported; one armed for a left-out type does not fire.
+#[tokio::test]
+async fn an_armed_listing_failure_reaches_the_tools_read() {
+    use crate::guard::testkit::ListFailure;
+    let (mock, store) = mock();
+    seed(&store, "live-1", |_| {}).await;
+    seed(&store, "live-2", |_| {}).await;
+
+    mock.fail_list("probe", "task", ListFailure::Other, 1);
+    assert_eq!(
+        pairs_as("admin", &store).await,
+        vec![pair("live-1", "live-2")]
+    );
+
+    mock.fail_list("probe", "rule", ListFailure::Busy, 1);
+    let text = handle_find_duplicate_candidates(
+        serde_json::json!({ "namespace": "probe" }),
+        store.clone(),
+    )
+    .await;
+    assert!(text.starts_with("Failed to list memories:"), "{text}");
+}
+
 /// A legacy registry row (canonical id and registry text, no mark) is not
 /// paired; an ordinary row that reuses the canonical id is.
 #[tokio::test]
@@ -471,7 +495,9 @@ async fn the_real_store_leaves_out_the_same_rows() {
 }
 
 /// On the real store a row of an unpublished generation is not paired, while
-/// the published row it would replace is.
+/// the published row it would replace is. The store's generation filter does
+/// this, and it passed on main too; the test checks that the tool's read
+/// through `list_excluding_types` keeps that filter.
 #[tokio::test]
 async fn the_real_store_pairs_only_published_generation_rows() {
     let dir = tempfile::tempdir().expect("temp dir");

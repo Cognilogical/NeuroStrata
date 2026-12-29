@@ -590,9 +590,10 @@ impl VectorStore for MockStore {
     }
 
     /// The trait default's filter, without going through `list`; it records
-    /// each call's `exclude` list and can fail. It still counts in
-    /// [`Self::list_calls`], since it reads the whole namespace as the
-    /// default's `list` call did.
+    /// each call's `exclude` list and can fail, either by its own switch or by
+    /// a [`Self::fail_list`] failure armed for a type this read includes. It
+    /// still counts in [`Self::list_calls`], since it reads the whole
+    /// namespace as the default's `list` call did.
     async fn list_excluding_types(
         &self,
         namespace: &str,
@@ -606,6 +607,19 @@ impl VectorStore for MockStore {
             .push(exclude.iter().map(|t| t.to_string()).collect());
         if *self.excluding_types_fails.lock().expect("mock store lock") {
             anyhow::bail!("mock list_excluding_types failure");
+        }
+        if let Some((ns, listed_type, failure, left)) =
+            self.list_failure.lock().expect("mock store lock").as_mut()
+        {
+            if ns == namespace && !exclude.contains(&listed_type.as_str()) && *left > 0 {
+                *left -= 1;
+                return Err(match failure {
+                    ListFailure::Busy => {
+                        crate::store::ladybug::StoreBusy::for_tests("listing rows", false)
+                    }
+                    ListFailure::Other => anyhow::anyhow!("mock list failure"),
+                });
+            }
         }
         let rows = self.rows.lock().expect("mock store lock");
         Ok(rows
