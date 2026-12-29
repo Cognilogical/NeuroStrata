@@ -12798,8 +12798,10 @@ pub async fn handle_task_complete(
         .await
         .map_err(|e| format!("ERROR: could not load task '{}': {}", effective_id, e))?
     {
-        let replaced =
-            refuse_write_to_replaced(&effective_id, &early_payload, early_now, "Complete");
+        // A non-task row goes on to the usual not-a-task refusal.
+        let replaced = (early_payload.memory_type == "task")
+            .then(|| refuse_write_to_replaced(&effective_id, &early_payload, early_now, "Complete"))
+            .flatten();
         if let Some(refused) = replaced {
             return Err(refused);
         }

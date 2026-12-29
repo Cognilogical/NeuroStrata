@@ -1061,6 +1061,11 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "a test supersede slowed at a gate",
         ),
         (
+            "src/task/tests/replacement_tests.rs",
+            "let complete = tokio::spawn(async move {",
+            "a test completion held at the precheck seam while a supersede lands",
+        ),
+        (
             "src/task/tests/ruling_nudge_tests.rs",
             "std::thread::spawn(move || {",
             "a test thread with its own runtime, to show hooks stay per runtime",
