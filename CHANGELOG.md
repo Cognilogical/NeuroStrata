@@ -4,12 +4,6 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ---
 
-## [Unreleased]
-
-### Changed
-
-- **Task replies count the claim's past holders (`src/task/mod.rs`, `src/task/claim.rs`, `docs/features-api/mcp-and-http-api.md`, #743).** The `claim` object in `neurostrata_task_get` and `neurostrata_task_claim` replies carries `history_count` instead of `history`. `neurostrata_task_get` with `include_history: true` returns `claim.history` as before. A client that read `claim.history` from a claim reply reads it from `task_get` with `include_history: true`.
-
 ## [1.20.0] - 2026-12-27
 
 ## Upgrade Notes
