@@ -41,7 +41,7 @@ async fn a_ruling_note_gets_the_save_text_and_the_nudge_embeds_nothing() {
 
     let reply = update(
         &store,
-        json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+        json!({ "namespace": "MyProj", "id": id,
             "note": "Owner said: reply only on #465" }),
         &embedded,
     )
@@ -65,7 +65,7 @@ async fn a_rename_with_a_ruling_note_embeds_only_the_title() {
 
     let reply = update(
         &store,
-        json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+        json!({ "namespace": "MyProj", "id": id,
             "title": "the renamed work", "note": "Owner said: reply only on #465" }),
         &embedded,
     )
