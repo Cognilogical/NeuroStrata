@@ -252,7 +252,8 @@ async fn replaced_after_the_early_read() {
 #[tokio::test]
 async fn a_transition_action_does_not_reach_a_replaced_task() {
     use crate::rdf::action::{
-        apply_action, ActionApplyOutcome, ActionInvocation, ActionSecurityContext,
+        apply_action, revert_action, ActionApplyOutcome, ActionError, ActionInvocation,
+        ActionSecurityContext, RevertInvocation,
     };
     let store = store_with_namespace("MyProj").await;
     let ladybug = VectorStore::as_any(&*store)
@@ -312,10 +313,43 @@ async fn a_transition_action_does_not_reach_a_replaced_task() {
     let (live, vector, row) = owned_task().await;
     store.upsert("MyProj", &live, vector, row).await.unwrap();
     let outcome = start(live.clone()).await;
-    assert!(
-        matches!(outcome, Ok(ActionApplyOutcome::Applied { .. })),
-        "{outcome:?}"
-    );
+    let Ok(ActionApplyOutcome::Applied { receipt_id, .. }) = outcome else {
+        panic!("{outcome:?}");
+    };
+
+    // Replaced after the apply: the undo is refused too, forced or not, and
+    // the old row keeps its status and history.
+    let (vector, mut row) = store.get("MyProj", &live).await.unwrap().unwrap();
+    row.metadata["superseded_by"] = json!("task-new");
+    store.upsert("MyProj", &live, vector, row).await.unwrap();
+    let (_, before) = store.get("MyProj", &live).await.unwrap().unwrap();
+    for force in [false, true] {
+        let reverted = revert_action(
+            ladybug,
+            &RevertInvocation {
+                namespace: "MyProj".to_string(),
+                receipt_id: receipt_id.clone(),
+                security: ActionSecurityContext {
+                    session_id: None,
+                    authenticated_principal: "admin".to_string(),
+                    requested_principal: None,
+                },
+                force,
+            },
+            &*emb(),
+        )
+        .await;
+        assert!(
+            matches!(&reverted, Err(ActionError::ConflictWithNewerVersion { superseded_by, .. })
+                if *superseded_by == format!("task:{live}:inactive")),
+            "force {force}: {reverted:?}"
+        );
+        let (_, after) = store.get("MyProj", &live).await.unwrap().unwrap();
+        assert_eq!(
+            after.metadata["task"], before.metadata["task"],
+            "force {force}"
+        );
+    }
 
     for marker in [
         json!("task-new"),
