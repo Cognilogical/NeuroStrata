@@ -2007,6 +2007,11 @@ test('a public URL is not a path; a home folder after a URL host is', () => {
   for (const text of [
     'see https://h/Users/shared/x',
     'see https://h/home/someone/x',
+    'see file:///Users/shared/x',
+    'see file:///home/someone/x',
+    'see file:///tmp/work/x',
+    'see https://localhost:8080/tmp/work',
+    'see http://127.0.0.1/var/log/app',
     'foo)/Users/secret/path',
     `token gho_${'Zz'.repeat(18)}`,
     `token ghu_${'Zz'.repeat(18)}`,

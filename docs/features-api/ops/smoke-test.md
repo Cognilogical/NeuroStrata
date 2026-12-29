@@ -187,8 +187,9 @@ makes pages anyway, marked "Partial run". Each page names the checks that
 failed for its harness in that run, so two runs give the same pages only
 when the same checks fail for each harness; a check that belongs to no
 harness, such as `stop`, shows on no page. It writes all pages in one step
-and refuses any page holding a path of two or more parts (after a URL host,
-only one under `/Users`, `/home` or `/root`), a common key shape (`sk-`,
+and refuses any page holding a path of two or more parts (after a public
+URL host, only one under `/Users`, `/home` or `/root`; after `file://`,
+`localhost` or `127.x`, any), a common key shape (`sk-`,
 GitHub's `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_`, `AKIA`,
 long hex or base64) or a user or folder name from the machine the run used.
 

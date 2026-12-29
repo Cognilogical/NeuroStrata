@@ -51,7 +51,7 @@ const KINDS = [
   'other',
   'count_tokens',
   'unserved',
-  'refused'
+  REFUSED_KIND
 ]
 
 /** Loads the run in `dir` (the folder holding run.json, or one whose logs/
@@ -256,7 +256,7 @@ export async function loadRun(dir, { partial = false } = {}) {
 
 /** A request the model answered, with its body: what a page shows. */
 const isServed = (r) =>
-  !!r.body && !['count_tokens', 'unserved', 'refused'].includes(r.kind)
+  !!r.body && !['count_tokens', 'unserved', REFUSED_KIND].includes(r.kind)
 
 const API = { messages: 'anthropic', responses: 'responses', chat: 'chat' }
 const TITLES = {
@@ -757,7 +757,10 @@ export function render(run) {
       out.push('#### Other requests', '')
       const other = {}
       for (const r of s.requests)
-        if (['count_tokens', 'unserved', 'refused'].includes(r.kind) || !r.body)
+        if (
+          ['count_tokens', 'unserved', REFUSED_KIND].includes(r.kind) ||
+          !r.body
+        )
           other[r.kind === 'unserved' ? 'other' : r.kind] =
             (other[r.kind === 'unserved' ? 'other' : r.kind] ?? 0) + 1
       const list = Object.entries(other).map(([k, n]) => `- ${k}: ${n}`)
@@ -801,7 +804,7 @@ export function privacyProblems(text, run) {
   const lengths = run?.manifest?.private_name_lengths ?? []
   const checks = [
     [
-      /(?:^|[\s()`'"=:|,[>])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
+      /(?:^|[\s()`'"=:|,[>])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/(?:localhost|127(?:\.\d+){3}|\[::1\])?(?::\d+)?\/[\w.@~-]+\/[\w.@~-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
       'an absolute Unix path'
     ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
