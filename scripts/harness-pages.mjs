@@ -804,7 +804,7 @@ export function privacyProblems(text, run) {
   const lengths = run?.manifest?.private_name_lengths ?? []
   const checks = [
     [
-      /(?:^|[\s()`'"=:|,[>])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/(?:localhost|127(?:\.\d+){3}|\[::1\])?(?::\d+)?\/[\w.@~-]+\/[\w.@~-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
+      /(?:^|[\s()`'"=:|,[>])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/(?:localhost|127(?:\.\d+){3}|\[::1\])?(?::\d+)?\/[\w.@~-]+\/[\w.@~-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/i,
       'an absolute Unix path'
     ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],

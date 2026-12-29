@@ -2012,6 +2012,8 @@ test('a public URL is not a path; a home folder after a URL host is', () => {
     'see file:///tmp/work/x',
     'see https://localhost:8080/tmp/work',
     'see http://127.0.0.1/var/log/app',
+    'see http://[::1]:8080/tmp/work',
+    'see http://LocalHost:3000/var/log/app',
     'foo)/Users/secret/path',
     `token gho_${'Zz'.repeat(18)}`,
     `token ghu_${'Zz'.repeat(18)}`,

@@ -140,7 +140,8 @@ each program's output (up to 20 MB each), the daemon's status, and every
 model request the scripted model answered, except token counts and routes it
 does not serve. Each agent session's model takes at most 200 requests of up to
 4 MB each, 200 MB in all; past that a request is refused and logged without
-its body, and the session's checks fail with "capture limit reached".
+its body. A check that reads that session fails with "capture limit
+reached", and the checks that need it are not run.
 
 The logs folder also holds two files for the harness pages (below):
 
@@ -189,7 +190,7 @@ when the same checks fail for each harness; a check that belongs to no
 harness, such as `stop`, shows on no page. It writes all pages in one step
 and refuses any page holding a path of two or more parts (after a public
 URL host, only one under `/Users`, `/home` or `/root`; after `file://`,
-`localhost` or `127.x`, any), a common key shape (`sk-`,
+`localhost`, `127.x` or `[::1]`, any), a common key shape (`sk-`,
 GitHub's `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and `github_pat_`, `AKIA`,
 long hex or base64) or a user or folder name from the machine the run used.
 
