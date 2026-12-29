@@ -27,9 +27,10 @@ export function wholeListReply(rules, extra = {}) {
 }
 
 /** A stub daemon that serves `state.rules`, or answers 503 to a golden_rules
- *  call while `state.down` is set. */
+ *  call while `state.down` is set. While `state.stalled` is set it takes every
+ *  request and never answers. */
 export async function startRulesDaemon(rules) {
-  const state = { rules, down: false, calls: [] }
+  const state = { rules, down: false, stalled: false, calls: [] }
   const server = http.createServer((req, res) => {
     let raw = ''
     req.on('data', (chunk) => (raw += chunk))
@@ -39,6 +40,7 @@ export async function startRulesDaemon(rules) {
       const args = rpc.params?.arguments ?? {}
       const rulesCall = args.trigger === 'golden_rules'
       if (rulesCall) state.calls.push(args)
+      if (state.stalled) return
       if (rulesCall && state.down) {
         res.writeHead(503)
         res.end()
@@ -190,6 +192,41 @@ export function wholeListHostTests(test, connect) {
       const back = await call()
       assertRules(back)
       assert.ok(!back.includes(RULES_STALE_LINE), back)
+    })
+  })
+
+  test('Golden Rules: a daemon that never answers does not hold up the call', async () => {
+    await withHost(task, async ({ call, state }) => {
+      await call()
+      state.stalled = true
+      const started = performance.now()
+      const held = await call()
+      const took = performance.now() - started
+      assert.ok(took < 2500, `took ${took} ms`)
+      assert.ok(
+        held.includes(`${RULES_OPEN}\n${RULES_STALE_LINE}\n${ruleLine}`),
+        held
+      )
+      state.stalled = false
+      state.rules = [{ id: 'rule-1', text: 'Claim a task, then edit.' }]
+      const back = await call()
+      assert.ok(back.includes('  - rule-1 | Claim a task, then edit.\n'), back)
+      assert.ok(!back.includes(RULES_STALE_LINE), back)
+    })
+  })
+
+  test('Golden Rules: a session file with no task and no bridges gives the rules and no frame', async () => {
+    for (const extra of [{}, { conceptual_bridges: [] }])
+      await withHost(extra, async ({ call }) => {
+        for (let n = 0; n < 2; n++) {
+          const text = await call()
+          assertRules(text)
+          assert.ok(!text.includes('[NeuroStrata Active Context]'), text)
+        }
+      })
+    await withHost({ conceptual_bridges: ['a bridge'] }, async ({ call }) => {
+      const text = await call()
+      assert.ok(text.includes('bridge:a bridge'), text)
     })
   })
 

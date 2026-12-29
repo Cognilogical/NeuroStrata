@@ -1293,7 +1293,7 @@ wholeListHostTests(test, async ({ root, url, namespace, sessionId }) => {
       namespace,
       endpoint: url,
       bearerToken: 'tok',
-      requestTimeoutMs: 2000,
+      requestTimeoutMs: 5000,
       strictMode: false,
       intentDetection: { enabled: false, injectReminder: false }
     },
@@ -1309,6 +1309,63 @@ wholeListHostTests(test, async ({ root, url, namespace, sessionId }) => {
     }
     await onTurnEnd(turn)
     return turn.content
+  }
+})
+
+test('Golden Rules: a Stop event does not ask, since nothing reads its text; a finished task leaves no frame', async () => {
+  const daemon = await startRulesDaemon([{ id: 'r1', text: 'Ask first.' }])
+  const root = markerTempDir('ns-hermes-rules-stop-')
+  try {
+    writeGcMarker(root, 'gc-hermes')
+    const file = gcJoin(root, '.NeuroStrata', 'active_session.json')
+    const session = { namespace: 'gc-hermes', session_id: 'ses-stop' }
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...session,
+        task_id: 'task-stop',
+        status: 'in_progress'
+      })
+    )
+    const mod = await import('./dist/index.js')
+    mod.resetClientForTesting()
+    mod.resetState()
+    await mod.default.setup({
+      projectDir: root,
+      config: {
+        endpoint: daemon.url,
+        bearerToken: 'tok',
+        strictMode: false,
+        intentDetection: { enabled: false, injectReminder: false }
+      },
+      hooks: {}
+    })
+    const reply = await mod.default.handleHookEvent({
+      hook_event_name: 'Stop',
+      session_id: 'ses-stop',
+      transcript: 'done'
+    })
+    assert.deepEqual(reply, { continue: true })
+    assert.deepEqual(daemon.state.calls, [])
+
+    const turn = {
+      role: 'assistant',
+      content: 'host text',
+      turnId: 'turn-1',
+      sessionId: 'ses-stop'
+    }
+    await mod.default.onTurnEnd(turn)
+    assert.equal(daemon.state.calls.length, 1)
+    assert.match(turn.content, /task-stop/)
+    writeFileSync(file, JSON.stringify(session))
+    await mod.default.onTurnEnd(turn)
+    assert.equal(
+      turn.content,
+      `${RULES_OPEN}\n  - r1 | Ask first.\n${RULES_CLOSE}\nhost text`
+    )
+  } finally {
+    daemon.close()
+    removeTree(root, { recursive: true, force: true })
   }
 })
 

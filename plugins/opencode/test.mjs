@@ -1286,7 +1286,7 @@ wholeListHostTests(test, async ({ root, url, namespace, sessionId }) => {
       namespace,
       endpoint: url,
       bearerToken: 'tok',
-      requestTimeoutMs: 2000,
+      requestTimeoutMs: 5000,
       intentDetection: { enabled: false, injectReminder: false }
     }
   })

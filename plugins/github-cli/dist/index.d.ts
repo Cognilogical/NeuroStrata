@@ -1196,6 +1196,8 @@ export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boo
  *  one, or with context[], content or additionalContext. Replaces only a
  *  complete block between our own rules markers; an empty block removes it. */
 export declare function upsertRulesBlock(sink: unknown, block: string): boolean;
+/** `wsHasFrameContent` for the session file of `scope` as it is now. */
+export declare function sessionHasTaskFrame(scope: WorkingSetScope): boolean;
 /**
  * active_session.json is one file per project folder, and its top-level task
  * fields name the latest claim there, whichever session made it. The daemon

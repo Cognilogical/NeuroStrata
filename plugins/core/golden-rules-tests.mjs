@@ -1736,6 +1736,56 @@ describe('Golden Rules asked from the daemon', () => {
     assert.equal(await ask(core), blockOf(LINE))
   })
 
+  it('a daemon that never answers costs a call at most 1.5 s, also with nothing held', async () => {
+    await withDaemon(
+      () => null,
+      async ({ core }) => {
+        const started = performance.now()
+        assert.equal(await ask(core), blockOf(LINE))
+        const took = performance.now() - started
+        assert.ok(took < 1900, `took ${took} ms`)
+      }
+    )
+  })
+
+  it('a stored frame goes once its task is finished; host text stays', async () => {
+    const root = canonicalTempDir('ns-gr-finished-')
+    try {
+      const core = await import('./dist/index.js')
+      const scope = wsScope(root)
+      const file = wsParent(root, wsState(scope))
+      const config = { projectRoot: root, namespace: 'NeuroStrata' }
+      const user = (text) => ({
+        role: 'user',
+        content: [{ type: 'text', text }]
+      })
+      const v2 = {
+        sessionID: scope.sessionId,
+        system: [],
+        messages: [user('hello')]
+      }
+      const plain = { sessionID: scope.sessionId, context: ['host'] }
+      await core.sessionContextHandler(plain, config)
+      await core.sessionContextHandler(v2, config)
+      assert.ok(JSON.stringify(v2.messages).includes('task-parent'))
+      assert.ok(plain.context.join('').includes('task-parent'))
+      const {
+        task_id: _task,
+        status: _status,
+        ...rest
+      } = JSON.parse(readFileSync(file, 'utf8'))
+      writeFileSync(file, JSON.stringify(rest))
+      v2.messages.push(user('next'))
+      await core.sessionContextHandler(v2, config)
+      await core.sessionContextHandler(plain, config)
+      assert.deepEqual(v2.messages, [user('hello'), user('next')])
+      assert.deepEqual(plain.context, [blockOf(LINE), 'host'])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('an empty list replaces the held copy', async () => {
     const replies = [whole([RULE]), whole([]), { http: 503 }]
     await withDaemon(

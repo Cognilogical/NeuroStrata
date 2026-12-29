@@ -20,6 +20,7 @@ import {
   resolveHookProjectDir,
   resolveProjectRoot,
   runWorkingSetTurnBoundary,
+  sessionHasTaskFrame,
   stampHarnessSessionId,
   upsertRulesBlock,
   upsertWorkingSetFrame,
@@ -454,7 +455,10 @@ function createOpenClawShim() {
     if (hookEventName !== 'PreToolUse') {
       if (hookEventName === 'Stop' && typeof event.transcript === 'string') {
         try {
-          await onTurnEnd({ role: 'assistant', content: event.transcript })
+          await observeTurnEnd({
+            role: 'assistant',
+            content: event.transcript
+          })
         } catch {
           // Turn-end handling is fail-soft for the runner.
         }
@@ -687,6 +691,24 @@ function createOpenClawShim() {
   }
 
   async function onTurnEnd(turn: ConversationTurn): Promise<void> {
+    try {
+      await observeTurnEnd(turn)
+    } finally {
+      // Every turn, whatever the session file or the task frame did: a rule
+      // can change while the frame does not.
+      upsertRulesBlock(
+        turn,
+        await currentRulesBlock(
+          config.namespace,
+          sessionProjectDir ?? process.cwd()
+        )
+      )
+    }
+  }
+
+  /** A turn end without the rules: a Stop event's turn goes back to nobody,
+   *  so it does not ask the daemon for them. */
+  async function observeTurnEnd(turn: ConversationTurn): Promise<void> {
     trackFromTurn(turn)
     const text = turn.content
     const scope = workingSetScope(
@@ -706,21 +728,15 @@ function createOpenClawShim() {
         )
         // Deliver only when the boundary says the frame went out: a turn
         // that changed nothing must not rewrite the sink (F0595).
-        if (result.changed && result.frame)
+        // Without a task there is no frame, and an earlier one would go on
+        // showing a finished task.
+        if (!sessionHasTaskFrame(scope)) upsertWorkingSetFrame(turn, '')
+        else if (result.changed && result.frame)
           upsertWorkingSetFrame(turn, result.frame)
       } catch {
         // Turn-boundary GC is fail-soft.
       }
     }
-    // Every turn, whatever the session file or the task frame did: a rule can
-    // change while the frame does not.
-    upsertRulesBlock(
-      turn,
-      await currentRulesBlock(
-        config.namespace,
-        sessionProjectDir ?? process.cwd()
-      )
-    )
 
     if (!config.intentDetection.enabled || turn.role === 'system') return
     if (text.includes('neurostrata_task_create')) return

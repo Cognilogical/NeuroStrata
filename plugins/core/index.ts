@@ -7495,6 +7495,19 @@ function wsActiveParent(scope: WorkingSetScope): Record<string, unknown> {
     ? sessionOwnParent(loaded.parent, scope.sessionId)
     : {}
 }
+/** Whether a session file has anything for a task frame: a task or a
+ *  conceptual bridge. Its rules do not count, the daemon sends those. */
+function wsHasFrameContent(active: Record<string, unknown>): boolean {
+  return (
+    asString(active.task_id ?? active.active_task_id) !== undefined ||
+    (Array.isArray(active.conceptual_bridges) &&
+      active.conceptual_bridges.length > 0)
+  )
+}
+/** `wsHasFrameContent` for the session file of `scope` as it is now. */
+export function sessionHasTaskFrame(scope: WorkingSetScope): boolean {
+  return wsHasFrameContent(wsActiveParent(scope))
+}
 /**
  * active_session.json is one file per project folder, and its top-level task
  * fields name the latest claim there, whichever session made it. The daemon
@@ -9365,6 +9378,10 @@ export function renderGoldenRules(
   return Buffer.byteLength(block) > room ? null : block
 }
 
+/** How long a model call waits for its rules. A daemon that takes the
+ *  connection and never answers costs every call this much. */
+const GOLDEN_RULES_PROMPT_WAIT_MS = 1500
+
 /** The last whole list per daemon address, token, namespace and project, for
  *  hosts that run as one process; null once the token was refused. In memory
  *  only: it can hold restricted rules this process was already shown. */
@@ -9392,9 +9409,7 @@ export async function currentRulesBlock(
   const reply = await fetchGoldenRules({
     namespace,
     mode: 'whole',
-    // Queued lifecycle reports go out first; they must not hold up the prompt
-    // longer than the call itself may.
-    deadlineMs: config.requestTimeoutMs
+    deadlineMs: Math.min(GOLDEN_RULES_PROMPT_WAIT_MS, config.requestTimeoutMs)
   })
   const refused = reply.status === 'failed' && reply.reason === 'refused'
   let held = heldRules.get(key)
@@ -11565,6 +11580,15 @@ async function deliverTaskFrame(
   const loaded = wsReadParent(scope)
   if (loaded.status !== 'valid' || !loaded.parent) return
   const active = sessionOwnParent(loaded.parent, scope.sessionId)
+  if (!wsHasFrameContent(active)) {
+    // A host that stores its lists would go on showing a finished task.
+    if (Array.isArray(event.messages)) {
+      const own = event.messages.findIndex(wsIsOwnMessage)
+      if (own !== -1) event.messages.splice(own, 1)
+    }
+    upsertWorkingSetFrame(event, '')
+    return
+  }
 
   const cycle = await runWorkingSetContextCycleInternal(scope, true, true)
   if (Array.isArray(event.system) && Array.isArray(event.messages)) {
