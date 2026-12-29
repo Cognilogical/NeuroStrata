@@ -33574,6 +33574,17 @@ mod tests {
         assert_eq!(file["session_id"], json!("ses_wt"), "{file}");
     }
 
+    /// Runs an async test body on its own runtime while holding the
+    /// process-wide env lock, so the guard never lives across an await.
+    fn run_under_env_lock<F: std::future::Future<Output = ()>>(body: F) {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(body);
+    }
+
     /// A registry checkout with a linked worktree on its own branch, for the
     /// claiming-update scope tests (#1063).
     async fn registry_checkout_with_side_worktree(
@@ -33601,10 +33612,12 @@ mod tests {
     /// A claiming update that names `worktree` records that worktree and its
     /// branch, as task_claim does, even when the proxy's `cwd` names the
     /// registry checkout (#1063).
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_claiming_update_records_the_worktree_it_names() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+    #[test]
+    fn a_claiming_update_records_the_worktree_it_names() {
+        run_under_env_lock(a_claiming_update_records_the_worktree_it_names_body());
+    }
+
+    async fn a_claiming_update_records_the_worktree_it_names_body() {
         let store = store_with_namespace("MyProj").await;
         let (repo, worktree) = registry_checkout_with_side_worktree(&store).await;
         let id = create_task(&store, "MyProj", "update claim elsewhere", 2).await;
@@ -33633,10 +33646,12 @@ mod tests {
     }
 
     /// An explicit `branch` on a claiming update overrides the folder's branch.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_claiming_update_records_the_branch_it_names() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+    #[test]
+    fn a_claiming_update_records_the_branch_it_names() {
+        run_under_env_lock(a_claiming_update_records_the_branch_it_names_body());
+    }
+
+    async fn a_claiming_update_records_the_branch_it_names_body() {
         let store = store_with_namespace("MyProj").await;
         let (_repo, worktree) = registry_checkout_with_side_worktree(&store).await;
         let id = create_task(&store, "MyProj", "update claim branch", 2).await;
@@ -33658,10 +33673,12 @@ mod tests {
 
     /// An update that does not claim ignores `worktree` and `branch`: the
     /// claim's recorded scope stays.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn a_note_update_keeps_the_recorded_scope() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+    #[test]
+    fn a_note_update_keeps_the_recorded_scope() {
+        run_under_env_lock(a_note_update_keeps_the_recorded_scope_body());
+    }
+
+    async fn a_note_update_keeps_the_recorded_scope_body() {
         let store = store_with_namespace("MyProj").await;
         let (repo, worktree) = registry_checkout_with_side_worktree(&store).await;
         let id = create_task(&store, "MyProj", "note keeps scope", 2).await;
