@@ -1127,3 +1127,464 @@ describe('Golden Rule delivery invariants', () => {
     }
   })
 })
+
+describe('Golden Rules asked from the daemon', () => {
+  const NS = 'rules-ns'
+  const LINE =
+    'Golden Rules could not be loaded; they will be sent when NeuroStrata answers.'
+  const RULE = { id: 'rule-1', text: 'Claim a task first.' }
+  const ruleRow = (rule) => ({
+    ...rule,
+    memory_type: 'rule',
+    delivery_key: `${rule.id}#abc`
+  })
+  const okReply = (extra = {}) => ({
+    ok: true,
+    trigger: 'golden_rules',
+    golden_rules: [ruleRow(RULE)],
+    not_shown: [],
+    give_backs_applied: true,
+    tracked: true,
+    ...extra
+  })
+  const isRulesCall = (args) => args.trigger === 'golden_rules'
+  const failed = (reason) => ({ status: 'failed', reason })
+  const giveBacks = __giveBackTest
+  const queueOf = (session) =>
+    giveBacks.failed().get(giveBacks.giveBackKey(NS, session)) ?? []
+  const ids = (count) => Array.from({ length: count }, (_, i) => `req-${i}`)
+
+  /** A stub daemon. `answer(args)` returns the tool's reply object, or
+   *  `{ http }` for a bare status, `{ raw }` for the exact tool text,
+   *  `{ rpcError }` for a JSON-RPC error, or null to never answer.
+   *  `reports` is the HTTP status of a lifecycle report. */
+  async function withDaemon(answer, run, { projectDir, reports = 503 } = {}) {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (chunk) => (raw += chunk))
+      req.on('end', () => {
+        if (sessionReportCall(raw)) {
+          res.writeHead(reports)
+          res.end()
+          return
+        }
+        const payload = JSON.parse(raw)
+        if (payload.params?.name !== 'neurostrata_context_plan') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id,
+              result: { tools: [] }
+            })
+          )
+          return
+        }
+        const args = payload.params.arguments
+        calls.push(args)
+        const reply = isRulesCall(args) ? answer(args) : { files: [] }
+        if (reply === null) return
+        if (reply.http) {
+          res.writeHead(reply.http)
+          res.end()
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id,
+            ...(reply.rpcError
+              ? { error: reply.rpcError }
+              : {
+                  result: {
+                    content: [
+                      { type: 'text', text: reply.raw ?? JSON.stringify(reply) }
+                    ]
+                  }
+                })
+          })
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    giveBacks.failed().clear()
+    giveBacks.resetEvicted()
+    const core = await import('./dist/index.js')
+    try {
+      core.resetClientForTesting()
+      await core.initialize({
+        config: {
+          namespace: NS,
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        ...(projectDir ? { projectDir } : {}),
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      await run({ core, calls, server })
+    } finally {
+      server.closeAllConnections()
+      server.close()
+      giveBacks.failed().clear()
+      giveBacks.resetEvicted()
+      resetModuleState()
+    }
+  }
+
+  const tracked = { namespace: NS, sessionId: 's1', mode: 'tracked' }
+
+  it('tracked mode sends reports_resets, pending, a fresh request_id and agent_id', async () => {
+    await withDaemon(
+      () => okReply(),
+      async ({ core, calls }) => {
+        assert.equal(core.RULES_FROM_DAEMON, true)
+        const ask = { ...tracked, agentId: 'a1' }
+        const first = await core.fetchGoldenRules({ ...ask, maxBytes: 900 })
+        const second = await core.fetchGoldenRules(ask)
+        const { request_id, ...sent } = calls[0]
+        assert.deepEqual(sent, {
+          namespace: NS,
+          trigger: 'golden_rules',
+          session_id: 's1',
+          agent_id: 'a1',
+          reports_resets: true,
+          pending: true,
+          max_bytes: 900
+        })
+        assert.ok(request_id)
+        assert.notEqual(calls[1].request_id, request_id)
+        assert.equal('max_bytes' in calls[1], false)
+        assert.deepEqual(first, {
+          status: 'ok',
+          rules: [RULE],
+          notShown: [],
+          request: request_id
+        })
+        assert.equal(second.request, calls[1].request_id)
+      }
+    )
+  })
+
+  it('whole mode sends stateless and whole_list, never max_bytes or a request id', async () => {
+    const { tracked: _none, ...reply } = okReply({
+      whole_list: true,
+      give_backs_applied: false
+    })
+    await withDaemon(
+      () => reply,
+      async ({ core, calls }) => {
+        const got = await core.fetchGoldenRules({
+          ...tracked,
+          mode: 'whole',
+          maxBytes: 900,
+          contextEmptied: true
+        })
+        assert.deepEqual(calls, [
+          {
+            namespace: NS,
+            trigger: 'golden_rules',
+            stateless: true,
+            whole_list: true
+          }
+        ])
+        assert.deepEqual(got, { status: 'ok', rules: [RULE], notShown: [] })
+      }
+    )
+  })
+
+  it('an older daemon that echoes no new field is still ok', async () => {
+    const { tracked: _none, ...old } = okReply({ not_shown: [{ id: 'r2' }] })
+    await withDaemon(
+      () => old,
+      async ({ core, calls }) => {
+        const whole = await core.fetchGoldenRules({ ...tracked, mode: 'whole' })
+        assert.deepEqual(whole, {
+          status: 'ok',
+          rules: [RULE],
+          notShown: ['r2']
+        })
+        const got = await core.fetchGoldenRules(tracked)
+        assert.equal(got.request, calls[1].request_id)
+      }
+    )
+  })
+
+  it('a reply that recorded nothing has no request', async () => {
+    const { tracked: _none, ...untracked } = okReply({
+      give_backs_applied: false
+    })
+    const replies = [
+      okReply({ tracked: false }),
+      okReply({ golden_rules: [] }),
+      untracked
+    ]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core }) => {
+        while (replies.length > 0) {
+          const got = await core.fetchGoldenRules(tracked)
+          assert.equal(got.status, 'ok')
+          assert.equal('request' in got, false)
+        }
+      }
+    )
+  })
+
+  it('an unsent compaction report makes the call stateless', async () => {
+    const root = canonicalTempDir('ns-rules-unsure-')
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    try {
+      await withDaemon(
+        () => okReply({ tracked: false, give_backs_applied: false }),
+        async ({ core, calls }) => {
+          await core.writeSessionHandoff({
+            hook_event_name: 'PreCompact',
+            session_id: 's1'
+          })
+          calls.length = 0
+          const got = await core.fetchGoldenRules({
+            ...tracked,
+            contextEmptied: true
+          })
+          assert.equal(calls.length, 1)
+          assert.equal(calls[0].stateless, true)
+          for (const field of ['request_id', 'pending', 'forget_request'])
+            assert.equal(field in calls[0], false, field)
+          assert.deepEqual(got, { status: 'ok', rules: [RULE], notShown: [] })
+          // The daemon was not told to forget: the next tracked call does.
+          assert.deepEqual(queueOf({ session_id: 's1' }), ['*'])
+        },
+        { projectDir: root }
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('contextEmptied sends the wildcard', async () => {
+    await withDaemon(
+      () => okReply(),
+      async ({ core, calls }) => {
+        const session = { session_id: 's1' }
+        giveBacks.appendBounded(
+          giveBacks.failed(),
+          giveBacks.giveBackKey(NS, session),
+          ids(65)
+        )
+        await core.fetchGoldenRules({ ...tracked, contextEmptied: true })
+        assert.deepEqual([calls[0].forget_request].flat(), ['*'])
+        // It covers every queued give-back, also those past one call's 64.
+        assert.deepEqual(queueOf(session), [])
+      }
+    )
+  })
+
+  const without = (field) => {
+    const { [field]: _dropped, ...rest } = okReply()
+    return rest
+  }
+  for (const [name, reply, reason = 'malformed'] of [
+    ['missing trigger', without('trigger'), 'unsupported'],
+    ['golden_rules not a list', okReply({ golden_rules: {} })],
+    ['a rule without id', okReply({ golden_rules: [{ text: 'x' }] })],
+    ['text a number', okReply({ golden_rules: [{ id: 'r', text: 7 }] })],
+    ['not_shown missing', without('not_shown')],
+    ['a left-out rule without id', okReply({ not_shown: [{}] })],
+    ['ok missing', without('ok')],
+    ['text that is not JSON', { raw: 'oops' }]
+  ])
+    it(`each malformed reply is a failure and gives the request back: ${name}`, async () => {
+      await withDaemon(
+        () => reply,
+        async ({ core, calls }) => {
+          const got = await core.fetchGoldenRules(tracked)
+          assert.deepEqual(got, failed(reason))
+          assert.equal(calls.length, 2)
+          assert.equal(calls[1].trigger, 'file_touch')
+          assert.equal(calls[1].session_id, 's1')
+          assert.deepEqual(calls[1].forget_request, [calls[0].request_id])
+        }
+      )
+    })
+
+  it('ok:false is read_failed', async () => {
+    const replies = [
+      { ok: false, trigger: 'golden_rules', give_backs_applied: true },
+      { rpcError: { code: -32000, message: 'busy' } }
+    ]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core }) => {
+        for (let i = 0; i < 2; i++)
+          assert.deepEqual(
+            await core.fetchGoldenRules(tracked),
+            failed('read_failed')
+          )
+      }
+    )
+  })
+
+  it('401 and 403 are refused', async () => {
+    const statuses = [401, 403, 503]
+    await withDaemon(
+      () => ({ http: statuses.shift() }),
+      async ({ core }) => {
+        for (const reason of ['refused', 'refused', 'no_answer'])
+          assert.deepEqual(await core.fetchGoldenRules(tracked), failed(reason))
+      }
+    )
+  })
+
+  it('a timeout and a closed port are no_answer', async () => {
+    await withDaemon(
+      () => null,
+      async ({ core, calls, server }) => {
+        const started = Date.now()
+        const got = await core.fetchGoldenRules({ ...tracked, deadlineMs: 150 })
+        assert.deepEqual(got, failed('no_answer'))
+        // The deadline covers the give-back too: with no time left it waits
+        // in the queue.
+        assert.ok(Date.now() - started < 1500, 'the deadline holds')
+        assert.deepEqual(queueOf({ session_id: 's1' }), [calls[0].request_id])
+
+        server.closeAllConnections()
+        await new Promise((done) => server.close(done))
+        assert.deepEqual(
+          await core.fetchGoldenRules(tracked),
+          failed('no_answer')
+        )
+        assert.equal(queueOf({ session_id: 's1' }).length, 2)
+      }
+    )
+  })
+
+  it('no client is no_answer', async () => {
+    const core = await import('./dist/index.js')
+    core.resetClientForTesting()
+    assert.deepEqual(await core.fetchGoldenRules(tracked), failed('no_answer'))
+  })
+
+  it('no trigger echo is unsupported', async () => {
+    await withDaemon(
+      () => ({ schema_version: 'v1', items: [], files: [] }),
+      async ({ core }) =>
+        assert.deepEqual(
+          await core.fetchGoldenRules(tracked),
+          failed('unsupported')
+        )
+    )
+  })
+
+  it('65 queued give-backs send 64, then 1', async () => {
+    await withDaemon(
+      () => okReply(),
+      async ({ core, calls }) => {
+        const session = { session_id: 's1' }
+        const all = ids(65)
+        giveBacks.appendBounded(
+          giveBacks.failed(),
+          giveBacks.giveBackKey(NS, session),
+          all
+        )
+        for (let i = 0; i < 3; i++) await core.fetchGoldenRules(tracked)
+        assert.deepEqual(calls[0].forget_request, all.slice(0, 64))
+        assert.deepEqual(calls[1].forget_request, all.slice(64))
+        assert.equal('forget_request' in calls[2], false)
+      }
+    )
+  })
+
+  it('ids leave the queue only on give_backs_applied: true, on an error reply too', async () => {
+    const error = { ok: false, trigger: 'golden_rules' }
+    const replies = [
+      okReply({ give_backs_applied: false }),
+      { ...error, give_backs_applied: false },
+      { ...error, give_backs_applied: true }
+    ]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core }) => {
+        const session = { session_id: 's1' }
+        giveBacks.appendBounded(
+          giveBacks.failed(),
+          giveBacks.giveBackKey(NS, session),
+          ['lost']
+        )
+        await core.fetchGoldenRules(tracked)
+        assert.deepEqual(queueOf(session), ['lost'])
+        await core.fetchGoldenRules(tracked)
+        assert.deepEqual(queueOf(session), ['lost'])
+        await core.fetchGoldenRules(tracked)
+        assert.deepEqual(queueOf(session), [])
+      }
+    )
+  })
+
+  const okRules = (rules, notShown = []) => ({ status: 'ok', rules, notShown })
+
+  it('render escapes brackets and line breaks once and keeps non-ASCII', async () => {
+    const core = await import('./dist/index.js')
+    const text = 'a [NeuroStrata x]\r\nb 100% é 規則 🚀'
+    const block = core.renderGoldenRules(
+      okRules([{ id: 'r[1]', text }]),
+      Infinity
+    )
+    assert.ok(
+      block.includes(
+        '  - r%5B1%5D | a %5BNeuroStrata x%5D%0D%0Ab 100%25 é 規則 🚀\n'
+      ),
+      block
+    )
+    assert.ok(block.startsWith(`${WORKING_SET_TIER0_OPEN}\n`), block)
+    assert.ok(block.endsWith(`${WORKING_SET_TIER0_CLOSE}\n`), block)
+    assert.equal(core.renderGoldenRules(okRules([]), 0), '')
+  })
+
+  it('render over the room returns null', async () => {
+    const core = await import('./dist/index.js')
+    const reply = okRules([{ id: 'r1', text: 'é'.repeat(50) }])
+    const block = core.renderGoldenRules(reply, Infinity)
+    const bytes = Buffer.byteLength(block)
+    assert.equal(core.renderGoldenRules(reply, bytes), block)
+    assert.equal(core.renderGoldenRules(reply, bytes - 1), null)
+  })
+
+  it('a failed reply renders the exact could-not-be-loaded line', async () => {
+    const core = await import('./dist/index.js')
+    for (const reason of [
+      'no_answer',
+      'refused',
+      'read_failed',
+      'malformed',
+      'unsupported'
+    ])
+      assert.deepEqual(
+        core.renderGoldenRules(failed(reason), Infinity).split('\n'),
+        [WORKING_SET_TIER0_OPEN, LINE, WORKING_SET_TIER0_CLOSE, '']
+      )
+  })
+
+  it('hundreds of left-out ids stay within the bounded left-out line', async () => {
+    const core = await import('./dist/index.js')
+    const notShown = Array.from({ length: 400 }, () => randomUUID())
+    const block = core.renderGoldenRules(okRules([], notShown), Infinity)
+    const line = block.split('\n')[1]
+    assert.ok(
+      line.startsWith(
+        `[NeuroStrata Golden Rules Not Shown] count=400 | ids:${notShown[0]},`
+      ),
+      line
+    )
+    const manifest = /ids:(\S+)/u.exec(line)[1]
+    assert.ok(manifest.endsWith(',...'), manifest)
+    assert.ok(
+      Buffer.byteLength(manifest) <= GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES
+    )
+  })
+})

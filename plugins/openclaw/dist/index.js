@@ -3111,6 +3111,34 @@ function decodeSessionReportReply(envelope, id) {
     const handoffs = fields.handoffs.filter((h) => typeof h === 'object' && h !== null && !Array.isArray(h));
     return { ok: true, status: 200, handoffs };
 }
+/** Marks `err` with its kind. The error itself stays as it is, so callers that
+ *  read its message, name or cause see no difference. */
+function mcpError(kind, err) {
+    return Object.assign(err, { kind });
+}
+function mcpErrorKind(err) {
+    return err?.kind;
+}
+/** Waits for `work` at most `timeoutMs` (no limit when undefined); false when
+ *  the time ran out first. `work` goes on in the background then. */
+async function finishedWithin(work, timeoutMs) {
+    if (timeoutMs === undefined) {
+        await work;
+        return true;
+    }
+    let timer;
+    try {
+        return await Promise.race([
+            work.then(() => true),
+            new Promise((resolve) => {
+                timer = setTimeout(() => resolve(false), timeoutMs);
+            })
+        ]);
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
 export class NeuroStrataMCPClient {
     endpoint;
     token;
@@ -3147,10 +3175,18 @@ export class NeuroStrataMCPClient {
             return true;
         return this.flushSessionEvents(this.pendingRoot);
     }
-    async callTool(name, args) {
-        await this.flushWatchedSessionEvents();
+    /** `timeoutMs` bounds the whole call, queued reports included; without it
+     *  the request alone has the client's own timeout. */
+    async callTool(name, args, timeoutMs) {
+        const started = performance.now();
+        await finishedWithin(this.flushWatchedSessionEvents(), timeoutMs);
+        const left = timeoutMs === undefined
+            ? undefined
+            : timeoutMs - (performance.now() - started);
+        if (left !== undefined && left <= 0)
+            throw mcpError('no_answer', new Error(`request timed out after ${timeoutMs}ms`));
         const id = ++this.requestId;
-        const response = await this.post(buildToolCallRequest(id, name, args));
+        const response = await this.post(buildToolCallRequest(id, name, args), left);
         // Compute tool text once; scan only error channel for advisory marker.
         const text = response.result === undefined || response.result === null
             ? ''
@@ -3164,15 +3200,15 @@ export class NeuroStrataMCPClient {
             })();
         if (response.error) {
             this.pendingDaemonAdvisory = extractDaemonMemoryAdvisory(typeof response.error.message === 'string' ? response.error.message : '');
-            throw new Error(`[${response.error.code ?? '?'}] ${response.error.message ?? 'tool call failed'}`);
+            throw mcpError('tool_failed', new Error(`[${response.error.code ?? '?'}] ${response.error.message ?? 'tool call failed'}`));
         }
         if (response.result === undefined || response.result === null) {
             this.pendingDaemonAdvisory = null;
-            throw new Error(`${name} returned no result`);
+            throw mcpError('malformed', new Error(`${name} returned no result`));
         }
         if (response.result.isError) {
             this.pendingDaemonAdvisory = extractDaemonMemoryAdvisory(text);
-            throw new Error(`${name} failed: ${text}`);
+            throw mcpError('tool_failed', new Error(`${name} failed: ${text}`));
         }
         this.pendingDaemonAdvisory = null;
         return text;
@@ -3187,9 +3223,11 @@ export class NeuroStrataMCPClient {
             this.reportsInFlight--;
         }
     }
-    /** True when a context-emptying report is queued/in flight, so epoch is unsure. */
-    async recallEpochUnsure() {
-        await this.flushWatchedSessionEvents();
+    /** True when a context-emptying report is queued/in flight, so epoch is
+     *  unsure, or when `timeoutMs` ran out before that was known. */
+    async recallEpochUnsure(timeoutMs) {
+        if (!(await finishedWithin(this.flushWatchedSessionEvents(), timeoutMs)))
+            return true;
         return this.pendingRoot !== null || this.reportsInFlight > 0;
     }
     /** The daemon's context epoch this process last saw for a session, if
@@ -3379,7 +3417,7 @@ export class NeuroStrataMCPClient {
         const id = ++this.requestId;
         const response = await this.post(buildToolsListRequest(id), timeoutMs);
         if (response.error)
-            throw new Error(`[${response.error.code ?? '?'}] ${response.error.message ?? 'tools/list failed'}`);
+            throw mcpError('tool_failed', new Error(`[${response.error.code ?? '?'}] ${response.error.message ?? 'tools/list failed'}`));
         return extractToolNames(response.result);
     }
     async post(body, timeoutMs = this.timeoutMs) {
@@ -3394,12 +3432,16 @@ export class NeuroStrataMCPClient {
                 signal: controller.signal
             });
             if (!response.ok)
-                throw new Error(`HTTP ${response.status} ${response.statusText}`);
+                throw mcpError(response.status === 401 || response.status === 403
+                    ? 'refused'
+                    : 'no_answer', new Error(`HTTP ${response.status} ${response.statusText}`));
             return (await response.json());
         }
         catch (err) {
             if (err instanceof Error && err.name === 'AbortError')
-                throw new Error(`request timed out after ${effectiveTimeoutMs}ms`);
+                throw mcpError('no_answer', new Error(`request timed out after ${effectiveTimeoutMs}ms`));
+            if (err instanceof Error && mcpErrorKind(err) === undefined)
+                throw mcpError(err instanceof SyntaxError ? 'malformed' : 'no_answer', err);
             throw err;
         }
         finally {
@@ -7697,8 +7739,15 @@ function dropSent(map, key, sent) {
     else
         map.delete(key);
 }
+/** Keeps `requests` to be given back with the session's next call. */
+function queueGiveBacks(key, requests) {
+    appendBounded(failedGiveBacks, key, requests, {
+        collapseOnOverflow: FORGET_ALL_MARKER,
+        onKeyEvict: noteGiveBackEvicted
+    });
+}
 /** Gives `requests` back; on failure they are kept for the next call. */
-async function giveBackRequests(namespace, session, requests) {
+async function giveBackRequests(namespace, session, requests, timeoutMs) {
     if (!mcpClient || requests.length === 0 || !session.session_id)
         return;
     const evictedAt = evictedGiveBackKeys.get(giveBackKey(namespace, session));
@@ -7709,15 +7758,12 @@ async function giveBackRequests(namespace, session, requests) {
             files: [],
             ...session,
             forget_request: requests
-        });
+        }, timeoutMs);
         if (requests.includes(FORGET_ALL_MARKER))
             forgetGiveBackEvicted(giveBackKey(namespace, session), evictedAt);
     }
     catch {
-        appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests, {
-            collapseOnOverflow: FORGET_ALL_MARKER,
-            onKeyEvict: noteGiveBackEvicted
-        });
+        queueGiveBacks(giveBackKey(namespace, session), requests);
     }
 }
 /** Settles `requests` on daemon; on failure queues for next touch. */
@@ -7736,6 +7782,186 @@ async function settleRequests(namespace, session, requests) {
     catch {
         appendBounded(settledPending, giveBackKey(namespace, session), requests);
     }
+}
+function touchSession(sessionId, agentId) {
+    return { session_id: sessionId, ...(agentId ? { agent_id: agentId } : {}) };
+}
+/** Decides whether a call can be tracked and collects what it carries for its
+ *  session: queued give-backs, or one wildcard that covers them, and queued
+ *  settlements. `maxIds` caps each list; the rest waits for the next call. */
+async function preparePlanCall(client, namespace, opts) {
+    // While the daemon may not have the context reset yet, or without a
+    // session no lifecycle report can reset, the call is stateless:
+    // everything is sent, nothing is recorded.
+    const unsure = await client
+        .recallEpochUnsure?.(opts.timeoutMs)
+        .catch(() => true);
+    const sessionId = unsure || opts.stateless ? undefined : opts.sessionId || undefined;
+    const session = sessionId
+        ? touchSession(sessionId, opts.agentId)
+        : {};
+    const key = giveBackKey(namespace, session);
+    // Another touch may add to the queue while this call is in flight; every
+    // change replaces the list, so the reference tells whether one did.
+    const queuedBefore = sessionId ? failedGiveBacks.get(key) : undefined;
+    const forgetAll = Boolean(sessionId && (opts.forgetAll || giveBackOverflowRecovery(key)));
+    const evictedAt = evictedGiveBackKeys.get(key);
+    const forget = forgetAll
+        ? [FORGET_ALL_MARKER]
+        : (queuedBefore ?? []).slice(0, opts.maxIds);
+    const settled = sessionId
+        ? (settledPending.get(key) ?? []).slice(0, opts.maxIds)
+        : [];
+    return {
+        session,
+        key,
+        requestId: randomUUID(),
+        forget,
+        controls: {
+            ...(forget.length > 0 ? { forget_request: forget } : {}),
+            ...(settled.length > 0 ? { settled } : {})
+        },
+        taken() {
+            if (forget.length > 0) {
+                // Drop only what this call sent. A give-back that failed meanwhile and
+                // was folded into a queued wildcard keeps that wildcard for next time.
+                const queuedNow = failedGiveBacks.get(key);
+                const sent = forgetAll ? [...(queuedBefore ?? []), ...forget] : forget;
+                dropSent(failedGiveBacks, key, queuedNow !== queuedBefore && queuedNow?.includes(FORGET_ALL_MARKER)
+                    ? sent.filter((r) => r !== FORGET_ALL_MARKER)
+                    : sent);
+                if (forget.includes(FORGET_ALL_MARKER))
+                    forgetGiveBackEvicted(key, evictedAt);
+            }
+            if (settled.length > 0)
+                dropSent(settledPending, key, settled);
+        }
+    };
+}
+/** This bundle takes its Golden Rules from the daemon. The daemon looks for
+ *  this export before it stops writing rules to the session file. */
+export const RULES_FROM_DAEMON = true;
+/** The daemon refuses a golden_rules call with more ids than this in
+ *  `forget_request` or in `settled`. */
+const GOLDEN_RULES_MAX_CONTROL_IDS = 64;
+const GOLDEN_RULES_FAILED_LINE = 'Golden Rules could not be loaded; they will be sent when NeuroStrata answers.';
+/** Reads a golden_rules reply, without `request`. One bad entry fails the
+ *  whole reply: a skipped rule would look like a rule that does not exist. */
+function parseGoldenRules(body) {
+    if (body.trigger !== 'golden_rules')
+        return { status: 'failed', reason: 'unsupported' };
+    if (body.ok === false)
+        return { status: 'failed', reason: 'read_failed' };
+    const malformed = { status: 'failed', reason: 'malformed' };
+    if (body.ok !== true ||
+        !Array.isArray(body.golden_rules) ||
+        !Array.isArray(body.not_shown))
+        return malformed;
+    const rules = [];
+    for (const entry of body.golden_rules) {
+        const { id, text } = asRecord(entry);
+        if (typeof id !== 'string' || !id || typeof text !== 'string')
+            return malformed;
+        rules.push({ id, text });
+    }
+    const notShown = [];
+    for (const entry of body.not_shown) {
+        const { id } = asRecord(entry);
+        if (typeof id !== 'string' || !id)
+            return malformed;
+        notShown.push(id);
+    }
+    return { status: 'ok', rules, notShown };
+}
+/**
+ * Asks the daemon for Golden Rules. `tracked`: those this context does not
+ * hold yet, pending until the caller settles or gives back `request`. `whole`:
+ * every rule each time, for a host that rebuilds its prompt.
+ * `contextEmptied` makes the daemon forget what this context held.
+ * `deadlineMs` bounds everything done here, the give-back after a failure
+ * included; a give-back with no time left waits for the session's next call.
+ */
+export async function fetchGoldenRules(opts) {
+    const client = mcpClient;
+    if (!client)
+        return { status: 'failed', reason: 'no_answer' };
+    const { namespace, sessionId, deadlineMs } = opts;
+    const started = performance.now();
+    const left = () => deadlineMs === undefined
+        ? undefined
+        : Math.max(0, deadlineMs - (performance.now() - started));
+    const whole = opts.mode === 'whole';
+    const plan = await preparePlanCall(client, namespace, {
+        sessionId,
+        agentId: opts.agentId,
+        stateless: whole,
+        forgetAll: opts.contextEmptied,
+        maxIds: GOLDEN_RULES_MAX_CONTROL_IDS,
+        timeoutMs: left()
+    });
+    const tracked = plan.session.session_id !== undefined;
+    // A stateless call cannot carry the wildcard: the next tracked one does.
+    if (!whole && !tracked && sessionId && opts.contextEmptied)
+        queueGiveBacks(giveBackKey(namespace, touchSession(sessionId, opts.agentId)), [FORGET_ALL_MARKER]);
+    let reply;
+    let body = {};
+    try {
+        body = asRecord(JSON.parse(await client.callTool('neurostrata_context_plan', {
+            namespace,
+            trigger: 'golden_rules',
+            ...plan.session,
+            ...(tracked
+                ? { request_id: plan.requestId, pending: true, ...plan.controls }
+                : { stateless: true }),
+            ...(whole ? { whole_list: true } : { reports_resets: true }),
+            ...(!whole && opts.maxBytes !== undefined
+                ? { max_bytes: opts.maxBytes }
+                : {})
+        }, left())));
+        reply = parseGoldenRules(body);
+    }
+    catch (err) {
+        const kind = mcpErrorKind(err) ?? 'malformed';
+        reply = {
+            status: 'failed',
+            reason: kind === 'tool_failed' ? 'read_failed' : kind
+        };
+    }
+    if (!tracked)
+        return reply;
+    // An error reply can have applied them too, and an untracked one has not.
+    const applied = body.trigger === 'golden_rules' && body.give_backs_applied === true;
+    if (applied)
+        plan.taken();
+    if (reply.status === 'failed') {
+        // The daemon may still finish the call and record rules never shown.
+        await giveBackRequests(namespace, plan.session, [...(applied ? [] : plan.forget), plan.requestId], left());
+        return reply;
+    }
+    // An older daemon sends no `tracked`; its give-backs tell the same.
+    const recorded = reply.rules.length > 0 &&
+        (typeof body.tracked === 'boolean'
+            ? body.tracked
+            : body.give_backs_applied !== false);
+    return recorded ? { ...reply, request: plan.requestId } : reply;
+}
+/** The Golden Rules block of `reply`: each rule whole on one line, then the
+ *  left-out line, or the line that says the read failed. Empty when no rule is
+ *  owed; null when the block is over `room` bytes. */
+export function renderGoldenRules(reply, room) {
+    let lines;
+    if (reply.status === 'failed')
+        lines = `${GOLDEN_RULES_FAILED_LINE}\n`;
+    else {
+        const { rules, notShown } = reply;
+        lines = rules.map((rule) => wsGoldenProjection(rule, rule.text)).join('');
+        if (notShown.length > 0)
+            lines += wsRulesNotShownLine(notShown.map((id) => ({ id, summary: '', key: id })), notShown.length);
+    }
+    if (lines === '')
+        return '';
+    const block = `${WORKING_SET_TIER0_OPEN}\n${lines}${WORKING_SET_TIER0_CLOSE}\n`;
+    return Buffer.byteLength(block) > room ? null : block;
 }
 /**
  * Files the before-handler looked up for a call it let run, by
@@ -8068,17 +8294,13 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     const files = [...new Set(filePaths.map((f) => f.trim()))].filter(Boolean);
     if (files.length === 0 || !mcpClient)
         return [];
-    // While the daemon may not have the context reset yet, or without a
-    // session no lifecycle report can reset, the call is stateless:
-    // everything is sent, nothing is recorded.
-    const unsure = await mcpClient.recallEpochUnsure?.().catch(() => true);
-    const sessionId = unsure || opts?.stateless ? undefined : opts?.sessionId || undefined;
-    const session = sessionId
-        ? {
-            session_id: sessionId,
-            ...(opts?.agentId ? { agent_id: opts.agentId } : {})
-        }
-        : {};
+    const plan = await preparePlanCall(mcpClient, namespace, {
+        sessionId: opts?.sessionId,
+        agentId: opts?.agentId,
+        stateless: opts?.stateless
+    });
+    const { session, requestId } = plan;
+    const sessionId = session.session_id;
     // The epoch this process last saw from the daemon, sent so a clear or
     // compaction from another process cannot hide memories (F0373). An
     // unknown epoch is left out, not sent as 0: a process with no epoch has
@@ -8087,9 +8309,8 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     // and Codex start a new process for every hook, so a 0 here would make
     // every touch look stale and send a file's memories again on each touch.
     // The reply gives the value for the next touch in this process.
-    const epochKey = giveBackKey(namespace, session);
     const knownEpoch = sessionId
-        ? mcpClient.knownContextEpoch(epochKey)
+        ? mcpClient.knownContextEpoch(plan.key)
         : undefined;
     // The caller's worktree, so the daemon reads that checkout's generation
     // and records the lookup in that checkout's session ledger.
@@ -8106,16 +8327,6 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         ...session,
         ...statelessSession
     };
-    const requestId = randomUUID();
-    const retryKey = giveBackKey(namespace, session);
-    // Another touch may add to the queue while this call is in flight; every
-    // change replaces the list, so the reference tells whether one did.
-    const queuedBefore = sessionId ? failedGiveBacks.get(retryKey) : undefined;
-    const queuedRetry = [...(queuedBefore ?? [])];
-    const overflowRecovery = Boolean(sessionId && giveBackOverflowRecovery(retryKey));
-    const evictedAt = evictedGiveBackKeys.get(retryKey);
-    const retry = overflowRecovery ? [FORGET_ALL_MARKER] : queuedRetry;
-    const settled = sessionId ? (settledPending.get(retryKey) ?? []) : [];
     const pending = Boolean(sessionId && opts?.pending);
     let body;
     try {
@@ -8125,26 +8336,13 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             request_id: requestId,
             ...(knownEpoch !== undefined ? { known_epoch: knownEpoch } : {}),
             ...(pending ? { pending: true } : {}),
-            ...(retry.length > 0 ? { forget_request: retry } : {}),
-            ...(settled.length > 0 ? { settled } : {})
+            ...plan.controls
         })));
-        if (retry.length > 0) {
-            // Drop only what this call sent. A give-back that failed meanwhile and
-            // was folded into a queued wildcard keeps that wildcard for next time.
-            const queuedNow = failedGiveBacks.get(retryKey);
-            const sent = [...queuedRetry, ...retry];
-            dropSent(failedGiveBacks, retryKey, queuedNow !== queuedBefore && queuedNow?.includes(FORGET_ALL_MARKER)
-                ? sent.filter((r) => r !== FORGET_ALL_MARKER)
-                : sent);
-            if (retry.includes(FORGET_ALL_MARKER))
-                forgetGiveBackEvicted(retryKey, evictedAt);
-        }
-        if (settled.length > 0)
-            dropSent(settledPending, retryKey, settled);
+        plan.taken();
         // Adopt the daemon's epoch: the next touch compares against it, not
         // against this process's memory of an older one (F0373).
         if (sessionId && mcpClient)
-            mcpClient.noteContextEpoch(epochKey, body.context_epoch);
+            mcpClient.noteContextEpoch(plan.key, body.context_epoch);
         // A daemon older than file_touch answers as the old planner: each file
         // is looked up as a plain memories_for_file call, as before.
         if (!Array.isArray(body.files)) {
@@ -8175,7 +8373,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             return [];
         // Give back directly (daemon owns pending state). On failure it is
         // queued and resent with this session's next file touch.
-        await giveBackRequests(namespace, session, [...retry, requestId]);
+        await giveBackRequests(namespace, session, [...plan.forget, requestId]);
         return [];
     }
     const out = [];

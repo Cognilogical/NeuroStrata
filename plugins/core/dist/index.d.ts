@@ -394,11 +394,14 @@ export declare class NeuroStrataMCPClient {
     flushPendingAdvisory(): string | null;
     /** Flush queued reports for watched folder; false if any remain. */
     flushWatchedSessionEvents(): Promise<boolean>;
-    callTool(name: string, args: unknown): Promise<string>;
+    /** `timeoutMs` bounds the whole call, queued reports included; without it
+     *  the request alone has the client's own timeout. */
+    callTool(name: string, args: unknown, timeoutMs?: number): Promise<string>;
     /** Send one lifecycle report as MCP tool call; never throws. */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
-    /** True when a context-emptying report is queued/in flight, so epoch is unsure. */
-    recallEpochUnsure(): Promise<boolean>;
+    /** True when a context-emptying report is queued/in flight, so epoch is
+     *  unsure, or when `timeoutMs` ran out before that was known. */
+    recallEpochUnsure(timeoutMs?: number): Promise<boolean>;
     /** The daemon's context epoch this process last saw for a session, if
      *  any. Unknown after a restart: the touch then sends no known_epoch and
      *  its reply gives the value (F0373). */
@@ -1056,6 +1059,45 @@ export declare const __giveBackTest: {
     resetEvicted: () => void;
     recoveryWindowMs: number;
 };
+/** This bundle takes its Golden Rules from the daemon. The daemon looks for
+ *  this export before it stops writing rules to the session file. */
+export declare const RULES_FROM_DAEMON = true;
+export type GoldenRulesReply = {
+    status: 'ok';
+    rules: {
+        id: string;
+        text: string;
+    }[];
+    /** Ids of owed rules that did not fit. */
+    notShown: string[];
+    /** Settles or gives back every rule of this reply; absent when the
+     *  daemon recorded nothing. */
+    request?: string;
+} | {
+    status: 'failed';
+    reason: 'no_answer' | 'refused' | 'read_failed' | 'malformed' | 'unsupported';
+};
+/**
+ * Asks the daemon for Golden Rules. `tracked`: those this context does not
+ * hold yet, pending until the caller settles or gives back `request`. `whole`:
+ * every rule each time, for a host that rebuilds its prompt.
+ * `contextEmptied` makes the daemon forget what this context held.
+ * `deadlineMs` bounds everything done here, the give-back after a failure
+ * included; a give-back with no time left waits for the session's next call.
+ */
+export declare function fetchGoldenRules(opts: {
+    namespace: string;
+    sessionId?: string | null;
+    agentId?: string | null;
+    mode: 'tracked' | 'whole';
+    maxBytes?: number;
+    contextEmptied?: boolean;
+    deadlineMs?: number;
+}): Promise<GoldenRulesReply>;
+/** The Golden Rules block of `reply`: each rule whole on one line, then the
+ *  left-out line, or the line that says the read failed. Empty when no rule is
+ *  owed; null when the block is over `room` bytes. */
+export declare function renderGoldenRules(reply: GoldenRulesReply, room: number): string | null;
 /** Key of one remembered memory: namespace, id and content revision. */
 declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;
 /** Records the memories a before-handler lookup delivered for `path`. An
