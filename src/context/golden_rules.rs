@@ -246,7 +246,8 @@ pub async fn golden_rules_plan(
     let applied = reply.is_some();
     let mut echoes = Vec::new();
     if golden.reports_resets.is_some() {
-        echoes.push(("tracked", applied));
+        let tracked = reply.as_ref().is_some_and(|rc| !rc.ended);
+        echoes.push(("tracked", tracked));
     }
     if golden.give_back_only {
         return plan_reply(Vec::new(), Vec::new(), applied, &echoes);
@@ -319,38 +320,32 @@ pub async fn golden_rules_plan(
             // in between.
             let _turn = delivered.reply_turn();
             let chosen = select(&|e| {
-                let key = golden_rule_meta_key(e);
-                if reporting {
-                    // An ended session hides nothing, as on file touch.
-                    delivered.suppresses_delivery(&rc.scope, &key)
-                } else {
-                    delivered.is_delivered(&rc.scope, &key)
-                }
+                !rc.ended && delivered.is_delivered(&rc.scope, &golden_rule_meta_key(e))
             });
-            let keys_of = |i: usize| {
-                let entry = &entries[i];
+            let keys_of = |entry: &Value| {
                 [
                     golden_rule_meta_key(entry),
                     delivery_key(&id_of(entry), &text(entry)),
                 ]
             };
             if reporting {
-                // The context has, or gets now, the current version of these
-                // rules, so an older one no longer counts as held. Held ones
-                // too: a claim can have sent the newer version. Safe before
-                // the record, whatever its outcome: dropping a key can only
-                // send a rule again.
-                for &i in chosen.shown.iter().chain(&chosen.held) {
-                    delivered.drop_older_versions(&rc.scope, &id_of(&entries[i]), &keys_of(i));
-                }
+                // Deferred rules too: file touch or a claim can have sent a
+                // version this reply has no room for. Safe before the record,
+                // whatever its outcome: it can only send a rule again.
+                let current = entries.iter().map(|e| (id_of(e), keys_of(e))).collect();
+                delivered.drop_older_versions(&rc.scope, &current);
             }
             if delivered.epoch(&rc.scope) != rc.epoch {
                 // A new context holds nothing: send as untracked, record nothing.
                 select(&|_| false)
-            } else if chosen.shown.is_empty() || (reporting && delivered.is_ended(&rc.scope)) {
+            } else if chosen.shown.is_empty() || rc.ended {
                 chosen
             } else {
-                let keys: Vec<String> = chosen.shown.iter().flat_map(|&i| keys_of(i)).collect();
+                let keys: Vec<String> = chosen
+                    .shown
+                    .iter()
+                    .flat_map(|&i| keys_of(&entries[i]))
+                    .collect();
                 #[cfg(test)]
                 if let Some(hook) = take_hook(HookPoint::Record) {
                     hook();
@@ -3209,6 +3204,45 @@ mod plan_tests {
         assert_eq!(texts(&back), strings(&["text A"]), "{back}");
     }
 
+    /// File touch records text B's text key only, on the main session.
+    #[tokio::test]
+    async fn a_rule_changed_back_after_a_file_touch_is_sent_again() {
+        let (_tmp, store) = temp_store().await;
+        let ledger = started();
+        let write = |text: &'static str| put(&store, NS, "gr-1", "rule", text, governed_meta());
+        write("text A").await;
+        call(&store, &ledger, reporting("r1", &[])).await;
+        write("text B").await;
+        let touched = touch(&store, &ledger, json!({"session_id": "s1"})).await;
+        assert!(touched.to_string().contains("text B"), "{touched}");
+        let seen = call(&store, &ledger, reporting("r2", &["r1"])).await;
+        assert_eq!(shown(&seen), strings(&["gr-1"]), "{seen}");
+        write("text A").await;
+        let back = call(&store, &ledger, reporting("r3", &["r2"])).await;
+        assert!(texts(&back)[0].contains("text A"), "{back}");
+    }
+
+    /// Text B does not fit the one call made while it is current. The
+    /// context may still have got it elsewhere, so A no longer counts.
+    #[tokio::test]
+    async fn a_rule_changed_back_after_a_deferral_is_sent_again() {
+        let (_tmp, store) = temp_store().await;
+        let ledger = started();
+        for args in [reporting as fn(&str, &[&str]) -> Value, sub_reporting] {
+            pinned(&store, "gr-1", "text A").await;
+            call(&store, &ledger, args("r1", &[])).await;
+            let held = call(&store, &ledger, args("r2", &["r1"])).await;
+            assert!(shown(&held).is_empty(), "{held}");
+            pinned(&store, "gr-1", "text B").await;
+            let small = merged(args("r3", &[]), json!({"max_bytes": 1}));
+            let deferred = call(&store, &ledger, small).await;
+            assert_eq!(not_shown(&deferred), strings(&["gr-1"]), "{deferred}");
+            pinned(&store, "gr-1", "text A").await;
+            let back = call(&store, &ledger, args("r4", &[])).await;
+            assert_eq!(texts(&back), strings(&["text A"]), "{back}");
+        }
+    }
+
     #[tokio::test]
     async fn a_call_after_session_end_hides_nothing() {
         let (_tmp, store) = three_rules().await;
@@ -3220,7 +3254,67 @@ mod plan_tests {
         for (request, settles) in [("r3", vec![]), ("r4", vec!["r3"])] {
             let reply = call(&store, &ledger, sub_reporting(request, &settles)).await;
             assert_eq!(shown(&reply).len(), 3, "{reply}");
+            assert_eq!(reply["tracked"], json!(false), "{reply}");
         }
+    }
+
+    /// The end is read when the call opens: a resume that lands while the
+    /// rules are being read must not let the ended call's record in.
+    #[tokio::test]
+    async fn a_resume_during_an_ended_call_records_nothing() {
+        let (_tmp, store) = three_rules().await;
+        let ledger = started();
+        ledger.end_session(&scope());
+        let resuming = ledger.clone();
+        let _hook = set_after_open_hook(move || {
+            resuming.begin_session_epoch(&scope(), EpochStart::Resume);
+        });
+        let ended = call(&store, &ledger, reporting("r1", &[])).await;
+        assert_eq!(shown(&ended).len(), 3, "{ended}");
+        assert_eq!(ended["tracked"], json!(false), "{ended}");
+        let next = call(&store, &ledger, reporting("r2", &["r1"])).await;
+        assert_eq!(next["tracked"], json!(true), "{next}");
+        assert_eq!(shown(&next).len(), 3, "nothing was recorded: {next}");
+    }
+
+    /// After a daemon restart the ledger does not know the session that ends.
+    #[tokio::test]
+    async fn an_end_for_an_unknown_session_still_hides_and_records_nothing() {
+        let (_tmp, store) = three_rules().await;
+        let ledger = DeliveredLedger::default();
+        ledger.end_session(&scope());
+        for (request, settles) in [("r1", vec![]), ("r2", vec!["r1"])] {
+            for args in [
+                reporting(request, &settles),
+                sub_reporting(request, &settles),
+            ] {
+                let reply = call(&store, &ledger, args).await;
+                assert_eq!(shown(&reply).len(), 3, "{reply}");
+                assert_eq!(reply["tracked"], json!(false), "{reply}");
+            }
+        }
+        ledger.begin_session_epoch(&scope(), EpochStart::Resume);
+        for args in [reporting("r3", &["r2"]), sub_reporting("r3", &["r2"])] {
+            let reply = call(&store, &ledger, args).await;
+            assert_eq!(reply["tracked"], json!(true), "{reply}");
+            assert_eq!(shown(&reply).len(), 3, "nothing was recorded: {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_subagent_after_the_end_is_not_recorded() {
+        let (_tmp, store) = three_rules().await;
+        let ledger = started();
+        ledger.end_session(&scope());
+        for (request, settles) in [("r1", vec![]), ("r2", vec!["r1"])] {
+            let reply = call(&store, &ledger, sub_reporting(request, &settles)).await;
+            assert_eq!(shown(&reply).len(), 3, "{reply}");
+            assert_eq!(reply["tracked"], json!(false), "{reply}");
+        }
+        ledger.begin_session_epoch(&scope(), EpochStart::Resume);
+        let reply = call(&store, &ledger, sub_reporting("r3", &["r2"])).await;
+        assert_eq!(shown(&reply).len(), 3, "{reply}");
+        assert_eq!(reply["tracked"], json!(true), "{reply}");
     }
 
     /// A call after the end may come from another context that passes this id

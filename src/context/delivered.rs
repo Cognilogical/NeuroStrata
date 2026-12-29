@@ -145,6 +145,10 @@ pub struct ReplyContext {
     pub generation: u64,
     pub request: Option<String>,
     pub pending: bool,
+    /// The session had ended when this reply was opened: leave nothing out
+    /// and record nothing, even if a resume lands before the reply is done.
+    /// Only [`DeliveredLedger::open_reporting`] opens such a reply.
+    pub ended: bool,
 }
 
 /// Plans which items to show once per context epoch.
@@ -297,6 +301,10 @@ struct ScopeState {
     /// An end stopped suppression until the next lifecycle report. The
     /// delivered set stays, so a resume takes the session up where it was.
     ended: bool,
+    /// An end was reported while the ledger did not hold this session, as
+    /// after a daemon restart. Apart from `ended`, because file touch still
+    /// tracks such a session: only [`DeliveredLedger::open_reporting`] reads it.
+    ended_unknown: bool,
 }
 
 impl ScopeState {
@@ -524,11 +532,58 @@ impl Inner {
         self.touch(scope).epoch
     }
 
+    /// See [`DeliveredLedger::open_touch`].
+    fn open_touch(
+        &mut self,
+        scope: &SessionScope,
+        given_back: &[&str],
+        settled: &[&str],
+        open: bool,
+    ) -> Option<(u64, u64)> {
+        for request in settled {
+            self.settle(scope, request);
+        }
+        let epoch = open.then(|| self.begin(scope, EpochStart::Resume));
+        for request in given_back {
+            if *request == "*" {
+                self.forget_all(scope);
+            } else {
+                self.forget_request(scope, request);
+            }
+        }
+        epoch.map(|epoch| {
+            let generation = self.scopes.get(scope).map_or(0, |s| s.forget_generation);
+            (epoch, generation)
+        })
+    }
+
+    /// Whether an end closed this context: its own, or for a subagent its
+    /// parent session's, since a subagent first seen after the end has no
+    /// scope that the end could reach.
+    fn has_ended(&self, scope: &SessionScope) -> bool {
+        let ended = |s: &SessionScope| {
+            self.scopes
+                .get(s)
+                .is_some_and(|state| state.ended || state.ended_unknown)
+        };
+        ended(scope)
+            || scope.agent_id.is_some()
+                && ended(&SessionScope {
+                    agent_id: None,
+                    ..scope.clone()
+                })
+    }
+
     /// Closes the current epoch without emptying the context. The advanced
     /// epoch makes a reply leased before End stale; the delivered set and
     /// request bookkeeping remain available to a later Resume.
     fn end(&mut self, scope: &SessionScope) {
-        if !self.scopes.contains_key(scope) {
+        // Still only a mark from an earlier end: a repeated end is one too.
+        let unknown = self.scopes.get(scope).map_or(true, |s| {
+            s.ended_unknown && s.epoch == 0 && s.requests.is_empty()
+        });
+        if unknown {
+            self.touch(scope).ended_unknown = true;
             return;
         }
         let epoch = self.next_epoch();
@@ -731,22 +786,7 @@ impl DeliveredLedger {
         settled: &[&str],
         open: bool,
     ) -> Option<(u64, u64)> {
-        let mut inner = self.lock();
-        for request in settled {
-            inner.settle(scope, request);
-        }
-        let epoch = open.then(|| inner.begin(scope, EpochStart::Resume));
-        for request in given_back {
-            if *request == "*" {
-                inner.forget_all(scope);
-            } else {
-                inner.forget_request(scope, request);
-            }
-        }
-        epoch.map(|epoch| {
-            let generation = inner.scopes.get(scope).map_or(0, |s| s.forget_generation);
-            (epoch, generation)
-        })
+        self.lock().open_touch(scope, given_back, settled, open)
     }
 
     /// [`Self::begin_epoch`] for `scope` and every other scope of its
@@ -772,6 +812,7 @@ impl DeliveredLedger {
         for s in inner.session_scopes(scope, emptied) {
             if let Some(state) = inner.scopes.get_mut(&s) {
                 state.ended = false;
+                state.ended_unknown = false;
             }
         }
         for s in inner.session_scopes(scope, emptied) {
@@ -780,6 +821,7 @@ impl DeliveredLedger {
         let epoch = inner.begin(scope, start);
         let state = inner.touch(scope);
         state.ended = false;
+        state.ended_unknown = false;
         state.reported = true;
         epoch
     }
@@ -792,7 +834,8 @@ impl DeliveredLedger {
     /// reply leased before End records nothing. It reaches the same scopes
     /// as an emptied context: a named end reaches the base principal's
     /// existing scopes, and a base end every named principal's, subagents
-    /// included.
+    /// included. A session the ledger does not hold gets only a mark, which
+    /// [`Self::open_reporting`] reads and no other caller sees.
     pub fn end_session(&self, scope: &SessionScope) {
         let mut inner = self.lock();
         for s in inner.session_scopes(scope, true) {
@@ -833,8 +876,8 @@ impl DeliveredLedger {
     /// context's clears and compactions, so no lifecycle report has to come
     /// first: a subagent gets its own scope, and a session unknown after a
     /// daemon restart its first epoch. `None` only with `stateless: true` or
-    /// without a session id. The scope can be an ended session's: check with
-    /// [`Self::suppresses_delivery`], and see [`Self::is_ended`].
+    /// without a session id. An ended session is opened too, for its give-backs
+    /// and settlements, with [`ReplyContext::ended`] set under the same lock.
     pub fn open_reporting(
         &self,
         args: &serde_json::Value,
@@ -848,7 +891,10 @@ impl DeliveredLedger {
         let settled = control_ids(args, "settled");
         let given_back: Vec<&str> = given_back.iter().map(String::as_str).collect();
         let settled: Vec<&str> = settled.iter().map(String::as_str).collect();
-        Ok(self
+        let mut inner = self.lock();
+        // Read first: opening a new scope can evict the parent's.
+        let ended = inner.has_ended(&scope);
+        Ok(inner
             .open_touch(&scope, &given_back, &settled, true)
             .map(|(epoch, generation)| ReplyContext {
                 scope,
@@ -856,6 +902,7 @@ impl DeliveredLedger {
                 generation,
                 request: call.request,
                 pending: call.pending,
+                ended,
             }))
     }
 
@@ -903,6 +950,8 @@ impl DeliveredLedger {
             generation,
             request: call.request,
             pending: call.pending,
+            // An end clears `reported`, which this path asks for.
+            ended: false,
         }))
     }
 
@@ -943,22 +992,24 @@ impl DeliveredLedger {
             .is_some_and(|s| !s.ended && s.is_delivered(key))
     }
 
-    /// Whether the session has ended and no lifecycle report has revived it.
-    /// A later session can pass its id by mistake, so what goes out now must
-    /// not count as held once the session resumes.
-    pub fn is_ended(&self, scope: &SessionScope) -> bool {
-        self.lock().scopes.get(scope).is_some_and(|s| s.ended)
-    }
-
-    /// Removes every delivered key of `id` (its [`delivery_key`]s, over text
-    /// or metadata) that is not in `keep`, so a memory changed back to an
-    /// older version is sent again. Requests keep their own key lists: a
-    /// late give-back, settlement or expiry skips a key no longer delivered.
-    pub fn drop_older_versions(&self, scope: &SessionScope, id: &str, keep: &[String]) {
+    /// Forgets superseded deliveries: for each id in `current`, removes every
+    /// delivered key of that id that is not one of its current text and
+    /// metadata keys, so a rule changed back to an earlier version is sent
+    /// again. That also removes keys other tools made from the current
+    /// version in another form, such as a text shown without its banner; a
+    /// removed key can only cause a second copy. Requests keep their own key
+    /// lists: a late give-back, settlement or expiry skips a removed key.
+    pub fn drop_older_versions(
+        &self,
+        scope: &SessionScope,
+        current: &HashMap<String, [String; 2]>,
+    ) {
         if let Some(state) = self.lock().scopes.get_mut(scope) {
             // An id may itself hold a '#'; the hash after the last one never does.
             state.delivered.retain(|key, _| {
-                key.rsplit_once('#').map(|(key_id, _)| key_id) != Some(id) || keep.contains(key)
+                key.rsplit_once('#')
+                    .and_then(|(id, _)| current.get(id))
+                    .map_or(true, |keep| keep.contains(key))
             });
         }
     }
@@ -2371,12 +2422,13 @@ mod tests {
         for held in [&others[..], &old[..], &new[..]] {
             l.mark_delivered(&s, held);
         }
-        l.drop_older_versions(&s, "m1", &new);
+        let current = HashMap::from([("m1".to_string(), new.clone())]);
+        l.drop_older_versions(&s, &current);
         assert!(old.iter().all(|k| !l.is_delivered(&s, k)));
         assert!(new.iter().chain(&others).all(|k| l.is_delivered(&s, k)));
         // A scope the ledger does not hold is not created.
         let unknown = scope("s2", None);
-        l.drop_older_versions(&unknown, "m1", &[]);
+        l.drop_older_versions(&unknown, &current);
         assert_eq!(l.epoch(&unknown), 0);
     }
 
@@ -2393,7 +2445,9 @@ mod tests {
             };
             record("r1", true, &a);
             record("r2", false, &b);
-            l.drop_older_versions(&s, "m1", &[b.clone()]);
+            let current =
+                HashMap::from([("m1".to_string(), [b.clone(), delivery_key("m1", "B meta")])]);
+            l.drop_older_versions(&s, &current);
             if late_give_back {
                 l.forget_request(&s, "r1");
             } else {
@@ -2431,5 +2485,47 @@ mod tests {
             .open_reply(&serde_json::json!({"session_id": "s1"}), "ns")
             .unwrap()
             .is_none());
+    }
+
+    /// Settlements come before the open that expires pending requests, so
+    /// one that arrives past the settle window still counts.
+    #[test]
+    fn reports_resets_settles_a_late_record() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", Some("a1")));
+        let open = |extra: serde_json::Value| {
+            let mut args = serde_json::json!({"session_id": "s1", "agent_id": "a1"});
+            args["settled"] = extra;
+            l.open_reporting(&args, "ns").unwrap().expect("a scope")
+        };
+        let rc = open(serde_json::json!([]));
+        assert!(l
+            .record(&s, Some(rc.epoch), Some("r1"), true, &keys("m1#a"))
+            .is_recorded());
+        age_request(&l, &s, "r1", SETTLE_AFTER + Duration::from_secs(1));
+        open(serde_json::json!(["r1"]));
+        assert!(l.is_delivered(&s, "m1#a"));
+    }
+
+    /// File touch opens a session the ledger did not know when it ended, and
+    /// the other tools leave it untracked, whether or not an end was reported.
+    #[test]
+    fn an_end_for_an_unknown_session_changes_no_other_caller() {
+        for ends in 0..3 {
+            let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+            for _ in 0..ends {
+                l.end_session(&s);
+            }
+            assert_eq!(l.epoch(&s), 0, "{ends} ends");
+            let (epoch, generation) = l.open_touch(&s, &[], &[], true).expect("open");
+            assert_eq!((epoch, generation), (1, 0), "{ends} ends");
+            assert!(l
+                .record(&s, Some(epoch), Some("r1"), false, &keys("m1#a"))
+                .is_recorded());
+            assert!(l.suppresses_delivery(&s, "m1#a"), "{ends} ends");
+            assert!(l
+                .open_reply(&serde_json::json!({"session_id": "s1"}), "ns")
+                .unwrap()
+                .is_none());
+        }
     }
 }
