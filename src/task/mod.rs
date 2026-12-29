@@ -4696,50 +4696,70 @@ fn run_ac4_commit_test_hook(namespace: &str, task_id: &str) {
 #[cfg(not(test))]
 fn run_ac4_commit_test_hook(_namespace: &str, _task_id: &str) {}
 
+/// Completion seam hooks keyed by the Tokio runtime that installed them, as
+/// the task hooks below are: each `#[tokio::test]` owns a runtime, and its
+/// multi-threaded workers share that runtime's id, so a hook reaches only the
+/// completions of the test that set it (#1037).
+#[cfg(test)]
+type RuntimeSeamHooks = std::sync::Mutex<Vec<(tokio::runtime::Id, Ac4CommitTestHookShared)>>;
+
+#[cfg(test)]
+fn set_runtime_seam_hook(hooks: &RuntimeSeamHooks, hook: Option<Ac4CommitTestHook>) {
+    let runtime = tokio::runtime::Handle::current().id();
+    let mut slots = hooks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slots.retain(|(owner, _)| *owner != runtime);
+    if let Some(hook) = hook {
+        slots.push((runtime, std::sync::Arc::from(hook)));
+    }
+}
+
+#[cfg(test)]
+fn run_runtime_seam_hook(hooks: &RuntimeSeamHooks, namespace: &str, id: &str) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let runtime = handle.id();
+    let hook = hooks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(owner, _)| *owner == runtime)
+        .map(|(_, hook)| hook.clone());
+    if let Some(hook) = hook {
+        hook(namespace, id);
+    }
+}
+
 /// F0320 test seam: fires after precheck, before taking the completion claim lock.
 #[cfg(test)]
-static COMPLETE_PRECHECK_TEST_HOOK: std::sync::OnceLock<
-    std::sync::Mutex<Option<Ac4CommitTestHookShared>>,
-> = std::sync::OnceLock::new();
+static COMPLETE_PRECHECK_TEST_HOOKS: RuntimeSeamHooks = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn set_complete_precheck_test_hook(hook: Option<Ac4CommitTestHook>) {
-    let cell = COMPLETE_PRECHECK_TEST_HOOK.get_or_init(|| std::sync::Mutex::new(None));
-    *cell.lock().expect("hook lock") = hook.map(std::sync::Arc::from);
+    set_runtime_seam_hook(&COMPLETE_PRECHECK_TEST_HOOKS, hook);
 }
 
 #[cfg(test)]
 fn run_complete_precheck_test_hook(namespace: &str, task_id: &str) {
-    let hook = COMPLETE_PRECHECK_TEST_HOOK
-        .get()
-        .and_then(|m| m.lock().expect("hook lock").clone());
-    if let Some(hook) = hook {
-        hook(namespace, task_id);
-    }
+    run_runtime_seam_hook(&COMPLETE_PRECHECK_TEST_HOOKS, namespace, task_id);
 }
 
 /// #748 test seam: fires before replay takes the per-task claim lock, after
 /// it has snapshotted an outbox row. The hook may overwrite the row to
 /// simulate a concurrent re-completion.
 #[cfg(test)]
-static REPLAY_OUTBOX_BEFORE_LOCK_HOOK: std::sync::OnceLock<
-    std::sync::Mutex<Option<Ac4CommitTestHookShared>>,
-> = std::sync::OnceLock::new();
+static REPLAY_OUTBOX_BEFORE_LOCK_HOOKS: RuntimeSeamHooks = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn set_replay_outbox_before_lock_hook(hook: Option<Ac4CommitTestHook>) {
-    let cell = REPLAY_OUTBOX_BEFORE_LOCK_HOOK.get_or_init(|| std::sync::Mutex::new(None));
-    *cell.lock().expect("hook lock") = hook.map(std::sync::Arc::from);
+    set_runtime_seam_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOKS, hook);
 }
 
 #[cfg(test)]
 fn run_replay_outbox_before_lock_hook(namespace: &str, row_id: &str) {
-    let hook = REPLAY_OUTBOX_BEFORE_LOCK_HOOK
-        .get()
-        .and_then(|m| m.lock().expect("hook lock").clone());
-    if let Some(hook) = hook {
-        hook(namespace, row_id);
-    }
+    run_runtime_seam_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOKS, namespace, row_id);
 }
 
 #[cfg(not(test))]
@@ -34159,10 +34179,49 @@ mod tests {
         }
     }
 
-    /// The precheck seam is process-global, so tests that drive it take turns.
-    fn complete_precheck_hook_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    /// #1037: a seam hook belongs to the test (runtime) that installed it. A
+    /// completion in another test's runtime must not run it: that runtime may
+    /// be current-thread, where the hook's `block_in_place` panics.
+    #[test]
+    fn completion_seam_hooks_fire_only_in_the_runtime_that_set_them() {
+        let installer = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let other = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (a, b) = (fired.clone(), fired.clone());
+        installer.block_on(async {
+            set_complete_precheck_test_hook(Some(Box::new(move |_, _| {
+                a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })));
+            set_replay_outbox_before_lock_hook(Some(Box::new(move |_, _| {
+                b.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })));
+        });
+        other.block_on(async {
+            run_complete_precheck_test_hook("MyProj", "t-other");
+            run_replay_outbox_before_lock_hook("MyProj", "row-other");
+        });
+        assert_eq!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "another test's runtime ran the hooks"
+        );
+        installer.block_on(async {
+            run_complete_precheck_test_hook("MyProj", "t-own");
+            run_replay_outbox_before_lock_hook("MyProj", "row-own");
+            set_complete_precheck_test_hook(None);
+            set_replay_outbox_before_lock_hook(None);
+            run_complete_precheck_test_hook("MyProj", "t-own");
+        });
+        assert_eq!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the installing runtime runs its own hooks until it clears them"
+        );
     }
 
     /// The write phase runs on the blocking pool: an `io::Error` there must be
@@ -37549,7 +37608,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // holds the serial guard across awaits on purpose
     async fn completion_precheck_does_not_hold_claim_lock() {
-        let _serial = complete_precheck_hook_lock();
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim(&store, &id).await;
@@ -50895,7 +50953,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // holds the serial guard across awaits on purpose
     async fn completion_precheck_before_authorization_does_not_normalize_declarations() {
-        let _serial = complete_precheck_hook_lock();
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim(&store, &id).await; // ses_a holds it
