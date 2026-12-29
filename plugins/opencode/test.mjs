@@ -2,7 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import {
+  RULES_CLOSE,
   RULES_FAILED_BLOCK,
+  RULES_OPEN,
+  startRulesDaemon,
   wholeListHostTests
 } from '../../tests/fixtures/golden-rules-daemon.mjs'
 import {
@@ -1302,6 +1305,43 @@ wholeListHostTests(test, async ({ root, url, namespace, sessionId }) => {
       ...event.system.map((part) => part.text),
       ...event.messages.map((message) => message.content)
     ].join('\n')
+  }
+})
+
+test("an OpenCode child session gets the daemon's rules", async () => {
+  const root = canonicalTempDir('ns-opencode-child-rules-')
+  const daemon = await startRulesDaemon([{ id: 'r1', text: 'Ask first.' }])
+  try {
+    writeMarker(root, 'child-rules')
+    resetClientForTesting()
+    const sessionHooks = new Map()
+    await plugin.initialize({
+      location: { directory: root, project: { root, canonical: root } },
+      session: {
+        hook: (name, fn) => sessionHooks.set(name, fn),
+        get: async ({ sessionID }) =>
+          sessionID === 'ses-child'
+            ? { id: sessionID, parentID: 'ses-parent' }
+            : { id: sessionID }
+      },
+      tool: { hook() {} },
+      config: {
+        namespace: 'child-rules',
+        endpoint: daemon.url,
+        bearerToken: 'tok',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+    })
+    const event = { sessionID: 'ses-child', system: [], messages: [] }
+    await sessionHooks.get('context')(event)
+    assert.deepEqual(
+      event.system.map((part) => part.text),
+      [`${RULES_OPEN}\n  - r1 | Ask first.\n${RULES_CLOSE}\n`]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
   }
 })
 

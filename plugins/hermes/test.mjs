@@ -1282,33 +1282,86 @@ test('a with-session file touch is still sent stateless', async () => {
   }
 })
 
-wholeListHostTests(test, async ({ root, url, namespace, sessionId }) => {
+wholeListHostTests(
+  test,
+  async ({ root, url, namespace, sessionId }) => {
+    const mod = await import('./dist/index.js')
+    mod.resetClientForTesting()
+    mod.resetState()
+    let onTurnEnd
+    await mod.default.setup({
+      projectDir: root,
+      config: {
+        namespace,
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 5000,
+        strictMode: false,
+        intentDetection: { enabled: false, injectReminder: false }
+      },
+      hooks: { onTurnEnd: (fn) => (onTurnEnd = fn) },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    return async (turnId = 'turn-rules') => {
+      const turn = {
+        role: 'assistant',
+        content: 'host text',
+        turnId,
+        sessionId
+      }
+      await onTurnEnd(turn)
+      return turn.content
+    }
+  },
+  { turnTakesSlot: true }
+)
+
+test('Golden Rules: a turn keeps its own project when another one is set up meanwhile, and a frozen turn does not throw', async () => {
   const mod = await import('./dist/index.js')
   mod.resetClientForTesting()
   mod.resetState()
-  let onTurnEnd
-  await mod.default.setup({
-    projectDir: root,
-    config: {
-      namespace,
-      endpoint: url,
-      bearerToken: 'tok',
-      requestTimeoutMs: 5000,
-      strictMode: false,
-      intentDetection: { enabled: false, injectReminder: false }
-    },
-    hooks: { onTurnEnd: (fn) => (onTurnEnd = fn) },
-    logger: { info() {}, warn() {}, error() {} }
+  const daemons = []
+  const roots = []
+  const setup = async (name) => {
+    const daemon = await startRulesDaemon([
+      { id: name, text: `Rule of ${name}.` }
+    ])
+    const root = markerTempDir(`ns-hermes-rules-${name}-`)
+    daemons.push(daemon)
+    roots.push(root)
+    writeGcMarker(root, name)
+    return () =>
+      mod.default.setup({
+        projectDir: root,
+        config: {
+          endpoint: daemon.url,
+          bearerToken: 'tok',
+          strictMode: false,
+          intentDetection: { enabled: false, injectReminder: false }
+        },
+        hooks: {}
+      })
+  }
+  const newTurn = () => ({
+    role: 'assistant',
+    content: 'host text',
+    turnId: 'turn-1',
+    sessionId: 'ses-a'
   })
-  return async (turnId = 'turn-rules') => {
-    const turn = {
-      role: 'assistant',
-      content: 'host text',
-      turnId,
-      sessionId
-    }
-    await onTurnEnd(turn)
-    return turn.content
+  try {
+    const [a, b] = [await setup('project-a'), await setup('project-b')]
+    await a()
+    await mod.default.onTurnEnd(Object.freeze(newTurn()))
+    const turn = newTurn()
+    const ended = mod.default.onTurnEnd(turn)
+    await Promise.all([ended, b()])
+    assert.match(turn.content, /Rule of project-a\./)
+    assert.doesNotMatch(turn.content, /project-b/)
+    assert.deepEqual(daemons[1].state.calls, [])
+  } finally {
+    for (const daemon of daemons) daemon.close()
+    for (const root of roots) removeTree(root, { recursive: true, force: true })
+    mod.resetState()
   }
 })
 

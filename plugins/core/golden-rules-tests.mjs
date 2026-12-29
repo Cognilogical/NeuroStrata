@@ -1071,7 +1071,7 @@ describe('Golden Rules asked from the daemon', () => {
     giveBacks.failed().get(giveBacks.giveBackKey(NS, session)) ?? []
   const ids = (count) => Array.from({ length: count }, (_, i) => `req-${i}`)
 
-  /** A stub daemon. `answer(args)` returns the tool's reply object, or
+  /** A stub daemon. `answer(args, token)` returns the tool's reply object, or
    *  `{ http }` for a bare status, `{ raw }` for the exact tool text,
    *  `{ rpcError }` for a JSON-RPC error, or null to never answer.
    *  `giveBack` answers the other context_plan calls the same way. Lifecycle
@@ -1107,7 +1107,8 @@ describe('Golden Rules asked from the daemon', () => {
         }
         const args = payload.params.arguments
         calls.push(args)
-        const reply = await (isRulesCall(args) ? answer : giveBack)(args)
+        const token = req.headers.authorization?.replace('Bearer ', '')
+        const reply = await (isRulesCall(args) ? answer : giveBack)(args, token)
         if (reply === null) return
         if (reply.http) {
           res.writeHead(reply.http)
@@ -1790,6 +1791,160 @@ describe('Golden Rules asked from the daemon', () => {
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()
+    }
+  })
+
+  it('a frozen host list gets nothing, does not throw, and leaves the other delivery alone', async () => {
+    const root = canonicalTempDir('ns-gr-frozen-')
+    try {
+      await withDaemon(
+        () => whole([RULE]),
+        async ({ core }) => {
+          const scope = wsScope(root)
+          wsParent(root, wsState(scope))
+          const call = async (event) => {
+            event.sessionID = scope.sessionId
+            await core.sessionContextHandler(event, {
+              projectRoot: root,
+              namespace: NS
+            })
+            return JSON.stringify(event)
+          }
+          const user = { role: 'user', content: [{ type: 'text', text: 'hi' }] }
+          const frame = await call({
+            system: Object.freeze([]),
+            messages: [user]
+          })
+          assert.ok(frame.includes('Active Task: task-parent'), frame)
+          const rules = await call({
+            system: [],
+            messages: Object.freeze([user])
+          })
+          assert.ok(rules.includes(RULE.text), rules)
+        }
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('the prefix is the same after the task, turn and epoch change', async () => {
+    const root = canonicalTempDir('ns-gr-same-prefix-')
+    try {
+      await withDaemon(
+        () => whole([RULE, { id: 'rule-2', text: 'Test it.' }]),
+        async ({ core }) => {
+          const scope = wsScope(root)
+          const call = async () => {
+            const event = {
+              sessionID: scope.sessionId,
+              system: [{ type: 'text', text: 'host system' }],
+              messages: [
+                { role: 'user', content: [{ type: 'text', text: 'hello' }] }
+              ]
+            }
+            await core.sessionContextHandler(event, {
+              projectRoot: root,
+              namespace: NS
+            })
+            return event
+          }
+          wsParent(root, wsState(scope, { namespace: NS }))
+          const first = await call()
+          core.incrementSessionEpoch(scope.sessionId)
+          wsParent(
+            root,
+            wsState(scope, { namespace: NS, epoch: 1, turn_seq: 7 }),
+            {
+              task_id: 'task-next'
+            }
+          )
+          const next = await call()
+          const frame = JSON.stringify(next.messages)
+          assert.match(frame, /task-next.*Epoch: 1 \| Turn: 7/)
+          assert.doesNotMatch(JSON.stringify(first.messages), /task-next/)
+          assert.deepEqual(next.system, first.system)
+          assert.equal(first.system.length, 2)
+        }
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a long multibyte rule arrives whole', async () => {
+    const long = { id: 'long', text: `${'規則é🙂'.repeat(3000)} end` }
+    await withDaemon(
+      () => whole([long, RULE]),
+      async ({ core }) =>
+        assert.equal(await ask(core), blockOf(lineOf(long), lineOf(RULE)))
+    )
+  })
+
+  it('a stalled lifecycle report does not make a good answer out of date', async () => {
+    const root = canonicalTempDir('ns-gr-stalled-report-')
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    try {
+      await withDaemon(
+        () => whole([RULE]),
+        async ({ core, state }) => {
+          await core.writeSessionHandoff({
+            hook_event_name: 'PreCompact',
+            session_id: 's1'
+          })
+          state.stallReports = true
+          const started = performance.now()
+          assert.equal(await ask(core), blockOf(lineOf(RULE)))
+          assert.ok(performance.now() - started < 1000)
+        },
+        { projectDir: root }
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a refused token is read again from its file; a configured one is not', async () => {
+    const root = canonicalTempDir('ns-gr-token-')
+    const tokenFile = join(root, 'token')
+    try {
+      const tokens = []
+      await withDaemon(
+        (_args, token) => {
+          tokens.push(token)
+          return token === 'new' ? whole([RULE]) : { http: 401 }
+        },
+        async ({ core, server }) => {
+          const init = (extra) =>
+            core.initialize({
+              config: {
+                namespace: NS,
+                endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+                tokenFile,
+                strictMode: false,
+                ...extra
+              },
+              tool: { hook: async () => {} },
+              hooks: {}
+            })
+          writeFileSync(tokenFile, 'old')
+          await init({})
+          assert.equal(await ask(core), blockOf(LINE))
+          assert.deepEqual(tokens.splice(0), ['old'])
+          writeFileSync(tokenFile, 'new')
+          assert.equal(await ask(core), blockOf(lineOf(RULE)))
+          assert.deepEqual(tokens.splice(0), ['old', 'new'])
+          assert.equal(await ask(core), blockOf(lineOf(RULE)))
+          assert.deepEqual(tokens.splice(0), ['new'])
+
+          await init({ bearerToken: 'mine' })
+          assert.equal(await ask(core), blockOf(LINE))
+          assert.deepEqual(tokens, ['mine'])
+        }
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
     }
   })
 

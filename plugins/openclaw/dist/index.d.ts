@@ -702,7 +702,7 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
 export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, tokenless?: boolean): boolean;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
-    private readonly token;
+    private token;
     private readonly timeoutMs;
     private requestId;
     /** Project folder with pending lifecycle reports to flush before next call. */
@@ -726,13 +726,16 @@ export declare class NeuroStrataMCPClient {
     });
     /** Names this daemon address and token without giving the token away. */
     authBinding(): string;
+    /** Uses `token` from the next request on. */
+    replaceToken(token: string): void;
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
     /** Flush queued reports for watched folder; false if any remain. */
     flushWatchedSessionEvents(): Promise<boolean>;
     /** `timeoutMs` bounds the whole call, queued reports included; without it
-     *  the request alone has the client's own timeout. */
-    callTool(name: string, args: unknown, timeoutMs?: number): Promise<string>;
+     *  the request alone has the client's own timeout. `skipReports` leaves
+     *  queued reports to the next call, for one whose answer they can't change. */
+    callTool(name: string, args: unknown, timeoutMs?: number, skipReports?: boolean): Promise<string>;
     /** Send one lifecycle report as MCP tool call; never throws. */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
     /** True when a context-emptying report is queued/in flight, so epoch is
@@ -1435,6 +1438,9 @@ export declare function renderGoldenRules(reply: GoldenRulesReply, room: number,
  *  count in the order they started, so a late reply never replaces a newer
  *  one. Empty when the project has no rules. */
 export declare function currentRulesBlock(namespace: string, projectRoot: string): Promise<string>;
+/** `currentRulesBlock`, asked now, once `work` has ended, well or not: the
+ *  rules go above what `work` puts into the host's text. */
+export declare function rulesBlockAfter(namespace: string, projectRoot: string, work: Promise<unknown>): Promise<string>;
 /** Key of one remembered memory: namespace, id and content revision. */
 declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;
 /** Records the memories a before-handler lookup delivered for `path`. An

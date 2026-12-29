@@ -86,9 +86,14 @@ export async function startRulesDaemon(rules) {
  * the plugin and returns `call()`: one model call of the host with the text
  * `host text` in it, giving back everything the model sees. Calls name the
  * same turn unless `call(turnId)` says otherwise, so the task frame of a
- * repeated call is unchanged.
+ * repeated call is unchanged. `turnTakesSlot`: the host's calls are turns,
+ * which record themselves in the shared working set even with nothing to show.
  */
-export function wholeListHostTests(test, connect) {
+export function wholeListHostTests(
+  test,
+  connect,
+  { turnTakesSlot = false } = {}
+) {
   const namespace = 'rules-host'
   const sessionId = 'ses-rules-host'
   const RULE = { id: 'rule-1', text: 'Claim a task first.' }
@@ -291,6 +296,48 @@ export function wholeListHostTests(test, connect) {
       assert.equal(frameOf(last), '')
     })
   })
+
+  test(
+    turnTakesSlot
+      ? 'a turn end with nothing to show records only what it did before'
+      : "an OpenCode call with nothing to show leaves another session's working set as it is",
+    async () => {
+      await withHost({}, async ({ call, root, file }) => {
+        const scope = wsScope(root, { namespace, sessionId: 'ses-claude' })
+        const owned = {
+          namespace,
+          session_id: 'ses-claude',
+          working_set: wsState(scope, {
+            roots: [wsNode('file:src/a.ts', 'file')]
+          })
+        }
+        // The first call queues its start report in the same file.
+        await call('turn-0')
+        for (const session of [
+          owned,
+          { ...owned, golden_rules: [FILE_RULE] },
+          { namespace, session_id: 'ses-claude' }
+        ]) {
+          const before = JSON.stringify(session)
+          writeFileSync(file, before)
+          const text = await call(`turn-${Object.keys(session).length}`)
+          assertRules(text)
+          assert.equal(frameOf(text), '')
+          const after = readFileSync(file, 'utf8')
+          if (!turnTakesSlot) {
+            assert.equal(after, before)
+            continue
+          }
+          const { working_set: saved, ...rest } = JSON.parse(after)
+          const { working_set: _held, ...others } = session
+          assert.deepEqual(rest, others)
+          assert.equal(saved.session_id, sessionId)
+          assert.equal(saved.turn_seq, 1)
+          assert.deepEqual(saved.roots, [])
+        }
+      })
+    }
+  )
 
   test('Golden Rules: the daemon down from the start shows the failure line', async () => {
     await withHost(task, async ({ call, state }) => {

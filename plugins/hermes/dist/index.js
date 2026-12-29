@@ -3144,6 +3144,10 @@ export class NeuroStrataMCPClient {
     authBinding() {
         return sessionEventAuthBinding(this.endpoint, this.token);
     }
+    /** Uses `token` from the next request on. */
+    replaceToken(token) {
+        this.token = token;
+    }
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory() {
         const advisory = this.pendingDaemonAdvisory;
@@ -3157,10 +3161,12 @@ export class NeuroStrataMCPClient {
         return this.flushSessionEvents(this.pendingRoot);
     }
     /** `timeoutMs` bounds the whole call, queued reports included; without it
-     *  the request alone has the client's own timeout. */
-    async callTool(name, args, timeoutMs) {
+     *  the request alone has the client's own timeout. `skipReports` leaves
+     *  queued reports to the next call, for one whose answer they can't change. */
+    async callTool(name, args, timeoutMs, skipReports = false) {
         const started = performance.now();
-        await finishedWithin(this.flushWatchedSessionEvents(), timeoutMs);
+        if (!skipReports)
+            await finishedWithin(this.flushWatchedSessionEvents(), timeoutMs);
         const left = timeoutMs === undefined
             ? undefined
             : timeoutMs - (performance.now() - started);
@@ -6694,6 +6700,18 @@ async function runWorkingSetContextCycleInternal(scopeInput, markInjected, omitG
             changed: false,
             hadOwnState
         };
+    // A call with nothing to show does not take the shared slot: another
+    // session's working set may be in it.
+    if (omitGoldenRules &&
+        !hadOwnState &&
+        !workingSetFrameHasContent(final.frame))
+        return {
+            frame: final.frame,
+            fingerprint: final.fingerprint,
+            goldenFingerprint: final.goldenFingerprint,
+            changed: false,
+            hadOwnState
+        };
     if (markInjected)
         final.state.last_injected_fingerprint = final.fingerprint;
     await persistWorkingSet(scope, final.state);
@@ -7669,11 +7687,11 @@ function touchSession(sessionId, agentId) {
 async function preparePlanCall(client, namespace, opts) {
     // While the daemon may not have the context reset yet, or without a
     // session no lifecycle report can reset, the call is stateless:
-    // everything is sent, nothing is recorded.
-    const unsure = await client
-        .recallEpochUnsure?.(opts.timeoutMs)
-        .catch(() => true);
-    const sessionId = unsure || opts.stateless ? undefined : opts.sessionId || undefined;
+    // everything is sent, nothing is recorded. A call that is stateless anyway
+    // does not wait to find out.
+    const stateless = opts.stateless ||
+        (await client.recallEpochUnsure?.(opts.timeoutMs).catch(() => true));
+    const sessionId = stateless ? undefined : opts.sessionId || undefined;
     const session = sessionId
         ? touchSession(sessionId, opts.agentId)
         : {};
@@ -7808,7 +7826,7 @@ export async function fetchGoldenRules(opts) {
                     max_bytes: Math.max(1, Math.min(GOLDEN_RULES_MAX_BYTES, Math.floor(opts.maxBytes)))
                 }
                 : {})
-        }, left())));
+        }, left(), whole)));
         reply = parseGoldenRules(body);
     }
     catch (err) {
@@ -7875,14 +7893,35 @@ let rulesCallSeq = 0;
  *  one. Empty when the project has no rules. */
 export async function currentRulesBlock(namespace, projectRoot) {
     const seq = ++rulesCallSeq;
-    const key = createHash('sha256')
-        .update(JSON.stringify([mcpClient?.authBinding(), namespace, projectRoot]), 'utf8')
-        .digest('hex');
-    const reply = await fetchGoldenRules({
+    const client = mcpClient;
+    const { bearerToken, tokenFile, requestTimeoutMs } = config;
+    const until = performance.now() + Math.min(GOLDEN_RULES_PROMPT_WAIT_MS, requestTimeoutMs);
+    const ask = () => fetchGoldenRules({
         namespace,
         mode: 'whole',
-        deadlineMs: Math.min(GOLDEN_RULES_PROMPT_WAIT_MS, config.requestTimeoutMs)
+        deadlineMs: Math.max(0, until - performance.now())
     });
+    const heldKey = () => createHash('sha256')
+        .update(JSON.stringify([client?.authBinding(), namespace, projectRoot]), 'utf8')
+        .digest('hex');
+    let key = heldKey();
+    let reply = await ask();
+    if (reply.status === 'failed' &&
+        reply.reason === 'refused' &&
+        client &&
+        client === mcpClient &&
+        bearerToken === null) {
+        // The daemon may have a new token since setup; one try with it.
+        const token = loadDaemonToken(tokenFile);
+        if (token)
+            client.replaceToken(token);
+        const newKey = heldKey();
+        if (newKey !== key) {
+            heldRules.delete(key);
+            key = newKey;
+            reply = await ask();
+        }
+    }
     const refused = reply.status === 'failed' && reply.reason === 'refused';
     let held = heldRules.get(key);
     if ((reply.status === 'ok' || refused) && (!held || held.seq < seq)) {
@@ -7895,6 +7934,15 @@ export async function currentRulesBlock(namespace, projectRoot) {
     const stale = reply.status === 'failed' && held.seq < seq;
     // An empty list from before a failed read is no answer to that read.
     return (renderGoldenRules(held.rules, Infinity, stale) || (stale ? failure : ''));
+}
+/** `currentRulesBlock`, asked now, once `work` has ended, well or not: the
+ *  rules go above what `work` puts into the host's text. */
+export async function rulesBlockAfter(namespace, projectRoot, work) {
+    const [block] = await Promise.all([
+        currentRulesBlock(namespace, projectRoot),
+        work.catch(() => { })
+    ]);
+    return block;
 }
 /**
  * Files the before-handler looked up for a call it let run, by
@@ -9595,20 +9643,21 @@ export async function sessionContextHandler(event, config) {
             await awaitCompactionReport(sessionId);
         }
     }
-    injectStartHandoffs(event, sessionId);
     if (!event || typeof event !== 'object')
         return;
-    const rules = currentRulesBlock(config.namespace, effectiveProjectRoot(config));
+    // Each delivery is on its own: a host list that refuses one never blocks
+    // the host's hook or the others.
     try {
-        await deliverTaskFrame(event, config, sessionId);
+        injectStartHandoffs(event, sessionId);
     }
-    catch {
-        // The task frame is advisory; never block the host context hook.
+    catch { }
+    const block = await rulesBlockAfter(config.namespace, effectiveProjectRoot(config), deliverTaskFrame(event, config, sessionId));
+    try {
+        if (block !== '' && !Array.isArray(event.system))
+            ensureContextSink(event);
+        upsertRulesBlock(event, block);
     }
-    const block = await rules;
-    if (block !== '' && !Array.isArray(event.system))
-        ensureContextSink(event);
-    upsertRulesBlock(event, block);
+    catch { }
 }
 /** Gives an event without a place for context an empty `additionalContext`. */
 function ensureContextSink(event) {
@@ -11963,14 +12012,18 @@ function createHermesShim() {
         }
     }
     async function onTurnEnd(turn) {
+        const observed = observeTurnEnd(turn);
+        // Every turn, whatever the session file or the task frame did: a rule can
+        // change while the frame does not. The ask starts here, so another setup
+        // during the wait can't change whose rules this turn gets.
+        const block = await rulesBlockAfter(config.namespace, sessionProjectDir ?? process.cwd(), observed);
         try {
-            await observeTurnEnd(turn);
+            upsertRulesBlock(turn, block);
         }
-        finally {
-            // Every turn, whatever the session file or the task frame did: a rule
-            // can change while the frame does not.
-            upsertRulesBlock(turn, await currentRulesBlock(config.namespace, sessionProjectDir ?? process.cwd()));
+        catch {
+            // A turn the host froze stays as it is.
         }
+        await observed;
     }
     /** A turn end without the rules: a Stop event's turn goes back to nobody,
      *  so it does not ask the daemon for them. */

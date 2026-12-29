@@ -3356,7 +3356,7 @@ async function finishedWithin(
 
 export class NeuroStrataMCPClient {
   private readonly endpoint: string
-  private readonly token: string | null
+  private token: string | null
   private readonly timeoutMs: number
   private requestId = 0
   /** Project folder with pending lifecycle reports to flush before next call. */
@@ -3389,6 +3389,11 @@ export class NeuroStrataMCPClient {
     return sessionEventAuthBinding(this.endpoint, this.token)
   }
 
+  /** Uses `token` from the next request on. */
+  replaceToken(token: string): void {
+    this.token = token
+  }
+
   /** Drain the advisory captured by the last errored callTool, if any. */
   flushPendingAdvisory(): string | null {
     const advisory = this.pendingDaemonAdvisory
@@ -3403,14 +3408,17 @@ export class NeuroStrataMCPClient {
   }
 
   /** `timeoutMs` bounds the whole call, queued reports included; without it
-   *  the request alone has the client's own timeout. */
+   *  the request alone has the client's own timeout. `skipReports` leaves
+   *  queued reports to the next call, for one whose answer they can't change. */
   async callTool(
     name: string,
     args: unknown,
-    timeoutMs?: number
+    timeoutMs?: number,
+    skipReports = false
   ): Promise<string> {
     const started = performance.now()
-    await finishedWithin(this.flushWatchedSessionEvents(), timeoutMs)
+    if (!skipReports)
+      await finishedWithin(this.flushWatchedSessionEvents(), timeoutMs)
     const left =
       timeoutMs === undefined
         ? undefined
@@ -7918,6 +7926,20 @@ async function runWorkingSetContextCycleInternal(
       changed: false,
       hadOwnState
     }
+  // A call with nothing to show does not take the shared slot: another
+  // session's working set may be in it.
+  if (
+    omitGoldenRules &&
+    !hadOwnState &&
+    !workingSetFrameHasContent(final.frame)
+  )
+    return {
+      frame: final.frame,
+      fingerprint: final.fingerprint,
+      goldenFingerprint: final.goldenFingerprint,
+      changed: false,
+      hadOwnState
+    }
   if (markInjected) final.state.last_injected_fingerprint = final.fingerprint
   await persistWorkingSet(scope, final.state)
   return {
@@ -9157,12 +9179,12 @@ async function preparePlanCall(
 ): Promise<PlanCall> {
   // While the daemon may not have the context reset yet, or without a
   // session no lifecycle report can reset, the call is stateless:
-  // everything is sent, nothing is recorded.
-  const unsure = await client
-    .recallEpochUnsure?.(opts.timeoutMs)
-    .catch(() => true)
-  const sessionId =
-    unsure || opts.stateless ? undefined : opts.sessionId || undefined
+  // everything is sent, nothing is recorded. A call that is stateless anyway
+  // does not wait to find out.
+  const stateless =
+    opts.stateless ||
+    (await client.recallEpochUnsure?.(opts.timeoutMs).catch(() => true))
+  const sessionId = stateless ? undefined : opts.sessionId || undefined
   const session: TouchSession = sessionId
     ? touchSession(sessionId, opts.agentId)
     : {}
@@ -9347,7 +9369,8 @@ export async function fetchGoldenRules(opts: {
                 }
               : {})
           },
-          left()
+          left(),
+          whole
         )
       )
     )
@@ -9434,17 +9457,42 @@ export async function currentRulesBlock(
   projectRoot: string
 ): Promise<string> {
   const seq = ++rulesCallSeq
-  const key = createHash('sha256')
-    .update(
-      JSON.stringify([mcpClient?.authBinding(), namespace, projectRoot]),
-      'utf8'
-    )
-    .digest('hex')
-  const reply = await fetchGoldenRules({
-    namespace,
-    mode: 'whole',
-    deadlineMs: Math.min(GOLDEN_RULES_PROMPT_WAIT_MS, config.requestTimeoutMs)
-  })
+  const client = mcpClient
+  const { bearerToken, tokenFile, requestTimeoutMs } = config
+  const until =
+    performance.now() + Math.min(GOLDEN_RULES_PROMPT_WAIT_MS, requestTimeoutMs)
+  const ask = () =>
+    fetchGoldenRules({
+      namespace,
+      mode: 'whole',
+      deadlineMs: Math.max(0, until - performance.now())
+    })
+  const heldKey = () =>
+    createHash('sha256')
+      .update(
+        JSON.stringify([client?.authBinding(), namespace, projectRoot]),
+        'utf8'
+      )
+      .digest('hex')
+  let key = heldKey()
+  let reply = await ask()
+  if (
+    reply.status === 'failed' &&
+    reply.reason === 'refused' &&
+    client &&
+    client === mcpClient &&
+    bearerToken === null
+  ) {
+    // The daemon may have a new token since setup; one try with it.
+    const token = loadDaemonToken(tokenFile)
+    if (token) client.replaceToken(token)
+    const newKey = heldKey()
+    if (newKey !== key) {
+      heldRules.delete(key)
+      key = newKey
+      reply = await ask()
+    }
+  }
   const refused = reply.status === 'failed' && reply.reason === 'refused'
   let held = heldRules.get(key)
   if ((reply.status === 'ok' || refused) && (!held || held.seq < seq)) {
@@ -9459,6 +9507,20 @@ export async function currentRulesBlock(
   return (
     renderGoldenRules(held.rules, Infinity, stale) || (stale ? failure : '')
   )
+}
+
+/** `currentRulesBlock`, asked now, once `work` has ended, well or not: the
+ *  rules go above what `work` puts into the host's text. */
+export async function rulesBlockAfter(
+  namespace: string,
+  projectRoot: string,
+  work: Promise<unknown>
+): Promise<string> {
+  const [block] = await Promise.all([
+    currentRulesBlock(namespace, projectRoot),
+    work.catch(() => {})
+  ])
+  return block
 }
 
 /** One before-handler lookup record, keyed by memory id and revision. */
@@ -11577,20 +11639,21 @@ export async function sessionContextHandler(
       await awaitCompactionReport(sessionId)
     }
   }
-  injectStartHandoffs(event, sessionId)
   if (!event || typeof event !== 'object') return
-  const rules = currentRulesBlock(
+  // Each delivery is on its own: a host list that refuses one never blocks
+  // the host's hook or the others.
+  try {
+    injectStartHandoffs(event, sessionId)
+  } catch {}
+  const block = await rulesBlockAfter(
     config.namespace,
-    effectiveProjectRoot(config)
+    effectiveProjectRoot(config),
+    deliverTaskFrame(event, config, sessionId)
   )
   try {
-    await deliverTaskFrame(event, config, sessionId)
-  } catch {
-    // The task frame is advisory; never block the host context hook.
-  }
-  const block = await rules
-  if (block !== '' && !Array.isArray(event.system)) ensureContextSink(event)
-  upsertRulesBlock(event, block)
+    if (block !== '' && !Array.isArray(event.system)) ensureContextSink(event)
+    upsertRulesBlock(event, block)
+  } catch {}
 }
 
 /** Gives an event without a place for context an empty `additionalContext`. */

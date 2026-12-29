@@ -5,7 +5,6 @@ import {
   NeuroStrataMCPClient,
   addSessionWorktree,
   canonicalToolName,
-  currentRulesBlock,
   currentSessionEpoch,
   deliverWorkingSetFrame,
   detectTaskIntentsLocal,
@@ -22,6 +21,7 @@ import {
   resolveConfig,
   resolveHookProjectDir,
   resolveProjectRoot,
+  rulesBlockAfter,
   runWorkingSetTurnBoundary,
   stampHarnessSessionId,
   upsertRulesBlock,
@@ -578,19 +578,21 @@ function createHermesShim() {
   }
 
   async function onTurnEnd(turn: HermesTurn): Promise<void> {
+    const observed = observeTurnEnd(turn)
+    // Every turn, whatever the session file or the task frame did: a rule can
+    // change while the frame does not. The ask starts here, so another setup
+    // during the wait can't change whose rules this turn gets.
+    const block = await rulesBlockAfter(
+      config.namespace,
+      sessionProjectDir ?? process.cwd(),
+      observed
+    )
     try {
-      await observeTurnEnd(turn)
-    } finally {
-      // Every turn, whatever the session file or the task frame did: a rule
-      // can change while the frame does not.
-      upsertRulesBlock(
-        turn,
-        await currentRulesBlock(
-          config.namespace,
-          sessionProjectDir ?? process.cwd()
-        )
-      )
+      upsertRulesBlock(turn, block)
+    } catch {
+      // A turn the host froze stays as it is.
     }
+    await observed
   }
 
   /** A turn end without the rules: a Stop event's turn goes back to nobody,
