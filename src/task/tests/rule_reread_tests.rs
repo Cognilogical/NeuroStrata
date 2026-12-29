@@ -627,12 +627,17 @@ fn a_memory_write_refresh_with_a_failed_rule_collection_writes_the_file() {
         let before = rule_fields(root.path());
         assert!(before.0.contains("g-a"), "{before:?}");
         put_rule(&base, "global", "g-b", "added later", json!({})).await;
+        // A field the refresh always writes, taken out to show it wrote.
+        let mut stale = stored_session(root.path());
+        stale.as_object_mut().unwrap().remove("namespace");
+        std::fs::write(&path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
         crate::task::refresh_session_file_after_memory_mutation(
             &failing_collection(&base),
             NS,
             &args,
         )
         .await;
+        assert_eq!(stored_session(root.path())["namespace"], json!(NS));
         assert_eq!(rule_fields(root.path()), before);
     });
 }
@@ -905,10 +910,11 @@ fn clearing_a_finished_task_leaves_the_source_list_out_past_the_share() {
     with_store(|base, root| async move {
         put_rule(&base, "global", "g-a", "rule a", json!({})).await;
         let id = create_task(&base, NS, "clear past the share", 2).await;
+        let (sid, agent) = ("ses-clear", "agent-clear");
         handle_task_claim(
             json!({
-                "namespace": NS, "id": id, "assignee": "agent-clear",
-                "session_id": "ses-clear", "worktree": root.path().to_string_lossy()
+                "namespace": NS, "id": id, "assignee": agent,
+                "session_id": sid, "worktree": root.path().to_string_lossy()
             }),
             base.clone(),
         )
@@ -925,7 +931,7 @@ fn clearing_a_finished_task_leaves_the_source_list_out_past_the_share() {
         // Releasing the task ends its claim, which clears it from the file.
         handle_task_update(
             json!({
-                "namespace": NS, "id": id, "session_id": "ses-clear",
+                "namespace": NS, "id": id, "session_id": sid,
                 "status": "open", "note": "released"
             }),
             emb(),
