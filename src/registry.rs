@@ -1142,21 +1142,26 @@ pub async fn write_doctor_state(
 
 /// Merge `fields` into the row's `doctor_state` object (other doctor_state
 /// keys and other row fields kept), under the row lock with a fresh read.
-/// Returns the doctor_state as it was before, or `None` when there is no row
-/// (left missing) or it could not be read.
+/// Returns the doctor_state as it was before, `Ok(None)` when there is no row
+/// (left missing), or `Err` naming a failed read or write, so a caller can
+/// report that the state was not recorded. A failed write still carries the
+/// state the read found, so a caller compares against what was there.
 pub async fn merge_doctor_state_fields(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     fields: serde_json::Map<String, Value>,
-) -> Option<Value> {
+) -> Result<Option<Value>, DoctorStateMergeError> {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
     let (registry_id, vector, mut payload) =
         match find_stored_registry_row(store.as_ref(), namespace).await {
             Ok(Some(found)) => found,
-            Ok(None) => return None,
+            Ok(None) => return Ok(None),
             Err(e) => {
                 tracing::warn!("registry row read failed for '{namespace}': {e}");
-                return None;
+                return Err(DoctorStateMergeError {
+                    previous: None,
+                    error: format!("the registry row could not be read: {e}"),
+                });
             }
         };
     let previous = payload
@@ -1164,18 +1169,37 @@ pub async fn merge_doctor_state_fields(
         .get("doctor_state")
         .cloned()
         .unwrap_or(Value::Null);
-    if let Some(obj) = payload.metadata.as_object_mut() {
-        let mut state = match previous.clone() {
-            Value::Object(map) => map,
-            _ => serde_json::Map::new(),
-        };
-        state.extend(fields);
-        obj.insert("doctor_state".to_string(), Value::Object(state));
-    }
+    let Some(obj) = payload.metadata.as_object_mut() else {
+        // Writing the row back unchanged would not record the fields.
+        return Err(DoctorStateMergeError {
+            previous: Some(previous),
+            error: "the registry row's metadata is not an object".to_string(),
+        });
+    };
+    let mut state = match previous.clone() {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    state.extend(fields);
+    obj.insert("doctor_state".to_string(), Value::Object(state));
     if let Err(e) = store.upsert(namespace, &registry_id, vector, payload).await {
         tracing::warn!("failed to persist doctor_state into {namespace}::{registry_id}: {e}");
+        return Err(DoctorStateMergeError {
+            previous: Some(previous),
+            error: format!("the registry row could not be written: {e}"),
+        });
     }
-    Some(previous)
+    Ok(Some(previous))
+}
+
+/// Why [`merge_doctor_state_fields`] did not record the fields.
+#[derive(Debug, PartialEq)]
+pub struct DoctorStateMergeError {
+    /// The doctor_state the read found (`Value::Null` when the row had
+    /// none); `None` when the row could not be read.
+    pub previous: Option<Value>,
+    /// The failed read or write.
+    pub error: String,
 }
 
 /// The `project_root` cached on the namespace's active registry row by
@@ -3590,7 +3614,7 @@ pub(crate) mod tests {
             serde_json::Map::from_iter([("x".to_string(), serde_json::json!(1))]),
         )
         .await;
-        assert_eq!(prev, Some(serde_json::json!({"ok":true})));
+        assert_eq!(prev, Ok(Some(serde_json::json!({"ok":true}))));
         let (_v, landed) = store.get(ns, &cid).await.unwrap().unwrap();
         assert_eq!(
             landed.metadata.get("doctor_state"),
@@ -3600,5 +3624,31 @@ pub(crate) mod tests {
             landed.metadata.get("archived"),
             Some(&serde_json::json!(true))
         );
+    }
+
+    /// A registry row whose metadata is not an object cannot take the
+    /// fields, so the merge says they were not recorded.
+    #[tokio::test]
+    async fn doctor_state_merge_into_non_object_metadata_is_not_recorded() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-doctor-non-object";
+        let cid = registry_row_id(ns);
+        let mut payload = reg_payload(ns, serde_json::json!({}));
+        payload.metadata = serde_json::json!(["not", "an", "object"]);
+        store.upsert(ns, &cid, vec![0.0; 4], payload).await.unwrap();
+
+        let result = merge_doctor_state_fields(
+            &store,
+            ns,
+            serde_json::Map::from_iter([("x".to_string(), serde_json::json!(1))]),
+        )
+        .await;
+        let err = result.expect_err("non-object metadata must not report recorded");
+        assert_eq!(err.previous, Some(Value::Null));
+        assert!(err.error.contains("not an object"), "{}", err.error);
+        let (_v, landed) = store.get(ns, &cid).await.unwrap().unwrap();
+        assert_eq!(landed.metadata, serde_json::json!(["not", "an", "object"]));
     }
 }
