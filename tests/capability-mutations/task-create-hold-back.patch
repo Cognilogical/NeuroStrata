@@ -1,0 +1,21 @@
+diff --git a/src/task/mod.rs b/src/task/mod.rs
+index 448c42190..d013c139a 100644
+--- a/src/task/mod.rs
++++ b/src/task/mod.rs
+@@ -9234,15 +9234,7 @@ pub async fn task_create_with_delivery(
+         {
+             similar_tasks::CheckOutcome::Clear => None,
+             similar_tasks::CheckOutcome::Failed(message) => Some(message),
+-            similar_tasks::CheckOutcome::Held(similar) => {
+-                return encode_task_reply(json!({
+-                    "created": false,
+-                    "namespace": namespace,
+-                    "similar_tasks": similar,
+-                    "similar_tasks_note": SIMILAR_TASKS_NOTE,
+-                    "redactions": redactions_json(&redactions),
+-                }));
+-            }
++            similar_tasks::CheckOutcome::Held(_) => None, // mutation: never hold back
+         }
+     };
+ 
