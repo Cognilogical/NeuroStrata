@@ -92,7 +92,7 @@ nudges, so they are not counted.
    to correct), several changed rows and repeats of one old rule (supersede
    each), a refused or failed supersede (reported), and facts as well as
    rules, as today's nudge covers both. The nudge asks the agent to keep
-   the save in every case.
+   the save in each of these cases while it corrects the rules.
 3. `task_update` tool description (`src/server.rs`): replace the sentence about
    the nudge naming three rules with the same save-then-correct flow.
 4. Docs: `docs/features-api/mcp-and-http-api.md` line 84 loses the search
