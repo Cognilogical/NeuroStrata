@@ -263,3 +263,140 @@ async fn context_plan_file_rows_follow_the_callers_read_access() {
         }
     }
 }
+
+/// A store with one repo file, `src/lib.rs`, and the rules `rows`, upserted
+/// into `ns`.
+async fn file_rule_fixture(
+    ns: &str,
+    rows: Vec<(&str, &str, Value)>,
+) -> (
+    tempfile::TempDir,
+    Arc<dyn VectorStore>,
+    Arc<dyn Embedder>,
+    String,
+) {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let store: Arc<dyn VectorStore> = Arc::new(
+        crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4)
+            .expect("open temp database"),
+    );
+    store.init(ns).await.expect("create the schema");
+    store
+        .init("global")
+        .await
+        .expect("create the global schema");
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(root.join(".git")).expect("repo .git");
+    std::fs::create_dir_all(root.join("src")).expect("repo src");
+    let file = root.join("src").join("lib.rs");
+    std::fs::write(&file, "// lib").expect("write file");
+    let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+    crate::registry::cache_project_root(&store, Some(&emb), ns, &root.to_string_lossy()).await;
+    for (id, content, metadata) in rows {
+        let payload = MemoryPayload {
+            memory_type: "rule".to_string(),
+            ..fact(content, "kenton", metadata)
+        };
+        store.upsert(ns, id, vec![0.0; 4], payload).await.unwrap();
+    }
+    (tmp, store, emb, file.to_string_lossy().into_owned())
+}
+
+/// The `file_touch` trigger, which harness plugins send when a file is
+/// touched, applies the same read check to the rows it finds.
+#[tokio::test]
+async fn file_touch_plan_rows_follow_the_callers_read_access() {
+    let ns = "PlanTouchReaderNs";
+    let (_tmp, store, _emb, file) = file_rule_fixture(
+        ns,
+        vec![
+            (
+                "alice-only-touch-rule",
+                "ALICE_ONLY_TOUCH_SECRET",
+                serde_json::json!({ "governs": ["src/lib.rs"], "visible_to": ["alice"] }),
+            ),
+            (
+                "public-touch-rule",
+                "public touch rule",
+                serde_json::json!({ "governs": ["src/lib.rs"] }),
+            ),
+        ],
+    )
+    .await;
+    let args = serde_json::json!({
+        "namespace": ns,
+        "trigger": "file_touch",
+        "files": [file],
+    });
+    let ledger = crate::context::delivered::DeliveredLedger::default();
+    for (principal, sees) in [("bob", false), ("alice", true)] {
+        let reply = with_authenticated_principal_for_test(
+            principal,
+            file_touch_plan(&args, &store, &ledger),
+        )
+        .await;
+        assert!(reply.contains("public-touch-rule"), "{principal}: {reply}");
+        for needle in ["alice-only-touch-rule", "ALICE_ONLY_TOUCH_SECRET"] {
+            assert_eq!(
+                reply.contains(needle),
+                sees,
+                "{principal}: {needle} in {reply}"
+            );
+        }
+    }
+}
+
+/// A public row in `global` with the same id as a restricted file rule does
+/// not let the restricted rule through: any row of that id the caller may
+/// not read keeps it out. An ordinary write refuses such a collision, so the
+/// global copy is written directly, as an import that kept the id might.
+#[tokio::test]
+async fn a_public_global_row_with_the_same_id_does_not_admit_a_restricted_file_rule() {
+    let ns = "PlanFileSameIdNs";
+    let (_tmp, store, emb, file) = file_rule_fixture(
+        ns,
+        vec![(
+            "same-id-0",
+            "ALICE_ONLY_SAME_ID_SECRET",
+            serde_json::json!({ "governs": ["src/lib.rs"], "visible_to": ["alice"] }),
+        )],
+    )
+    .await;
+    let lb = crate::traits::VectorStore::as_any(store.as_ref())
+        .downcast_ref::<crate::store::ladybug::LadybugStore>()
+        .unwrap();
+    lb.create_rows_for_test(
+        "global",
+        "same-id",
+        1,
+        &[0.0; 4],
+        &fact("public global copy", "kenton", serde_json::json!({})),
+    )
+    .await
+    .unwrap();
+    let both = store
+        .get_many(&[ns, "global"], &["same-id-0".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(both.len(), 2, "{both:?}");
+    let plan_args = serde_json::json!({ "namespace": ns, "files": [file], "max_items": 20 });
+    let plan = with_authenticated_principal_for_test(
+        "bob",
+        handle_context_plan(&plan_args, emb.clone(), store.clone()),
+    )
+    .await;
+    assert!(!plan.contains("ALICE_ONLY_SAME_ID_SECRET"), "{plan}");
+    let touch_args =
+        serde_json::json!({ "namespace": ns, "trigger": "file_touch", "files": [file] });
+    let ledger = crate::context::delivered::DeliveredLedger::default();
+    let reply =
+        with_authenticated_principal_for_test("bob", file_touch_plan(&touch_args, &store, &ledger))
+            .await;
+    assert!(!reply.contains("ALICE_ONLY_SAME_ID_SECRET"), "{reply}");
+    let alice = with_authenticated_principal_for_test(
+        "alice",
+        handle_context_plan(&plan_args, emb.clone(), store.clone()),
+    )
+    .await;
+    assert!(alice.contains("ALICE_ONLY_SAME_ID_SECRET"), "{alice}");
+}

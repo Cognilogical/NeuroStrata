@@ -320,3 +320,76 @@ fn reply_filters_never_change_a_kept_rows_hybrid_score() {
         assert_eq!(scores[0], scores[1], "{scores:?}");
     });
 }
+
+/// Past the seed page too: with a page of 5, a rule behind 30 closer facts
+/// that the reply drops still ranks 31st on the vector track, as it does
+/// when the reply keeps the facts.
+#[test]
+fn a_kept_row_past_the_seed_page_keeps_its_scan_rank() {
+    run(async {
+        let store = retired_test_store().await;
+        store
+            .upsert(
+                "probe",
+                "seed-fact",
+                QUERY.to_vec(),
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .create_rows_for_test(
+                "probe",
+                "fact",
+                29,
+                &[1.0, 0.1, 0.0, 0.0],
+                &retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "probe",
+                "far-rule",
+                vec![1.0, 0.5, 0.0, 0.0],
+                retired_test_payload("rule", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        let rules_only = std::sync::Arc::new(crate::domain::ReplyFilters {
+            filters: crate::search::SearchFilters {
+                memory_types: vec!["rule".to_string()],
+                ..crate::search::SearchFilters::default_filters()
+            },
+            ..Default::default()
+        });
+        let mut scores = Vec::new();
+        for (limit, keeps) in [(100, None), (5, Some(rules_only))] {
+            let outcome = store
+                .search_hybrid_with_domain(HybridDomainSearchRequest {
+                    principal: "admin",
+                    namespace: "probe",
+                    vector: QUERY.to_vec(),
+                    limit,
+                    include_tasks: false,
+                    include_archived: false,
+                    include_code_ast: true,
+                    domains: &[],
+                    query_text: None,
+                    exact: false,
+                    search_mode: crate::traits::SearchMode::Hybrid,
+                    shown: None,
+                    keeps,
+                })
+                .await
+                .unwrap();
+            let rule = outcome
+                .results
+                .iter()
+                .find(|r| r.id == "far-rule")
+                .unwrap_or_else(|| panic!("{:?}", ids(&outcome)));
+            scores.push(rule.score);
+        }
+        assert_eq!(scores[0], scores[1], "{scores:?}");
+    });
+}

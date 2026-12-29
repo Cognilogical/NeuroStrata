@@ -125,6 +125,10 @@ impl LadybugStore {
         vector: &[f32],
         payload: &MemoryPayload,
     ) -> Result<()> {
+        // `range` is inclusive, so a count of 0 would still create one row.
+        if count == 0 {
+            return Ok(());
+        }
         let query = format!(
             "UNWIND range(0, {}) AS i CREATE (:Memory {{id: concat('{}-', CAST(i AS STRING)), namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}', embedding: CAST({} AS FLOAT[{}])}})",
             count.saturating_sub(1),

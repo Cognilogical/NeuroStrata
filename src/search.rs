@@ -338,9 +338,21 @@ pub fn append_search_contract_line(
     report
 }
 
+/// Whether a page fell back from the asked domains: it shows a row of none
+/// of them. A store that chose no rows by domain but shows only rows of the
+/// asked domains did not fall back.
+pub fn page_fell_back(asked: &[String], rows: &[crate::traits::SearchResult]) -> bool {
+    rows.iter().any(|r| {
+        !crate::domain::domain_keys(&r.payload.metadata)
+            .iter()
+            .any(|k| asked.contains(k))
+    })
+}
+
 /// The line a hybrid or vector reply carries when the store's widened scan
 /// reached its bound before it held a full page of rows the caller may read
-/// and the request keeps, or a row it picked changed before the reply. A
+/// and the request keeps, or a row it picked was removed or stopped passing
+/// its checks before the reply. A
 /// reply showing a full page (`shown` rows of a `page`-row page) holds every
 /// row it can show, so it does not carry the line, unless the asked domain
 /// `fell_back` to other domains' rows: rows of the asked domain may lie past
@@ -385,6 +397,29 @@ mod tests {
             append_scan_incomplete_line(String::new(), false, 5, 5, true),
             ""
         );
+    }
+
+    #[test]
+    fn a_page_falls_back_only_when_it_shows_a_row_of_another_domain() {
+        let row = |domain: &str| crate::traits::SearchResult {
+            id: domain.to_string(),
+            score: 0.0,
+            payload: crate::traits::MemoryPayload {
+                content: String::new(),
+                user_id: String::new(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "domain": domain }),
+            },
+            evidence: None,
+        };
+        let asked = vec!["release-flow".to_string()];
+        let own = vec![row("release-flow"), row("release-flow")];
+        assert!(!page_fell_back(&asked, &own));
+        let mixed = vec![row("release-flow"), row("billing")];
+        assert!(page_fell_back(&asked, &mixed));
     }
 
     #[test]

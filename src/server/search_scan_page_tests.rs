@@ -1,6 +1,6 @@
 //! The `search_scan: incomplete` line through the handler: a reply that
-//! shows a full page never carries it, even for a domain filter that finds
-//! few rows, or none, in a namespace larger than the scan's first window.
+//! shows a full page does not carry it, unless the page fell back from the
+//! asked domain after the scan reached its bound.
 
 use super::search_reader_tests::{payload, search_as, store_and_tilt, NO_KEYWORD, QUERY};
 use super::*;

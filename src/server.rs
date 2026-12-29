@@ -1807,19 +1807,11 @@ async fn handle_context_plan(
                             // search hits are checked above. A row that is
                             // gone or cannot be read is left out.
                             let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
-                            let readable: std::collections::HashSet<String> =
-                                match store.get_many(&[effective_ns, "global"], &ids).await {
-                                    Ok(rows) => rows
-                                        .into_iter()
-                                        .filter(|(_, p)| {
-                                            crate::rebac::can_read_memory(
-                                                &principal,
-                                                &p.user_id,
-                                                &p.metadata,
-                                            )
-                                        })
-                                        .map(|(id, _)| id)
-                                        .collect(),
+                            let readable =
+                                match readable_file_hit_ids(&store, effective_ns, &ids, &principal)
+                                    .await
+                                {
+                                    Ok(readable) => readable,
                                     Err(e) => {
                                         had_backend_error = true;
                                         tracing::warn!("context_plan read check failed: {e}");
@@ -2052,6 +2044,30 @@ fn file_touch_path_key(path: &str) -> String {
 /// memories are dealt in turns, every file's first before any file's
 /// second, whole within `max_bytes` characters or as pointers. Each file's
 /// entry has the shape of a `neurostrata_memories_for_file` reply.
+/// The ids among `ids`, file hits found in `namespace` or `global`, that
+/// `principal` may read. A file hit carries no owner, so its row is read
+/// again. An id that names any row the principal may not read is left out,
+/// so a readable row with the same id in the other namespace cannot let it
+/// through.
+async fn readable_file_hit_ids(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    ids: &[String],
+    principal: &str,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    let mut allowed = std::collections::HashSet::new();
+    let mut denied = std::collections::HashSet::new();
+    for (id, payload) in store.get_many(&[namespace, "global"], ids).await? {
+        if crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata) {
+            allowed.insert(id);
+        } else {
+            denied.insert(id);
+        }
+    }
+    allowed.retain(|id| !denied.contains(id));
+    Ok(allowed)
+}
+
 async fn file_touch_plan(
     arguments: &Value,
     store: &Arc<dyn VectorStore>,
@@ -2223,6 +2239,7 @@ async fn file_touch_plan(
     // Keys the decision above suppressed: kept out of the reply only while the
     // ledger still holds them (see the render/record step below).
     let mut suppressed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let principal = resolve_request_principal(arguments.get("principal").and_then(Value::as_str));
     for path in paths {
         let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
         let mut rows = Vec::new();
@@ -2268,7 +2285,22 @@ async fn file_touch_plan(
                     text_arg("session_id"),
                 )
                 .await;
-                for hit in &retrieval.hits {
+                let ids: Vec<String> = retrieval.hits.iter().map(|h| h.id.clone()).collect();
+                let readable = match readable_file_hit_ids(store, namespace, &ids, &principal).await
+                {
+                    Ok(readable) => readable,
+                    Err(e) => {
+                        entry["error"] = serde_json::json!(format!("read check failed: {e:#}"));
+                        files.push(entry);
+                        per_file.push(rows);
+                        continue;
+                    }
+                };
+                for hit in retrieval
+                    .hits
+                    .iter()
+                    .filter(|hit| readable.contains(&hit.id))
+                {
                     // Keyed on the text the agent reads, so a banner added
                     // later (deprecated) sends the memory again.
                     let mut row = presented_memory_value(hit);
@@ -15528,13 +15560,19 @@ async fn handle_search_memory(
         }
         let empty = "No relevant memories found.".to_string();
         let shown = results.len();
+        // The page fell back when it shows a row outside the asked domain: a
+        // store that chose no rows by domain still shows a full page of the
+        // asked domain's rows without falling back.
+        let fell_back = domain_requested
+            && mode == crate::traits::DomainMatchMode::Vector
+            && crate::search::page_fell_back(&slugs, &results);
         let scan_line = |report| {
             crate::search::append_scan_incomplete_line(
                 report,
                 outcome.incomplete,
                 shown,
                 DEFAULT_LIMIT,
-                domain_requested && mode == crate::traits::DomainMatchMode::Vector,
+                fell_back,
             )
         };
         if results.is_empty() {

@@ -516,8 +516,8 @@ pub(super) async fn search_inner_with_prefilter(
     // filter/trim in Rust. The multiplier bounds cost: at most
     // FETCH_MULTIPLIER * limit rows are scanned from the engine.
     const FETCH_MULTIPLIER: usize = 10;
-    // A widened vector scan reads at most this many times the first window,
-    // and never less than the cap the lexical path widens to.
+    // A widened vector scan reads up to this many times the first window,
+    // or up to the lexical path's cap (1,024 rows) when that is larger.
     const MAX_SCAN_WIDENING: usize = 4;
     let fetch_limit = limit * FETCH_MULTIPLIER;
     let (turn_namespace, turn_domain_keys, turn_query_text, turn_row_filter) = (
@@ -886,6 +886,11 @@ pub(super) async fn search_inner_with_prefilter(
             // domain filter chose the rows, as it did when such a row held a
             // place in the page.
             let mut domain_row_dropped = false;
+            // Each row's place in the scan before the reply's filters, counted
+            // over every row and over rows of an asked domain, so a kept row
+            // found past the seed page still ranks where the scan put it.
+            let (mut scan_all, mut scan_domain) = (0usize, 0usize);
+            let mut scan_place: HashMap<String, (usize, usize)> = HashMap::new();
 
             // The loop below usually stops well before the last ranked row, so
             // whole rows are read a page at a time, as it reaches them.
@@ -940,6 +945,11 @@ pub(super) async fn search_inner_with_prefilter(
                 let kept = reply_keeps(&payload);
                 if !kept {
                     domain_row_dropped |= !domain_keys.is_empty() && domain_match;
+                }
+                scan_all += 1;
+                scan_domain += usize::from(domain_match);
+                if kept {
+                    scan_place.entry(id.clone()).or_insert((scan_all, scan_domain));
                 }
                 if (shown_full || !kept) && seeds_full {
                     continue;
@@ -1065,7 +1075,8 @@ pub(super) async fn search_inner_with_prefilter(
             // of it. Those the reply drops seed graph expansion only, ranked
             // where that page ranked them.
             let seeds_skip_domain = seeds.filtered.is_empty() && !seeds.all.is_empty();
-            let seed_pool = if domain_keys.is_empty() || seeds_skip_domain {
+            let seeds_rank_all = domain_keys.is_empty() || seeds_skip_domain;
+            let seed_pool = if seeds_rank_all {
                 seeds.all
             } else {
                 seeds.filtered
@@ -1176,12 +1187,14 @@ pub(super) async fn search_inner_with_prefilter(
             seed_only.retain(|(_, r)| seen.insert(r.id.clone()));
             // Kept rows rank where the page ranked them, as the dropped seeds
             // do, so both share one scale when expansion seeds are picked.
-            // Rows found by widening past that page rank after it.
+            // Rows past that page rank at their place in the scan.
             let page_vec_rank: HashMap<String, usize> = all_primaries_with_exact
                 .iter()
                 .filter_map(|r| {
                     let rank = seed_vec_rank.get(&r.id).copied().or_else(|| {
-                        vec_rank_by_id.get(&r.id).map(|(vr, _)| seed_page_len + vr)
+                        let &(all, domain) = scan_place.get(&r.id)?;
+                        let place = if seeds_rank_all { all } else { domain };
+                        Some(place.max(seed_page_len + 1))
                     })?;
                     Some((r.id.clone(), rank))
                 })
