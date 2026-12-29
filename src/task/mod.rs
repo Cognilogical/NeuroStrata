@@ -33671,8 +33671,52 @@ mod tests {
         assert_eq!(payload.metadata["task"]["branch"], json!("feature/named"));
     }
 
-    /// An update that does not claim ignores `worktree` and `branch`: the
-    /// claim's recorded scope stays.
+    /// A claim from `blocked` through an update records the folder named by
+    /// `project_root` over the proxy's `cwd` (#1063).
+    #[test]
+    fn a_claiming_update_from_blocked_records_the_project_root_it_names() {
+        run_under_env_lock(a_claiming_update_from_blocked_records_the_project_root_it_names_body());
+    }
+
+    async fn a_claiming_update_from_blocked_records_the_project_root_it_names_body() {
+        let store = store_with_namespace("MyProj").await;
+        let (repo, worktree) = registry_checkout_with_side_worktree(&store).await;
+        let id = create_task(&store, "MyProj", "blocked then claimed", 2).await;
+        for (status, note) in [("in_progress", None), ("blocked", Some("waiting"))] {
+            let mut args = json!({
+                "namespace": "MyProj", "id": id, "status": status,
+                "session_id": "ses_blk", "worktree": repo.path().to_string_lossy()
+            });
+            if let Some(note) = note {
+                args["note"] = json!(note);
+            }
+            let reply = handle_task_update(args, emb(), store.clone()).await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+        }
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_blk", "project_root": worktree.to_string_lossy(),
+                "cwd": repo.path().to_string_lossy(), "note": "unblocked"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let expected = gate::GateScope::capture(&worktree);
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(payload.metadata["task"]["status"], json!("in_progress"));
+        assert_eq!(payload.metadata["task"]["branch"], json!(expected.branch));
+        assert_eq!(
+            payload.metadata["task"]["worktree"],
+            json!(expected.worktree)
+        );
+    }
+
+    /// An update that does not claim leaves the claim's recorded scope as it
+    /// is, whatever `worktree` and `branch` it names.
     #[test]
     fn a_note_update_keeps_the_recorded_scope() {
         run_under_env_lock(a_note_update_keeps_the_recorded_scope_body());

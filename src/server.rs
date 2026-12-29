@@ -3170,9 +3170,9 @@ pub fn mcp_tools_list_result() -> Value {
                         "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
                         "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
                         "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
-                        "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping. Used only when this update claims the task." },
-                        "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping. Used only when this update claims the task." },
-                        "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope. Used only when this update claims the task." },
+                        "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping. Recorded on the task only when this update claims it." },
+                        "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping. Recorded on the task only when this update claims it." },
+                        "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope. Recorded on the task only when this update claims it." },
                     },
                     "required": ["id", "namespace"]
                 }
@@ -31043,7 +31043,7 @@ mod tests {
     }
 
     /// task_update lists the claim scope arguments task_claim takes, with the
-    /// same type, and says they apply only when the update claims (#1063).
+    /// same type, and says they are recorded only when the update claims (#1063).
     #[test]
     fn task_update_schema_lists_the_claim_scope_arguments() {
         let tools = mcp_tools_list_result();
@@ -31062,7 +31062,7 @@ mod tests {
             assert_eq!(update[key]["type"], claim[key]["type"], "{key}");
             let text = update[key]["description"].as_str().unwrap_or_default();
             assert!(
-                text.contains("only when this update claims the task"),
+                text.contains("Recorded on the task only when this update claims it"),
                 "{key}: {text}"
             );
         }
