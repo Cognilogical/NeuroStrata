@@ -3280,6 +3280,10 @@ enum TaskBlockSection {
 
 /// Stands in a stored task block for the memory entries and bridges a failed
 /// read left unverified and so dropped.
+/// Stands in for a task's related memories when their search failed, so the
+/// block never reads as if nothing matched.
+const TASK_BLOCK_SEARCH_FAILED_LINE: &str =
+    "  - (Related memories could not be loaded: call neurostrata_search_memory)";
 const TASK_BLOCK_UNCHECKED_LINE: &str = "  - (The memories saved with this task could not be checked and were left out; for the Golden Rules call neurostrata_get_snapshot)";
 
 /// One piece of a rendered task block: a section header, one entry with any
@@ -7349,13 +7353,18 @@ async fn build_task_graph_context_with_rules(
             Ok(pair) => pair,
             Err(e) => {
                 // A failed wider round keeps the eligible rows the earlier
-                // rounds found instead of discarding them.
+                // rounds found instead of discarding them. A failed first
+                // round found nothing, so the block says the search failed
+                // instead of reading as if nothing matched.
                 tracing::warn!(
                     error = %e,
                     namespace,
                     fetch,
                     "task context search round failed; keeping earlier eligible hits"
                 );
+                if fetch == TASK_CONTEXT_FETCH_INITIAL {
+                    golden_lines.push(TASK_BLOCK_SEARCH_FAILED_LINE.to_string());
+                }
                 break;
             }
         };
@@ -17601,6 +17610,7 @@ mod tests {
     mod restricted_non_rule_tests;
     mod ruling_nudge_tests;
     mod ruling_reader_check_tests;
+    mod search_failed_tests;
     mod visibility_tests;
     use super::*;
 
@@ -47908,6 +47918,8 @@ mod tests {
         fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
+        /// Fail every memory search, as a busy store refuses one.
+        fail_search: bool,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
@@ -47935,6 +47947,7 @@ mod tests {
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
                 fail_namespaces: false,
+                fail_search: false,
                 clear_on_namespaces: None,
             }
         }
@@ -47975,6 +47988,9 @@ mod tests {
             include_tasks: bool,
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            if self.fail_search {
+                anyhow::bail!("injected search failure");
+            }
             self.inner
                 .search(namespace, vector, limit, include_tasks, include_archived)
                 .await
