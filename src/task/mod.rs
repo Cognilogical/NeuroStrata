@@ -3111,6 +3111,12 @@ pub(crate) async fn task_payload_without_retired_entries(
             let mut items: Vec<(TaskBlockSection, bool, Vec<&str>)> = Vec::new();
             let mut noted = false;
             for part in &parts {
+                // The failed-search line names no memory, so there is nothing
+                // to check and it stays.
+                if part.lines == [TASK_BLOCK_SEARCH_FAILED_LINE] {
+                    items.push((part.section, false, part.lines.clone()));
+                    continue;
+                }
                 if part.is_entry {
                     if !noted {
                         items.push((part.section, false, vec![TASK_BLOCK_UNCHECKED_LINE]));
@@ -3278,12 +3284,12 @@ enum TaskBlockSection {
     Bridges,
 }
 
-/// Stands in a stored task block for the memory entries and bridges a failed
-/// read left unverified and so dropped.
-/// Stands in for a task's related memories when their search failed, so the
-/// block never reads as if nothing matched.
+/// Stands in for a task's related memories when their search failed and
+/// found none, so the block never reads as if nothing matched.
 const TASK_BLOCK_SEARCH_FAILED_LINE: &str =
     "  - (Related memories could not be loaded: call neurostrata_search_memory)";
+/// Stands in a stored task block for the memory entries and bridges a failed
+/// read left unverified and so dropped.
 const TASK_BLOCK_UNCHECKED_LINE: &str = "  - (The memories saved with this task could not be checked and were left out; for the Golden Rules call neurostrata_get_snapshot)";
 
 /// One piece of a rendered task block: a section header, one entry with any
@@ -7353,16 +7359,16 @@ async fn build_task_graph_context_with_rules(
             Ok(pair) => pair,
             Err(e) => {
                 // A failed wider round keeps the eligible rows the earlier
-                // rounds found instead of discarding them. A failed first
-                // round found nothing, so the block says the search failed
-                // instead of reading as if nothing matched.
+                // rounds found instead of discarding them. With none found,
+                // the block says the search failed instead of reading as if
+                // nothing matched.
                 tracing::warn!(
                     error = %e,
                     namespace,
                     fetch,
                     "task context search round failed; keeping earlier eligible hits"
                 );
-                if fetch == TASK_CONTEXT_FETCH_INITIAL {
+                if eligible_hits.is_empty() {
                     golden_lines.push(TASK_BLOCK_SEARCH_FAILED_LINE.to_string());
                 }
                 break;
@@ -47918,8 +47924,9 @@ mod tests {
         fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
-        /// Fail every memory search, as a busy store refuses one.
-        fail_search: bool,
+        /// Fail every memory search asking for at least this many rows, as a
+        /// busy store refuses one (`Some(0)` fails them all).
+        fail_search_from: Option<usize>,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
@@ -47947,7 +47954,7 @@ mod tests {
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
                 fail_namespaces: false,
-                fail_search: false,
+                fail_search_from: None,
                 clear_on_namespaces: None,
             }
         }
@@ -47988,7 +47995,7 @@ mod tests {
             include_tasks: bool,
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
-            if self.fail_search {
+            if self.fail_search_from.is_some_and(|from| limit >= from) {
                 anyhow::bail!("injected search failure");
             }
             self.inner
