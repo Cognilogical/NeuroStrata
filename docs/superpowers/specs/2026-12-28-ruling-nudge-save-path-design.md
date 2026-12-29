@@ -183,9 +183,9 @@ Checked every function, constant and store call the nudge search uses:
 - add_memory's reply says to archive the new id when a listed row says the
   same, and supersede's reply can list the saved ruling among rows to
   supersede or archive (as does supersede's tool description): the nudge says
-  not to archive or supersede it while
-  correcting the rules. It names those two replies, so task_complete's
-  retire_hint for memories that waited on the task still applies.
+  not to archive or supersede it while correcting the rules. It names only
+  those two tools' replies and descriptions, so task_complete's retire_hint
+  for memories that waited on the task still applies.
 - Supersede writes the successor before retiring the old row, so a failure
   or a race can leave two live rows. That is supersede's behavior today; the
   nudge is advisory and promises nothing more.

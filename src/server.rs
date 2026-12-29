@@ -26048,6 +26048,37 @@ mod tests {
         assert!(!reply.contains(&id), "got {}", reply);
     }
 
+    /// The ruling nudge stops on "Found an exact copy". An exact copy that
+    /// names a missing task says it when its sync record fails too.
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_with_a_missing_task_says_found_when_the_sync_record_fails()
+    {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        seed_rule(&store, "probe", "always use podman", serde_json::json!({})).await;
+        // A mesh is required but there is no outbox, so the record fails.
+        let bus = Arc::new(ThalamicBus::new(4));
+        bus.expect_mesh_durability();
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "always use podman",
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "extracted_from": ["task-that-does-not-exist"] },
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            None,
+            bus,
+        )
+        .await;
+        assert!(reply.contains("Found an exact copy"), "got {reply}");
+        assert!(reply.contains("durable sync record failed"), "got {reply}");
+    }
+
     /// When the sync record of an exact copy fails, the reply names the stored
     /// row only to a caller who may read it.
     #[tokio::test]
@@ -27282,7 +27313,8 @@ mod tests {
             .collect();
         assert_eq!(listed, vec![ruling_id.as_str()], "{completed}");
         // The nudge's keep step names only the add_memory and supersede
-        // replies, so this hint to retire what waited on the task applies.
+        // replies and tool descriptions, so this hint to retire what waited on
+        // the task applies.
         assert!(completed["retire_hint"].is_string(), "{completed}");
         assert!(
             nudge.contains(
