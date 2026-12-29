@@ -10630,7 +10630,7 @@ pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn Vector
                 });
             }
             Err(e) => {
-                return serde_json::json!({"ok":false,"error":format!("{}",e)}).to_string();
+                return crate::rdf::federation::federation_error_reply(&e).to_string();
             }
         }
     }

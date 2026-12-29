@@ -74,6 +74,12 @@ impl fmt::Display for FederationError {
 
 impl Error for FederationError {}
 
+/// The reply both federated routes (the daemon's `/sparql` and
+/// `neurostrata_sparql_query` with `federated: true`) give for an error.
+pub fn federation_error_reply(e: &FederationError) -> serde_json::Value {
+    serde_json::json!({"ok": false, "error": e.to_string()})
+}
+
 /// Execution report returned by the remote `/sparql` endpoint.
 #[derive(Debug, Clone, Default)]
 pub struct FederationExecutionReport {
@@ -298,8 +304,8 @@ pub async fn project_federated_sparql_dataset_async(
         // Project surviving row
         let quads = memory_to_quads(&m.id, payload, namespace, Tier::Domain, 0);
         for q in quads {
-            // Exclude raw metadata and access-list quads so private metadata
-            // and the principals on an access list never leak
+            // Exclude raw metadata and access-list quads: the access list is
+            // not served (other projected fields, such as user_id, still are)
             if q.predicate.as_str() == meta_predicate
                 || q.predicate.as_str() == visible_to_predicate
             {
@@ -824,6 +830,38 @@ mod tests {
             matches!(reply, Err(FederationError::Storage(_))),
             "{:?}",
             reply.map(|r| r.body)
+        );
+    }
+
+    /// Both routes reply with ok: false and the store error, never an empty
+    /// result: the MCP route end to end, the daemon through the same reply.
+    #[tokio::test]
+    async fn a_failed_store_read_reaches_both_routes_as_ok_false() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("store");
+        let store: std::sync::Arc<dyn crate::traits::VectorStore> = std::sync::Arc::new(store);
+        let reply = crate::server::handle_sparql_query(
+            &serde_json::json!({
+                "query": "ASK { ?s ?p ?o }",
+                "namespace": "fed",
+                "federated": true
+            }),
+            store,
+        )
+        .await;
+        let reply: serde_json::Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(reply["ok"], serde_json::json!(false), "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("Store read failed")),
+            "{reply}"
+        );
+        let daemon = federation_error_reply(&FederationError::Storage("x".into()));
+        assert_eq!(
+            daemon,
+            serde_json::json!({"ok": false, "error": "Store read failed: x"})
         );
     }
 
