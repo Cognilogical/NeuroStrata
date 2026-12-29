@@ -1046,6 +1046,7 @@ test('session start, compact and end through the runner each post one neurostrat
 
 hookRunnerRulesTests({
   label: 'github-cli',
+  launch: true,
   runner: () => GITHUB_RUNNER,
   env: (name) => ({
     NEUROSTRATA_HOOK_EVENT: name[0].toLowerCase() + name.slice(1)

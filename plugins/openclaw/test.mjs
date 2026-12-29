@@ -52,12 +52,13 @@ function startSubagentDaemon({ taskListMode = 'error' } = {}) {
         return
       }
       if (name === 'neurostrata_task_list') {
-        if (taskListMode === 'ok') {
+        if (taskListMode !== 'error') {
           reply({
             content: [
               {
                 type: 'text',
                 text: JSON.stringify({
+                  golden_rules_read_failed: taskListMode === 'rules unread',
                   tasks: [
                     {
                       id: 'task-oc1',
@@ -126,6 +127,7 @@ describe('OpenClaw Plugin', () => {
 describe('subagent launch fails closed', () => {
   for (const [taskListMode, decision] of [
     ['error', 'deny'],
+    ['rules unread', 'deny'],
     ['ok', 'allow']
   ]) {
     it(`handleHookEvent task_list ${taskListMode} -> ${decision}`, async () => {
@@ -155,7 +157,9 @@ describe('subagent launch fails closed', () => {
         if (decision === 'deny') {
           assert.match(
             out.hookSpecificOutput.permissionDecisionReason,
-            /Subagent launch blocked/
+            taskListMode === 'error'
+              ? /Subagent launch blocked/
+              : /Subagent launch blocked: Golden Rules could not be loaded; try/
           )
           assert.strictEqual(
             target.prompt.includes('### NeuroStrata Task & Graph Context'),

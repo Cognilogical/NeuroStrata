@@ -2,11 +2,7 @@ import http from 'node:http'
 import { createHash } from 'node:crypto'
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { join, isAbsolute, relative, sep } from 'node:path'
-import {
-  resetClientForTesting,
-  cachedTaskInjection,
-  pendingRecallBlocks
-} from './dist/index.js'
+import { resetClientForTesting, pendingRecallBlocks } from './dist/index.js'
 
 // ──────────────────────────────────────────────────────────────────────
 // Mock local HTTP JSON-RPC daemon (healthy round-trip + fail paths)
@@ -37,7 +33,8 @@ function createMockDaemonServer({
   oldPlanner = false,
   taskListMode = 'ok',
   conceptualBridges = null,
-  goldenRulesPrompt = null
+  goldenRulesPrompt = null,
+  rulesReadFailed = undefined
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -158,6 +155,8 @@ function createMockDaemonServer({
                       ...(goldenRulesPrompt
                         ? { golden_rules_prompt: goldenRulesPrompt }
                         : {}),
+                      // Left out when undefined, as an older daemon does.
+                      golden_rules_read_failed: rulesReadFailed,
                       tasks:
                         taskListMode === 'missing-injection'
                           ? [
@@ -313,7 +312,6 @@ function mockLedgerReply(ledger, args, bodyFor) {
 
 function resetModuleState() {
   resetClientForTesting()
-  cachedTaskInjection.clear()
   pendingRecallBlocks.length = 0
 }
 

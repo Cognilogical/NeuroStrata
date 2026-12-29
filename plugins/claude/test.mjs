@@ -1798,6 +1798,7 @@ test('a PreToolUse through the runner, in the Claude Code spelling, skips the ta
 
 hookRunnerRulesTests({
   label: 'claude',
+  launch: true,
   runner: () => RUNNER,
   event: (hook_event_name) => ({
     hook_event_name,

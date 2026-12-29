@@ -164,6 +164,7 @@ import {
   injectSubagentPrompt,
   extractRepoFilePaths,
   enrichAndInjectSubagentPrompt,
+  guardSubagentPromptInjection,
   resolveActiveTaskFromDaemon,
   createHarnessPlugin,
   initialize,
@@ -184,8 +185,6 @@ import {
   pendingPrefetchLimitsForTesting,
   seedOversizePendingPrefetchForTesting,
   extractFilePaths,
-  cachedTaskInjection,
-  cachedSubagentPromptByTask,
   PREFETCH_MAX_CHARS,
   sessionContextHandler,
   persistInjectionMarks,
@@ -2178,7 +2177,7 @@ describe('resolveActiveTaskFromDaemon', () => {
     assert.equal(res.promptInjection, null)
   })
 
-  it('queries task_list, caches task/session/injection, and re-resolves when daemon changes', async () => {
+  it('queries task_list and returns the task, session and brief', async () => {
     const { server, url, counters } = await createMockDaemonServer({
       returnTask: [
         {
@@ -2206,11 +2205,6 @@ describe('resolveActiveTaskFromDaemon', () => {
       assert.equal(res.taskId, 'task-d1')
       assert.equal(res.sessionId, 'sess-d1')
       assert.equal(res.promptInjection, '### Injected daemon context')
-      assert.equal(
-        cachedTaskInjection.get('task-d1'),
-        '### Injected daemon context'
-      )
-      // Second call re-queries (function always queries) but cache holds the injection.
       assert.equal(counters.taskList, 1)
     } finally {
       server.close()
@@ -2471,7 +2465,7 @@ describe('resolveActiveTaskFromDaemon', () => {
     }
   })
 
-  it('an explicit false keeps the lean listing and caches nothing', async () => {
+  it('an explicit false keeps the lean listing', async () => {
     const { server, url, counters } = await createMockDaemonServer()
     try {
       await initialize({
@@ -2488,11 +2482,6 @@ describe('resolveActiveTaskFromDaemon', () => {
       const res = await resolveActiveTaskFromDaemon('ns', null, false)
       assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
       assert.equal(res.promptInjectionState, 'not_requested')
-      assert.equal(
-        cachedTaskInjection.has('task-d1'),
-        false,
-        'a lean reply must never poison a later subagent guard'
-      )
     } finally {
       server.close()
       resetModuleState()
@@ -2600,7 +2589,7 @@ describe('resolveActiveTaskFromDaemon', () => {
       'utf8'
     )
     const lookups = source.match(/await resolveActiveTaskFromDaemon\(/g) ?? []
-    assert.equal(lookups.length, 4)
+    assert.equal(lookups.length, 3)
     assert.doesNotMatch(
       source,
       /withPromptInjection\s*=/,
@@ -2911,6 +2900,203 @@ describe('subagent launch fails closed without the Golden Rules', () => {
 })
 
 // ──────────────────────────────────────────────────────────────────────
+// A subagent launch can tell a failed Golden Rules read from "no rules".
+// ──────────────────────────────────────────────────────────────────────
+
+describe('a subagent launch knows a failed Golden Rules read', () => {
+  const FAILED =
+    'Golden Rules could not be loaded; they will be sent when NeuroStrata answers.'
+  const REFUSED =
+    /Subagent launch blocked: Golden Rules could not be loaded; try the launch again/
+  const MARKER = '### NeuroStrata Task & Graph Context'
+  const row = (id, session_id, subagent_prompt_injection) => ({
+    id,
+    session_id,
+    status: 'in_progress',
+    subagent_prompt_injection
+  })
+  // A task of this session, or only another session's: the launch then gets
+  // the rules prompt without a task.
+  const LAUNCHES = [
+    ['with a task', [row('mine', 'ses-mine', 'BRIEF_MINE')], 'BRIEF_MINE'],
+    [
+      'without a task',
+      [row('foreign', 'ses-other', 'BRIEF_FOREIGN')],
+      'RULES_ALONE'
+    ]
+  ]
+
+  async function withLaunches(options, run) {
+    const { server, url, counters } = await createMockDaemonServer({
+      goldenRulesPrompt: 'RULES_ALONE',
+      ...options
+    })
+    try {
+      resetClientForTesting()
+      let before
+      await initialize({
+        config: {
+          namespace: 'launch-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        projectDir: canonicalTempDir('ns-launch-'),
+        hooks: {
+          beforeToolExec: async (fn) => {
+            before = fn
+          }
+        }
+      })
+      const preToolUse = async (target) =>
+        (
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            session_id: 'ses-mine',
+            tool_name: 'Task',
+            tool_input: target
+          })
+        ).hookSpecificOutput
+      const executeBefore = (target) =>
+        before({ tool: 'task', session_id: 'ses-mine', input: target })
+      const subagentStart = async () =>
+        (
+          await handleHookEvent({
+            hook_event_name: 'SubagentStart',
+            session_id: 'ses-mine'
+          })
+        ).hookSpecificOutput.additionalContext
+      await run({ preToolUse, executeBefore, subagentStart, counters })
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  }
+
+  for (const [label, returnTask, brief] of LAUNCHES) {
+    it(`a failed read refuses a launch ${label}`, () =>
+      withLaunches(
+        { returnTask, rulesReadFailed: true },
+        async ({ preToolUse, executeBefore, counters }) => {
+          const target = { prompt: 'do the work' }
+          const out = await preToolUse(target)
+          assert.equal(out.permissionDecision, 'deny')
+          assert.match(out.permissionDecisionReason, REFUSED)
+          await assert.rejects(() => executeBefore(target), REFUSED)
+          assert.equal(target.prompt, 'do the work')
+          assert.equal(counters.taskList, 2)
+        }
+      ))
+
+    it(`a failed read shows the failure line above the brief at SubagentStart ${label}`, () =>
+      withLaunches(
+        { returnTask, rulesReadFailed: true },
+        async ({ subagentStart, counters }) => {
+          const context = await subagentStart()
+          assert.equal(context.split(FAILED).length, 2, context)
+          assert.ok(context.endsWith(brief), context)
+          assert.doesNotMatch(context, /task context unavailable/)
+          assert.equal(counters.taskList, 1)
+        }
+      ))
+
+    for (const [state, rulesReadFailed] of [
+      ['an older daemon sends no field', undefined],
+      ['the read worked', false]
+    ])
+      it(`a launch ${label} goes on as before when ${state}`, () =>
+        withLaunches(
+          { returnTask, rulesReadFailed },
+          async ({ preToolUse, executeBefore, subagentStart, counters }) => {
+            assert.equal(await subagentStart(), brief)
+            const target = { prompt: 'do the work' }
+            const out = await preToolUse(target)
+            assert.equal(out.permissionDecision, 'allow')
+            const other = { prompt: 'do the work' }
+            await executeBefore(other)
+            for (const { prompt } of [target, other]) {
+              assert.ok(prompt.startsWith(MARKER), prompt)
+              assert.ok(prompt.includes(`\n${brief}\n`), prompt)
+              assert.ok(!prompt.includes(FAILED), prompt)
+            }
+            assert.equal(counters.taskList, 3)
+          }
+        ))
+  }
+
+  it('a failed read is said even when the listing carries no brief', () =>
+    withLaunches(
+      { returnTask: [], goldenRulesPrompt: null, rulesReadFailed: true },
+      async ({ preToolUse, subagentStart }) => {
+        assert.ok((await subagentStart()).includes(FAILED))
+        const out = await preToolUse({ prompt: 'do the work' })
+        assert.match(out.permissionDecisionReason, REFUSED)
+      }
+    ))
+
+  it("a preferred task's brief keeps its own task context", () =>
+    withLaunches(
+      {
+        returnTask: [
+          row('first', 'ses-mine', 'BRIEF_FIRST'),
+          row('second', 'ses-mine', 'BRIEF_SECOND'),
+          row('foreign', 'ses-other', 'BRIEF_FOREIGN')
+        ]
+      },
+      async () => {
+        const guarded = { prompt: 'do the work' }
+        await guardSubagentPromptInjection(
+          [guarded],
+          'launch-ns',
+          'second',
+          'ses-mine'
+        )
+        assert.match(guarded.prompt, /Active Task ID: `second`/)
+        assert.match(guarded.prompt, /BRIEF_SECOND/)
+        // The caller names the task here, another session's too.
+        for (const [id, brief] of [
+          ['second', 'BRIEF_SECOND'],
+          ['foreign', 'BRIEF_FOREIGN']
+        ]) {
+          const target = { prompt: 'do the work' }
+          await enrichAndInjectSubagentPrompt(target, 'launch-ns', id)
+          assert.ok(target.prompt.includes(`Active Task ID: \`${id}\``))
+          assert.deepEqual(target.prompt.match(/BRIEF_\w+/g), [brief])
+        }
+      }
+    ))
+
+  it('two launches around a correction get different briefs', async () => {
+    const task = row('mine', 'ses-mine', 'the old rule')
+    await withLaunches(
+      { returnTask: [task] },
+      async ({ preToolUse, executeBefore, subagentStart }) => {
+        const enrich = (target) =>
+          enrichAndInjectSubagentPrompt(target, 'launch-ns', 'mine')
+        const launchAll = async () => {
+          const prompts = []
+          for (const launch of [enrich, preToolUse, executeBefore]) {
+            const target = { prompt: 'do the work' }
+            await launch(target)
+            prompts.push(target.prompt)
+          }
+          prompts.push(await subagentStart())
+          return prompts
+        }
+        for (const prompt of await launchAll())
+          assert.match(prompt, /the old rule/)
+        task.subagent_prompt_injection = 'the corrected rule'
+        for (const prompt of await launchAll()) {
+          assert.match(prompt, /the corrected rule/)
+          assert.doesNotMatch(prompt, /the old rule/)
+        }
+      }
+    )
+  })
+})
+
+// ──────────────────────────────────────────────────────────────────────
 // Enhancement 2 & 3: subagent context injection
 // ──────────────────────────────────────────────────────────────────────
 
@@ -3055,50 +3241,6 @@ describe('enrichAndInjectSubagentPrompt', () => {
       assert.equal(changed, true)
       assert.ok(target.prompt.includes('### NeuroStrata Task & Graph Context'))
       assert.ok(target.prompt.includes('[NeuroStrata rule mem-rule-1'))
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
-
-  it('uses cached injection without re-resolving when task id given', async () => {
-    const { server, url, counters } = await createMockDaemonServer({
-      returnTask: [
-        {
-          id: 'task-c',
-          session_id: 'sess-c',
-          status: 'in_progress',
-          subagent_prompt_injection: '### Cached injection'
-        }
-      ]
-    })
-    try {
-      resetClientForTesting()
-      const ctx = {
-        config: {
-          namespace: 'ns',
-          endpoint: url,
-          bearerToken: 'tok',
-          strictMode: false,
-          requestTimeoutMs: 2000
-        },
-        tool: { hook: async () => {} },
-        hooks: {}
-      }
-      await initialize(ctx)
-      // Prime the cache via resolveActiveTaskFromDaemon.
-      await resolveActiveTaskFromDaemon('ns', null, true)
-      const callsBefore = counters.taskList
-      const target = { prompt: 'hello' }
-      const changed = await enrichAndInjectSubagentPrompt(
-        target,
-        'ns',
-        'task-c'
-      )
-      assert.equal(changed, true)
-      assert.ok(target.prompt.includes('### Cached injection'))
-      // enrich with a known taskId does NOT call task_list again (uses cache).
-      assert.equal(counters.taskList, callsBefore)
     } finally {
       server.close()
       resetModuleState()
@@ -5510,10 +5652,6 @@ describe('recordLocalSessionQuery ledger object format', () => {
       resetModuleState()
       rmSync(tmpProjectDir, { recursive: true, force: true })
     }
-  })
-
-  it('aliases cachedSubagentPromptByTask to cachedTaskInjection', () => {
-    assert.equal(cachedSubagentPromptByTask, cachedTaskInjection)
   })
 })
 
@@ -8136,7 +8274,7 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
     assert.equal(res.note, 'checkpoint')
   })
 
-  it('enrichAndInjectSubagentPrompt resolves daemon injection on cache miss after native claim and preserves file recall across parent and children', async () => {
+  it('enrichAndInjectSubagentPrompt resolves daemon injection after native claim and preserves file recall across parent and children', async () => {
     const { server, url, counters } = await createMockDaemonServer({
       returnTask: [
         {
@@ -8164,13 +8302,12 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
         }
       })
 
-      // 1. Claim task via native tool call through beforeToolExec (cachedTaskInjection is not yet populated)
+      // 1. Claim task via native tool call through beforeToolExec
       await beforeExecFn({
         name: 'neurostrata_task_claim',
         args: { id: 'task-claimed-native', session_id: 'sess-1' }
       })
       assert.equal(getTrackingState().activeTaskId, 'task-claimed-native')
-      assert.equal(cachedTaskInjection.has('task-claimed-native'), false)
 
       // 2. Parent reads src/shared.rs via beforeToolExec -> receives file-touch recall block
       const readRes = await beforeExecFn({
@@ -8187,7 +8324,7 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
       await beforeExecFn({ name: 'subagent', input: child1 })
       assert.ok(
         child1.prompt.includes('### Native claimed daemon injection'),
-        'fetches and injects daemon prompt injection on cache miss'
+        'fetches and injects daemon prompt injection'
       )
       assert.ok(
         child1.prompt.includes('mem-rule-1'),
@@ -8373,11 +8510,11 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
 })
 
 // ──────────────────────────────────────────────────────────────────────
-// Round-7: memory mutation tools clear caches while preserving activeTaskId
+// Round-7: memory mutation tools preserve activeTaskId
 // ──────────────────────────────────────────────────────────────────────
 
-describe('round-7: memory mutation tools clear caches while preserving activeTaskId', () => {
-  it('neurostrata_archive_memory clears cachedTaskInjection and preserves activeTaskId', async () => {
+describe('round-7: memory mutation tools preserve activeTaskId', () => {
+  it('neurostrata_archive_memory preserves activeTaskId', async () => {
     const { server, url } = await createMockDaemonServer({
       returnTask: [
         {
@@ -8413,13 +8550,6 @@ describe('round-7: memory mutation tools clear caches while preserving activeTas
         getTrackingState().activeTaskId,
         'task-1',
         'activeTaskId should be task-1 after claim'
-      )
-
-      // Prime the cache via resolveActiveTaskFromDaemon
-      await resolveActiveTaskFromDaemon('r7-ns', null, true)
-      assert.ok(
-        cachedTaskInjection.has('task-1'),
-        'cachedTaskInjection should have task-1'
       )
 
       // Call neurostrata_archive_memory with id: "mem-rule-1" (should NOT overwrite activeTaskId)
@@ -8435,20 +8565,13 @@ describe('round-7: memory mutation tools clear caches while preserving activeTas
         'task-1',
         'activeTaskId must be preserved after archive_memory'
       )
-
-      // cachedTaskInjection should be cleared
-      assert.equal(
-        cachedTaskInjection.has('task-1'),
-        false,
-        'cachedTaskInjection must be cleared after archive_memory'
-      )
     } finally {
       server.close()
       resetModuleState()
     }
   })
 
-  it('neurostrata_supersede_memory clears cachedTaskInjection and preserves activeTaskId', async () => {
+  it('neurostrata_supersede_memory preserves activeTaskId', async () => {
     const { server, url } = await createMockDaemonServer({
       returnTask: [
         {
@@ -8486,13 +8609,6 @@ describe('round-7: memory mutation tools clear caches while preserving activeTas
         'activeTaskId should be task-1 after claim'
       )
 
-      // Prime the cache via resolveActiveTaskFromDaemon
-      await resolveActiveTaskFromDaemon('r7-ns', null, true)
-      assert.ok(
-        cachedTaskInjection.has('task-1'),
-        'cachedTaskInjection should have task-1'
-      )
-
       // Call neurostrata_supersede_memory with old_id: "mem-rule-1"
       await handleHookEvent({
         hook_event_name: 'PreToolUse',
@@ -8506,46 +8622,25 @@ describe('round-7: memory mutation tools clear caches while preserving activeTas
         'task-1',
         'activeTaskId must be preserved after supersede_memory'
       )
-
-      // cachedTaskInjection should be cleared
-      assert.equal(
-        cachedTaskInjection.has('task-1'),
-        false,
-        'cachedTaskInjection must be cleared after supersede_memory'
-      )
     } finally {
       server.close()
       resetModuleState()
     }
   })
-
-  it('inspectCodeModeExecution sets memoryMutated: true on neurostrata_supersede_memory', () => {
-    const out = inspectCodeModeExecution(
-      'neurostrata_supersede_memory({ old_id: "mem-1", content: "v2" })'
-    )
-    assert.equal(
-      out.memoryMutated,
-      true,
-      'inspectCodeModeExecution should set memoryMutated: true on neurostrata_supersede_memory'
-    )
-  })
 })
 
 describe('round-6: task_update title invalidation, AST summary formatting, dev scripts, and pre-commit path normalization', () => {
-  it('native neurostrata_task_update with title invalidates cachedTaskInjection', async () => {
-    const { server, url, counters } = await createMockDaemonServer({
-      returnTask: [
-        {
-          id: 'task-update-title',
-          session_id: 'sess-1',
-          status: 'in_progress',
-          subagent_prompt_injection: '### Original daemon injection'
-        }
-      ]
-    })
+  it('a launch after a title update gets the updated brief', async () => {
+    const task = {
+      id: 'task-update-title',
+      session_id: 'sess-1',
+      status: 'in_progress',
+      subagent_prompt_injection: '### Original daemon injection'
+    }
+    const { server, url } = await createMockDaemonServer({ returnTask: [task] })
     try {
       resetClientForTesting()
-      const ctx = {
+      await initialize({
         config: {
           namespace: 'r6-ns',
           endpoint: url,
@@ -8555,76 +8650,20 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
         },
         tool: { hook: async () => {} },
         hooks: {}
+      })
+      const launch = async () => {
+        const target = { prompt: 'Do something' }
+        await enrichAndInjectSubagentPrompt(target, 'r6-ns', task.id)
+        return target.prompt
       }
-      await initialize(ctx)
-
-      // Prime the cache via resolveActiveTaskFromDaemon
-      await resolveActiveTaskFromDaemon('r6-ns', null, true)
-      assert.equal(
-        cachedTaskInjection.get('task-update-title'),
-        '### Original daemon injection'
-      )
-
-      // Execute native task_update with title (should invalidate cache)
+      assert.match(await launch(), /### Original daemon injection/)
       await handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: 'neurostrata_task_update',
-        tool_input: { id: 'task-update-title', title: 'New Title' }
+        tool_input: { id: task.id, title: 'New Title' }
       })
-
-      // Cache should be invalidated for this task id
-      assert.equal(
-        cachedTaskInjection.has('task-update-title'),
-        false,
-        'title update must invalidate cachedTaskInjection'
-      )
-
-      // Next enrichAndInjectSubagentPrompt should re-fetch from daemon
-      const {
-        server: server2,
-        url: url2,
-        counters: counters2
-      } = await createMockDaemonServer({
-        returnTask: [
-          {
-            id: 'task-update-title',
-            session_id: 'sess-1',
-            status: 'in_progress',
-            subagent_prompt_injection: '### Updated daemon injection'
-          }
-        ]
-      })
-      try {
-        resetClientForTesting()
-        const ctx2 = {
-          config: {
-            namespace: 'r6-ns',
-            endpoint: url2,
-            bearerToken: 'tok',
-            strictMode: true,
-            requestTimeoutMs: 500
-          },
-          tool: { hook: async () => {} },
-          hooks: {}
-        }
-        await initialize(ctx2)
-
-        // Provide task id so enrich uses cachedTaskInjection
-        const target = { prompt: 'Do something' }
-        await enrichAndInjectSubagentPrompt(
-          target,
-          'r6-ns',
-          'task-update-title'
-        )
-        // Should have used the new injection since cache was invalidated
-        assert.ok(
-          target.prompt.includes('### Updated daemon injection'),
-          'next subagent call re-fetches updated prompt'
-        )
-      } finally {
-        server2.close()
-        resetModuleState()
-      }
+      task.subagent_prompt_injection = '### Updated daemon injection'
+      assert.match(await launch(), /### Updated daemon injection/)
     } finally {
       server.close()
       resetModuleState()
@@ -10789,12 +10828,6 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
       assert.equal(res.taskId, 'exact', 'session+worktree exact match wins')
       assert.equal(res.promptInjection, 'EXACT')
       assert.equal(getTrackingState().activeSessionId, 'ses-mine')
-      for (const t of tasks) {
-        assert.ok(
-          cachedTaskInjection.has(t.id),
-          `injection cached for every task: ${t.id}`
-        )
-      }
     })
   })
 

@@ -83,8 +83,6 @@ import {
   pendingPrefetchLimitsForTesting,
   seedOversizePendingPrefetchForTesting,
   extractFilePaths,
-  cachedTaskInjection,
-  cachedSubagentPromptByTask,
   PREFETCH_MAX_CHARS,
   sessionContextHandler,
   persistInjectionMarks,
@@ -446,9 +444,6 @@ describe('PR #985: multi-complete Code Mode eviction', () => {
           `${kind}: second edit caches task-A`
         )
 
-        cachedTaskInjection.set('task-A', 'block-A')
-        cachedTaskInjection.set('task-B', 'block-B')
-
         // One Code Mode block completes BOTH tasks.
         const code =
           'neurostrata_task_complete({ id: "task-A", session_id: "ses-owner" });\nneurostrata_task_complete({ id: "task-B", session_id: "ses-owner" })'
@@ -468,16 +463,6 @@ describe('PR #985: multi-complete Code Mode eviction', () => {
             cwd: worktree1
           })
         }
-        assert.equal(
-          cachedTaskInjection.has('task-A'),
-          false,
-          `${kind}: first completed task injection evicted`
-        )
-        assert.equal(
-          cachedTaskInjection.has('task-B'),
-          false,
-          `${kind}: second completed task injection evicted`
-        )
         returnTask.splice(0, returnTask.length)
 
         // Both completed ids must be evicted: editing re-resolves from an
@@ -1587,6 +1572,18 @@ describe('Golden Rules asked from the daemon', () => {
           assert.ok(daemon.recorded.length > 0)
           assert.deepEqual(daemon.settled, [])
           assertAllAnswered(daemon)
+        }
+      ))
+
+    it('a brief that already says the rules could not be loaded says it once', () =>
+      withDaemon(
+        () => ({ http: 503 }),
+        async ({ core }) => {
+          const brief = `${blockOf(LINE)}the task context`
+          const reply = { additionalContext: brief }
+          const event = { session_id: 's1', agent_id: 'a1' }
+          await core.addHookRules('claude', 'SubagentStart', event, reply)
+          assert.equal(reply.additionalContext, brief)
         }
       ))
 

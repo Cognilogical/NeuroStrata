@@ -984,7 +984,6 @@ export interface CodeModeInspection {
     taskClaimed?: boolean;
     taskUpdated?: boolean;
     taskCompleted?: boolean;
-    memoryMutated?: boolean;
     queriedFiles: string[];
 }
 /**
@@ -1266,26 +1265,28 @@ export declare function markdownCodeSpanValue(value: unknown): string;
 export declare function buildSubagentContextHeader(namespace: string, taskId: string | null, extraContext?: string, options?: SubagentHeaderOptions): string;
 export declare function injectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId: string | null, extraContext?: string, options?: SubagentHeaderOptions): boolean;
 export declare function extractRepoFilePaths(promptText: string): string[];
-export declare const cachedTaskInjection: Map<string, string | null>;
-export declare const cachedSubagentPromptByTask: Map<string, string | null>;
 /**
  * How the requested prompt block fared. `not_requested` is the lean listing
  * (`include_prompt_injection: false`); every other value answers a caller that
  * asked for the block. Subagent launch treats anything but `available` as a
- * denial: the Golden Rules are not optional context.
+ * denial: the Golden Rules are not optional context. `rules_unread`: the
+ * daemon could not read the rules, so a brief without them proves nothing.
  */
-export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | 'malformed' | 'unavailable';
+export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | 'malformed' | 'unavailable' | 'rules_unread';
 /**
  * Resolve the active task from the daemon (fail-soft for task identity).
- * Caches activeTaskId, activeSessionId and cachedTaskInjection. The
- * promptInjectionState tells a caller that asked for the block whether it is
- * safe to launch a subagent.
+ * Caches activeTaskId and activeSessionId, never a block: each launch gets the
+ * one its own listing carries. The promptInjectionState tells a caller that
+ * asked for the block whether it is safe to launch a subagent.
+ * `preferredInjection` is the block of `preferredTaskId` itself, whichever
+ * task is chosen.
  */
 export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean, sessionId?: string | null, worktree?: string | null, fallbackToActiveTask?: boolean): Promise<{
     taskId: string | null;
     sessionId: string | null;
     promptInjection: string | null;
     promptInjectionState: PromptInjectionState;
+    preferredInjection?: string | null;
 }>;
 /**
  * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
@@ -1296,7 +1297,9 @@ export declare function enrichAndInjectSubagentPrompt(target: Record<string, unk
 /**
  * Strict counterpart of the fail-soft resolution: a caller about to launch a
  * subagent gets either the daemon-built Golden Rules block or a reason to
- * deny. It never falls back to the generic header.
+ * deny. It never falls back to the generic header. After a failed rules read
+ * the denial carries the brief too, headed by the could-not-be-loaded line, for
+ * a hook that cannot refuse the launch.
  */
 export type SubagentPromptInjectionResult = {
     ok: true;
@@ -1305,6 +1308,7 @@ export type SubagentPromptInjectionResult = {
 } | {
     ok: false;
     reason: string;
+    injection?: string;
 };
 export declare function resolveSubagentPromptInjection(namespace: string, preferredTaskId?: string | null, sessionId?: string | null): Promise<SubagentPromptInjectionResult>;
 /**

@@ -1405,3 +1405,73 @@ async fn task_list_rebuilds_a_cached_block_without_the_header() {
     assert!(!block.contains("the stale old rule"), "{block}");
     assert!(!block.contains("Old instructions"), "{block}");
 }
+
+/// A listing that returns briefs says whether the Golden Rules read failed,
+/// so a launch does not take a failed read for "no rules".
+#[tokio::test]
+async fn task_list_with_briefs_says_whether_the_rules_read_failed() {
+    async fn listed(store: &Arc<dyn VectorStore>, include: bool) -> Value {
+        let args = json!({
+            "namespace": "MyProj",
+            "status": "in_progress",
+            "include_prompt_injection": include
+        });
+        serde_json::from_str(&handle_task_list(args, store.clone()).await).expect("json reply")
+    }
+    let failing = |store: &Arc<dyn VectorStore>, namespace: &str| -> Arc<dyn VectorStore> {
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list_namespace = Some(namespace.to_string());
+        Arc::new(faulty)
+    };
+
+    let store = store_with_namespace("MyProj").await;
+    // No task in progress: the rules prompt is the brief then.
+    let none = listed(&store, true).await;
+    assert_eq!(none["golden_rules_read_failed"], json!(false), "{none}");
+    let unread = listed(&failing(&store, "global"), true).await;
+    assert_eq!(unread["golden_rules_read_failed"], json!(true), "{unread}");
+
+    let rule = "ALWAYS: read the rules first";
+    store
+        .upsert(
+            "MyProj",
+            "rule-pinned",
+            StubEmbedder.embed(rule).await.unwrap(),
+            MemoryPayload {
+                content: rule.to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "pinned": true }),
+            },
+        )
+        .await
+        .expect("seed rule");
+    let id = create_task(&store, "MyProj", "fix the gate", 2).await;
+    handle_task_claim(
+        json!({ "namespace": "MyProj", "id": id, "assignee": "agent", "session_id": "s1" }),
+        store.clone(),
+    )
+    .await;
+    let some = listed(&store, true).await;
+    assert_eq!(some["golden_rules_read_failed"], json!(false), "{some}");
+    // A partial read is a failed one: the rules that were read still come.
+    let partial = listed(&failing(&store, "global"), true).await;
+    assert_eq!(
+        partial["golden_rules_read_failed"],
+        json!(true),
+        "{partial}"
+    );
+    let brief = partial["tasks"][0]["subagent_prompt_injection"]
+        .as_str()
+        .expect("a brief");
+    assert!(brief.contains(rule), "{brief}");
+
+    for store in [store.clone(), failing(&store, "global")] {
+        let lean = listed(&store, false).await;
+        assert_eq!(lean["count"], json!(1), "{lean}");
+        assert!(lean.get("golden_rules_read_failed").is_none(), "{lean}");
+    }
+}

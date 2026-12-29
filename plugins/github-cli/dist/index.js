@@ -7272,12 +7272,6 @@ export function inspectCodeModeExecution(code) {
             if (pathMatch)
                 result.queriedFiles.push(pathMatch[1]);
         }
-        else if (tool === 'neurostrata_archive_memory' ||
-            tool === 'neurostrata_add_memory' ||
-            tool === 'neurostrata_supersede_memory' ||
-            tool === 'neurostrata_update_memory') {
-            result.memoryMutated = true;
-        }
     }
     return result;
 }
@@ -7700,7 +7694,8 @@ export const RULES_FROM_DAEMON = true;
 /** The daemon refuses a golden_rules call with more ids than this in
  *  `forget_request` or in `settled`. */
 const GOLDEN_RULES_MAX_CONTROL_IDS = 64;
-const GOLDEN_RULES_FAILED_LINE = 'Golden Rules could not be loaded; they will be sent when NeuroStrata answers.';
+const GOLDEN_RULES_FAILED = 'Golden Rules could not be loaded';
+const GOLDEN_RULES_FAILED_LINE = `${GOLDEN_RULES_FAILED}; they will be sent when NeuroStrata answers.`;
 const GOLDEN_RULES_STALE_LINE = 'NeuroStrata is not answering; these rules may be out of date.';
 /** The largest `max_bytes` the daemon takes; the smallest is 1. */
 const GOLDEN_RULES_MAX_BYTES = 6500;
@@ -8025,7 +8020,8 @@ export async function addHookRules(harness, name, event, reply, startedAt = perf
     });
     if (noRoom && start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
         target.additionalContext = HOOK_RULES_LATER_LINE + context;
-    if (text === '')
+    // A launch's brief can say already that the rules could not be loaded.
+    if (text === '' || context.includes(text))
         return reply;
     let rest = context;
     if (memory?.memory && Buffer.byteLength(text) > room) {
@@ -8891,9 +8887,6 @@ export function extractRepoFilePaths(promptText) {
     }
     return out;
 }
-// Cached daemon subagent prompt injections keyed by active task id.
-export const cachedTaskInjection = new Map();
-export const cachedSubagentPromptByTask = cachedTaskInjection;
 function opaqueSessionToken(sessionId) {
     return `sid:${createHash('sha256').update(`neurostrata:session:v1:${sessionId}`).digest('hex').slice(0, 16)}`;
 }
@@ -8909,15 +8902,17 @@ function sessionMatches(recSession, recSessionToken, activeSessionId) {
 }
 /**
  * Resolve the active task from the daemon (fail-soft for task identity).
- * Caches activeTaskId, activeSessionId and cachedTaskInjection. The
- * promptInjectionState tells a caller that asked for the block whether it is
- * safe to launch a subagent.
+ * Caches activeTaskId and activeSessionId, never a block: each launch gets the
+ * one its own listing carries. The promptInjectionState tells a caller that
+ * asked for the block whether it is safe to launch a subagent.
+ * `preferredInjection` is the block of `preferredTaskId` itself, whichever
+ * task is chosen.
  */
 export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId, 
 // false: the caller needs the active task id only. The daemon builds each
 // row's prompt block with a search per in-progress task, which outlasts the
 // request limit when many tasks are in progress; the pre-edit guard does not
-// read the block. Nothing is cached then, so a later subagent call asks again.
+// read the block.
 // Required, not defaulted: every caller states whether it wants the block,
 // so the type checker, not a textual count, enumerates them.
 withPromptInjection, 
@@ -8950,10 +8945,6 @@ fallbackToActiveTask = true) {
             promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
     }
-    const cacheInjection = (id, block) => {
-        if (requiresBlock)
-            cachedTaskInjection.set(id, block);
-    };
     try {
         const text = await mcpClient.callTool('neurostrata_task_list', {
             namespace,
@@ -8989,7 +8980,16 @@ fallbackToActiveTask = true) {
         // The caller-visible Golden Rules, whole and without a task id or goal.
         // The daemon returns them beside the task rows so a session with no task
         // of its own still starts its subagent with the rules.
-        const goldenRules = asString(body.golden_rules_prompt) ?? null;
+        // An older daemon does not send the field; its launches go on as before.
+        const rulesUnread = requiresBlock && body.golden_rules_read_failed === true;
+        const briefOf = (block) => {
+            const brief = asString(block) ?? null;
+            return rulesUnread
+                ? goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`) + (brief ?? '')
+                : brief;
+        };
+        const goldenRules = briefOf(body.golden_rules_prompt);
+        let preferredInjection = null;
         const projectRoot = worktree
             ? mutationWorktreeRoot(worktree)
             : effectiveProjectRoot(config);
@@ -9002,9 +9002,8 @@ fallbackToActiveTask = true) {
                 continue;
             const rec = item;
             const recId = asString(rec.id);
-            if (recId) {
-                cacheInjection(recId, asString(rec.subagent_prompt_injection) ?? null);
-            }
+            if (recId && recId === preferredTaskId)
+                preferredInjection = briefOf(rec.subagent_prompt_injection);
             const claim = asRecord(rec.claim);
             const recSession = asString(rec.session_id) ?? asString(claim.session_id) ?? null;
             const recSessionToken = asString(rec.session_token) ?? asString(claim.session_token) ?? null;
@@ -9062,7 +9061,7 @@ fallbackToActiveTask = true) {
             const taskId = asString(target.id);
             const claim = asRecord(target.claim);
             const targetSession = asString(target.session_id) ?? asString(claim.session_id) ?? null;
-            const promptInjection = asString(target.subagent_prompt_injection) ?? null;
+            const promptInjection = briefOf(target.subagent_prompt_injection);
             if (taskId) {
                 activeTaskId = taskId;
                 // Never store an opaque token as the active session id; keep the real
@@ -9074,7 +9073,6 @@ fallbackToActiveTask = true) {
                 }
                 // When server redacts session_id (null) but provides a matching
                 // session_token, keep existing activeSessionId unchanged.
-                cacheInjection(taskId, promptInjection);
             }
             return {
                 taskId: taskId ?? null,
@@ -9082,15 +9080,15 @@ fallbackToActiveTask = true) {
                 promptInjection,
                 // A whitespace-only block is not available: the launch guard
                 // requires a non-empty trimmed block, so the state must agree.
-                promptInjectionState: requiresBlock
-                    ? promptInjection?.trim()
-                        ? 'available'
-                        : 'missing'
-                    : 'not_requested'
+                promptInjectionState: rulesUnread
+                    ? 'rules_unread'
+                    : requiresBlock
+                        ? promptInjection?.trim()
+                            ? 'available'
+                            : 'missing'
+                        : 'not_requested',
+                preferredInjection
             };
-        }
-        if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
-            cacheInjection(preferredTaskId, null);
         }
         // No task belongs to this session. The daemon's Golden Rules are still
         // mandatory context: return them with no task id so the launch is allowed.
@@ -9100,14 +9098,16 @@ fallbackToActiveTask = true) {
                 taskId: null,
                 sessionId: session,
                 promptInjection: goldenRules,
-                promptInjectionState: 'available'
+                promptInjectionState: rulesUnread ? 'rules_unread' : 'available',
+                preferredInjection
             };
         }
         return {
             taskId: fallbackTaskId,
             sessionId: session,
             promptInjection: null,
-            promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
+            promptInjectionState: requiresBlock ? 'missing' : 'not_requested',
+            preferredInjection
         };
     }
     catch {
@@ -9152,31 +9152,23 @@ export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
         target.prompt.includes(SUBAGENT_CONTEXT_MARKER)) {
         return false;
     }
-    let effectiveTaskId = taskId ?? null;
-    let injection = null;
-    if (!effectiveTaskId) {
-        const resolved = await resolveActiveTaskFromDaemon(namespace, null, true);
-        effectiveTaskId = resolved.taskId;
-        injection = resolved.promptInjection;
-    }
-    else if (!cachedTaskInjection.has(effectiveTaskId)) {
-        const resolved = await resolveActiveTaskFromDaemon(namespace, effectiveTaskId, true);
-        injection =
-            cachedTaskInjection.get(effectiveTaskId) ??
-                resolved.promptInjection ??
-                null;
-    }
-    else {
-        injection = cachedTaskInjection.get(effectiveTaskId) ?? null;
-    }
+    const resolved = await resolveActiveTaskFromDaemon(namespace, taskId ?? null, true);
+    const injection = resolved.preferredInjection ?? resolved.promptInjection;
     const headerOptions = {
         agentId: resolveSubagentAgentId(target),
         codeMode: detectCodeMode(pluginCtx, config)
     };
-    return injectSubagentPrompt(target, namespace, effectiveTaskId, await collectSubagentExtraContext(target.prompt, namespace, injection), headerOptions);
+    return injectSubagentPrompt(target, namespace, taskId || resolved.taskId, await collectSubagentExtraContext(target.prompt, namespace, injection), headerOptions);
 }
 export async function resolveSubagentPromptInjection(namespace, preferredTaskId, sessionId) {
     const resolved = await resolveActiveTaskFromDaemon(namespace, preferredTaskId ?? null, true, sessionId);
+    if (resolved.promptInjectionState === 'rules_unread') {
+        return {
+            ok: false,
+            reason: `${GOLDEN_RULES_FAILED}; try the launch again`,
+            injection: resolved.promptInjection ?? undefined
+        };
+    }
     if (resolved.promptInjection && resolved.promptInjection.trim()) {
         return {
             ok: true,
@@ -9315,7 +9307,6 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
         resetMutationsSinceNote(resetSessionId, resetTaskId, resetWorktree);
     }
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
-        cachedTaskInjection.clear();
         // The memories a pending touch would re-deliver may be gone: start over
         // for the mutating session only. Another session's pending touches belong
         // to its own context and must survive this reset (F0465). Pending touches
@@ -9333,19 +9324,10 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
     }
     if (toolName === 'neurostrata_task_complete') {
         const completedTaskId = taskId ?? activeTaskId;
-        if (completedTaskId)
-            cachedTaskInjection.delete(completedTaskId);
         forgetScopedActiveTask(resetSessionId, resetWorktree, completedTaskId);
         activeTaskId = null;
     }
     else if (taskId) {
-        if (toolName === 'neurostrata_task_claim' ||
-            toolName === 'neurostrata_task_update' ||
-            payloadArgs.title !== undefined) {
-            cachedTaskInjection.delete(taskId);
-            if (activeTaskId)
-                cachedTaskInjection.delete(activeTaskId);
-        }
         cacheScopedActiveTask(resetSessionId, resetWorktree, taskId);
         activeTaskId = taskId;
     }
@@ -9455,7 +9437,6 @@ export function resetState() {
     mutationsSinceNote = 0;
     mutationsByScope.clear();
     scopedActiveTasks.clear();
-    cachedTaskInjection.clear();
     clearPendingPrefetch();
     pendingPrefetchRefusals = 0;
     beforeHandledTouches.clear();
@@ -10606,10 +10587,8 @@ const executeBeforeHandler = async (input) => {
     if (isCodeExecTool(toolName)) {
         const code = String(input?.input?.code ?? input?.args?.code ?? input?.code ?? '');
         const inspection = inspectCodeModeExecution(code);
-        if (inspection.id) {
-            cachedTaskInjection.delete(inspection.id);
+        if (inspection.id)
             activeTaskId = inspection.id;
-        }
         if (inspection.sessionId)
             activeSessionId = inspection.sessionId;
         if (inspection.taskClaimed && !inspection.id) {
@@ -10655,23 +10634,11 @@ const executeBeforeHandler = async (input) => {
                 asString(input?.cwd) ??
                 effectiveProjectRoot(config));
         }
-        if (inspection.taskCompleted) {
-            for (const taskId of completedTaskIds)
-                cachedTaskInjection.delete(taskId);
-            if (activeTaskId)
-                cachedTaskInjection.delete(activeTaskId);
+        if (inspection.taskCompleted)
             activeTaskId = null;
-        }
-        if (inspection.memoryMutated) {
-            cachedTaskInjection.clear();
-        }
     }
     // Track native task mutation tools (claim/update/complete) and memory mutations.
     trackNativeTaskToolCall(toolName, firstRecord(args, altArgs), asRecord(input), effectiveProjectRoot(config));
-    // Memory mutation tools (archive/add/update) invalidate all cached prompts and file recall.
-    if (MEMORY_MUTATION_TOOLS.has(toolName)) {
-        cachedTaskInjection.clear();
-    }
     // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
     if (isSubagentTool(toolName)) {
         const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskId, hostSessionId ?? activeSessionId);
@@ -10858,7 +10825,6 @@ export async function initialize(ctx) {
     // A lifecycle report an earlier hook could not deliver goes out before
     // this process's first NeuroStrata call.
     mcpClient.watchPendingSessionEvents(projectRoot);
-    cachedTaskInjection.clear();
     setStatus({
         state: 'uninitialized',
         endpoint: config.endpoint,
@@ -11013,9 +10979,12 @@ export async function handleHookEvent(event) {
         // per-session map names this session's task without a prior hook process.
         const persistedTaskId = readActiveTaskId(effectiveProjectRoot(config), eventSessionId ?? activeSessionId);
         const resolved = await resolveSubagentPromptInjection(config.namespace, persistedTaskId ?? activeTaskId, eventSessionId ?? activeSessionId);
+        // A failed rules read still brings the brief, headed by the line that says
+        // so: this hook cannot refuse the launch.
         const agentContext = resolved.ok
             ? resolved.injection
-            : `NeuroStrata: task context unavailable for subagent (${resolved.reason ?? 'unknown reason'}). Refresh task context before relying on this subagent.`;
+            : (resolved.injection ??
+                `NeuroStrata: task context unavailable for subagent (${resolved.reason ?? 'unknown reason'}). Refresh task context before relying on this subagent.`);
         return {
             hookSpecificOutput: {
                 hookEventName: 'SubagentStart',
@@ -11043,10 +11012,8 @@ export async function handleHookEvent(event) {
         if (isCodeExecTool(toolNameRaw)) {
             const code = String(toolInput.code ?? asRecord(toolInput.input)?.code ?? '');
             const inspection = inspectCodeModeExecution(code);
-            if (inspection.id) {
-                cachedTaskInjection.delete(inspection.id);
+            if (inspection.id)
                 activeTaskId = inspection.id;
-            }
             if (inspection.sessionId)
                 activeSessionId = inspection.sessionId;
             if (inspection.taskClaimed && !inspection.id) {
@@ -11089,16 +11056,8 @@ export async function handleHookEvent(event) {
                     asString(event.cwd) ??
                     effectiveProjectRoot(config));
             }
-            if (inspection.taskCompleted) {
-                for (const taskId of completedTaskIds)
-                    cachedTaskInjection.delete(taskId);
-                if (activeTaskId)
-                    cachedTaskInjection.delete(activeTaskId);
+            if (inspection.taskCompleted)
                 activeTaskId = null;
-            }
-            if (inspection.memoryMutated) {
-                cachedTaskInjection.clear();
-            }
         }
         // Subagent tools: inject the Golden Rules or deny the launch. A daemon
         // error, a malformed listing or a missing block never becomes an allow

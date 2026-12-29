@@ -426,6 +426,7 @@ export function trackedRules(rules) {
  * adds to the runner's environment. `text(reply)` is what the model sees.
  * `longRule`: whether a
  * 9,000-byte rule arrives `whole` or, over the host's known limit, is `named`.
+ * `launch`: the host runs a hook when a subagent starts.
  */
 export function hookRunnerRulesTests({
   label,
@@ -435,7 +436,8 @@ export function hookRunnerRulesTests({
   text = (reply) => reply.hookSpecificOutput?.additionalContext ?? '',
   prompt = true,
   preTool = true,
-  longRule = 'whole'
+  longRule = 'whole',
+  launch = false
 }) {
   const RULE = { id: 'rule-1', text: 'claim a task first' }
   const FILE_RULE = 'a rule only the session file has'
@@ -468,7 +470,9 @@ export function hookRunnerRulesTests({
             ? state.answer(args)
             : name === 'neurostrata_guard_validate'
               ? (state.guard ?? { verdict: { bucket: 'Pass' } })
-              : { tasks: [] }
+              : name === 'neurostrata_task_list'
+                ? (state.listing ?? { tasks: [] })
+                : { tasks: [] }
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify(
@@ -675,6 +679,37 @@ export function hookRunnerRulesTests({
         )
       }
     }))
+
+  if (launch)
+    test(`${label}: a subagent start says a failed rules read once and keeps the brief`, () =>
+      withHooks(async ({ state, hook }) => {
+        const brief = 'the brief of this launch'
+        const row = {
+          id: 'task-1',
+          session_id: 'ses-rules',
+          status: 'in_progress',
+          subagent_prompt_injection: brief
+        }
+        const listings = [
+          { tasks: [row], golden_rules_prompt: 'not this one' },
+          { tasks: [], golden_rules_prompt: brief }
+        ]
+        const answer = state.answer
+        for (const listing of listings) {
+          state.listing = { ...listing, golden_rules_read_failed: true }
+          state.answer = () => ({ ok: false, trigger: 'golden_rules' })
+          for (const extra of [{}, { agent_id: 'agent-1' }])
+            assert.equal(
+              text(await hook('SubagentStart', extra)),
+              RULES_FAILED_BLOCK + brief
+            )
+          state.answer = answer
+          for (const field of [{}, { golden_rules_read_failed: false }]) {
+            state.listing = { ...listing, ...field }
+            assert.equal(text(await hook('SubagentStart')), brief)
+          }
+        }
+      }))
 
   if (preTool)
     test(`${label}: a denied tool gives the rules request back and keeps the denial and its reason`, () =>

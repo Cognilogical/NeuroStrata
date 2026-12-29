@@ -10,7 +10,6 @@ import {
   initialize,
   getTrackingState,
   resetClientForTesting,
-  cachedTaskInjection,
   pendingRecallBlocks
 } from './dist/index.js'
 
@@ -53,7 +52,6 @@ async function importInstalledCore(files) {
 
 function resetModuleState() {
   resetClientForTesting()
-  cachedTaskInjection.clear()
   pendingRecallBlocks.length = 0
 }
 

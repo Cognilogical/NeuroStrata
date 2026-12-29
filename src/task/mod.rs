@@ -12942,6 +12942,7 @@ async fn task_list_with_warnings(
             section
         };
         out["golden_rules_prompt"] = json!(golden_rules_prompt);
+        out["golden_rules_read_failed"] = json!(golden_read_failure.is_some());
     }
     out.to_string()
 }

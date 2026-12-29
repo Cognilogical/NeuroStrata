@@ -245,13 +245,15 @@ function createMockDaemonServer(port = 0, { taskListMode = 'error' } = {}) {
             if (name === 'neurostrata_task_list') {
               counters.taskList++
               res.writeHead(200, { 'Content-Type': 'application/json' })
-              if (taskListMode === 'ok') {
+              if (taskListMode !== 'error') {
                 res.end(
                   makeMockRpcResponse(id, {
                     content: [
                       {
                         type: 'text',
                         text: JSON.stringify({
+                          golden_rules_read_failed:
+                            taskListMode === 'rules unread',
                           tasks: [
                             {
                               id: 'task-h1',
@@ -599,9 +601,10 @@ test('subagent launch fails closed when task_list errors (beforeToolCall)', asyn
   }
 })
 
-test('subagent hook denies on task_list error and allows with the daemon block', async () => {
+test('subagent hook denies on task_list error or unread rules and allows with the daemon block', async () => {
   for (const [taskListMode, decision] of [
     ['error', 'deny'],
+    ['rules unread', 'deny'],
     ['ok', 'allow']
   ]) {
     const { server, url } = await createMockDaemonServer(0, { taskListMode })
@@ -628,7 +631,9 @@ test('subagent hook denies on task_list error and allows with the daemon block',
       if (decision === 'deny') {
         assert.match(
           out.hookSpecificOutput.permissionDecisionReason,
-          /Subagent launch blocked/
+          taskListMode === 'error'
+            ? /Subagent launch blocked/
+            : /Subagent launch blocked: Golden Rules could not be loaded; try/
         )
         assert.equal(target.prompt.includes(SUBAGENT_CONTEXT_MARKER), false)
       } else {
