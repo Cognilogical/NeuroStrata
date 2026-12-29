@@ -34,8 +34,8 @@ impl Holder {
     }
 }
 
-// HandedOver and SessionEnded are written once hand over and session end
-// record their reason; until then only tests and older rows carry them.
+// HandedOver is written once hand over records its reason; until then only
+// tests and older rows carry it. SessionEnded is written at session end.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

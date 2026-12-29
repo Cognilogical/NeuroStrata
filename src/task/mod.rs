@@ -31383,10 +31383,11 @@ mod tests {
             .await,
         )
         .unwrap();
+        let past = all["claim"]["history"].as_array().expect("history");
+        assert_eq!(past.len(), 1, "{all}");
+        assert!(past[0]["holder"].is_object(), "{all}");
         assert!(
-            all["claim"]["history"][0]["holder"]
-                .get("session_id")
-                .is_none(),
+            past[0]["holder"].get("session_id").is_none(),
             "the reply must not disclose a history holder's session id: {all}"
         );
     }
@@ -31431,6 +31432,11 @@ mod tests {
         let past = all["claim"]["history"].as_array().expect("history");
         assert_eq!(past.len(), 1, "{all}");
         assert_eq!(past[0]["ended"]["reason"], json!("released"), "{all}");
+        assert!(past[0]["holder"].is_object(), "{all}");
+        assert!(
+            past[0]["holder"].get("session_id").is_none(),
+            "past holders stay redacted: {all}"
+        );
     }
 
     /// The holder's own note renews its lease once due; another session's
