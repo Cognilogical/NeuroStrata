@@ -14,5 +14,6 @@ mod ranking;
 mod reader_paths;
 mod shown_page;
 mod support;
+mod task_scope;
 mod visibility;
 mod widening;

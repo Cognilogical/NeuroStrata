@@ -15,8 +15,12 @@ use lbug::Connection;
 
 /// Whether a vector is unit length within float tolerance. The optional
 /// exact dot-product prefilter is only meaningful for unit vectors.
-pub(super) fn is_unit_vector(v: &[f32]) -> bool {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+pub(in crate::store::ladybug) fn is_unit_vector(v: &[f32]) -> bool {
+    is_unit_norm(v.iter().map(|x| x * x).sum::<f32>().sqrt())
+}
+
+/// Whether a vector length is 1 within the store's tolerance (1e-3).
+pub(in crate::store::ladybug) fn is_unit_norm(norm: f32) -> bool {
     (norm - 1.0).abs() <= 1e-3
 }
 
