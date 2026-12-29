@@ -264,44 +264,6 @@ async fn context_plan_file_rows_follow_the_callers_read_access() {
     }
 }
 
-/// A store with one repo file, `src/lib.rs`, and the rules `rows`, upserted
-/// into `ns`.
-async fn file_rule_fixture(
-    ns: &str,
-    rows: Vec<(&str, &str, Value)>,
-) -> (
-    tempfile::TempDir,
-    Arc<dyn VectorStore>,
-    Arc<dyn Embedder>,
-    String,
-) {
-    let tmp = tempfile::tempdir().expect("temp dir");
-    let store: Arc<dyn VectorStore> = Arc::new(
-        crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4)
-            .expect("open temp database"),
-    );
-    store.init(ns).await.expect("create the schema");
-    store
-        .init("global")
-        .await
-        .expect("create the global schema");
-    let root = tmp.path().join("repo");
-    std::fs::create_dir_all(root.join(".git")).expect("repo .git");
-    std::fs::create_dir_all(root.join("src")).expect("repo src");
-    let file = root.join("src").join("lib.rs");
-    std::fs::write(&file, "// lib").expect("write file");
-    let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-    crate::registry::cache_project_root(&store, Some(&emb), ns, &root.to_string_lossy()).await;
-    for (id, content, metadata) in rows {
-        let payload = MemoryPayload {
-            memory_type: "rule".to_string(),
-            ..fact(content, "kenton", metadata)
-        };
-        store.upsert(ns, id, vec![0.0; 4], payload).await.unwrap();
-    }
-    (tmp, store, emb, file.to_string_lossy().into_owned())
-}
-
 /// A public row in `global` with the same id as a restricted file rule does
 /// not let the restricted rule through: any row of that id the caller may
 /// not read keeps it out. The default store keys rows by id alone, so such a
