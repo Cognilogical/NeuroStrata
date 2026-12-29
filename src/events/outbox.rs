@@ -105,9 +105,10 @@ pub const OUTBOX_FILE_NAME: &str = "event-outbox.jsonl";
 pub const OFFSETS_FILE_NAME: &str = "event-outbox.offsets.json";
 
 /// Advisory exclusive lock taken by open, append and acknowledgment, and
-/// released when each ends, not held for an instance's lifetime. Readers take only `inner`. It serialises
-/// independent handles and daemon processes against the same directory, so
-/// only one of them at a time can allocate sequences and rewrite offsets.
+/// released when each ends, not held for an instance's lifetime. Readers take
+/// only `inner`. It serialises independent handles and daemon processes
+/// against the same directory, so only one of them at a time can allocate
+/// sequences and rewrite offsets.
 /// Threads on one handle take turns through the handle's own gate first
 /// (`EventOutbox::op_lock`).
 pub const INSTANCE_LOCK_FILE_NAME: &str = "event-outbox.instance.lock";
