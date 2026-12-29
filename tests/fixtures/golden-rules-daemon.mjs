@@ -455,7 +455,8 @@ export function hookRunnerRulesTests({
         if (state.stalled || (report && state.stallReports)) return
         if (report) state.reports.push(report.report)
         // The daemon starts the session's record over, its subagents' too.
-        if (report && report.report.reason !== 'resume')
+        const skipped = state.reportReply?.skipped
+        if (report && !skipped && report.report.reason !== 'resume')
           for (const key of [...state.held.keys()])
             if (key.startsWith(`${report.report.session_id}|`))
               state.held.delete(key)
@@ -472,7 +473,7 @@ export function hookRunnerRulesTests({
         res.end(
           JSON.stringify(
             report
-              ? sessionReportReply(report.id, { ok: true })
+              ? sessionReportReply(report.id, state.reportReply ?? { ok: true })
               : {
                   jsonrpc: '2.0',
                   id: rpc.id,
@@ -613,6 +614,22 @@ export function hookRunnerRulesTests({
       const start = text(await hook('SessionStart', { source: 'compact' }))
       assert.match(start, /Golden Rules could not be loaded/)
       state.stalled = false
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+      assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
+    }))
+
+  test(`${label}: a clear without room for rules, its report skipped, still resets the record`, () =>
+    withHooks(async ({ state, hook }) => {
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+      state.reportReply = {
+        ok: true,
+        skipped: 'the session file could not be read',
+        handoffs: [{ task_id: 't-1', note: 'h'.repeat(12000) }]
+      }
+      const start = text(await hook('SessionStart', { source: 'clear' }))
+      assert.ok(start.includes('h'.repeat(12000)))
+      assert.ok(!start.includes(RULE.text))
+      assert.equal(state.calls.length, 1)
       assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
       assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
     }))

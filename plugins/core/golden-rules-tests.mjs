@@ -1542,7 +1542,7 @@ describe('Golden Rules asked from the daemon', () => {
               await core.addHookRules(harness, 'PostToolUse', event, reply)
               assert.match(
                 reply.additionalContext,
-                /big,mid .*read it with neurostrata_get_memory/
+                /count=2 \| ids:big,mid \| not shown in this hook; read it with neurostrata_get_memory\n/
               )
               await written()
             }
@@ -1566,6 +1566,62 @@ describe('Golden Rules asked from the daemon', () => {
         assert.equal(await run('github-cli', 'sessionStart', 7000), LATER)
         assert.deepEqual(daemon.calls, [])
       }))
+
+    it('a start without room sends the wildcard after the reply, a resume does not', () =>
+      withHook([RULE], async ({ core, daemon, written }) => {
+        const start = async (source, sessionId = 's1') => {
+          const reply = { additionalContext: 'h'.repeat(9950) }
+          const event = { session_id: sessionId, source }
+          await core.addHookRules('claude', 'SessionStart', event, reply)
+          await written()
+        }
+        await start('resume')
+        await start('clear', null)
+        assert.deepEqual(daemon.givenBack, [])
+        await start('clear')
+        await start('compact')
+        assert.deepEqual(daemon.givenBack, ['*', '*'])
+        assert.deepEqual(daemon.calls, [])
+      }))
+
+    it('an exception while asking shows the failed line and keeps the wildcard', () =>
+      withHook([RULE], async ({ core, daemon, written }) => {
+        const deadlineMs = {
+          valueOf() {
+            throw new Error('boom')
+          }
+        }
+        const text = await core.rulesForHook({
+          ...HOOK,
+          room: 9000,
+          contextEmptied: true,
+          deadlineMs
+        })
+        assert.match(text, /Golden Rules could not be loaded/)
+        await written()
+        assert.deepEqual(daemon.givenBack, ['*'])
+      }))
+
+    it('when not every id fits, the first one and the count are shown', () =>
+      withHook(
+        [
+          rule('big', 12000),
+          rule('m'.repeat(200), 8000),
+          rule('n'.repeat(200), 8000)
+        ],
+        async ({ core, daemon, written }) => {
+          const reply = { additionalContext: 'h'.repeat(9650) }
+          const event = { session_id: 's1' }
+          await core.addHookRules('claude', 'PostToolUse', event, reply)
+          assert.match(
+            reply.additionalContext,
+            /count=3 \| ids:big,\.\.\. \| not shown in this hook; read it with neurostrata_get_memory\n/
+          )
+          assert.ok(Buffer.byteLength(reply.additionalContext) <= 10000)
+          await written()
+          assertAllAnswered(daemon)
+        }
+      ))
 
     it('a session start with no time left still sends the wildcard after the reply', () =>
       withHook([RULE], async ({ core, daemon, written }) => {

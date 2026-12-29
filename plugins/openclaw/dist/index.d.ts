@@ -1441,7 +1441,8 @@ export declare function hookRoom(harness: string, event: string): number;
  * that goes whole with `noHardLimit`; otherwise it stays owed, and every hook
  * names it and the rules it keeps from being sent. What is shown is settled
  * once the reply is written; everything else, and all of it with
- * `undelivered`, is given back then.
+ * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
+ * when no ask took it: no room, no time left or an exception.
  */
 export declare function rulesForHook(opts: {
     namespace: string;

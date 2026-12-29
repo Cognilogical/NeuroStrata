@@ -5653,7 +5653,7 @@ const WS_RULES_NOT_SHOWN_TAG = '[NeuroStrata Golden Rules Not Shown]';
 const WS_RULES_EXPAND_TOOL = 'neurostrata_get_snapshot';
 /** Names Golden Rules a frame does not show whole. count may exceed rules given; ids bounded by GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES. */
 // prettier-ignore
-function wsRulesNotShownLine(rules, count) {
+function wsRulesNotShownLine(rules, count, how = `expand:${WS_RULES_EXPAND_TOOL}`) {
     const ids = [];
     let capped = false, i = 0;
     for (const rule of rules) {
@@ -5672,7 +5672,7 @@ function wsRulesNotShownLine(rules, count) {
         capped = true;
     if (capped)
         ids.push('...');
-    return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${ids.join(',')} | expand:${WS_RULES_EXPAND_TOOL}\n`;
+    return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${ids.join(',')} | ${how}\n`;
 }
 /** Decide which Golden Rules a frame shows. Invariants: Whole (never cut), Named (not-shown line), Progress (lead whole rule; next window after delivered; rests at last; wrap when host has no compaction), Change (mark covers full text+missing ids), Cursor (verified sent or ''), Distinct (different lead rules => different text). */
 /** Rule lines of a window and digest every window mark hashes (whole rules => digest is hash of rule lines alone). */
@@ -7540,12 +7540,11 @@ const HOOK_AFTER_REPLY_WAIT_MS = 500;
  * that goes whole with `noHardLimit`; otherwise it stays owed, and every hook
  * names it and the rules it keeps from being sent. What is shown is settled
  * once the reply is written; everything else, and all of it with
- * `undelivered`, is given back then.
+ * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
+ * when no ask took it: no room, no time left or an exception.
  */
 export async function rulesForHook(opts) {
     const { namespace, sessionId, agentId, deadlineMs, room, noHardLimit } = opts;
-    if (!(room >= 1))
-        return '';
     const hardRoom = Math.max(room, opts.hardRoom ?? 0);
     const free = Math.min(room, GOLDEN_RULES_MAX_BYTES);
     const started = performance.now();
@@ -7563,11 +7562,8 @@ export async function rulesForHook(opts) {
         const left = deadlineMs === undefined
             ? undefined
             : deadlineMs - (performance.now() - started);
-        if (left !== undefined && left <= 0) {
-            if (contextEmptied)
-                queueGiveBacks(key, [FORGET_ALL_MARKER]);
+        if (left !== undefined && left <= 0)
             return { status: 'failed', reason: 'no_answer' };
-        }
         const reply = await fetchGoldenRules({
             namespace,
             sessionId,
@@ -7607,9 +7603,12 @@ export async function rulesForHook(opts) {
             if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
                 giveBack(reply);
                 const ids = [...reply.rules.map((rule) => rule.id), ...reply.notShown];
-                const line = wsRulesNotShownLine(ids.map((id) => ({ id, summary: '', key: id })), ids.length);
-                text = goldenRulesBlock(`${line.trimEnd()} | too long for this hook; read it with neurostrata_get_memory\n`);
-                return Buffer.byteLength(text) > hardRoom ? '' : text;
+                for (const named of [ids, ids.slice(0, 1)]) {
+                    text = goldenRulesBlock(wsRulesNotShownLine(named.map((id) => ({ id, summary: '', key: id })), ids.length, 'not shown in this hook; read it with neurostrata_get_memory'));
+                    if (Buffer.byteLength(text) <= hardRoom)
+                        return text;
+                }
+                return '';
             }
         }
         if (reply.status === 'failed')
@@ -7621,7 +7620,12 @@ export async function rulesForHook(opts) {
             await confirmAfterWrite({}, () => settleRequests(namespace, session, [request], HOOK_AFTER_REPLY_WAIT_MS));
         return text ?? '';
     };
-    const text = await choose();
+    const failed = { status: 'failed', reason: 'malformed' };
+    const text = !(room >= 1)
+        ? ''
+        : await choose().catch(() => renderGoldenRules(failed, hardRoom) ?? '');
+    if (contextEmptied)
+        queueGiveBacks(key, [FORGET_ALL_MARKER]);
     await confirmAfterWrite({}, async () => {
         const owed = failedGiveBacks.get(key);
         if (!owed)
@@ -7666,24 +7670,22 @@ export async function addHookRules(harness, name, event, reply, startedAt = perf
     const start = kind === 'sessionstart';
     const noHardLimit = !HOOK_HARD_LIMITS.has(harness);
     // Too little for any rules block, the could-not-be-loaded one included.
-    if (hardRoom < HOOK_SMALLEST_BLOCK) {
-        if (start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
-            target.additionalContext = HOOK_RULES_LATER_LINE + context;
-        return reply;
-    }
+    const noRoom = hardRoom < HOOK_SMALLEST_BLOCK;
     const caller = sessionId ? callerSession(sessionId, agentId) : undefined;
     const budget = start && harness !== 'codex' ? 2 * HOOK_RULES_WAIT_MS : HOOK_RULES_WAIT_MS;
     const text = await rulesForHook({
         namespace: config.namespace,
         sessionId: caller?.sessionId,
         agentId: caller?.agentId,
-        room: Math.max(1, room),
+        room: noRoom ? 0 : Math.max(1, room),
         hardRoom,
         noHardLimit,
         contextEmptied: start && asString(event.source) !== 'resume',
         deadlineMs: budget - (start ? performance.now() - startedAt : 0),
         undelivered: target.permissionDecision === 'deny'
     });
+    if (noRoom && start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
+        target.additionalContext = HOOK_RULES_LATER_LINE + context;
     if (text === '')
         return reply;
     let rest = context;
