@@ -513,8 +513,8 @@ pub(super) async fn search_inner_with_prefilter(
         limit
     };
     // LadybugDB (the embedder) has no OFFSET, so we over-fetch with a larger LIMIT and
-    // filter/trim in Rust. The multiplier bounds cost: at most
-    // FETCH_MULTIPLIER * limit rows are scanned from the engine.
+    // filter/trim in Rust. The first window reads FETCH_MULTIPLIER * limit
+    // rows; a widened scan reads larger windows, each one in full (below).
     const FETCH_MULTIPLIER: usize = 10;
     // A widened vector scan reads up to this many times the first window,
     // or up to the lexical path's cap (1,024 rows) when that is larger.

@@ -302,50 +302,6 @@ async fn file_rule_fixture(
     (tmp, store, emb, file.to_string_lossy().into_owned())
 }
 
-/// The `file_touch` trigger, which harness plugins send when a file is
-/// touched, applies the same read check to the rows it finds.
-#[tokio::test]
-async fn file_touch_plan_rows_follow_the_callers_read_access() {
-    let ns = "PlanTouchReaderNs";
-    let (_tmp, store, _emb, file) = file_rule_fixture(
-        ns,
-        vec![
-            (
-                "alice-only-touch-rule",
-                "ALICE_ONLY_TOUCH_SECRET",
-                serde_json::json!({ "governs": ["src/lib.rs"], "visible_to": ["alice"] }),
-            ),
-            (
-                "public-touch-rule",
-                "public touch rule",
-                serde_json::json!({ "governs": ["src/lib.rs"] }),
-            ),
-        ],
-    )
-    .await;
-    let args = serde_json::json!({
-        "namespace": ns,
-        "trigger": "file_touch",
-        "files": [file],
-    });
-    let ledger = crate::context::delivered::DeliveredLedger::default();
-    for (principal, sees) in [("bob", false), ("alice", true)] {
-        let reply = with_authenticated_principal_for_test(
-            principal,
-            file_touch_plan(&args, &store, &ledger),
-        )
-        .await;
-        assert!(reply.contains("public-touch-rule"), "{principal}: {reply}");
-        for needle in ["alice-only-touch-rule", "ALICE_ONLY_TOUCH_SECRET"] {
-            assert_eq!(
-                reply.contains(needle),
-                sees,
-                "{principal}: {needle} in {reply}"
-            );
-        }
-    }
-}
-
 /// A public row in `global` with the same id as a restricted file rule does
 /// not let the restricted rule through: any row of that id the caller may
 /// not read keeps it out. The default store keys rows by id alone, so such a

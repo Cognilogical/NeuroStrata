@@ -522,11 +522,13 @@ pub fn is_legacy_taxonomy_row_id(id: &str) -> bool {
 /// of them. A store that chose no rows by domain but shows only rows of the
 /// asked domains did not fall back.
 pub fn page_fell_back(asked: &[String], rows: &[crate::traits::SearchResult]) -> bool {
-    rows.iter().any(|r| {
-        !domain_keys(&r.payload.metadata)
-            .iter()
-            .any(|k| asked.contains(k))
-    })
+    // A domain that did not normalize asked for nothing to fall back from.
+    !asked.is_empty()
+        && rows.iter().any(|r| {
+            !domain_keys(&r.payload.metadata)
+                .iter()
+                .any(|k| asked.contains(k))
+        })
 }
 
 #[cfg(test)]
@@ -552,6 +554,7 @@ mod tests {
         assert!(!page_fell_back(&asked, &own));
         let mixed = vec![row("release-flow"), row("billing")];
         assert!(page_fell_back(&asked, &mixed));
+        assert!(!page_fell_back(&[], &mixed));
     }
 
     use super::*;

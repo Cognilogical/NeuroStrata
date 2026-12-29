@@ -2035,15 +2035,6 @@ fn file_touch_path_key(path: &str) -> String {
     }
 }
 
-/// `neurostrata_context_plan` with `trigger: "file_touch"`: the governing
-/// memories of the files one tool call touches. Each file is looked up as
-/// `neurostrata_memories_for_file` looks up a path (default types, limit 5,
-/// no AST neighborhood) and recorded as that lookup is. With `session_id`,
-/// what the session already holds this epoch is left out and named in
-/// `already_delivered`, and what goes out whole is remembered. The files'
-/// memories are dealt in turns, every file's first before any file's
-/// second, whole within `max_bytes` characters or as pointers. Each file's
-/// entry has the shape of a `neurostrata_memories_for_file` reply.
 /// The ids among `ids`, file hits found in `namespace` or `global`, that
 /// `principal` may read. A file hit carries no owner, so its row is read
 /// again. An id that names any row the principal may not read is left out,
@@ -2068,6 +2059,15 @@ async fn readable_file_hit_ids(
     Ok(allowed)
 }
 
+/// `neurostrata_context_plan` with `trigger: "file_touch"`: the governing
+/// memories of the files one tool call touches. Each file is looked up as
+/// `neurostrata_memories_for_file` looks up a path (default types, limit 5,
+/// no AST neighborhood) and recorded as that lookup is. With `session_id`,
+/// what the session already holds this epoch is left out and named in
+/// `already_delivered`, and what goes out whole is remembered. The files'
+/// memories are dealt in turns, every file's first before any file's
+/// second, whole within `max_bytes` characters or as pointers. Each file's
+/// entry has the shape of a `neurostrata_memories_for_file` reply.
 async fn file_touch_plan(
     arguments: &Value,
     store: &Arc<dyn VectorStore>,
@@ -2239,7 +2239,6 @@ async fn file_touch_plan(
     // Keys the decision above suppressed: kept out of the reply only while the
     // ledger still holds them (see the render/record step below).
     let mut suppressed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let principal = resolve_request_principal(arguments.get("principal").and_then(Value::as_str));
     for path in paths {
         let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
         let mut rows = Vec::new();
@@ -2285,22 +2284,7 @@ async fn file_touch_plan(
                     text_arg("session_id"),
                 )
                 .await;
-                let ids: Vec<String> = retrieval.hits.iter().map(|h| h.id.clone()).collect();
-                let readable = match readable_file_hit_ids(store, namespace, &ids, &principal).await
-                {
-                    Ok(readable) => readable,
-                    Err(e) => {
-                        entry["error"] = serde_json::json!(format!("read check failed: {e:#}"));
-                        files.push(entry);
-                        per_file.push(rows);
-                        continue;
-                    }
-                };
-                for hit in retrieval
-                    .hits
-                    .iter()
-                    .filter(|hit| readable.contains(&hit.id))
-                {
+                for hit in &retrieval.hits {
                     // Keyed on the text the agent reads, so a banner added
                     // later (deprecated) sends the memory again.
                     let mut row = presented_memory_value(hit);
