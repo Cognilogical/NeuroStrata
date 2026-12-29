@@ -234,6 +234,8 @@ pub async fn project_federated_sparql_dataset_async(
     ];
 
     let meta_predicate = crate::rdf::namespace::field_predicate("metadata");
+    // A public row's access list can still name other principals.
+    let visible_to_predicate = crate::rdf::namespace::ns_predicate("visibleTo");
 
     for m in search_results {
         let payload = &m.payload;
@@ -289,8 +291,11 @@ pub async fn project_federated_sparql_dataset_async(
         // Project surviving row
         let quads = memory_to_quads(&m.id, payload, namespace, Tier::Domain, 0);
         for q in quads {
-            // Exclude raw metadata quads so private metadata never leaks
-            if q.predicate.as_str() == meta_predicate {
+            // Exclude raw metadata and access-list quads so private metadata
+            // and the principals on an access list never leak
+            if q.predicate.as_str() == meta_predicate
+                || q.predicate.as_str() == visible_to_predicate
+            {
                 continue;
             }
             if dataset.len() >= max_quads {
@@ -727,7 +732,10 @@ mod tests {
             ),
             (
                 "object-star-row",
-                serde_json::json!({"eligibility": "shareable", "visible_to": [{"principal": "*", "role": "viewer"}]}),
+                serde_json::json!({"eligibility": "shareable", "visible_to": [
+                    {"principal": "*", "role": "viewer"},
+                    {"principal": "alice", "role": "owner"}
+                ]}),
             ),
             (
                 "null-row",
@@ -760,7 +768,15 @@ mod tests {
             project_federated_sparql_dataset_async("fed", &store, 10_000).await;
         assert!(!truncated);
         let subjects: Vec<String> = dataset.iter().map(|q| q.subject.to_string()).collect();
-        let served = |id: &str| subjects.iter().any(|s| s.contains(id));
+        let served = |id: &str| {
+            let iri = format!("<urn:neurostrata:memory:{id}>");
+            subjects.iter().any(|s| *s == iri)
+        };
+        let visible_to = crate::rdf::namespace::ns_predicate("visibleTo");
+        assert!(
+            dataset.iter().all(|q| q.predicate.as_str() != visible_to),
+            "no access-list quad is served"
+        );
         for id in ["open-row", "star-row", "empty-list-row", "object-star-row"] {
             assert!(served(id), "{id} must be served: {subjects:?}");
         }
