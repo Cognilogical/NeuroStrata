@@ -185,10 +185,11 @@ that was interrupted, used `--skip`, had a session fail to run, or lost
 capture lines, or had requests refused at the capture limit; `--partial`
 makes pages anyway, marked "Partial run". Each page names the checks that
 failed for its harness in that run, so two runs give the same pages only
-when the same checks fail. It writes all pages in one step and
-refuses any page holding a path, a common key shape (`sk-`, `ghp_`,
-`github_pat_`, `AKIA`, long hex or base64) or a user or folder name from
-the machine the run used.
+when the same checks fail for each harness; a check that belongs to no
+harness, such as `stop`, shows on no page. It writes all pages in one step
+and refuses any page holding a path of two or more parts, a common key
+shape (`sk-`, `ghp_`, `github_pat_`, `AKIA`, long hex or base64) or a user
+or folder name from the machine the run used.
 
 ## What a run costs
 
