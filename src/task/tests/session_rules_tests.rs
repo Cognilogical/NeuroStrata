@@ -74,15 +74,19 @@ fn current(root: &std::path::Path) -> bool {
     harness_plugins::installed_plugins_ask_daemon(root) != Some(false)
 }
 
-/// Sets a bundle's modification time to `days` ago.
-fn age_bundle(root: &std::path::Path, harness: &str, days: u64) {
-    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 3600);
+fn set_bundle_time(root: &std::path::Path, harness: &str, at: std::time::SystemTime) {
     std::fs::File::options()
         .write(true)
         .open(bundle_path(root, harness))
         .unwrap()
         .set_modified(at)
         .unwrap();
+}
+
+/// Sets a bundle's modification time to `days` ago.
+fn age_bundle(root: &std::path::Path, harness: &str, days: u64) {
+    let age = std::time::Duration::from_secs(days * 24 * 3600);
+    set_bundle_time(root, harness, std::time::SystemTime::now() - age);
 }
 
 /// A git checkout `main` in `base` with a linked worktree `linked`.
@@ -704,7 +708,7 @@ fn another_projects_plugins_are_not_refreshed() {
 }
 
 /// With no rule lines beside it the note has the section to itself; beside
-/// kept lines it takes only the room they leave, and never cuts them.
+/// kept lines it always has its quarter, and never cuts them.
 #[test]
 fn the_handoff_note_gets_the_whole_section_budget() {
     with_store(|store, root| async move {
@@ -716,10 +720,7 @@ fn the_handoff_note_gets_the_whole_section_budget() {
         assert_eq!(note_len(), SESSION_START_SECTION_MAX_BYTES);
 
         harness_plugins::put_unrefreshable_plugin(root);
-        for (line_bytes, most) in [
-            (100, SESSION_START_SECTION_MAX_BYTES / 4),
-            (3800, SESSION_START_SECTION_MAX_BYTES - 3802),
-        ] {
+        for line_bytes in [100, 3800] {
             let mut file = stored_session(root);
             file["golden_rules"] = json!(["r".repeat(line_bytes)]);
             let path = session_events::active_session_path(root);
@@ -727,9 +728,48 @@ fn the_handoff_note_gets_the_whole_section_budget() {
             note_on(&store, &id, "s1", &"m".repeat(6000)).await;
             let after = stored_session(root);
             assert_eq!(after["golden_rules"], file["golden_rules"]);
-            assert_eq!(note_len(), most);
+            assert_eq!(note_len(), SESSION_START_HANDOFF_MAX_BYTES);
         }
     });
+}
+
+/// An older daemon could fill the section with rules when there was no note.
+/// The first note still gets its room beside them.
+#[test]
+fn a_first_note_beside_a_full_section_of_kept_lines_gets_its_room() {
+    with_store(|store, root| async move {
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let root = root.path();
+        put_bundle(root, "opencode", CURRENT_BUNDLE);
+        let id = create_task(&store, NS, "the work", 2).await;
+        claim_from(&store, &id, "s1", root).await;
+        let mut file = stored_session(root);
+        assert!(file.get("handoff_note").is_none(), "{file}");
+        file["golden_rules"] = json!(["r".repeat(2045), "q".repeat(2045)]);
+        let path = session_events::active_session_path(root);
+        std::fs::write(&path, file.to_string()).unwrap();
+        note_on(&store, &id, "s1", &"n".repeat(6000)).await;
+        let after = stored_session(root);
+        assert_eq!(after["golden_rules"], file["golden_rules"]);
+        let note = after["handoff_note"].as_str().unwrap_or_default();
+        assert_eq!(note.len(), SESSION_START_HANDOFF_MAX_BYTES);
+    });
+}
+
+/// A clock that is a little off still counts as recent; a time far ahead
+/// would never pass, so it does not.
+#[test]
+fn a_bundle_dated_far_ahead_is_not_recent() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    put_bundle(root, "opencode", CURRENT_BUNDLE);
+    let recent = |days: u64| {
+        let ahead = std::time::Duration::from_secs(days * 24 * 3600);
+        set_bundle_time(root, "opencode", std::time::SystemTime::now() + ahead);
+        harness_plugins::old_plugin_may_still_run(root, std::time::Instant::now())
+    };
+    assert!(recent(1));
+    assert!(!recent(30));
 }
 
 /// An OS permission error while checking the session path is a check that

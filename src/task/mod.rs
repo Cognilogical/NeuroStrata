@@ -678,11 +678,11 @@ fn waiting_memories(
         .collect()
 }
 
-/// Byte budget for the session file's handoff note, and for the rule lines
-/// kept beside it for an old plugin.
+/// Byte budget for the session file's handoff note when no rule lines are kept
+/// beside it. Kept lines were written within the same budget.
 pub const SESSION_START_SECTION_MAX_BYTES: usize = 4096;
 
-/// The most a handoff note takes of that budget beside kept rule lines.
+/// The most a handoff note takes beside kept rule lines, on top of them.
 pub const SESSION_START_HANDOFF_MAX_BYTES: usize = SESSION_START_SECTION_MAX_BYTES / 4;
 
 /// Cut `text` to at most `max_bytes`, on a character boundary ("..." marks a
@@ -3999,18 +3999,11 @@ fn persist_session_file_classified(
         active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
     }
 
-    // Kept rule lines are never cut, so the note takes only the room they
-    // leave; without them it has the whole section.
+    // Beside kept rule lines the note always has its own room: an older daemon
+    // may have filled the section with rules, and neither may push out the
+    // other. Without them it has the whole section.
     let note_room = if keep_rules {
-        let kept: usize = active
-            .get("golden_rules")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|line| line.as_str().map_or(0, str::len) + 1)
-            .sum();
         SESSION_START_HANDOFF_MAX_BYTES
-            .min(SESSION_START_SECTION_MAX_BYTES.saturating_sub(kept + 1))
     } else {
         drop_session_rules(&mut active);
         SESSION_START_SECTION_MAX_BYTES

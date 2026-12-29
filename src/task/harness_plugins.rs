@@ -1740,8 +1740,11 @@ pub(crate) fn old_plugin_may_still_run(root: &Path, now: std::time::Instant) -> 
                 .join("dist/index.js");
             std::fs::metadata(bundle)
                 .and_then(|meta| meta.modified())
-                // A time in the future says nothing: taken as recent.
-                .is_ok_and(|at| at.elapsed().map_or(true, |age| age < OLD_CODE_MAY_RUN))
+                // Ahead of the clock counts by its distance too, or a far
+                // future time would never pass.
+                .is_ok_and(|at| {
+                    at.elapsed().unwrap_or_else(|ahead| ahead.duration()) < OLD_CODE_MAY_RUN
+                })
         })
     };
     recent(root) || main_checkout_for(root, now).is_some_and(|main| recent(&main))
