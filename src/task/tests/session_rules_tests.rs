@@ -74,6 +74,39 @@ fn current(root: &std::path::Path) -> bool {
     harness_plugins::installed_plugins_ask_daemon(root) != Some(false)
 }
 
+/// Sets a bundle's modification time to `days` ago.
+fn age_bundle(root: &std::path::Path, harness: &str, days: u64) {
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(bundle_path(root, harness))
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+/// A git checkout `main` in `base` with a linked worktree `linked`.
+fn main_and_worktree(base: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = dunce::canonicalize(base).unwrap();
+    let (main, linked) = (base.join("main"), base.join("linked"));
+    std::fs::create_dir_all(&main).unwrap();
+    let folder = linked.to_string_lossy().to_string();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+        &["worktree", "add", "-q", "-b", "linked", &folder],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(&main)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+    (main, linked)
+}
+
 /// Every file under `dir`, by path, with its bytes.
 fn files_under(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     let mut found = std::collections::BTreeMap::new();
@@ -277,7 +310,7 @@ fn an_old_bundle_is_refreshed_and_the_lines_go_in_the_same_write() {
                 claim_from(&store, &id, "s1", root).await;
             }
             put_bundle(root, "claude", OLD_BUNDLE);
-            put_bundle(root, "opencode", OLD_BUNDLE);
+            put_bundle(root, "codex", OLD_BUNDLE);
             put_old_fields(root);
             assert!(!current(root));
             if step == "claim" {
@@ -396,12 +429,10 @@ fn undetected_harnesses_are_refreshed_and_no_config_is_touched() {
             put_bundle(root, harness, OLD_BUNDLE);
             std::fs::write(runner_path(root, harness), "// old runner\n").unwrap();
         }
-        put_old_fields(root);
         let id = create_task(&store, NS, "the work", 2).await;
         let (at_home, here) = (files_under(&home_dir), files_under(root));
         claim_from(&store, &id, "s1", root).await;
         assert!(current(root));
-        assert_no_rules(root, "claim");
         for harness in ["codex", "hermes"] {
             let bundle = std::fs::read_to_string(bundle_path(root, harness)).unwrap();
             assert_ne!(bundle, OLD_BUNDLE, "{harness}");
@@ -486,23 +517,7 @@ fn a_runner_that_cannot_be_written_keeps_the_lines() {
 fn a_worktree_without_a_bundle_keeps_lines_for_the_main_checkouts_old_plugin() {
     with_store(|store, root| async move {
         let _home = crate::rebac::tests::HomeGuard::empty();
-        let base = dunce::canonicalize(root.path()).unwrap();
-        let (main, linked) = (base.join("main"), base.join("linked"));
-        std::fs::create_dir_all(&main).unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(args)
-                .current_dir(&main)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?}");
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "init"]);
-        let folder = linked.to_string_lossy().to_string();
-        git(&["worktree", "add", "-q", "-b", "linked", &folder]);
-
+        let (main, linked) = main_and_worktree(root.path());
         put_bundle(&main, "claude", OLD_BUNDLE);
         let mains = files_under(&main.join(".NeuroStrata"));
         let before = put_old_fields(&linked);
@@ -518,6 +533,131 @@ fn a_worktree_without_a_bundle_keeps_lines_for_the_main_checkouts_old_plugin() {
         assert_no_rules(&linked, "once the main checkout's plugin is current");
         assert!(!linked.join(".NeuroStrata/plugins").exists());
     });
+}
+
+/// The main checkout's copy may be the one that runs, whatever the worktree
+/// has of its own: an old plugin there keeps the worktree's lines.
+#[test]
+fn a_worktree_with_its_own_plugin_keeps_lines_for_the_main_checkouts_old_plugin() {
+    for (own, text) in [
+        ("codex", CURRENT_BUNDLE),
+        ("codex", OLD_BUNDLE),
+        ("claude", CURRENT_BUNDLE),
+    ] {
+        with_store(|store, root| async move {
+            let _home = crate::rebac::tests::HomeGuard::empty();
+            let (main, linked) = main_and_worktree(root.path());
+            put_bundle(&main, "claude", OLD_BUNDLE);
+            put_bundle(&linked, own, text);
+            let mains = files_under(&main.join(".NeuroStrata"));
+            let before = put_old_fields(&linked);
+            let id = create_task(&store, NS, "the work", 2).await;
+            claim_from(&store, &id, "s1", &linked).await;
+            assert_eq!(rule_lines(&stored_session(&linked)), rule_lines(&before));
+            assert!(current(&linked), "its own plugin");
+            // The main checkout's plugin does not hold up a later refresh here.
+            put_bundle(&linked, own, OLD_BUNDLE);
+            note_on(&store, &id, "s1", "Next: write the parser").await;
+            assert!(current(&linked), "its own plugin, again");
+            assert_eq!(rule_lines(&stored_session(&linked)), rule_lines(&before));
+            assert_eq!(files_under(&main.join(".NeuroStrata")), mains);
+
+            // Which checkout is the main one is remembered: with the link
+            // gone, git could no longer tell.
+            std::fs::remove_file(linked.join(".git")).unwrap();
+            let refresh = |secs| {
+                let now = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+                harness_plugins::refresh_old_plugins(&linked, now)
+            };
+            assert_eq!(refresh(0), Ok(false));
+            assert_eq!(refresh(601), Ok(true));
+        });
+    }
+}
+
+/// These harnesses load the plugin once: a running one reads the file until
+/// it is restarted, so the lines outlive the refresh by a week.
+#[test]
+fn a_plugin_that_may_still_run_keeps_the_lines_for_a_week() {
+    with_store(|store, root| async move {
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let logs = crate::util::CapturedLogs::default();
+        let _logs = tracing::dispatcher::set_default(&logs.warn_dispatch());
+        let (main, linked) = main_and_worktree(root.path());
+        let id = create_task(&store, NS, "the work", 2).await;
+        for harness in ["opencode", "hermes", "openclaw"] {
+            put_bundle(&main, harness, OLD_BUNDLE);
+            let before = put_old_fields(&main);
+            claim_from(&store, &id, "s1", &main).await;
+            assert!(current(&main), "{harness}");
+            let file = stored_session(&main);
+            assert_eq!(rule_lines(&file), rule_lines(&before), "{harness}");
+            assert_other_fields(&file, harness);
+
+            let before = put_old_fields(&linked);
+            let args = json!({ "project_root": linked.to_string_lossy() });
+            refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+            assert_eq!(rule_lines(&stored_session(&linked)), rule_lines(&before));
+
+            age_bundle(&main, harness, 6);
+            note_on(&store, &id, "s1", "Next: write the parser").await;
+            assert_eq!(rule_lines(&stored_session(&main)), rule_lines(&before));
+            age_bundle(&main, harness, 8);
+            note_on(&store, &id, "s1", "Next: write the lexer").await;
+            assert_no_rules(&main, harness);
+            refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+            assert_no_rules(&linked, harness);
+        }
+        // A completion decides it the same way.
+        put_bundle(&main, "opencode", CURRENT_BUNDLE);
+        let before = put_old_fields(&main);
+        complete_with(&store, &id, json!({ "session_id": SID }))
+            .await
+            .unwrap();
+        let file = stored_session(&main);
+        assert!(file.get("task_id").is_none(), "{file}");
+        assert_eq!(rule_lines(&file), rule_lines(&before));
+        assert!(
+            !logs.text().contains("Golden Rule lines"),
+            "{}",
+            logs.text()
+        );
+    });
+}
+
+/// Without rule lines there is nothing to keep: no rule field is written and
+/// the note has the whole section.
+#[test]
+fn a_recent_bundle_adds_no_rules_to_a_file_without_lines() {
+    with_store(|store, root| async move {
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let root = root.path();
+        put_rule(&store, NS, "p-1", "pinned rule", json!({ "pinned": true })).await;
+        put_bundle(root, "opencode", CURRENT_BUNDLE);
+        let id = create_task(&store, NS, "the work", 2).await;
+        claim_from(&store, &id, "s1", root).await;
+        note_on(&store, &id, "s1", &"n".repeat(6000)).await;
+        let file = stored_session(root);
+        for key in RULE_KEYS {
+            assert!(file.get(key).is_none(), "{key}: {file}");
+        }
+        let note = file["handoff_note"].as_str().unwrap();
+        assert_eq!(note.len(), SESSION_START_SECTION_MAX_BYTES);
+    });
+}
+
+/// A new runner may not load an old bundle, so the runner is left alone when
+/// the bundle beside it cannot be replaced.
+#[test]
+fn a_bundle_that_cannot_be_replaced_keeps_its_runner() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir_all(bundle_path(root, "claude")).unwrap();
+    std::fs::write(runner_path(root, "claude"), "// old runner\n").unwrap();
+    let now = std::time::Instant::now();
+    assert!(harness_plugins::refresh_old_plugins(root, now).is_err());
+    let runner = std::fs::read_to_string(runner_path(root, "claude")).unwrap();
+    assert_eq!(runner, "// old runner\n");
 }
 
 /// A bundle is read again only when its size or modification time changed.

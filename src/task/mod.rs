@@ -3547,7 +3547,7 @@ fn persist_session_file_dropping_stale(
 }
 
 /// Drop the session-file fields that carry Golden Rules or a brief quoting
-/// them. Only an old plugin reads them there ([`session_file_keeps_rules`]).
+/// them. Only an old plugin reads them there ([`session_file_rule_fields`]).
 fn drop_session_rules(active: &mut Map<String, Value>) {
     for key in [
         "golden_rules",
@@ -5788,17 +5788,52 @@ pub(crate) async fn refresh_active_session_file(
 /// that takes longer goes on by itself; this write keeps the rule lines.
 const PLUGIN_REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Whether the session file at `root` must keep its rule lines: a plugin
-/// that serves this folder still reads them and was not refreshed. Called before
-/// any session-file lock, since the refresh writes the plugin files, and only
-/// for a folder that [`session_root_denied`] lets this namespace write.
-async fn session_file_keeps_rules(root: &std::path::Path) -> bool {
+/// What a session-file write does with the Golden Rule fields.
+#[derive(Clone, Copy, PartialEq)]
+enum RuleFields {
+    /// Every plugin asks the daemon: they go.
+    Drop,
+    /// A harness may still run the old plugin it loaded before the refresh:
+    /// lines that are there stay, and a file without any gets nothing.
+    KeepExisting,
+    /// An old plugin is installed: they stay.
+    Keep,
+}
+
+impl RuleFields {
+    /// Whether the write keeps the fields of `file`, as read under the lock.
+    fn kept_in(self, file: Option<&Map<String, Value>>) -> bool {
+        match self {
+            Self::Drop => false,
+            Self::Keep => true,
+            Self::KeepExisting => file
+                .and_then(|file| file.get("golden_rules"))
+                .and_then(Value::as_array)
+                .is_some_and(|lines| !lines.is_empty()),
+        }
+    }
+}
+
+/// What a write of the session file at `root` does with its rule fields, by
+/// the plugins that serve this folder. Called before any session-file lock,
+/// since it may refresh the plugin files, and only for a folder that
+/// [`session_root_denied`] lets this namespace write.
+async fn session_file_rule_fields(root: &std::path::Path) -> RuleFields {
     let folder = root.to_path_buf();
     let refresh = tokio::task::spawn_blocking(move || {
-        harness_plugins::refresh_old_plugins(&folder, std::time::Instant::now())
+        let now = std::time::Instant::now();
+        harness_plugins::refresh_old_plugins(&folder, now).map(|current| {
+            if !current {
+                RuleFields::Keep
+            } else if harness_plugins::old_plugin_may_still_run(&folder, now) {
+                RuleFields::KeepExisting
+            } else {
+                RuleFields::Drop
+            }
+        })
     });
     let reason = match tokio::time::timeout(PLUGIN_REFRESH_WAIT, refresh).await {
-        Ok(Ok(Ok(current))) => return !current,
+        Ok(Ok(Ok(fields))) => return fields,
         Ok(Ok(Err(reason))) => reason,
         Ok(Err(err)) => err.to_string(),
         Err(_) => "the refresh is still running".to_string(),
@@ -5808,7 +5843,7 @@ async fn session_file_keeps_rules(root: &std::path::Path) -> bool {
         reason = %reason,
         "an old NeuroStrata plugin was not refreshed; the session file keeps its Golden Rule lines"
     );
-    true
+    RuleFields::Keep
 }
 
 /// A claim for another worktree writes its signed session entry only into
@@ -5984,7 +6019,7 @@ async fn refresh_session_file_with_proof(
     if refused() {
         return;
     }
-    let keep_rules = session_file_keeps_rules(project_root).await;
+    let rule_fields = session_file_rule_fields(project_root).await;
     // The per-session entries are checked before the lock for the same
     // reason: one row read per entry, none under it (#517). An entry whose
     // task is re-claimed between the scan and the write is re-added by the
@@ -6051,6 +6086,7 @@ async fn refresh_session_file_with_proof(
             return;
         }
     };
+    let keep_rules = rule_fields.kept_in(under_lock.as_ref());
     if let Some(mut file) = under_lock {
         let canonical_root = session_attestation_canonical_root(project_root);
         for (session, entry) in take_session_claims(&mut file) {
@@ -6693,7 +6729,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         drop_plans: Vec<(String, Vec<String>, bool, Option<String>)>,
         observed_at: i64,
         attest_root: String,
-        keep_rules: bool,
+        rule_fields: RuleFields,
     }
     let mut plans: Vec<CleanupPlan> = Vec::new();
 
@@ -6841,14 +6877,15 @@ pub(crate) async fn clear_finished_task_from_session_file(
             drop_plans,
             observed_at,
             attest_root: session_attestation_canonical_root(root),
-            keep_rules: session_root_denied(
+            rule_fields: match session_root_denied(
                 root,
                 namespace,
                 registry_root.as_deref(),
                 &session_home_dirs(),
-            )
-            .is_some()
-                || session_file_keeps_rules(root).await,
+            ) {
+                Some(_) => RuleFields::Keep,
+                None => session_file_rule_fields(root).await,
+            },
         });
     }
     // Phase 2, under the lock: only file re-reads and writes. The guards
@@ -6862,7 +6899,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         drop_plans,
         observed_at,
         attest_root,
-        keep_rules,
+        rule_fields,
     } in plans
     {
         // Tests swap the state between the two phases here; production builds
@@ -6984,7 +7021,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
             if !changed {
                 return Ok(());
             }
-            if !keep_rules {
+            if !rule_fields.kept_in(Some(&active)) {
                 drop_session_rules(&mut active);
             }
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));

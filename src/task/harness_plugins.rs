@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Namespace resolution reads untracked config files from the checkout, which
 /// a contributor can replace with a symlink to a special file or a huge file.
@@ -1627,10 +1627,32 @@ fn file_passes(path: &Path, test: impl Fn(&str) -> bool) -> Option<bool> {
 /// folder, are remembered.
 const PLUGIN_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
 
+type LastTried = Mutex<BTreeMap<PathBuf, std::time::Instant>>;
+
 /// When a refresh of the old plugins in a folder was last tried. The entry
 /// goes once the folder's plugins are current.
-static UNREFRESHED_PLUGINS: Mutex<BTreeMap<PathBuf, std::time::Instant>> =
-    Mutex::new(BTreeMap::new());
+static UNREFRESHED_PLUGINS: LastTried = Mutex::new(BTreeMap::new());
+
+/// When an old plugin in a folder's main checkout was last reported. Apart
+/// from the above, so it never delays the folder's own refresh.
+static OLD_MAIN_CHECKOUTS: LastTried = Mutex::new(BTreeMap::new());
+
+/// Whether `root` was not tried within [`PLUGIN_RETRY_AFTER`]; it now is.
+fn try_again(tried: &LastTried, root: &Path, now: std::time::Instant) -> bool {
+    let mut tried = tried.lock().unwrap_or_else(|e| e.into_inner());
+    if tried
+        .get(root)
+        .is_some_and(|at| now.saturating_duration_since(*at) < PLUGIN_RETRY_AFTER)
+    {
+        return false;
+    }
+    tried.insert(root.to_path_buf(), now);
+    true
+}
+
+fn forget(tried: &LastTried, root: &Path) {
+    tried.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
+}
 
 /// An old plugin in `root` whose refresh already failed: a folder stands in
 /// its bundle's place.
@@ -1643,70 +1665,86 @@ pub(crate) fn put_unrefreshable_plugin(root: &Path) {
         .insert(root.into(), std::time::Instant::now());
 }
 
-/// The main checkout whose plugins serve `root`, a folder without its own.
-/// Finding it can start git, so the answer is remembered for a while.
+/// The main checkout of `root`, whose plugins a linked worktree may run.
+/// Finding it for a worktree starts git, so the answer is remembered for a
+/// while, and writes that ask at the same time share one lookup.
 fn main_checkout_for(root: &Path, now: std::time::Instant) -> Option<PathBuf> {
-    type Found = (std::time::Instant, Option<PathBuf>);
+    type Found = (std::time::Instant, Arc<OnceLock<Option<PathBuf>>>);
     static MAIN_CHECKOUTS: Mutex<BTreeMap<PathBuf, Found>> = Mutex::new(BTreeMap::new());
-    let known = || MAIN_CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, main)) = known().get(root) {
-        if now.saturating_duration_since(*at) < PLUGIN_RETRY_AFTER {
-            return main.clone();
+    let found = {
+        let mut known = MAIN_CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner());
+        match known.get(root) {
+            Some((at, found)) if now.saturating_duration_since(*at) < PLUGIN_RETRY_AFTER => {
+                found.clone()
+            }
+            _ => {
+                let found = Arc::new(OnceLock::new());
+                known.insert(root.to_path_buf(), (now, found.clone()));
+                found
+            }
         }
-    }
-    let main = crate::paths::main_checkout_root(&root.to_string_lossy());
-    known().insert(root.to_path_buf(), (now, main.clone()));
-    main
+    };
+    found
+        .get_or_init(|| crate::paths::main_checkout_root(&root.to_string_lossy()))
+        .clone()
 }
 
 /// Refresh the plugin files in `root` when a plugin there still reads Golden
-/// Rules from the session file. `Ok(true)`: none does. `Ok(false)`: one still
-/// does, and a refresh failed in the last [`PLUGIN_RETRY_AFTER`] or is still
-/// running for another write. `Err`: this one failed, and why. A folder
-/// without a bundle is served by its main checkout's plugins; those are only
-/// looked at, and an old one there is an `Err` too.
+/// Rules from the session file. `Ok(true)`: none that serves `root` does.
+/// `Ok(false)`: one still does, and that was reported in the last
+/// [`PLUGIN_RETRY_AFTER`] or its refresh is still running for another write.
+/// `Err`: one still does, and why. The main checkout's plugins may serve
+/// `root` too, whatever it has of its own; they are only looked at.
 pub(crate) fn refresh_old_plugins(root: &Path, now: std::time::Instant) -> Result<bool, String> {
-    let unrefreshed = || {
-        UNREFRESHED_PLUGINS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    };
-    let old_main = match installed_plugins_ask_daemon(root) {
-        Some(false) => None,
-        Some(true) => {
-            unrefreshed().remove(root);
-            return Ok(true);
-        }
-        None => match main_checkout_for(root, now) {
-            Some(main) if installed_plugins_ask_daemon(&main) == Some(false) => Some(main),
-            _ => {
-                unrefreshed().remove(root);
-                return Ok(true);
-            }
-        },
-    };
-    {
-        let mut unrefreshed = unrefreshed();
-        if unrefreshed
-            .get(root)
-            .is_some_and(|at| now.saturating_duration_since(*at) < PLUGIN_RETRY_AFTER)
-        {
+    if installed_plugins_ask_daemon(root) == Some(false) {
+        if !try_again(&UNREFRESHED_PLUGINS, root, now) {
             return Ok(false);
         }
-        unrefreshed.insert(root.to_path_buf(), now);
+        let warnings = refresh_installed_plugin_files(root);
+        if installed_plugins_ask_daemon(root) == Some(false) {
+            return Err(format!("warnings: {}", json!(warnings)));
+        }
     }
-    if let Some(main) = old_main {
-        return Err(format!(
-            "the main checkout {} has an old plugin",
-            main.display()
-        ));
+    forget(&UNREFRESHED_PLUGINS, root);
+    if let Some(main) = main_checkout_for(root, now) {
+        if installed_plugins_ask_daemon(&main) == Some(false) {
+            if !try_again(&OLD_MAIN_CHECKOUTS, root, now) {
+                return Ok(false);
+            }
+            return Err(format!(
+                "the main checkout {} has an old plugin",
+                main.display()
+            ));
+        }
     }
-    let warnings = refresh_installed_plugin_files(root);
-    if installed_plugins_ask_daemon(root) == Some(true) {
-        unrefreshed().remove(root);
-        return Ok(true);
-    }
-    Err(format!("warnings: {}", json!(warnings)))
+    forget(&OLD_MAIN_CHECKOUTS, root);
+    Ok(true)
+}
+
+/// Harnesses that load the plugin once, when they start.
+const LONG_RUNNING_HARNESSES: &[&str] = &["opencode", "hermes", "openclaw"];
+
+/// How long after its bundle was written a harness may still run the code it
+/// loaded before.
+const OLD_CODE_MAY_RUN: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// Whether a harness serving `root` may still run an older plugin than the
+/// one on disk: its bundle, here or in the main checkout, was written within
+/// [`OLD_CODE_MAY_RUN`].
+pub(crate) fn old_plugin_may_still_run(root: &Path, now: std::time::Instant) -> bool {
+    let recent = |folder: &Path| {
+        LONG_RUNNING_HARNESSES.iter().any(|harness| {
+            let bundle = folder
+                .join(".NeuroStrata/plugins")
+                .join(harness)
+                .join("dist/index.js");
+            std::fs::metadata(bundle)
+                .and_then(|meta| meta.modified())
+                // A time in the future says nothing: taken as recent.
+                .is_ok_and(|at| at.elapsed().map_or(true, |age| age < OLD_CODE_MAY_RUN))
+        })
+    };
+    recent(root) || main_checkout_for(root, now).is_some_and(|main| recent(&main))
 }
 
 /// Writes the current files of every harness plugin that has a bundle in
@@ -2843,16 +2881,9 @@ pub fn boot_install_project_context(context: &Path) -> Value {
     boot_install_plugins(project)
 }
 
-/// Writes one plugin file when its content differs. False when the path was
-/// refused as a symlink or could not be written, so the harness is not wired
-/// to a file that is not ours.
-fn write_plugin_file(
-    project_root: &Path,
-    path: &Path,
-    content: &str,
-    label: &str,
-    warnings: &mut Vec<String>,
-) -> bool {
+/// Whether a plugin file may be written at `path`: nothing there, or a
+/// regular file reached without a symlink.
+fn may_replace_plugin_file(project_root: &Path, path: &Path, warnings: &mut Vec<String>) -> bool {
     // No folder on the way to a plugin file, nor the file, may be a symlink
     // when checked, so a checkout cannot point setup at files outside it by a
     // link in place before the check.
@@ -2872,6 +2903,22 @@ fn write_plugin_file(
             ));
             return false;
         }
+    }
+    true
+}
+
+/// Writes one plugin file when its content differs. False when the path was
+/// refused as a symlink or could not be written, so the harness is not wired
+/// to a file that is not ours.
+fn write_plugin_file(
+    project_root: &Path,
+    path: &Path,
+    content: &str,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    if !may_replace_plugin_file(project_root, path, warnings) {
+        return false;
     }
     let needs_write = std::fs::read_to_string(path)
         .map(|existing| existing != content)
@@ -2940,16 +2987,20 @@ fn write_harness_files(
     }
     let bundle = dist_dir.join("index.js");
     let runner_path = plugin_dir.join("cli-hook.mjs");
+    // A new runner may not load an old bundle, so it is written only beside a
+    // bundle that can be replaced.
+    let replaceable = may_replace_plugin_file(project_root, &bundle, warnings);
     let mut write = |path: &Path, content: &str, label: &str| {
         write_plugin_file(project_root, path, content, label, warnings)
     };
     // The runner first, and no bundle without it: a new bundle shows the
     // Golden Rules only through a runner that asks it for them.
-    let runner_ok = write(
-        &runner_path,
-        cli_hook_runner_for(harness),
-        "write harness runner",
-    );
+    let runner_ok = replaceable
+        && write(
+            &runner_path,
+            cli_hook_runner_for(harness),
+            "write harness runner",
+        );
     let bundle_ok = runner_ok && write(&bundle, index_js, "write harness bundle");
     let package_ok = write(
         &plugin_dir.join("package.json"),
