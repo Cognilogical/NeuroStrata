@@ -305,6 +305,32 @@ async fn an_armed_listing_failure_reaches_the_tools_read() {
     assert!(text.starts_with("Failed to list memories:"), "{text}");
 }
 
+/// The mock's filtered read also fails for an excluded type when a metadata
+/// exemption can bring rows of that type back, as the real read would list them.
+#[tokio::test]
+async fn an_armed_listing_failure_fires_for_a_metadata_exempt_type() {
+    use crate::guard::testkit::ListFailure;
+    let (mock, store) = mock();
+    seed(&store, "pinned", |row| {
+        row.memory_type = "code_ast".to_string();
+        row.metadata = serde_json::json!({ "pinned": true });
+    })
+    .await;
+
+    mock.fail_list("probe", "code_ast", ListFailure::Busy, 1);
+    assert!(store
+        .list_excluding_types("probe", &["code_ast"], &["pinned"])
+        .await
+        .is_err());
+
+    mock.fail_list("probe", "code_ast", ListFailure::Busy, 1);
+    let rows = store
+        .list_excluding_types("probe", &["code_ast"], &[])
+        .await
+        .expect("no exemption, so the excluded type is not read");
+    assert!(rows.is_empty());
+}
+
 /// A legacy registry row (canonical id and registry text, no mark) is not
 /// paired; an ordinary row that reuses the canonical id is.
 #[tokio::test]

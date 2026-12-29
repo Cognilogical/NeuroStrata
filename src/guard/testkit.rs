@@ -591,7 +591,9 @@ impl VectorStore for MockStore {
 
     /// The trait default's filter, without going through `list`; it records
     /// each call's `exclude` list and can fail, either by its own switch or by
-    /// a [`Self::fail_list`] failure armed for a type this read includes. It
+    /// a [`Self::fail_list`] failure armed for a type this read can return: one
+    /// not in `exclude`, or any type when `unless_metadata_mentions` can bring
+    /// excluded rows back. It
     /// still counts in [`Self::list_calls`], since it reads the whole
     /// namespace as the default's `list` call did.
     async fn list_excluding_types(
@@ -611,7 +613,9 @@ impl VectorStore for MockStore {
         if let Some((ns, listed_type, failure, left)) =
             self.list_failure.lock().expect("mock store lock").as_mut()
         {
-            if ns == namespace && !exclude.contains(&listed_type.as_str()) && *left > 0 {
+            let can_return =
+                !exclude.contains(&listed_type.as_str()) || !unless_metadata_mentions.is_empty();
+            if ns == namespace && can_return && *left > 0 {
                 *left -= 1;
                 return Err(match failure {
                     ListFailure::Busy => {
