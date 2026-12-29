@@ -3850,7 +3850,20 @@ fn persist_session_file_classified(
                 &session_attestation_canonical_root(project_root),
                 &entry,
             ) == Some(false);
-        if let Some(observed) = stale_observed_at.filter(|_| !unsigned_taskless) {
+        // An entry the scan found naming a held task the daemon did not write
+        // here, still without the daemon's attestation under the lock, is a
+        // planted one whatever its stamp: a claim landing mid-scan signs it.
+        let planted = scan
+            .held_planted
+            .contains(&(session.clone(), stale_task.clone()))
+            && entry_attested(
+                namespace,
+                session,
+                &session_attestation_canonical_root(project_root),
+                &entry,
+                "attestation",
+            ) == Some(false);
+        if let Some(observed) = stale_observed_at.filter(|_| !unsigned_taskless && !planted) {
             match session_updated_at(entry.get("updated_at")) {
                 Some(ts) if ts < observed => {}
                 _ => {
@@ -4077,6 +4090,8 @@ fn persist_session_file_classified(
     put_session_claims(&mut active, claims);
 
     let mut handoff = None;
+    // A kept top level keeps its handoff note byte for byte.
+    let mut kept_handoff = None;
     if let Some((tid, payload)) = active_task {
         let task_obj = payload.metadata.get("task");
         let incoming_ts = task_obj
@@ -4149,8 +4164,9 @@ fn persist_session_file_classified(
     } else if scan.keep_top_level {
         // The top level names a held task whose attestation cannot be checked
         // now: no evidence either way, so its task fields and handoff stay.
-        handoff = active
-            .get("handoff_note")
+        kept_handoff = active.get("handoff_note").cloned();
+        handoff = kept_handoff
+            .as_ref()
             .and_then(Value::as_str)
             .map(String::from);
     } else {
@@ -4172,11 +4188,14 @@ fn persist_session_file_classified(
     // Named sections within one byte budget: the handoff note first, then the
     // Golden Rules: whole rules while they fit, then the ids of the rest.
     let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), golden_rules);
-    match handoff_note {
-        Some(note) => {
+    match (kept_handoff, handoff_note) {
+        (Some(kept), _) => {
+            active.insert("handoff_note".to_string(), kept);
+        }
+        (None, Some(note)) => {
             active.insert("handoff_note".to_string(), json!(note));
         }
-        None => {
+        (None, None) => {
             active.remove("handoff_note");
         }
     }
@@ -5990,6 +6009,17 @@ fn claim_principal(payload: &MemoryPayload) -> Option<&str> {
         .flatten()
 }
 
+/// Whether `principal` may act for the claim's holder: an admin/owner, the
+/// principal the claim was taken under, or the anonymous caller on a claim
+/// that records none (installs without auth). A session id is no credential.
+pub(super) fn may_act_for_claim(principal: &str, payload: &MemoryPayload) -> bool {
+    is_admin_or_owner(principal)
+        || match claim_principal(payload) {
+            Some(p) => p == principal,
+            None => principal == "anonymous",
+        }
+}
+
 /// The folder the claim came from (its `cwd`, which the stdio proxy stamps
 /// with the harness's folder) when the claim names another root for its
 /// session file; `None` when they are the same folder or no `cwd` is given.
@@ -6430,6 +6460,10 @@ struct SessionClaimScan {
     /// attestation cannot be checked now: a write with no active task keeps
     /// its task fields and attestation as they are.
     keep_top_level: bool,
+    /// `(session, task)` stale entries naming a task the session holds that
+    /// the daemon did not write here: a planted entry, never sheltered by the
+    /// timestamp guard once its attestation is judged absent under the lock.
+    held_planted: std::collections::HashSet<(String, String)>,
 }
 
 /// A session the caller verified as a live holder of a claim in another
@@ -6460,6 +6494,7 @@ async fn scan_session_claims(
             proof: None,
             proof_at_scan: std::collections::HashMap::new(),
             keep_top_level: false,
+            held_planted: Default::default(),
         };
     };
     let claims = take_session_claims(&mut active);
@@ -6585,6 +6620,7 @@ async fn classify_session_claims(
     entries: Vec<ScannedEntry>,
 ) -> SessionClaimScan {
     let mut stale = Vec::new();
+    let mut held_planted = std::collections::HashSet::new();
     let mut verified_live = std::collections::HashSet::new();
     let mut unverified = std::collections::HashSet::new();
     // Read once per scan, and only when an entry needs it.
@@ -6620,7 +6656,10 @@ async fn classify_session_claims(
                 unverified.insert(session);
             }
             // Held, but the daemon did not write this entry here.
-            Ok(Some(_)) => stale.push((session, task_id)),
+            Ok(Some(_)) => {
+                held_planted.insert((session.clone(), task_id.clone()));
+                stale.push((session, task_id));
+            }
             Ok(None) if signed.is_none() => {
                 unverified.insert(session);
             }
@@ -6658,6 +6697,7 @@ async fn classify_session_claims(
         proof: None,
         proof_at_scan: std::collections::HashMap::new(),
         keep_top_level: false,
+        held_planted,
     }
 }
 
@@ -10043,12 +10083,16 @@ pub(crate) async fn claim_into(
             // Rows written before attribution existed keep the holder but not
             // the branch/worktree: backfill what is missing so the strict gate
             // can judge them, and leave attributed rows as they are.
+            // The recorded worktree is a signing credential: only a caller
+            // who may act for the claim fills it from its own scope.
             let (_, scope) = scope.await?;
-            if claim::is_blank(branch.as_deref()) && scope.branch.is_some() {
+            let principal = crate::server::current_authenticated_principal();
+            let may_backfill = may_act_for_claim(principal.trim(), &task.payload);
+            if may_backfill && claim::is_blank(branch.as_deref()) && scope.branch.is_some() {
                 branch = scope.branch.clone();
                 backfilled = true;
             }
-            if claim::is_blank(worktree.as_deref()) && scope.worktree.is_some() {
+            if may_backfill && claim::is_blank(worktree.as_deref()) && scope.worktree.is_some() {
                 worktree = scope.worktree.clone();
                 backfilled = true;
             }
@@ -10703,8 +10747,7 @@ pub async fn task_claim_with_delivery(
             // (or an admin/owner) may have any folder signed for it. Another
             // principal's repeat refreshes the file as a snapshot would.
             let principal = crate::server::current_authenticated_principal();
-            let may_sign = is_admin_or_owner(&principal)
-                || claim_principal(&task.payload) == Some(principal.as_str());
+            let may_sign = may_act_for_claim(&principal, &task.payload);
             if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
                 if may_sign {
                     write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], &session)
@@ -35831,6 +35874,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -35868,6 +35912,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -35926,6 +35971,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -35983,6 +36029,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                held_planted: Default::default(),
             },
             Some(observed_at),
             // not verified live (scan said stale)
@@ -36065,6 +36112,7 @@ mod tests {
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
                     keep_top_level: false,
+                    held_planted: Default::default(),
                 },
                 Some(observed_at),
                 &session_home_dirs(),
@@ -36145,6 +36193,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -36344,6 +36393,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -36390,6 +36440,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -36452,6 +36503,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                held_planted: Default::default(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36534,6 +36586,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                held_planted: Default::default(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36568,6 +36621,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                held_planted: Default::default(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36689,6 +36743,7 @@ mod tests {
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
                     keep_top_level: false,
+                    held_planted: Default::default(),
                 },
                 None,
                 &session_home_dirs(),
@@ -36763,6 +36818,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),

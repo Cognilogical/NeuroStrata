@@ -1437,6 +1437,95 @@ async fn a_snapshot_never_signs_a_planted_entry_naming_a_held_task() {
     assert_anonymous_end_refused(&f, "ses-a", f.repo.path()).await;
 }
 
+/// A planted entry naming a held task is dropped whatever its stamp: none,
+/// or one ahead of the clock, does not shelter it as a mid-scan claim.
+#[tokio::test]
+async fn a_planted_held_task_entry_without_a_past_stamp_is_dropped() {
+    let future = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    for stamp in [None, Some(json!(future))] {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let id = alice_claims_in(&f, "ses-a", &wt).await;
+        edit_session_file(f.repo.path(), |file| {
+            let mut entry = json!({ "task_id": id });
+            if let Some(stamp) = &stamp {
+                entry["updated_at"] = stamp.clone();
+            }
+            file["sessions"]["ses-a"] = entry;
+        });
+        snapshot_in(&f, f.repo.path()).await;
+        assert!(!attested_in(f.repo.path(), "ses-a"), "stamp {stamp:?}");
+        assert_dropped(f.repo.path(), "ses-a");
+    }
+}
+
+/// Strips the recorded branch and worktree from `id`'s row and claim, as on
+/// a row written before attribution.
+async fn strip_claim_scope(f: &Fixture, id: &str) {
+    let (mut task, vector) = load_task(&f.store, NS, id).await.unwrap();
+    let obj = task_obj_mut(&mut task.payload);
+    for key in ["branch", "worktree"] {
+        obj.remove(key);
+        if let Some(claim) = obj.get_mut("claim").and_then(Value::as_object_mut) {
+            claim.remove(key);
+        }
+    }
+    save_task(&f.store, NS, id, vector, task.payload)
+        .await
+        .unwrap();
+}
+
+async fn recorded_worktree(f: &Fixture, id: &str) -> Option<String> {
+    let (task, _) = load_task(&f.store, NS, id).await.unwrap();
+    task.claim_fields()
+        .worktree
+        .filter(|w| !w.trim().is_empty())
+        .map(String::from)
+}
+
+/// Another principal's repeat on a claim with no recorded worktree records
+/// none: the recorded folder is a signing credential.
+#[tokio::test]
+async fn a_repeat_claim_by_another_principal_records_no_worktree_for_the_claim() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let other = other_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    strip_claim_scope(&f, &id).await;
+    let folder = other.to_string_lossy().into_owned();
+    let fields = json!({ "worktree": folder, "cwd": folder });
+    repeat_claim(&f, "mallory", &id, "ses-a", fields).await;
+    assert_eq!(recorded_worktree(&f, &id).await, None);
+    plant_unsigned_entry(&other, "ses-a", &id);
+    snapshot_in(&f, &other).await;
+    assert!(!attested_in(&other, "ses-a"), "{}", session_file(&other));
+    assert_anonymous_end_refused(&f, "ses-a", &other).await;
+}
+
+/// On a claim that records no principal (an install without auth), the
+/// anonymous caller's repeat still fills the missing worktree.
+#[tokio::test]
+async fn an_anonymous_repeat_backfills_the_worktree_of_an_unrecorded_claim() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let other = other_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    strip_claim_scope(&f, &id).await;
+    let (mut task, vector) = load_task(&f.store, NS, &id).await.unwrap();
+    task_obj_mut(&mut task.payload).remove(super::super::super::CLAIM_PRINCIPAL_KEY);
+    save_task(&f.store, NS, &id, vector, task.payload)
+        .await
+        .unwrap();
+    let folder = other.to_string_lossy().into_owned();
+    let fields = json!({ "worktree": folder, "cwd": folder });
+    repeat_claim(&f, "anonymous", &id, "ses-a", fields).await;
+    let recorded = recorded_worktree(&f, &id).await.expect("backfilled");
+    assert!(
+        crate::paths::same_location(&recorded, &folder),
+        "{recorded}"
+    );
+}
+
 /// neurostrata-s0gf via #1051: a memory write's session-file refresh never
 /// signs a planted entry naming a held task.
 #[tokio::test]
@@ -1600,6 +1689,8 @@ async fn an_uncheckable_top_level_is_kept_while_the_rest_of_the_file_is_refreshe
     let ahead = super::super::super::session_attestation_at(NS, "ses-a", &here, now + 600).unwrap();
     let expired =
         super::super::super::session_attestation_at(NS, "ses-b", &here, now - 30 * 86_400).unwrap();
+    // Line breaks and length that session-start normalizing would rewrite.
+    let handoff = format!("first line\r\n\n  second line\n{}", "x".repeat(20_000));
     edit_session_file(f.repo.path(), |file| {
         file["task_id"] = json!(held);
         file["session_id"] = json!("ses-a");
@@ -1607,9 +1698,15 @@ async fn an_uncheckable_top_level_is_kept_while_the_rest_of_the_file_is_refreshe
         file["sessions"]["ses-b"] =
             json!({ "task_id": other, "attestation": expired, "updated_at": 1 });
         file["sessions"]["ses-z"] = json!({ "task_id": other, "updated_at": 1 });
+        file["handoff_note"] = json!(handoff);
     });
     memory_write_in(&f, f.repo.path()).await;
     let file = session_file(f.repo.path());
+    assert_eq!(
+        file["handoff_note"],
+        json!(handoff),
+        "the kept handoff note is byte for byte"
+    );
     assert!(
         file["task_id"] == json!(held)
             && file["session_id"] == json!("ses-a")
