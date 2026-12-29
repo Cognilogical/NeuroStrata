@@ -223,7 +223,7 @@ struct Sample {
     not_shown: usize,
     /// Ids of the rules a trigger reply showed.
     ids: Vec<String>,
-    /// The error a failed call returned, cut to 160 bytes for the log.
+    /// The error a failed call returned, cut to 160 characters for the log.
     error: Option<String>,
     /// A short reply whole, for the log.
     small: Option<String>,

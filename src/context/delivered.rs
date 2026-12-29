@@ -653,10 +653,11 @@ impl DeliveredLedger {
         self.lock().begin(scope, start)
     }
 
-    /// A file touch's controls and its open, under one lock: the give-backs
-    /// (`"*"` forgets everything), then the settlements, then, when `open`,
-    /// the epoch (kept, or the session's first opened) and the scope's
-    /// wildcard generation. Another call's `forget_request: "*"` can then
+    /// A file touch's open and its controls, under one lock: when `open`,
+    /// the epoch (kept, or the session's first opened) before the
+    /// give-backs (`"*"` forgets everything) and the settlements, as a
+    /// trigger reply does, so a session's first give-back is not wiped by
+    /// the reset that opens its epoch; then the scope's wildcard generation. Another call's `forget_request: "*"` can then
     /// land only before all of it or after the generation is read, where it
     /// refuses the touch's record; the touch's own `"*"` is already counted.
     pub fn open_touch(
@@ -667,6 +668,7 @@ impl DeliveredLedger {
         open: bool,
     ) -> Option<(u64, u64)> {
         let mut inner = self.lock();
+        let epoch = open.then(|| inner.begin(scope, EpochStart::Resume));
         for request in given_back {
             if *request == "*" {
                 inner.forget_all(scope);
@@ -677,8 +679,7 @@ impl DeliveredLedger {
         for request in settled {
             inner.settle(scope, request);
         }
-        open.then(|| {
-            let epoch = inner.begin(scope, EpochStart::Resume);
+        epoch.map(|epoch| {
             let generation = inner.scopes.get(scope).map_or(0, |s| s.forget_generation);
             (epoch, generation)
         })
@@ -2201,6 +2202,30 @@ mod tests {
             ),
             RecordOutcome::StaleGeneration
         );
+    }
+
+    /// A session's first call may be a give-back alone (its reply never
+    /// arrived): opening the epoch must not wipe that mark, or the delayed
+    /// request would still record and suppress what it never delivered.
+    #[test]
+    fn open_touch_keeps_a_first_give_back() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let (epoch, generation) = l.open_touch(&s, &["r1"], &[], true).expect("opened");
+        let (late, late_generation) = l.open_touch(&s, &[], &[], true).expect("opened");
+        assert_eq!(late, epoch, "the first epoch is kept");
+        assert_eq!(
+            l.record_with_generation(
+                &s,
+                Some(late),
+                Some(late_generation),
+                Some("r1"),
+                false,
+                &keys("m#a")
+            ),
+            RecordOutcome::GivenUp
+        );
+        assert!(!l.is_delivered(&s, "m#a"));
+        assert_eq!(generation, late_generation);
     }
 
     /// A wildcard recovery that lands while a request is still being planned

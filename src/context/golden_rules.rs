@@ -139,7 +139,8 @@ fn trimmed_ids(entries: &[Value], field: &str) -> Result<Value, String> {
 }
 
 /// The trigger's reply: owed rules whole, the owed ids left out, and whether
-/// the call's give-backs were applied. The daemon renders and escapes nothing.
+/// the call's give-backs were applied. The daemon adds no frame and escapes
+/// nothing; a rule's text carries claim's provenance banners.
 fn plan_reply(golden_rules: Vec<Value>, not_shown: Vec<Value>, applied: bool) -> String {
     serde_json::json!({
         "ok": true,
@@ -212,8 +213,8 @@ pub async fn golden_rules_plan(
             return plan_error("Golden Rules could not be read", applied);
         }
     };
-    // Claim's principal and claim's access check: a restricted rule reaches
-    // exactly the principals claim serves it to. The error is logged, never
+    // Claim's access check for the authenticated principal (a `principal`
+    // argument is not read, unlike on claim). The error is logged, never
     // returned, so it cannot carry a restricted rule's id or text.
     let principal = crate::server::resolve_request_principal(None);
     let rules = match crate::task::try_collect_golden_rules_for_principal(
