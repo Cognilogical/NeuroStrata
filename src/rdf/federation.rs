@@ -193,8 +193,8 @@ pub fn contains_custom_neurostrata_function(query_str: &str) -> bool {
 // ------------------------------------------------------------------
 
 /// Projects a federated dataset for `namespace`, excluding private,
-/// structural, task, retired, archived, mesh-conflicting and registry rows,
-/// and filtering out raw `ns:metadata` quads.
+/// access-restricted, structural, task, retired, archived, mesh-conflicting
+/// and registry rows, and filtering out raw `ns:metadata` quads.
 pub async fn project_federated_sparql_dataset_async(
     namespace: &str,
     store: &crate::store::ladybug::LadybugStore,
@@ -722,6 +722,22 @@ mod tests {
                 serde_json::json!({"eligibility": "shareable", "visible_to": {"principal": "alice"}}),
             ),
             (
+                "empty-list-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": []}),
+            ),
+            (
+                "object-star-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": [{"principal": "*", "role": "viewer"}]}),
+            ),
+            (
+                "null-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": null}),
+            ),
+            (
+                "number-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": 7}),
+            ),
+            (
                 "bad-entries-row",
                 serde_json::json!({"eligibility": "shareable", "visible_to": [7, null]}),
             ),
@@ -745,9 +761,17 @@ mod tests {
         assert!(!truncated);
         let subjects: Vec<String> = dataset.iter().map(|q| q.subject.to_string()).collect();
         let served = |id: &str| subjects.iter().any(|s| s.contains(id));
-        assert!(served("open-row"), "{subjects:?}");
-        assert!(served("star-row"), "{subjects:?}");
-        for id in ["listed-row", "string-row", "object-row", "bad-entries-row"] {
+        for id in ["open-row", "star-row", "empty-list-row", "object-star-row"] {
+            assert!(served(id), "{id} must be served: {subjects:?}");
+        }
+        for id in [
+            "listed-row",
+            "string-row",
+            "object-row",
+            "null-row",
+            "number-row",
+            "bad-entries-row",
+        ] {
             assert!(!served(id), "{id} must stay out: {subjects:?}");
         }
     }
