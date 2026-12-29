@@ -2132,7 +2132,7 @@ mod tests {
             "the timeout is a clear error: {err:?}"
         );
         assert!(
-            !err.to_string().contains("another thread on this handle"),
+            err.to_string().contains("outbox advisory lock: still held"),
             "the gate was free, so the wait ended at the OS lock: {err}"
         );
         // A fresh `lock_instance` call would also time out here, but its error
