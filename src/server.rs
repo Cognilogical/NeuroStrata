@@ -8609,45 +8609,14 @@ async fn get_snapshot_reading_with_delivery(
         }
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
-        // Session file is shared: store public-only Golden Rules, never the
-        // caller's restricted view. A failed read keeps the file's rules
-        // rather than replacing them with an empty list; the rest of the
-        // file is refreshed as usual.
-        match crate::task::try_collect_golden_rules_public_with_local(
+        crate::task::refresh_active_session_file(
             &store,
+            std::path::Path::new(root_str),
             namespace,
-            Some(&all_memories),
+            None,
+            active_task.as_deref(),
         )
-        .await
-        {
-            Ok(public_golden_rules) => {
-                crate::task::refresh_active_session_file(
-                    &store,
-                    std::path::Path::new(root_str),
-                    namespace,
-                    &public_golden_rules,
-                    None,
-                    active_task.as_deref(),
-                )
-                .await;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    operation = "get_snapshot",
-                    error = %err,
-                    "could not read public Golden Rules; the session file keeps its rules"
-                );
-                crate::task::refresh_active_session_file_or_keep_rules(
-                    &store,
-                    std::path::Path::new(root_str),
-                    namespace,
-                    None,
-                    None,
-                    active_task.as_deref(),
-                )
-                .await;
-            }
-        }
+        .await;
     }
     // F10: detect conflicts AFTER active-row filtering (valid_to, archived,
     // mesh-conflicting, registry) so expired rows never participate.
@@ -33426,16 +33395,7 @@ mod tests {
             );
         }
         assert_eq!(after["namespace"], serde_json::json!("probe"), "{after}");
-        let golden = after["golden_rules"]
-            .as_array()
-            .expect("golden_rules array");
-        assert!(
-            golden.iter().any(|g| g
-                .as_str()
-                .unwrap_or("")
-                .contains("Always run the tests before pushing.")),
-            "the golden rules stay: {after}"
-        );
+        assert!(after.get("golden_rules").is_none(), "{after}");
         let _ = std::fs::remove_dir_all(&proj_root);
     }
 
@@ -33641,8 +33601,7 @@ mod tests {
         assert_eq!(after["session_id"], serde_json::json!("ses_b"), "{after}");
 
         // A snapshot that saw no task in progress before the claim landed.
-        crate::task::refresh_active_session_file(&store, &proj_root, "probe", &[], None, None)
-            .await;
+        crate::task::refresh_active_session_file(&store, &proj_root, "probe", None, None).await;
         let after = read_session();
         assert_eq!(
             after["task_id"],
@@ -33704,7 +33663,7 @@ mod tests {
         );
 
         std::fs::write(&session_file, stale.to_string()).unwrap();
-        crate::task::refresh_active_session_file(&store, &old_root, "probe", &[], None, None).await;
+        crate::task::refresh_active_session_file(&store, &old_root, "probe", None, None).await;
         assert!(
             read_session().get("task_id").is_none(),
             "snapshot: {}",
@@ -37766,14 +37725,10 @@ mod context_plan_tests {
         );
         let session_json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
-        let golden_arr = session_json["golden_rules"]
-            .as_array()
-            .expect("active_session.json must carry golden_rules array");
+        assert_eq!(session_json["namespace"], "probe", "{session_json}");
         assert!(
-            golden_arr
-                .iter()
-                .any(|g| g.as_str().unwrap_or("").contains("AGAINST using Python")),
-            "active_session.json golden_rules must include global NO PYTHON rule: {golden_arr:?}"
+            session_json.get("golden_rules").is_none(),
+            "the rules are in the reply, not in the file: {session_json}"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -38126,6 +38081,8 @@ mod context_plan_tests {
                 "precondition: the claim-time block quotes {id}: {cached}"
             );
         }
+        // Only a file kept for an old plugin carries the block.
+        crate::task::harness_plugins::put_unrefreshable_plugin(&proj_root);
         task.metadata["task"]["subagent_prompt_injection"] = serde_json::json!(cached);
         store
             .upsert("probe", "probe-t1", vec![0.1f32; 4], task)
@@ -41241,11 +41198,11 @@ mod snapshot_narrow_read_tests {
         assert_ne!(state["last_run_ts"], json!(last_run_ts), "the doctor ran");
     }
 
-    /// A snapshot whose public Golden Rules read fails keeps the shared
-    /// session file's rules instead of overwriting them with an empty list,
-    /// and still refreshes the rest: a task no longer in progress is dropped.
+    /// A snapshot whose Golden Rules read fails says so in its reply, and
+    /// still refreshes the shared session file: the rules an older daemon left
+    /// there and a task no longer in progress both go.
     #[tokio::test]
-    async fn a_failed_public_golden_rules_read_keeps_the_session_file() {
+    async fn a_failed_golden_rules_read_still_refreshes_the_session_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("repo");
         std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
@@ -41277,10 +41234,7 @@ mod snapshot_narrow_read_tests {
         );
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
-        assert_eq!(
-            after["golden_rules"], before["golden_rules"],
-            "a failed read must not clear the rules: {after}"
-        );
+        assert!(after.get("golden_rules").is_none(), "{after}");
         assert!(
             after.get("task_id").is_none(),
             "the rest of the file is refreshed: {after}"

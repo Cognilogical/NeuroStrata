@@ -1548,6 +1548,71 @@ fn bundle_exports(bundle: &str, name: &str) -> bool {
     })
 }
 
+/// Whether every plugin bundle in `root` takes its Golden Rules from the
+/// daemon (it exports `RULES_FROM_DAEMON`), so none reads them from the
+/// session file. A folder with no bundle has none that does; a bundle that
+/// cannot be read counts as an old one.
+pub(crate) fn installed_plugins_ask_daemon(root: &Path) -> bool {
+    let entries = match std::fs::read_dir(root.join(".NeuroStrata/plugins")) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    entries.into_iter().all(|entry| {
+        let Ok(entry) = entry else { return false };
+        let bundle = entry.path().join("dist/index.js");
+        match std::fs::metadata(&bundle) {
+            // Not a regular file: a pipe would block the read.
+            Ok(meta) => {
+                meta.is_file()
+                    && std::fs::read_to_string(&bundle)
+                        .is_ok_and(|text| bundle_exports(&text, "RULES_FROM_DAEMON"))
+            }
+            Err(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        }
+    })
+}
+
+/// Folders whose plugin refresh left an old bundle. Each is tried once per
+/// daemon run, or every session-file write there would pay for an install; a
+/// snapshot's own refresh still runs, and a folder found current is forgotten.
+static UNREFRESHED_PLUGINS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// An old plugin in `root` whose refresh already failed: a folder stands in
+/// its bundle's place.
+#[cfg(test)]
+pub(crate) fn put_unrefreshable_plugin(root: &Path) {
+    std::fs::create_dir_all(root.join(".NeuroStrata/plugins/claude/dist/index.js")).unwrap();
+    UNREFRESHED_PLUGINS.lock().unwrap().insert(root.into());
+}
+
+/// Refresh the plugins in `root` when one still reads Golden Rules from the
+/// session file. `Ok(true)`: all ask the daemon now. `Ok(false)`: an earlier
+/// refresh failed. `Err`: this one did, and why.
+pub(crate) fn refresh_old_plugins(root: &Path, namespace: &str) -> Result<bool, String> {
+    let unrefreshed = || {
+        UNREFRESHED_PLUGINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
+    if installed_plugins_ask_daemon(root) {
+        unrefreshed().remove(root);
+        return Ok(true);
+    }
+    if !unrefreshed().insert(root.to_path_buf()) {
+        return Ok(false);
+    }
+    let report = auto_install_detected_plugins(root, ConfigNamespace::Keep(Some(namespace)), None);
+    if installed_plugins_ask_daemon(root) {
+        unrefreshed().remove(root);
+        return Ok(true);
+    }
+    Err(format!("installer warnings: {}", report["warnings"]))
+}
+
 /// The environment variable that tells the runner which Copilot event it
 /// handles: Copilot's hook input does not name the event.
 const COPILOT_HOOK_EVENT_ENV: &str = "NEUROSTRATA_HOOK_EVENT";

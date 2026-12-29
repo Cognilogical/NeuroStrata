@@ -20,12 +20,9 @@ mod receipt_renewal;
 pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;
-mod rule_reread;
 mod ruling_text;
 pub mod session_events;
 
-pub(crate) use rule_reread::GoldenRule;
-use rule_reread::{reread_public_golden_rules, RereadRules, RuleFields};
 use ruling_text::ruling_nudge;
 #[cfg(test)]
 use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
@@ -681,15 +678,11 @@ fn waiting_memories(
         .collect()
 }
 
-/// Byte budget for the session-start memory sections: the handoff note and
-/// the Golden Rules block. Whole rules are kept while they fit; the rest are
-/// named by id, never cut (rule 7760cf16). The
-/// subagent block ([`SUBAGENT_PROMPT_TARGET_CHARS`]) has no such limit: this
-/// session can fetch the rest, a blank subagent has only the block.
+/// Byte budget for the session file's handoff note, and for the rule lines
+/// kept beside it for an old plugin.
 pub const SESSION_START_SECTION_MAX_BYTES: usize = 4096;
 
-/// The handoff note is the context an agent needs first, but it shares the
-/// section budget with the rules: a quarter of it is plenty for a note.
+/// The most a handoff note takes of that budget beside kept rule lines.
 pub const SESSION_START_HANDOFF_MAX_BYTES: usize = SESSION_START_SECTION_MAX_BYTES / 4;
 
 /// Cut `text` to at most `max_bytes`, on a character boundary ("..." marks a
@@ -817,188 +810,6 @@ pub(crate) fn latest_session_handoff_note(payload: &MemoryPayload) -> Option<Str
         }
     }
     end_like_fallback
-}
-
-/// Pack Golden Rules into a byte budget, whole rules only, in list order.
-/// `render` shapes one line for the caller's surface and its bytes are what
-/// the budget charges. A rule is never cut: the walk stops at the first rule
-/// that does not fit but could fit the budget alone, so a later, smaller rule
-/// never goes ahead of it; only a rule too big to ever fit is skipped (rule
-/// 9028ffc9). Returns the lines that fit and the ids of the rules left out,
-/// in list order.
-pub fn pack_golden_rules(
-    golden_rules: &[SearchResult],
-    max_bytes: usize,
-    render: impl Fn(&SearchResult, &str) -> String,
-) -> (Vec<String>, Vec<String>) {
-    pack_golden_rules_within(golden_rules, max_bytes, max_bytes, render)
-}
-
-/// [`pack_golden_rules`] into `max_bytes` of room, where "too big to ever
-/// fit" is judged against `alone_bytes`: the whole budget when the room is
-/// what is left beside a notice. A rule that fits the budget alone but not the
-/// room beside the notice stops the walk; it is not skipped (rule 9028ffc9).
-fn pack_golden_rules_within(
-    golden_rules: &[SearchResult],
-    max_bytes: usize,
-    alone_bytes: usize,
-    render: impl Fn(&SearchResult, &str) -> String,
-) -> (Vec<String>, Vec<String>) {
-    let mut lines: Vec<String> = Vec::new();
-    let mut used = 0usize;
-    let mut dropped_ids: Vec<String> = Vec::new();
-    for (idx, rule) in golden_rules.iter().enumerate() {
-        let content = rule.payload.content.replace('\n', " ");
-        let whole = render(rule, &content);
-        // Charge the joining newline up front: every consumer renders one
-        // line per entry, so a line that exactly fills the raw room would
-        // still overrun the budget by its separator.
-        if whole.len() < max_bytes.saturating_sub(used) {
-            used += whole.len() + 1;
-            lines.push(whole);
-            continue;
-        }
-        dropped_ids.push(rule.id.clone());
-        if whole.len() < alone_bytes {
-            dropped_ids.extend(golden_rules[idx + 1..].iter().map(|r| r.id.clone()));
-            break;
-        }
-    }
-    (lines, dropped_ids)
-}
-
-/// The notice for the Golden Rules left out, in at most `max_bytes`:
-/// `(+N more Golden Rules: ids a, b; call neurostrata_get_snapshot)`. Ids are
-/// listed while they fit the room given, ", ..." marks the rest; with no room
-/// for even one id the notice keeps the count and the pointer only. Empty when
-/// nothing was left out or not even the short form fits.
-fn golden_rules_dropped_notice(dropped_ids: &[String], max_bytes: usize) -> String {
-    let dropped = dropped_ids.len();
-    if dropped == 0 {
-        return String::new();
-    }
-    let short = golden_rules_short_notice(dropped);
-    let with_ids = |ids: &str| golden_rules_ids_notice(dropped, ids);
-    // The whole list first: a list that fits exactly is never shortened just
-    // because a shorter prefix plus ", ..." would be longer than it.
-    let full = with_ids(&dropped_ids.join(", "));
-    if full.len() <= max_bytes {
-        return full;
-    }
-    let mut kept = 0usize;
-    let mut listed = String::new();
-    for (i, id) in dropped_ids.iter().enumerate() {
-        let sep = if i == 0 { "" } else { ", " };
-        let more = if i + 1 < dropped { ", ..." } else { "" };
-        let candidate = format!("{listed}{sep}{id}");
-        if with_ids(&format!("{candidate}{more}")).len() > max_bytes {
-            break;
-        }
-        listed = candidate;
-        kept += 1;
-    }
-    if kept == 0 {
-        return if short.len() <= max_bytes {
-            short
-        } else {
-            String::new()
-        };
-    }
-    let more = if kept < dropped { ", ..." } else { "" };
-    with_ids(&format!("{listed}{more}"))
-}
-
-/// The notice without ids: the smallest form, used when no id fits.
-fn golden_rules_short_notice(dropped: usize) -> String {
-    format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
-}
-
-/// The notice for `dropped` rules left out, listing `ids` (all of them, or a
-/// prefix ending in ", ...").
-fn golden_rules_ids_notice(dropped: usize, ids: &str) -> String {
-    format!("(+{dropped} more Golden Rules: ids {ids}; call neurostrata_get_snapshot)")
-}
-
-/// The notice naming every id left out: the room session-start packing sets
-/// aside once a rule is left out.
-fn golden_rules_full_notice(dropped_ids: &[String]) -> String {
-    golden_rules_ids_notice(dropped_ids.len(), &dropped_ids.join(", "))
-}
-
-/// One whole Golden Rule as the session file's `golden_rules` list shows it.
-fn golden_rule_line(memory_type: &str, id: &str, snippet: &str) -> String {
-    format!("[{memory_type}] {id}: {snippet}")
-}
-
-/// The named session-start sections within one byte budget: `handoff_note`
-/// first, then `golden_rules` (whole rules in list order while they fit, then
-/// a notice with the ids of the rest; a rule is never cut). This is the
-/// `active_session.json` pair a plugin injects.
-pub fn session_start_sections(
-    handoff_note: Option<&str>,
-    golden_rules: &[SearchResult],
-) -> (Option<String>, Vec<String>) {
-    let handoff = handoff_note
-        .map(|note| note.replace('\n', " "))
-        .map(|note| truncate_bytes(&note, SESSION_START_HANDOFF_MAX_BYTES))
-        .filter(|note| !note.is_empty());
-    let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
-    let budget = SESSION_START_SECTION_MAX_BYTES.saturating_sub(used);
-    let render =
-        |r: &SearchResult, snippet: &str| golden_rule_line(&r.payload.memory_type, &r.id, snippet);
-    // The notice is charged only when a rule is left out: when every rule
-    // fits the whole budget, none is left out for the notice's sake.
-    let (golden, dropped_ids) = pack_golden_rules(golden_rules, budget, render);
-    if dropped_ids.is_empty() {
-        return (handoff, golden);
-    }
-    // A rule is kept only when it fits beside the notice that names the rules
-    // left out (rule 9028ffc9). Which rules are left out depends on the room
-    // set aside, so set aside the whole notice for the current left-out set
-    // and pack again until that room holds it. The room only grows, so this
-    // ends. Once the whole id list can no longer fit the budget, rules come
-    // first: the room drops to the notice's count-and-pointer form, the rules
-    // are packed once more against it, and the notice then lists the ids
-    // that fit the bytes left.
-    let (mut golden, mut dropped_ids) = (golden, dropped_ids);
-    let mut reserve = 0usize;
-    for _ in 0..=golden_rules.len() {
-        let need = golden_rules_full_notice(&dropped_ids).len() + 1;
-        if need >= budget {
-            // Rules first: set aside only the count-and-pointer form, sized
-            // for the count actually left out. Packing against a wider room
-            // leaves more rules out, so the count only grows; widen the room
-            // until the count's own notice fits it.
-            let mut short = golden_rules_short_notice(1).len() + 1;
-            while short < budget {
-                let (kept, left_out) =
-                    pack_golden_rules_within(golden_rules, budget - short, budget, render);
-                let fits = golden_rules_short_notice(left_out.len()).len() + 1;
-                (golden, dropped_ids) = (kept, left_out);
-                if fits <= short {
-                    break;
-                }
-                short = fits;
-            }
-            break;
-        }
-        if need <= reserve {
-            break;
-        }
-        reserve = need;
-        (golden, dropped_ids) =
-            pack_golden_rules_within(golden_rules, budget - reserve, budget, render);
-    }
-    let packed: usize = golden.iter().map(|line| line.len() + 1).sum();
-    // The ids get every byte the rules left; the newline is charged here.
-    let notice = golden_rules_dropped_notice(
-        &dropped_ids,
-        budget.saturating_sub(packed).saturating_sub(1),
-    );
-    if !notice.is_empty() {
-        golden.push(notice);
-    }
-    (handoff, golden)
 }
 
 #[cfg(test)]
@@ -1931,8 +1742,8 @@ pub async fn collect_golden_rules_public_noting_failure(
 ) -> (Vec<SearchResult>, Option<String>) {
     let (global_rows, proj_rows, note) =
         read_golden_rule_rows_noting_failure(store, namespace, local_memories).await;
-    let rules = golden_rules_among_public(namespace, global_rows, proj_rows);
-    (rules.into_iter().map(|g| g.rule).collect(), note)
+    let candidates = golden_rule_candidates(global_rows, proj_rows, GoldenReader::Public);
+    (golden_rules_deduped(candidates), note)
 }
 
 /// Whose Golden Rules a fallible read returns.
@@ -1942,56 +1753,6 @@ pub(crate) enum GoldenReader<'a> {
     Public,
     /// The rules this principal may read, as claim serves them.
     Principal(&'a str),
-}
-
-/// The one fallible Golden Rules read, each rule with the namespace it was
-/// read from, limited to what `reader` may read. Every qualifying row is
-/// returned, a same-id or same-text row in the other namespace included:
-/// [`refresh_active_session_file`] re-reads each row in its own namespace and
-/// drops the duplicates only after that, so a duplicate whose read fails never
-/// hides one whose read works; [`golden_rules_deduped`] drops them for a
-/// caller that shows the rules now. `local_memories` lets a caller reuse a
-/// namespace listing it already holds; a failed read is returned rather than
-/// mistaken for an empty rule set.
-pub(crate) async fn try_collect_golden_rules_with_local(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    local_memories: Option<&[SearchResult]>,
-    reader: GoldenReader<'_>,
-) -> anyhow::Result<Vec<GoldenRule>> {
-    let global_rows: Vec<SearchResult> = match local_memories {
-        Some(slice) if namespace == "global" => slice.to_vec(),
-        _ => store.list("global", None, None).await?,
-    };
-    let proj_rows: Vec<SearchResult> = match local_memories {
-        _ if namespace == "global" => Vec::new(),
-        Some(slice) => slice.to_vec(),
-        None => store.list_pinned(namespace).await?,
-    };
-    Ok(golden_rule_candidates(
-        namespace,
-        global_rows,
-        proj_rows,
-        reader,
-    ))
-}
-
-/// Fallible public-only Golden Rules read: [`try_collect_golden_rules_with_local`]
-/// for [`GoldenReader::Public`].
-pub(crate) async fn try_collect_golden_rules_public_with_local(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    local_memories: Option<&[SearchResult]>,
-) -> anyhow::Result<Vec<GoldenRule>> {
-    try_collect_golden_rules_with_local(store, namespace, local_memories, GoldenReader::Public)
-        .await
-}
-
-pub(crate) async fn try_collect_golden_rules_public(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-) -> anyhow::Result<Vec<GoldenRule>> {
-    try_collect_golden_rules_public_with_local(store, namespace, None).await
 }
 
 /// Fallible Golden Rules read for `principal`: the rules claim would serve
@@ -2004,18 +1765,25 @@ pub(crate) async fn try_collect_golden_rules_for_principal(
     try_collect_golden_rules_shown(store, namespace, GoldenReader::Principal(principal)).await
 }
 
-/// Fallible Golden Rules read for a reply that shows them now: what `reader`
-/// may read, each id and each text once, in claim's order.
+/// The one fallible Golden Rules read: what `reader` may read, each id and
+/// each text once, in claim's order. A failed read is returned rather than
+/// mistaken for an empty rule set.
 pub(crate) async fn try_collect_golden_rules_shown(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     reader: GoldenReader<'_>,
 ) -> anyhow::Result<Vec<SearchResult>> {
-    let candidates = try_collect_golden_rules_with_local(store, namespace, None, reader).await?;
-    Ok(golden_rules_deduped(candidates)
-        .into_iter()
-        .map(|g| g.rule)
-        .collect())
+    let global_rows = store.list("global", None, None).await?;
+    let proj_rows = if namespace == "global" {
+        Vec::new()
+    } else {
+        store.list_pinned(namespace).await?
+    };
+    Ok(golden_rules_deduped(golden_rule_candidates(
+        global_rows,
+        proj_rows,
+        reader,
+    )))
 }
 
 /// Like [`collect_golden_rules`] but filters rules by read visibility for
@@ -2045,10 +1813,7 @@ pub async fn collect_golden_rules_for_principal_noting_failure(
 ) -> (Vec<SearchResult>, Option<String>) {
     let (global_rows, proj_rows, note) =
         read_golden_rule_rows_noting_failure(store, namespace, local_memories).await;
-    (
-        golden_rules_among(namespace, global_rows, proj_rows, principal),
-        note,
-    )
+    (golden_rules_among(global_rows, proj_rows, principal), note)
 }
 
 /// The rows the Golden Rule collectors choose from: `global`'s rows and the
@@ -2149,36 +1914,14 @@ fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
 /// The Golden Rules among the global rows and a project namespace's rows
 /// that `principal` may read, pinned first, each id and each text once.
 fn golden_rules_among(
-    namespace: &str,
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
     principal: &str,
 ) -> Vec<SearchResult> {
-    let candidates = golden_rule_candidates(
-        namespace,
+    golden_rules_deduped(golden_rule_candidates(
         global_rows,
         proj_rows,
         GoldenReader::Principal(principal),
-    );
-    golden_rules_deduped(candidates)
-        .into_iter()
-        .map(|g| g.rule)
-        .collect()
-}
-
-/// Public-only Golden Rules: unrestricted or wildcard ACL only, one per id
-/// (the `global` row first) and one per text. Each rule carries the namespace
-/// it was read from: `"global"` for `global_rows`, `namespace` for
-/// `proj_rows`.
-fn golden_rules_among_public(
-    namespace: &str,
-    global_rows: Vec<SearchResult>,
-    proj_rows: Vec<SearchResult>,
-) -> Vec<GoldenRule> {
-    golden_rules_deduped(golden_rule_candidates_public(
-        namespace,
-        global_rows,
-        proj_rows,
     ))
 }
 
@@ -2186,14 +1929,13 @@ fn golden_rules_among_public(
 /// pinned first, then non-guard rules, then by id. No access_count here:
 /// every retrieval increments it, so ordering by it would reorder the same
 /// rule set between calls and invalidate the provider's prompt cache.
-fn golden_rules_deduped(candidates: Vec<GoldenRule>) -> Vec<GoldenRule> {
+fn golden_rules_deduped(candidates: Vec<SearchResult>) -> Vec<SearchResult> {
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut out: Vec<GoldenRule> = candidates
+    let mut out: Vec<SearchResult> = candidates
         .into_iter()
-        .filter(|g| seen_ids.insert(g.rule.id.clone()))
+        .filter(|rule| seen_ids.insert(rule.id.clone()))
         .collect();
     out.sort_by(|a, b| {
-        let (a, b) = (&a.rule, &b.rule);
         let a_pin = is_pinned_memory(&a.payload.metadata);
         let b_pin = is_pinned_memory(&b.payload.metadata);
         let a_not_guard = a.payload.memory_type != "guard_rule";
@@ -2204,28 +1946,17 @@ fn golden_rules_deduped(candidates: Vec<GoldenRule>) -> Vec<GoldenRule> {
             .then_with(|| natural_cmp_id(&a.id, &b.id))
     });
     let mut seen_content: HashSet<String> = HashSet::new();
-    out.retain(|g| seen_content.insert(g.rule.payload.content.trim().to_string()));
+    out.retain(|rule| seen_content.insert(rule.payload.content.trim().to_string()));
     out
-}
-
-/// The rows [`golden_rules_among_public`] chooses from, `global_rows` first,
-/// before it drops same-id and same-text duplicates.
-fn golden_rule_candidates_public(
-    namespace: &str,
-    global_rows: Vec<SearchResult>,
-    proj_rows: Vec<SearchResult>,
-) -> Vec<GoldenRule> {
-    golden_rule_candidates(namespace, global_rows, proj_rows, GoldenReader::Public)
 }
 
 /// The Golden Rule rows `reader` may read, `global_rows` first, before any
 /// same-id or same-text duplicate is dropped.
 fn golden_rule_candidates(
-    namespace: &str,
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
     reader: GoldenReader<'_>,
-) -> Vec<GoldenRule> {
+) -> Vec<SearchResult> {
     let readable = |r: &SearchResult| {
         is_active_golden_candidate(r)
             && match reader {
@@ -2237,18 +1968,10 @@ fn golden_rule_candidates(
     };
     let global = global_rows
         .into_iter()
-        .filter(|r| readable(r) && qualifies_as_golden_rule("global", &r.payload))
-        .map(|rule| GoldenRule {
-            namespace: "global".to_string(),
-            rule,
-        });
+        .filter(|r| readable(r) && qualifies_as_golden_rule("global", &r.payload));
     let project = proj_rows
         .into_iter()
-        .filter(|r| readable(r) && is_pinned_memory(&r.payload.metadata))
-        .map(|rule| GoldenRule {
-            namespace: namespace.to_string(),
-            rule,
-        });
+        .filter(|r| readable(r) && is_pinned_memory(&r.payload.metadata));
     global.chain(project).collect()
 }
 
@@ -3136,10 +2859,9 @@ fn restored_task_context(mut restored: Value, full_rows: bool) -> Value {
 /// `subagent_prompt_injection` left out that quote a memory retired or
 /// restricted since the claim (superseded, expired, archived, or carrying a
 /// `visible_to` list): memory entries naming it and Cross-Domain Bridges
-/// whose path runs through it. The block is written once at claim time;
-/// `get_snapshot` hands it to every session start through
-/// `active_session.json`, so it must not quote a retired or restricted rule
-/// there. Only one keyed read by id: rebuilding the block with
+/// whose path runs through it. The block is written once at claim time, and an
+/// old plugin still reads it from `active_session.json`, so it must not quote
+/// a retired or restricted rule there. Only one keyed read by id: rebuilding the block with
 /// `build_task_graph_context` runs a hybrid search and lists the namespace,
 /// which took seconds on a large store, longer than session start waits. An
 /// entry whose row is not found is kept (it may live in a namespace this read
@@ -3816,7 +3538,7 @@ fn persist_session_file_dropping_stale(
     persist_session_file_classified(
         project_root,
         namespace,
-        &RereadRules::default(),
+        false,
         active_task,
         &scan,
         stale_observed_at,
@@ -3824,10 +3546,24 @@ fn persist_session_file_dropping_stale(
     );
 }
 
+/// Drop the session-file fields that carry Golden Rules or a brief quoting
+/// them. Only an old plugin reads them there ([`session_file_keeps_rules`]).
+fn drop_session_rules(active: &mut Map<String, Value>) {
+    for key in [
+        "golden_rules",
+        "golden_rule_sources",
+        "subagent_prompt_injection",
+    ] {
+        active.remove(key);
+    }
+}
+
+/// Writes the session file. With `keep_rules` the rule lines stay exactly as
+/// the file has them, for an old plugin that reads them; otherwise they go.
 fn persist_session_file_classified(
     project_root: &std::path::Path,
     namespace: &str,
-    rules: &RereadRules,
+    keep_rules: bool,
     active_task: Option<(&str, &MemoryPayload)>,
     scan: &SessionClaimScan,
     stale_observed_at: Option<i64>,
@@ -3898,11 +3634,6 @@ fn persist_session_file_classified(
         );
         return;
     }
-    // A failed rule read takes the rule fields from the file (less rules a
-    // working namespace read does not return as public); when the
-    // file cannot say what it holds, they stay as they are (absent with no
-    // readable file; the source list is still left out past the daemon's
-    // share of the file) and the rest of the file is still written.
     // A proof is extra: it never replaces a session file it cannot parse,
     // which may hold state a person or a plugin can still recover; only a
     // missing file starts empty.
@@ -3924,14 +3655,6 @@ fn persist_session_file_classified(
             );
             return;
         }
-    }
-    let rule_fields = rules.resolve(existing.as_ref());
-    if matches!(rule_fields, RuleFields::AsTheFileHas) {
-        tracing::warn!(
-            operation = "persist_active_session",
-            path = %session_path.display(),
-            "could not re-verify Golden Rules and the session file does not say which it holds; keeping its rule fields as they are"
-        );
     }
     let mut active: Map<String, Value> = existing.unwrap_or_default();
 
@@ -4276,76 +3999,32 @@ fn persist_session_file_classified(
         active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
     }
 
-    // Named sections within one byte budget: the handoff note first, then the
-    // Golden Rules: whole rules while they fit, then the ids of the rest.
-    let plain_rules: Vec<SearchResult> = match &rule_fields {
-        RuleFields::Fresh(golden_rules) => golden_rules.iter().map(|g| g.rule.clone()).collect(),
-        RuleFields::Kept { .. } | RuleFields::AsTheFileHas => Vec::new(),
+    // Kept rule lines are never cut, so the note takes only the room they
+    // leave; without them it has the whole section.
+    let note_room = if keep_rules {
+        let kept: usize = active
+            .get("golden_rules")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|line| line.as_str().map_or(0, str::len) + 1)
+            .sum();
+        SESSION_START_HANDOFF_MAX_BYTES
+            .min(SESSION_START_SECTION_MAX_BYTES.saturating_sub(kept + 1))
+    } else {
+        drop_session_rules(&mut active);
+        SESSION_START_SECTION_MAX_BYTES
     };
-    let (mut handoff_note, golden_strings) =
-        session_start_sections(handoff.as_deref(), &plain_rules);
-    if matches!(rule_fields, RuleFields::AsTheFileHas) {
-        // Lines the file holds without sources cannot be fitted (no entry
-        // says which rule each is), so the note takes only the room they leave.
-        let untouched: usize =
-            active
-                .get("golden_rules")
-                .and_then(Value::as_array)
-                .map_or(0, |lines| {
-                    lines
-                        .iter()
-                        .map(|line| line.as_str().map_or(0, str::len) + 1)
-                        .sum()
-                });
-        let room = SESSION_START_SECTION_MAX_BYTES.saturating_sub(untouched);
-        handoff_note = handoff_note
-            .map(|note| truncate_bytes(&note, room.saturating_sub(1)))
-            .filter(|note| !note.is_empty());
-    }
-    let handoff_bytes = handoff_note.as_ref().map_or(0, |note| note.len() + 1);
-    match handoff_note {
+    match handoff
+        .map(|note| truncate_bytes(&note.replace('\n', " "), note_room))
+        .filter(|note| !note.is_empty())
+    {
         Some(note) => {
             active.insert("handoff_note".to_string(), json!(note));
         }
         None => {
             active.remove("handoff_note");
         }
-    }
-    match rule_fields {
-        RuleFields::Fresh(golden_rules) => {
-            match rule_reread::sources_value(&golden_rules, &golden_strings) {
-                Some(sources) => {
-                    active.insert(rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(), sources);
-                }
-                None => {
-                    // An older list would name rules these lines do not hold.
-                    active.remove(rule_reread::GOLDEN_RULE_SOURCES_KEY);
-                }
-            }
-            active.insert("golden_rules".to_string(), json!(golden_strings));
-        }
-        RuleFields::Kept {
-            mut lines,
-            mut sources,
-        } => {
-            // Kept lines were sized beside the old handoff note; beside this
-            // one, whole rules move into the count-only notice until it fits.
-            rule_reread::fit_kept_lines(
-                &mut lines,
-                &mut sources,
-                SESSION_START_SECTION_MAX_BYTES.saturating_sub(handoff_bytes),
-            );
-            active.insert("golden_rules".to_string(), Value::Array(lines));
-            // Moving lines into the notice lengthens the list: a list past
-            // the bounds is left out, as a fresh one would be.
-            let sources = Value::Array(sources);
-            if rule_reread::sources_within_bounds(&sources) {
-                active.insert(rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(), sources);
-            } else {
-                active.remove(rule_reread::GOLDEN_RULE_SOURCES_KEY);
-            }
-        }
-        RuleFields::AsTheFileHas => {}
     }
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
@@ -4448,7 +4127,7 @@ fn persist_session_file_classified(
         }
     }
 
-    if let Ok(serialized) = rule_reread::serialize_session_file(&mut active) {
+    if let Ok(serialized) = serde_json::to_string_pretty(&active) {
         if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
             tracing::warn!(
                 operation = "persist_active_session",
@@ -6005,6 +5684,7 @@ async fn revalidated_refresh_write(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
+    keep_rules: bool,
     active_is_current: impl Fn(&Task) -> bool,
     inactive: RefreshWrite,
 ) -> RefreshWrite {
@@ -6015,6 +5695,10 @@ async fn revalidated_refresh_write(
         Ok(_) => return inactive,
         Err(()) => return RefreshWrite::Leave,
     };
+    // Only a file that keeps its rule fields carries the block.
+    if !keep_rules {
+        return RefreshWrite::Payload(observed.payload);
+    }
     for attempt in 0..2 {
         let base_injection = task_injection(&observed.payload);
         let filtered =
@@ -6052,7 +5736,7 @@ async fn revalidated_refresh_write(
 async fn persist_active_session_file_async(
     project_root: &std::path::Path,
     namespace: &str,
-    rules: RereadRules,
+    keep_rules: bool,
     active_task: Option<(String, MemoryPayload)>,
     scan: SessionClaimScan,
     stale_observed_at: Option<i64>,
@@ -6063,7 +5747,7 @@ async fn persist_active_session_file_async(
         persist_session_file_classified(
             &root,
             &namespace,
-            &rules,
+            keep_rules,
             active_task
                 .as_ref()
                 .map(|(id, payload)| (id.as_str(), payload)),
@@ -6094,47 +5778,36 @@ pub(crate) async fn refresh_active_session_file(
     store: &Arc<dyn VectorStore>,
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[GoldenRule],
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
 ) {
-    refresh_session_file_with_proof(
-        store,
-        project_root,
-        namespace,
-        Some(golden_rules),
-        claimed,
-        candidate,
-        None,
-    )
-    .await;
+    refresh_session_file_with_proof(store, project_root, namespace, claimed, candidate, None).await;
 }
 
-/// [`refresh_active_session_file`] where the Golden Rules may not have been
-/// collected: with `None` the task fields, `sessions` and attestation are
-/// written as usual, and the file's rule lines are kept (a line moves into the
-/// count-only notice only when the new handoff note leaves too little room;
-/// a file that does not say which rules it holds keeps its rule fields as
-/// they are; the source list is still left out past the daemon's share of
-/// the file).
-pub(crate) async fn refresh_active_session_file_or_keep_rules(
-    store: &Arc<dyn VectorStore>,
-    project_root: &std::path::Path,
-    namespace: &str,
-    golden_rules: Option<&[GoldenRule]>,
-    claimed: Option<(&str, &MemoryPayload)>,
-    candidate: Option<&str>,
-) {
-    refresh_session_file_with_proof(
-        store,
-        project_root,
-        namespace,
-        golden_rules,
-        claimed,
-        candidate,
-        None,
-    )
-    .await;
+/// The longest a session-file write waits for an old plugin's refresh. One
+/// that takes longer goes on by itself; this write keeps the rule lines.
+const PLUGIN_REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the session file at `root` must keep its rule lines: a plugin
+/// installed there still reads them and could not be refreshed. Called before
+/// any session-file lock, since the refresh writes the plugin files, and only
+/// for a folder that [`session_root_denied`] lets this namespace write.
+async fn session_file_keeps_rules(root: &std::path::Path, namespace: &str) -> bool {
+    let (folder, ns) = (root.to_path_buf(), namespace.to_string());
+    let refresh =
+        tokio::task::spawn_blocking(move || harness_plugins::refresh_old_plugins(&folder, &ns));
+    let reason = match tokio::time::timeout(PLUGIN_REFRESH_WAIT, refresh).await {
+        Ok(Ok(Ok(current))) => return !current,
+        Ok(Ok(Err(reason))) => reason,
+        Ok(Err(err)) => err.to_string(),
+        Err(_) => "the refresh is still running".to_string(),
+    };
+    tracing::warn!(
+        path = %root.display(),
+        reason = %reason,
+        "an old NeuroStrata plugin here could not be refreshed; the session file keeps its Golden Rule lines"
+    );
+    true
 }
 
 /// A claim for another worktree writes its signed session entry only into
@@ -6179,15 +5852,6 @@ async fn write_session_proof(
         tracing::warn!(namespace = %namespace, path = %root.display(), "no session proof written: the folder does not belong to this namespace");
         return false;
     }
-    // Rules that cannot be read are left as the file has them: the proof
-    // is still written, and this folder's rules are not emptied.
-    let golden = match try_collect_golden_rules_public(store, namespace).await {
-        Ok(rules) => Some(rules),
-        Err(e) => {
-            tracing::warn!(namespace = %namespace, error = %e, "could not read the Golden Rules; the session proof keeps the folder's rules");
-            None
-        }
-    };
     let write = ProofWrite {
         session: session.to_string(),
     };
@@ -6197,7 +5861,6 @@ async fn write_session_proof(
                 store,
                 root,
                 namespace,
-                golden.as_deref(),
                 None,
                 None,
                 Some((task_id, &write)),
@@ -6282,21 +5945,10 @@ async fn refresh_session_file_with_proof(
     store: &Arc<dyn VectorStore>,
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: Option<&[GoldenRule]>,
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
     proof: Option<(&str, &ProofWrite)>,
 ) {
-    // Re-read the Golden Rule rows just before saving: a rule restricted,
-    // retired or no longer qualifying since it was collected must not be
-    // written into the shared file. A namespace whose read fails keeps the
-    // rules the file already holds for it, resolved under the file lock;
-    // `None` (the collection itself failed) keeps every rule the file holds,
-    // subject to the handoff note's room.
-    let golden_rules = match golden_rules {
-        Some(collected) => reread_public_golden_rules(store, namespace, collected).await,
-        None => RereadRules::unread(namespace),
-    };
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
@@ -6307,6 +5959,31 @@ async fn refresh_session_file_with_proof(
             return;
         }
     };
+    // The file is only ever this namespace's: a root that carries another
+    // project's marker or session state -- including a different git checkout
+    // than the registry root -- must not receive it, nor a plugin refresh.
+    // Checked again under the lock.
+    let refused = || match session_root_denied(
+        project_root,
+        namespace,
+        registry_root.as_deref(),
+        &session_home_dirs(),
+    ) {
+        Some(reason) => {
+            tracing::warn!(
+                operation = "refresh_active_session",
+                path = %project_root.display(),
+                reason = %reason,
+                "refusing to refresh the session file in a root that does not belong to this namespace"
+            );
+            true
+        }
+        None => false,
+    };
+    if refused() {
+        return;
+    }
+    let keep_rules = session_file_keeps_rules(project_root, namespace).await;
     // The per-session entries are checked before the lock for the same
     // reason: one row read per entry, none under it (#517). An entry whose
     // task is re-claimed between the scan and the write is re-added by the
@@ -6344,21 +6021,7 @@ async fn refresh_session_file_with_proof(
     #[cfg(test)]
     run_stale_read_hook("after-scan");
     let _session_guard = SESSION_FILE_LOCK.lock().await;
-    // The file is only ever this namespace's: a root that carries another
-    // project's marker or session state -- including a different git checkout
-    // than the registry root -- must not receive it.
-    if let Some(reason) = session_root_denied(
-        project_root,
-        namespace,
-        registry_root.as_deref(),
-        &session_home_dirs(),
-    ) {
-        tracing::warn!(
-            operation = "refresh_active_session",
-            path = %project_root.display(),
-            reason = %reason,
-            "refusing to refresh the session file in a root that does not belong to this namespace"
-        );
+    if refused() {
         return;
     }
     // An entry another write added between the scan and this lock (a claim
@@ -6414,6 +6077,7 @@ async fn refresh_session_file_with_proof(
             store,
             namespace,
             claimed_id,
+            keep_rules,
             |task| file_names_current_claim(claimed_session, task),
             RefreshWrite::Leave,
         )
@@ -6429,7 +6093,7 @@ async fn refresh_session_file_with_proof(
             persist_active_session_file_async(
                 project_root,
                 namespace,
-                golden_rules,
+                keep_rules,
                 Some((claimed_id.to_string(), payload)),
                 scan.clone(),
                 stale_observed_at,
@@ -6518,6 +6182,7 @@ async fn refresh_session_file_with_proof(
                     store,
                     namespace,
                     &task.id,
+                    keep_rules,
                     still_owned,
                     RefreshWrite::Clear,
                 )
@@ -6544,7 +6209,7 @@ async fn refresh_session_file_with_proof(
     persist_active_session_file_async(
         project_root,
         namespace,
-        golden_rules,
+        keep_rules,
         fresh,
         scan,
         stale_observed_at,
@@ -6598,38 +6263,17 @@ async fn refresh_handoff_after_note(
     if roots.is_empty() {
         return;
     }
-    // The file's rules are replaced with these, so a failed read must not
-    // pass for an empty list: the file then keeps its own rules, and the
-    // note is still written.
-    let golden = match try_collect_golden_rules_public(store, namespace).await {
-        Ok(golden) => Some(golden),
-        Err(err) => {
-            tracing::warn!(
-                operation = "refresh_handoff_after_note",
-                task_id = %task.id,
-                error = %err,
-                "could not read the Golden Rules; the session file keeps its rules"
-            );
-            None
-        }
-    };
     for root in roots {
         // Not passed as `claimed`: the refresh re-reads under the lock which
         // task the file names, so a claim that landed meanwhile keeps its place.
-        refresh_active_session_file_or_keep_rules(
-            store,
-            root,
-            namespace,
-            golden.as_deref(),
-            None,
-            None,
-        )
-        .await;
+        refresh_active_session_file(store, root, namespace, None, None).await;
     }
 }
 
 /// Refresh `.NeuroStrata/active_session.json` after a durable memory mutation
-/// (add/supersede/archive). Resolves candidate roots like task_update:
+/// (add/supersede/archive). It carries no rules, but each refresh signs the
+/// live sessions' attestations again, and an expired one makes the session's
+/// end and compaction reports be refused. Resolves candidate roots like task_update:
 /// explicit root arg plus the namespace registry root, deduped, then applies
 /// the same denied/authorized guards before writing.
 pub(crate) async fn refresh_session_file_after_memory_mutation(
@@ -6694,31 +6338,8 @@ pub(crate) async fn refresh_session_file_after_memory_mutation(
         return;
     }
 
-    // Rules that cannot be collected are kept as the file has them, as on
-    // every other refresh path; the rest of the file is still written.
-    let golden = match try_collect_golden_rules_public(store, namespace).await {
-        Ok(g) => Some(g),
-        Err(err) => {
-            tracing::warn!(
-                operation = "refresh_session_file_after_memory_mutation",
-                namespace = %namespace,
-                error = %err,
-                "could not read Golden Rules; the session file keeps its rules after memory mutation"
-            );
-            None
-        }
-    };
-
     for root in targets {
-        refresh_active_session_file_or_keep_rules(
-            store,
-            &root,
-            namespace,
-            golden.as_deref(),
-            None,
-            None,
-        )
-        .await;
+        refresh_active_session_file(store, &root, namespace, None, None).await;
     }
 }
 
@@ -7071,6 +6692,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         drop_plans: Vec<(String, Vec<String>, bool, Option<String>)>,
         observed_at: i64,
         attest_root: String,
+        keep_rules: bool,
     }
     let mut plans: Vec<CleanupPlan> = Vec::new();
 
@@ -7218,6 +6840,14 @@ pub(crate) async fn clear_finished_task_from_session_file(
             drop_plans,
             observed_at,
             attest_root: session_attestation_canonical_root(root),
+            keep_rules: session_root_denied(
+                root,
+                namespace,
+                registry_root.as_deref(),
+                &session_home_dirs(),
+            )
+            .is_some()
+                || session_file_keeps_rules(root, namespace).await,
         });
     }
     // Phase 2, under the lock: only file re-reads and writes. The guards
@@ -7231,6 +6861,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         drop_plans,
         observed_at,
         attest_root,
+        keep_rules,
     } in plans
     {
         // Tests swap the state between the two phases here; production builds
@@ -7352,8 +6983,11 @@ pub(crate) async fn clear_finished_task_from_session_file(
             if !changed {
                 return Ok(());
             }
+            if !keep_rules {
+                drop_session_rules(&mut active);
+            }
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
-            if let Ok(serialized) = rule_reread::serialize_session_file(&mut active) {
+            if let Ok(serialized) = serde_json::to_string_pretty(&active) {
                 if let Err(err) = harness_plugins::write_atomically(&write_path, &serialized) {
                     tracing::warn!(
                         operation = "clear_finished_task",
@@ -11060,36 +10694,14 @@ pub async fn task_claim_with_delivery(
                 )
                 .is_none()
                 {
-                    match try_collect_golden_rules_public(&store, &namespace).await {
-                        Ok(golden) => {
-                            refresh_active_session_file(
-                                &store,
-                                &root,
-                                &namespace,
-                                &golden,
-                                Some((&id, &task.payload)),
-                                None,
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                operation = "task_claim",
-                                task_id = %id,
-                                error = %err,
-                                "could not read Golden Rules; the session file keeps its rules"
-                            );
-                            refresh_active_session_file_or_keep_rules(
-                                &store,
-                                &root,
-                                &namespace,
-                                None,
-                                Some((&id, &task.payload)),
-                                None,
-                            )
-                            .await;
-                        }
-                    }
+                    refresh_active_session_file(
+                        &store,
+                        &root,
+                        &namespace,
+                        Some((&id, &task.payload)),
+                        None,
+                    )
+                    .await;
                 }
             }
             let mut body = json!({
@@ -11224,36 +10836,14 @@ pub async fn task_claim_with_delivery(
                 "refusing to write the session file into a root that does not belong to this namespace"
             );
         } else {
-            match try_collect_golden_rules_public(&store, &namespace).await {
-                Ok(golden) => {
-                    refresh_active_session_file(
-                        &store,
-                        &root,
-                        &namespace,
-                        &golden,
-                        Some((&id, &task.payload)),
-                        None,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        operation = "task_claim",
-                        task_id = %id,
-                        error = %err,
-                        "could not read Golden Rules; the session file keeps its rules"
-                    );
-                    refresh_active_session_file_or_keep_rules(
-                        &store,
-                        &root,
-                        &namespace,
-                        None,
-                        Some((&id, &task.payload)),
-                        None,
-                    )
-                    .await;
-                }
-            }
+            refresh_active_session_file(
+                &store,
+                &root,
+                &namespace,
+                Some((&id, &task.payload)),
+                None,
+            )
+            .await;
         }
     }
     // After the new claim is written: a file there that names this task under
@@ -12174,36 +11764,14 @@ pub async fn handle_task_update(
                     "refusing to write the session file without positive proof that the root belongs to this namespace"
                 );
             } else {
-                match try_collect_golden_rules_public(&store, &namespace).await {
-                    Ok(golden) => {
-                        refresh_active_session_file(
-                            &store,
-                            &root,
-                            &namespace,
-                            &golden,
-                            Some((&id, &task.payload)),
-                            Some(&id),
-                        )
-                        .await;
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            operation = "task_update",
-                            task_id = %id,
-                            error = %err,
-                            "could not read Golden Rules; the session file keeps its rules"
-                        );
-                        refresh_active_session_file_or_keep_rules(
-                            &store,
-                            &root,
-                            &namespace,
-                            None,
-                            Some((&id, &task.payload)),
-                            Some(&id),
-                        )
-                        .await;
-                    }
-                }
+                refresh_active_session_file(
+                    &store,
+                    &root,
+                    &namespace,
+                    Some((&id, &task.payload)),
+                    Some(&id),
+                )
+                .await;
             }
         }
     } else if note.is_some() && task.status() == Status::InProgress {
@@ -19797,8 +19365,8 @@ mod tests {
     /// The pre-push hook's `--pushed` leg, run through Git's bash against a
     /// stub `neurostrata-mcp` that logs every call.
     mod pre_push_hook_pushed;
-    /// The Golden Rule re-read before the session file is saved.
-    mod rule_reread_tests;
+    /// Golden Rules in the session file: none, unless an old plugin reads them.
+    mod session_rules_tests;
 
     /// A store whose `namespace` already holds one rule, so the namespace
     /// exists for task_create's existence check.
@@ -32276,11 +31844,11 @@ mod tests {
         // A snapshot in the old worktree that listed the task before the
         // takeover does not write it back: under the lock, its claim is now in
         // the other worktree.
-        refresh_active_session_file(&store, old.path(), "MyProj", &[], None, Some(&id)).await;
+        refresh_active_session_file(&store, old.path(), "MyProj", None, Some(&id)).await;
         let old_file = session(&old);
         assert!(old_file.get("task_id").is_none(), "{}", old_file);
         // In its own worktree the same candidate is still written.
-        refresh_active_session_file(&store, new.path(), "MyProj", &[], None, Some(&id)).await;
+        refresh_active_session_file(&store, new.path(), "MyProj", None, Some(&id)).await;
         assert_eq!(session(&new)["task_id"], json!(id), "{}", session(&new));
         // The per-session map moves with the claim: the new holder has the
         // entry, the old worktree has none.
@@ -32494,8 +32062,8 @@ mod tests {
         );
         assert_eq!(file["task_id"], json!(id), "{file}");
         assert!(
-            file["golden_rules"].is_array(),
-            "the rest of the file stays: {file}"
+            file["namespace"] == json!("MyProj") && file.get("golden_rules").is_none(),
+            "the rest of the file stays, without rules: {file}"
         );
 
         note_on(&store, &id, "s9", "Parser spec moved to docs").await;
@@ -32506,58 +32074,6 @@ mod tests {
             "{file}"
         );
         assert_eq!(file["session_id"], json!("s1"), "{file}");
-    }
-
-    /// A failed rule read while a note is saved must not look like a project
-    /// without rules: the next session start would show none.
-    #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
-    #[allow(clippy::await_holding_lock)]
-    async fn session_handoff_refresh_keeps_the_rules_when_they_cannot_be_read() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
-        let store = store_with_namespace("MyProj").await;
-        let rule = "Run the parser tests before a push.";
-        let payload = MemoryPayload {
-            content: rule.to_string(),
-            user_id: "kenton".to_string(),
-            memory_type: "rule".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({ "pinned": true }),
-        };
-        let vector = StubEmbedder.embed(rule).await.unwrap();
-        let rule_id = uuid::Uuid::new_v4().to_string();
-        store
-            .upsert("MyProj", &rule_id, vector, payload)
-            .await
-            .expect("seed the pinned rule");
-        let root = git_checkout();
-        let id = create_task(&store, "MyProj", "the work", 2).await;
-        claim_from(&store, &id, "s1", root.path()).await;
-        let before = stored_session(root.path());
-        assert!(
-            before["golden_rules"].to_string().contains(rule),
-            "{before}"
-        );
-
-        let mut faulty = FaultStore::new(store.clone());
-        faulty.fail_list = true;
-        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
-        note_on(&faulty, &id, "s1", "Next: write the parser").await;
-        let file = stored_session(root.path());
-        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
-
-        // The note is on the task, so the next refresh shows it.
-        claim_from(&store, &id, "s1", root.path()).await;
-        let file = stored_session(root.path());
-        assert_eq!(
-            file["handoff_note"],
-            json!("Next: write the parser"),
-            "{file}"
-        );
-        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
     }
 
     /// A subagent's Golden Rules prompt says a failed read rather than "no
@@ -32694,67 +32210,6 @@ mod tests {
         assert!(prompt.contains(failure), "{prompt}");
     }
 
-    /// A Golden Rule restricted after collection must not be written into the
-    /// shared session file: refresh re-reads the rule rows just before save
-    /// (#932).
-    #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
-    #[allow(clippy::await_holding_lock)]
-    async fn session_file_refresh_drops_a_rule_restricted_after_collection() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
-        let store = store_with_namespace("MyProj").await;
-        let root = git_checkout();
-        for (id, content) in [
-            ("public-refresh", "ALWAYS: public refresh rule"),
-            ("secret-refresh", "ALWAYS: secret refresh rule"),
-        ] {
-            store
-                .upsert(
-                    "MyProj",
-                    id,
-                    StubEmbedder.embed(content).await.unwrap(),
-                    MemoryPayload {
-                        content: content.to_string(),
-                        user_id: "kenton".to_string(),
-                        memory_type: "rule".to_string(),
-                        agent_name: None,
-                        location: String::new(),
-                        location_lines: String::new(),
-                        metadata: json!({ "pinned": true }),
-                    },
-                )
-                .await
-                .unwrap();
-        }
-        let golden = try_collect_golden_rules_public(&store, "MyProj")
-            .await
-            .unwrap();
-        assert!(
-            golden.iter().any(|g| g.rule.id == "public-refresh")
-                && golden.iter().any(|g| g.rule.id == "secret-refresh"),
-            "both rules must be collected before restriction: {golden:?}"
-        );
-
-        let (vector, mut row) = store
-            .get("MyProj", "secret-refresh")
-            .await
-            .unwrap()
-            .unwrap();
-        row.metadata["visible_to"] = json!(["alice"]);
-        store
-            .upsert("MyProj", "secret-refresh", vector, row)
-            .await
-            .unwrap();
-
-        refresh_active_session_file(&store, root.path(), "MyProj", &golden, None, None).await;
-        let file = stored_session(root.path());
-        let rules = file["golden_rules"].to_string();
-        assert!(rules.contains("public-refresh"), "{file}");
-        assert!(!rules.contains("secret-refresh"), "{file}");
-        assert!(!rules.contains("secret refresh rule"), "{file}");
-    }
-
     #[tokio::test]
     // The process-global test lock must stay held across the whole async test;
     // dropping it at an await would let parallel tests race the environment.
@@ -32788,10 +32243,8 @@ mod tests {
         )
         .await;
         let file = stored_session(root.path());
-        assert!(
-            file["golden_rules"].to_string().contains("ALWAYS: golden"),
-            "{file}"
-        );
+        assert_eq!(file["namespace"], json!("MyProj"), "{file}");
+        assert!(file.get("golden_rules").is_none(), "{file}");
 
         // A foreign root (marker for another namespace) must not be written.
         let foreign = git_checkout();
@@ -32816,7 +32269,7 @@ mod tests {
         );
     }
 
-    /// A failing row read while refreshing the session file drops every
+    /// A failing row read while refreshing an old plugin's session file drops every
     /// unverifiable memory line, so a restricted pinned row saved as a hit
     /// line never reaches `.NeuroStrata/active_session.json`; a working read
     /// keeps the public golden rule and drops the restricted hit (#960).
@@ -32828,6 +32281,8 @@ mod tests {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let base = store_with_namespace("MyProj").await;
         let root = git_checkout();
+        // Only a file kept for an old plugin carries the block.
+        harness_plugins::put_unrefreshable_plugin(root.path());
         for (id, content, metadata) in [
             (
                 "public-hit-rule",
@@ -32876,7 +32331,7 @@ mod tests {
         let mut faulty = FaultStore::new(base.clone());
         faulty.fail_get_id = Some("restricted-hit-rule".to_string());
         let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
-        refresh_active_session_file(&faulty, root.path(), "MyProj", &[], None, Some(&id)).await;
+        refresh_active_session_file(&faulty, root.path(), "MyProj", None, Some(&id)).await;
         let file = stored_session(root.path());
         let prompt = file["subagent_prompt_injection"].as_str().unwrap_or("");
         assert!(!prompt.contains("restricted-hit-rule"), "{file}");
@@ -32885,7 +32340,7 @@ mod tests {
 
         // A working read refreshes the block: the public rule stays and the
         // restricted hit is filtered out.
-        refresh_active_session_file(&base, root.path(), "MyProj", &[], None, Some(&id)).await;
+        refresh_active_session_file(&base, root.path(), "MyProj", None, Some(&id)).await;
         let file = stored_session(root.path());
         let prompt = file["subagent_prompt_injection"].as_str().unwrap_or("");
         assert!(prompt.contains("public-hit-rule"), "{file}");
@@ -33022,7 +32477,7 @@ mod tests {
             json!({ "task_id": "MyProj-none", "status": "in_progress", "updated_at": 1 });
         std::fs::write(&path, file.to_string()).unwrap();
 
-        refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
+        refresh_active_session_file(&store, root.path(), "MyProj", None, None).await;
         let file = stored_session(root.path());
         assert_eq!(
             sessions_shape(&file),
@@ -33080,7 +32535,7 @@ mod tests {
                 });
                 seen.lock().unwrap().push((site, free));
             }));
-        refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
+        refresh_active_session_file(&store, root.path(), "MyProj", None, None).await;
         drop(_clear);
 
         let reads = lock_free.lock().unwrap().clone();
@@ -33632,7 +33087,7 @@ mod tests {
                     &session_home_dirs(),
                 );
             }));
-        refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
+        refresh_active_session_file(&store, root.path(), "MyProj", None, None).await;
 
         let file = stored_session(root.path());
         assert_eq!(
@@ -33736,9 +33191,9 @@ mod tests {
             "s1": { "task_id": t1, "status": "in_progress", "task_ids": [t1] },
             "s2": { "task_id": t2, "status": "in_progress", "task_ids": [t2] }
         });
-        refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
+        refresh_active_session_file(&store, root.path(), "MyProj", None, None).await;
         assert_eq!(sessions_shape(&stored_session(root.path())), both);
-        refresh_active_session_file(&store, root.path(), "MyProj", &[], None, Some(&t1)).await;
+        refresh_active_session_file(&store, root.path(), "MyProj", None, Some(&t1)).await;
         assert_eq!(sessions_shape(&stored_session(root.path())), both);
 
         // A third session claims and finishes its task elsewhere in the
@@ -34109,14 +33564,14 @@ mod tests {
         // Observe the refresh write, not the claim's.
         std::fs::remove_file(test_session_path(&worktree)).unwrap();
 
-        refresh_active_session_file(&store, other.path(), "MyProj", &[], None, Some(&id)).await;
+        refresh_active_session_file(&store, other.path(), "MyProj", None, Some(&id)).await;
         assert!(
             !other.path().join(".NeuroStrata").exists(),
             "a different checkout than the registry root must stay untouched"
         );
         assert!(!test_session_path(other.path()).exists());
 
-        refresh_active_session_file(&store, &worktree, "MyProj", &[], None, Some(&id)).await;
+        refresh_active_session_file(&store, &worktree, "MyProj", None, Some(&id)).await;
         let file = stored_session(&worktree);
         assert_eq!(
             file["task_id"],
@@ -34207,6 +33662,8 @@ mod tests {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let base = store_with_namespace("MyProj").await;
         let root = git_checkout();
+        // Only a file kept for an old plugin gets the filtered block.
+        harness_plugins::put_unrefreshable_plugin(root.path());
         let id = create_task(&base, "MyProj", "race the claim", 2).await;
         handle_task_claim(
             json!({
@@ -34231,15 +33688,8 @@ mod tests {
             let root = root.path().to_path_buf();
             let id = id.clone();
             tokio::spawn(async move {
-                refresh_active_session_file(
-                    &store,
-                    &root,
-                    "MyProj",
-                    &[],
-                    Some((&id, &payload)),
-                    None,
-                )
-                .await;
+                refresh_active_session_file(&store, &root, "MyProj", Some((&id, &payload)), None)
+                    .await;
             })
         };
         let permit = tokio::time::timeout(std::time::Duration::from_secs(10), entered.acquire())
@@ -34290,6 +33740,8 @@ mod tests {
 
         for finish in ["done", "archived"] {
             let root = git_checkout();
+            // Only a file kept for an old plugin gets the filtered block.
+            harness_plugins::put_unrefreshable_plugin(root.path());
             let id = create_task(&base, "MyProj", "race the snapshot", 2).await;
             handle_task_claim(
                 json!({
@@ -34313,8 +33765,7 @@ mod tests {
                 let root = root.path().to_path_buf();
                 let id = id.clone();
                 tokio::spawn(async move {
-                    refresh_active_session_file(&store, &root, "MyProj", &[], None, Some(&id))
-                        .await;
+                    refresh_active_session_file(&store, &root, "MyProj", None, Some(&id)).await;
                 })
             };
             let permit =
@@ -34357,6 +33808,8 @@ mod tests {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let base = store_with_namespace("MyProj").await;
         let root = git_checkout();
+        // Only a file kept for an old plugin gets the filtered block.
+        harness_plugins::put_unrefreshable_plugin(root.path());
         let id = create_task(&base, "MyProj", "churn the injection", 2).await;
         handle_task_claim(
             json!({
@@ -34381,7 +33834,7 @@ mod tests {
             let root = root.path().to_path_buf();
             let id = id.clone();
             tokio::spawn(async move {
-                refresh_active_session_file(&store, &root, "MyProj", &[], None, Some(&id)).await;
+                refresh_active_session_file(&store, &root, "MyProj", None, Some(&id)).await;
             })
         };
         for goal in ["churn B", "churn C"] {
@@ -36539,7 +35992,7 @@ mod tests {
         super::persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            &super::RereadRules::default(),
+            false,
             None,
             &super::SessionClaimScan {
                 stale: Vec::new(),
@@ -36608,46 +36061,6 @@ mod tests {
             scan.stale,
             vec![("ses-empty".to_string(), String::new())],
             "an entry with no task id is stale"
-        );
-    }
-
-    /// A proof write whose Golden Rules read fails keeps the folder's rules
-    /// as they are and still writes the proof.
-    #[tokio::test]
-    async fn a_proof_write_keeps_the_folder_rules_when_they_cannot_be_read() {
-        ensure_test_credential_tokens();
-        let inner = store_with_namespace("MyProj").await;
-        let caller = git_checkout();
-        let work = git_checkout();
-        let id = create_task(&inner, "MyProj", "work elsewhere", 2).await;
-        let reply = handle_task_claim(
-            json!({
-                "namespace": "MyProj", "id": id, "session_id": "ses-a",
-                "cwd": work.path().to_string_lossy()
-            }),
-            inner.clone(),
-        )
-        .await;
-        assert!(!reply.starts_with("ERROR"), "{reply}");
-        let path = test_session_path(caller.path());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            json!({ "namespace": "MyProj", "golden_rules": ["keep me"] }).to_string(),
-        )
-        .unwrap();
-        let faulty: Arc<dyn VectorStore> = Arc::new(FaultStore {
-            fail_list_namespace: Some("global".to_string()),
-            ..FaultStore::new(inner)
-        });
-        assert!(
-            write_session_proof(&faulty, caller.path(), "MyProj", &[id.as_str()], "ses-a").await
-        );
-        let file = stored_session(caller.path());
-        assert_eq!(file["golden_rules"], json!(["keep me"]), "{file}");
-        assert!(
-            file["sessions"]["ses-a"]["attestation"].is_string(),
-            "{file}"
         );
     }
 
@@ -36733,7 +36146,7 @@ mod tests {
         persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            &RereadRules::default(),
+            false,
             Some(("t-sub", &taken)),
             &SessionClaimScan {
                 stale: Vec::new(),
@@ -37341,7 +36754,7 @@ mod tests {
         let file: Value =
             serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
         assert_eq!(file["session_id"], json!("ses_new"));
-        assert_eq!(file["subagent_prompt_injection"], json!("fresh injection"));
+        assert!(file.get("subagent_prompt_injection").is_none(), "{file}");
         assert!(file.get("active_task_id").is_none(), "{file}");
     }
 
@@ -45359,7 +44772,6 @@ mod tests {
                 metadata: json!({"access_count": 0}),
             };
             let eligible = golden_rules_among(
-                "global",
                 vec![SearchResult {
                     id: id.to_string(),
                     score: 0.1,

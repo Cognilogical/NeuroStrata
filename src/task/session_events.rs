@@ -771,22 +771,11 @@ async fn replace_session(
     // the new session's own compaction and end from here must pass too. Any
     // moved claim still `new`'s under the file lock will do: one may finish
     // between the handover and this write. It comes first: the proof reads
-    // its own rules and registry root, so a failed read below cannot skip it.
+    // its own registry root, so a failed read below cannot skip it.
     if !moved_elsewhere.is_empty() {
         let ids: Vec<&str> = moved_elsewhere.iter().map(String::as_str).collect();
         super::write_session_proof(store, root, namespace, &ids, new).await;
     }
-    let golden = match super::try_collect_golden_rules_public(store, namespace).await {
-        Ok(g) => Some(g),
-        Err(err) => {
-            tracing::warn!(
-                operation = "handover_sweep",
-                error = %err,
-                "could not read Golden Rules; the session files keep their rules"
-            );
-            None
-        }
-    };
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
     // whose session file is the start folder's. A folder with no session
@@ -822,15 +811,7 @@ async fn replace_session(
             );
             continue;
         }
-        super::refresh_active_session_file_or_keep_rules(
-            store,
-            &other,
-            namespace,
-            golden.as_deref(),
-            None,
-            None,
-        )
-        .await;
+        super::refresh_active_session_file(store, &other, namespace, None, None).await;
     }
     if moved.is_empty() {
         return;
@@ -848,11 +829,10 @@ async fn replace_session(
     let (first, last): (Vec<_>, Vec<_>) =
         moved.iter().partition(|r| Some(&r.id) != primary.as_ref());
     for row in first.into_iter().chain(last) {
-        super::refresh_active_session_file_or_keep_rules(
+        super::refresh_active_session_file(
             store,
             root,
             namespace,
-            golden.as_deref(),
             Some((&row.id, &row.payload)),
             None,
         )

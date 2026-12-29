@@ -98,7 +98,7 @@ async fn an_end_ends_a_claim_for_another_worktree_for_the_clear_handover() {
     send(&f, "local-user", start, now + 1).await;
     assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert!(file["sessions"].get("ses-a").is_none(), "{file}");
     // The handover signs the new session in the folder too, so its own
@@ -154,8 +154,7 @@ async fn a_refresh_never_signs_a_planted_taskless_entry() {
         let mut file = session_file(f.repo.path());
         file["sessions"]["ses-a"] = planted.clone();
         std::fs::write(&path, file.to_string()).unwrap();
-        super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None)
-            .await;
+        super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
         let file = session_file(f.repo.path());
         assert!(
             file.get("sessions").and_then(|m| m.get("ses-a")).is_none(),
@@ -190,7 +189,7 @@ async fn a_refresh_renews_an_expired_proof_while_the_claim_is_held() {
     file["sessions"]["ses-a"] = json!({ "attestation": old, "updated_at": 1, "proof": true });
     std::fs::write(&path, file.to_string()).unwrap();
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     let renewed = file["sessions"]["ses-a"]["attestation"].clone();
     assert!(renewed.is_string() && renewed != json!(old), "{file}");
@@ -211,7 +210,7 @@ async fn a_resumed_session_keeps_its_proof_until_it_revives() {
     let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
     assert_eq!(ended["skipped"], Value::Null, "{ended}");
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert!(
         file["sessions"]["ses-a"]["attestation"].is_string(),
@@ -275,7 +274,7 @@ async fn a_proof_written_during_a_refresh_keeps_its_signature() {
     }));
     let _clear = ClearHook;
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     drop(_clear);
     assert!(fired.load(Ordering::SeqCst), "the write landed mid-refresh");
     let file = session_file(f.repo.path());
@@ -387,7 +386,7 @@ async fn a_proof_signed_during_a_snapshot_survives_it() {
     }));
     let _clear = ClearHook;
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     drop(_clear);
     assert!(
         fired.load(Ordering::SeqCst),
@@ -466,7 +465,7 @@ async fn a_proof_signed_again_during_a_snapshot_survives_it() {
     signed["sessions"]["ses-a"]["attestation"] = json!(fresh);
     let hook = write_after_scan(path.clone(), signed.to_string());
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     assert!(hook.fired(), "the proof was signed again mid-snapshot");
     drop(hook);
     let file = session_file(f.repo.path());
@@ -488,7 +487,7 @@ async fn an_unsigned_replacement_of_a_scanned_proof_is_dropped() {
     planted["sessions"]["ses-a"] = json!({});
     let hook = write_after_scan(path.clone(), planted.to_string());
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     assert!(hook.fired(), "the entry was replaced mid-snapshot");
     drop(hook);
     let file = session_file(f.repo.path());
@@ -530,7 +529,7 @@ async fn an_entry_planted_during_a_refresh_is_dropped() {
     }));
     let _clear = ClearHook;
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     drop(_clear);
     assert!(fired.load(Ordering::SeqCst), "the entry landed mid-refresh");
     let file = session_file(f.repo.path());
@@ -831,7 +830,7 @@ async fn an_unreadable_verify_key_keeps_the_proof() {
     assert!(before.is_string());
     let root = std::path::PathBuf::from(f.root());
     super::super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(true));
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     super::super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(false));
     let file = session_file(f.repo.path());
     assert_eq!(file["sessions"]["ses-a"]["attestation"], before, "{file}");
@@ -857,7 +856,7 @@ async fn a_proof_stamped_ahead_of_the_clock_is_kept() {
     file["sessions"]["ses-a"] = json!({ "attestation": att, "updated_at": 1, "proof": true });
     std::fs::write(&path, file.to_string()).unwrap();
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert_eq!(
         file["sessions"]["ses-a"]["attestation"],
@@ -869,7 +868,7 @@ async fn a_proof_stamped_ahead_of_the_clock_is_kept() {
     let forged = format!("{ahead}.{}", "0".repeat(64));
     file["sessions"]["ses-a"] = json!({ "attestation": forged, "updated_at": 1, "proof": true });
     std::fs::write(&path, file.to_string()).unwrap();
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert!(
         file.get("sessions").and_then(|m| m.get("ses-a")).is_none(),
@@ -984,7 +983,7 @@ async fn a_refresh_keeps_the_proof_when_its_local_task_is_gone() {
         .await
         .unwrap();
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     let entry = &file["sessions"]["ses-a"];
     assert!(entry.get("task_id").is_none(), "{file}");
@@ -1131,7 +1130,7 @@ async fn the_folder_a_claim_came_from_shows_none_of_its_task() {
     assert_eq!(session_file(Path::new(&wt))["task_id"], json!(id));
     // A refresh of the folder (a snapshot there) keeps it as it is.
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert!(shows_none(&file), "{file}");
     assert!(
@@ -1146,7 +1145,7 @@ async fn the_folder_a_claim_came_from_shows_none_of_its_task() {
     )
     .await;
     assert!(!released.starts_with("ERROR"), "{released}");
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert!(file["sessions"].get("ses-a").is_none(), "{file}");
 }
@@ -1230,7 +1229,7 @@ async fn releasing_a_task_drops_its_worktree_entry_while_another_claim_is_held()
     .await;
     assert!(!released.starts_with("ERROR"), "{released}");
     let w1_root = std::path::PathBuf::from(&w1);
-    super::super::super::refresh_active_session_file(&f.store, &w1_root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &w1_root, NS, None, None).await;
     let file = session_file(Path::new(&w1));
     assert!(file["sessions"].get("ses-a").is_none(), "{file}");
     let here = session_file(f.repo.path());
