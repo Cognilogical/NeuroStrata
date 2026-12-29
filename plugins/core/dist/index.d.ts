@@ -1105,7 +1105,9 @@ export declare function hookRoom(harness: string, event: string): number;
  * no owed rule fits the free room; the first of several rules alone. The last
  * two may take `hardRoom`, for which the caller drops other text. A rule over
  * that goes whole with `noHardLimit`; otherwise it stays owed, and every hook
- * names it and the rules it keeps from being sent. What is shown is settled
+ * with room for one id names it and counts the rules it keeps from being sent.
+ * Without that room a session `start` says they come later, and any other hook
+ * says nothing. What is shown is settled
  * once the reply is written; everything else, and all of it with
  * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
  * when no ask took it: no room, no time left or an exception.
@@ -1120,6 +1122,7 @@ export declare function rulesForHook(opts: {
     contextEmptied?: boolean;
     deadlineMs?: number;
     undelivered?: boolean;
+    start?: boolean;
 }): Promise<string>;
 /**
  * Puts the owed Golden Rules above the text of a finished hook reply, so that

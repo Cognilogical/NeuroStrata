@@ -1567,6 +1567,29 @@ describe('Golden Rules asked from the daemon', () => {
         assert.deepEqual(daemon.calls, [])
       }))
 
+    it('a session start without room to name a rule over the limit says when the rules come', () =>
+      withHook(
+        [rule('long-rule-id', 12000)],
+        async ({ core, daemon, written }) => {
+          const run = async (name) => {
+            const reply = { additionalContext: 'h'.repeat(9820) }
+            const event = { session_id: 's1', source: 'resume' }
+            await core.addHookRules('claude', name, event, reply)
+            await written()
+            assert.ok(Buffer.byteLength(reply.additionalContext) <= 10000)
+            return reply.additionalContext.slice(0, -9820)
+          }
+          assert.equal(
+            await run('SessionStart'),
+            'Golden Rules will be sent on the next hook.\n'
+          )
+          assert.equal(await run('PostToolUse'), '')
+          assert.ok(daemon.recorded.length > 0)
+          assert.deepEqual(daemon.settled, [])
+          assertAllAnswered(daemon)
+        }
+      ))
+
     it('a start without room sends the wildcard after the reply, a resume does not', () =>
       withHook([RULE], async ({ core, daemon, written }) => {
         const start = async (source, sessionId = 's1') => {

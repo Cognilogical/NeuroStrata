@@ -7872,7 +7872,9 @@ const HOOK_AFTER_REPLY_WAIT_MS = 500;
  * no owed rule fits the free room; the first of several rules alone. The last
  * two may take `hardRoom`, for which the caller drops other text. A rule over
  * that goes whole with `noHardLimit`; otherwise it stays owed, and every hook
- * names it and the rules it keeps from being sent. What is shown is settled
+ * with room for one id names it and counts the rules it keeps from being sent.
+ * Without that room a session `start` says they come later, and any other hook
+ * says nothing. What is shown is settled
  * once the reply is written; everything else, and all of it with
  * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
  * when no ask took it: no room, no time left or an exception.
@@ -7942,7 +7944,9 @@ export async function rulesForHook(opts) {
                     if (Buffer.byteLength(text) <= hardRoom)
                         return text;
                 }
-                return '';
+                return opts.start && hardRoom >= HOOK_RULES_LATER_LINE.length
+                    ? HOOK_RULES_LATER_LINE
+                    : '';
             }
         }
         if (reply.status === 'failed')
@@ -8016,7 +8020,8 @@ export async function addHookRules(harness, name, event, reply, startedAt = perf
         noHardLimit,
         contextEmptied: start && asString(event.source) !== 'resume',
         deadlineMs: budget - (start ? performance.now() - startedAt : 0),
-        undelivered: target.permissionDecision === 'deny'
+        undelivered: target.permissionDecision === 'deny',
+        start
     });
     if (noRoom && start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
         target.additionalContext = HOOK_RULES_LATER_LINE + context;
