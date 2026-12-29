@@ -63,7 +63,12 @@ async fn writes_to_a_row_with_an_unreadable_replacement_are_refused() {
             store.clone(),
         )
         .await;
-        assert!(!note.contains("replaced"), "{marker:?}: {note}");
+        assert!(!note.starts_with("ERROR"), "{marker:?}: {note}");
+        let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let noted = after.metadata["task"]["history"]
+            .as_array()
+            .is_some_and(|h| h.iter().any(|e| e["note"] == json!("a note")));
+        assert!(noted, "{marker:?}: {}", after.metadata["task"]);
     }
 }
 
@@ -241,8 +246,9 @@ async fn replaced_after_the_early_read() {
 }
 
 /// A `TransitionTask` action cannot reach a replaced task: the action reads
-/// only an active row as its target, so the step is refused before the
-/// transition is staged, and the old row keeps its status.
+/// only an active row as its target, and a row with any `superseded_by` the
+/// store counts (a list or an object from a hand edit included) is not one,
+/// even with no expiry. The same action on a live task applies.
 #[tokio::test]
 async fn a_transition_action_does_not_reach_a_replaced_task() {
     use crate::rdf::action::{
@@ -282,34 +288,48 @@ async fn a_transition_action_does_not_reach_a_replaced_task() {
         )
         .await
         .unwrap();
-    let past = chrono::Utc::now().timestamp() - 60;
-    for (marker, expires) in [(json!("task-new"), false), (json!(["task-new"]), true)] {
-        let id = create_task(&store, "MyProj", "old", 2).await;
-        let (vector, mut row) = store.get("MyProj", &id).await.unwrap().unwrap();
-        row.metadata["superseded_by"] = marker.clone();
-        if expires {
-            row.metadata["valid_to"] = json!(past);
-        }
-        store.upsert("MyProj", &id, vector, row).await.unwrap();
-        let outcome = apply_action(
-            ladybug,
-            &ActionInvocation {
-                namespace: "MyProj".to_string(),
-                slug: "start-task".to_string(),
-                security: ActionSecurityContext {
-                    session_id: None,
-                    authenticated_principal: "alice".to_string(),
-                    requested_principal: None,
-                },
-                params: std::collections::BTreeMap::from([("task_id".to_string(), json!(id))]),
+    let start = |id: String| async move {
+        let invocation = ActionInvocation {
+            namespace: "MyProj".to_string(),
+            slug: "start-task".to_string(),
+            security: ActionSecurityContext {
+                session_id: None,
+                authenticated_principal: "alice".to_string(),
+                requested_principal: None,
             },
-            &*emb(),
-        )
-        .await;
-        assert!(
-            !matches!(outcome, Ok(ActionApplyOutcome::Applied { .. })),
-            "{marker}: {outcome:?}"
-        );
+            params: std::collections::BTreeMap::from([("task_id".to_string(), json!(id))]),
+        };
+        apply_action(ladybug, &invocation, &*emb()).await
+    };
+    // alice owns each task, so only the replacement can stop the action.
+    let owned_task = || async {
+        let id = create_task(&store, "MyProj", "work", 2).await;
+        let (vector, mut row) = store.get("MyProj", &id).await.unwrap().unwrap();
+        row.user_id = "alice".to_string();
+        (id, vector, row)
+    };
+
+    let (live, vector, row) = owned_task().await;
+    store.upsert("MyProj", &live, vector, row).await.unwrap();
+    let outcome = start(live.clone()).await;
+    assert!(
+        matches!(outcome, Ok(ActionApplyOutcome::Applied { .. })),
+        "{outcome:?}"
+    );
+
+    for marker in [
+        json!("task-new"),
+        json!(["task-new"]),
+        json!({ "id": "task-new" }),
+        json!(7),
+    ] {
+        let (id, vector, mut row) = owned_task().await;
+        row.metadata["superseded_by"] = marker.clone();
+        store.upsert("MyProj", &id, vector, row).await.unwrap();
+        let outcome = start(id.clone()).await;
+        let refused = matches!(&outcome, Ok(ActionApplyOutcome::Rejected { failures })
+            if failures.iter().any(|f| f.code == "target_not_found"));
+        assert!(refused, "{marker}: {outcome:?}");
         let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
         assert_eq!(after.metadata["task"]["status"], json!("open"), "{marker}");
     }
@@ -329,7 +349,7 @@ async fn a_graph_lookup_is_not_counted_on_a_replaced_task() {
     let before = row.metadata["task"]["graph_queries_count"].as_i64();
     row.metadata["superseded_by"] = json!(live);
     store
-        .upsert("MyProj", "aaa-replaced", vector, row)
+        .upsert("MyProj", "aaa-replaced", vector.clone(), row.clone())
         .await
         .unwrap();
     assert!(live.as_str() > "aaa-replaced", "{live}");
@@ -349,34 +369,71 @@ async fn a_graph_lookup_is_not_counted_on_a_replaced_task() {
         let count = row.metadata["task"]["graph_queries_count"].as_i64();
         assert_eq!(count, counted, "{id}");
     }
+
+    // An expiry alone is no replacement: an expired row that sorts first
+    // still takes the count, as before.
+    let mut expired = row;
+    expired
+        .metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("superseded_by");
+    expired.metadata["valid_to"] = json!(chrono::Utc::now().timestamp() - 60);
+    store
+        .upsert("MyProj", "aab-expired", vector, expired)
+        .await
+        .unwrap();
+    record_graph_query_with_root(
+        &store,
+        "MyProj",
+        "neurostrata_search_memory",
+        "a lookup",
+        Some(&root_path),
+    )
+    .await;
+    let (_, row) = store.get("MyProj", "aab-expired").await.unwrap().unwrap();
+    let count = row.metadata["task"]["graph_queries_count"].as_i64();
+    assert_eq!(count, after);
 }
 
 /// The daemon-start pass that opens parked follow-ups passes over a
-/// replaced one: it stays as it was, and the pass does not list it.
+/// replaced one: it stays as it was, and the pass does not list it. An
+/// expired one with no replacement is opened, as before.
 #[tokio::test]
 async fn a_replaced_staged_follow_up_is_not_activated() {
     let store = store_with_namespace("MyProj").await;
     let parent = create_task(&store, "MyProj", "parent", 2).await;
-    let mut task_meta = Map::new();
-    task_meta.insert("spawned_from".to_string(), json!(parent));
-    task_meta.insert("follow_up_staged".to_string(), json!(true));
-    task_meta.insert("status".to_string(), json!("done"));
-    let (child, _) = store_new_task(TaskWrite {
-        store: &store,
-        emb: &emb(),
-        namespace: "MyProj",
-        content: "parked child",
-        user_id: "unknown",
-        agent_name: None,
-        task_meta,
-        top_level: Map::new(),
-        surface: "test_follow_up",
-    })
-    .await
-    .expect("a parked child");
+    let parked = |content: &'static str| {
+        let mut task_meta = Map::new();
+        task_meta.insert("spawned_from".to_string(), json!(parent));
+        task_meta.insert("follow_up_staged".to_string(), json!(true));
+        task_meta.insert("status".to_string(), json!("done"));
+        let store = store.clone();
+        async move {
+            let (id, _) = store_new_task(TaskWrite {
+                store: &store,
+                emb: &emb(),
+                namespace: "MyProj",
+                content,
+                user_id: "unknown",
+                agent_name: None,
+                task_meta,
+                top_level: Map::new(),
+                surface: "test_follow_up",
+            })
+            .await
+            .expect("a parked child");
+            id
+        }
+    };
+    let child = parked("parked child").await;
     let (vector, mut row) = store.get("MyProj", &child).await.unwrap().unwrap();
     row.metadata["superseded_by"] = json!("task-new");
     store.upsert("MyProj", &child, vector, row).await.unwrap();
+    let expired = parked("expired child").await;
+    let (vector, mut row) = store.get("MyProj", &expired).await.unwrap().unwrap();
+    row.metadata["valid_to"] = json!(chrono::Utc::now().timestamp() - 60);
+    store.upsert("MyProj", &expired, vector, row).await.unwrap();
     let (pvector, mut prow) = store.get("MyProj", &parent).await.unwrap().unwrap();
     prow.metadata["task"]["status"] = json!("done");
     store
@@ -386,6 +443,7 @@ async fn a_replaced_staged_follow_up_is_not_activated() {
 
     let pass = activate_legacy_staged_follow_ups(&store).await;
     assert!(!pass.activated.contains(&child), "{:?}", pass.activated);
+    assert!(pass.activated.contains(&expired), "{:?}", pass.activated);
     let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
     assert!(follow_up_is_staged(&after));
     assert_eq!(after.metadata["task"]["status"], json!("done"));

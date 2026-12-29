@@ -1238,11 +1238,10 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
         };
         let statuses = task_statuses(&rows);
         let committed = committed_follow_ups(&rows);
-        let now = chrono::Utc::now().timestamp();
         for row in rows {
             if !follow_up_is_staged(&row.payload)
                 || row.payload.metadata.get("task").is_none()
-                || gate::is_retired(&row.payload.metadata, now)
+                || replacement::is_replaced(&row.payload.metadata)
             {
                 continue;
             }
@@ -1283,9 +1282,7 @@ async fn activate_staged_follow_up(
         .ok_or_else(|| format!("follow-up {} no longer exists", id))?;
     // A replaced follow-up is history: its replacement carries the work, so
     // the old row takes no write.
-    if !follow_up_is_staged(&payload)
-        || gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp())
-    {
+    if !follow_up_is_staged(&payload) || replacement::is_replaced(&payload.metadata) {
         return Ok(false);
     }
     if let Some(obj) = payload.metadata.as_object_mut() {
@@ -8912,7 +8909,7 @@ async fn record_graph_query_inner(
             .iter()
             .filter(|r| {
                 gate::is_task(r)
-                    && !gate::is_retired(&r.payload.metadata, now)
+                    && !replacement::is_replaced(&r.payload.metadata)
                     && gate::task_status(r) == Status::InProgress
             })
             .min_by(|a, b| a.id.cmp(&b.id))
@@ -8922,7 +8919,7 @@ async fn record_graph_query_inner(
             if let Ok(Some((vec, mut payload))) = store.get(&ns, &r.id).await {
                 // Re-check under the lock: the task may have left in_progress,
                 // or been replaced. A replaced row is history and takes no count.
-                let replaced = gate::is_retired(&payload.metadata, now);
+                let replaced = replacement::is_replaced(&payload.metadata);
                 let obj = task_obj_mut(&mut payload);
                 if !replaced
                     && obj.get("status").and_then(Value::as_str)

@@ -13,6 +13,13 @@ pub(crate) fn replaced_by(payload: &MemoryPayload, now: i64) -> Option<&str> {
         .filter(|_| gate::is_retired(&payload.metadata, now))
 }
 
+/// Whether a supersede replaced this row: its `superseded_by` is set, as
+/// the store reads it (any value but null or a blank string). An expiry
+/// alone is not a replacement.
+pub(crate) fn is_replaced(metadata: &Value) -> bool {
+    crate::store::ladybug::is_superseded(metadata)
+}
+
 /// Why a write to a replaced row is refused, ending with what to do next:
 /// `verb` the replacement (Claim, Update, Complete). A retired row whose
 /// `superseded_by` is set but is no task id (an array, an object, a number
@@ -30,12 +37,7 @@ pub(super) fn refuse_write_to_replaced(
         ));
     }
     let marker = payload.metadata.get("superseded_by")?;
-    let unreadable = match marker {
-        Value::Null => false,
-        Value::String(s) => !s.trim().is_empty(),
-        _ => true,
-    };
-    (unreadable && gate::is_retired(&payload.metadata, now)).then(|| {
+    (is_replaced(&payload.metadata) && gate::is_retired(&payload.metadata, now)).then(|| {
         format!(
             "ERROR: task {id} was replaced, but its superseded_by ({marker}) names no task id, \
              so it takes no writes. Fix that field to name the replacement."

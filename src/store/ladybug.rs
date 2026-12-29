@@ -809,6 +809,7 @@ pub(crate) use self::records::effective_valid_to;
 pub(crate) use self::records::has_foreign_mesh_origin;
 use self::records::is_retired;
 pub(crate) use self::records::is_retired_at;
+pub(crate) use self::records::is_superseded;
 use self::records::is_write_collision;
 use self::records::memory_payload_from_row;
 use self::records::memory_payload_in_conn;

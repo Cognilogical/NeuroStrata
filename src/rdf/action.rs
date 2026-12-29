@@ -939,12 +939,9 @@ pub(crate) fn is_active_payload(payload: &MemoryPayload, now_ts: i64) -> bool {
     if archived {
         return false;
     }
-    if payload
-        .metadata
-        .get("superseded_by")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty())
-    {
+    // Read as the store reads it: any marker but null or a blank string,
+    // so a hand-edited or imported list marker is replaced here too.
+    if crate::store::ladybug::is_superseded(&payload.metadata) {
         return false;
     }
     if crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata) {
