@@ -564,6 +564,68 @@ impl Inner {
     }
 }
 
+/// The checked arguments of a call that names a session.
+struct ReplyCall {
+    session: String,
+    agent: Option<String>,
+    request: Option<String>,
+    pending: bool,
+}
+
+impl ReplyCall {
+    /// `None` with `stateless: true` or without a session id.
+    fn parse(args: &serde_json::Value) -> Result<Option<Self>, String> {
+        use crate::task::{arg_str, caller_session_id};
+        let pending = args.get("pending").and_then(serde_json::Value::as_bool) == Some(true);
+        let request = arg_str(args, "request_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if pending && request.is_none() {
+            return Err(
+                "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
+                    .to_string(),
+            );
+        }
+        if let Some(agent) = args.get("agent_id") {
+            if !agent.is_null() && !agent.is_string() {
+                return Err(
+                    "agent_id must be a string: a subagent's id names its own context".to_string(),
+                );
+            }
+        }
+        if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Ok(None);
+        }
+        Ok(
+            caller_session_id(arg_str(args, "session_id")).map(|session| Self {
+                session,
+                agent: caller_session_id(arg_str(args, "agent_id")),
+                request,
+                pending,
+            }),
+        )
+    }
+}
+
+/// The request ids in `settled` or `forget_request`: a bare string or an
+/// array. A string settled silently doing nothing would leave a pending
+/// request held until it expires.
+fn control_ids(args: &serde_json::Value, key: &str) -> Vec<String> {
+    let ids: Vec<&str> = match args.get(key) {
+        Some(serde_json::Value::String(r)) => vec![r],
+        Some(serde_json::Value::Array(rs)) => {
+            rs.iter().filter_map(serde_json::Value::as_str).collect()
+        }
+        _ => Vec::new(),
+    };
+    ids.into_iter()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// How many session scopes the daemon's ledger keeps; the least recently
 /// used is evicted past it.
 pub const MAX_SESSIONS: usize = 512;
@@ -767,75 +829,69 @@ impl DeliveredLedger {
         self.open(args, namespace, true)
     }
 
+    /// [`Self::open_reply_wildcard`] for a caller that promises to report its
+    /// context's clears and compactions, so no lifecycle report has to come
+    /// first: a subagent gets its own scope, and a session unknown after a
+    /// daemon restart its first epoch. `None` only with `stateless: true` or
+    /// without a session id. The scope can be an ended session's: check with
+    /// [`Self::suppresses_delivery`], and see [`Self::is_ended`].
+    pub fn open_reporting(
+        &self,
+        args: &serde_json::Value,
+        namespace: &str,
+    ) -> Result<Option<ReplyContext>, String> {
+        let Some(call) = ReplyCall::parse(args)? else {
+            return Ok(None);
+        };
+        let scope = SessionScope::new(namespace, &call.session, call.agent.as_deref());
+        let given_back = control_ids(args, "forget_request");
+        let settled = control_ids(args, "settled");
+        let given_back: Vec<&str> = given_back.iter().map(String::as_str).collect();
+        let settled: Vec<&str> = settled.iter().map(String::as_str).collect();
+        Ok(self
+            .open_touch(&scope, &given_back, &settled, true)
+            .map(|(epoch, generation)| ReplyContext {
+                scope,
+                epoch,
+                generation,
+                request: call.request,
+                pending: call.pending,
+            }))
+    }
+
     fn open(
         &self,
         args: &serde_json::Value,
         namespace: &str,
         wildcard: bool,
     ) -> Result<Option<ReplyContext>, String> {
-        use crate::task::{arg_str, caller_session_id};
-        let pending = args.get("pending").and_then(serde_json::Value::as_bool) == Some(true);
-        let request = arg_str(args, "request_id")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if pending && request.is_none() {
-            return Err(
-                "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
-                    .to_string(),
-            );
-        }
-        if let Some(agent) = args.get("agent_id") {
-            if !agent.is_null() && !agent.is_string() {
-                return Err(
-                    "agent_id must be a string: a subagent's id names its own context".to_string(),
-                );
-            }
-        }
-        if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
-            return Ok(None);
-        }
-        let Some(session) = caller_session_id(arg_str(args, "session_id")) else {
+        let Some(call) = ReplyCall::parse(args)? else {
             return Ok(None);
         };
-        if caller_session_id(arg_str(args, "agent_id")).is_some() {
+        if call.agent.is_some() {
             return Ok(None);
         }
-        let scope = SessionScope::new(namespace, &session, None);
+        let scope = SessionScope::new(namespace, &call.session, None);
         // One lock for the check, the epoch, the give-backs, the
         // settlements and the generation: a clear between the check and the
         // epoch would hand this reply the new context's epoch (#758), and a
         // compaction or another call's wildcard between the epoch and the
         // give-backs or the generation would let them reach the new context
         // or let this reply adopt that wildcard.
-        let strings = |key: &str| -> Vec<String> {
-            match args.get(key) {
-                Some(serde_json::Value::String(r)) => vec![r.trim().to_string()],
-                Some(serde_json::Value::Array(rs)) => rs
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(|r| r.trim().to_string())
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
         let (epoch, generation) = {
             let mut inner = self.lock();
             if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
                 return Ok(None);
             }
             let epoch = inner.begin(&scope, EpochStart::Resume);
-            for r in strings("forget_request").iter().filter(|r| !r.is_empty()) {
+            for r in control_ids(args, "forget_request") {
                 if wildcard && r == "*" {
                     inner.forget_all(&scope);
                 } else {
-                    inner.forget_request(&scope, r);
+                    inner.forget_request(&scope, &r);
                 }
             }
-            // Same forms as forget_request: a bare string or an array. A
-            // string settled silently doing nothing would leave a pending
-            // request held until it expires.
-            for r in strings("settled") {
+            for r in control_ids(args, "settled") {
                 inner.settle(&scope, &r);
             }
             let generation = inner.scopes.get(&scope).map_or(0, |s| s.forget_generation);
@@ -845,8 +901,8 @@ impl DeliveredLedger {
             scope,
             epoch,
             generation,
-            request,
-            pending,
+            request: call.request,
+            pending: call.pending,
         }))
     }
 
@@ -885,6 +941,26 @@ impl DeliveredLedger {
             .scopes
             .get(scope)
             .is_some_and(|s| !s.ended && s.is_delivered(key))
+    }
+
+    /// Whether the session has ended and no lifecycle report has revived it.
+    /// A later session can pass its id by mistake, so what goes out now must
+    /// not count as held once the session resumes.
+    pub fn is_ended(&self, scope: &SessionScope) -> bool {
+        self.lock().scopes.get(scope).is_some_and(|s| s.ended)
+    }
+
+    /// Removes every delivered key of `id` (its [`delivery_key`]s, over text
+    /// or metadata) that is not in `keep`, so a memory changed back to an
+    /// older version is sent again. Requests keep their own key lists: a
+    /// late give-back, settlement or expiry skips a key no longer delivered.
+    pub fn drop_older_versions(&self, scope: &SessionScope, id: &str, keep: &[String]) {
+        if let Some(state) = self.lock().scopes.get_mut(scope) {
+            // An id may itself hold a '#'; the hash after the last one never does.
+            state.delivered.retain(|key, _| {
+                key.rsplit_once('#').map(|(key_id, _)| key_id) != Some(id) || keep.contains(key)
+            });
+        }
     }
 
     #[cfg(test)]
@@ -2281,5 +2357,79 @@ mod tests {
             l.suppresses_delivery(&s, "m#b"),
             "a request begun after the wildcard records normally"
         );
+    }
+
+    #[test]
+    fn drop_older_versions_drops_only_that_ids_keys() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", Some("a1")));
+        let k = |id: &str, text: &str| delivery_key(id, text);
+        // "m1" is a prefix of "m10", and of an id that itself holds a '#'.
+        let nested = k("m1", "x");
+        let others = [k("m10", "old"), k(&nested, "old"), k("m2", "old")];
+        let old = [k("m1", "old"), k("m1", "old metadata")];
+        let new = [k("m1", "new"), k("m1", "new metadata")];
+        for held in [&others[..], &old[..], &new[..]] {
+            l.mark_delivered(&s, held);
+        }
+        l.drop_older_versions(&s, "m1", &new);
+        assert!(old.iter().all(|k| !l.is_delivered(&s, k)));
+        assert!(new.iter().chain(&others).all(|k| l.is_delivered(&s, k)));
+        // A scope the ledger does not hold is not created.
+        let unknown = scope("s2", None);
+        l.drop_older_versions(&unknown, "m1", &[]);
+        assert_eq!(l.epoch(&unknown), 0);
+    }
+
+    #[test]
+    fn late_controls_for_a_dropped_version_are_harmless() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let (a, b) = (delivery_key("m1", "A"), delivery_key("m1", "B"));
+        for late_give_back in [true, false] {
+            let epoch = l.begin_epoch(&s, EpochStart::Clear);
+            let record = |request: &str, pending: bool, key: &String| {
+                assert!(l
+                    .record(&s, Some(epoch), Some(request), pending, &[key.clone()])
+                    .is_recorded());
+            };
+            record("r1", true, &a);
+            record("r2", false, &b);
+            l.drop_older_versions(&s, "m1", &[b.clone()]);
+            if late_give_back {
+                l.forget_request(&s, "r1");
+            } else {
+                l.settle(&s, "r1");
+            }
+            assert!(!l.is_delivered(&s, &a), "a late control revives nothing");
+            assert!(l.is_delivered(&s, &b), "nor takes back the newer version");
+        }
+    }
+
+    #[test]
+    fn open_reporting_opens_an_unreported_agent_scope() {
+        let l = DeliveredLedger::new(8);
+        let open = |args: serde_json::Value| l.open_reporting(&args, "ns");
+        let rc = open(serde_json::json!({"session_id": "s1", "agent_id": "a1"}))
+            .unwrap()
+            .expect("tracked");
+        assert_eq!(rc.scope, scope("s1", Some("a1")));
+        assert_eq!(rc.epoch, l.epoch(&rc.scope));
+        assert_ne!(rc.epoch, 0);
+        for args in [
+            serde_json::json!({"session_id": "s1", "stateless": true}),
+            serde_json::json!({"session_id": " "}),
+            serde_json::json!({"agent_id": "a1"}),
+        ] {
+            assert!(open(args).unwrap().is_none());
+        }
+        assert!(open(serde_json::json!({"session_id": "s1", "pending": true})).is_err());
+        assert!(open(serde_json::json!({"session_id": "s1", "agent_id": 7})).is_err());
+        // Opening it is no lifecycle report: other tools' replies stay untracked.
+        assert!(open(serde_json::json!({"session_id": "s1"}))
+            .unwrap()
+            .is_some());
+        assert!(l
+            .open_reply(&serde_json::json!({"session_id": "s1"}), "ns")
+            .unwrap()
+            .is_none());
     }
 }
