@@ -1238,8 +1238,12 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
         };
         let statuses = task_statuses(&rows);
         let committed = committed_follow_ups(&rows);
+        let now = chrono::Utc::now().timestamp();
         for row in rows {
-            if !follow_up_is_staged(&row.payload) || row.payload.metadata.get("task").is_none() {
+            if !follow_up_is_staged(&row.payload)
+                || row.payload.metadata.get("task").is_none()
+                || gate::is_retired(&row.payload.metadata, now)
+            {
                 continue;
             }
             let ready = committed.contains(&row.id)
@@ -1249,7 +1253,8 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
                 continue;
             }
             match activate_staged_follow_up(store, &namespace, &row.id).await {
-                Ok(()) => activated.push(row.id),
+                Ok(true) => activated.push(row.id),
+                Ok(false) => {}
                 Err(e) => {
                     tracing::warn!("follow-up activation failed for {}: {}", row.id, e);
                     pending = true;
@@ -1262,12 +1267,13 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
 
 /// Clears the staged flag and returns a parked child to open work. The vector
 /// is reused -- activation changes metadata, not the title -- and the lock
-/// serialises with a completion still rolling the child back.
+/// serialises with a completion still rolling the child back. `false` when
+/// the row, read under the lock, needs nothing: no longer staged, or replaced.
 async fn activate_staged_follow_up(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let lock = claim_lock(id);
     let _guard = lock.lock().await;
     let (vector, mut payload) = store
@@ -1275,8 +1281,12 @@ async fn activate_staged_follow_up(
         .await
         .map_err(|e| format!("could not read follow-up {}: {}", id, e))?
         .ok_or_else(|| format!("follow-up {} no longer exists", id))?;
-    if !follow_up_is_staged(&payload) {
-        return Ok(());
+    // A replaced follow-up is history: its replacement carries the work, so
+    // the old row takes no write.
+    if !follow_up_is_staged(&payload)
+        || gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp())
+    {
+        return Ok(false);
     }
     if let Some(obj) = payload.metadata.as_object_mut() {
         if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
@@ -1301,7 +1311,7 @@ async fn activate_staged_follow_up(
     store
         .upsert(namespace, id, vector, payload)
         .await
-        .map(|_| ())
+        .map(|_| true)
         .map_err(|e| format!("could not write follow-up {}: {}", id, e))
 }
 
@@ -8900,15 +8910,24 @@ async fn record_graph_query_inner(
         };
         if let Some(r) = rows
             .iter()
-            .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
+            .filter(|r| {
+                gate::is_task(r)
+                    && !gate::is_retired(&r.payload.metadata, now)
+                    && gate::task_status(r) == Status::InProgress
+            })
             .min_by(|a, b| a.id.cmp(&b.id))
         {
             let lock = claim_lock(&r.id);
             let _guard = lock.lock().await;
             if let Ok(Some((vec, mut payload))) = store.get(&ns, &r.id).await {
+                // Re-check under the lock: the task may have left in_progress,
+                // or been replaced. A replaced row is history and takes no count.
+                let replaced = gate::is_retired(&payload.metadata, now);
                 let obj = task_obj_mut(&mut payload);
-                // Re-check under the lock: the task may have left in_progress.
-                if obj.get("status").and_then(Value::as_str) == Some(Status::InProgress.as_str()) {
+                if !replaced
+                    && obj.get("status").and_then(Value::as_str)
+                        == Some(Status::InProgress.as_str())
+                {
                     let count = obj
                         .get("graph_queries_count")
                         .and_then(|v| v.as_i64())

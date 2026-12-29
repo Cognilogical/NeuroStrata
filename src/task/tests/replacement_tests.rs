@@ -239,3 +239,154 @@ async fn replaced_after_the_early_read() {
         });
     assert!(!extracted, "nothing is extracted");
 }
+
+/// A `TransitionTask` action cannot reach a replaced task: the action reads
+/// only an active row as its target, so the step is refused before the
+/// transition is staged, and the old row keeps its status.
+#[tokio::test]
+async fn a_transition_action_does_not_reach_a_replaced_task() {
+    use crate::rdf::action::{
+        apply_action, ActionApplyOutcome, ActionInvocation, ActionSecurityContext,
+    };
+    let store = store_with_namespace("MyProj").await;
+    let ladybug = VectorStore::as_any(&*store)
+        .downcast_ref::<LadybugStore>()
+        .expect("a ladybug store");
+    store
+        .upsert(
+            "MyProj",
+            "act-start",
+            vec![0.1; 4],
+            MemoryPayload {
+                content: "Action: start-task".to_string(),
+                user_id: "alice".to_string(),
+                memory_type: "action_type".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "action_type": {
+                    "slug": "start-task",
+                    "title": "Start task",
+                    "description": "Moves a task to in_progress",
+                    "required_role": "editor",
+                    "parameters": { "task_id": {
+                        "param_type": "memory_id", "required": true, "target_memory_type": "task"
+                    } },
+                    "submission_criteria": [],
+                    "effects": [{
+                        "op": "transition_task", "target_param": "task_id",
+                        "new_status": "in_progress", "note_template": "Started"
+                    }]
+                } }),
+            },
+        )
+        .await
+        .unwrap();
+    let past = chrono::Utc::now().timestamp() - 60;
+    for (marker, expires) in [(json!("task-new"), false), (json!(["task-new"]), true)] {
+        let id = create_task(&store, "MyProj", "old", 2).await;
+        let (vector, mut row) = store.get("MyProj", &id).await.unwrap().unwrap();
+        row.metadata["superseded_by"] = marker.clone();
+        if expires {
+            row.metadata["valid_to"] = json!(past);
+        }
+        store.upsert("MyProj", &id, vector, row).await.unwrap();
+        let outcome = apply_action(
+            ladybug,
+            &ActionInvocation {
+                namespace: "MyProj".to_string(),
+                slug: "start-task".to_string(),
+                security: ActionSecurityContext {
+                    session_id: None,
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                params: std::collections::BTreeMap::from([("task_id".to_string(), json!(id))]),
+            },
+            &*emb(),
+        )
+        .await;
+        assert!(
+            !matches!(outcome, Ok(ActionApplyOutcome::Applied { .. })),
+            "{marker}: {outcome:?}"
+        );
+        let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(after.metadata["task"]["status"], json!("open"), "{marker}");
+    }
+}
+
+/// A graph lookup with no task named counts on the lowest-id task in
+/// progress. A replaced row can still read `in_progress`; it is history and
+/// is passed over, so the live task gets the count and the old row none.
+#[tokio::test]
+async fn a_graph_lookup_is_not_counted_on_a_replaced_task() {
+    let store = store_with_namespace("MyProj").await;
+    let root = git_checkout();
+    let live = create_task(&store, "MyProj", "live work", 2).await;
+    claim(&store, &live).await;
+    // The replaced row sorts first and still reads in_progress.
+    let (vector, mut row) = store.get("MyProj", &live).await.unwrap().unwrap();
+    let before = row.metadata["task"]["graph_queries_count"].as_i64();
+    row.metadata["superseded_by"] = json!(live);
+    store
+        .upsert("MyProj", "aaa-replaced", vector, row)
+        .await
+        .unwrap();
+    assert!(live.as_str() > "aaa-replaced", "{live}");
+
+    let root_path = root.path().to_string_lossy().into_owned();
+    record_graph_query_with_root(
+        &store,
+        "MyProj",
+        "neurostrata_search_memory",
+        "a lookup",
+        Some(&root_path),
+    )
+    .await;
+    let after = Some(before.unwrap_or(0) + 1);
+    for (id, counted) in [(live.as_str(), after), ("aaa-replaced", before)] {
+        let (_, row) = store.get("MyProj", id).await.unwrap().unwrap();
+        let count = row.metadata["task"]["graph_queries_count"].as_i64();
+        assert_eq!(count, counted, "{id}");
+    }
+}
+
+/// The daemon-start pass that opens parked follow-ups passes over a
+/// replaced one: it stays as it was, and the pass does not list it.
+#[tokio::test]
+async fn a_replaced_staged_follow_up_is_not_activated() {
+    let store = store_with_namespace("MyProj").await;
+    let parent = create_task(&store, "MyProj", "parent", 2).await;
+    let mut task_meta = Map::new();
+    task_meta.insert("spawned_from".to_string(), json!(parent));
+    task_meta.insert("follow_up_staged".to_string(), json!(true));
+    task_meta.insert("status".to_string(), json!("done"));
+    let (child, _) = store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb(),
+        namespace: "MyProj",
+        content: "parked child",
+        user_id: "unknown",
+        agent_name: None,
+        task_meta,
+        top_level: Map::new(),
+        surface: "test_follow_up",
+    })
+    .await
+    .expect("a parked child");
+    let (vector, mut row) = store.get("MyProj", &child).await.unwrap().unwrap();
+    row.metadata["superseded_by"] = json!("task-new");
+    store.upsert("MyProj", &child, vector, row).await.unwrap();
+    let (pvector, mut prow) = store.get("MyProj", &parent).await.unwrap().unwrap();
+    prow.metadata["task"]["status"] = json!("done");
+    store
+        .upsert("MyProj", &parent, pvector, prow)
+        .await
+        .unwrap();
+
+    let pass = activate_legacy_staged_follow_ups(&store).await;
+    assert!(!pass.activated.contains(&child), "{:?}", pass.activated);
+    let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
+    assert!(follow_up_is_staged(&after));
+    assert_eq!(after.metadata["task"]["status"], json!("done"));
+}

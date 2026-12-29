@@ -13763,6 +13763,9 @@ async fn handle_supersede_memory(
             new_id, id, e
         );
     }
+    // The retirement is written: later writes to the old row are refused as
+    // replaced, so the rest of the reply needs neither lock.
+    drop(task_locks);
 
     crate::task::refresh_session_file_after_memory_mutation(&store, namespace, &arguments).await;
     // Emit site 2. After both writes, not after the first: a pulse published
