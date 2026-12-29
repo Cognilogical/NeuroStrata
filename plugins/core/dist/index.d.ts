@@ -369,6 +369,7 @@ export declare function queuePendingSessionEvent(projectRoot: string, body: Sess
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private token;
+    private readonly formerBindings;
     private readonly timeoutMs;
     private requestId;
     /** Project folder with pending lifecycle reports to flush before next call. */
@@ -392,8 +393,11 @@ export declare class NeuroStrataMCPClient {
     });
     /** Names this daemon address and token without giving the token away. */
     authBinding(): string;
-    /** Uses `token` from the next request on. */
+    /** Uses `token` from the next request on. Reports this client queued under
+     *  the old one stay its own: left behind, a compaction would never reach
+     *  the daemon and rules would count as still held. */
     replaceToken(token: string): void;
+    private ownsReport;
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
     /** Flush queued reports for watched folder; false if any remain. */

@@ -1088,6 +1088,7 @@ describe('Golden Rules asked from the daemon', () => {
       req.on('data', (chunk) => (raw += chunk))
       req.on('end', async () => {
         if (sessionReportCall(raw)) {
+          state.onReport?.(req.headers.authorization?.replace('Bearer ', ''))
           if (state.stallReports) return
           res.writeHead(503)
           res.end()
@@ -1286,6 +1287,58 @@ describe('Golden Rules asked from the daemon', () => {
           assert.deepEqual(queueOf({ session_id: 's1' }), ['*'])
         },
         { projectDir: root }
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a compaction report queued under a replaced token is still delivered before rules are tracked', async () => {
+    const root = canonicalTempDir('ns-gr-rebind-')
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const tokenFile = join(root, 'token')
+    try {
+      const reports = []
+      await withDaemon(
+        (args, token) =>
+          token !== 'new'
+            ? { http: 401 }
+            : args.stateless
+              ? okReply({ give_backs_applied: false, tracked: false })
+              : okReply(),
+        async ({ core, calls, server, state }) => {
+          state.onReport = (token) => reports.push(token)
+          writeFileSync(tokenFile, 'old')
+          await core.initialize({
+            config: {
+              namespace: NS,
+              endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+              tokenFile,
+              strictMode: false
+            },
+            projectDir: root,
+            tool: { hook: async () => {} },
+            hooks: {}
+          })
+          await core.writeSessionHandoff({
+            hook_event_name: 'PreCompact',
+            session_id: 's1'
+          })
+          writeFileSync(tokenFile, 'new')
+          assert.match(
+            await core.currentRulesBlock(NS, root),
+            /Claim a task first/
+          )
+          reports.length = 0
+          calls.length = 0
+          // Reports still get a 503, so the epoch stays unsure.
+          await core.prefetchMemoriesForFile(NS, join(root, 'a.ts'), {
+            sessionId: 's1'
+          })
+          assert.ok(reports.includes('new'), JSON.stringify(reports))
+          assert.equal(calls.at(-1).stateless, true)
+        }
       )
     } finally {
       rmSync(root, { recursive: true, force: true })

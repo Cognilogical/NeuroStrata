@@ -3357,6 +3357,7 @@ async function finishedWithin(
 export class NeuroStrataMCPClient {
   private readonly endpoint: string
   private token: string | null
+  private readonly formerBindings = new Set<string>()
   private readonly timeoutMs: number
   private requestId = 0
   /** Project folder with pending lifecycle reports to flush before next call. */
@@ -3389,9 +3390,19 @@ export class NeuroStrataMCPClient {
     return sessionEventAuthBinding(this.endpoint, this.token)
   }
 
-  /** Uses `token` from the next request on. */
+  /** Uses `token` from the next request on. Reports this client queued under
+   *  the old one stay its own: left behind, a compaction would never reach
+   *  the daemon and rules would count as still held. */
   replaceToken(token: string): void {
+    this.formerBindings.add(this.authBinding())
     this.token = token
+  }
+
+  private ownsReport(e: PendingSessionEvent): boolean {
+    return (
+      sessionEventOwned(e, this.authBinding(), !this.token) ||
+      (e.auth !== undefined && this.formerBindings.has(e.auth))
+    )
   }
 
   /** Drain the advisory captured by the last errored callTool, if any. */
@@ -3605,7 +3616,7 @@ export class NeuroStrataMCPClient {
       )
       if (entry)
         dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) =>
-          sessionEventOwned(e, auth, !this.token)
+          this.ownsReport(e)
         )
       return { ok: false, status: 410 }
     }
@@ -3616,7 +3627,7 @@ export class NeuroStrataMCPClient {
     if (entry) {
       if (result.ok || !sessionEventRetriable(result.status)) {
         dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) =>
-          sessionEventOwned(e, auth, !this.token)
+          this.ownsReport(e)
         )
       } else {
         this.pendingRoot = projectRoot
@@ -3658,9 +3669,7 @@ export class NeuroStrataMCPClient {
     excludeId?: string
   ): Promise<boolean> {
     const now = Date.now()
-    const binding = sessionEventAuthBinding(this.endpoint, this.token)
-    const owned = (e: PendingSessionEvent): boolean =>
-      sessionEventOwned(e, binding, !this.token)
+    const owned = (e: PendingSessionEvent): boolean => this.ownsReport(e)
     const pending = readPendingSessionEvents(
       projectRoot,
       now,
@@ -3674,7 +3683,7 @@ export class NeuroStrataMCPClient {
     // clients (cannot bypass a real token binding).
     for (const e of pending) {
       if (excludeId && e.id === excludeId) continue
-      if (!sessionEventOwned(e, binding, !this.token)) continue
+      if (!owned(e)) continue
       // The body is built first (its excerpt is read from the transcript,
       // which can stall), then the age is checked right before the send:
       // slow answers or a slow read may have carried the report past the
