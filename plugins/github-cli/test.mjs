@@ -736,10 +736,6 @@ test('a subagent PostToolUse gets a changed frame and never marks it sent (F0588
     assert.match(sub.additionalContext, /src\/s1\.ts/)
     const after = read()
     assert.equal(
-      after.golden_injected_fingerprint,
-      before.golden_injected_fingerprint
-    )
-    assert.equal(
       after.last_injected_fingerprint,
       before.last_injected_fingerprint
     )

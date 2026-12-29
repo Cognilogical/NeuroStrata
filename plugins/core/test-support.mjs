@@ -360,8 +360,7 @@ const wsNode = (id, kind, overrides = {}) => {
   }
   return value
 }
-// Task headers too big to leave room even for the line naming the Golden
-// Rules: the frame still leads with a whole rule and names the rest.
+// Task headers that overflow a frame on their own.
 const wsBigTaskHeaders = () =>
   Array.from({ length: 3 }, (_, i) =>
     wsNode(`task:hdr-${i}-${'h'.repeat(900)}`, 'task_header', {
@@ -383,8 +382,6 @@ const wsState = (scope, overrides = {}) => ({
   used_frame_bytes: 0,
   frame_fingerprint: '0'.repeat(64),
   last_injected_fingerprint: '0'.repeat(64),
-  golden_injected_fingerprint: '0'.repeat(64),
-  golden_injected_mac: '',
   last_delivered_fingerprint: '',
   roots: [],
   young_gen: [],

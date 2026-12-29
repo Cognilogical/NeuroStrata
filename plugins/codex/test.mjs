@@ -814,10 +814,6 @@ test('a Stop with a pending frame advances the turn but preserves the sent marks
       stopped.last_injected_fingerprint,
       before.last_injected_fingerprint
     )
-    assert.equal(
-      stopped.golden_injected_fingerprint,
-      before.golden_injected_fingerprint
-    )
     assert.equal(stopped.used_frame_bytes, before.used_frame_bytes)
     const next = touch('t2', 'src/b.ts')
     assert.match(

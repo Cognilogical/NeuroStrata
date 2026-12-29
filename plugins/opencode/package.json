@@ -1,6 +1,6 @@
 {
   "name": "@neurostrata/opencode-plugin",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "NeuroStrata client shim for OpenCode — Zero-Action Start guard + task-intent nudge",
   "type": "module",
   "main": "dist/index.js",

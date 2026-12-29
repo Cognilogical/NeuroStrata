@@ -18,8 +18,8 @@
 // ──────────────────────────────────────────────────────────────────────
 // Node built-ins only (ESM). Zero require(), zero external runtime deps.
 // ──────────────────────────────────────────────────────────────────────
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, chmodSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { isFindDeniedArg, isZeroActionExemptShellPayload } from './shell_exempt.js';
@@ -3446,11 +3446,9 @@ export const WORKING_SET_SUMMARY_MAX_BYTES = 512;
 /** The `ids:` manifest of a Golden Rules Not Shown line is one joined list, not
  *  one summary. It starts at the same 512-byte size as
  *  WORKING_SET_SUMMARY_MAX_BYTES but is a separate budget: changing the cap on
- *  a rule's text must not silently resize the id manifest (or the reverse). */
+ *  a working-set line must not silently resize the id manifest (or the
+ *  reverse). */
 export const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512;
-/** A Golden Rule node keeps its whole text (rule 7760cf16): this bound only
- *  guards the state file; a rule over it is refused, never cut. */
-export const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES = 64 * 1024;
 export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]';
 export const WORKING_SET_FRAME_CLOSE = '[NeuroStrata End Active Context]';
 const WORKING_SET_HEADING = '[NeuroStrata Working Set]\n';
@@ -3466,7 +3464,6 @@ const HEX12 = /^[0-9a-f]{12}$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/u;
 const NODE_KINDS = new Set([
     'task_header',
-    'golden_rule',
     'file',
     'symbol',
     'memory',
@@ -3480,10 +3477,7 @@ const EXPAND_TOOLS = new Set([
     'neurostrata_related',
     'neurostrata_get_snapshot'
 ]);
-const IMMORTAL_KINDS = new Set([
-    'task_header',
-    'golden_rule'
-]);
+const IMMORTAL_KINDS = new Set(['task_header']);
 const PINNED_KINDS = new Set(['file', 'symbol']);
 const YOUNG_KINDS = new Set([
     'memory',
@@ -3505,8 +3499,6 @@ const STATE_KEYS = [
     'used_frame_bytes',
     'frame_fingerprint',
     'last_injected_fingerprint',
-    'golden_injected_fingerprint',
-    'golden_injected_mac',
     'last_delivered_fingerprint',
     'roots',
     'young_gen',
@@ -3623,15 +3615,8 @@ function wsTruncateUtf8(text, maxBytes) {
     }
     return out;
 }
-let wsShaCalls = 0;
 function wsSha(text) {
-    wsShaCalls++;
     return createHash('sha256').update(text, 'utf8').digest('hex');
-}
-/** Test seam: how many working-set hashes have been taken so far, so a test
- *  measures the cursor search in hashes rather than in wall-clock time. */
-export function wsShaCallsForTesting() {
-    return wsShaCalls;
 }
 function wsCanonicalProjectRoot(projectRoot) {
     try {
@@ -3659,12 +3644,6 @@ export const __workingSetTest = {
     },
     truncateEscapedToken(text, maxBytes) {
         return wsTruncateEscapedToken(text, maxBytes);
-    },
-    goldenMarkMac(projectRoot, sessionId, golden) {
-        return wsGoldenMarkMac(projectRoot, sessionId, golden);
-    },
-    injectionKeyPath(projectRoot) {
-        return wsInjectionKeyPath(projectRoot);
     }
 };
 function wsScope(value) {
@@ -3694,85 +3673,6 @@ function wsScope(value) {
 function wsEmptyFingerprint() {
     return '0'.repeat(64);
 }
-/** The mark of a frame carrying no Golden Rules at all: an empty rule set. */
-function wsNoRulesFingerprint() {
-    return wsSha('');
-}
-const wsInjectionSecrets = new Map();
-function wsInjectionKeyPath(projectRoot) {
-    return join(projectRoot, '.NeuroStrata', 'injection.key');
-}
-/** The project's Golden Rule mark key: 32 random bytes, file mode 0600.
- *
- *  A persisted mark is trusted only with the MAC this key produces for the
- *  session (F0587), so a hand-written HEX64 mark cannot suppress the rules.
- *  This is keyed integrity, not authentication of the user: a process that
- *  runs as the same user and can read the project folder can read the key
- *  too. It binds a mark to one project and session (a copied mark fails) and
- *  it makes silent suppression impossible: a mark without provenance is
- *  named in a warning and the rules are sent again.
- */
-function wsInjectionSecret(projectRoot) {
-    // `~/.NeuroStrata` belongs to SynapticMesh: never write a key there.
-    if (isHomeWithoutGit(projectRoot))
-        return null;
-    const cached = wsInjectionSecrets.get(projectRoot);
-    if (cached !== undefined)
-        return cached;
-    const path = wsInjectionKeyPath(projectRoot);
-    const read = () => {
-        try {
-            const value = readFileSync(path, 'utf8').trim();
-            return HEX64.test(value) ? value : null;
-        }
-        catch {
-            return null;
-        }
-    };
-    let secret = read();
-    if (secret === null) {
-        try {
-            mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-            const created = randomBytes(32).toString('hex');
-            writeFileSync(path, `${created}\n`, { mode: 0o600, flag: 'wx' });
-            secret = created;
-        }
-        catch {
-            // Another hook won the create race, or the folder is read-only.
-            secret = read();
-        }
-    }
-    if (secret !== null) {
-        try {
-            if ((statSync(path).mode & 0o777) !== 0o600)
-                chmodSync(path, 0o600);
-        }
-        catch {
-            // A mode we cannot tighten is reported by the missing provenance,
-            // never silently accepted.
-        }
-    }
-    wsInjectionSecrets.set(projectRoot, secret);
-    return secret;
-}
-function wsGoldenMarkMac(projectRoot, sessionId, golden) {
-    const secret = wsInjectionSecret(projectRoot);
-    if (secret === null)
-        return '';
-    return createHmac('sha256', Buffer.from(secret, 'hex'))
-        .update(`${sessionId}\n${golden}`)
-        .digest('hex');
-}
-/** Whether a persisted Golden mark carries a MAC this project and session
- *  produced. Both legs are HEX64, so a malformed mark never throws. */
-function wsGoldenMarkHasProvenance(scope, mark, mac) {
-    if (!HEX64.test(mark) || !HEX64.test(mac))
-        return false;
-    const expected = wsGoldenMarkMac(scope.projectRoot, scope.sessionId, mark);
-    if (!HEX64.test(expected))
-        return false;
-    return timingSafeEqual(Buffer.from(mac, 'hex'), Buffer.from(expected, 'hex'));
-}
 /** Never let a stale snapshot's never-delivered sentinel erase a mark another
  *  writer already delivered: the file's mark is the newer one (F0523/F0586).
  *  A non-empty incoming mark always wins -- it names the current frame. */
@@ -3780,34 +3680,9 @@ function wsKeepDeliveredMark(incoming, held, empty = wsEmptyFingerprint()) {
     const existing = held ?? empty;
     return incoming === empty && existing !== empty ? existing : incoming;
 }
-function wsMergeDeliveredMarks(next, held, options) {
-    // The Golden Rule mark has one writer, persistInjectionMarks, on delivery.
-    // An ordinary state write carries the mark it loaded, which may be older
-    // than the one another hook delivered since: keep the file's mark and MAC,
-    // or the rule window rewinds.
-    if (options?.keepHeldGolden)
-        next = {
-            ...next,
-            golden_injected_fingerprint: held.golden_injected_fingerprint,
-            golden_injected_mac: held.golden_injected_mac
-        };
-    const golden = wsKeepDeliveredMark(next.golden_injected_fingerprint, held.golden_injected_fingerprint);
-    // A stale snapshot can carry the same golden mark with no MAC (for example
-    // state written before the MAC existed); the held MAC for that exact mark
-    // is still the provenance, so keep it instead of erasing it.
-    const keepHeldMac = next.golden_injected_mac === '' &&
-        golden === next.golden_injected_fingerprint &&
-        held.golden_injected_fingerprint === golden &&
-        HEX64.test(held.golden_injected_mac);
+function wsMergeDeliveredMarks(next, held) {
     return {
         ...next,
-        golden_injected_fingerprint: golden,
-        // The MAC names one mark: a kept mark keeps the MAC that came with it.
-        golden_injected_mac: golden !== next.golden_injected_fingerprint
-            ? held.golden_injected_mac
-            : keepHeldMac
-                ? held.golden_injected_mac
-                : next.golden_injected_mac,
         last_injected_fingerprint: wsKeepDeliveredMark(next.last_injected_fingerprint, held.last_injected_fingerprint),
         // `last_delivered_fingerprint` uses '' as its never-delivered sentinel
         // (not the 64-zero frame fingerprint).
@@ -3830,8 +3705,6 @@ function wsBlankState(scope) {
         used_frame_bytes: 0,
         frame_fingerprint: wsEmptyFingerprint(),
         last_injected_fingerprint: wsEmptyFingerprint(),
-        golden_injected_fingerprint: wsEmptyFingerprint(),
-        golden_injected_mac: '',
         last_delivered_fingerprint: '',
         roots: [],
         young_gen: [],
@@ -3939,9 +3812,7 @@ function wsValidateNode(value, collection) {
     if (!wsText(rec.id, 1024) || !NODE_KINDS.has(rec.kind))
         return null;
     if (!wsText(rec.label, 128, true) ||
-        !wsText(rec.summary, rec.kind === 'golden_rule'
-            ? WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES
-            : WORKING_SET_SUMMARY_MAX_BYTES, true))
+        !wsText(rec.summary, WORKING_SET_SUMMARY_MAX_BYTES, true))
         return null;
     const governing_ids = wsVisibleIds(rec.governing_ids);
     if (governing_ids === null ||
@@ -4111,23 +3982,41 @@ function wsSameOrder(values, sorted, compare) {
             return false;
     return true;
 }
-/** `memory_type` of the Golden Rule copies an unreleased fork build fetched
- *  and stored; `wsValidateState` drops them. */
-const WS_LEGACY_LEFT_OUT_RULE = 'left_out_golden_rule';
+/** A copy of a saved record without what older plugins kept about Golden
+ *  Rules: delivery marks, rule nodes and the edges of those nodes. An older
+ *  plugin running beside this one can write them again, so every read drops
+ *  them, whatever they hold. */
+function wsWithoutStoredRules(saved) {
+    const rec = { ...saved };
+    delete rec.golden_injected_fingerprint;
+    delete rec.golden_injected_mac;
+    const ruleIds = new Set();
+    for (const list of ['roots', 'evicted_stubs']) {
+        const nodes = rec[list];
+        if (!Array.isArray(nodes))
+            continue;
+        rec[list] = nodes.filter((value) => {
+            const node = wsRecord(value);
+            if (node?.kind !== 'golden_rule')
+                return true;
+            ruleIds.add(node.id);
+            return false;
+        });
+    }
+    if (ruleIds.size > 0 && Array.isArray(rec.edges))
+        rec.edges = rec.edges.filter((value) => {
+            const edge = wsRecord(value);
+            return !ruleIds.has(edge?.from) && !ruleIds.has(edge?.to);
+        });
+    return rec;
+}
 function wsValidateState(value, scope) {
-    const rec = wsRecord(value);
+    const saved = wsRecord(value);
+    const rec = saved && wsWithoutStoredRules(saved);
     if (!rec ||
         !wsExactKeys(rec, STATE_KEYS.filter((key) => key !== 'edges' &&
             key !== 'rule_window_seq' &&
-            key !== 'golden_injected_fingerprint' &&
-            key !== 'golden_injected_mac' &&
-            key !== 'last_delivered_fingerprint'), [
-            'edges',
-            'rule_window_seq',
-            'golden_injected_fingerprint',
-            'golden_injected_mac',
-            'last_delivered_fingerprint'
-        ]))
+            key !== 'last_delivered_fingerprint'), ['edges', 'rule_window_seq', 'last_delivered_fingerprint']))
         return null;
     if (rec.version !== 1 ||
         rec.project_id !== scope.projectId ||
@@ -4137,9 +4026,7 @@ function wsValidateState(value, scope) {
         return null;
     if (!wsU32(rec.turn_seq) ||
         (Object.hasOwn(rec, 'rule_window_seq') && !wsU32(rec.rule_window_seq)) ||
-        // The frame budget bounds the lines that are not rules; a whole Golden
-        // Rule may carry a frame past it (rule 7760cf16), and that frame's byte
-        // count must not make the state unsaveable.
+        // Not held to the frame budget: an older plugin's frame could pass it.
         !wsU32(rec.used_frame_bytes))
         return null;
     if (rec.max_frame_bytes !== WORKING_SET_MAX_FRAME_BYTES ||
@@ -4148,11 +4035,6 @@ function wsValidateState(value, scope) {
         return null;
     if (!HEX64.test(rec.frame_fingerprint) ||
         !HEX64.test(rec.last_injected_fingerprint) ||
-        (Object.hasOwn(rec, 'golden_injected_fingerprint') &&
-            !HEX64.test(rec.golden_injected_fingerprint)) ||
-        (Object.hasOwn(rec, 'golden_injected_mac') &&
-            rec.golden_injected_mac !== '' &&
-            !HEX64.test(rec.golden_injected_mac)) ||
         (Object.hasOwn(rec, 'last_delivered_fingerprint') &&
             rec.last_delivered_fingerprint !== '' &&
             !HEX64.test(rec.last_delivered_fingerprint)))
@@ -4187,17 +4069,10 @@ function wsValidateState(value, scope) {
         toolStubs.some((stub) => stub === null) ||
         digests.some((digest) => digest === null))
         return null;
-    // A Golden Rule copy fetched by an unreleased build (memory_type
-    // `left_out_golden_rule`) is never a rule source: the plugin keeps no copy
-    // of a rule the daemon did not send (rule a11806d4), so loading drops it.
-    const legacyIds = new Set(roots
-        .filter((node) => node.kind === 'golden_rule' &&
-        node.memory_type === WS_LEGACY_LEFT_OUT_RULE)
-        .map((node) => node.id));
-    const rootNodes = roots.filter((node) => !legacyIds.has(node.id));
+    const rootNodes = roots;
     const youngNodes = young;
     const stubNodes = stubs;
-    const edgeNodes = edges.filter((edge) => !legacyIds.has(edge.from) && !legacyIds.has(edge.to));
+    const edgeNodes = edges;
     const toolStubNodes = toolStubs;
     const digestNodes = digests;
     const allIds = [...rootNodes, ...youngNodes, ...stubNodes].map((node) => node.id);
@@ -4246,9 +4121,6 @@ function wsValidateState(value, scope) {
         used_frame_bytes: rec.used_frame_bytes,
         frame_fingerprint: rec.frame_fingerprint,
         last_injected_fingerprint: rec.last_injected_fingerprint,
-        golden_injected_fingerprint: rec.golden_injected_fingerprint ??
-            wsEmptyFingerprint(),
-        golden_injected_mac: rec.golden_injected_mac ?? '',
         last_delivered_fingerprint: rec.last_delivered_fingerprint ?? '',
         roots: rootNodes,
         young_gen: youngNodes,
@@ -4282,8 +4154,6 @@ function wsAdoptPersistedWorkingSet(raw, active, persisted) {
     adopted.recent_event_ids = [];
     adopted.frame_fingerprint = wsEmptyFingerprint();
     adopted.last_injected_fingerprint = wsEmptyFingerprint();
-    adopted.golden_injected_fingerprint = wsEmptyFingerprint();
-    adopted.golden_injected_mac = '';
     adopted.last_delivered_fingerprint = '';
     return adopted;
 }
@@ -4407,7 +4277,7 @@ function wsSlotOwner(scope) {
     return asString(wsRecord(raw)?.session_id);
 }
 /** Whether saving would only put an empty working set over another session's:
- *  `frame` is this one's, without rules. */
+ *  `frame` is this one's. */
 function wsLeavesSlotAlone(scope, frame) {
     if (workingSetFrameHasContent(frame))
         return false;
@@ -4609,7 +4479,7 @@ export async function persistWorkingSet(scopeInput, stateInput) {
             if (held === null)
                 return undefined;
             wsSetChildWorkingSet(parent, scope.sessionId, {
-                ...wsMergeDeliveredMarks(state, held, { keepHeldGolden: true }),
+                ...wsMergeDeliveredMarks(state, held),
                 tool_output_stubs: held.tool_output_stubs,
                 tool_output_digests: held.tool_output_digests
             });
@@ -4624,7 +4494,7 @@ export async function persistWorkingSet(scopeInput, stateInput) {
         if (held === null)
             return undefined;
         parent.working_set = {
-            ...wsMergeDeliveredMarks(state, held, { keepHeldGolden: true }),
+            ...wsMergeDeliveredMarks(state, held),
             tool_output_stubs: held.tool_output_stubs,
             tool_output_digests: held.tool_output_digests
         };
@@ -5050,7 +4920,7 @@ function wsTouchNode(touch, turn, projectRoot) {
     const collection = IMMORTAL_KINDS.has(touch.kind) || PINNED_KINDS.has(touch.kind)
         ? 'roots'
         : 'young_gen';
-    const expand_tool = touch.kind === 'task_header' || touch.kind === 'golden_rule'
+    const expand_tool = touch.kind === 'task_header'
         ? 'neurostrata_get_snapshot'
         : touch.kind === 'file' || touch.kind === 'symbol'
             ? 'neurostrata_memories_for_file'
@@ -5110,8 +4980,6 @@ export async function advanceWorkingSetTurn(stateInput, namespace, sessionId, pr
         state.recent_event_ids = [];
         state.frame_fingerprint = wsEmptyFingerprint();
         state.last_injected_fingerprint = wsEmptyFingerprint();
-        state.golden_injected_fingerprint = wsEmptyFingerprint();
-        state.golden_injected_mac = '';
         state.last_delivered_fingerprint = '';
         workingSetInjectionFingerprints.delete(workingSetInjectionKey(scope));
         for (const node of [...state.roots, ...state.young_gen])
@@ -5460,17 +5328,11 @@ function wsHandoffLine(activeSession, maxBytes = WORKING_SET_SUMMARY_MAX_BYTES) 
     return `[NeuroStrata Handoff] ${wsTruncateEscapedToken(wsEscapeFrameToken(note), maxBytes)}\n`;
 }
 /** Render one bounded, marker-safe frame; state nodes are never demoted here.
- *
- *  `rulesSent` is the Golden Rule mark the caller has verified as delivered
- *  (its MAC checked, see `wsTrustedRulesMark`); it picks the next window of
- *  rules that do not fit. Leave it out, or pass '' at a session start, and
- *  the window starts at the list head.
- */
-export function renderWorkingSetFrame(state, activeSession, options) {
+ *  The Golden Rules are a block of their own, never part of it. */
+export function renderWorkingSetFrame(state, activeSession) {
     const close = `${WORKING_SET_FRAME_CLOSE}\n`;
     const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`;
     const handoff = wsHandoffLine(activeSession);
-    const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n';
     const workingHeading = WORKING_SET_HEADING;
     const roots = [...state.roots].sort((a, b) => wsNodeCompare(a, b, wsNodeTier(a, 'roots'), wsNodeTier(b, 'roots')));
     const young = [...state.young_gen].sort((a, b) => wsNodeCompare(a, b, 'YoungGen', 'YoungGen'));
@@ -5478,12 +5340,7 @@ export function renderWorkingSetFrame(state, activeSession, options) {
         .filter((node) => node.kind === 'task_header')
         .map((node) => wsRenderNodeLine(node, 'roots'));
     const taskHeaderBytes = taskHeaders.reduce((sum, line) => sum + Buffer.byteLength(line), 0);
-    const baseBytes = Buffer.byteLength(header + handoff + goldenHeading + workingHeading + close);
-    const window = wsDecideRuleWindow({
-        ...wsRuleSet(state, activeSession),
-        sent: options?.rulesSent ?? '',
-        room: WORKING_SET_MAX_FRAME_BYTES - baseBytes - taskHeaderBytes
-    });
+    const baseBytes = Buffer.byteLength(header + handoff + workingHeading + close);
     const workingLines = [...taskHeaders];
     const candidates = [
         ...roots
@@ -5505,12 +5362,7 @@ export function renderWorkingSetFrame(state, activeSession, options) {
             .sort(wsToolCompare)
             .map((stub) => ({ line: `[ToolStub] ${stub.pointer}\n` }))
     ];
-    // A window of rules may take the whole frame, or more (a rule is never
-    // cut to fit): the working lines get only what is left. A frame that
-    // omits the rules charges only what it sends.
-    let used = (options?.omitGoldenRules
-        ? baseBytes - Buffer.byteLength(goldenHeading)
-        : baseBytes + Buffer.byteLength(window.body)) + taskHeaderBytes;
+    let used = baseBytes + taskHeaderBytes;
     for (const candidate of candidates) {
         // baseBytes already carries the frame close: charging it again per
         // candidate would defer a line that exactly fits the budget.
@@ -5529,119 +5381,16 @@ export function renderWorkingSetFrame(state, activeSession, options) {
             used += Buffer.byteLength(candidate.line);
         }
     }
-    // A heading over an empty rule section would name rules that are not there
-    // (F0599): the heading exists only when a rule line does.
-    const golden = window.body === '' ? '' : goldenHeading + window.body;
-    let assemble = (rules) => header + handoff + rules + workingHeading + workingLines.join('') + close;
-    // Oversize fallback, for the parts that are not rules only: when the task
-    // headers alone overflow the frame they are dropped for this frame. The
-    // rules are never dropped or cut to make room (rule 7760cf16).
-    if (Buffer.byteLength(header + handoff + workingHeading + close) +
-        taskHeaderBytes >
-        WORKING_SET_MAX_FRAME_BYTES)
-        assemble = (rules) => `${WORKING_SET_FRAME_OPEN}\n${handoff}${rules}${workingHeading}${close}`;
-    const text = options?.omitGoldenRules ? assemble('') : assemble(golden);
+    // When the task headers alone overflow the frame they are dropped for this
+    // frame.
+    const text = baseBytes + taskHeaderBytes > WORKING_SET_MAX_FRAME_BYTES
+        ? `${WORKING_SET_FRAME_OPEN}\n${handoff}${workingHeading}${close}`
+        : header + handoff + workingHeading + workingLines.join('') + close;
     return {
         text,
         usedBytes: Buffer.byteLength(text),
-        // A lean render keeps the full frame's fingerprint (#670): the frame's
-        // identity does not change because its delivered rules are left out.
-        // The lean frame's working lines may use the rules' room, so the full
-        // frame is rendered on its own rather than rebuilt from those lines.
-        // The injection gate records wsSha of the lean text it actually sends.
-        fingerprint: options?.omitGoldenRules
-            ? renderWorkingSetFrame(state, activeSession, {
-                rulesSent: options.rulesSent
-            }).fingerprint
-            : wsSha(text),
-        goldenFingerprint: window.fingerprint,
-        goldenBranch: window.branch
+        fingerprint: wsSha(text)
     };
-}
-// The daemon's notice for rules the session file left out:
-// `(+N more Golden Rules: ids a, b[, ...]; call neurostrata_get_snapshot)`,
-// or without `ids ...; ` when no id fits. A notice the daemon had to cut to
-// its budget still starts with the count.
-const WS_SESSION_MORE_NOTICE = /^\(\+(\d{1,9}) more Golden Rules: (?:ids (.*?); )?call neurostrata_get_snapshot\)$/u;
-const WS_SESSION_MORE_PREFIX = /^\(\+(\d{1,9}) more Golden Rules:/u;
-// An older daemon's ids line, written beside the `(+N more ...)` pointer:
-// `(Golden Rules not shown: a, b[, ...])`. A file written by it may still be
-// on disk, so its ids are read as left-out ids, never as a rule.
-const WS_SESSION_LEGACY_IDS = /^\(Golden Rules not shown: (.*)\)$/u;
-const WS_RULE_LINE_KEY = /^\[[a-z_]+\] (\S+?): /u;
-function wsRuleLineKey(summary) {
-    return WS_RULE_LINE_KEY.exec(summary)?.[1];
-}
-/** What the session file's `golden_rules` list says: whole rules packed, ids left out, and unnamed count. Notice line is never a rule. */
-// prettier-ignore
-function wsSessionRules(activeSession) {
-    const packed = [];
-    const leftOutIds = [];
-    let present = false, more = 0, capped = false;
-    const pushIds = (rawIds) => {
-        for (const raw of rawIds.split(', ')) {
-            const id = raw.trim();
-            if (id === '...')
-                capped = true;
-            else if (id !== '' && !leftOutIds.includes(id))
-                leftOutIds.push(id);
-        }
-    };
-    if (!Array.isArray(activeSession.golden_rules))
-        return { present, packed, leftOutIds, unnamed: 0 };
-    for (const value of activeSession.golden_rules) {
-        if (typeof value !== 'string' || value.trim() === '')
-            continue;
-        present = true;
-        const text = wsNormalizedText(value).trim();
-        const notice = WS_SESSION_MORE_NOTICE.exec(text);
-        if (notice) {
-            more += Number(notice[1]);
-            pushIds(notice[2] ?? '');
-            continue;
-        }
-        const legacy = WS_SESSION_LEGACY_IDS.exec(text);
-        if (legacy) {
-            pushIds(legacy[1] ?? '');
-            continue;
-        }
-        const cut = WS_SESSION_MORE_PREFIX.exec(text);
-        if (cut) {
-            more += Number(cut[1]);
-            capped = true;
-            continue;
-        }
-        const key = wsRuleLineKey(text);
-        packed.push({ id: `rule:${wsSha(text)}`, summary: text, ...(key ? { key } : {}) });
-    }
-    return { present, packed, leftOutIds, unnamed: Math.max(more - leftOutIds.length, capped ? 1 : 0) };
-}
-/** One list of Golden Rules every frame renders. Session file is source: whole rules in order; left-out rules become unresolved pointers (no daemon-unsent copy). */
-// prettier-ignore
-function wsRuleSet(state, activeSession) {
-    const stored = state.roots.filter((node) => node.kind === 'golden_rule').map((node) => {
-        const key = wsRuleLineKey(node.summary);
-        return { id: node.id, summary: node.summary, ...(key ? { key } : {}) };
-    });
-    const session = wsSessionRules(activeSession);
-    if (!session.present)
-        return { rules: stored, unresolved: [], unnamed: 0 };
-    const rules = [...session.packed];
-    const seen = new Set(rules.map((rule) => rule.key ?? rule.id));
-    const texts = new Set(rules.map((rule) => rule.summary));
-    const unresolved = [];
-    for (const id of session.leftOutIds) {
-        if (seen.has(id))
-            continue;
-        seen.add(id);
-        unresolved.push(id);
-    }
-    for (const rule of stored)
-        if (!seen.has(rule.key ?? rule.id) && !texts.has(rule.summary)) {
-            seen.add(rule.key ?? rule.id);
-            rules.push(rule);
-        }
-    return { rules, unresolved, unnamed: session.unnamed };
 }
 /** One id in a Not Shown manifest: comma and pipe are manifest delimiters, escaped with frame tokens. */
 // prettier-ignore
@@ -5651,92 +5400,22 @@ function wsEscapeManifestId(value) {
 const WS_RULES_NOT_SHOWN_TAG = '[NeuroStrata Golden Rules Not Shown]';
 /** Left-out Golden Rule pointer: snapshot returns every rule whole (id alone doesn't identify namespace). */
 const WS_RULES_EXPAND_TOOL = 'neurostrata_get_snapshot';
-/** Names Golden Rules a frame does not show whole. count may exceed rules given; ids bounded by GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES. */
-// prettier-ignore
-function wsRulesNotShownLine(rules, count, how = `expand:${WS_RULES_EXPAND_TOOL}`) {
-    const ids = [];
-    let capped = false, i = 0;
-    for (const rule of rules) {
-        if (i >= count || capped)
+/** Names Golden Rules a block does not show whole. `count` may exceed the ids
+ *  given; the ids are bounded by GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES. */
+function wsRulesNotShownLine(ids, count, how = `expand:${WS_RULES_EXPAND_TOOL}`) {
+    const tokens = [];
+    for (const id of ids.slice(0, count)) {
+        const token = wsEscapeManifestId(id);
+        // Room for the marker, so that a capped manifest stays inside the cap.
+        const suffix = tokens.length < count - 1 ? ',...' : '';
+        if (Buffer.byteLength([...tokens, token].join(',') + suffix) >
+            GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES)
             break;
-        const token = wsEscapeManifestId((rule.key ?? wsRuleLineKey(rule.summary)) ?? rule.id);
-        const suffix = i < count - 1 ? ',...' : ''; // reserve marker so capped manifest stays in cap
-        if (Buffer.byteLength([...ids, token].join(',') + suffix) > GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES) {
-            capped = true;
-            break;
-        }
-        ids.push(token);
-        i++;
+        tokens.push(token);
     }
-    if (i < count)
-        capped = true;
-    if (capped)
-        ids.push('...');
-    return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${ids.join(',')} | ${how}\n`;
-}
-/** Decide which Golden Rules a frame shows. Invariants: Whole (never cut), Named (not-shown line), Progress (lead whole rule; next window after delivered; rests at last; wrap when host has no compaction), Change (mark covers full text+missing ids), Cursor (verified sent or ''), Distinct (different lead rules => different text). */
-/** Rule lines of a window and digest every window mark hashes (whole rules => digest is hash of rule lines alone). */
-// prettier-ignore
-function wsRuleWindowLines(input) {
-    const lines = input.rules.map((rule) => wsGoldenProjection({ id: rule.id }, rule.summary));
-    const digest = wsSha(lines.join('') + (input.unresolved.length + input.unnamed > 0
-        ? `[unresolved] ${input.unresolved.map(wsEscapeManifestId).join(',')} unnamed=${input.unnamed}\n` : ''));
-    return { lines, digest };
-}
-// prettier-ignore
-export function wsDecideRuleWindow(input) {
-    const { rules, unnamed } = input;
-    const missing = input.unresolved.map((id) => ({ id, summary: '', key: id }));
-    const n = rules.length;
-    if (n === 0 && missing.length === 0 && unnamed === 0)
-        return { body: '', fingerprint: wsNoRulesFingerprint(), branch: 'none', start: 0, shown: 0 };
-    const { lines, digest } = wsRuleWindowLines(input);
-    const notice = (rest) => rest.length + unnamed > 0 ? wsRulesNotShownLine(rest, rest.length + unnamed) : '';
-    const full = lines.join('') + notice(missing);
-    if (n === 0 || Buffer.byteLength(full) <= input.room)
-        return { body: full, fingerprint: digest, branch: 'full', start: 0, shown: n };
-    const lineBytes = lines.map((line) => Buffer.byteLength(line));
-    const noticeBytesAt = (at, k) => Buffer.byteLength(notice([...Array.from({ length: n - k }, (_, j) => rules[(at + k + j) % n]), ...missing]));
-    const shownAt = (at) => {
-        let used = lineBytes[at], k = 1;
-        for (; k < n; k++) {
-            const i = (at + k) % n;
-            if (used + lineBytes[i] + noticeBytesAt(at, k + 1) > input.room)
-                break;
-            used += lineBytes[i];
-        }
-        return k;
-    };
-    const markOf = (at, next) => wsSha(next >= n ? `[window] rest=${at}\n${digest}` : `[window] next=${next}\n${digest}`);
-    let start = 0;
-    if (HEX64.test(input.sent))
-        for (let at = 0; at < n; at++) {
-            if ((at > 0 && markOf(0, at) === input.sent) || markOf(at, n) === input.sent) {
-                start = at;
-                break;
-            }
-        }
-    const shown = shownAt(start);
-    const order = Array.from({ length: n }, (_, k) => (start + k) % n);
-    const rest = order.slice(shown).map((i) => rules[i]);
-    return {
-        body: order.slice(0, shown).map((i) => lines[i]).join('') + notice([...rest, ...missing]),
-        fingerprint: markOf(start, Math.min(start + shown, n)),
-        branch: 'partial', start, shown
-    };
-}
-/** Test seam: the window of rules a frame with `room` bytes for them gets. */
-// prettier-ignore
-export function renderRuleWindowForTesting(state, activeSession, room, sent = '') {
-    return wsDecideRuleWindow({ ...wsRuleSet(state, activeSession), sent, room });
-}
-/** The delivered Golden Rule mark, when its MAC proves this project and
- *  session wrote it; '' otherwise. Only a trusted mark may move the window
- *  of rules, or a planted mark could skip windows never delivered. */
-function wsTrustedRulesMark(scope, state) {
-    return wsGoldenMarkHasProvenance(scope, state.golden_injected_fingerprint, state.golden_injected_mac)
-        ? state.golden_injected_fingerprint
-        : '';
+    if (tokens.length < count)
+        tokens.push('...');
+    return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${tokens.join(',')} | ${how}\n`;
 }
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0.
  *  The Golden Rules are a block of their own, outside this budget. */
@@ -6220,17 +5899,10 @@ async function wsExpansion(request) {
         if (!id || !kind || !NODE_KINDS.has(kind) || kind === 'recall_text')
             return null;
         const summary = asString(value.summary) ?? asString(value.content) ?? id;
-        // A rule too big for the state file is refused, never cut, and the
-        // refusal is said out loud: no frame names a rule that never entered it.
-        if (kind === 'golden_rule' &&
-            Buffer.byteLength(summary) > WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES) {
-            console.error(`[NeuroStrata] warning: Golden Rule ${wsEscapeFrameToken(id).slice(0, 200)} is over ${WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES} bytes and was left out of the working set; neurostrata_get_snapshot shows it whole.`);
-            return null;
-        }
         const collection = IMMORTAL_KINDS.has(kind) || PINNED_KINDS.has(kind) ? 'roots' : 'young_gen';
         const expand_tool = kind === 'file' || kind === 'symbol'
             ? 'neurostrata_memories_for_file'
-            : kind === 'task_header' || kind === 'golden_rule'
+            : kind === 'task_header'
                 ? 'neurostrata_get_snapshot'
                 : kind === 'ast_summary' || kind === 'conceptual_bridge'
                     ? 'neurostrata_related'
@@ -6239,9 +5911,7 @@ async function wsExpansion(request) {
             id,
             kind,
             label: wsTruncateUtf8(asString(value.label) ?? id, 128),
-            summary: kind === 'golden_rule'
-                ? summary
-                : wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
+            summary: wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
             governing_ids: wsGoverningIds(Array.isArray(value.governing_ids)
                 ? value.governing_ids
                 : []) ?? [],
@@ -6261,21 +5931,17 @@ async function wsExpansion(request) {
         return null;
     }
 }
-function wsFinalize(state, scope, parent, omitGoldenRules = false) {
+function wsFinalize(state, parent) {
     wsSeedActive(state, parent);
     wsSyncBridges(state, parent);
     const swept = sweepWorkingSet(state);
-    const rendered = renderWorkingSetFrame(swept, parent, {
-        omitGoldenRules,
-        rulesSent: wsTrustedRulesMark(scope, swept)
-    });
+    const rendered = renderWorkingSetFrame(swept, parent);
     swept.used_frame_bytes = rendered.usedBytes;
     swept.frame_fingerprint = rendered.fingerprint;
     return { state: swept, frame: rendered.text, ...rendered };
 }
-/** Observe or advance one native turn, deduplicating native event/turn identity.
- *  A host that gets the rules as a block of their own sets `omitGoldenRules`. */
-export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, preserveFingerprints = false, omitGoldenRules = false) {
+/** Observe or advance one native turn, deduplicating native event/turn identity. */
+export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, preserveFingerprints = false) {
     const scope = wsScope(scopeInput);
     if (!scope)
         return { frame: '', fingerprint: wsEmptyFingerprint(), changed: false };
@@ -6289,14 +5955,10 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
         ? undefined
         : eventId;
     if (!wsRememberEvent(state, boundaryEventId)) {
-        const rendered = renderWorkingSetFrame(state, parent, {
-            omitGoldenRules,
-            rulesSent: wsTrustedRulesMark(scope, state)
-        });
+        const rendered = renderWorkingSetFrame(state, parent);
         return {
             frame: rendered.text,
             fingerprint: rendered.fingerprint,
-            goldenFingerprint: rendered.goldenFingerprint,
             changed: false,
             duplicateEvent: true
         };
@@ -6307,25 +5969,21 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
         if (boundaryEventId) {
             await persistWorkingSet(scope, state);
         }
-        const rendered = renderWorkingSetFrame(state, parent, {
-            omitGoldenRules,
-            rulesSent: wsTrustedRulesMark(scope, state)
-        });
+        const rendered = renderWorkingSetFrame(state, parent);
         return {
             frame: rendered.text,
             fingerprint: rendered.fingerprint,
-            goldenFingerprint: rendered.goldenFingerprint,
             changed: false
         };
     }
     const advanced = await advanceWorkingSetTurn(state, scope.namespace, scope.sessionId, scope.projectRoot, [], wsExpansion);
     advanced.active_turn_id = newTurn ? turnId : advanced.active_turn_id;
-    const final = wsFinalize(advanced, scope, parent, omitGoldenRules);
+    const final = wsFinalize(advanced, parent);
     const changedBeforePreserve = final.fingerprint !== before.frame_fingerprint ||
         final.state.turn_seq !== before.turn_seq;
     if (!preserveFingerprints) {
         if (before.last_injected_fingerprint !== wsEmptyFingerprint() &&
-            renderWorkingSetFrame({ ...final.state, turn_seq: before.turn_seq }, parent, { rulesSent: wsTrustedRulesMark(scope, final.state) }).fingerprint === before.last_injected_fingerprint) {
+            renderWorkingSetFrame({ ...final.state, turn_seq: before.turn_seq }, parent).fingerprint === before.last_injected_fingerprint) {
             final.state.last_injected_fingerprint = final.fingerprint;
             rememberWorkingSetInjection(scope, final.fingerprint);
         }
@@ -6349,17 +6007,15 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
             // does not record.
             frame: '',
             fingerprint: final.state.frame_fingerprint,
-            goldenFingerprint: final.state.golden_injected_fingerprint,
             changed: false
         };
     return {
         frame: final.frame,
         fingerprint: final.fingerprint,
-        goldenFingerprint: final.goldenFingerprint,
         changed: changedBeforePreserve
     };
 }
-async function runWorkingSetContextCycleInternal(scopeInput, markInjected, omitGoldenRules = false) {
+async function runWorkingSetContextCycleInternal(scopeInput, markInjected) {
     const scope = wsScope(scopeInput);
     if (!scope)
         return {
@@ -6373,7 +6029,7 @@ async function runWorkingSetContextCycleInternal(scopeInput, markInjected, omitG
     const hadOwnState = wsHasOwnPersistedState(scope);
     const state = await loadWorkingSet(scope);
     const parent = wsActiveParent(scope);
-    const final = wsFinalize(state, scope, parent, omitGoldenRules);
+    const final = wsFinalize(state, parent);
     const remembered = workingSetInjectionFingerprints.get(workingSetInjectionKey(scope));
     const changed = final.fingerprint !== state.frame_fingerprint ||
         (final.fingerprint !== state.last_injected_fingerprint &&
@@ -6382,19 +6038,15 @@ async function runWorkingSetContextCycleInternal(scopeInput, markInjected, omitG
         return {
             frame: final.frame,
             fingerprint: final.fingerprint,
-            goldenFingerprint: final.goldenFingerprint,
             changed: false,
             hadOwnState
         };
     // A call with nothing to show does not take the shared slot: another
     // session's working set may be in it.
-    if (omitGoldenRules &&
-        !hadOwnState &&
-        !workingSetFrameHasContent(final.frame))
+    if (!hadOwnState && !workingSetFrameHasContent(final.frame))
         return {
             frame: final.frame,
             fingerprint: final.fingerprint,
-            goldenFingerprint: final.goldenFingerprint,
             changed: false,
             hadOwnState
         };
@@ -6404,14 +6056,13 @@ async function runWorkingSetContextCycleInternal(scopeInput, markInjected, omitG
     return {
         frame: final.frame,
         fingerprint: final.fingerprint,
-        goldenFingerprint: final.goldenFingerprint,
         changed: true,
         hadOwnState
     };
 }
 /** Render current state without advancing turns or marking touches. */
 export async function runWorkingSetContextCycle(scopeInput, eventId) {
-    return runWorkingSetContextCycleInternal(scopeInput, true, true);
+    return runWorkingSetContextCycleInternal(scopeInput, true);
 }
 /** Linear, bounded extraction of explicit prompt anchors (no model parsing). */
 function wsPromptAnchors(promptText, projectRoot) {
@@ -6511,7 +6162,7 @@ export async function runWorkingSetPromptCycle(input) {
     if (newTurn)
         state.active_turn_id = input.turnId;
     const parent = wsActiveParent(scope);
-    const final = wsFinalize(state, scope, parent, true);
+    const final = wsFinalize(state, parent);
     const changed = final.fingerprint !== before.frame_fingerprint ||
         final.state.turn_seq !== before.turn_seq;
     if (!wsLeavesSlotAlone(scope, final.frame))
@@ -6519,7 +6170,6 @@ export async function runWorkingSetPromptCycle(input) {
     return {
         frame: final.frame,
         fingerprint: final.fingerprint,
-        goldenFingerprint: final.goldenFingerprint,
         changed,
         activatedIds: activation.activatedIds
     };
@@ -6586,7 +6236,7 @@ export async function markWorkingSetTouches(scopeInput, touched, eventId) {
         else
             state.young_gen.push(node);
     }
-    const final = wsFinalize(state, scope, parent, true);
+    const final = wsFinalize(state, parent);
     if (!wsLeavesSlotAlone(scope, final.frame))
         await persistWorkingSet(scope, final.state);
 }
@@ -6611,7 +6261,7 @@ export async function runWorkingSetToolCycle(input) {
         // finalize and persist here, and report "changed" from the same
         // not-injected rule the live path uses (F0521).
         const parent = wsActiveParent(scope);
-        const final = wsFinalize(current, scope, parent, true);
+        const final = wsFinalize(current, parent);
         const changed = final.fingerprint !== beforeInjected;
         if (changed && !input.advanceTurn && !input.subagent) {
             final.state.last_injected_fingerprint = final.fingerprint;
@@ -6622,7 +6272,6 @@ export async function runWorkingSetToolCycle(input) {
         return {
             frame: final.frame,
             fingerprint: final.fingerprint,
-            goldenFingerprint: final.goldenFingerprint,
             changed,
             replacementText: null,
             dehydrated: false
@@ -6653,7 +6302,7 @@ export async function runWorkingSetToolCycle(input) {
     }
     const state = await loadWorkingSet(scope);
     const parent = wsActiveParent(scope);
-    const final = wsFinalize(state, scope, parent, true);
+    const final = wsFinalize(state, parent);
     // The send decision is "this frame was never injected", nothing else: a
     // stale frame_fingerprint leg must not resend an already-injected frame
     // (F0471), and an unsent frame must go out even when the frame itself is
@@ -6663,7 +6312,7 @@ export async function runWorkingSetToolCycle(input) {
     // docs/extend/harness-plugins.md#composite-delivery-invariant.
     const changed = final.fingerprint !== beforeInjected;
     // A subagent shares its parent's session file: recording the mark here
-    // would tell the main agent that its still-owed rule was already sent.
+    // would tell the main agent that its still-owed frame was already sent.
     if (changed && !input.advanceTurn && !input.subagent) {
         final.state.last_injected_fingerprint = final.fingerprint;
         rememberWorkingSetInjection(scope, final.fingerprint);
@@ -6673,7 +6322,6 @@ export async function runWorkingSetToolCycle(input) {
     return {
         frame: final.frame,
         fingerprint: final.fingerprint,
-        goldenFingerprint: final.goldenFingerprint,
         changed,
         replacementText: null,
         dehydrated: false
@@ -6695,14 +6343,10 @@ export async function workingSetInjection(scope, cycle, options) {
         if (!active)
             return '';
         const state = await loadWorkingSet(active);
-        const rulesSent = wsTrustedRulesMark(active, state);
-        const lean = renderWorkingSetFrame(state, wsActiveParent(active), {
-            omitGoldenRules: true,
-            rulesSent
-        });
-        if (!options?.subagent && !wsLeavesSlotAlone(active, lean.text))
-            await persistInjectionMarks(active, rulesSent || wsEmptyFingerprint(), sessionStart ? lean.fingerprint : null, state, wsSha(lean.text));
-        return lean.text;
+        const { text, fingerprint } = renderWorkingSetFrame(state, wsActiveParent(active));
+        if (!options?.subagent && !wsLeavesSlotAlone(active, text))
+            await persistInjectionMarks(active, sessionStart ? fingerprint : null, fingerprint);
+        return text;
     }
     catch (error) {
         const text = typeof cycle.frame === 'string' ? cycle.frame : '';
@@ -6717,21 +6361,21 @@ export async function workingSetInjection(scope, cycle, options) {
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export async function persistInjectionMarks(scope, golden, last, fallback, delivered) {
+export async function persistInjectionMarks(scope, last, delivered) {
     const active = wsScope(scope);
     if (active === null)
         return;
     if (isHomeWithoutGit(active.projectRoot)) {
         // `~/.NeuroStrata` belongs to SynapticMesh: nothing is written there, so
-        // the mark is lost and the rules will be resent. Say so instead of
+        // the mark is lost and the frame may be sent again. Say so instead of
         // letting the frame go out as if it had been recorded (#670 P2-1).
-        warnSessionFile(`persistInjectionMarks:home:${active.projectRoot}`, `${active.projectRoot} is the home folder without a project marker; Golden Rule injection marks were not persisted and the rules may be sent again.`);
+        warnSessionFile(`persistInjectionMarks:home:${active.projectRoot}`, `${active.projectRoot} is the home folder without a project marker; working-set injection marks were not persisted and the frame may be sent again.`);
         return;
     }
     // Synchronous: the write is done before this returns. A false result
     // (lock not acquired, state dir refused, or an invalid state) leaves a
     // sent frame unmarked, so it is named instead of silently retried: the
-    // failure mode is a duplicate resend, never a lost rule (#706 F2).
+    // failure mode is a duplicate resend, never a lost frame (#706 F2).
     let ran = false;
     let validated = false;
     let refused = false;
@@ -6769,9 +6413,6 @@ export async function persistInjectionMarks(scope, golden, last, fallback, deliv
         }
         const next = wsValidateState(wsMergeDeliveredMarks({
             ...base,
-            golden_injected_fingerprint: golden,
-            // Bind the mark to this project and session: the MAC names both.
-            golden_injected_mac: wsGoldenMarkMac(active.projectRoot, active.sessionId, golden),
             ...(last === null ? {} : { last_injected_fingerprint: last }),
             ...(delivered === undefined
                 ? {}
@@ -6787,11 +6428,11 @@ export async function persistInjectionMarks(scope, golden, last, fallback, deliv
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
     if (!ran)
-        warnSessionFile(`persistInjectionMarks:unavailable:${active.projectRoot}`, 'Golden Rule injection marks could not be persisted because the session state could not be locked/read; the rules may be sent again.');
+        warnSessionFile(`persistInjectionMarks:unavailable:${active.projectRoot}`, 'Working-set injection marks could not be persisted because the session state could not be locked/read; the frame may be sent again.');
     else if (!validated && !refused)
-        warnSessionFile(`persistInjectionMarks:invalid:${active.projectRoot}`, 'Golden Rule injection marks were rejected by working-set validation; the rules may be sent again.');
+        warnSessionFile(`persistInjectionMarks:invalid:${active.projectRoot}`, 'Working-set injection marks were rejected by working-set validation; the frame may be sent again.');
     else if (!persisted)
-        warnSessionFile(`persistInjectionMarks:${active.projectRoot}`, 'Golden Rule injection marks were not persisted; the rules may be sent again.');
+        warnSessionFile(`persistInjectionMarks:${active.projectRoot}`, 'Working-set injection marks were not persisted; the frame may be sent again.');
 }
 // Tool output (stdout / file contents) is not user or assistant speech: intent
 // markers such as TODO:/defer found there are code or log noise, not a task
@@ -7493,7 +7134,7 @@ export function renderGoldenRules(reply, room, stale = false) {
         const { rules, notShown } = reply;
         lines = rules.map((rule) => wsGoldenProjection(rule, rule.text)).join('');
         if (notShown.length > 0)
-            lines += wsRulesNotShownLine(notShown.map((id) => ({ id, summary: '', key: id })), notShown.length);
+            lines += wsRulesNotShownLine(notShown, notShown.length);
     }
     if (lines === '')
         return '';
@@ -7601,7 +7242,7 @@ export async function rulesForHook(opts) {
                 giveBack(reply);
                 const ids = [...reply.rules.map((rule) => rule.id), ...reply.notShown];
                 for (const named of [ids, ids.slice(0, 1)]) {
-                    text = goldenRulesBlock(wsRulesNotShownLine(named.map((id) => ({ id, summary: '', key: id })), ids.length, 'not shown in this hook; read it with neurostrata_get_memory'));
+                    text = goldenRulesBlock(wsRulesNotShownLine(named, ids.length, 'not shown in this hook; read it with neurostrata_get_memory'));
                     if (Buffer.byteLength(text) <= hardRoom)
                         return text;
                 }
@@ -9479,7 +9120,7 @@ async function deliverTaskFrame(event, config, sessionId) {
     if (loaded.status !== 'valid' || !loaded.parent)
         return;
     const active = sessionOwnParent(loaded.parent, scope.sessionId);
-    const cycle = await runWorkingSetContextCycleInternal(scope, true, true);
+    const cycle = await runWorkingSetContextCycleInternal(scope, true);
     if (Array.isArray(event.system) && Array.isArray(event.messages)) {
         // OpenCode builds both lists anew for each model call, so the frame goes
         // into every call. An unchanged call folds no messages.
@@ -9513,9 +9154,7 @@ async function deliverTaskFrame(event, config, sessionId) {
         // The in-memory resend mark must name the frame the cycle comparator
         // will re-derive from this same reloaded state, not the pre-reload
         // cycle fingerprint.
-        rememberWorkingSetInjection(scope, renderWorkingSetFrame(state, deliveredParent, {
-            rulesSent: wsTrustedRulesMark(scope, state)
-        }).fingerprint);
+        rememberWorkingSetInjection(scope, renderWorkingSetFrame(state, deliveredParent).fingerprint);
     }
     else {
         if (cycle.changed && workingSetFrameHasContent(cycle.frame))

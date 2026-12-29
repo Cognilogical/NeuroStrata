@@ -719,13 +719,10 @@ function createOpenClawShim() {
     )
     if (scope) {
       try {
-        // The frame goes without the rules: they are a block of their own.
         const result = await runWorkingSetTurnBoundary(
           scope,
           eventId('onTurnEnd', turn.turnId),
-          turn.turnId,
-          false,
-          true
+          turn.turnId
         )
         // A turn that changed nothing must not get the frame again (F0595).
         deliverWorkingSetFrame(turn, result.frame, result.changed)

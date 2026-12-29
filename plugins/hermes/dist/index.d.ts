@@ -899,11 +899,9 @@ export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
 /** The `ids:` manifest of a Golden Rules Not Shown line is one joined list, not
  *  one summary. It starts at the same 512-byte size as
  *  WORKING_SET_SUMMARY_MAX_BYTES but is a separate budget: changing the cap on
- *  a rule's text must not silently resize the id manifest (or the reverse). */
+ *  a working-set line must not silently resize the id manifest (or the
+ *  reverse). */
 export declare const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512;
-/** A Golden Rule node keeps its whole text (rule 7760cf16): this bound only
- *  guards the state file; a rule over it is refused, never cut. */
-export declare const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES: number;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
 export declare const WORKING_SET_FRAME_CLOSE = "[NeuroStrata End Active Context]";
 export declare const WORKING_SET_MAX_EDGES = 128;
@@ -912,7 +910,7 @@ export declare const WORKING_SET_HOT_TAIL_MESSAGES = 12;
 export declare const WORKING_SET_TIER0_OPEN = "[NeuroStrata Golden Rules \u2014 IMMORTAL PREFIX]";
 export declare const WORKING_SET_TIER0_CLOSE = "[NeuroStrata End Immortal Prefix]";
 export declare const WORKING_SET_STRIDE_MARKER = "[NeuroStrata Quantized History Stride ";
-export type WorkingSetNodeKind = 'task_header' | 'golden_rule' | 'file' | 'symbol' | 'memory' | 'ast_summary' | 'conceptual_bridge' | 'recall_text';
+export type WorkingSetNodeKind = 'task_header' | 'file' | 'symbol' | 'memory' | 'ast_summary' | 'conceptual_bridge' | 'recall_text';
 export type WorkingSetTier = 'Immortal' | 'PinnedRoot' | 'YoungGen' | 'EvictedStub';
 export type WorkingSetGcAction = 'retain_full' | 'promote_to_young_gen' | 'demote_to_stub' | 'retain_stub';
 export type WorkingSetCacheTier = 'Tier0SystemPrefix' | 'Tier1QuantizedHistory' | 'Tier2TailDelta' | 'EvictedHeapStub';
@@ -1006,9 +1004,8 @@ export interface WorkingSetState {
     session_id: string;
     epoch: number;
     turn_seq: number;
-    /** Retired rotation counter, kept so older session files still load. The
-     *  deferred Golden Rule window now follows the delivered rules mark
-     *  (`golden_injected_fingerprint`); nothing reads or advances this. */
+    /** Retired counter, kept so older session files still load; nothing reads
+     *  or advances it. */
     rule_window_seq: number;
     active_turn_id: string | null;
     recent_event_ids: string[];
@@ -1017,15 +1014,8 @@ export interface WorkingSetState {
     used_frame_bytes: number;
     frame_fingerprint: string;
     last_injected_fingerprint: string;
-    /** sha of the Golden Rule lines last sent to the agent (empty fingerprint
-     *  when never sent); lets later frames omit an unchanged rules block. */
-    golden_injected_fingerprint: string;
-    /** Keyed integrity of `golden_injected_fingerprint` (HMAC under the
-     *  project's injection key, bound to the session id). A mark without a
-     *  matching MAC is treated as never sent (F0587). Empty when unset. */
-    golden_injected_mac: string;
-    /** sha of the exact text the injection gate last delivered, after any
-     *  omitted-rules re-render. Audit mark only: send decisions read
+    /** sha of the exact text the injection gate last delivered. Audit mark
+     *  only: send decisions read
      *  `last_injected_fingerprint` (F0524/F0591). Empty when never delivered. */
     last_delivered_fingerprint: string;
     roots: WorkingSetNode[];
@@ -1040,7 +1030,6 @@ export interface ActiveSessionState {
     session_id?: string;
     task_id?: string;
     status?: string;
-    golden_rules?: string[];
     conceptual_bridges?: unknown[];
     subagent_prompt_injection?: string;
     claude_session_dirs?: Record<string, string>;
@@ -1048,15 +1037,10 @@ export interface ActiveSessionState {
     [key: string]: unknown;
 }
 export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promise<WorkingSetNode | WorkingSetStub | null>;
-/** Test seam: how many working-set hashes have been taken so far, so a test
- *  measures the cursor search in hashes rather than in wall-clock time. */
-export declare function wsShaCallsForTesting(): number;
 /** Internal seams for the working-set tests in `test.mjs`. */
 export declare const __workingSetTest: {
     projectId(projectRoot: string): string | null;
     truncateEscapedToken(text: string, maxBytes: number): string;
-    goldenMarkMac(projectRoot: string, sessionId: string, golden: string): string;
-    injectionKeyPath(projectRoot: string): string;
 };
 /** Mirrors the first-match Rust/Lean working-set decision table exactly. */
 export declare function evaluateWorkingSetEviction(input: {
@@ -1123,53 +1107,12 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
  */
 export declare function recordReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<void>;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here.
- *
- *  `rulesSent` is the Golden Rule mark the caller has verified as delivered
- *  (its MAC checked, see `wsTrustedRulesMark`); it picks the next window of
- *  rules that do not fit. Leave it out, or pass '' at a session start, and
- *  the window starts at the list head.
- */
-export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
-    omitGoldenRules?: boolean;
-    rulesSent?: string;
-}): {
+ *  The Golden Rules are a block of their own, never part of it. */
+export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>): {
     text: string;
     usedBytes: number;
     fingerprint: string;
-    goldenFingerprint: string;
-    /** Which Golden Rule rendering arm produced the frame: a test-visible
-     *  marker so a branch is asserted, never inferred from its output. */
-    goldenBranch: 'none' | 'full' | 'partial';
 };
-/** One Golden Rule as a frame sees it. `id` is the frame id; `key` is the
- *  memory id the rule's text names (the session file writes a rule as
- *  `[<type>] <memory id>: <text>`), which a Not Shown line lists and which
- *  the session file's left-out ids name. */
-type WsGoldenRuleRef = {
-    id: string;
-    summary: string;
-    key?: string;
-};
-/** One window of Golden Rules: the text a frame carries for them and the
- *  mark the injection gate records once it is delivered. */
-export interface WsRuleWindow {
-    body: string;
-    fingerprint: string;
-    branch: 'none' | 'full' | 'partial';
-    /** Index of the window's first rule. */
-    start: number;
-    /** How many rules it shows whole, from `start` on, wrapping. */
-    shown: number;
-}
-export declare function wsDecideRuleWindow(input: {
-    rules: WsGoldenRuleRef[];
-    unresolved: string[];
-    unnamed: number;
-    sent: string;
-    room: number;
-}): WsRuleWindow;
-/** Test seam: the window of rules a frame with `room` bytes for them gets. */
-export declare function renderRuleWindowForTesting(state: WorkingSetState, activeSession: Record<string, unknown>, room: number, sent?: string): WsRuleWindow;
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0.
  *  The Golden Rules are a block of their own, outside this budget. */
 export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, options?: {
@@ -1222,12 +1165,10 @@ export declare function deliverWorkingSetFrame(sink: unknown, frame: string, cha
  */
 export declare function sessionOwnParent(parent: Record<string, unknown>, sessionId: string | undefined): Record<string, unknown>;
 export declare function wsSyncBridges(state: WorkingSetState, parent: Record<string, unknown>): void;
-/** Observe or advance one native turn, deduplicating native event/turn identity.
- *  A host that gets the rules as a block of their own sets `omitGoldenRules`. */
-export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string, preserveFingerprints?: boolean, omitGoldenRules?: boolean): Promise<{
+/** Observe or advance one native turn, deduplicating native event/turn identity. */
+export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string, preserveFingerprints?: boolean): Promise<{
     frame: string;
     fingerprint: string;
-    goldenFingerprint?: string;
     changed: boolean;
     duplicateEvent?: boolean;
 }>;
@@ -1235,7 +1176,6 @@ export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, e
 export declare function runWorkingSetContextCycle(scopeInput: WorkingSetScope, eventId?: string): Promise<{
     frame: string;
     fingerprint: string;
-    goldenFingerprint?: string;
     changed: boolean;
     hadOwnState: boolean;
 }>;
@@ -1248,7 +1188,6 @@ export declare function runWorkingSetPromptCycle(input: {
 }): Promise<{
     frame: string;
     fingerprint: string;
-    goldenFingerprint?: string;
     changed: boolean;
     activatedIds: string[];
 }>;
@@ -1269,7 +1208,6 @@ export declare function runWorkingSetToolCycle(input: {
 }): Promise<{
     frame: string;
     fingerprint: string;
-    goldenFingerprint?: string;
     changed: boolean;
     /** @deprecated Results are never replaced; always null. */
     replacementText: null;
@@ -1297,7 +1235,7 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: Worki
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState, delivered?: string): Promise<void>;
+export declare function persistInjectionMarks(scope: WorkingSetScope, last: string | null, delivered?: string): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 /**
