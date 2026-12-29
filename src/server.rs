@@ -15565,7 +15565,7 @@ async fn handle_search_memory(
         // asked domain's rows without falling back.
         let fell_back = domain_requested
             && mode == crate::traits::DomainMatchMode::Vector
-            && crate::search::page_fell_back(&slugs, &results);
+            && crate::domain::page_fell_back(&slugs, &results);
         let scan_line = |report| {
             crate::search::append_scan_incomplete_line(
                 report,
