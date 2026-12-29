@@ -348,55 +348,40 @@ async fn file_touch_plan_rows_follow_the_callers_read_access() {
 
 /// A public row in `global` with the same id as a restricted file rule does
 /// not let the restricted rule through: any row of that id the caller may
-/// not read keeps it out. An ordinary write refuses such a collision, so the
-/// global copy is written directly, as an import that kept the id might.
+/// not read keeps it out. The default store keys rows by id alone, so such a
+/// pair exists only in a custom store, as the test store allows.
 #[tokio::test]
 async fn a_public_global_row_with_the_same_id_does_not_admit_a_restricted_file_rule() {
     let ns = "PlanFileSameIdNs";
-    let (_tmp, store, emb, file) = file_rule_fixture(
-        ns,
-        vec![(
-            "same-id-0",
-            "ALICE_ONLY_SAME_ID_SECRET",
-            serde_json::json!({ "governs": ["src/lib.rs"], "visible_to": ["alice"] }),
-        )],
-    )
-    .await;
-    let lb = crate::traits::VectorStore::as_any(store.as_ref())
-        .downcast_ref::<crate::store::ladybug::LadybugStore>()
-        .unwrap();
-    lb.create_rows_for_test(
-        "global",
-        "same-id",
-        1,
-        &[0.0; 4],
-        &fact("public global copy", "kenton", serde_json::json!({})),
-    )
-    .await
-    .unwrap();
-    let both = store
-        .get_many(&[ns, "global"], &["same-id-0".to_string()])
+    let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+    let restricted = fact(
+        "ALICE_ONLY_SAME_ID_SECRET",
+        "kenton",
+        serde_json::json!({ "visible_to": ["alice"] }),
+    );
+    let public = fact("public global copy", "kenton", serde_json::json!({}));
+    store
+        .upsert(ns, "same-id", vec![0.0; 4], restricted)
         .await
         .unwrap();
-    assert_eq!(both.len(), 2, "{both:?}");
-    let plan_args = serde_json::json!({ "namespace": ns, "files": [file], "max_items": 20 });
-    let plan = with_authenticated_principal_for_test(
-        "bob",
-        handle_context_plan(&plan_args, emb.clone(), store.clone()),
-    )
-    .await;
-    assert!(!plan.contains("ALICE_ONLY_SAME_ID_SECRET"), "{plan}");
-    let touch_args =
-        serde_json::json!({ "namespace": ns, "trigger": "file_touch", "files": [file] });
-    let ledger = crate::context::delivered::DeliveredLedger::default();
-    let reply =
-        with_authenticated_principal_for_test("bob", file_touch_plan(&touch_args, &store, &ledger))
-            .await;
-    assert!(!reply.contains("ALICE_ONLY_SAME_ID_SECRET"), "{reply}");
-    let alice = with_authenticated_principal_for_test(
-        "alice",
-        handle_context_plan(&plan_args, emb.clone(), store.clone()),
-    )
-    .await;
-    assert!(alice.contains("ALICE_ONLY_SAME_ID_SECRET"), "{alice}");
+    store
+        .upsert("global", "same-id", vec![0.0; 4], public.clone())
+        .await
+        .unwrap();
+    store
+        .upsert("global", "public-only", vec![0.0; 4], public)
+        .await
+        .unwrap();
+    let ids = vec!["same-id".to_string(), "public-only".to_string()];
+    let bob = readable_file_hit_ids(&store, ns, &ids, "bob")
+        .await
+        .unwrap();
+    assert_eq!(
+        bob,
+        std::collections::HashSet::from(["public-only".to_string()])
+    );
+    let alice = readable_file_hit_ids(&store, ns, &ids, "alice")
+        .await
+        .unwrap();
+    assert_eq!(alice.len(), 2, "{alice:?}");
 }
