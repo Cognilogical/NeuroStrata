@@ -30,12 +30,12 @@ changes come from that save. One path, not two.
   rows listed is missed, even an eligible near one.
   The nudge is advisory, as it is today.
 - Correcting a listed rule uses the tools as they are: supersede every
-  rule or fact the ruling changes, including rows that repeat the same old
-  rule, with its whole corrected text and the ruling's reason. The saved
+  rule or fact the ruling changes, including stored duplicates of one it
+  changes, with its whole corrected text and the ruling's reason. The saved
   ruling is kept: the nudge asks the agent to keep it and never asks for an archive (collaborator, 28 Dec). The nudge spells out these steps (Change 2). No new
   argument on any memory tool. Known costs, accepted: the ruling may stay
   live beside the corrected rule that contains it, so search may return
-  both; correcting several repeats of one old rule may leave several live
+  both; correcting several stored duplicates of one rule may leave several live
   corrected copies; a reworded copy of an existing rule that the ruling
   does not change may stay live beside it; and a missed, refused or failed
   supersede may leave the old rule live. In exchange the nudge never asks
@@ -89,7 +89,7 @@ nudges, so they are not counted.
    row that says the same thing, not one the ruling changes.
    The conditions match the cases the reviews raised: no list (exact reuse:
    nothing newly saved, stop), an empty list after a failed lookup (nothing
-   to correct), several changed rows and repeats of one old rule (supersede
+   to correct), several changed rows and stored duplicates of one rule (supersede
    each), a refused or failed supersede (reported), and facts as well as
    rules, as today's nudge covers both. The nudge asks the agent to keep
    the save in each of these cases while it corrects the rules.
@@ -192,7 +192,7 @@ Checked every function, constant and store call the nudge search uses:
   add_memory gap for every save, outside this change.
 - A supersede of a row another session archived meanwhile carries the
   archive marker forward: an existing supersede gap, outside this change.
-- Several rules changed by one ruling, and repeats of one old rule: the
+- Several rules changed by one ruling, and stored duplicates of one rule: the
   nudge says to supersede every rule or fact the ruling changes.
 - Search before the save, and a `waits_on` argument on supersede: dropped.
 - Test files that hold unrelated coverage: kept and moved.
