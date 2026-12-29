@@ -313,42 +313,56 @@ async fn a_transition_action_does_not_reach_a_replaced_task() {
     let (live, vector, row) = owned_task().await;
     store.upsert("MyProj", &live, vector, row).await.unwrap();
     let outcome = start(live.clone()).await;
-    let Ok(ActionApplyOutcome::Applied { receipt_id, .. }) = outcome else {
-        panic!("{outcome:?}");
-    };
+    assert!(
+        matches!(outcome, Ok(ActionApplyOutcome::Applied { .. })),
+        "{outcome:?}"
+    );
 
-    // Replaced after the apply: the undo is refused too, forced or not, and
-    // the old row keeps its status and history.
-    let (vector, mut row) = store.get("MyProj", &live).await.unwrap().unwrap();
-    row.metadata["superseded_by"] = json!("task-new");
-    store.upsert("MyProj", &live, vector, row).await.unwrap();
-    let (_, before) = store.get("MyProj", &live).await.unwrap().unwrap();
-    for force in [false, true] {
-        let reverted = revert_action(
-            ladybug,
-            &RevertInvocation {
-                namespace: "MyProj".to_string(),
-                receipt_id: receipt_id.clone(),
-                security: ActionSecurityContext {
-                    session_id: None,
-                    authenticated_principal: "admin".to_string(),
-                    requested_principal: None,
+    // Replaced after the apply, by any marker the store reads: the undo is
+    // refused too, forced or not, and the old row keeps its status and history.
+    for marker in [
+        json!("task-new"),
+        json!(["task-new"]),
+        json!({ "id": "task-new" }),
+        json!(7),
+    ] {
+        let (id, vector, row) = owned_task().await;
+        store.upsert("MyProj", &id, vector, row).await.unwrap();
+        let outcome = start(id.clone()).await;
+        let Ok(ActionApplyOutcome::Applied { receipt_id, .. }) = outcome else {
+            panic!("{marker}: {outcome:?}");
+        };
+        let (vector, mut row) = store.get("MyProj", &id).await.unwrap().unwrap();
+        row.metadata["superseded_by"] = marker.clone();
+        store.upsert("MyProj", &id, vector, row).await.unwrap();
+        let (_, before) = store.get("MyProj", &id).await.unwrap().unwrap();
+        for force in [false, true] {
+            let reverted = revert_action(
+                ladybug,
+                &RevertInvocation {
+                    namespace: "MyProj".to_string(),
+                    receipt_id: receipt_id.clone(),
+                    security: ActionSecurityContext {
+                        session_id: None,
+                        authenticated_principal: "admin".to_string(),
+                        requested_principal: None,
+                    },
+                    force,
                 },
-                force,
-            },
-            &*emb(),
-        )
-        .await;
-        assert!(
-            matches!(&reverted, Err(ActionError::ConflictWithNewerVersion { superseded_by, .. })
-                if *superseded_by == format!("task:{live}:inactive")),
-            "force {force}: {reverted:?}"
-        );
-        let (_, after) = store.get("MyProj", &live).await.unwrap().unwrap();
-        assert_eq!(
-            after.metadata["task"], before.metadata["task"],
-            "force {force}"
-        );
+                &*emb(),
+            )
+            .await;
+            assert!(
+                matches!(&reverted, Err(ActionError::ConflictWithNewerVersion { superseded_by, .. })
+                    if *superseded_by == format!("task:{id}:inactive")),
+                "{marker}, force {force}: {reverted:?}"
+            );
+            let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
+            assert_eq!(
+                after.metadata["task"], before.metadata["task"],
+                "{marker}, force {force}"
+            );
+        }
     }
 
     for marker in [
