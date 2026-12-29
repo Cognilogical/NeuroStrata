@@ -205,16 +205,26 @@ pub fn names_an_owner_for_ruling(text: &str) -> bool {
     // Owner phrases and clause ends are found once, and each marker's pass
     // walks the clause ends forward once, so the work is linear in the note
     // instead of a rescan of every clause (#1057).
-    // earliest_end_from[p] is the smallest end of an owner phrase starting at
-    // or after byte p.
-    let mut earliest_end_from = vec![usize::MAX; text.len() + 1];
-    for marker in RULING_OWNER_MARKERS {
-        for (start, end) in marker_phrase_spans(text, marker) {
-            earliest_end_from[start] = earliest_end_from[start].min(end);
-        }
+    // Owner phrase spans in start order. Each marker's spans come sorted, so
+    // merging the few lists keeps this linear, with memory per phrase rather
+    // than per byte of the note.
+    let lists: Vec<Vec<(usize, usize)>> = RULING_OWNER_MARKERS
+        .iter()
+        .map(|marker| marker_phrase_spans(text, marker).collect())
+        .collect();
+    let mut heads = vec![0usize; lists.len()];
+    let mut owners: Vec<(usize, usize)> = Vec::new();
+    while let Some(i) = (0..lists.len())
+        .filter(|&i| heads[i] < lists[i].len())
+        .min_by_key(|&i| lists[i][heads[i]].0)
+    {
+        owners.push(lists[i][heads[i]]);
+        heads[i] += 1;
     }
-    for p in (0..text.len()).rev() {
-        earliest_end_from[p] = earliest_end_from[p].min(earliest_end_from[p + 1]);
+    // earliest_end[i] is the smallest end among owners[i..].
+    let mut earliest_end = vec![usize::MAX; owners.len() + 1];
+    for i in (0..owners.len()).rev() {
+        earliest_end[i] = earliest_end[i + 1].min(owners[i].1);
     }
     let clause_ends: Vec<usize> = text
         .match_indices(['.', '!', '?', '\n'])
@@ -225,6 +235,9 @@ pub fn names_an_owner_for_ruling(text: &str) -> bool {
         // Index of the first clause end after the current marker; markers
         // come in increasing order, so it only moves forward.
         let mut next_end = 0;
+        // Index of the first owner phrase starting at or after the clause
+        // start, which also only moves forward within a pass.
+        let mut next_owner = 0;
         let mut from = 0;
         while let Some(rel) = find_ascii_ci(&text[from..], marker) {
             let idx = from + rel;
@@ -260,7 +273,13 @@ pub fn names_an_owner_for_ruling(text: &str) -> bool {
             // An owner phrase lies wholly in the clause. A clause starts after
             // whitespace and ends after punctuation, so a phrase there is
             // whole in the clause exactly when it is whole in the note.
-            if earliest_end_from[clause_start] <= clause_end {
+            while owners
+                .get(next_owner)
+                .is_some_and(|&(s, _)| s < clause_start)
+            {
+                next_owner += 1;
+            }
+            if earliest_end[next_owner] <= clause_end {
                 return true;
             }
         }
@@ -414,6 +433,7 @@ impl<'a> RulingClauseScan<'a> {
 
     /// Reads up to byte `idx`, a char boundary not before the last one asked.
     fn read_to(&mut self, idx: usize) {
+        debug_assert!(idx >= self.pos, "RulingClauseScan reads forward only");
         while self.pos < idx {
             let at = self.pos;
             let c = self.text[at..]
@@ -577,6 +597,9 @@ mod tests {
         assert!(names_an_owner("Owner: skip the rerun"));
         assert!(!names_an_owner("homeowner: skip the rerun"));
         assert!(!names_an_owner("the owner:less build"));
+        // An underscore joins words, so "x_owner ok" names no owner (#1057).
+        assert!(!names_an_owner_for_ruling("decided, x_owner ok"));
+        assert!(names_an_owner_for_ruling("decided, owner ok"));
         // P3-15: a person named without the word "owner" is a documented
         // false negative, not an owner citation.
         assert!(!names_an_owner("Alice ruled: skip the rerun"));
@@ -836,7 +859,7 @@ mod tests {
     /// first marker.
     #[test]
     fn a_note_of_twenty_thousand_markers_is_scanned_in_linear_time() {
-        let limit = std::time::Duration::from_secs(10);
+        let limit = std::time::Duration::from_secs(3);
         let negated = format!("not {}", "owner wants ".repeat(20_000));
         let negated_clauses = "not decided, ".repeat(20_000);
         let unowned = "decided ".repeat(20_000);
@@ -1022,6 +1045,9 @@ mod tests {
             "\u{212a}",
             "said",
             "it",
+            "x_owner ok",
+            "_owner:",
+            "owner_",
         ];
         let mut state: u64 = 0x1057_1057;
         let mut next = move || {
