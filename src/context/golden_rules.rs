@@ -25,6 +25,9 @@ pub struct GoldenArgs {
     pub namespace: String,
     pub give_back_only: bool,
     pub max_bytes: Option<usize>,
+    /// Every rule in this one reply, for a host that rebuilds its prompt on
+    /// each model call and so keeps nothing between calls.
+    pub whole_list: bool,
 }
 
 /// Validate the trigger's arguments, refusing with a message that names the
@@ -43,7 +46,7 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
         }
         _ => return Err(NAMESPACE_INVALID.to_string()),
     };
-    for field in ["pending", "stateless", "give_back_only"] {
+    for field in ["pending", "stateless", "give_back_only", "whole_list"] {
         if object.get(field).is_some_and(|v| !v.is_boolean()) {
             return Err(format!("{field} must be a boolean"));
         }
@@ -68,6 +71,17 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
             }
         },
     };
+
+    let flag = |field: &str| object.get(field).and_then(Value::as_bool) == Some(true);
+    let whole_list = flag("whole_list");
+    // A tracked reply would record rules as held, and a byte limit would
+    // leave some out; either contradicts asking for the whole list.
+    if whole_list && !flag("stateless") {
+        return Err("whole_list needs stateless to be true".to_string());
+    }
+    if whole_list && max_bytes.is_some() {
+        return Err("whole_list cannot be combined with max_bytes".to_string());
+    }
 
     let mut args = raw.clone();
     if let Some(v) = object.get("request_id") {
@@ -103,6 +117,7 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
         namespace,
         give_back_only,
         max_bytes,
+        whole_list,
     })
 }
 
@@ -262,6 +277,11 @@ pub async fn golden_rules_plan(
         ),
     };
     let selection = match &reply {
+        // Validation made it stateless, so there is nothing to hold or record.
+        _ if golden.whole_list => crate::task::GoldenSelection {
+            shown: (0..entries.len()).collect(),
+            ..Default::default()
+        },
         None => select(&|_| false),
         Some(rc) => {
             // Held from the held check through the record, with no await
@@ -327,7 +347,24 @@ pub async fn golden_rules_plan(
         .iter()
         .map(|&i| serde_json::json!({"id": id_of(&entries[i])}))
         .collect();
-    plan_reply(golden_rules, not_shown, applied)
+    let reply = plan_reply(golden_rules, not_shown, applied);
+    if golden.whole_list {
+        echo_whole_list(reply)
+    } else {
+        reply
+    }
+}
+
+/// Tells the caller the daemon applied `whole_list`: one that does not know
+/// the argument would ignore it and send a budgeted batch.
+fn echo_whole_list(reply: String) -> String {
+    match serde_json::from_str::<Value>(&reply) {
+        Ok(mut value) => {
+            value["whole_list"] = Value::Bool(true);
+            value.to_string()
+        }
+        Err(_) => reply,
+    }
 }
 
 /// Test-only hooks: `Record` runs after the final epoch check, before
@@ -2817,5 +2854,90 @@ mod plan_tests {
             let next = call(&inner, &ledger, tracked("n")).await;
             assert_eq!(shown(&next), next_want, "{order}");
         }
+    }
+
+    async fn five_large_rules() -> (tempfile::TempDir, Arc<dyn VectorStore>) {
+        let (tmp, store) = temp_store().await;
+        for i in 1..=5 {
+            let id = format!("r{i}");
+            pinned(&store, &id, &sized(&id, 2000)).await;
+        }
+        (tmp, store)
+    }
+
+    fn assert_whole_list_refused(reply: &Value, field: &str) {
+        assert_eq!(reply["ok"], json!(false), "{reply}");
+        let error = reply["error"].as_str().expect("error");
+        assert!(error.contains("whole_list"), "{reply}");
+        assert!(error.contains(field), "{reply}");
+        assert!(reply.get("whole_list").is_none(), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn whole_list_returns_every_rule_past_the_budget() {
+        let (_tmp, store) = five_large_rules().await;
+        let listed: Vec<String> = rows(&store).await.iter().map(|r| r.id.clone()).collect();
+        assert_eq!(listed.len(), 5);
+        let reply = call(
+            &store,
+            &started(),
+            json!({"stateless": true, "whole_list": true}),
+        )
+        .await;
+        assert_ok(&reply, false);
+        assert_eq!(shown(&reply), listed);
+        assert!(not_shown(&reply).is_empty(), "{reply}");
+        assert_eq!(reply["whole_list"], json!(true), "{reply}");
+        for rule in reply["golden_rules"].as_array().expect("rules") {
+            assert_eq!(rule["text"].as_str().expect("text").len(), 2000, "{rule}");
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_list_needs_stateless() {
+        let (_tmp, store) = temp_store().await;
+        for extra in [
+            json!({"whole_list": true}),
+            json!({"whole_list": true, "stateless": false}),
+        ] {
+            let reply = call(&store, &started(), extra).await;
+            assert_whole_list_refused(&reply, "stateless");
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_list_refuses_max_bytes() {
+        let (_tmp, store) = temp_store().await;
+        let extra = json!({"stateless": true, "whole_list": true, "max_bytes": 6500});
+        let reply = call(&store, &started(), extra).await;
+        assert_whole_list_refused(&reply, "max_bytes");
+    }
+
+    #[tokio::test]
+    async fn whole_list_must_be_a_boolean() {
+        let (_tmp, store) = temp_store().await;
+        for bad in [json!("yes"), json!(1), Value::Null] {
+            let extra = json!({"stateless": true, "whole_list": bad});
+            let reply = call(&store, &started(), extra).await;
+            assert_whole_list_refused(&reply, "boolean");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_whole_list_the_reply_is_unchanged() {
+        let (_tmp, store) = five_large_rules().await;
+        for extra in [
+            json!({"stateless": true}),
+            json!({"stateless": true, "whole_list": false}),
+            // Asked for, but a give-back reads no list to apply it to.
+            json!({"stateless": true, "whole_list": true, "give_back_only": true}),
+        ] {
+            let reply = call(&store, &started(), extra).await;
+            assert_ok(&reply, false);
+            assert!(reply.get("whole_list").is_none(), "{reply}");
+        }
+        let reply = call(&store, &started(), json!({"stateless": true})).await;
+        assert_eq!(shown(&reply).len(), 3, "{reply}");
+        assert_eq!(not_shown(&reply).len(), 2, "{reply}");
     }
 }
