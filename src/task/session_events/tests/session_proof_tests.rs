@@ -28,28 +28,65 @@ fn side_worktree(f: &Fixture) -> String {
 /// `session` claims a new task for `worktree` from the folder it runs
 /// in (`cwd`, as the stdio proxy stamps it). Returns the task id.
 async fn claim_for_worktree(f: &Fixture, session: &str, worktree: &str) -> String {
+    claim_from(f, session, worktree, &f.root()).await
+}
+
+/// [`claim_for_worktree`] from the folder `cwd`.
+async fn claim_from(f: &Fixture, session: &str, worktree: &str, cwd: &str) -> String {
     ensure_test_credential_tokens();
-    let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-    let created = super::super::super::handle_task_create(
-        json!({ "namespace": NS, "title": format!("work of {session}") }),
-        emb,
-        f.store.clone(),
-    )
-    .await;
-    let id = serde_json::from_str::<Value>(&created).expect("create reply")["id"]
-        .as_str()
-        .expect("id")
-        .to_string();
+    let id = create_task(f, &format!("work of {session}")).await;
     let reply = super::super::super::handle_task_claim(
         json!({
             "namespace": NS, "id": id, "session_id": session,
-            "worktree": worktree, "cwd": f.root(),
+            "worktree": worktree, "cwd": cwd,
         }),
         f.store.clone(),
     )
     .await;
     assert!(!reply.starts_with("ERROR"), "{reply}");
     id
+}
+
+/// Creates a task titled `title`. Returns its id.
+async fn create_task(f: &Fixture, title: &str) -> String {
+    create_task_with(f, json!({ "title": title })).await
+}
+
+/// Creates a task with `fields` (namespace added). Returns its id.
+async fn create_task_with(f: &Fixture, mut fields: Value) -> String {
+    fields["namespace"] = json!(NS);
+    let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+    let created = super::super::super::handle_task_create(fields, emb, f.store.clone()).await;
+    serde_json::from_str::<Value>(&created).expect("create reply")["id"]
+        .as_str()
+        .expect("id")
+        .to_string()
+}
+
+/// A second linked worktree of the fixture's checkout.
+fn other_worktree(f: &Fixture) -> std::path::PathBuf {
+    let other = f.repo.path().join("other-worktree");
+    git(
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            &other.to_string_lossy(),
+        ],
+        f.repo.path(),
+    );
+    other
+}
+
+/// Whether `folder`'s session file carries any attestation for `session`'s
+/// entry, valid or not.
+fn attested_in(folder: &Path, session: &str) -> bool {
+    std::fs::read_to_string(active_session_path(folder))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v["sessions"][session]["attestation"].is_string())
 }
 
 /// A session that claimed its task for another worktree keeps its
@@ -657,29 +694,8 @@ async fn a_repeat_claim_by_another_principal_signs_no_new_folder() {
     ensure_test_credential_tokens();
     let f = fixture().await;
     let wt = side_worktree(&f);
-    let other = f.repo.path().join("other-worktree");
-    git(
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "other",
-            &other.to_string_lossy(),
-        ],
-        f.repo.path(),
-    );
-    let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-    let created = super::super::super::handle_task_create(
-        json!({ "namespace": NS, "title": "alice's work" }),
-        emb,
-        f.store.clone(),
-    )
-    .await;
-    let id = serde_json::from_str::<Value>(&created).expect("create reply")["id"]
-        .as_str()
-        .expect("id")
-        .to_string();
+    let other = other_worktree(&f);
+    let id = create_task(&f, "alice's work").await;
     let claim = |cwd: String| json!({ "namespace": NS, "id": id, "session_id": "ses-a", "worktree": wt, "cwd": cwd });
     let first = crate::server::with_authenticated_principal(
         "alice",
@@ -696,12 +712,8 @@ async fn a_repeat_claim_by_another_principal_signs_no_new_folder() {
     )
     .await;
     assert!(!repeat.starts_with("ERROR"), "{repeat}");
-    let signed = std::fs::read_to_string(active_session_path(&other))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .is_some_and(|v| v["sessions"]["ses-a"]["attestation"].is_string());
     assert!(
-        !signed,
+        !attested_in(&other, "ses-a"),
         "another principal got ses-a signed into another folder"
     );
     let now = chrono::Utc::now().timestamp();
@@ -723,18 +735,7 @@ async fn a_released_claims_principal_does_not_carry_to_the_next_claim() {
     ensure_test_credential_tokens();
     let f = fixture().await;
     let wt = side_worktree(&f);
-    let other = f.repo.path().join("other-worktree");
-    git(
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "other",
-            &other.to_string_lossy(),
-        ],
-        f.repo.path(),
-    );
+    let other = other_worktree(&f);
     let id =
         crate::server::with_authenticated_principal("alice", claim_for_worktree(&f, "ses-a", &wt))
             .await;
@@ -785,12 +786,8 @@ async fn a_released_claims_principal_does_not_carry_to_the_next_claim() {
     )
     .await;
     assert!(!repeat.starts_with("ERROR"), "{repeat}");
-    let signed = std::fs::read_to_string(active_session_path(&other))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .is_some_and(|v| v["sessions"]["ses-b"]["attestation"].is_string());
     assert!(
-        !signed,
+        !attested_in(&other, "ses-b"),
         "the released claim's principal signed ses-b into another folder"
     );
 }
@@ -923,17 +920,7 @@ async fn a_claim_from_a_foreign_folder_writes_no_proof_there() {
     let outside = tempfile::tempdir().unwrap();
     for (session, folder) in [("ses-a", foreign.path()), ("ses-b", outside.path())] {
         ensure_test_credential_tokens();
-        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-        let created = super::super::super::handle_task_create(
-            json!({ "namespace": NS, "title": format!("work of {session}") }),
-            emb,
-            f.store.clone(),
-        )
-        .await;
-        let id = serde_json::from_str::<Value>(&created).expect("create reply")["id"]
-            .as_str()
-            .expect("id")
-            .to_string();
+        let id = create_task(&f, &format!("work of {session}")).await;
         let reply = super::super::super::handle_task_claim(
             json!({
                 "namespace": NS, "id": id, "session_id": session,
@@ -960,17 +947,7 @@ async fn a_refresh_keeps_the_proof_when_its_local_task_is_gone() {
     let f = fixture().await;
     let wt = side_worktree(&f);
     let parent = claim_for_worktree(&f, "ses-a", &wt).await;
-    let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-    let created = super::super::super::handle_task_create(
-        json!({ "namespace": NS, "title": "a subtask", "parent_id": parent }),
-        emb,
-        f.store.clone(),
-    )
-    .await;
-    let sub = serde_json::from_str::<Value>(&created).expect("create reply")["id"]
-        .as_str()
-        .expect("id")
-        .to_string();
+    let sub = create_task_with(&f, json!({ "title": "a subtask", "parent_id": parent })).await;
     let claimed = super::super::super::handle_task_claim(
         json!({ "namespace": NS, "id": sub, "session_id": "ses-a", "cwd": f.root() }),
         f.store.clone(),
@@ -1003,16 +980,7 @@ async fn an_update_that_claims_for_another_worktree_signs_its_own_folder() {
     let wt = side_worktree(&f);
     ensure_test_credential_tokens();
     let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-    let created = super::super::super::handle_task_create(
-        json!({ "namespace": NS, "title": "started by update" }),
-        emb.clone(),
-        f.store.clone(),
-    )
-    .await;
-    let id = serde_json::from_str::<Value>(&created).expect("create reply")["id"]
-        .as_str()
-        .expect("id")
-        .to_string();
+    let id = create_task_with(&f, json!({ "title": "started by update" })).await;
     let updated = super::super::super::handle_task_update(
         json!({
             "namespace": NS, "id": id, "status": "in_progress", "session_id": "ses-a",
@@ -1161,16 +1129,7 @@ async fn releasing_a_subtask_keeps_the_proof_for_the_claim_elsewhere() {
     let wt = side_worktree(&f);
     let parent = claim_for_worktree(&f, "ses-a", &wt).await;
     let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-    let created = super::super::super::handle_task_create(
-        json!({ "namespace": NS, "title": "a subtask", "parent_id": parent }),
-        emb.clone(),
-        f.store.clone(),
-    )
-    .await;
-    let sub = serde_json::from_str::<Value>(&created).expect("create reply")["id"]
-        .as_str()
-        .expect("id")
-        .to_string();
+    let sub = create_task_with(&f, json!({ "title": "a subtask", "parent_id": parent })).await;
     let claimed = super::super::super::handle_task_claim(
         json!({ "namespace": NS, "id": sub, "session_id": "ses-a", "cwd": f.root() }),
         f.store.clone(),
@@ -1238,4 +1197,376 @@ async fn releasing_a_task_drops_its_worktree_entry_while_another_claim_is_held()
         here["sessions"]["ses-a"]["attestation"].is_string(),
         "{here}"
     );
+}
+
+/// alice claims a new task for `session` in `wt`, from `wt` itself, so no
+/// other folder gets a proof. Returns the task id.
+async fn alice_claims_in(f: &Fixture, session: &str, wt: &str) -> String {
+    crate::server::with_authenticated_principal("alice", claim_from(f, session, wt, wt)).await
+}
+
+/// `principal` repeats `session`'s claim of `id` with `fields` (`worktree`,
+/// `cwd`) added.
+async fn repeat_claim(f: &Fixture, principal: &str, id: &str, session: &str, fields: Value) {
+    let mut args = json!({ "namespace": NS, "id": id, "session_id": session });
+    for (k, v) in fields.as_object().expect("fields") {
+        args[k] = v.clone();
+    }
+    let reply = crate::server::with_authenticated_principal(
+        principal,
+        super::super::super::handle_task_claim(args, f.store.clone()),
+    )
+    .await;
+    assert!(!reply.starts_with("ERROR"), "{reply}");
+}
+
+/// Whether `folder`'s session file proves `session` to the end/compact gate.
+fn evidenced(folder: &Path, session: &str) -> bool {
+    session_evidenced_in_root(folder, NS, session)
+}
+
+async fn assert_anonymous_end_refused(f: &Fixture, session: &str, folder: &Path) {
+    let now = chrono::Utc::now().timestamp();
+    let folder = folder.to_string_lossy().into_owned();
+    for kind in ["end", "compact"] {
+        let reply = send(f, "anonymous", event(kind, session, &folder), now).await;
+        assert_eq!(
+            reply["skipped"],
+            json!("caller is not authorized for this session event"),
+            "{kind} from {folder}: {reply}"
+        );
+    }
+}
+
+async fn mcp_call(f: &Fixture, tool: &str, arguments: Value) -> Value {
+    let request: crate::server::JsonRpcRequest = serde_json::from_value(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments },
+    }))
+    .expect("request");
+    let reply = crate::server::process_mcp_request(
+        request,
+        Arc::new(StubEmbedder),
+        f.store.clone(),
+        Arc::new(crate::ingest_jobs::IngestJobs::new()),
+        None,
+        Arc::new(crate::events::ThalamicBus::new(32)),
+    )
+    .await;
+    assert!(reply.get("error").is_none(), "{tool}: {reply}");
+    reply
+}
+
+/// A get_snapshot in `folder`, by a caller that names no session.
+async fn snapshot_in(f: &Fixture, folder: &Path) {
+    let root = folder.to_string_lossy();
+    mcp_call(
+        f,
+        "neurostrata_get_snapshot",
+        json!({ "namespace": NS, "project_root": root }),
+    )
+    .await;
+}
+
+/// A memory write naming `folder`: its session-file refresh (#1051).
+async fn memory_write_in(f: &Fixture, folder: &Path) {
+    let root = folder.to_string_lossy();
+    mcp_call(
+        f,
+        "neurostrata_add_memory",
+        json!({
+            "namespace": NS, "memory_type": "fact",
+            "content": format!("a fact written in {root}"),
+            "project_root": root,
+        }),
+    )
+    .await;
+}
+
+/// Rewrites `folder`'s session file through `edit`.
+fn edit_session_file(folder: &Path, edit: impl FnOnce(&mut Value)) {
+    let path = active_session_path(folder);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or_else(|| json!({ "namespace": NS, "sessions": {} }));
+    edit(&mut file);
+    std::fs::write(&path, file.to_string()).unwrap();
+}
+
+/// neurostrata-ehnw: another principal repeating a live holder's claim
+/// with another folder as `worktree` gets nothing signed there.
+#[tokio::test]
+async fn a_repeat_claim_by_another_principal_signs_nothing_in_the_folder_it_names() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let other = other_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    let folder = other.to_string_lossy();
+    let fields = json!({ "worktree": folder, "cwd": folder });
+    repeat_claim(&f, "mallory", &id, "ses-a", fields).await;
+    assert!(
+        !attested_in(&other, "ses-a"),
+        "mallory's repeat claim signed ses-a into the folder it named"
+    );
+    assert_anonymous_end_refused(&f, "ses-a", &other).await;
+}
+
+/// neurostrata-ehnw, worktree named, cwd elsewhere: the named folder still
+/// gets nothing signed.
+#[tokio::test]
+async fn a_repeat_claim_by_another_principal_naming_a_worktree_from_elsewhere_signs_nothing_there()
+{
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let other = other_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    let fields = json!({ "worktree": other.to_string_lossy(), "cwd": wt });
+    repeat_claim(&f, "mallory", &id, "ses-a", fields).await;
+    assert!(
+        !attested_in(&other, "ses-a"),
+        "mallory's repeat claim signed ses-a into the worktree it named"
+    );
+    assert_anonymous_end_refused(&f, "ses-a", &other).await;
+}
+
+/// neurostrata-ehnw, recorded-folder variant: another principal's
+/// cwd-only repeat signs nothing, not even in the claim's own folder. A
+/// snapshot there signs the holder again, as for any claim recorded there.
+#[tokio::test]
+async fn a_repeat_claim_by_another_principal_signs_nothing_but_the_claims_folder_snapshot_does() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let other = other_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    let wt_path = std::path::PathBuf::from(&wt);
+    std::fs::remove_file(active_session_path(&wt_path)).unwrap();
+    let fields = json!({ "cwd": other.to_string_lossy() });
+    repeat_claim(&f, "mallory", &id, "ses-a", fields).await;
+    assert!(
+        !attested_in(&other, "ses-a"),
+        "mallory's cwd-only repeat signed ses-a into its cwd"
+    );
+    assert!(
+        !evidenced(&wt_path, "ses-a"),
+        "mallory's repeat claim signed ses-a into the claim's folder"
+    );
+    snapshot_in(&f, &wt_path).await;
+    assert!(
+        evidenced(&wt_path, "ses-a"),
+        "a snapshot in the claim's folder signs its holder: {}",
+        session_file(&wt_path)
+    );
+}
+
+/// A repeat claim by the principal the claim was taken under still signs
+/// the worktree it names.
+#[tokio::test]
+async fn a_repeat_claim_by_the_same_principal_signs_the_worktree_it_names() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let other = other_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    let folder = other.to_string_lossy();
+    let fields = json!({ "worktree": folder, "cwd": folder });
+    repeat_claim(&f, "alice", &id, "ses-a", fields).await;
+    assert!(evidenced(&other, "ses-a"), "{}", session_file(&other));
+}
+
+/// An admin repeating another principal's claim may have its folder signed.
+#[tokio::test]
+async fn an_admin_repeat_claim_signs_the_worktree_it_names() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let other = other_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    let folder = other.to_string_lossy();
+    let fields = json!({ "worktree": folder, "cwd": folder });
+    repeat_claim(&f, "admin", &id, "ses-a", fields).await;
+    assert!(evidenced(&other, "ses-a"), "{}", session_file(&other));
+}
+
+/// Plants an unsigned entry naming `task` for `session` in `folder`'s file,
+/// stamped long ago (an unstamped one is kept unsigned by the timestamp
+/// guard, as one that may have landed during the scan).
+fn plant_unsigned_entry(folder: &Path, session: &str, task: &str) {
+    edit_session_file(folder, |file| {
+        file["sessions"][session] = json!({ "task_id": task, "updated_at": 1 });
+    });
+    assert!(!attested_in(folder, session));
+}
+
+/// The planted entry is gone from `folder`'s file.
+fn assert_dropped(folder: &Path, session: &str) {
+    let file = session_file(folder);
+    assert!(
+        file.get("sessions").and_then(|m| m.get(session)).is_none(),
+        "the planted entry is dropped: {file}"
+    );
+}
+
+/// neurostrata-s0gf: a snapshot in a folder never signs an unsigned entry
+/// planted there for a session that holds its task elsewhere.
+#[tokio::test]
+async fn a_snapshot_never_signs_a_planted_entry_naming_a_held_task() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    assert!(
+        evidenced(Path::new(&wt), "ses-a"),
+        "the claim signs its own folder"
+    );
+    plant_unsigned_entry(f.repo.path(), "ses-a", &id);
+    snapshot_in(&f, f.repo.path()).await;
+    assert!(
+        !attested_in(f.repo.path(), "ses-a"),
+        "the snapshot signed the planted entry: {}",
+        session_file(f.repo.path())
+    );
+    assert_dropped(f.repo.path(), "ses-a");
+    assert_anonymous_end_refused(&f, "ses-a", f.repo.path()).await;
+}
+
+/// neurostrata-s0gf via #1051: a memory write's session-file refresh never
+/// signs a planted entry naming a held task.
+#[tokio::test]
+async fn a_memory_write_never_signs_a_planted_entry_naming_a_held_task() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    plant_unsigned_entry(f.repo.path(), "ses-a", &id);
+    memory_write_in(&f, f.repo.path()).await;
+    assert!(
+        !attested_in(f.repo.path(), "ses-a"),
+        "the memory write signed the planted entry: {}",
+        session_file(f.repo.path())
+    );
+    assert_dropped(f.repo.path(), "ses-a");
+    assert_anonymous_end_refused(&f, "ses-a", f.repo.path()).await;
+}
+
+/// neurostrata-s0gf, top level: a planted `task_id`/`session_id` pair naming
+/// a held task is not adopted as the folder's task, and its holder is not
+/// signed there.
+#[cfg(test)]
+#[tokio::test]
+async fn a_refresh_never_signs_a_planted_top_level_task() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    edit_session_file(f.repo.path(), |file| {
+        file["task_id"] = json!(id);
+        file["session_id"] = json!("ses-a");
+    });
+    memory_write_in(&f, f.repo.path()).await;
+    let file = session_file(f.repo.path());
+    assert!(
+        file.get("session_attestation").is_none() && !attested_in(f.repo.path(), "ses-a"),
+        "the refresh signed the planted top-level task: {file}"
+    );
+    assert_anonymous_end_refused(&f, "ses-a", f.repo.path()).await;
+}
+
+/// Entries the daemon wrote before attestations existed, for claims
+/// recorded in this folder, are signed again by a refresh there: the top
+/// level's and another session's in the map.
+#[cfg(test)]
+#[tokio::test]
+async fn a_refresh_signs_unsigned_entries_of_claims_in_its_own_folder() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let wt_path = std::path::PathBuf::from(&wt);
+    claim_from(&f, "ses-a", &wt, &wt).await;
+    claim_from(&f, "ses-b", &wt, &wt).await;
+    edit_session_file(&wt_path, |file| {
+        file.as_object_mut().unwrap().remove("session_attestation");
+        for entry in file["sessions"].as_object_mut().unwrap().values_mut() {
+            entry.as_object_mut().unwrap().remove("attestation");
+        }
+    });
+    assert!(!evidenced(&wt_path, "ses-a") && !evidenced(&wt_path, "ses-b"));
+    memory_write_in(&f, &wt_path).await;
+    for session in ["ses-a", "ses-b"] {
+        assert!(
+            evidenced(&wt_path, session),
+            "{session}: {}",
+            session_file(&wt_path)
+        );
+    }
+    let file = session_file(&wt_path);
+    let top = file["session_id"].as_str().unwrap_or_default();
+    let canonical = super::super::super::session_attestation_canonical_root(&wt_path);
+    assert!(
+        file["session_attestation"].as_str().is_some_and(|att| {
+            super::super::super::verify_session_attestation(NS, top, &canonical, att)
+        }),
+        "the top level is kept and signed: {file}"
+    );
+}
+
+/// The daemon's own attestation on an entry naming a held task, in a folder
+/// that is not the claim's (a claim from a folder outside a git checkout
+/// records the daemon's checkout), is renewed by a refresh after it expired.
+#[tokio::test]
+async fn a_refresh_renews_an_expired_attestation_on_a_held_task_entry() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    let here = super::super::super::session_attestation_canonical_root(f.repo.path());
+    let old = chrono::Utc::now().timestamp() - 30 * 86_400;
+    let att = super::super::super::session_attestation_at(NS, "ses-a", &here, old).unwrap();
+    edit_session_file(f.repo.path(), |file| {
+        file["sessions"]["ses-a"] = json!({ "task_id": id, "attestation": att });
+    });
+    assert!(!evidenced(f.repo.path(), "ses-a"), "expired");
+    snapshot_in(&f, f.repo.path()).await;
+    assert!(
+        evidenced(f.repo.path(), "ses-a"),
+        "{}",
+        session_file(f.repo.path())
+    );
+}
+
+/// An entry naming a held task whose attestation cannot be checked now (a
+/// stamp ahead of the clock, or an unreadable verify key) is kept as it
+/// is: not dropped, not signed again.
+#[cfg(test)]
+#[tokio::test]
+async fn a_held_task_entry_that_cannot_be_checked_is_kept_as_it_is() {
+    for (unreadable_key, top_level) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let case = format!("unreadable_key={unreadable_key} top_level={top_level}");
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let id = alice_claims_in(&f, "ses-a", &wt).await;
+        let here = super::super::super::session_attestation_canonical_root(f.repo.path());
+        let stamp = chrono::Utc::now().timestamp() + if unreadable_key { 0 } else { 600 };
+        let att = super::super::super::session_attestation_at(NS, "ses-a", &here, stamp).unwrap();
+        edit_session_file(f.repo.path(), |file| {
+            file["sessions"]["ses-a"] =
+                json!({ "task_id": id, "attestation": att, "updated_at": 1 });
+            if top_level {
+                file["task_id"] = json!(id);
+                file["session_id"] = json!("ses-a");
+                file["session_attestation"] = json!(att);
+            }
+        });
+        let root = std::path::PathBuf::from(f.root());
+        super::super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(unreadable_key));
+        super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None)
+            .await;
+        super::super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(false));
+        let file = session_file(f.repo.path());
+        assert_eq!(
+            file["sessions"]["ses-a"]["attestation"],
+            json!(att),
+            "{case}: {file}"
+        );
+        assert!(
+            !top_level
+                || (file["task_id"] == json!(id) && file["session_attestation"] == json!(att)),
+            "{case}: the top level is kept as it is: {file}"
+        );
+    }
 }

@@ -5394,17 +5394,15 @@ fn read_session_object(session_path: &std::path::Path) -> Option<Map<String, Val
 }
 
 /// The task id the session file at `project_root` currently names, if any,
-/// and the session id written with it.
-fn session_file_task_id(project_root: &std::path::Path) -> Option<(String, Option<String>)> {
+/// the session id written with it, and the file as read.
+fn session_file_task_id(project_root: &std::path::Path) -> Option<(String, Option<String>, Value)> {
     let value = read_session_object(&session_events::active_session_path(project_root))?;
     let task_id = value.get("task_id").and_then(|v| v.as_str())?.to_string();
-    Some((
-        task_id,
-        value
-            .get("session_id")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-    ))
+    let session = value
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    Some((task_id, session, Value::Object(value)))
 }
 
 /// Whether a session file's claim is still the task row's claim: the same
@@ -6141,38 +6139,56 @@ async fn refresh_session_file_with_proof(
         }
     }
     enum SnapshotOwnership {
-        /// The task the file already names, with the session id it names.
-        File(Option<String>),
+        /// The task the file already names, with the session id it names and
+        /// whether the file's top-level attestation is the daemon's for that
+        /// session here ([`entry_attested`]).
+        File(Option<String>, Option<bool>),
         /// The snapshot's candidate, owned by this worktree.
         Worktree,
     }
     let mut active: Option<(Task, SnapshotOwnership)> = None;
     // The task the file names counts only while the session that wrote it
-    // still holds the claim. The snapshot's candidate counts only while its
-    // claim is still in this worktree: another worktree may have taken it over
-    // between the snapshot's listing and this lock.
-    let root = project_root.to_string_lossy();
-    let claimed_here = |task: &Task| {
-        task.claim_fields()
-            .worktree
-            .is_some_and(|w| !w.is_empty() && crate::paths::same_location(w, &root))
+    // still holds the claim, and only when the daemon wrote it there (its
+    // attestation) or the claim is recorded for this folder: a folder writer
+    // cannot plant a held task here and have its holder signed. The
+    // snapshot's candidate counts only while its claim is still in this
+    // worktree: another worktree may have taken it over between the
+    // snapshot's listing and this lock.
+    let still_owned = |ownership: &SnapshotOwnership, task: &Task| match ownership {
+        SnapshotOwnership::File(session, attested) => {
+            file_names_current_claim(session.as_deref(), task)
+                && (*attested == Some(true) || claim_in_folder(task, project_root))
+        }
+        SnapshotOwnership::Worktree => claim_in_folder(task, project_root),
     };
     let named = session_file_task_id(project_root);
+    let canonical_root = session_attestation_canonical_root(project_root);
     // The file's own task comes first: a claim in this worktree that landed
     // after the snapshot listed the tasks is newer than the snapshot's pick.
     let candidates = named
-        .map(|(id, session)| (id, SnapshotOwnership::File(session)))
+        .map(|(id, session, file)| {
+            let attested = session.as_deref().map_or(Some(false), |s| {
+                entry_attested(namespace, s, &canonical_root, &file, "session_attestation")
+            });
+            (id, SnapshotOwnership::File(session, attested))
+        })
         .into_iter()
         .chain(candidate.map(|id| (id.to_string(), SnapshotOwnership::Worktree)));
     for (id, ownership) in candidates {
         #[cfg(test)]
         run_stale_read_hook("candidates");
-        let still_owned = |task: &Task| match &ownership {
-            SnapshotOwnership::File(session) => file_names_current_claim(session.as_deref(), task),
-            SnapshotOwnership::Worktree => claimed_here(task),
-        };
         match in_progress_task(store, namespace, &id).await {
-            Ok(Some(task)) if still_owned(&task) => {
+            // A held task whose attestation cannot be checked now, outside
+            // its claim's folder: no evidence either way, so the file is
+            // left as it is.
+            Ok(Some(task))
+                if matches!(ownership, SnapshotOwnership::File(ref s, None)
+                    if file_names_current_claim(s.as_deref(), &task)
+                        && !claim_in_folder(&task, project_root)) =>
+            {
+                return;
+            }
+            Ok(Some(task)) if still_owned(&ownership, &task) => {
                 active = Some((task, ownership));
                 break;
             }
@@ -6185,18 +6201,12 @@ async fn refresh_session_file_with_proof(
     let (write, active_id) = match active {
         Some((task, ownership)) => {
             let id = task.id.clone();
-            let still_owned = |candidate: &Task| match &ownership {
-                SnapshotOwnership::File(session) => {
-                    file_names_current_claim(session.as_deref(), candidate)
-                }
-                SnapshotOwnership::Worktree => claimed_here(candidate),
-            };
             (
                 revalidated_refresh_write(
                     store,
                     namespace,
                     &task.id,
-                    still_owned,
+                    |candidate| still_owned(&ownership, candidate),
                     RefreshWrite::Clear,
                 )
                 .await,
@@ -6260,7 +6270,7 @@ async fn refresh_handoff_after_note(
                 && session_root_authorized(root, namespace, registry_root.as_deref(), true)
         })
         .filter(|root| {
-            session_file_task_id(root).is_some_and(|(named, session)| {
+            session_file_task_id(root).is_some_and(|(named, session, _)| {
                 named == task.id
                     && (file_names_current_claim(session.as_deref(), task)
                         || session
@@ -6379,6 +6389,17 @@ pub(crate) async fn refresh_session_file_after_memory_mutation(
     }
 }
 
+/// One per-session entry of a session file as the scan read it.
+struct ScannedEntry {
+    session: String,
+    /// The task the entry names; empty when it names none.
+    task: String,
+    /// [`entry_signed`]: a proof the daemon wrote.
+    signed: Option<bool>,
+    /// [`entry_attested`]: an attestation the daemon minted for it.
+    attested: Option<bool>,
+}
+
 /// Classification of per-session claim entries against the store.
 #[derive(Default, Clone)]
 struct SessionClaimScan {
@@ -6428,12 +6449,15 @@ async fn scan_session_claims(
     };
     let claims = take_session_claims(&mut active);
     let canonical_root = session_attestation_canonical_root(project_root);
-    let entries: Vec<(String, String, Option<bool>)> = claims
+    let entries: Vec<ScannedEntry> = claims
         .iter()
-        .map(|(session, entry)| {
-            let task = session_claim_task(&claims, session).unwrap_or("");
-            let signed = entry_signed(namespace, session, &canonical_root, entry);
-            (session.clone(), task.to_string(), signed)
+        .map(|(session, entry)| ScannedEntry {
+            session: session.clone(),
+            task: session_claim_task(&claims, session)
+                .unwrap_or("")
+                .to_string(),
+            signed: entry_signed(namespace, session, &canonical_root, entry),
+            attested: entry_attested(namespace, session, &canonical_root, entry, "attestation"),
         })
         .collect();
     let proof_at_scan = claims
@@ -6442,7 +6466,7 @@ async fn scan_session_claims(
         .collect();
     SessionClaimScan {
         proof_at_scan,
-        ..classify_session_claims(store, namespace, entries).await
+        ..classify_session_claims(store, namespace, project_root, entries).await
     }
 }
 
@@ -6496,13 +6520,35 @@ fn entry_signed(
     if entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) != Some(true) {
         return Some(false);
     }
-    let Some(att) = entry.get("attestation").and_then(Value::as_str) else {
+    entry_attested(namespace, session, canonical_root, entry, "attestation")
+}
+
+/// Whether `entry[key]` is an attestation this daemon minted for this
+/// namespace, session and folder, at any age: the evidence that the daemon
+/// wrote the entry, not a folder writer. `None` when it cannot be checked now
+/// (unreadable verify key, stamp ahead of the clock): no evidence either way.
+fn entry_attested(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    entry: &Value,
+    key: &str,
+) -> Option<bool> {
+    let Some(att) = entry.get(key).and_then(Value::as_str) else {
         return Some(false);
     };
     session_attestation_authentic(namespace, session, canonical_root, att)
 }
 
-/// Classify `(session, task, signed)` entries as stale or verified-live. An
+/// Whether the task's claim is recorded for the folder `root`.
+fn claim_in_folder(task: &Task, root: &std::path::Path) -> bool {
+    let root = root.to_string_lossy();
+    task.claim_fields()
+        .worktree
+        .is_some_and(|w| !w.is_empty() && crate::paths::same_location(w, &root))
+}
+
+/// Classify scanned entries as stale or verified-live. An
 /// entry whose row cannot be read is kept out of both sets so callers neither
 /// drop nor attest it on uncertain evidence.
 ///
@@ -6512,36 +6558,58 @@ fn entry_signed(
 /// it is then live (signed again) and, when it names a task, stale for that
 /// task, so the write keeps it without the task. An unsigned one goes as
 /// stale, as before.
+///
+/// An entry that names a task the session holds is live only when the daemon
+/// wrote it (`attested`) or the claim is recorded for this folder: a folder
+/// writer cannot plant a held task's entry elsewhere and have it signed. One
+/// that cannot be checked now is left as it is; any other goes as stale.
 async fn classify_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-    entries: Vec<(String, String, Option<bool>)>,
+    project_root: &std::path::Path,
+    entries: Vec<ScannedEntry>,
 ) -> SessionClaimScan {
     let mut stale = Vec::new();
     let mut verified_live = std::collections::HashSet::new();
     let mut unverified = std::collections::HashSet::new();
     // Read once per scan, and only when an entry needs it.
     let mut holders: Option<Result<std::collections::HashSet<String>, String>> = None;
-    for (session, task_id, signed) in entries {
+    for ScannedEntry {
+        session,
+        task: task_id,
+        signed,
+        attested,
+    } in entries
+    {
         #[cfg(test)]
         run_stale_read_hook("scan");
+        // `Some(here)`: the session holds the task; `here` is whether its
+        // claim is recorded for this folder.
         let held = if task_id.is_empty() {
-            Ok(false)
+            Ok(None)
         } else {
             in_progress_task(store, namespace, &task_id)
                 .await
                 .map(|row| {
-                    row.is_some_and(|task| file_names_current_claim(Some(session.as_str()), &task))
+                    row.filter(|task| file_names_current_claim(Some(session.as_str()), task))
+                        .map(|task| claim_in_folder(&task, project_root))
                 })
         };
         match held {
-            Ok(true) => {
+            Ok(Some(here)) if here || attested == Some(true) => {
                 verified_live.insert(session);
             }
-            Ok(false) if signed.is_none() => {
+            // Held, but its attestation cannot be checked now: no evidence
+            // either way, so it is left as it is.
+            Ok(Some(_)) if attested.is_none() => {
                 unverified.insert(session);
             }
-            Ok(false) if signed == Some(true) => {
+            // Held, but the daemon did not write this entry here.
+            Ok(Some(_)) => stale.push((session, task_id)),
+            Ok(None) if signed.is_none() => {
+                unverified.insert(session);
+            }
+            Ok(None) if signed == Some(true) => {
                 if holders.is_none() {
                     holders = Some(session_events::claim_holders(store, namespace).await);
                 }
@@ -6562,7 +6630,7 @@ async fn classify_session_claims(
                     }
                 }
             }
-            Ok(false) => stale.push((session, task_id)),
+            Ok(None) => stale.push((session, task_id)),
             Err(()) => {
                 unverified.insert(session);
             }
@@ -10616,7 +10684,8 @@ pub async fn task_claim_with_delivery(
             // A repeat claim signs the session's proof in its own folder
             // again, as it re-signs the worktree's entry below. A session id
             // is no credential: only the principal the claim was taken under
-            // (or an admin/owner) may have a new folder signed for it.
+            // (or an admin/owner) may have any folder signed for it. Another
+            // principal's repeat refreshes the file as a snapshot would.
             let principal = crate::server::current_authenticated_principal();
             let may_sign = is_admin_or_owner(&principal)
                 || claim_principal(&task.payload) == Some(principal.as_str());
@@ -10647,7 +10716,7 @@ pub async fn task_claim_with_delivery(
                                 &root,
                                 &namespace,
                                 &golden,
-                                Some((&id, &task.payload)),
+                                may_sign.then_some((id.as_str(), &task.payload)),
                                 None,
                             )
                             .await;
@@ -36085,16 +36154,20 @@ mod tests {
             fail_get_id: Some("t-unreadable".to_string()),
             ..FaultStore::new(inner)
         });
+        let entry = |session: &str, task: &str| super::ScannedEntry {
+            session: session.to_string(),
+            task: task.to_string(),
+            signed: Some(false),
+            attested: Some(false),
+        };
+        let root = tempfile::tempdir().unwrap();
         let scan = super::classify_session_claims(
             &faulty,
             "NeuroStrata",
+            root.path(),
             vec![
-                (
-                    "ses-unreadable".to_string(),
-                    "t-unreadable".to_string(),
-                    Some(false),
-                ),
-                ("ses-empty".to_string(), String::new(), Some(false)),
+                entry("ses-unreadable", "t-unreadable"),
+                entry("ses-empty", ""),
             ],
         )
         .await;
