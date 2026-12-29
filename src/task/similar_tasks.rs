@@ -102,7 +102,7 @@ const SIMILAR_TITLE_BYTES: usize = 240;
 pub(crate) fn cutoff_applies_to(descriptor: &crate::traits::EmbeddingDescriptor) -> bool {
     descriptor.provider == "fastembed"
         && crate::embed::resolved_local_model_name(&descriptor.model)
-            == crate::embed::FALLBACK_LOCAL_MODEL_NAME
+            .eq_ignore_ascii_case(crate::embed::FALLBACK_LOCAL_MODEL_NAME)
 }
 
 /// The duplicate check `task_create` runs before it writes: the readable
@@ -203,19 +203,18 @@ mod tests {
 
     #[test]
     fn cosine_threshold_fixtures() {
-        // Unit vectors: d² = 2 - 2cos, so cos = 0.75 at d² = 0.5. 0.5 is
-        // exact in f32 and its square root is the f32 nearest sqrt(0.5).
-        let at = candidate("t-at", 0.5f32.sqrt(), Some(1.0));
-        let score_at = cosine_of(1.0, &at);
-        let just_under = candidate("t-under", 0.5001f32.sqrt(), Some(1.0));
+        // q = 1, r = 1.5, d = 1 gives exactly (1 + 2.25 - 1) / 3 = 0.75, all
+        // exact in f32 and f64: the inclusive cutoff keeps it.
+        let at = candidate("t-at", 1.0, Some(1.5));
+        assert_eq!(cosine_of(1.0, &at), SIMILAR_TASK_CUTOFF);
+        assert_eq!(pick_similar(1.0, vec![at]).len(), 1, "exactly 0.75 counts");
+        let just_under = candidate("t-under", 1.0001, Some(1.5));
         assert!(cosine_of(1.0, &just_under) < SIMILAR_TASK_CUTOFF);
-        let picked = pick_similar(1.0, vec![just_under]);
-        assert!(picked.is_empty(), "just under 0.75 does not count");
-        // The f32 square root rounds; the score must land within one f32 step
-        // of 0.75 and decide the same way the comparison is written.
-        assert!((score_at - 0.75).abs() < 1e-6, "{score_at}");
-        let exact = candidate("t-exact", 0.0, Some(1.0));
-        assert_eq!(cosine_of(1.0, &exact), 1.0);
+        assert!(
+            pick_similar(1.0, vec![just_under]).is_empty(),
+            "just under 0.75 does not count"
+        );
+        assert_eq!(cosine_of(1.0, &candidate("t-same", 0.0, Some(1.0))), 1.0);
     }
 
     #[test]

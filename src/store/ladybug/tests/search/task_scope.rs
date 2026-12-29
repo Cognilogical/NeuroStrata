@@ -927,13 +927,7 @@ async fn exclude_ids_resolve_a_legacy_alias_with_direct_hits_first() {
     let store = retired_test_store().await;
     put_task_row(&store, "t-parent", vec![1.0, 0.0, 0.0, 0.0], json!({})).await;
     put_task_row(&store, "t-both", vec![1.0, 0.1, 0.0, 0.0], json!({})).await;
-    put_task_row(
-        &store,
-        "probe::t-both",
-        vec![1.0, 0.2, 0.0, 0.0],
-        json!({}),
-    )
-    .await;
+    put_task_row(&store, "probe::t-both", vec![1.0, 0.2, 0.0, 0.0], json!({})).await;
     record_alias(&store, "probe::t-parent", "t-parent").await;
     record_alias(&store, "probe::t-both", "t-both").await;
 

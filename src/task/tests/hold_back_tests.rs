@@ -231,7 +231,7 @@ async fn a_nested_create_anyway_field_is_still_scanned() {
     )
     .await;
     assert!(
-        !reply.contains("\"created\":true"),
+        reply.starts_with("ERROR [SECURITY]"),
         "a secret in a nested field is still refused: {reply}"
     );
 }
@@ -349,6 +349,11 @@ fn the_model_gate_reads_provider_and_resolved_name() {
     assert!(similar_tasks::cutoff_applies_to(&d));
     d.model = "no-such-model-falls-back".into();
     assert!(similar_tasks::cutoff_applies_to(&d), "the fallback counts");
+    d.model = "nomicembedtextv15".into();
+    assert!(
+        similar_tasks::cutoff_applies_to(&d),
+        "the name's case does not matter"
+    );
     d.model = "BGESmallENV15".into();
     assert!(!similar_tasks::cutoff_applies_to(&d), "another local model");
     d.provider = "remote".into();
@@ -383,6 +388,38 @@ async fn a_broken_parent_chain_gives_the_fixed_message() {
     payload.metadata["contained_by"] = json!(["myproj-gone"]);
     store
         .upsert("MyProj", parent_id, vector, payload)
+        .await
+        .unwrap();
+    let outcome = similar_tasks::check_similar_tasks(
+        &store,
+        measured().as_ref(),
+        "MyProj",
+        &[1.0, 0.0, 0.0, 0.0],
+        Some(parent_id),
+        "agent",
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        CheckOutcome::Failed(similar_tasks::PARENT_CHAIN_UNREADABLE)
+    );
+}
+
+#[tokio::test]
+async fn a_damaged_ancestor_gives_the_fixed_message() {
+    let store = store_with_namespace("MyProj").await;
+    let grand = create(&store, json!({"namespace": "MyProj", "title": "beta work"})).await;
+    let grand_id = grand["id"].as_str().unwrap().to_string();
+    let parent = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work", "parent_id": grand_id}),
+    )
+    .await;
+    let parent_id = parent["id"].as_str().unwrap();
+    let (vector, mut payload) = store.get("MyProj", &grand_id).await.unwrap().unwrap();
+    payload.metadata = crate::rebac::damaged_metadata_sentinel();
+    store
+        .upsert("MyProj", &grand_id, vector, payload)
         .await
         .unwrap();
     let outcome = similar_tasks::check_similar_tasks(

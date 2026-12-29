@@ -43,10 +43,7 @@
         "patch": "tests/capability-mutations/fixture-memory-roundtrip.patch",
         "expected_failure": "CAPABILITY_FIXTURE_SENTINEL"
       },
-      "docs": [
-        "CONTRIBUTING.md",
-        "docs/capabilities/README.md"
-      ]
+      "docs": ["CONTRIBUTING.md", "docs/capabilities/README.md"]
     },
     {
       "id": "ontology-catalog-roundtrip",
@@ -90,10 +87,7 @@
         "patch": "tests/capability-mutations/ontology-catalog-roundtrip.patch",
         "expected_failure": "ONTOLOGY_CATALOG_FIXTURE_MISSING"
       },
-      "docs": [
-        "CONTRIBUTING.md",
-        "docs/capabilities/README.md"
-      ]
+      "docs": ["CONTRIBUTING.md", "docs/capabilities/README.md"]
     },
     {
       "id": "action-task-holder-guard",
@@ -178,9 +172,7 @@
         "patch": "tests/capability-mutations/session-end-report-queue.patch",
         "expected_failure": "reports the active token cannot flush stay queued"
       },
-      "docs": [
-        "docs/extend/harness-plugins.md"
-      ]
+      "docs": ["docs/extend/harness-plugins.md"]
     },
     {
       "id": "harness-plugin-session-stamp",
@@ -226,9 +218,7 @@
         "patch": "tests/capability-mutations/harness-plugin-session-stamp.patch",
         "expected_failure": "HARNESS_SESSION_STAMP_WITNESS"
       },
-      "docs": [
-        "docs/extend/harness-plugins.md"
-      ]
+      "docs": ["docs/extend/harness-plugins.md"]
     },
     {
       "id": "single-active-handoff",

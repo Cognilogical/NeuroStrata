@@ -1618,7 +1618,12 @@ fn raw_distance_exclude_filter(
             safe_ns,
             escape_ladybug_string(id)
         );
-        let has_direct = conn.query(&direct)?.next().is_some();
+        let has_direct = conn
+            .query(&direct)?
+            .next()
+            .map(|row| row.row_result())
+            .transpose()?
+            .is_some();
         if !has_direct {
             if let Some(aliased) = legacy_alias_for_read(conn, namespace, id)? {
                 stored.push(aliased);

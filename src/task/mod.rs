@@ -2369,7 +2369,8 @@ enum WalkEnd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WalkReport {
     end: WalkEnd,
-    /// Some id on the way named no row.
+    /// Some id on the way named no row, or a row whose metadata could not
+    /// be read (so its parents are unknown).
     saw_missing: bool,
 }
 
@@ -2422,6 +2423,9 @@ async fn walk_ancestors(
                                 saw_missing,
                             });
                         }
+                    }
+                    if crate::rebac::is_damaged_metadata(&row.metadata) {
+                        saw_missing = true;
                     }
                     row
                 }
@@ -2493,7 +2497,9 @@ pub(crate) async fn ancestor_ids_for_check(
         },
     )
     .await
-    .map_err(|_| ())?;
+    .map_err(|error| {
+        tracing::warn!(error = %error, "task_create: the duplicate check could not read the parent chain");
+    })?;
     if report.saw_missing || report.end != WalkEnd::Done {
         return Err(());
     }
