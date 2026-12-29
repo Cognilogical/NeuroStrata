@@ -22959,6 +22959,8 @@ mod tests {
 
     mod lookup_tests;
 
+    mod sparql_read_tests;
+
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
     /// into the response; `false` (or omission relies on the default `true`)
     /// controls their presence (Enhancement 4).
