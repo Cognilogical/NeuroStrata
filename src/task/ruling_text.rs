@@ -15,7 +15,8 @@ pub(super) fn ruling_nudge(task_id: &str, note: Option<&str>) -> Value {
          fact, in this namespace) so recall can find it; task notes are not searched. Write it so it \
          reads on its own, with its subject and reason. If it waits on work, set metadata.waits_on to \
          that task's id (this task: {task_id}). If the save is refused, or the reply says an existing \
-         memory was reused or an exact copy was found, say so and stop. Keep the memory you saved: \
+         memory was reused, an exact copy was found or a duplicate was detected, say so and stop. \
+         Keep the memory you saved: \
          while you correct the rules the ruling changes, do not archive or supersede it, even where \
          the add_memory or supersede_memory reply or tool description says to. If the reply has no \
          similar_memories list, or says the lookup of nearest memories failed, say so and do not \

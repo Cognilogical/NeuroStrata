@@ -26048,6 +26048,46 @@ mod tests {
         assert!(!reply.contains(&id), "got {}", reply);
     }
 
+    /// A ruling saved twice with only waits_on is blocked as a duplicate.
+    /// The ruling nudge stops on "a duplicate was detected", so that wording
+    /// is pinned here, and the stored ruling keeps its waits_on.
+    #[tokio::test]
+    async fn add_memory_of_a_ruling_saved_twice_says_duplicate_detected() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let ruling = "Reply only on #465; the split is filed upstream.";
+        let row = seed_rule(
+            &store,
+            "probe",
+            ruling,
+            serde_json::json!({ "waits_on": ["task-t"] }),
+        )
+        .await;
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": ruling,
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "waits_on": ["task-t"] },
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("duplicate detected"), "got {reply}");
+        let (_, stored) = store
+            .get("probe", &row)
+            .await
+            .unwrap()
+            .expect("the stored ruling");
+        assert_eq!(stored.metadata["waits_on"], serde_json::json!(["task-t"]));
+    }
+
     /// The ruling nudge stops on "Found an exact copy". An exact copy that
     /// names a missing task says it when its sync record fails too.
     #[tokio::test]
