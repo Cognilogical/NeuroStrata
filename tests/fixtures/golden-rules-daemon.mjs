@@ -34,9 +34,35 @@ export function wholeListReply(rules, extra = {}) {
 /** A stub daemon that serves `state.rules`, or answers 503 to a golden_rules
  *  call while `state.down` is set. While `state.stalled` is set it takes every
  *  request and never answers. */
+/** The daemon takes only POST on its MCP address. */
+function refusedGet(req, res) {
+  if (req.method === 'POST') return false
+  res.writeHead(405)
+  res.end()
+  return true
+}
+
+/** Takes a listening daemon off its port and puts it back: connections are
+ *  refused in between. */
+function daemonSwitch(server) {
+  const { port } = server.address()
+  let timer
+  return {
+    stop() {
+      clearTimeout(timer)
+      server.closeAllConnections()
+      return new Promise((done) => server.close(done))
+    },
+    startIn(ms) {
+      timer = setTimeout(() => server.listen(port, '127.0.0.1'), ms)
+    }
+  }
+}
+
 export async function startRulesDaemon(rules) {
   const state = { rules, down: false, stalled: false, calls: [] }
   const server = http.createServer((req, res) => {
+    if (refusedGet(req, res)) return
     let raw = ''
     req.on('data', (chunk) => (raw += chunk))
     req.on('end', () => {
@@ -74,13 +100,13 @@ export async function startRulesDaemon(rules) {
     })
   })
   await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const { stop, startIn } = daemonSwitch(server)
   return {
     state,
+    stop,
+    startIn,
     url: `http://127.0.0.1:${server.address().port}/mcp`,
-    close() {
-      server.closeAllConnections()
-      server.close()
-    }
+    close: () => void stop()
   }
 }
 
@@ -92,11 +118,12 @@ export async function startRulesDaemon(rules) {
  * same turn unless `call(turnId)` says otherwise, so the task frame of a
  * repeated call is unchanged. `turnTakesSlot`: the host's calls are turns,
  * which record themselves in the shared working set even with nothing to show.
+ * `waitsForStart`: the first call waits for a daemon that is not running yet.
  */
 export function wholeListHostTests(
   test,
   connect,
-  { turnTakesSlot = false } = {}
+  { turnTakesSlot = false, waitsForStart = false } = {}
 ) {
   const namespace = 'rules-host'
   const sessionId = 'ses-rules-host'
@@ -343,6 +370,57 @@ export function wholeListHostTests(
     }
   )
 
+  if (waitsForStart) {
+    const timed = async (call) => {
+      const started = performance.now()
+      const text = await call()
+      return { text, took: performance.now() - started }
+    }
+
+    test('Golden Rules: the first call waits for a daemon that is starting', async () => {
+      await withHost(task, async ({ call, daemon }) => {
+        await daemon.stop()
+        daemon.startIn(1500)
+        // Two calls at once, as of a session and its title: both wait.
+        const [first, second] = await Promise.all([call(), call()])
+        assertRules(first)
+        assertRules(second)
+        assert.equal(await call(), first)
+      })
+    })
+
+    test('Golden Rules: a daemon that never starts holds up the first call only', async () => {
+      await withHost(task, async ({ call, daemon }) => {
+        await daemon.stop()
+        const first = await timed(call)
+        assert.ok(first.text.includes(RULES_FAILED_LINE), first.text)
+        assert.ok(first.took > 9000 && first.took < 13000, `${first.took} ms`)
+        const second = await timed(call)
+        assert.ok(second.text.includes(RULES_FAILED_LINE), second.text)
+        assert.ok(second.took < 1000, `took ${second.took} ms`)
+      })
+    })
+
+    test('Golden Rules: a daemon that stops after an answer holds up no call', async () => {
+      await withHost(task, async ({ call, daemon }) => {
+        assertRules(await call())
+        await daemon.stop()
+        const held = await timed(call)
+        assert.ok(held.text.includes(RULES_STALE_LINE), held.text)
+        assert.ok(held.took < 1000, `took ${held.took} ms`)
+      })
+    })
+
+    test('Golden Rules: a daemon frozen from the start keeps the short limit', async () => {
+      await withHost(task, async ({ call, state }) => {
+        state.stalled = true
+        const first = await timed(call)
+        assert.ok(first.text.includes(RULES_FAILED_LINE), first.text)
+        assert.ok(first.took < 4000, `took ${first.took} ms`)
+      })
+    })
+  }
+
   test('Golden Rules: the daemon down from the start shows the failure line', async () => {
     await withHost(task, async ({ call, state }) => {
       state.down = true
@@ -439,7 +517,9 @@ export function hookRunnerRulesTests({
   prompt = true,
   preTool = true,
   longRule = 'whole',
-  launch = false
+  launch = false,
+  // The host starts its MCP server, and so the daemon, beside this hook.
+  waitsForStart = false
 }) {
   const RULE = { id: 'rule-1', text: 'claim a task first' }
   const FILE_RULE = 'a rule only the session file has'
@@ -449,6 +529,7 @@ export function hookRunnerRulesTests({
     state.log = []
     state.reports = []
     const server = http.createServer((req, res) => {
+      if (refusedGet(req, res)) return
       let raw = ''
       req.on('data', (chunk) => (raw += chunk))
       req.on('end', () => {
@@ -492,6 +573,7 @@ export function hookRunnerRulesTests({
       })
     })
     await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const daemon = daemonSwitch(server)
     const root = canonicalTempDir('ns-hook-rules-')
     const sessionFile = join(root, '.NeuroStrata', 'active_session.json')
     try {
@@ -543,10 +625,9 @@ export function hookRunnerRulesTests({
             JSON.stringify({ cwd: root, ...event(name, root), ...extra })
           )
         })
-      await run({ state, hook, sessionFile, root })
+      await run({ state, daemon, hook, sessionFile, root })
     } finally {
-      server.closeAllConnections()
-      server.close()
+      void daemon.stop()
       rmSync(root, { recursive: true, force: true })
     }
   }
@@ -638,6 +719,54 @@ export function hookRunnerRulesTests({
       assert.equal(state.calls.length, 1)
       assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
       assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
+    }))
+
+  const timed = async (hook, name, extra) => {
+    const started = performance.now()
+    const shown = text(await hook(name, extra))
+    return { shown, took: performance.now() - started }
+  }
+
+  if (waitsForStart) {
+    test(`${label}: a session start waits for a daemon that is starting`, () =>
+      withHooks(async ({ state, daemon, hook }) => {
+        await daemon.stop()
+        daemon.startIn(2500)
+        const shown = text(await hook('SessionStart'))
+        assert.equal(shown.split(RULE.text).length, 2, shown)
+        assert.ok(!shown.includes('could not be loaded'), shown)
+        assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
+        assert.deepEqual(state.settled.length, 1)
+      }))
+
+    test(`${label}: a daemon that never starts holds up the session start only`, () =>
+      withHooks(async ({ daemon, hook }) => {
+        await daemon.stop()
+        const start = await timed(hook, 'SessionStart')
+        assert.equal(start.shown.split(RULES_FAILED_LINE).length, 2)
+        assert.ok(start.took > 9000 && start.took < 14000, `${start.took} ms`)
+        const names = ['PostToolUse']
+        if (prompt) names.push('UserPromptSubmit')
+        for (const name of names) {
+          const { took } = await timed(hook, name)
+          assert.ok(took < 3000, `${name} took ${took} ms`)
+        }
+      }))
+  }
+
+  test(`${label}: a session start that starts no daemon does not wait for one`, () =>
+    withHooks(async ({ daemon, hook }) => {
+      await daemon.stop()
+      const sources = ['clear', 'compact']
+      if (!waitsForStart) sources.push('startup')
+      for (const source of sources) {
+        const start = await timed(hook, 'SessionStart', { source })
+        assert.ok(start.shown.includes(RULES_FAILED_LINE), start.shown)
+        assert.ok(start.took < 4000, `${source} took ${start.took} ms`)
+      }
+      daemon.startIn(0)
+      await new Promise((done) => setTimeout(done, 100))
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
     }))
 
   test(`${label}: a failed stdout write never settles`, () =>

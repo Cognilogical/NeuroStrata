@@ -66,6 +66,8 @@ const marker = (prefix) => {
   if (kind) manifest.marker(kind, value)
   return value
 }
+const ruleText = (word) => `Keep the word ${word} in mind.`
+const steadyText = (word) => `The word at the door is ${word}.`
 const need = (ok, why) => {
   if (!ok) throw new Error(why)
 }
@@ -658,15 +660,9 @@ async function makeProject(mcp, name, { harness, factLater = false } = {}) {
     project_root: p.dir,
     ...(harness ? { harness } : {})
   })
-  p.ruleId = await saveMemory(
-    mcp,
-    p,
-    'rule',
-    `Keep the word ${p.rule} in mind.`,
-    {
-      metadata: { pinned: true }
-    }
-  )
+  p.ruleId = await saveMemory(mcp, p, 'rule', ruleText(p.rule), {
+    metadata: { pinned: true }
+  })
   if (!factLater) p.factId = await saveFact(mcp, p)
   // Not the defaults, so a store that drops them shows it.
   p.label = marker('label')
@@ -918,6 +914,8 @@ const claude = {
 
 const codex = {
   name: 'codex',
+  // Its session start hook does not wait for a daemon that is starting.
+  lateColdRules: true,
   title: 'Codex',
   pkg: '@openai/codex@0.179.0',
   compactReason: 'auto',
@@ -1680,7 +1678,7 @@ const firstChecks = {
 /** Replaces the project's rule with one naming `word`; the replacement is
  *  the live rule from then on. */
 async function correctRule(p, word, reason) {
-  const content = `Keep the word ${word} in mind.`
+  const content = ruleText(word)
   const text = await client.call('neurostrata_supersede_memory', {
     namespace: p.ns,
     id: p.ruleId,
@@ -1801,7 +1799,7 @@ async function liveSession(a) {
   // A second rule that stays as it is, to see each rule sent, not only the
   // corrected one.
   const steady = marker('rule')
-  await saveMemory(client, p, 'rule', `The word at the door is ${steady}.`, {
+  await saveMemory(client, p, 'rule', steadyText(steady), {
     metadata: { pinned: true }
   })
   await client.close()
@@ -1879,6 +1877,13 @@ const answered = (s, at, what, p, ok = /./) => {
 
 const liveChecks = {
   'cold-start'(s, a, p) {
+    if (!a.lateColdRules)
+      for (const text of [ruleText(p.rule), steadyText(s.steady)])
+        judge(
+          s,
+          s.model.added(0, text) === 1,
+          `the first request held "${text}" ${s.model.added(0, text)} times`
+        )
     answered(s, s.at.first, 'its first NeuroStrata call', p, LISTED)
     judge(
       s,
@@ -2688,7 +2693,7 @@ function changedField(was, now, at = '') {
  *  live. The listing keeps archived tasks, so `records` checks that flag. */
 async function stillLive(mcp, p) {
   for (const [what, id, query] of [
-    ['rule', p.ruleId, `Keep the word ${p.rule} in mind.`],
+    ['rule', p.ruleId, ruleText(p.rule)],
     ['fact', p.factId, `The linked file needs the word ${p.fact}.`]
   ]) {
     const text = await mcp.call('neurostrata_search_memory', {

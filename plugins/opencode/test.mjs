@@ -1135,35 +1135,39 @@ test('OpenCode V2 context projects tier 0 into system and tier 2 into message ta
   }
 })
 
-wholeListHostTests(test, async ({ root, url, namespace, sessionId }) => {
-  resetClientForTesting()
-  const sessionHooks = new Map()
-  await plugin.initialize({
-    location: { directory: root, project: { root, canonical: root } },
-    session: { hook: (name, fn) => sessionHooks.set(name, fn) },
-    tool: { hook() {} },
-    config: {
-      namespace,
-      endpoint: url,
-      bearerToken: 'tok',
-      requestTimeoutMs: 5000,
-      intentDetection: { enabled: false, injectReminder: false }
+wholeListHostTests(
+  test,
+  async ({ root, url, namespace, sessionId }) => {
+    resetClientForTesting()
+    const sessionHooks = new Map()
+    await plugin.initialize({
+      location: { directory: root, project: { root, canonical: root } },
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: {
+        namespace,
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 5000,
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+    })
+    return async () => {
+      const event = {
+        sessionID: sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [{ role: 'user', content: 'host text' }]
+      }
+      await sessionHooks.get('context')(event)
+      assert.equal(event.system[0].text, 'host system')
+      return [
+        ...event.system.map((part) => part.text),
+        ...event.messages.map((message) => message.content)
+      ].join('\n')
     }
-  })
-  return async () => {
-    const event = {
-      sessionID: sessionId,
-      system: [{ type: 'text', text: 'host system' }],
-      messages: [{ role: 'user', content: 'host text' }]
-    }
-    await sessionHooks.get('context')(event)
-    assert.equal(event.system[0].text, 'host system')
-    return [
-      ...event.system.map((part) => part.text),
-      ...event.messages.map((message) => message.content)
-    ].join('\n')
-  }
-})
+  },
+  { waitsForStart: true }
+)
 
 test("an OpenCode child session gets the daemon's rules", async () => {
   const root = canonicalTempDir('ns-opencode-child-rules-')

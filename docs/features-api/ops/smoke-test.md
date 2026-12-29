@@ -28,7 +28,7 @@ checks only that part.
 | `<agent> next`             | The agent's next session in the same folder gets the last handoff note, whole, in its first request that offers tools, and the task has one end note.                                                                                                                                                                                                    |
 | `<agent> corrected-rule`   | After a pinned rule is corrected, the next session's first request that offers tools has the new text, and no request has the old one.                                                                                                                                                                                                                   |
 | `<agent> next-session`     | The agent program ran its next session and ended without an error.                                                                                                                                                                                                                                                                                       |
-| `<agent> cold-start`       | With the daemon stopped, the agent's own session starts it: its first NeuroStrata call is answered, and exactly one daemon runs.                                                                                                                                                                                                                         |
+| `<agent> cold-start`       | With the daemon stopped, the agent's own session starts it: its first NeuroStrata call is answered, and exactly one daemon runs. The first request that offers the model tools has every rule whole; Codex is not held to that.                                                                                                                          |
 | `<agent> mid-rule`         | When the pinned rule is corrected during a running session, the very next request has the new text. In OpenCode no plugin text holds the old one any more.                                                                                                                                                                                               |
 | `<agent> restart-once`     | After a clean daemon restart during the session, each rule is sent once more and then not again. OpenCode, which shows the whole list on every request, holds each rule exactly once in every request.                                                                                                                                                   |
 | `<agent> across-restart`   | When the daemon is restarted cleanly during a running session (stopped, then a new one started), the agent's next NeuroStrata call reaches the new daemon.                                                                                                                                                                                               |
@@ -260,9 +260,9 @@ handoff notes either, so `compact`, `after-compact`, `end` and `next` fail.
 - `upgrade-open` and `upgrade-new` can show a gap only when `--old-binary`
   shows its rules to the agent. v1.19.1 does not, so give a later build to
   cover that; against v1.19.1 they check the rest.
-- `cold-start` does not ask for the rules. An agent that starts the daemon
-  itself can send its first request before the rules can be read; they then
-  come with its next hook.
+- `cold-start` does not ask Codex for the rules in its first request: its
+  session start hook does not wait for a daemon that is still starting, so
+  they can come with its next hook.
 - `/clear` is tested in Claude Code only. Codex can clear only in an
   interactive terminal session, which needs a pseudo-terminal; `codex exec`,
   which the test drives, has no `/clear`.
