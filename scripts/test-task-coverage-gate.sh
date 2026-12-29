@@ -265,7 +265,8 @@ set +e
 first_output=$(cd "$first_repo" && bash "$GATE" 2>&1)
 first_status=$?
 set -e
-if [ "$first_status" -eq 0 ] || ! grep -q 'TODO: work item in the first commit' <<< "$first_output"; then
+if [ "$first_status" -eq 0 ] || ! grep -q 'TODO: work item in the first commit' <<< "$first_output" \
+    || ! grep -q 'checking the whole tree' <<< "$first_output"; then
     printf 'FAIL: a first commit must be scanned\n%s\n' "$first_output" >&2
     exit 1
 fi

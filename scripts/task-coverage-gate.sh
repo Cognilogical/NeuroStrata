@@ -63,7 +63,9 @@ if [ -z "$RANGE" ]; then
         echo "task-coverage-gate: history is shallow and has no baseline — Markdown and Lean checks skipped"
         RANGE="HEAD..HEAD"
     else
-        # A first commit has no parent: judge it against the empty tree.
+        # A first commit has no parent: judge it against the empty tree, and
+        # say so, since every Markdown file then counts as added.
+        echo "task-coverage-gate: first commit with no baseline — checking the whole tree"
         RANGE="$(git hash-object -t tree /dev/null)..HEAD"
     fi
 fi
