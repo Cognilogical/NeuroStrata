@@ -202,8 +202,9 @@ pub fn names_an_owner(text: &str) -> bool {
 /// owner named elsewhere in the note does not attribute an unrelated ruling.
 pub fn names_an_owner_for_ruling(text: &str) -> bool {
     let text = &plain_apostrophes(text);
-    // Owner phrases and clause ends are found once, so each marker costs
-    // constant work instead of a rescan of its clause (#1057).
+    // Owner phrases and clause ends are found once, and each marker's pass
+    // walks the clause ends forward once, so the work is linear in the note
+    // instead of a rescan of every clause (#1057).
     // earliest_end_from[p] is the smallest end of an owner phrase starting at
     // or after byte p.
     let mut earliest_end_from = vec![usize::MAX; text.len() + 1];
@@ -827,9 +828,12 @@ mod tests {
 
     /// #1057: one-line notes of 20,000 ruling markers finish within a time
     /// bound. Before the fix the negated note did not finish in 10 s. The
-    /// negated notes made the old code rescan the clause for every marker in
-    /// both functions; the unowned notes did so in names_an_owner_for_ruling,
-    /// while detect_ruling_signals stops at their first marker.
+    /// one-clause notes (negated, unowned) made the old code reread the
+    /// growing clause for every marker; the many-clause notes made it search
+    /// the whole text before each marker for separators that never occur.
+    /// The negated notes did this in both functions, the unowned ones in
+    /// names_an_owner_for_ruling, as detect_ruling_signals stops at their
+    /// first marker.
     #[test]
     fn a_note_of_twenty_thousand_markers_is_scanned_in_linear_time() {
         let limit = std::time::Duration::from_secs(10);
