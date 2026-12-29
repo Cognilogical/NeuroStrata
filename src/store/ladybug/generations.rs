@@ -1,6 +1,5 @@
 use super::bare_id_of;
 use super::edge_specs;
-use super::edges::EdgeSpec;
 use super::escape_ladybug_string;
 #[cfg(test)]
 use super::estimate_bulk_delete_bytes;
@@ -20,6 +19,7 @@ use super::resolve_declared_targets;
 use super::split_scoped_id;
 use super::ActiveGenerations;
 use super::Connection;
+use super::EdgeSpec;
 use super::HashMap;
 use super::HashSet;
 use super::HygieneRow;
