@@ -393,3 +393,13 @@ fn a_kept_row_past_the_seed_page_keeps_its_scan_rank() {
         assert_eq!(scores[0], scores[1], "{scores:?}");
     });
 }
+
+/// The vector scan widens to at least the lexical path's cap; its copy of
+/// that number must not drift.
+#[test]
+fn the_vector_scan_floor_matches_the_lexical_cap() {
+    assert_eq!(
+        crate::store::ladybug::search::MIN_WIDENED_SCAN_ROWS,
+        crate::store::ladybug::lexical::MAX_LEXICAL_SCAN_ROWS
+    );
+}

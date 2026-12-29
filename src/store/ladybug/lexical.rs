@@ -57,8 +57,8 @@ pub(super) async fn take_lexical_row(
 
 /// Upper bound on how many ranked hits one lexical search may examine while
 /// backing up a page whose top hits were dropped during hydration (#404).
-/// The window doubles from `limit` until the page is full, the index is
-/// exhausted, or this cap is reached. Widening stops here so a query whose
+/// The window starts at four times `limit` (within this cap) and doubles
+/// until the page is full, the index is exhausted, or this cap is reached. Widening stops here so a query whose
 /// hits are all rejected cannot scan the whole index.
 pub(super) const MAX_LEXICAL_SCAN_ROWS: usize = 1024;
 

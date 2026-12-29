@@ -6,6 +6,10 @@ use crate::store::ladybug::HashSet;
 use crate::store::ladybug::MemoryPayload;
 use crate::store::ladybug::SearchResult;
 
+/// The vector scan's widening floor: the lexical path's cap, kept here so
+/// search does not import lexical (a test keeps the two equal).
+pub(in crate::store::ladybug) const MIN_WIDENED_SCAN_ROWS: usize = 1024;
+
 /// Direct matches in scan order, deduplicated by logical id across ingest
 /// generations (the highest generation wins), with the rows of the asked
 /// domains among them and how many normative rows they hold.

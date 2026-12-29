@@ -658,6 +658,7 @@ use self::lexical::LexicalHydrationOptions;
 use self::lexical::RevalidateRequest;
 #[cfg(test)]
 use self::lexical::LEXICAL_ROWS_PER_TURN;
+#[cfg(test)]
 use self::lexical::MAX_LEXICAL_SCAN_ROWS;
 #[cfg(test)]
 use self::search::dot_product;

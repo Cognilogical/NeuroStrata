@@ -43,6 +43,7 @@ use self::hybrid::hybrid_distance;
 use self::hybrid::record_search_metrics;
 use self::rows::PrimaryPool;
 use self::rows::ReplyScope;
+pub(super) use self::rows::MIN_WIDENED_SCAN_ROWS;
 
 /// Whether a vector is unit length within float tolerance. The optional
 /// exact dot-product prefilter is only meaningful for unit vectors.
@@ -557,10 +558,9 @@ pub(super) async fn search_inner_with_prefilter(
     // filter/trim in Rust. The first window reads FETCH_MULTIPLIER * limit
     // rows; a widened scan reads larger windows, each one in full (below).
     const FETCH_MULTIPLIER: usize = 10;
-    // A widened scan reads up to this many first windows, or the lexical cap
-    // when larger (its own copy, so search does not import lexical).
+    // A widened scan reads up to this many first windows, or
+    // MIN_WIDENED_SCAN_ROWS when larger.
     const MAX_SCAN_WIDENING: usize = 4;
-    const MIN_WIDENED_SCAN_ROWS: usize = 1024;
     let fetch_limit = limit * FETCH_MULTIPLIER;
     let (turn_namespace, turn_domain_keys, turn_query_text, turn_row_filter) = (
         namespace.clone(),
