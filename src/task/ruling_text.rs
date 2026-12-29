@@ -16,7 +16,7 @@ pub(super) fn ruling_nudge(task_id: &str, note: Option<&str>) -> Value {
          reads on its own, with its subject and reason. If it waits on work, set metadata.waits_on to \
          that task's id (this task: {task_id}). If the save is refused, or the reply says an existing \
          memory was reused or an exact copy was found, say so and stop. Keep the memory you saved: do \
-         not archive it, even where the add_memory reply says to archive the new id. If the reply has \
+         not archive or supersede it, even where a later reply says to. If the reply has \
          no similar_memories list, or says the lookup of nearest memories failed, say so and do not \
          save the ruling again. Otherwise read each row of that list once and supersede every rule or \
          fact the ruling changes, including rows that repeat the same old rule, with its whole \

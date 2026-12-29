@@ -27317,7 +27317,7 @@ mod tests {
             .unwrap_or_else(|| panic!("a ruling note gets the nudge: {updated}"));
         for step in [
             "save it with neurostrata_add_memory",
-            "do not archive it",
+            "do not archive or supersede it",
             "supersede every rule or fact the ruling changes",
         ] {
             assert!(nudge.contains(step), "the nudge says {step:?}: {nudge}");
@@ -27362,6 +27362,12 @@ mod tests {
         )
         .await;
         let successor_id = new_id_from(&superseded);
+        // The supersede reply lists the saved ruling among rows to supersede
+        // or archive; the nudge's keep step is what protects it.
+        assert!(
+            similar_ids_from(&superseded).contains(&ruling_id),
+            "{superseded}"
+        );
 
         let (_, old) = store
             .get("probe", &rule_id)
@@ -27400,11 +27406,13 @@ mod tests {
             .await
             .unwrap()
             .expect("ruling kept");
-        assert!(
-            saved.metadata.get("archived").is_none() && saved.metadata.get("valid_to").is_none(),
-            "the saved ruling stays live: {:?}",
-            saved.metadata
-        );
+        for key in ["archived", "valid_to", "superseded_by"] {
+            assert!(
+                saved.metadata.get(key).is_none(),
+                "the saved ruling stays live: {key} in {:?}",
+                saved.metadata
+            );
+        }
         assert_eq!(
             saved.metadata["waits_on"],
             json!(task_id),

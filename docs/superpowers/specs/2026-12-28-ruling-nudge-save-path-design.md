@@ -180,8 +180,9 @@ Checked every function, constant and store call the nudge search uses:
   failed lookup, and says not to save the ruling again.
 - An exact copy with a missing `extracted_from` task answers "Found an exact
   copy" instead of "Reused": the nudge stops on either.
-- add_memory's own reply says to archive the new id when a listed row says
-  the same: the nudge says not to archive the saved ruling.
+- add_memory's reply says to archive the new id when a listed row says the
+  same, and supersede's reply can list the saved ruling among rows to
+  supersede or archive: the nudge says not to archive or supersede it.
 - Supersede writes the successor before retiring the old row, so a failure
   or a race can leave two live rows. That is supersede's behavior today; the
   nudge is advisory and promises nothing more.
