@@ -4,6 +4,7 @@ import * as openClawPath from 'node:path'
 import {
   NeuroStrataMCPClient,
   addSessionWorktree,
+  currentRulesBlock,
   currentSessionEpoch,
   detectTaskIntentsLocal,
   discoverProjectNamespace,
@@ -18,9 +19,9 @@ import {
   resolveConfig,
   resolveHookProjectDir,
   resolveProjectRoot,
-  recordWorkingSetFrameDelivered,
   runWorkingSetTurnBoundary,
   stampHarnessSessionId,
+  upsertRulesBlock,
   upsertWorkingSetFrame,
   usableNamespace,
   type GuardValidateResult,
@@ -695,31 +696,31 @@ function createOpenClawShim() {
     )
     if (scope) {
       try {
+        // The frame goes without the rules: they are a block of their own.
         const result = await runWorkingSetTurnBoundary(
           scope,
           eventId('onTurnEnd', turn.turnId),
-          turn.turnId
+          turn.turnId,
+          false,
+          true
         )
         // Deliver only when the boundary says the frame went out: a turn
         // that changed nothing must not rewrite the sink (F0595).
-        if (result.changed && result.frame) {
+        if (result.changed && result.frame)
           upsertWorkingSetFrame(turn, result.frame)
-          // The delivered rules mark moves the window of rules that do not
-          // fit, so each later turn shows the next ones whole.
-          await recordWorkingSetFrameDelivered(
-            scope,
-            result.goldenFingerprint,
-            {
-              // This host reports no compaction or clear: after the last
-              // window the rules start over, so none stays out of view.
-              wrapAtRest: true
-            }
-          )
-        }
       } catch {
         // Turn-boundary GC is fail-soft.
       }
     }
+    // Every turn, whatever the session file or the task frame did: a rule can
+    // change while the frame does not.
+    upsertRulesBlock(
+      turn,
+      await currentRulesBlock(
+        config.namespace,
+        sessionProjectDir ?? process.cwd()
+      )
+    )
 
     if (!config.intentDetection.enabled || turn.role === 'system') return
     if (text.includes('neurostrata_task_create')) return

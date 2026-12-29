@@ -2,6 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import {
+  RULES_FAILED_BLOCK,
+  wholeListHostTests
+} from '../../tests/fixtures/golden-rules-daemon.mjs'
+import {
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -637,6 +641,7 @@ test('OpenCode V2 execute.after mutates event.result.content and registers sessi
   const sessionHooks = new Map()
   const toolHooks = new Map()
   const ctx = {
+    config: { endpoint: 'http://127.0.0.1:1/mcp' },
     location: {
       directory: tmpDir,
       project: { root: tmpDir, canonical: tmpDir }
@@ -679,7 +684,8 @@ test('OpenCode V2 execute.after mutates event.result.content and registers sessi
 
   const ctxEvent2 = { sessionID: 'ses_v226', messages: [] }
   await sessionHooks.get('context')(ctxEvent2)
-  assert.equal(ctxEvent2.additionalContext, undefined)
+  // The unchanged frame is not repeated; the rules block is on every call.
+  assert.equal(ctxEvent2.additionalContext, RULES_FAILED_BLOCK)
 
   await sessionHooks.get('compaction')({ sessionID: 'ses_v226' })
   const ctxEvent3 = { sessionID: 'ses_v226', messages: [] }
@@ -776,7 +782,8 @@ async function registerWorkingSetHooks(root) {
 
 function writeOpenCodeWorkingSetParent(
   root,
-  goldenRule = 'always claim first'
+  goldenRule = 'always claim first',
+  taskId = 'task-gc'
 ) {
   writeMarker(root, 'gc-opencode')
   writeFileSync(
@@ -784,7 +791,7 @@ function writeOpenCodeWorkingSetParent(
     JSON.stringify({
       namespace: 'gc-opencode',
       session_id: 'ses-gc',
-      task_id: 'task-gc',
+      task_id: taskId,
       status: 'in_progress',
       golden_rules: [goldenRule]
     })
@@ -867,16 +874,17 @@ test('working-set GC upserts mutable context without duplicate additionalContext
     const stale = `${WORKING_SET_FRAME_OPEN} stale\n${WORKING_SET_FRAME_CLOSE}\n`
     const event = { sessionID: 'ses-gc', context: ['host', stale] }
     await context(event)
-    assert.equal(event.context.length, 2)
-    assert.equal(event.context[0], 'host')
-    assert.match(event.context[1], /task:task-gc/)
+    assert.equal(event.context.length, 3)
+    assert.equal(event.context[0], RULES_FAILED_BLOCK)
+    assert.equal(event.context[1], 'host')
+    assert.match(event.context[2], /task:task-gc/)
     assert.equal(event.additionalContext, undefined)
-    const first = event.context[1]
+    const first = event.context[2]
 
-    writeOpenCodeWorkingSetParent(root, 'changed golden rule')
+    writeOpenCodeWorkingSetParent(root, undefined, 'task-changed')
     await context(event)
-    assert.equal(event.context.length, 2)
-    assert.notEqual(event.context[1], first)
+    assert.equal(event.context.length, 3)
+    assert.notEqual(event.context[2], first)
     assert.equal(
       event.context.filter((value) =>
         String(value).includes(WORKING_SET_FRAME_OPEN)
@@ -885,14 +893,14 @@ test('working-set GC upserts mutable context without duplicate additionalContext
     )
     assert.equal(event.additionalContext, undefined)
 
-    writeOpenCodeWorkingSetParent(root, 'changed again')
+    writeOpenCodeWorkingSetParent(root, undefined, 'task-again')
     const appendOnly = { sessionID: 'ses-gc', additionalContext: first }
     await context(appendOnly)
     assert.equal(
       appendOnly.additionalContext.split(WORKING_SET_FRAME_OPEN).length - 1,
       1
     )
-    assert.match(appendOnly.additionalContext, /changed again/)
+    assert.match(appendOnly.additionalContext, /task:task-again/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -1259,11 +1267,41 @@ test('OpenCode V2 context projects tier 0 into system and tier 2 into message ta
     const compaction = { sessionID: 'ses-v2-tier' }
     await sessionHooks.get('compaction')(compaction)
     assert.equal(typeof compaction.result.summary, 'string')
-    assert.match(compaction.result.summary, /always claim first/)
+    assert.ok(!compaction.result.summary.includes('always claim first'))
     assert.match(compaction.result.summary, /task-v2-tier/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+wholeListHostTests(test, async ({ root, url, namespace, sessionId }) => {
+  resetClientForTesting()
+  const sessionHooks = new Map()
+  await plugin.initialize({
+    location: { directory: root, project: { root, canonical: root } },
+    session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+    tool: { hook() {} },
+    config: {
+      namespace,
+      endpoint: url,
+      bearerToken: 'tok',
+      requestTimeoutMs: 2000,
+      intentDetection: { enabled: false, injectReminder: false }
+    }
+  })
+  return async () => {
+    const event = {
+      sessionID: sessionId,
+      system: [{ type: 'text', text: 'host system' }],
+      messages: [{ role: 'user', content: 'host text' }]
+    }
+    await sessionHooks.get('context')(event)
+    assert.equal(event.system[0].text, 'host system')
+    return [
+      ...event.system.map((part) => part.text),
+      ...event.messages.map((message) => message.content)
+    ].join('\n')
   }
 })
 
@@ -1317,7 +1355,7 @@ test('OpenCode host lookup maps a child that started before the stream', async (
     assert.equal(saved.child_working_sets['ses-child'].session_id, 'ses-child')
     assert.ok(asked.includes('ses-child'), asked.join(','))
     assert.ok(asked.includes('ses-parent'), asked.join(','))
-    assert.match(event.system[0].text, /always claim first/)
+    assert.equal(event.system[0].text, RULES_FAILED_BLOCK)
     assert.match(event.messages[1].content, /task-parent/)
   } finally {
     resetModuleState()

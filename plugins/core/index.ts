@@ -3384,6 +3384,11 @@ export class NeuroStrataMCPClient {
     this.timeoutMs = options.timeoutMs
   }
 
+  /** Names this daemon address and token without giving the token away. */
+  authBinding(): string {
+    return sessionEventAuthBinding(this.endpoint, this.token)
+  }
+
   /** Drain the advisory captured by the last errored callTool, if any. */
   flushPendingAdvisory(): string | null {
     const advisory = this.pendingDaemonAdvisory
@@ -4189,10 +4194,6 @@ export const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512
 export const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES = 64 * 1024
 export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]'
 export const WORKING_SET_FRAME_CLOSE = '[NeuroStrata End Active Context]'
-/** What the frame limit leaves once 1,024 bytes are kept for the task header
- *  and the handoff line. Header values are bounded after escaping, so an
- *  escape-heavy header cannot spend the handoff's share of that reserve. */
-export const WORKING_SET_TIER0_MAX_BYTES = 3072
 export const WORKING_SET_MAX_EDGES = 128
 export const WORKING_SET_STRIDE_MESSAGES = 8
 export const WORKING_SET_HOT_TAIL_MESSAGES = 12
@@ -7050,14 +7051,6 @@ function wsRuleWindowLines(input: { rules: WsGoldenRuleRef[]; unresolved: string
     ? `[unresolved] ${input.unresolved.map(wsEscapeManifestId).join(',')} unnamed=${input.unnamed}\n` : ''))
   return { lines, digest }
 }
-/** Whether mark is the last-window mark of these rules (where windows rest). */
-// prettier-ignore
-function wsRuleMarkRests(input: { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number }, mark: string): boolean {
-  const { digest } = wsRuleWindowLines(input)
-  for (let at = 0; at < input.rules.length; at++) if (wsSha(`[window] rest=${at}\n${digest}`) === mark) return true
-  return false
-}
-
 // prettier-ignore
 export function wsDecideRuleWindow(input: {
   rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number; sent: string; room: number
@@ -7123,61 +7116,24 @@ function wsTrustedRulesMark(
     : ''
 }
 
-/** Tier 0: immortal Golden Rules only; whole, in list order, no byte cap (byte-identical prefix for prompt cache). */
-// prettier-ignore
-export function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
-  text: string; usedBytes: number; fingerprint: string; goldenFingerprint: string; rulesLeftOut: boolean
-} {
-  const parent = wsRecord(activeSession) ?? {}
-  const ruleSet = wsRuleSet(state, parent)
-  const window = wsDecideRuleWindow({ ...ruleSet, sent: '', room: Number.POSITIVE_INFINITY })
-  const text = `${WORKING_SET_TIER0_OPEN}\n` + window.body + `${WORKING_SET_TIER0_CLOSE}\n`
-  return {
-    text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text),
-    goldenFingerprint: window.branch === 'none' ? wsSha('') : window.fingerprint,
-    rulesLeftOut: ruleSet.unresolved.length + ruleSet.unnamed > 0
-  }
-}
-
-/** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
+/** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0.
+ *  The Golden Rules are a block of their own, outside this budget. */
 export function renderWorkingSetDeltaFrame(
   state: WorkingSetState,
   activeSession?: ActiveSessionState | null,
-  options?: { omitImmortalRules?: boolean; maxBytes?: number }
+  options?: { maxBytes?: number }
 ): { text: string; usedBytes: number; fingerprint: string } {
   const parent = wsRecord(activeSession) ?? {}
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
-  // The handoff goes here, not in tier 0: it has its own size limit, so it
-  // takes room from the roots and stubs below, never from the Golden Rules.
   const handoff = wsHandoffLine(parent)
-  // Tier 0 has no cap for rules (they are never cut or left out): only its
-  // documented 3,072-byte share is charged here, so a long rule list never
-  // starves the task header and handoff of their 1,024 bytes.
-  const tier0Bytes = Math.min(
-    renderWorkingSetTier0Prefix(state, activeSession).usedBytes,
-    WORKING_SET_TIER0_MAX_BYTES
-  )
-  const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes)
   const budget = Math.min(
-    wsU32(options?.maxBytes) ? (options!.maxBytes as number) : maxAllowed,
-    maxAllowed
+    wsU32(options?.maxBytes)
+      ? (options!.maxBytes as number)
+      : WORKING_SET_MAX_FRAME_BYTES,
+    WORKING_SET_MAX_FRAME_BYTES
   )
-  const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
   const workingHeading = '[NeuroStrata Working Set]\n'
-  // Every rule whole, the ones without text named: a budget bounds the lines
-  // that are not rules, never the rules (rule 7760cf16).
-  const goldenBody = options?.omitImmortalRules
-    ? ''
-    : wsDecideRuleWindow({
-        ...wsRuleSet(state, parent),
-        sent: '',
-        room: Number.POSITIVE_INFINITY
-      }).body
-  const goldenText = goldenBody === '' ? '' : goldenHeading + goldenBody
-  const goldenBytes = Buffer.byteLength(goldenText)
-  const baseBytes =
-    Buffer.byteLength(header + handoff + workingHeading + close) + goldenBytes
   const candidates: string[] = [
     ...state.roots
       .filter((node) => !IMMORTAL_KINDS.has(node.kind))
@@ -7196,63 +7152,45 @@ export function renderWorkingSetDeltaFrame(
       .sort((a, b) => wsToolCompare(a, b))
       .map((stub) => `[ToolStub] ${stub.pointer}\n`)
   ]
-  // baseBytes already carries the frame close: charging it again per
+  // The base already carries the frame close: charging it again per
   // candidate would defer a line that exactly fits the budget.
-  let used = baseBytes
+  let used = Buffer.byteLength(header + handoff + workingHeading + close)
   const workingLines: string[] = []
   for (const line of candidates) {
-    if (used + Buffer.byteLength(line) > budget + goldenBytes) continue
+    if (used + Buffer.byteLength(line) > budget) continue
     workingLines.push(line)
     used += Buffer.byteLength(line)
   }
-  let text =
-    header +
-    handoff +
-    goldenText +
-    workingHeading +
-    workingLines.join('') +
-    close
-  if (Buffer.byteLength(text) - goldenBytes > budget) {
-    // Oversize fallback: the working lines are what get dropped, never a
-    // rule. The task header and the handoff keep their documented share:
+  let text = header + handoff + workingHeading + workingLines.join('') + close
+  if (Buffer.byteLength(text) > budget) {
+    // Oversize fallback: the working lines are what get dropped. The task
+    // header and the handoff keep their documented share:
     // keep as much of the handoff as the budget leaves instead of dropping
     // it whole.
     const fixed = header + workingHeading + close
     const handoffPrefix = '[NeuroStrata Handoff] '
-    // The handoff is one bounded line: even when an explicit maxBytes leaves
-    // more room than the frame normally does, it never grows past its own
-    // WORKING_SET_SUMMARY_MAX_BYTES contract.
-    const room = Math.min(
-      WORKING_SET_SUMMARY_MAX_BYTES,
+    const room =
       budget - Buffer.byteLength(fixed) - Buffer.byteLength(handoffPrefix) - 1
-    )
     const keptHandoff = room > 0 ? wsHandoffLine(parent, room) : ''
-    text = header + keptHandoff + goldenText + workingHeading + close
-    if (Buffer.byteLength(text) - goldenBytes > budget)
-      text =
-        goldenText === ''
-          ? wsTruncateUtf8(fixed, budget)
-          : header + goldenText + workingHeading + close
+    text = header + keptHandoff + workingHeading + close
+    if (Buffer.byteLength(text) > budget) text = wsTruncateUtf8(fixed, budget)
   }
   return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
 }
 
-/** Deterministic compaction checkpoint; replaces a lossy host LLM summary. */
+/** Deterministic compaction checkpoint; replaces a lossy host LLM summary. It
+ *  carries no Golden Rules: a copy here would outlive a correction, and the
+ *  next model call brings the current list. */
 // prettier-ignore
 export function renderWorkingSetCompactionSummary(state: WorkingSetState, activeSession?: ActiveSessionState | null): string {
   const parent = wsRecord(activeSession) ?? {}
-  const { rules, unresolved, unnamed } = wsRuleSet(state, parent)
-  // Rules stay whole (rule 7760cf16); only the rest is bounded. A rule known only by id is named.
-  const ruleLines = rules.map((rule) => `[Rules] ${rule.id} ${rule.summary}`)
-  if (unresolved.length + unnamed > 0)
-    ruleLines.push(`[Rules] ${wsRulesNotShownLine(unresolved.map((id) => ({ id, summary: '', key: id })), unresolved.length + unnamed).trimEnd()}`)
   const lines = [
     `[Task] ${asString(parent.task_id ?? parent.active_task_id) ?? '-'} ${asString(parent.status) ?? '-'}`,
     `[Roots] ${state.roots.filter((node) => !IMMORTAL_KINDS.has(node.kind)).map((node) => node.id).join(',')}`,
     `[Edges] ${state.edges.map((edge) => `${edge.from} -${edge.kind}-> ${edge.to}`).join(',')}`,
     `[Restore] stubs=${state.evicted_stubs.length + state.tool_output_stubs.length} heap=LadybugDB`
   ]
-  return ['[NeuroStrata Compaction Summary]', ...ruleLines, wsTruncateUtf8(lines.join('\n'), WORKING_SET_SUMMARY_MAX_BYTES), WORKING_SET_FRAME_CLOSE].join('\n')
+  return ['[NeuroStrata Compaction Summary]', wsTruncateUtf8(lines.join('\n'), WORKING_SET_SUMMARY_MAX_BYTES), WORKING_SET_FRAME_CLOSE].join('\n')
 }
 
 function wsPartText(value: unknown): string {
@@ -7372,58 +7310,47 @@ function wsIsOwnMessage(value: unknown): boolean {
   )
 }
 
-/** Append the immutable-prefix system part, or replace the one added before. */
+function wsOwnPart(text: string): object {
+  return { type: 'text', text, metadata: { [WS_OWN_PART_KEY]: true } }
+}
+
+/** Append a system part of the plugin's own, or replace the one added before.
+ *  `marker` starts its text. */
 export function upsertWorkingSetSystemPrefix(
   system: unknown[],
-  tier0Text: string,
-  marker: string = WORKING_SET_TIER0_OPEN
+  text: string,
+  marker: string
 ): boolean {
   if (!Array.isArray(system)) return false
-  const isOwnTagged = (value: unknown) =>
-    wsIsOwnPart(value) && wsPartText(value).startsWith(marker)
-  const isLegacyOwn = (value: unknown) => {
-    if (wsIsOwnPart(value)) return false
-    const t = wsPartText(value)
-    if (!t.startsWith(marker)) return false
-    // Sweep only exact legacy plugin-owned tier0 blocks (open+close, no host tail).
-    if (marker === WORKING_SET_TIER0_OPEN) {
-      const trimmed = t.trimEnd()
-      return (
-        trimmed.endsWith(WORKING_SET_TIER0_CLOSE) &&
-        t.indexOf(WORKING_SET_TIER0_CLOSE) ===
-          t.lastIndexOf(WORKING_SET_TIER0_CLOSE)
-      )
-    }
-    return false
-  }
-  const taggedIndex = system.findIndex(isOwnTagged)
-  const legacyIndexes: number[] = []
-  for (let i = 0; i < system.length; i++) {
-    if (i !== taggedIndex && isLegacyOwn(system[i])) legacyIndexes.push(i)
-  }
-  if (
-    taggedIndex !== -1 &&
-    wsPartText(system[taggedIndex]) === tier0Text &&
-    legacyIndexes.length === 0
+  const own = system.findIndex(
+    (value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker)
   )
-    return false
-  const part = {
-    type: 'text',
-    text: tier0Text,
-    metadata: { [WS_OWN_PART_KEY]: true }
+  if (own === -1) system.push(wsOwnPart(text))
+  else if (wsPartText(system[own]) === text) return false
+  else system[own] = wsOwnPart(text)
+  return true
+}
+
+/** The rules block in a host's system list. A part the plugin did not tag is
+ *  its own only when it is nothing but complete blocks (an older plugin added
+ *  it so); a block quoted inside host text is the host's. */
+function upsertRulesPart(system: unknown[], block: string): boolean {
+  let placed = false
+  let changed = false
+  for (let i = 0; i < system.length; i++) {
+    const old = wsPartText(system[i])
+    const rest = wsReplaceRulesBlock(old, '')
+    const tagged = wsIsOwnPart(system[i])
+    if (!rest.found || (!tagged && rest.text.trim() !== '')) continue
+    const text = placed ? rest.text : wsReplaceRulesBlock(old, block).text
+    placed = true
+    if (tagged && text === old) continue
+    changed = true
+    if (text.trim() === '') system.splice(i--, 1)
+    else system[i] = wsOwnPart(text)
   }
-  if (taggedIndex !== -1) {
-    system[taggedIndex] = part
-  } else if (legacyIndexes.length > 0) {
-    const firstLegacy = legacyIndexes.shift() as number
-    system[firstLegacy] = part
-  } else {
-    system.push(part)
-    return true
-  }
-  for (let j = legacyIndexes.length - 1; j >= 0; j--) {
-    system.splice(legacyIndexes[j] as number, 1)
-  }
+  if (placed || block === '') return changed
+  system.push(wsOwnPart(block))
   return true
 }
 
@@ -7449,150 +7376,117 @@ export function upsertWorkingSetMessageTailDelta(
   return true
 }
 
-function wsRegex(pattern: RegExp): RegExp {
-  return new RegExp(pattern.source, 'g')
-}
-function wsReplaceCompleteFrames(
+/** Puts `block` in place of the first complete block between `open` and
+ *  `close` and removes any further one. Only markers on lines of their own
+ *  bound a block, and it starts at the last opening one before its end, so
+ *  host text after a stray opening marker is never taken with it. */
+function wsReplaceOwnBlocks(
   text: string,
-  replacement: string
+  open: string,
+  close: string,
+  block: string
 ): { text: string; found: boolean } {
-  const openTag = '[NeuroStrata Active Context]'
-  const closeTag = '[NeuroStrata End Active Context]'
-  const result: string[] = []
-  let i = 0
+  let out = ''
+  let copied = 0
   let found = false
-  while (i < text.length) {
-    const openIdx = text.indexOf(openTag, i)
-    if (openIdx === -1) {
-      result.push(text.slice(i))
-      break
-    }
-    const afterOpen = text.slice(openIdx + openTag.length)
-    const closeIdx = afterOpen.indexOf(closeTag)
-    if (closeIdx === -1) {
-      result.push(text.slice(i))
-      break
-    }
-    const frameEnd = openIdx + openTag.length + closeIdx + closeTag.length
-    const afterClose = text.slice(frameEnd)
-    const newlineMatch = afterClose.match(/^\r?\n/)
-    const newlineLen = newlineMatch ? newlineMatch[0].length : 0
-    result.push(text.slice(i, openIdx))
-    result.push(replacement)
+  let from = 0
+  for (;;) {
+    const closeAt = text.indexOf(close, from)
+    if (closeAt === -1) break
+    const openIn = text.slice(from, closeAt).lastIndexOf(open)
+    const openAt = from + openIn
+    from = closeAt + close.length
+    const lineEnd = /^(?:\r?\n|$)/u.exec(text.slice(from, from + 2))
+    if (openIn === -1 || !lineEnd) continue
+    if (openAt > 0 && text[openAt - 1] !== '\n') continue
+    out += text.slice(copied, openAt)
+    // The block ends as the one before it did, so an unchanged one is
+    // recognized after a host trimmed it.
+    if (!found && block !== '') out += block.replace(/\n$/u, '') + lineEnd[0]
     found = true
-    i = frameEnd + newlineLen
+    from += lineEnd[0].length
+    copied = from
   }
-  return { text: result.join(''), found }
+  return { text: out + text.slice(copied), found }
+}
+function wsReplaceRulesBlock(
+  text: string,
+  block: string
+): { text: string; found: boolean } {
+  return wsReplaceOwnBlocks(
+    text,
+    WORKING_SET_TIER0_OPEN,
+    WORKING_SET_TIER0_CLOSE,
+    block
+  )
 }
 
-function wsStripFrames(text: string): { text: string; found: boolean } {
-  const replaced = wsReplaceCompleteFrames(text, '')
-  if (!replaced.found) return { text: replaced.text, found: false }
-  const legacyOpen = '[NeuroStrata '
-  let i = 0
-  const legacyLines: string[] = []
-  while (i < replaced.text.length) {
-    const openIdx = replaced.text.indexOf(legacyOpen, i)
-    if (openIdx === -1) {
-      legacyLines.push(replaced.text.slice(i))
-      break
-    }
-    const afterOpen = replaced.text.slice(openIdx + legacyOpen.length)
-    const closeBrIdx = afterOpen.indexOf(']')
-    if (closeBrIdx === -1) {
-      legacyLines.push(replaced.text.slice(i))
-      break
-    }
-    const header = replaced.text.slice(
-      openIdx,
-      openIdx + legacyOpen.length + closeBrIdx + 1
-    )
-    const afterCloseBr = replaced.text.slice(
-      openIdx + legacyOpen.length + closeBrIdx + 1
-    )
-    if (afterCloseBr.startsWith('\n') || afterCloseBr === '') {
-      legacyLines.push(header)
-      i = openIdx + legacyOpen.length + closeBrIdx + 1
-      if (replaced.text[i] === '\n') i++
-      continue
-    }
-    const nextOpen = replaced.text.indexOf(legacyOpen, openIdx + 1)
-    const nextEnd = replaced.text.indexOf('\n', openIdx)
-    const endIdx =
-      nextOpen === -1
-        ? nextEnd === -1
-          ? replaced.text.length
-          : nextEnd
-        : Math.min(nextOpen, nextEnd)
-    legacyLines.push('')
-    i = endIdx
-  }
-  const found = replaced.found || legacyLines.some((l) => l !== '')
-  return { text: legacyLines.join('\n'), found }
-}
-
-/** Upsert one mutable frame using context[], content, then additionalContext. */
-export function upsertWorkingSetFrame(sink: unknown, frame: string): boolean {
+/** Upserts one block using context[], content, then additionalContext; an
+ *  empty block removes the one that is there. */
+function wsUpsertOwnBlock(
+  sink: unknown,
+  open: string,
+  close: string,
+  block: string
+): boolean {
   const rec = wsRecord(sink)
   if (!rec) return false
   if (Array.isArray(rec.context)) {
+    const before: unknown[] = rec.context
     const kept: unknown[] = []
-    let replaced = false
-    let changed = false
-    for (const value of rec.context) {
+    let placed = false
+    for (const value of before) {
       if (typeof value !== 'string') {
         kept.push(value)
         continue
       }
-      if (value === frame) {
-        if (replaced) {
-          changed = true
-          continue
-        }
-        replaced = true
-        kept.push(frame)
-        continue
-      }
-      const stripped = wsStripFrames(value)
-      if (!stripped.found) {
-        kept.push(value)
-        continue
-      }
-      changed = true
-      if (!replaced) {
-        kept.push(
-          stripped.text
-            ? `${stripped.text}${stripped.text.endsWith('\n') ? '' : '\n'}${frame}`
-            : frame
-        )
-        replaced = true
-      }
+      const next = wsReplaceOwnBlocks(value, open, close, placed ? '' : block)
+      if (next.found) placed = true
+      if (!next.found || next.text !== '') kept.push(next.text)
     }
-    if (!replaced) {
-      kept.unshift(frame)
-      changed = true
-    }
-    if (changed) rec.context = kept
-    return changed
+    if (!placed && block !== '') kept.unshift(block)
+    if (
+      kept.length === before.length &&
+      kept.every((value, i) => value === before[i])
+    )
+      return false
+    rec.context = kept
+    return true
   }
   for (const key of ['content', 'additionalContext']) {
-    if (typeof rec[key] !== 'string') continue
-    const old = rec[key] as string
-    if (old === frame) return false
-    const complete = wsReplaceCompleteFrames(old, frame)
-    if (complete.found) {
-      rec[key] = complete.text
-    } else {
-      const openIdx = old.indexOf(WORKING_SET_FRAME_OPEN)
-      if (openIdx !== -1) {
-        rec[key] = old.slice(0, openIdx) + frame
-      } else {
-        rec[key] = `${frame}${old}`
-      }
-    }
+    const old = rec[key]
+    if (typeof old !== 'string') continue
+    const replaced = wsReplaceOwnBlocks(old, open, close, block)
+    const next = replaced.found ? replaced.text : `${block}${old}`
+    if (next === old) return false
+    rec[key] = next
     return true
   }
   return false
+}
+
+/** Upsert one mutable frame using context[], content, then additionalContext. */
+export function upsertWorkingSetFrame(sink: unknown, frame: string): boolean {
+  return wsUpsertOwnBlock(
+    sink,
+    WORKING_SET_FRAME_OPEN,
+    WORKING_SET_FRAME_CLOSE,
+    frame
+  )
+}
+
+/** Puts the Golden Rules block into a sink: a system list, or an object with
+ *  one, or with context[], content or additionalContext. Replaces only a
+ *  complete block between our own rules markers; an empty block removes it. */
+export function upsertRulesBlock(sink: unknown, block: string): boolean {
+  const system = Array.isArray(sink) ? sink : wsRecord(sink)?.system
+  if (Array.isArray(system)) return upsertRulesPart(system, block)
+  return wsUpsertOwnBlock(
+    sink,
+    WORKING_SET_TIER0_OPEN,
+    WORKING_SET_TIER0_CLOSE,
+    block
+  )
 }
 
 function wsActiveParent(scope: WorkingSetScope): Record<string, unknown> {
@@ -7806,7 +7700,8 @@ async function wsExpansion(
 function wsFinalize(
   state: WorkingSetState,
   scope: WorkingSetScope,
-  parent: Record<string, unknown>
+  parent: Record<string, unknown>,
+  omitGoldenRules = false
 ): {
   state: WorkingSetState
   frame: string
@@ -7818,6 +7713,7 @@ function wsFinalize(
   wsSyncBridges(state, parent)
   const swept = sweepWorkingSet(state)
   const rendered = renderWorkingSetFrame(swept, parent, {
+    omitGoldenRules,
     rulesSent: wsTrustedRulesMark(scope, swept)
   })
   swept.used_frame_bytes = rendered.usedBytes
@@ -7825,12 +7721,14 @@ function wsFinalize(
   return { state: swept, frame: rendered.text, ...rendered }
 }
 
-/** Observe or advance one native turn, deduplicating native event/turn identity. */
+/** Observe or advance one native turn, deduplicating native event/turn identity.
+ *  A host that gets the rules as a block of their own sets `omitGoldenRules`. */
 export async function runWorkingSetTurnBoundary(
   scopeInput: WorkingSetScope,
   eventId?: string,
   turnId?: string,
-  preserveFingerprints = false
+  preserveFingerprints = false,
+  omitGoldenRules = false
 ): Promise<{
   frame: string
   fingerprint: string
@@ -7852,6 +7750,7 @@ export async function runWorkingSetTurnBoundary(
     : eventId
   if (!wsRememberEvent(state, boundaryEventId)) {
     const rendered = renderWorkingSetFrame(state, parent, {
+      omitGoldenRules,
       rulesSent: wsTrustedRulesMark(scope, state)
     })
     return {
@@ -7869,6 +7768,7 @@ export async function runWorkingSetTurnBoundary(
       await persistWorkingSet(scope, state)
     }
     const rendered = renderWorkingSetFrame(state, parent, {
+      omitGoldenRules,
       rulesSent: wsTrustedRulesMark(scope, state)
     })
     return {
@@ -7887,7 +7787,7 @@ export async function runWorkingSetTurnBoundary(
     wsExpansion
   )
   advanced.active_turn_id = newTurn ? turnId! : advanced.active_turn_id
-  const final = wsFinalize(advanced, scope, parent)
+  const final = wsFinalize(advanced, scope, parent, omitGoldenRules)
   const changedBeforePreserve =
     final.fingerprint !== before.frame_fingerprint ||
     final.state.turn_seq !== before.turn_seq
@@ -7933,7 +7833,8 @@ export async function runWorkingSetTurnBoundary(
 
 async function runWorkingSetContextCycleInternal(
   scopeInput: WorkingSetScope,
-  markInjected: boolean
+  markInjected: boolean,
+  omitGoldenRules = false
 ): Promise<{
   frame: string
   fingerprint: string
@@ -7954,7 +7855,7 @@ async function runWorkingSetContextCycleInternal(
   const hadOwnState = wsHasOwnPersistedState(scope)
   const state = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
-  const final = wsFinalize(state, scope, parent)
+  const final = wsFinalize(state, scope, parent, omitGoldenRules)
   const remembered = workingSetInjectionFingerprints.get(
     workingSetInjectionKey(scope)
   )
@@ -8455,37 +8356,6 @@ async function workingSetInjectionInner(
     state
   )
   return fullText
-}
-
-/**
- * Record that an adapter delivered a turn-boundary frame (Hermes, OpenClaw
- * `onTurnEnd`): its Golden Rule mark is what moves the window of rules that
- * do not fit, so without it every turn would show the same window.
- *
- * With `wrapAtRest` (hosts that report no compaction or clear, so a rule may
- * leave the context unseen), the last window's mark is recorded as one that
- * names no window, so the next frame starts again at the list head instead
- * of resting on the last window for the rest of the session.
- */
-export async function recordWorkingSetFrameDelivered(
-  scope: WorkingSetScope,
-  goldenFingerprint: string | undefined,
-  options?: { wrapAtRest?: boolean }
-): Promise<void> {
-  const active = wsScope(scope)
-  if (
-    active === null ||
-    typeof goldenFingerprint !== 'string' ||
-    !HEX64.test(goldenFingerprint)
-  )
-    return
-  let mark = goldenFingerprint
-  if (options?.wrapAtRest) {
-    const state = await loadWorkingSet(active)
-    if (wsRuleMarkRests(wsRuleSet(state, wsActiveParent(active)), mark))
-      mark = wsSha(`[window] wrap\n${mark}`)
-  }
-  await persistInjectionMarks(active, mark, null, wsBlankState(active))
 }
 
 /**
@@ -9302,6 +9172,8 @@ export const RULES_FROM_DAEMON = true
 const GOLDEN_RULES_MAX_CONTROL_IDS = 64
 const GOLDEN_RULES_FAILED_LINE =
   'Golden Rules could not be loaded; they will be sent when NeuroStrata answers.'
+const GOLDEN_RULES_STALE_LINE =
+  'NeuroStrata is not answering; these rules may be out of date.'
 /** The largest `max_bytes` the daemon takes; the smallest is 1. */
 const GOLDEN_RULES_MAX_BYTES = 6500
 
@@ -9470,10 +9342,11 @@ export async function fetchGoldenRules(opts: {
  *  left-out line, or the line that says the read failed. Empty when no rule is
  *  owed. Null when the block is over `room` bytes, for a failed reply too: on
  *  null, check `reply.status` to tell a failed read from rules that do not
- *  fit. */
+ *  fit. `stale` puts the may-be-out-of-date line above the rules. */
 export function renderGoldenRules(
   reply: GoldenRulesReply,
-  room: number
+  room: number,
+  stale = false
 ): string | null {
   let lines: string
   if (reply.status === 'failed') lines = `${GOLDEN_RULES_FAILED_LINE}\n`
@@ -9487,8 +9360,56 @@ export function renderGoldenRules(
       )
   }
   if (lines === '') return ''
+  if (stale) lines = `${GOLDEN_RULES_STALE_LINE}\n${lines}`
   const block = `${WORKING_SET_TIER0_OPEN}\n${lines}${WORKING_SET_TIER0_CLOSE}\n`
   return Buffer.byteLength(block) > room ? null : block
+}
+
+/** The last whole list per daemon address, token, namespace and project, for
+ *  hosts that run as one process; null once the token was refused. In memory
+ *  only: it can hold restricted rules this process was already shown. */
+const heldRules = new Map<
+  string,
+  { seq: number; rules: GoldenRulesReply | null }
+>()
+let rulesCallSeq = 0
+
+/** The Golden Rules block for a host that rebuilds its prompt on every model
+ *  call: the newest whole list held once this call's own read ends. Calls
+ *  count in the order they started, so a late reply never replaces a newer
+ *  one. Empty when the project has no rules. */
+export async function currentRulesBlock(
+  namespace: string,
+  projectRoot: string
+): Promise<string> {
+  const seq = ++rulesCallSeq
+  const key = createHash('sha256')
+    .update(
+      JSON.stringify([mcpClient?.authBinding(), namespace, projectRoot]),
+      'utf8'
+    )
+    .digest('hex')
+  const reply = await fetchGoldenRules({
+    namespace,
+    mode: 'whole',
+    // Queued lifecycle reports go out first; they must not hold up the prompt
+    // longer than the call itself may.
+    deadlineMs: config.requestTimeoutMs
+  })
+  const refused = reply.status === 'failed' && reply.reason === 'refused'
+  let held = heldRules.get(key)
+  if ((reply.status === 'ok' || refused) && (!held || held.seq < seq)) {
+    held = { seq, rules: refused ? null : reply }
+    heldRules.set(key, held)
+  }
+  const failure =
+    renderGoldenRules({ status: 'failed', reason: 'no_answer' }, Infinity) ?? ''
+  if (!held?.rules) return failure
+  const stale = reply.status === 'failed' && held.seq < seq
+  // An empty list from before a failed read is no answer to that read.
+  return (
+    renderGoldenRules(held.rules, Infinity, stale) || (stale ? failure : '')
+  )
 }
 
 /** One before-handler lookup record, keyed by memory id and revision. */
@@ -11213,6 +11134,7 @@ export function resetState(): void {
 
 export function resetClientForTesting(): void {
   mcpClient = undefined
+  heldRules.clear()
   startHandoffsToShow.clear()
   pendingStartReports.clear()
   startReportsStarted.clear()
@@ -11558,10 +11480,11 @@ export function resetAllSessionEpochs(): void {
 
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root. An event with `system` and `messages` lists (OpenCode)
- * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
- * call, because the host rebuilds both lists for each model call. Any other
- * event gets the frame only when it changed.
+ * from the project root. Every event gets the daemon's Golden Rules as a block
+ * of their own, whatever state the session file is in. An event with `system`
+ * and `messages` lists (OpenCode) also gets the `[NeuroStrata Active Context]`
+ * frame on every call, because the host rebuilds both lists for each model
+ * call. Any other event gets the frame only when it changed.
  */
 export async function sessionContextHandler(
   event: any,
@@ -11606,130 +11529,88 @@ export async function sessionContextHandler(
     }
   }
   injectStartHandoffs(event, sessionId)
+  if (!event || typeof event !== 'object') return
+  const rules = currentRulesBlock(
+    config.namespace,
+    effectiveProjectRoot(config)
+  )
+  try {
+    await deliverTaskFrame(event, config, sessionId)
+  } catch {
+    // The task frame is advisory; never block the host context hook.
+  }
+  const block = await rules
+  if (block !== '' && !Array.isArray(event.system)) ensureContextSink(event)
+  upsertRulesBlock(event, block)
+}
+
+/** Gives an event without a place for context an empty `additionalContext`. */
+function ensureContextSink(event: any): void {
+  if (
+    !Array.isArray(event.context) &&
+    typeof event.content !== 'string' &&
+    typeof event.additionalContext !== 'string'
+  )
+    event.additionalContext = ''
+}
+
+/** The context hook's task frame, without the Golden Rules. */
+async function deliverTaskFrame(
+  event: any,
+  config: ResolvedConfig,
+  sessionId: string | undefined
+): Promise<void> {
   const scope = workingSetHookScope(config, sessionId)
-  if (!scope || !event || typeof event !== 'object') return
+  if (!scope) return
   const loaded = wsReadParent(scope)
   if (loaded.status !== 'valid' || !loaded.parent) return
   const active = sessionOwnParent(loaded.parent, scope.sessionId)
-  const taskId = asString(active.task_id ?? active.active_task_id)
-  const goldenRules = Array.isArray(active.golden_rules)
-    ? active.golden_rules.filter(
-        (g): g is string => typeof g === 'string' && g.trim() !== ''
-      )
-    : []
-  const bridges = Array.isArray(active.conceptual_bridges)
-    ? active.conceptual_bridges
-    : []
-  if (!taskId && goldenRules.length === 0 && bridges.length === 0) return
 
-  try {
-    const cycle = await runWorkingSetContextCycle(scope)
-    let deliveredState: WorkingSetState | null = null
-    let deliveredGoldenFingerprint: string | null = null
-    let deliveredFrameFingerprint: string | null = null
-    if (Array.isArray(event.system) && Array.isArray(event.messages)) {
-      // OpenCode builds both lists anew for each model call, so the rules and
-      // the frame go into every call. An unchanged call folds no messages.
-      const state = await loadWorkingSet(scope)
-      // The cycle reloads the parent after loading state; a parent field that
-      // changed in between must not leave us rendering from the stale capture.
-      const reloaded = wsReadParent(scope)
-      const deliveredParent =
-        reloaded.status === 'valid' && reloaded.parent
-          ? sessionOwnParent(reloaded.parent, scope.sessionId)
-          : active
-      const tier0 = renderWorkingSetTier0Prefix(state, deliveredParent)
-      const delta = renderWorkingSetDeltaFrame(state, deliveredParent, {
-        omitImmortalRules: true
-      })
-      const tier0Changed = upsertWorkingSetSystemPrefix(
-        event.system,
-        tier0.text
-      )
-      // The plugin's own frame is not history, so it does not count there. A
-      // subagent saves no frame, so it cannot tell a change: it folds nothing.
-      // A call that just took the shared slot over from another session (or
-      // wrote the first record) has no own history to fold either: the frame
-      // it sends is all this session has.
-      if (
-        cycle.changed &&
-        cycle.hadOwnState &&
-        sessionOwnsRootSlot(scope.sessionId)
-      )
-        event.messages = projectWorkingSetMessages(
-          event.messages.filter((message: unknown) => !wsIsOwnMessage(message)),
-          state
-        ).messages
-      upsertWorkingSetMessageTailDelta(event.messages, delta.text)
-      // Persist the golden mark only when this call demonstrably delivered the
-      // tier-0 text that carries the golden rules. A no-op tier-0 insertion must
-      // not record delivery that did not happen (V2 never delivers the full
-      // frame; only tier0 carries golden rules). The mark covers every rule,
-      // so a tier-0 that only names some of them (over cap) does not set it. An
-      // unchanged frame was recorded by the call that sent it first.
-      if (cycle.changed && tier0Changed && !tier0.rulesLeftOut) {
-        deliveredState = state
-        // Bind to the exact delivered tier-0 text (not full-frame/reloaded).
-        deliveredGoldenFingerprint = tier0.goldenFingerprint
-        // The in-memory resend mark must name the frame the cycle comparator
-        // will re-derive from this same reloaded state, not the pre-reload
-        // cycle fingerprint.
-        deliveredFrameFingerprint = renderWorkingSetFrame(
-          state,
-          deliveredParent,
-          { rulesSent: wsTrustedRulesMark(scope, state) }
-        ).fingerprint
-      }
-    } else {
-      // A window of rules the frame could not hold is owed until its mark is
-      // recorded, even when the frame text did not change: the gate follows
-      // the rules mark, not only the frame fingerprint.
-      if (
-        !cycle.changed &&
-        !(
-          typeof cycle.goldenFingerprint === 'string' &&
-          HEX64.test(cycle.goldenFingerprint) &&
-          cycle.goldenFingerprint !== wsNoRulesFingerprint() &&
-          cycle.goldenFingerprint !==
-            wsTrustedRulesMark(scope, await loadWorkingSet(scope))
-        )
-      )
-        return
-      if (
-        !Array.isArray(event.context) &&
-        typeof event.content !== 'string' &&
-        typeof event.additionalContext !== 'string'
-      ) {
-        event.additionalContext = ''
-      }
-      if (!upsertWorkingSetFrame(event, cycle.frame)) return
-      // Bind the persisted mark to the frame actually delivered (cycle.frame).
-      deliveredState = await loadWorkingSet(scope)
-      deliveredGoldenFingerprint =
-        typeof cycle.goldenFingerprint === 'string'
-          ? cycle.goldenFingerprint
-          : null
-      deliveredFrameFingerprint =
-        typeof cycle.fingerprint === 'string' ? cycle.fingerprint : null
-    }
-    // Record in-memory delivery marks only when this call demonstrably
-    // delivered (a no-op V2 insertion must not claim delivery).
-    if (deliveredState && typeof deliveredFrameFingerprint === 'string') {
-      sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch
-      rememberWorkingSetInjection(scope, deliveredFrameFingerprint)
-    }
-    // The frame was delivered: record which rules it carried, or the next
-    // call sends the Golden Rules all over again (#670 P2-6).
-    if (deliveredState && typeof deliveredGoldenFingerprint === 'string')
-      await persistInjectionMarks(
-        scope,
-        deliveredGoldenFingerprint,
-        null,
-        deliveredState
-      )
-  } catch {
-    // Working-set injection is advisory; never block the host context hook.
+  const cycle = await runWorkingSetContextCycleInternal(scope, true, true)
+  if (Array.isArray(event.system) && Array.isArray(event.messages)) {
+    // OpenCode builds both lists anew for each model call, so the frame goes
+    // into every call. An unchanged call folds no messages.
+    const state = await loadWorkingSet(scope)
+    // The cycle reloads the parent after loading state; a parent field that
+    // changed in between must not leave us rendering from the stale capture.
+    const reloaded = wsReadParent(scope)
+    const deliveredParent =
+      reloaded.status === 'valid' && reloaded.parent
+        ? sessionOwnParent(reloaded.parent, scope.sessionId)
+        : active
+    const delta = renderWorkingSetDeltaFrame(state, deliveredParent)
+    // The plugin's own frame is not history, so it does not count there. A
+    // subagent saves no frame, so it cannot tell a change: it folds nothing.
+    // A call that just took the shared slot over from another session (or
+    // wrote the first record) has no own history to fold either: the frame
+    // it sends is all this session has.
+    if (
+      cycle.changed &&
+      cycle.hadOwnState &&
+      sessionOwnsRootSlot(scope.sessionId)
+    )
+      event.messages = projectWorkingSetMessages(
+        event.messages.filter((message: unknown) => !wsIsOwnMessage(message)),
+        state
+      ).messages
+    upsertWorkingSetMessageTailDelta(event.messages, delta.text)
+    if (!cycle.changed) return
+    // The in-memory resend mark must name the frame the cycle comparator
+    // will re-derive from this same reloaded state, not the pre-reload
+    // cycle fingerprint.
+    rememberWorkingSetInjection(
+      scope,
+      renderWorkingSetFrame(state, deliveredParent, {
+        rulesSent: wsTrustedRulesMark(scope, state)
+      }).fingerprint
+    )
+  } else {
+    if (!cycle.changed) return
+    ensureContextSink(event)
+    if (!upsertWorkingSetFrame(event, cycle.frame)) return
+    rememberWorkingSetInjection(scope, cycle.fingerprint)
   }
+  sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch
 }
 
 /** `session.hook("prompt")` handler: activate anchors before the model call. */

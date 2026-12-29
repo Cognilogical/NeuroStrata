@@ -124,7 +124,6 @@ import {
   TOOL_GC_STUB_MAX_BYTES,
   STARTUP_CAPABILITY_TIMEOUT_MS,
   WORKING_SET_SUMMARY_MAX_BYTES,
-  WORKING_SET_TIER0_MAX_BYTES,
   WORKING_SET_TIER0_OPEN,
   WORKING_SET_TIER0_CLOSE,
   renderRuleWindowForTesting,
@@ -139,7 +138,6 @@ import {
   evaluateWorkingSetEviction,
   recordReadOutput,
   renderWorkingSetFrame,
-  renderWorkingSetTier0Prefix,
   renderWorkingSetDeltaFrame,
   renderWorkingSetCompactionSummary,
   upsertWorkingSetFrame,
@@ -846,16 +844,10 @@ describe('Golden Rule delivery invariants', () => {
         `(+3 more Golden Rules: ids ${uuid(7)}, ${uuid(8)}, ...; call neurostrata_get_snapshot)`
       ]
     }
-    for (const text of [
-      core.renderWorkingSetFrame(wsState(scope), parent).text,
-      core.renderWorkingSetTier0Prefix(wsState(scope), parent).text,
-      core.renderWorkingSetCompactionSummary(wsState(scope), parent)
-    ]) {
-      assert.ok(!/\| \(\+3 more/u.test(text), text)
-      assert.ok(!/\[Rules\] rule:\S+ \(/u.test(text), text)
-      // The left-out rules are named, with the one the file could not name.
-      assert.ok(text.includes(`count=3 | ids:${uuid(7)},${uuid(8)},...`), text)
-    }
+    const { text } = core.renderWorkingSetFrame(wsState(scope), parent)
+    assert.ok(!/\| \(\+3 more/u.test(text), text)
+    // The left-out rules are named, with the one the file could not name.
+    assert.ok(text.includes(`count=3 | ids:${uuid(7)},${uuid(8)},...`), text)
   })
 
   it('left out: rules the session file only names stay named pointers and nothing is fetched', async () => {
@@ -908,12 +900,7 @@ describe('Golden Rule delivery invariants', () => {
         state.roots.filter((n) => n.kind === 'golden_rule').length,
         0
       )
-      // Named as pointers on the prefix and on every window.
-      const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
-      assert.ok(
-        tier0.text.includes(`count=2 | ids:${uuid(5)},${uuid(6)} |`),
-        tier0.text
-      )
+      // Named as pointers on every window.
       for (const frame of deliver(core, state, parent))
         assert.ok(
           frame.text.includes(uuid(5)) && frame.text.includes(uuid(6)),
@@ -940,14 +927,13 @@ describe('Golden Rule delivery invariants', () => {
       wsParent(root, wsState(scope), { golden_rules })
       const state = await core.loadWorkingSet(scope)
       const parent = { namespace: 'NeuroStrata', golden_rules }
-      const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
-      assert.ok(
-        tier0.text.includes(`count=2 | ids:${uuid(3)},${uuid(4)} |`),
-        tier0.text
-      )
-      assert.ok(!tier0.text.includes('Golden Rules not shown'), tier0.text)
-      for (const frame of deliver(core, state, parent))
+      for (const frame of deliver(core, state, parent)) {
+        assert.ok(
+          frame.text.includes(`count=2 | ids:${uuid(3)},${uuid(4)} |`),
+          frame.text
+        )
         assert.ok(!frame.text.includes('Golden Rules not shown'), frame.text)
+      }
     } finally {
       resetModuleState()
       rmSync(root, { recursive: true, force: true })
@@ -1056,75 +1042,6 @@ describe('Golden Rule delivery invariants', () => {
         .goldenFingerprint,
       rest
     )
-  })
-
-  it('OpenCode: the prefix carries every rule whole and stays byte-identical', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines, parent } = sessionRules(Array(12).fill(700))
-    const first = core.renderWorkingSetTier0Prefix(wsState(scope), parent)
-    for (const line of lines) assert.ok(first.text.includes(`| ${esc(line)}\n`))
-    assert.ok(!first.text.includes(TAG))
-    assert.equal(first.rulesLeftOut, false)
-    const later = core.renderWorkingSetTier0Prefix(
-      wsState(scope, { turn_seq: 9 }),
-      { ...parent, task_id: 'other', handoff_note: 'changed' }
-    )
-    assert.equal(later.text, first.text)
-    // The delta still keeps the task header and handoff share.
-    const delta = core.renderWorkingSetDeltaFrame(
-      wsState(scope),
-      { ...parent, task_id: 'task-x', handoff_note: 'h'.repeat(600) },
-      { omitImmortalRules: true }
-    )
-    assert.ok(delta.text.includes('Active Task: task-x'), delta.text)
-    assert.ok(delta.text.includes('h'.repeat(WORKING_SET_SUMMARY_MAX_BYTES)))
-  })
-
-  it('OpenCode handler: every model call carries every rule whole in the cached prefix', async () => {
-    const root = canonicalTempDir('ns-gr-inv-opencode-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { lines } = sessionRules(Array(12).fill(700))
-      wsParent(root, wsState(scope), { golden_rules: lines })
-      const config = {
-        projectRoot: root,
-        namespace: 'NeuroStrata',
-        intentDetection: { enabled: false, injectReminder: false }
-      }
-      const call = async () => {
-        const ev = {
-          sessionID: scope.sessionId,
-          system: [{ type: 'text', text: 'host system' }],
-          messages: [
-            { role: 'user', content: [{ type: 'text', text: 'hello' }] }
-          ]
-        }
-        await core.sessionContextHandler(ev, config)
-        return ev.system.map((part) => part.text).join('\n')
-      }
-      const first = await call()
-      for (const line of lines) assert.ok(first.includes(`| ${esc(line)}\n`))
-      assert.ok(!first.includes(TAG), first)
-      assert.equal(await call(), first)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-      resetModuleState()
-    }
-  })
-
-  it('delta: a rules-bearing delta that overflows keeps every rule whole', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines, parent } = sessionRules(Array(5).fill(1000))
-    for (const maxBytes of [undefined, 600]) {
-      const delta = core.renderWorkingSetDeltaFrame(wsState(scope), parent, {
-        ...(maxBytes ? { maxBytes } : {})
-      })
-      for (const line of lines)
-        assert.ok(delta.text.includes(`| ${esc(line)}\n`))
-    }
   })
 })
 
@@ -1715,6 +1632,350 @@ describe('Golden Rules asked from the daemon', () => {
     assert.ok(manifest.endsWith(',...'), manifest)
     assert.ok(
       Buffer.byteLength(manifest) <= GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES
+    )
+  })
+
+  // ── Hosts that rebuild their prompt on every model call ──
+  const STALE = 'NeuroStrata is not answering; these rules may be out of date.'
+  const FIXED = { id: 'rule-1', text: 'Claim a task, then edit.' }
+  const whole = (rules, extra = {}) => ({
+    ok: true,
+    trigger: 'golden_rules',
+    whole_list: true,
+    golden_rules: rules.map(ruleRow),
+    not_shown: [],
+    give_backs_applied: false,
+    ...extra
+  })
+  const blockOf = (...lines) =>
+    `${WORKING_SET_TIER0_OPEN}\n${lines.map((line) => `${line}\n`).join('')}${WORKING_SET_TIER0_CLOSE}\n`
+  const lineOf = (rule) => `  - ${rule.id} | ${rule.text}`
+  const ask = (core) => core.currentRulesBlock(NS, '/project')
+
+  it('two unchanged calls give a byte-identical system prefix', async () => {
+    const root = canonicalTempDir('ns-gr-prefix-')
+    try {
+      const rules = Array.from({ length: 12 }, (_, i) => ({
+        id: `rule-${i}`,
+        text: `rule ${i} ${'w'.repeat(700)} [end] ${i}`
+      }))
+      await withDaemon(
+        () => whole(rules),
+        async ({ core }) => {
+          const scope = wsScope(root)
+          wsParent(root, wsState(scope), { handoff_note: 'pack it' })
+          const call = async () => {
+            const event = {
+              sessionID: scope.sessionId,
+              system: [{ type: 'text', text: 'host system' }],
+              messages: [
+                { role: 'user', content: [{ type: 'text', text: 'hello' }] }
+              ]
+            }
+            await core.sessionContextHandler(event, {
+              projectRoot: root,
+              namespace: NS
+            })
+            return event.system
+          }
+          const first = await call()
+          assert.equal(first.length, 2)
+          for (const rule of rules)
+            assert.ok(
+              first[1].text.includes(
+                `  - ${rule.id} | ${rule.text.replace('[end]', '%5Bend%5D')}\n`
+              )
+            )
+          assert.ok(!/Turn:|Epoch:/u.test(first[1].text))
+          assert.deepEqual(await call(), first)
+        }
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a corrected rule is in the next call and the old text is not', async () => {
+    const replies = [whole([RULE]), whole([FIXED])]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core }) => {
+        assert.equal(await ask(core), blockOf(lineOf(RULE)))
+        assert.equal(await ask(core), blockOf(lineOf(FIXED)))
+      }
+    )
+  })
+
+  it('the daemon down after one good call shows the held rules under the may-be-out-of-date line', async () => {
+    const replies = [
+      whole([RULE]),
+      { http: 503 },
+      { ok: false, trigger: 'golden_rules' },
+      { raw: 'not json' },
+      { schema_version: 'v1', items: [] },
+      whole([RULE])
+    ]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core }) => {
+        const fresh = await ask(core)
+        for (let i = 0; i < 4; i++)
+          assert.equal(await ask(core), blockOf(STALE, lineOf(RULE)))
+        assert.equal(await ask(core), fresh)
+      }
+    )
+  })
+
+  it('down from the start shows the failure line', async () => {
+    await withDaemon(
+      () => ({ http: 503 }),
+      async ({ core }) => assert.equal(await ask(core), blockOf(LINE))
+    )
+    const core = await import('./dist/index.js')
+    core.resetClientForTesting()
+    assert.equal(await ask(core), blockOf(LINE))
+  })
+
+  it('an empty list replaces the held copy', async () => {
+    const replies = [whole([RULE]), whole([]), { http: 503 }]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core }) => {
+        await ask(core)
+        assert.equal(await ask(core), '')
+        // The read failed and no rule is held: that is not "no rules".
+        assert.equal(await ask(core), blockOf(LINE))
+      }
+    )
+  })
+
+  it('a refused token drops the held copy', async () => {
+    const replies = [whole([RULE]), { http: 401 }, { http: 503 }]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core }) => {
+        await ask(core)
+        assert.equal(await ask(core), blockOf(LINE))
+        assert.equal(await ask(core), blockOf(LINE))
+      }
+    )
+  })
+
+  /** Answers each call when the test releases it, by call number. */
+  const gated = () => {
+    const release = []
+    const answer = () => new Promise((done) => release.push(done))
+    const started = async (count) => {
+      while (release.length < count) await new Promise((r) => setTimeout(r, 5))
+    }
+    return { release, answer, started }
+  }
+
+  it('an older success after a refusal does not restore it', async () => {
+    const gate = gated()
+    await withDaemon(gate.answer, async ({ core }) => {
+      const older = ask(core)
+      await gate.started(1)
+      const newer = ask(core)
+      await gate.started(2)
+      gate.release[1]({ http: 403 })
+      assert.equal(await newer, blockOf(LINE))
+      gate.release[0](whole([RULE]))
+      assert.equal(await older, blockOf(LINE))
+      const later = ask(core)
+      await gate.started(3)
+      gate.release[2]({ http: 503 })
+      assert.equal(await later, blockOf(LINE))
+    })
+  })
+
+  it('two calls finishing in reverse order both show the newer list', async () => {
+    const gate = gated()
+    await withDaemon(gate.answer, async ({ core }) => {
+      const older = ask(core)
+      await gate.started(1)
+      const newer = ask(core)
+      await gate.started(2)
+      gate.release[1](whole([FIXED]))
+      assert.equal(await newer, blockOf(lineOf(FIXED)))
+      gate.release[0](whole([RULE]))
+      assert.equal(await older, blockOf(lineOf(FIXED)))
+    })
+  })
+
+  it('a late failure shows the list a newer call brought without the out-of-date line', async () => {
+    const gate = gated()
+    await withDaemon(gate.answer, async ({ core }) => {
+      const older = ask(core)
+      await gate.started(1)
+      const newer = ask(core)
+      await gate.started(2)
+      gate.release[1](whole([FIXED]))
+      await newer
+      gate.release[0]({ http: 503 })
+      assert.equal(await older, blockOf(lineOf(FIXED)))
+    })
+  })
+
+  it('a changed token does not see it, nor another namespace or project', async () => {
+    const replies = [whole([RULE])]
+    await withDaemon(
+      () => replies.shift() ?? { http: 503 },
+      async ({ core, server }) => {
+        await ask(core)
+        assert.equal(
+          await core.currentRulesBlock('other-ns', '/project'),
+          blockOf(LINE)
+        )
+        assert.equal(await core.currentRulesBlock(NS, '/other'), blockOf(LINE))
+        assert.equal(await ask(core), blockOf(STALE, lineOf(RULE)))
+        await core.initialize({
+          config: {
+            namespace: NS,
+            endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+            bearerToken: 'other-token',
+            strictMode: false,
+            requestTimeoutMs: 2000
+          },
+          tool: { hook: async () => {} },
+          hooks: {}
+        })
+        assert.equal(await ask(core), blockOf(LINE))
+      }
+    )
+  })
+
+  it('a daemon that ignores whole_list shows its first batch and the left-out line', async () => {
+    const { whole_list: _none, ...old } = whole([RULE], {
+      not_shown: [{ id: 'r2' }]
+    })
+    const replies = [old, { http: 503 }]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core }) => {
+        const leftOut =
+          '[NeuroStrata Golden Rules Not Shown] count=1 | ids:r2 | expand:neurostrata_get_snapshot'
+        assert.equal(await ask(core), blockOf(lineOf(RULE), leftOut))
+        assert.equal(await ask(core), blockOf(STALE, lineOf(RULE), leftOut))
+      }
+    )
+  })
+
+  // `make(text)` builds a sink holding host text; `read` gives its text back.
+  const sinks = {
+    'a string': [(text) => ({ content: text }), (sink) => sink.content],
+    'an additionalContext string': [
+      (text) => ({ additionalContext: text }),
+      (sink) => sink.additionalContext
+    ],
+    'an array': [
+      (text) => ({ context: ['host', text] }),
+      (sink) => sink.context.join('|')
+    ],
+    'an object': [
+      (text) => ({ system: [{ type: 'text', text }] }),
+      (sink) => sink.system.map((part) => part.text).join('|')
+    ]
+  }
+  const FRAME = `${WORKING_SET_FRAME_OPEN} new\n${WORKING_SET_FRAME_CLOSE}\n`
+  for (const [name, [make, read]] of Object.entries(sinks)) {
+    it(`an opening marker without a closing one and all host text stay as they are: ${name}`, async () => {
+      const core = await import('./dist/index.js')
+      const first = blockOf(lineOf(RULE))
+      const second = blockOf(lineOf(FIXED))
+      const cases = [
+        `before\n${WORKING_SET_TIER0_OPEN}\nhost words after it`,
+        `quoted ${WORKING_SET_TIER0_OPEN} and ${WORKING_SET_TIER0_CLOSE} inline`,
+        `${WORKING_SET_TIER0_CLOSE}\nhost words`,
+        'plain host text'
+      ]
+      for (const host of cases) {
+        const sink = make(host)
+        const before = read(sink)
+        assert.equal(core.upsertRulesBlock(sink, first), true)
+        assert.ok(read(sink).includes(host), read(sink))
+        assert.ok(read(sink).includes(first))
+        assert.equal(core.upsertRulesBlock(sink, first), false, 'same block')
+        assert.equal(core.upsertRulesBlock(sink, second), true)
+        assert.ok(read(sink).includes(host), read(sink))
+        assert.equal(read(sink).split(lineOf(FIXED)).length, 2)
+        assert.ok(!read(sink).includes(lineOf(RULE)), read(sink))
+        assert.equal(core.upsertRulesBlock(sink, ''), true)
+        assert.equal(read(sink), before, 'an empty block leaves no trace')
+        assert.equal(core.upsertRulesBlock(sink, ''), false)
+      }
+    })
+  }
+
+  it('host text between a stray opening marker and our block is not taken with it', async () => {
+    const core = await import('./dist/index.js')
+    const stray = `${WORKING_SET_TIER0_OPEN}\nhost words\n`
+    const sink = { content: `${stray}${blockOf(lineOf(RULE))}after` }
+    core.upsertRulesBlock(sink, blockOf(lineOf(FIXED)))
+    assert.equal(sink.content, `${stray}${blockOf(lineOf(FIXED))}after`)
+    const part = { type: 'text', text: `${stray}${blockOf(lineOf(RULE))}` }
+    const system = [part]
+    core.upsertRulesBlock(system, blockOf(lineOf(FIXED)))
+    assert.equal(system[0], part)
+    assert.equal(system[1].text, blockOf(lineOf(FIXED)))
+    const open = `${WORKING_SET_FRAME_OPEN} cut\nhost words\n`
+    for (const frame of [
+      { content: `${open}${FRAME}after` },
+      { context: [`${open}${FRAME}after`] }
+    ]) {
+      const next = FRAME.replace('new', 'newer')
+      core.upsertWorkingSetFrame(frame, next)
+      assert.equal(frame.content ?? frame.context[0], `${open}${next}after`)
+    }
+  })
+
+  it('a frame marker without its end keeps the host text after it, in strings and arrays', async () => {
+    const core = await import('./dist/index.js')
+    const cut = `before\n${WORKING_SET_FRAME_OPEN} cut\nhost words after it`
+    const text = { content: cut }
+    core.upsertWorkingSetFrame(text, FRAME)
+    assert.equal(text.content, `${FRAME}${cut}`)
+    const list = { context: [cut, `[NeuroStrata Note] mine\n${FRAME}tail`] }
+    const next = FRAME.replace('new', 'newer')
+    core.upsertWorkingSetFrame(list, next)
+    assert.deepEqual(list.context, [
+      cut,
+      `[NeuroStrata Note] mine\n${next}tail`
+    ])
+  })
+
+  it('a combined frame from the old plugin is replaced', async () => {
+    const core = await import('./dist/index.js')
+    const combined = `${WORKING_SET_FRAME_OPEN} Namespace: x\n[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n  - rule:old | old rule text\n[NeuroStrata Working Set]\n${WORKING_SET_FRAME_CLOSE}\n`
+    for (const [make, read] of [sinks['a string'], sinks['an array']]) {
+      const sink = make(`before\n${combined}after`)
+      core.upsertWorkingSetFrame(sink, FRAME)
+      core.upsertRulesBlock(sink, blockOf(lineOf(RULE)))
+      assert.ok(!read(sink).includes('old rule text'), read(sink))
+      assert.ok(read(sink).includes(`before\n${FRAME}after`), read(sink))
+      assert.ok(read(sink).includes(blockOf(lineOf(RULE))))
+    }
+  })
+
+  it('the compaction summary holds no rule lines', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(REPO_ROOT)
+    const summary = core.renderWorkingSetCompactionSummary(
+      wsState(scope, {
+        roots: [wsNode('rule:one', 'golden_rule', { summary: 'stored rule' })]
+      }),
+      {
+        task_id: 'task-5',
+        golden_rules: [
+          'file rule',
+          '(+2 more Golden Rules: ids a, b; call neurostrata_get_snapshot)'
+        ]
+      }
+    )
+    assert.match(summary, /task-5/)
+    assert.ok(
+      !/\[Rules\]|stored rule|file rule|Not Shown/u.test(summary),
+      summary
     )
   })
 })

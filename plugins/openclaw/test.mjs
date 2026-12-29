@@ -1,5 +1,12 @@
 import test from 'node:test'
 import http from 'node:http'
+import {
+  RULES_CLOSE,
+  RULES_FAILED_BLOCK,
+  RULES_OPEN,
+  startRulesDaemon,
+  wholeListHostTests
+} from '../../tests/fixtures/golden-rules-daemon.mjs'
 import { describe, it } from 'node:test'
 import assert from 'node:assert'
 import {
@@ -922,8 +929,9 @@ test('working-set onTurnEnd writes only a frame the boundary marks as sent (F059
     }
     await hooks.onTurnEnd(first)
     assert.match(first.content, /\[NeuroStrata Active Context\]/)
-    // A replayed turn changes nothing, so nothing is rewritten: a sink the
-    // host handed over without the frame keeps exactly what it had.
+    // A replayed turn changes nothing, so no frame is written: a sink the
+    // host handed over without the frame gets only the rules block, which
+    // every turn carries (no daemon here, so it says the read failed).
     const replay = {
       role: 'assistant',
       content: 'host text',
@@ -931,7 +939,7 @@ test('working-set onTurnEnd writes only a frame the boundary marks as sent (F059
       sessionId: 'ses-openclaw-gc'
     }
     await hooks.onTurnEnd(replay)
-    assert.equal(replay.content, 'host text')
+    assert.equal(replay.content, `${RULES_FAILED_BLOCK}host text`)
     mod.resetState()
   } finally {
     removeTree(root, { recursive: true, force: true })
@@ -965,158 +973,6 @@ test('working-set GC keeps host registration and marks file/tool touches', async
       readFileSync(gcJoin(root, '.NeuroStrata', 'active_session.json'), 'utf8')
     ).working_set
     assert.ok(state.roots.some((node) => node.id === 'file:src/a.ts'))
-    mod.resetState()
-  } finally {
-    removeTree(root, { recursive: true, force: true })
-  }
-})
-
-test('working-set onTurnEnd rotates overflowing Golden Rules until each was shown whole', async () => {
-  const root = markerTempDir('ns-openclaw-ws-rotate-')
-  try {
-    writeGcMarker(root, 'gc-openclaw')
-    const rules = Array.from(
-      { length: 5 },
-      (_, i) => `rule ${i} ` + `${i}`.repeat(1000) + ` end of rule ${i}.`
-    )
-    writeFileSync(
-      gcJoin(root, '.NeuroStrata', 'active_session.json'),
-      JSON.stringify({
-        namespace: 'gc-openclaw',
-        session_id: 'ses-openclaw-gc',
-        task_id: 'task-openclaw-gc',
-        status: 'in_progress',
-        golden_rules: rules
-      })
-    )
-    const { mod, hooks } = await registerOpenClawGc(root)
-    const frames = []
-    for (let i = 0; i < rules.length + 1; i++) {
-      const turn = {
-        role: 'assistant',
-        content: 'host text',
-        turnId: `turn-rotate-${i}`,
-        sessionId: 'ses-openclaw-gc'
-      }
-      await hooks.onTurnEnd(turn)
-      frames.push(turn.content)
-    }
-    // Each delivered frame moves the window one rule on, so every rule
-    // reaches the agent whole, never cut (rule 7760cf16).
-    for (const rule of rules)
-      assert.ok(
-        frames.some((frame) => frame.includes(rule)),
-        `a rule was never shown whole: ${rule.slice(0, 12)}`
-      )
-    mod.resetState()
-  } finally {
-    removeTree(root, { recursive: true, force: true })
-  }
-})
-
-test('working-set onTurnEnd starts the rule windows over after the last one, since this host reports no compaction', async () => {
-  const root = markerTempDir('ns-openclaw-ws-wrap-')
-  try {
-    writeGcMarker(root, 'gc-openclaw')
-    const rules = Array.from(
-      { length: 5 },
-      (_, i) => `rule ${i} ` + `${i}`.repeat(1000) + ` end of rule ${i}.`
-    )
-    writeFileSync(
-      gcJoin(root, '.NeuroStrata', 'active_session.json'),
-      JSON.stringify({
-        namespace: 'gc-openclaw',
-        session_id: 'ses-openclaw-gc',
-        task_id: 'task-openclaw-gc',
-        status: 'in_progress',
-        golden_rules: rules
-      })
-    )
-    const { mod, hooks } = await registerOpenClawGc(root)
-    const frames = []
-    for (let i = 0; i < rules.length * 3; i++) {
-      const turn = {
-        role: 'assistant',
-        content: 'host text',
-        turnId: `turn-wrap-${i}`,
-        sessionId: 'ses-openclaw-gc'
-      }
-      await hooks.onTurnEnd(turn)
-      frames.push(turn.content)
-    }
-    // Once the last window was shown, a rule it left out is shown whole
-    // again: a host that may drop old turns unseen never keeps a rule out
-    // of view for good.
-    const lastShown = frames.findIndex((frame) => frame.includes(rules[4]))
-    assert.ok(lastShown >= 0, 'the last rule was never shown whole')
-    const leftOut = rules.find((rule) => !frames[lastShown].includes(rule))
-    assert.ok(leftOut, 'the last window showed every rule')
-    assert.ok(
-      frames.slice(lastShown + 1).some((frame) => frame.includes(leftOut)),
-      'a rule never came back whole after the last window'
-    )
-    mod.resetState()
-  } finally {
-    removeTree(root, { recursive: true, force: true })
-  }
-})
-
-test('working-set onTurnEnd delivers a session file as the daemon writes it: whole rules, named rest, no notice as a rule', async () => {
-  const root = markerTempDir('ns-openclaw-ws-session-file-')
-  try {
-    writeGcMarker(root, 'gc-openclaw')
-    const id = (i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`
-    // The packed rules, then the two notice lines the daemon adds when it
-    // leaves rules out (no daemon here, so the left-out ones stay named).
-    const rules = Array.from(
-      { length: 4 },
-      (_, i) =>
-        `[rule] ${id(i)}: rule ${i} ` + `${i}`.repeat(900) + ` end ${i}.`
-    )
-    writeFileSync(
-      gcJoin(root, '.NeuroStrata', 'active_session.json'),
-      JSON.stringify({
-        namespace: 'gc-openclaw',
-        session_id: 'ses-openclaw-gc',
-        task_id: 'task-openclaw-gc',
-        status: 'in_progress',
-        golden_rules: [
-          ...rules,
-          `(+2 more Golden Rules: ids ${id(8)}, ${id(9)}; call neurostrata_get_snapshot)`
-        ]
-      })
-    )
-    const { mod, hooks } = await registerOpenClawGc(root)
-    const frames = []
-    for (let i = 0; i < rules.length + 1; i++) {
-      const turn = {
-        role: 'assistant',
-        content: 'host text',
-        turnId: `turn-file-${i}`,
-        sessionId: 'ses-openclaw-gc'
-      }
-      await hooks.onTurnEnd(turn)
-      frames.push(turn.content)
-    }
-    const esc = (text) => text.replace(/\[/gu, '%5B').replace(/\]/gu, '%5D')
-    for (const rule of rules)
-      assert.ok(
-        frames.some((frame) => frame.includes(`| ${esc(rule)}\n`)),
-        `a rule was never shown whole: ${rule.slice(0, 50)}`
-      )
-    for (const frame of frames) {
-      if (!frame.includes('[NeuroStrata Golden Rules')) continue
-      assert.ok(!frame.includes('| (+2 more'), frame)
-      // No notice of any count, nor an older ids line, is shown as a rule.
-      assert.ok(
-        !/\| \((?:\+\d+ more|Golden Rules not shown)/u.test(frame),
-        frame
-      )
-      assert.ok(
-        frame.includes(`${id(8)},${id(9)}`),
-        'the left-out rules are named'
-      )
-    }
     mod.resetState()
   } finally {
     removeTree(root, { recursive: true, force: true })
@@ -1190,11 +1046,73 @@ test('turn content never names the working-set session', async () => {
     await hooks.onTurnEnd(turn)
     assert.equal(
       turn.content,
-      'ran neurostrata_task_claim with session_id: "ses-foreign"',
+      `${RULES_FAILED_BLOCK}ran neurostrata_task_claim with session_id: "ses-foreign"`,
       'no foreign-scoped frame is injected from turn content'
     )
     mod.resetState()
   } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
+wholeListHostTests(test, async ({ root, url, namespace, sessionId }) => {
+  const mod = await import('./dist/index.js')
+  mod.resetClientForTesting()
+  mod.resetState()
+  let onTurnEnd
+  await mod.default.setup({
+    projectDir: root,
+    config: {
+      namespace,
+      endpoint: url,
+      bearerToken: 'tok',
+      requestTimeoutMs: 2000,
+      strictMode: false,
+      intentDetection: { enabled: false, injectReminder: false }
+    },
+    hooks: { onTurnEnd: (fn) => (onTurnEnd = fn) },
+    conversation: { injectSystemMessage() {} },
+    logger: { info() {}, warn() {}, error() {} }
+  })
+  return async () => {
+    const turn = {
+      role: 'assistant',
+      content: 'host text',
+      turnId: 'turn-rules',
+      sessionId
+    }
+    await onTurnEnd(turn)
+    return turn.content
+  }
+})
+
+test('Golden Rules: a turn without a session id gets the rules and keeps its text', async () => {
+  const daemon = await startRulesDaemon([{ id: 'r1', text: 'Ask first.' }])
+  const root = markerTempDir('ns-openclaw-rules-sessionless-')
+  try {
+    writeGcMarker(root, 'gc-openclaw')
+    const mod = await import('./dist/index.js')
+    mod.resetClientForTesting()
+    mod.resetState()
+    await mod.default.setup({
+      projectDir: root,
+      config: {
+        endpoint: daemon.url,
+        bearerToken: 'tok',
+        strictMode: false,
+        intentDetection: { enabled: false, injectReminder: false }
+      },
+      conversation: { injectSystemMessage() {} },
+      hooks: {}
+    })
+    const turn = { role: 'assistant', content: 'host text' }
+    await mod.default.onTurnEnd(turn)
+    assert.equal(
+      turn.content,
+      `${RULES_OPEN}\n  - r1 | Ask first.\n${RULES_CLOSE}\nhost text`
+    )
+  } finally {
+    daemon.close()
     removeTree(root, { recursive: true, force: true })
   }
 })

@@ -724,6 +724,8 @@ export declare class NeuroStrataMCPClient {
         token: string | null;
         timeoutMs: number;
     });
+    /** Names this daemon address and token without giving the token away. */
+    authBinding(): string;
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
     /** Flush queued reports for watched folder; false if any remain. */
@@ -897,10 +899,6 @@ export declare const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512;
 export declare const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES: number;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
 export declare const WORKING_SET_FRAME_CLOSE = "[NeuroStrata End Active Context]";
-/** What the frame limit leaves once 1,024 bytes are kept for the task header
- *  and the handoff line. Header values are bounded after escaping, so an
- *  escape-heavy header cannot spend the handoff's share of that reserve. */
-export declare const WORKING_SET_TIER0_MAX_BYTES = 3072;
 export declare const WORKING_SET_MAX_EDGES = 128;
 export declare const WORKING_SET_STRIDE_MESSAGES = 8;
 export declare const WORKING_SET_HOT_TAIL_MESSAGES = 12;
@@ -1165,24 +1163,18 @@ export declare function wsDecideRuleWindow(input: {
 }): WsRuleWindow;
 /** Test seam: the window of rules a frame with `room` bytes for them gets. */
 export declare function renderRuleWindowForTesting(state: WorkingSetState, activeSession: Record<string, unknown>, room: number, sent?: string): WsRuleWindow;
-/** Tier 0: immortal Golden Rules only; whole, in list order, no byte cap (byte-identical prefix for prompt cache). */
-export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
-    text: string;
-    usedBytes: number;
-    fingerprint: string;
-    goldenFingerprint: string;
-    rulesLeftOut: boolean;
-};
-/** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
+/** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0.
+ *  The Golden Rules are a block of their own, outside this budget. */
 export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, options?: {
-    omitImmortalRules?: boolean;
     maxBytes?: number;
 }): {
     text: string;
     usedBytes: number;
     fingerprint: string;
 };
-/** Deterministic compaction checkpoint; replaces a lossy host LLM summary. */
+/** Deterministic compaction checkpoint; replaces a lossy host LLM summary. It
+ *  carries no Golden Rules: a copy here would outlive a correction, and the
+ *  next model call brings the current list. */
 export declare function renderWorkingSetCompactionSummary(state: WorkingSetState, activeSession?: ActiveSessionState | null): string;
 /** Tier 1: fold pre-frontier history into stride-stable deterministic stubs. */
 export declare function projectWorkingSetMessages(messages: unknown[], state: WorkingSetState, options?: {
@@ -1193,12 +1185,17 @@ export declare function projectWorkingSetMessages(messages: unknown[], state: Wo
     quantizedFrontier: number;
     foldedCount: number;
 };
-/** Append the immutable-prefix system part, or replace the one added before. */
-export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Text: string, marker?: string): boolean;
+/** Append a system part of the plugin's own, or replace the one added before.
+ *  `marker` starts its text. */
+export declare function upsertWorkingSetSystemPrefix(system: unknown[], text: string, marker: string): boolean;
 /** Put the one volatile delta last, without touching the host's messages. */
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
 /** Upsert one mutable frame using context[], content, then additionalContext. */
 export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boolean;
+/** Puts the Golden Rules block into a sink: a system list, or an object with
+ *  one, or with context[], content or additionalContext. Replaces only a
+ *  complete block between our own rules markers; an empty block removes it. */
+export declare function upsertRulesBlock(sink: unknown, block: string): boolean;
 /**
  * active_session.json is one file per project folder, and its top-level task
  * fields name the latest claim there, whichever session made it. The daemon
@@ -1210,8 +1207,9 @@ export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boo
  */
 export declare function sessionOwnParent(parent: Record<string, unknown>, sessionId: string | undefined): Record<string, unknown>;
 export declare function wsSyncBridges(state: WorkingSetState, parent: Record<string, unknown>): void;
-/** Observe or advance one native turn, deduplicating native event/turn identity. */
-export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string, preserveFingerprints?: boolean): Promise<{
+/** Observe or advance one native turn, deduplicating native event/turn identity.
+ *  A host that gets the rules as a block of their own sets `omitGoldenRules`. */
+export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string, preserveFingerprints?: boolean, omitGoldenRules?: boolean): Promise<{
     frame: string;
     fingerprint: string;
     goldenFingerprint?: string;
@@ -1289,19 +1287,6 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: Worki
     sessionStart?: boolean;
     subagent?: boolean;
 }): Promise<string>;
-/**
- * Record that an adapter delivered a turn-boundary frame (Hermes, OpenClaw
- * `onTurnEnd`): its Golden Rule mark is what moves the window of rules that
- * do not fit, so without it every turn would show the same window.
- *
- * With `wrapAtRest` (hosts that report no compaction or clear, so a rule may
- * leave the context unseen), the last window's mark is recorded as one that
- * names no window, so the next frame starts again at the list head instead
- * of resting on the last window for the rest of the session.
- */
-export declare function recordWorkingSetFrameDelivered(scope: WorkingSetScope, goldenFingerprint: string | undefined, options?: {
-    wrapAtRest?: boolean;
-}): Promise<void>;
 /**
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
@@ -1435,8 +1420,13 @@ export declare function fetchGoldenRules(opts: {
  *  left-out line, or the line that says the read failed. Empty when no rule is
  *  owed. Null when the block is over `room` bytes, for a failed reply too: on
  *  null, check `reply.status` to tell a failed read from rules that do not
- *  fit. */
-export declare function renderGoldenRules(reply: GoldenRulesReply, room: number): string | null;
+ *  fit. `stale` puts the may-be-out-of-date line above the rules. */
+export declare function renderGoldenRules(reply: GoldenRulesReply, room: number, stale?: boolean): string | null;
+/** The Golden Rules block for a host that rebuilds its prompt on every model
+ *  call: the newest whole list held once this call's own read ends. Calls
+ *  count in the order they started, so a late reply never replaces a newer
+ *  one. Empty when the project has no rules. */
+export declare function currentRulesBlock(namespace: string, projectRoot: string): Promise<string>;
 /** Key of one remembered memory: namespace, id and content revision. */
 declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;
 /** Records the memories a before-handler lookup delivered for `path`. An
@@ -1674,10 +1664,11 @@ export declare function resetSessionEpoch(sessionId: string | null | undefined):
 export declare function resetAllSessionEpochs(): void;
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root. An event with `system` and `messages` lists (OpenCode)
- * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
- * call, because the host rebuilds both lists for each model call. Any other
- * event gets the frame only when it changed.
+ * from the project root. Every event gets the daemon's Golden Rules as a block
+ * of their own, whatever state the session file is in. An event with `system`
+ * and `messages` lists (OpenCode) also gets the `[NeuroStrata Active Context]`
+ * frame on every call, because the host rebuilds both lists for each model
+ * call. Any other event gets the frame only when it changed.
  */
 export declare function sessionContextHandler(event: any, config: ResolvedConfig): Promise<void>;
 /** `session.hook("prompt")` handler: activate anchors before the model call. */
