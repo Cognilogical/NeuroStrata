@@ -104,9 +104,8 @@ pub const OUTBOX_FILE_NAME: &str = "event-outbox.jsonl";
 /// The per-class offsets file, sibling of [`OUTBOX_FILE_NAME`].
 pub const OFFSETS_FILE_NAME: &str = "event-outbox.offsets.json";
 
-/// Advisory exclusive lock taken by open and by each operation that writes
-/// (append and acknowledgment), and released when it ends, not
-/// held for an instance's lifetime. Readers take only `inner`. It serialises
+/// Advisory exclusive lock taken by open, append and acknowledgment, and
+/// released when each ends, not held for an instance's lifetime. Readers take only `inner`. It serialises
 /// independent handles and daemon processes against the same directory, so
 /// only one of them at a time can allocate sequences and rewrite offsets.
 /// Threads on one handle take turns through the handle's own gate first
