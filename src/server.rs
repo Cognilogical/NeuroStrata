@@ -27279,6 +27279,13 @@ mod tests {
             .filter_map(|m| m["id"].as_str())
             .collect();
         assert_eq!(listed, vec![ruling_id.as_str()], "{completed}");
+        // The nudge's keep step names only the add_memory and supersede
+        // replies, so this hint to retire what waited on the task applies.
+        assert!(completed["retire_hint"].is_string(), "{completed}");
+        assert!(
+            nudge.contains("even where the add_memory or supersede_memory reply says to"),
+            "{nudge}"
+        );
     }
 
     /// The flow the ruling nudge describes, through the handlers an agent
@@ -27317,7 +27324,7 @@ mod tests {
             .unwrap_or_else(|| panic!("a ruling note gets the nudge: {updated}"));
         for step in [
             "save it with neurostrata_add_memory",
-            "do not archive or supersede it",
+            "while you correct the rules the ruling changes, do not archive or supersede it, even where the add_memory or supersede_memory reply says to",
             "supersede every rule or fact the ruling changes",
         ] {
             assert!(nudge.contains(step), "the nudge says {step:?}: {nudge}");

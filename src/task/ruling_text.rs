@@ -15,10 +15,11 @@ pub(super) fn ruling_nudge(task_id: &str, note: Option<&str>) -> Value {
          fact, in this namespace) so recall can find it; task notes are not searched. Write it so it \
          reads on its own, with its subject and reason. If it waits on work, set metadata.waits_on to \
          that task's id (this task: {task_id}). If the save is refused, or the reply says an existing \
-         memory was reused or an exact copy was found, say so and stop. Keep the memory you saved: do \
-         not archive or supersede it, even where a later reply says to. If the reply has \
-         no similar_memories list, or says the lookup of nearest memories failed, say so and do not \
-         save the ruling again. Otherwise read each row of that list once and supersede every rule or \
+         memory was reused or an exact copy was found, say so and stop. Keep the memory you saved: \
+         while you correct the rules the ruling changes, do not archive or supersede it, even where \
+         the add_memory or supersede_memory reply says to. If the reply has no similar_memories \
+         list, or says the lookup of nearest memories failed, say so and do not save the ruling \
+         again. Otherwise read each row of that list once and supersede every rule or \
          fact the ruling changes, including rows that repeat the same old rule, with its whole \
          corrected text, keeping what the ruling does not change, and pass the ruling's reason as \
          reason. If a supersede fails, say which row and why."
