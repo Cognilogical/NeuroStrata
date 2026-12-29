@@ -1,42 +1,10 @@
 use crate::store::ladybug::bare_id_of;
-use crate::store::ladybug::escape_ladybug_string;
-use crate::store::ladybug::exact_prefixed_bare_row;
-use crate::store::ladybug::generation_is_closed;
-use crate::store::ladybug::legacy_alias_exists;
-use crate::store::ladybug::logical_path_in_namespace;
-use crate::store::ladybug::parse_metadata_or_warn;
 use crate::store::ladybug::split_scoped_id;
+use crate::store::ladybug::DomainMatchMode;
 use crate::store::ladybug::HashMap;
+use crate::store::ladybug::HashSet;
 use crate::store::ladybug::MemoryPayload;
-use crate::store::ladybug::RowResult;
 use crate::store::ladybug::SearchResult;
-use anyhow::Result;
-use lbug::Connection;
-
-/// Whether a vector is unit length within float tolerance. The optional
-/// exact dot-product prefilter is only meaningful for unit vectors.
-pub(in crate::store::ladybug) fn is_unit_vector(v: &[f32]) -> bool {
-    is_unit_norm(v.iter().map(|x| x * x).sum::<f32>().sqrt())
-}
-
-/// Whether a vector length is 1 within the store's tolerance (1e-3).
-pub(in crate::store::ladybug) fn is_unit_norm(norm: f32) -> bool {
-    (norm - 1.0).abs() <= 1e-3
-}
-
-/// The payload of a row returned as `m.id, m.content, m.user_id,
-/// m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata`.
-pub(super) fn payload_of_row(row: &[lbug::Value]) -> MemoryPayload {
-    MemoryPayload {
-        content: format!("{}", row[1]),
-        user_id: format!("{}", row[2]),
-        memory_type: format!("{}", row[3]),
-        agent_name: Some(format!("{}", row[4])),
-        location: format!("{}", row[5]),
-        location_lines: format!("{}", row[6]),
-        metadata: parse_metadata_or_warn(&format!("{}", row[7]), "metadata"),
-    }
-}
 
 /// Direct matches in scan order, deduplicated by logical id across ingest
 /// generations (the highest generation wins), with the rows of the asked
@@ -89,30 +57,50 @@ impl PrimaryPool {
     }
 }
 
-/// The stored id a qualified id reads from when no row carries that id itself:
-/// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
-/// `legacy_alias_in_conn` is the writer's form and refuses protected rows,
-/// which a read must still find.
-pub(super) fn legacy_alias_for_read(
-    conn: &Connection,
-    namespace: &str,
-    id: &str,
-) -> Result<Option<String>> {
-    if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
-        if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
-            return Ok(None);
-        }
+/// What the reply keeps of a direct match: the request's reply filters and
+/// its domain filter, as the store counts and cuts the page.
+pub(super) struct ReplyScope<'a> {
+    /// The asked domains with their expansions; empty when none was asked.
+    pub(super) domain_keys: &'a HashSet<String>,
+    /// The asked domains alone, set when expansion is off.
+    pub(super) asked: Option<&'a HashSet<String>>,
+    pub(super) keeps: Option<&'a crate::domain::ReplyFilters>,
+}
+
+impl ReplyScope<'_> {
+    /// Of an asked or expanded domain; every row when no domain was asked.
+    pub(super) fn in_domain(&self, p: &MemoryPayload) -> bool {
+        self.domain_keys.is_empty()
+            || crate::domain::domain_keys(&p.metadata)
+                .iter()
+                .any(|k| self.domain_keys.contains(k))
     }
-    let canonical_id =
-        crate::parser::ingest::qualified_id(namespace, logical_path_in_namespace(id, namespace));
-    if legacy_alias_exists(conn, &canonical_id)? {
-        let query = format!(
-            "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) RETURN a.id",
-            escape_ladybug_string(&canonical_id)
-        );
-        if let Some(row) = conn.query(&query)?.next() {
-            return Ok(Some(format!("{}", row.row_result()?[0])));
-        }
+
+    /// A row of a child domain the reply leaves out: its domain filter chose
+    /// the rows (the row is of an expanded domain), and the reply keeps only
+    /// rows of the asked domains themselves.
+    pub(super) fn only_child_domain(&self, p: &MemoryPayload) -> bool {
+        self.asked.is_some_and(|asked| {
+            let keys = crate::domain::domain_keys(&p.metadata);
+            keys.iter().any(|k| self.domain_keys.contains(k))
+                && !keys.iter().any(|k| asked.contains(k))
+        })
     }
-    exact_prefixed_bare_row(conn, namespace, id)
+
+    fn passes_filters(&self, p: &MemoryPayload) -> bool {
+        self.keeps
+            .is_none_or(|k| k.keeps(&p.memory_type, &p.metadata, &p.location))
+    }
+
+    /// A direct match the scan counts as kept.
+    pub(super) fn keeps(&self, p: &MemoryPayload) -> bool {
+        self.passes_filters(p) && !self.only_child_domain(p)
+    }
+
+    /// An exact or keyword match the reply shows once the page's mode is
+    /// known: rows of a child domain are dropped only when the domain filter
+    /// chose the rows, as the reply narrows only then.
+    pub(super) fn shows(&self, p: &MemoryPayload, mode: DomainMatchMode) -> bool {
+        self.passes_filters(p) && (mode != DomainMatchMode::Domain || !self.only_child_domain(p))
+    }
 }

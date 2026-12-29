@@ -11,7 +11,6 @@ use super::MemoryPayload;
 use super::VectorStore;
 #[cfg(test)]
 use super::LEXICAL_PUBLISH_AFTER_HYDRATION;
-use super::MAX_LEXICAL_SCAN_ROWS;
 use super::QUARANTINE_NAMESPACE;
 use anyhow::Result;
 
@@ -55,6 +54,13 @@ pub(super) async fn take_lexical_row(
         None => Ok(store.get(namespace, id).await?.map(|(_, row)| row)),
     }
 }
+
+/// Upper bound on how many ranked hits one lexical search may examine while
+/// backing up a page whose top hits were dropped during hydration (#404).
+/// The window doubles from `limit` until the page is full, the index is
+/// exhausted, or this cap is reached. Widening stops here so a query whose
+/// hits are all rejected cannot scan the whole index.
+pub(super) const MAX_LEXICAL_SCAN_ROWS: usize = 1024;
 
 /// Read-gating options shared by the Tantivy hydration backstop.
 pub(super) struct LexicalHydrationOptions<'a> {

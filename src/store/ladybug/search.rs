@@ -2,13 +2,18 @@ use super::annotate_meaning_ranks;
 use super::bare_id_of;
 use super::cypher_float_array;
 use super::escape_ladybug_string;
+use super::exact_prefixed_bare_row;
+use super::generation_is_closed;
 use super::is_retired_at;
+use super::legacy_alias_exists;
+use super::logical_path_in_namespace;
 use super::norm_path;
 use super::normative_slot_limit;
 use super::parse_metadata_or_warn;
 use super::reserve_normative_and_expansion_slots;
 use super::reserve_normative_slots;
 use super::row_flag_true;
+use super::split_scoped_id;
 use super::ActiveGenerations;
 use super::DomainMatchMode;
 use super::DomainSearchOutcome;
@@ -36,12 +41,57 @@ use self::expansion::expansion_queries;
 use self::expansion::path_rows;
 use self::hybrid::hybrid_distance;
 use self::hybrid::record_search_metrics;
-#[cfg(test)]
-pub(super) use self::rows::is_unit_norm;
-pub(super) use self::rows::is_unit_vector;
-use self::rows::legacy_alias_for_read;
-use self::rows::payload_of_row;
 use self::rows::PrimaryPool;
+use self::rows::ReplyScope;
+
+/// Whether a vector is unit length within float tolerance. The optional
+/// exact dot-product prefilter is only meaningful for unit vectors.
+pub(super) fn is_unit_vector(v: &[f32]) -> bool {
+    is_unit_norm(v.iter().map(|x| x * x).sum::<f32>().sqrt())
+}
+
+/// Whether a vector length is 1 within the store's tolerance (1e-3).
+pub(super) fn is_unit_norm(norm: f32) -> bool {
+    (norm - 1.0).abs() <= 1e-3
+}
+
+/// The payload of a row returned as `m.id, m.content, m.user_id,
+/// m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata`.
+fn payload_of_row(row: &[lbug::Value]) -> MemoryPayload {
+    MemoryPayload {
+        content: format!("{}", row[1]),
+        user_id: format!("{}", row[2]),
+        memory_type: format!("{}", row[3]),
+        agent_name: Some(format!("{}", row[4])),
+        location: format!("{}", row[5]),
+        location_lines: format!("{}", row[6]),
+        metadata: parse_metadata_or_warn(&format!("{}", row[7]), "metadata"),
+    }
+}
+
+/// The stored id a qualified id reads from when no row carries that id itself:
+/// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
+/// `legacy_alias_in_conn` is the writer's form and refuses protected rows,
+/// which a read must still find.
+fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result<Option<String>> {
+    if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
+        if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
+            return Ok(None);
+        }
+    }
+    let canonical_id =
+        crate::parser::ingest::qualified_id(namespace, logical_path_in_namespace(id, namespace));
+    if legacy_alias_exists(conn, &canonical_id)? {
+        let query = format!(
+            "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) RETURN a.id",
+            escape_ladybug_string(&canonical_id)
+        );
+        if let Some(row) = conn.query(&query)?.next() {
+            return Ok(Some(format!("{}", row.row_result()?[0])));
+        }
+    }
+    exact_prefixed_bare_row(conn, namespace, id)
+}
 
 /// Dot product of two equal-width vectors; `None` on width mismatch or a
 /// non-finite result. The 4-lane unroll keeps the hot loop SIMD-friendly
@@ -119,15 +169,6 @@ pub(super) fn finalize_prefilter(
     scored.truncate(k);
     Some(scored.into_iter().collect())
 }
-
-/// Upper bound on how many ranked hits one lexical search may examine while
-/// backing up a page whose top hits were dropped during hydration (#404).
-/// The window doubles from `limit` until the page is full, the index is
-/// exhausted, or this cap is reached. Widening stops here so a query whose
-/// hits are all rejected cannot scan the whole index.
-// Defined here, not in lexical.rs, because the vector scan below also uses
-// it as its widening floor and lexical already depends on this module.
-pub(super) const MAX_LEXICAL_SCAN_ROWS: usize = 1024;
 
 /// Maximum number of namespace rows the optional exact prefilter may read.
 /// One extra row is fetched to detect an oversized namespace, in which case
@@ -516,9 +557,10 @@ pub(super) async fn search_inner_with_prefilter(
     // filter/trim in Rust. The first window reads FETCH_MULTIPLIER * limit
     // rows; a widened scan reads larger windows, each one in full (below).
     const FETCH_MULTIPLIER: usize = 10;
-    // A widened vector scan reads up to this many times the first window,
-    // or up to the lexical path's cap (1,024 rows) when that is larger.
+    // A widened scan reads up to this many first windows, or the lexical cap
+    // when larger (its own copy, so search does not import lexical).
     const MAX_SCAN_WIDENING: usize = 4;
+    const MIN_WIDENED_SCAN_ROWS: usize = 1024;
     let fetch_limit = limit * FETCH_MULTIPLIER;
     let (turn_namespace, turn_domain_keys, turn_query_text, turn_row_filter) = (
         namespace.clone(),
@@ -734,44 +776,22 @@ pub(super) async fn search_inner_with_prefilter(
             };
             let mut prefilter_clause = prefilter_scores.as_ref().map_or(String::new(), id_clause);
 
-            // Rows the caller may not read still fill the engine's LIMIT. The
-            // scan widens only to make up for them: when a full window held
-            // at least one such row and fewer rows the reply keeps than the
-            // page it shows, the opt-in prefilter is dropped for the exact
-            // scan, and the window doubles up to `max_window`, as the lexical
-            // path widens. A kept row passes every filter the reply applies:
-            // the read check, row class, active generation, the caller's
-            // `keeps`, and the asked domain when any row of the window is of
-            // it (with none, the page falls back to other domains, as the
-            // primaries below do). A window with no unreadable row behaves as
-            // an unwidened scan. Still short at the cap, the scan is reported
-            // incomplete.
+            // Unreadable rows still fill the engine's LIMIT. A full window
+            // holding one, with fewer kept rows (every reply filter, and the
+            // asked domain when the window holds it) than the page, drops the
+            // opt-in prefilter and doubles up to `max_window`; still short
+            // there, the scan is reported incomplete.
             let max_window = fetch_limit
                 .saturating_mul(MAX_SCAN_WIDENING)
-                .max(MAX_LEXICAL_SCAN_ROWS);
+                .max(MIN_WIDENED_SCAN_ROWS);
             let target = shown.map_or(limit, |shown| shown.min(limit));
-            let in_domain = |p: &MemoryPayload| {
-                domain_keys.is_empty()
-                    || crate::domain::domain_keys(&p.metadata)
-                        .iter()
-                        .any(|k| domain_keys.contains(k))
+            let scope = ReplyScope {
+                domain_keys: &domain_keys,
+                asked: asked_domain_keys.as_ref(),
+                keeps: keeps.as_deref(),
             };
-            // A row of a child domain the reply leaves out: its domain
-            // filter chose the rows (the row is of an expanded domain), and
-            // the reply keeps only rows of the asked domains themselves.
-            let only_child_domain = |p: &MemoryPayload| {
-                asked_domain_keys.as_ref().is_some_and(|asked| {
-                    let keys = crate::domain::domain_keys(&p.metadata);
-                    keys.iter().any(|k| domain_keys.contains(k))
-                        && !keys.iter().any(|k| asked.contains(k))
-                })
-            };
-            let reply_keeps = |p: &MemoryPayload| {
-                keeps
-                    .as_ref()
-                    .is_none_or(|k| k.keeps(&p.memory_type, &p.metadata, &p.location))
-                    && !only_child_domain(p)
-            };
+            let in_domain = |p: &MemoryPayload| scope.in_domain(p);
+            let reply_keeps = |p: &MemoryPayload| scope.keeps(p);
             let mut window = fetch_limit;
             let mut hydrated: HashMap<String, MemoryPayload> = HashMap::new();
             let (budget_exhausted, window_filled, ranked) = loop {
@@ -882,13 +902,10 @@ pub(super) async fn search_inner_with_prefilter(
                 count >= primary_keep_cap
                     && (limit < 3 || pool.normative >= normative_slot_limit(limit))
             };
-            // A row of an asked domain that the reply drops still means the
-            // domain filter chose the rows, as it did when such a row held a
-            // place in the page.
+            // A dropped row of an asked domain still means the filter chose the rows.
             let mut domain_row_dropped = false;
-            // Each row's place in the scan before the reply's filters, counted
-            // over every row and over rows of an asked domain, so a kept row
-            // found past the seed page still ranks where the scan put it.
+            // Scan places before the reply's filters (all rows, asked-domain
+            // rows), so a kept row past the seed page ranks where the scan put it.
             let (mut scan_all, mut scan_domain) = (0usize, 0usize);
             let mut scan_place: HashMap<String, (usize, usize)> = HashMap::new();
 
@@ -1102,14 +1119,7 @@ pub(super) async fn search_inner_with_prefilter(
                     .collect();
 
             // Exact and keyword matches the reply drops take no place either.
-            // Rows of a child domain are dropped only when the domain filter
-            // chose the rows, as the reply narrows only then.
-            let reply_shows = |p: &MemoryPayload| {
-                keeps
-                    .as_ref()
-                    .is_none_or(|k| k.keeps(&p.memory_type, &p.metadata, &p.location))
-                    && (mode != DomainMatchMode::Domain || !only_child_domain(p))
-            };
+            let reply_shows = |p: &MemoryPayload| scope.shows(p, mode);
             let (exact_shown, exact_dropped): (Vec<SearchResult>, Vec<SearchResult>) =
                 exact_matches.iter().cloned().partition(|r| reply_shows(&r.payload));
             seed_only.extend(exact_dropped.into_iter().map(|r| (seed_rank(&r.id), r)));
