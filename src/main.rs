@@ -7058,9 +7058,58 @@ mod tests {
 
         drop(held);
         assert!(
-            !daemon_holds_lock(&db),
+            becomes_false_soon(|| daemon_holds_lock(&db)),
             "the lock is free once its holder is gone"
         );
+    }
+
+    /// A child process that another test forks shares this process's open
+    /// files until it runs `exec`, and a `flock` lives on the open file, so a
+    /// dropped lock can look held for that moment (#1037). Production callers
+    /// poll; a test that checks "free" right after a drop waits the same way.
+    fn becomes_false_soon(mut still_held: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while still_held() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+
+    #[test]
+    fn a_dropped_lock_reads_free_while_other_tests_spawn_children() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawners: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = std::process::Command::new(std::env::current_exe().unwrap())
+                            .arg("--list")
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                })
+            })
+            .collect();
+        let mut stuck = 0;
+        for _ in 0..200 {
+            let root = std::env::temp_dir().join(format!("ns-spawn-lock-{}", uuid::Uuid::new_v4()));
+            let db = root.join("ladybug.db");
+            drop(take_daemon_lock(&db).expect("take the lock"));
+            if !becomes_false_soon(|| daemon_holds_lock(&db)) {
+                stuck += 1;
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for spawner in spawners {
+            spawner.join().unwrap();
+        }
+        assert_eq!(stuck, 0, "a dropped lock stayed held");
     }
 
     #[test]
@@ -7209,7 +7258,7 @@ mod tests {
         assert!(take_daemon_lock(&db).is_err(), "a daemon is refused");
         drop(command);
         assert!(
-            !proxy_should_wait_for_daemon(Some(&db_str)),
+            becomes_false_soon(|| proxy_should_wait_for_daemon(Some(&db_str))),
             "free again once the command ends"
         );
         let _ = std::fs::remove_dir_all(&root);
