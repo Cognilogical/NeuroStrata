@@ -1415,7 +1415,10 @@ export type GoldenRulesReply = {
  * Asks the daemon for Golden Rules. `tracked`: those this context does not
  * hold yet, pending until the caller settles or gives back `request`. `whole`:
  * every rule each time, for a host that rebuilds its prompt.
- * `contextEmptied` makes the daemon forget what this context held.
+ * `contextEmptied` makes the daemon forget what this context held; when this
+ * call cannot make it forget, the session's next call does.
+ * `maxBytes` is kept within what the daemon takes. No room still sends the
+ * smallest limit, because leaving it out would lift the limit.
  * `deadlineMs` bounds everything done here, the give-back after a failure
  * included; a give-back with no time left waits for the session's next call.
  */
@@ -1430,7 +1433,9 @@ export declare function fetchGoldenRules(opts: {
 }): Promise<GoldenRulesReply>;
 /** The Golden Rules block of `reply`: each rule whole on one line, then the
  *  left-out line, or the line that says the read failed. Empty when no rule is
- *  owed; null when the block is over `room` bytes. */
+ *  owed. Null when the block is over `room` bytes, for a failed reply too: on
+ *  null, check `reply.status` to tell a failed read from rules that do not
+ *  fit. */
 export declare function renderGoldenRules(reply: GoldenRulesReply, room: number): string | null;
 /** Key of one remembered memory: namespace, id and content revision. */
 declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;

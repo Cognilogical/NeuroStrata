@@ -1157,15 +1157,22 @@ describe('Golden Rules asked from the daemon', () => {
   /** A stub daemon. `answer(args)` returns the tool's reply object, or
    *  `{ http }` for a bare status, `{ raw }` for the exact tool text,
    *  `{ rpcError }` for a JSON-RPC error, or null to never answer.
-   *  `reports` is the HTTP status of a lifecycle report. */
-  async function withDaemon(answer, run, { projectDir, reports = 503 } = {}) {
+   *  `giveBack` answers the other context_plan calls the same way. Lifecycle
+   *  reports get a 503, or no answer while `state.stallReports` is set. */
+  async function withDaemon(
+    answer,
+    run,
+    { projectDir, giveBack = () => ({ files: [] }) } = {}
+  ) {
     const calls = []
+    const state = { stallReports: false }
     const server = http.createServer((req, res) => {
       let raw = ''
       req.on('data', (chunk) => (raw += chunk))
-      req.on('end', () => {
+      req.on('end', async () => {
         if (sessionReportCall(raw)) {
-          res.writeHead(reports)
+          if (state.stallReports) return
+          res.writeHead(503)
           res.end()
           return
         }
@@ -1183,7 +1190,7 @@ describe('Golden Rules asked from the daemon', () => {
         }
         const args = payload.params.arguments
         calls.push(args)
-        const reply = isRulesCall(args) ? answer(args) : { files: [] }
+        const reply = await (isRulesCall(args) ? answer : giveBack)(args)
         if (reply === null) return
         if (reply.http) {
           res.writeHead(reply.http)
@@ -1226,7 +1233,7 @@ describe('Golden Rules asked from the daemon', () => {
         tool: { hook: async () => {} },
         hooks: {}
       })
-      await run({ core, calls, server })
+      await run({ core, calls, server, state })
     } finally {
       server.closeAllConnections()
       server.close()
@@ -1383,6 +1390,129 @@ describe('Golden Rules asked from the daemon', () => {
         assert.deepEqual(queueOf(session), [])
       }
     )
+  })
+
+  it('contextEmptied on an ok reply with give_backs_applied: false keeps the wildcard for the next call', async () => {
+    const untaken = okReply({ tracked: false, give_backs_applied: false })
+    const replies = [untaken, untaken, okReply()]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core, calls }) => {
+        const ask = { ...tracked, agentId: 'a1' }
+        const session = { session_id: 's1', agent_id: 'a1' }
+        await core.fetchGoldenRules({ ...ask, contextEmptied: true })
+        assert.deepEqual(queueOf(session), ['*'])
+        await core.fetchGoldenRules({ ...ask, contextEmptied: true })
+        assert.deepEqual(queueOf(session), ['*'])
+        await core.fetchGoldenRules(ask)
+        assert.deepEqual(calls[2].forget_request, ['*'])
+        assert.deepEqual(queueOf(session), [])
+      }
+    )
+  })
+
+  it('contextEmptied with no client keeps the wildcard for the next call', async () => {
+    const core = await import('./dist/index.js')
+    core.resetClientForTesting()
+    giveBacks.failed().clear()
+    const ask = { ...tracked, contextEmptied: true }
+    try {
+      await core.fetchGoldenRules({ ...ask, mode: 'whole' })
+      await core.fetchGoldenRules({ ...ask, sessionId: null })
+      assert.equal(giveBacks.failed().size, 0)
+      for (let i = 0; i < 2; i++)
+        assert.deepEqual(await core.fetchGoldenRules(ask), failed('no_answer'))
+      assert.deepEqual(queueOf({ session_id: 's1' }), ['*'])
+    } finally {
+      giveBacks.failed().clear()
+    }
+  })
+
+  it('contextEmptied on a failed reply gives back the wildcard and the request', async () => {
+    await withDaemon(
+      () => ({ raw: 'oops' }),
+      async ({ core, calls }) => {
+        await core.fetchGoldenRules({ ...tracked, contextEmptied: true })
+        assert.equal(calls.length, 2)
+        assert.deepEqual(calls[1].forget_request, ['*', calls[0].request_id])
+      }
+    )
+  })
+
+  it('max_bytes is kept within 1 to 6,500', async () => {
+    await withDaemon(
+      () => okReply(),
+      async ({ core, calls }) => {
+        for (const maxBytes of [6501, Infinity, 6500, 10.5, 1, 0, -5])
+          await core.fetchGoldenRules({ ...tracked, maxBytes })
+        await core.fetchGoldenRules(tracked)
+        assert.deepEqual(
+          calls.map((args) => args.max_bytes),
+          [6500, 6500, 6500, 10, 1, 1, 1, undefined]
+        )
+        assert.equal('max_bytes' in calls.at(-1), false)
+      }
+    )
+  })
+
+  it('two overlapping calls for one session lose no queued id', async () => {
+    let release
+    const held = new Promise((done) => (release = done))
+    const replies = [held, { http: 503 }]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core, calls }) => {
+        const session = { session_id: 's1' }
+        giveBacks.appendBounded(
+          giveBacks.failed(),
+          giveBacks.giveBackKey(NS, session),
+          ['lost']
+        )
+        const first = core.fetchGoldenRules(tracked)
+        while (calls.length === 0) await new Promise((r) => setTimeout(r, 5))
+        await core.fetchGoldenRules(tracked)
+        const second = calls[1].request_id
+        assert.deepEqual(queueOf(session), ['lost', second])
+        release(okReply())
+        assert.equal((await first).request, calls[0].request_id)
+        // The first call's reply settles only what that call carried.
+        assert.deepEqual(queueOf(session), [second])
+      },
+      { giveBack: () => ({ http: 503 }) }
+    )
+  })
+
+  it('a stalled queued report stays inside deadlineMs', async () => {
+    const root = canonicalTempDir('ns-rules-stall-')
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    try {
+      await withDaemon(
+        () => okReply(),
+        async ({ core, calls, state }) => {
+          await core.writeSessionHandoff({
+            hook_event_name: 'PreCompact',
+            session_id: 's1'
+          })
+          calls.length = 0
+          state.stallReports = true
+          const started = Date.now()
+          const got = await core.fetchGoldenRules({
+            ...tracked,
+            contextEmptied: true,
+            deadlineMs: 150
+          })
+          // One stalled report alone would take 1.5 s.
+          assert.ok(Date.now() - started < 1000, 'the deadline holds')
+          assert.deepEqual(got, failed('no_answer'))
+          assert.equal(calls.length, 0)
+          assert.deepEqual(queueOf({ session_id: 's1' }), ['*'])
+        },
+        { projectDir: root }
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   const without = (field) => {

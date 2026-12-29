@@ -2679,19 +2679,7 @@ async function awaitPendingStartReport(sessionId, timeoutMs = 2000) {
     const pending = pendingStartReports.get(sessionId);
     if (!pending)
         return;
-    let timer;
-    try {
-        await Promise.race([
-            pending.catch(() => { }),
-            new Promise((resolve) => {
-                timer = setTimeout(resolve, timeoutMs);
-            })
-        ]);
-    }
-    finally {
-        if (timer)
-            clearTimeout(timer);
-    }
+    await finishedWithin(pending.catch(() => { }), timeoutMs);
 }
 /** Sends an OpenCode report once earlier ones are answered. Never rejects. */
 function queueOpenCodeReport(send) {
@@ -2803,21 +2791,10 @@ async function awaitCompactionReport(sessionId) {
     if (!held || held.settled)
         return;
     held.wait ??= (async () => {
-        let timer;
-        let timedOut = false;
-        await Promise.race([
-            held.report.catch(() => undefined),
-            new Promise((resolve) => {
-                timer = setTimeout(resolve, 2 * SESSION_EVENT_TIMEOUT_MS);
-                // mark timeout after resolve scheduling not needed; use race result
-            }).then(() => {
-                timedOut = true;
-            })
-        ]);
-        clearTimeout(timer);
+        const finished = await finishedWithin(held.report.catch(() => undefined), 2 * SESSION_EVENT_TIMEOUT_MS);
         // If we timed out waiting for an event that never arrived, drop the hold so
         // later compactions are not stalled or mis-associated.
-        if (timedOut) {
+        if (!finished) {
             const cur = compactionReports.get(sessionId);
             if (cur === held && !cur.settled) {
                 settleExpectedCompaction(sessionId);
@@ -7845,6 +7822,8 @@ export const RULES_FROM_DAEMON = true;
  *  `forget_request` or in `settled`. */
 const GOLDEN_RULES_MAX_CONTROL_IDS = 64;
 const GOLDEN_RULES_FAILED_LINE = 'Golden Rules could not be loaded; they will be sent when NeuroStrata answers.';
+/** The largest `max_bytes` the daemon takes; the smallest is 1. */
+const GOLDEN_RULES_MAX_BYTES = 6500;
 /** Reads a golden_rules reply, without `request`. One bad entry fails the
  *  whole reply: a skipped rule would look like a rule that does not exist. */
 function parseGoldenRules(body) {
@@ -7877,20 +7856,29 @@ function parseGoldenRules(body) {
  * Asks the daemon for Golden Rules. `tracked`: those this context does not
  * hold yet, pending until the caller settles or gives back `request`. `whole`:
  * every rule each time, for a host that rebuilds its prompt.
- * `contextEmptied` makes the daemon forget what this context held.
+ * `contextEmptied` makes the daemon forget what this context held; when this
+ * call cannot make it forget, the session's next call does.
+ * `maxBytes` is kept within what the daemon takes. No room still sends the
+ * smallest limit, because leaving it out would lift the limit.
  * `deadlineMs` bounds everything done here, the give-back after a failure
  * included; a give-back with no time left waits for the session's next call.
  */
 export async function fetchGoldenRules(opts) {
     const client = mcpClient;
-    if (!client)
-        return { status: 'failed', reason: 'no_answer' };
     const { namespace, sessionId, deadlineMs } = opts;
+    const whole = opts.mode === 'whole';
+    const keepWildcard = () => {
+        if (!whole && sessionId && opts.contextEmptied)
+            queueGiveBacks(giveBackKey(namespace, touchSession(sessionId, opts.agentId)), [FORGET_ALL_MARKER]);
+    };
+    if (!client) {
+        keepWildcard();
+        return { status: 'failed', reason: 'no_answer' };
+    }
     const started = performance.now();
     const left = () => deadlineMs === undefined
         ? undefined
         : Math.max(0, deadlineMs - (performance.now() - started));
-    const whole = opts.mode === 'whole';
     const plan = await preparePlanCall(client, namespace, {
         sessionId,
         agentId: opts.agentId,
@@ -7901,8 +7889,8 @@ export async function fetchGoldenRules(opts) {
     });
     const tracked = plan.session.session_id !== undefined;
     // A stateless call cannot carry the wildcard: the next tracked one does.
-    if (!whole && !tracked && sessionId && opts.contextEmptied)
-        queueGiveBacks(giveBackKey(namespace, touchSession(sessionId, opts.agentId)), [FORGET_ALL_MARKER]);
+    if (!tracked)
+        keepWildcard();
     let reply;
     let body = {};
     try {
@@ -7915,7 +7903,9 @@ export async function fetchGoldenRules(opts) {
                 : { stateless: true }),
             ...(whole ? { whole_list: true } : { reports_resets: true }),
             ...(!whole && opts.maxBytes !== undefined
-                ? { max_bytes: opts.maxBytes }
+                ? {
+                    max_bytes: Math.max(1, Math.min(GOLDEN_RULES_MAX_BYTES, Math.floor(opts.maxBytes)))
+                }
                 : {})
         }, left())));
         reply = parseGoldenRules(body);
@@ -7938,6 +7928,9 @@ export async function fetchGoldenRules(opts) {
         await giveBackRequests(namespace, plan.session, [...(applied ? [] : plan.forget), plan.requestId], left());
         return reply;
     }
+    // An older daemon does not track every session and then forgets nothing.
+    if (!applied)
+        keepWildcard();
     // An older daemon sends no `tracked`; its give-backs tell the same.
     const recorded = reply.rules.length > 0 &&
         (typeof body.tracked === 'boolean'
@@ -7947,7 +7940,9 @@ export async function fetchGoldenRules(opts) {
 }
 /** The Golden Rules block of `reply`: each rule whole on one line, then the
  *  left-out line, or the line that says the read failed. Empty when no rule is
- *  owed; null when the block is over `room` bytes. */
+ *  owed. Null when the block is over `room` bytes, for a failed reply too: on
+ *  null, check `reply.status` to tell a failed read from rules that do not
+ *  fit. */
 export function renderGoldenRules(reply, room) {
     let lines;
     if (reply.status === 'failed')
