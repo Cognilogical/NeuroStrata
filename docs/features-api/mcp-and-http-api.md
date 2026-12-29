@@ -134,7 +134,7 @@ The daemon's MCP route dispatches through `process_mcp_request_with_watch_and_pr
 - `neurostrata_import_scip` — import SCIP code graph data.
 - `neurostrata_ingest_scip` — ingest a compiler-produced SCIP protobuf index (.scip) into a namespace, linking exact cross-file/cross-module definitions, references, and implementations onto code_ast symbols.
 - `neurostrata_graphql_query` — execute GraphQL queries against the ontology.
-- `neurostrata_sparql_query` — run SPARQL 1.1 ask offline. With `federated: true` (as on the daemon's `POST /sparql`), the query runs over the namespace's shareable rows only: a row whose `visible_to` restricts it, or is malformed (not a list, or a list with no readable entry), is left out, and no `ns:visibleTo` quad is served. If the store cannot read the namespace, the reply is `ok: false` with `Store read failed: ...`, never an empty result.
+- `neurostrata_sparql_query` — run SPARQL 1.1 ask offline. With `federated: true` (as on the daemon's `POST /sparql`), the query runs over the namespace's shareable rows only: a row whose `visible_to` restricts it, or is malformed (not a list, or a non-empty list with no readable entry), is left out (an absent or empty list leaves the row public), and no `ns:visibleTo` quad is served. If the store cannot read the namespace, the reply is `ok: false` with `Store read failed: ...`, never an empty result.
 
 ## Enterprise Ontology, Digital Twins, Scenarios & Kinetic Actions
 
