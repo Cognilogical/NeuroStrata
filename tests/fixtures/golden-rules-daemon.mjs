@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { canonicalTempDir, writeMarker } from './root-marker-layout.mjs'
+import { wsNode, wsScope, wsState } from '../../plugins/core/test-support.mjs'
 import { sessionReportCall, sessionReportReply } from './hook-runner-daemon.mjs'
 
 export const RULES_OPEN = '[NeuroStrata Golden Rules — IMMORTAL PREFIX]'
@@ -83,8 +84,9 @@ export async function startRulesDaemon(rules) {
  * What every host that rebuilds its prompt on each model call must do with
  * the daemon's rules. `connect({ root, url, namespace, sessionId })` starts
  * the plugin and returns `call()`: one model call of the host with the text
- * `host text` in it, giving back everything the model sees. Every call names
- * the same turn, so the task frame of a repeated call is unchanged.
+ * `host text` in it, giving back everything the model sees. Calls name the
+ * same turn unless `call(turnId)` says otherwise, so the task frame of a
+ * repeated call is unchanged.
  */
 export function wholeListHostTests(test, connect) {
   const namespace = 'rules-host'
@@ -120,7 +122,7 @@ export function wholeListHostTests(test, connect) {
         namespace,
         sessionId
       })
-      await run({ call, daemon, state: daemon.state, file })
+      await run({ call, daemon, state: daemon.state, file, root })
     } finally {
       daemon.close()
       rmSync(root, { recursive: true, force: true })
@@ -215,18 +217,78 @@ export function wholeListHostTests(test, connect) {
     })
   })
 
-  test('Golden Rules: a session file with no task and no bridges gives the rules and no frame', async () => {
+  const frameOf = (text) => {
+    const from = text.indexOf('[NeuroStrata Active Context]')
+    const end = '[NeuroStrata End Active Context]'
+    return from === -1 ? '' : text.slice(from, text.indexOf(end) + end.length)
+  }
+  // What Hermes and OpenClaw showed before the rules left the frame, without
+  // the rule lines. Hermes and OpenClaw count the call as a turn.
+  const rootsFrame = (turn) =>
+    `[NeuroStrata Active Context] Namespace: ${namespace} | Active Task: - [-] | Epoch: 0 | Turn: ${turn}
+[NeuroStrata Working Set]
+[Root] file:src/a.ts | summary:file:src/a.ts | expand:neurostrata_memories_for_file
+[NeuroStrata End Active Context]`
+  const writeSession = (root, file, extra) =>
+    writeFileSync(
+      file,
+      JSON.stringify({
+        namespace,
+        session_id: sessionId,
+        golden_rules: [FILE_RULE],
+        working_set: wsState(wsScope(root, { namespace, sessionId }), {
+          roots: [wsNode('file:src/a.ts', 'file')]
+        }),
+        ...extra
+      })
+    )
+
+  test('Golden Rules: working-set roots show without a task', async () => {
+    await withHost({}, async ({ call, root, file }) => {
+      writeSession(root, file, {})
+      const text = await call()
+      assertRules(text)
+      const turn = /Turn: ([01])\n/.exec(text)?.[1]
+      assert.equal(frameOf(text), rootsFrame(turn))
+    })
+  })
+
+  test('Golden Rules: a bridge or a handoff alone shows the frame', async () => {
+    for (const [extra, line] of [
+      [{ conceptual_bridges: ['a bridge'] }, 'bridge:a bridge'],
+      [{ handoff_note: 'Stopped at step 2.' }, 'Stopped at step 2.']
+    ])
+      await withHost(extra, async ({ call }) => {
+        const text = await call()
+        assertRules(text)
+        assert.ok(frameOf(text).includes(line), text)
+      })
+  })
+
+  test('Golden Rules: a frame that would be the header alone is not sent', async () => {
     for (const extra of [{}, { conceptual_bridges: [] }])
       await withHost(extra, async ({ call }) => {
         for (let n = 0; n < 2; n++) {
           const text = await call()
           assertRules(text)
-          assert.ok(!text.includes('[NeuroStrata Active Context]'), text)
+          assert.equal(frameOf(text), '')
         }
       })
-    await withHost({ conceptual_bridges: ['a bridge'] }, async ({ call }) => {
-      const text = await call()
-      assert.ok(text.includes('bridge:a bridge'), text)
+  })
+
+  test('Golden Rules: the frame follows a finished task on the next call', async () => {
+    await withHost(task, async ({ call, root, file }) => {
+      writeSession(root, file, task)
+      const first = frameOf(await call('turn-1'))
+      assert.ok(first.includes('Active Task: task-rules [in_progress]'), first)
+      assert.ok(first.includes('[Root] file:src/a.ts'), first)
+      writeSession(root, file, {})
+      const next = frameOf(await call('turn-2'))
+      assert.equal(next, rootsFrame(/Turn: ([01])\n/.exec(next)?.[1]))
+      writeSession(root, file, { working_set: undefined })
+      const last = await call('turn-3')
+      assertRules(last)
+      assert.equal(frameOf(last), '')
     })
   })
 

@@ -6,6 +6,7 @@ import {
   addSessionWorktree,
   currentRulesBlock,
   currentSessionEpoch,
+  deliverWorkingSetFrame,
   detectTaskIntentsLocal,
   discoverProjectNamespace,
   guardSubagentPromptInjection,
@@ -20,10 +21,8 @@ import {
   resolveHookProjectDir,
   resolveProjectRoot,
   runWorkingSetTurnBoundary,
-  sessionHasTaskFrame,
   stampHarnessSessionId,
   upsertRulesBlock,
-  upsertWorkingSetFrame,
   usableNamespace,
   type GuardValidateResult,
   type WorkingSetScope,
@@ -726,13 +725,8 @@ function createOpenClawShim() {
           false,
           true
         )
-        // Deliver only when the boundary says the frame went out: a turn
-        // that changed nothing must not rewrite the sink (F0595).
-        // Without a task there is no frame, and an earlier one would go on
-        // showing a finished task.
-        if (!sessionHasTaskFrame(scope)) upsertWorkingSetFrame(turn, '')
-        else if (result.changed && result.frame)
-          upsertWorkingSetFrame(turn, result.frame)
+        // A turn that changed nothing must not get the frame again (F0595).
+        deliverWorkingSetFrame(turn, result.frame, result.changed)
       } catch {
         // Turn-boundary GC is fail-soft.
       }

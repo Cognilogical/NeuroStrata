@@ -1074,11 +1074,11 @@ wholeListHostTests(test, async ({ root, url, namespace, sessionId }) => {
     conversation: { injectSystemMessage() {} },
     logger: { info() {}, warn() {}, error() {} }
   })
-  return async () => {
+  return async (turnId = 'turn-rules') => {
     const turn = {
       role: 'assistant',
       content: 'host text',
-      turnId: 'turn-rules',
+      turnId,
       sessionId
     }
     await onTurnEnd(turn)
@@ -1086,7 +1086,7 @@ wholeListHostTests(test, async ({ root, url, namespace, sessionId }) => {
   }
 })
 
-test('Golden Rules: a Stop event does not ask, since nothing reads its text; a finished task leaves no frame', async () => {
+test('Golden Rules: a Stop event does not ask, since nothing reads its text; a finished task does not stay in the turn', async () => {
   const daemon = await startRulesDaemon([{ id: 'r1', text: 'Ask first.' }])
   const root = markerTempDir('ns-openclaw-rules-stop-')
   try {
@@ -1132,6 +1132,12 @@ test('Golden Rules: a Stop event does not ask, since nothing reads its text; a f
     await mod.default.onTurnEnd(turn)
     assert.equal(daemon.state.calls.length, 1)
     assert.match(turn.content, /task-stop/)
+    const { working_set } = JSON.parse(readFileSync(file, 'utf8'))
+    writeFileSync(file, JSON.stringify({ ...session, working_set }))
+    await mod.default.onTurnEnd(turn)
+    assert.match(turn.content, /Active Task: - \[-\]/)
+    assert.doesNotMatch(turn.content, /Active Task: task-stop/)
+    assert.equal(turn.content.split('[NeuroStrata Active Context]').length, 2)
     writeFileSync(file, JSON.stringify(session))
     await mod.default.onTurnEnd(turn)
     assert.equal(

@@ -862,8 +862,14 @@ export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boo
  *  one, or with context[], content or additionalContext. Replaces only a
  *  complete block between our own rules markers; an empty block removes it. */
 export declare function upsertRulesBlock(sink: unknown, block: string): boolean;
-/** `wsHasFrameContent` for the session file of `scope` as it is now. */
-export declare function sessionHasTaskFrame(scope: WorkingSetScope): boolean;
+/** Whether a rendered frame without rules says anything besides its header:
+ *  an active task there, or any line of its own. */
+export declare function workingSetFrameHasContent(frame: string): boolean;
+/** Brings the frame in a sink up to date: a changed frame goes in, an earlier
+ *  one of ours is replaced, or removed when there is nothing to show, so that
+ *  no finished task stays. An unchanged frame is not added to a sink without
+ *  one. */
+export declare function deliverWorkingSetFrame(sink: unknown, frame: string, changed: boolean): boolean;
 /**
  * active_session.json is one file per project folder, and its top-level task
  * fields name the latest claim there, whichever session made it. The daemon

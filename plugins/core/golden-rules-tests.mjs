@@ -1778,7 +1778,14 @@ describe('Golden Rules asked from the daemon', () => {
       v2.messages.push(user('next'))
       await core.sessionContextHandler(v2, config)
       await core.sessionContextHandler(plain, config)
+      // The working set still names the task as a root, which only the full
+      // frame lists: that frame stays, without the active task.
       assert.deepEqual(v2.messages, [user('hello'), user('next')])
+      assert.equal(plain.context.length, 3)
+      assert.match(plain.context[1], /Active Task: - \[-\]/)
+      delete rest.working_set
+      writeFileSync(file, JSON.stringify(rest))
+      await core.sessionContextHandler(plain, config)
       assert.deepEqual(plain.context, [blockOf(LINE), 'host'])
     } finally {
       rmSync(root, { recursive: true, force: true })

@@ -4194,6 +4194,7 @@ export const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512
 export const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES = 64 * 1024
 export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]'
 export const WORKING_SET_FRAME_CLOSE = '[NeuroStrata End Active Context]'
+const WORKING_SET_HEADING = '[NeuroStrata Working Set]\n'
 export const WORKING_SET_MAX_EDGES = 128
 export const WORKING_SET_STRIDE_MESSAGES = 8
 export const WORKING_SET_HOT_TAIL_MESSAGES = 12
@@ -6825,7 +6826,7 @@ export function renderWorkingSetFrame(
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
   const handoff = wsHandoffLine(activeSession)
   const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
-  const workingHeading = '[NeuroStrata Working Set]\n'
+  const workingHeading = WORKING_SET_HEADING
   const roots = [...state.roots].sort((a, b) =>
     wsNodeCompare(a, b, wsNodeTier(a, 'roots'), wsNodeTier(b, 'roots'))
   )
@@ -7133,7 +7134,7 @@ export function renderWorkingSetDeltaFrame(
       : WORKING_SET_MAX_FRAME_BYTES,
     WORKING_SET_MAX_FRAME_BYTES
   )
-  const workingHeading = '[NeuroStrata Working Set]\n'
+  const workingHeading = WORKING_SET_HEADING
   const candidates: string[] = [
     ...state.roots
       .filter((node) => !IMMORTAL_KINDS.has(node.kind))
@@ -7489,24 +7490,57 @@ export function upsertRulesBlock(sink: unknown, block: string): boolean {
   )
 }
 
+/** Whether a rendered frame without rules says anything besides its header:
+ *  an active task there, or any line of its own. */
+export function workingSetFrameHasContent(frame: string): boolean {
+  const [header, ...lines] = frame.trimEnd().split('\n')
+  // The header escapes brackets in its values, so none can pass for this.
+  if (
+    header.includes('| Active Task: ') &&
+    !header.includes('| Active Task: - [')
+  )
+    return true
+  return lines.some(
+    (line) =>
+      line !== WORKING_SET_HEADING.trimEnd() && line !== WORKING_SET_FRAME_CLOSE
+  )
+}
+
+/** Brings the frame in a sink up to date: a changed frame goes in, an earlier
+ *  one of ours is replaced, or removed when there is nothing to show, so that
+ *  no finished task stays. An unchanged frame is not added to a sink without
+ *  one. */
+export function deliverWorkingSetFrame(
+  sink: unknown,
+  frame: string,
+  changed: boolean
+): boolean {
+  if (!workingSetFrameHasContent(frame)) return upsertWorkingSetFrame(sink, '')
+  if (!changed) {
+    const rec = wsRecord(sink)
+    const texts = Array.isArray(rec?.context)
+      ? rec.context
+      : [rec?.content, rec?.additionalContext]
+    const holdsFrame = texts.some(
+      (text) =>
+        typeof text === 'string' &&
+        wsReplaceOwnBlocks(
+          text,
+          WORKING_SET_FRAME_OPEN,
+          WORKING_SET_FRAME_CLOSE,
+          ''
+        ).found
+    )
+    if (!holdsFrame) return false
+  }
+  return upsertWorkingSetFrame(sink, frame)
+}
+
 function wsActiveParent(scope: WorkingSetScope): Record<string, unknown> {
   const loaded = wsReadParent(scope)
   return loaded.status === 'valid' && loaded.parent
     ? sessionOwnParent(loaded.parent, scope.sessionId)
     : {}
-}
-/** Whether a session file has anything for a task frame: a task or a
- *  conceptual bridge. Its rules do not count, the daemon sends those. */
-function wsHasFrameContent(active: Record<string, unknown>): boolean {
-  return (
-    asString(active.task_id ?? active.active_task_id) !== undefined ||
-    (Array.isArray(active.conceptual_bridges) &&
-      active.conceptual_bridges.length > 0)
-  )
-}
-/** `wsHasFrameContent` for the session file of `scope` as it is now. */
-export function sessionHasTaskFrame(scope: WorkingSetScope): boolean {
-  return wsHasFrameContent(wsActiveParent(scope))
 }
 /**
  * active_session.json is one file per project folder, and its top-level task
@@ -11580,15 +11614,6 @@ async function deliverTaskFrame(
   const loaded = wsReadParent(scope)
   if (loaded.status !== 'valid' || !loaded.parent) return
   const active = sessionOwnParent(loaded.parent, scope.sessionId)
-  if (!wsHasFrameContent(active)) {
-    // A host that stores its lists would go on showing a finished task.
-    if (Array.isArray(event.messages)) {
-      const own = event.messages.findIndex(wsIsOwnMessage)
-      if (own !== -1) event.messages.splice(own, 1)
-    }
-    upsertWorkingSetFrame(event, '')
-    return
-  }
 
   const cycle = await runWorkingSetContextCycleInternal(scope, true, true)
   if (Array.isArray(event.system) && Array.isArray(event.messages)) {
@@ -11603,6 +11628,12 @@ async function deliverTaskFrame(
         ? sessionOwnParent(reloaded.parent, scope.sessionId)
         : active
     const delta = renderWorkingSetDeltaFrame(state, deliveredParent)
+    if (!workingSetFrameHasContent(delta.text)) {
+      // A host that stores its lists would go on showing a finished task.
+      const own = event.messages.findIndex(wsIsOwnMessage)
+      if (own !== -1) event.messages.splice(own, 1)
+      return
+    }
     // The plugin's own frame is not history, so it does not count there. A
     // subagent saves no frame, so it cannot tell a change: it folds nothing.
     // A call that just took the shared slot over from another session (or
@@ -11629,9 +11660,13 @@ async function deliverTaskFrame(
       }).fingerprint
     )
   } else {
-    if (!cycle.changed) return
-    ensureContextSink(event)
-    if (!upsertWorkingSetFrame(event, cycle.frame)) return
+    if (cycle.changed && workingSetFrameHasContent(cycle.frame))
+      ensureContextSink(event)
+    if (
+      !deliverWorkingSetFrame(event, cycle.frame, cycle.changed) ||
+      !cycle.changed
+    )
+      return
     rememberWorkingSetInjection(scope, cycle.fingerprint)
   }
   sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch
