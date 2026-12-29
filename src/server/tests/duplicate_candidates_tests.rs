@@ -65,7 +65,7 @@ fn sorted(mut pairs: Vec<(String, String)>) -> Vec<(String, String)> {
 
 /// Every type the tool leaves out, written out here rather than read from the
 /// helper, so a type dropped from the list shows up as a pair.
-const EXCLUDED_TYPES: [&str; 17] = [
+const EXCLUDED_TYPES: [&str; 20] = [
     "directory",
     "file",
     "markdown",
@@ -83,6 +83,9 @@ const EXCLUDED_TYPES: [&str; 17] = [
     "doc_section",
     "guard_event_drop",
     "guard_event_quarantine",
+    "event_outbox",
+    "data_pointer",
+    "action_type_candidate",
 ];
 
 fn failed_attempt() -> Value {

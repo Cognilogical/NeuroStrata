@@ -2974,7 +2974,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_find_duplicate_candidates",
-                "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs of live rows the caller may read. Rows of type directory, file, markdown, freshness_flag, guard_event, community_summary, digital_twin, digital_twin_schema, action_type, action_receipt, task, procedure, symbol, code_ast, doc_section, guard_event_drop and guard_event_quarantine are not paired, nor are ingested, registry and failed-attempt rows.",
+                "description": "Find duplicate candidate memories in a namespace by computing token Jaccard text similarity and optional KGE structural distance. Returns review-only ranked pairs of live rows the caller may read. Rows of type directory, file, markdown, freshness_flag, guard_event, community_summary, digital_twin, digital_twin_schema, action_type, action_receipt, task, procedure, symbol, code_ast, doc_section, guard_event_drop, guard_event_quarantine, event_outbox, data_pointer and action_type_candidate are not paired, nor are ingested, registry and failed-attempt rows.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -14517,10 +14517,17 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
 }
 
 /// Types find_duplicate_candidates leaves out beyond the shared duplicate-check
-/// list: doc sections (search leaves them out by default) and the guard's
-/// audit records.
-const DUPLICATE_CANDIDATE_EXTRA_EXCLUDED_TYPES: [&str; 3] =
-    ["doc_section", "guard_event_drop", "guard_event_quarantine"];
+/// list: doc sections (search leaves them out by default), the guard's audit
+/// records, and rows the system writes for itself (the completion event
+/// outbox, data pointers and learned action-type candidates).
+const DUPLICATE_CANDIDATE_EXTRA_EXCLUDED_TYPES: [&str; 6] = [
+    "doc_section",
+    "guard_event_drop",
+    "guard_event_quarantine",
+    "event_outbox",
+    "data_pointer",
+    "action_type_candidate",
+];
 
 /// Whether find_duplicate_candidates may pair this row: live (the shared
 /// inactive check), not the domain registry, not ingested, not a recorded
