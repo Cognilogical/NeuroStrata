@@ -717,7 +717,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior.",
+                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior. Duplicate check: when unfinished tasks look like the same work, nothing is created and the reply has created: false, similar_tasks and similar_tasks_note (no id, no task); follow the note, and call again with create_anyway set to one short sentence when the work is different. A created reply has created: true. If a create_anyway reply was lost, look before retrying: neurostrata_task_list with query set to part of the title, include_done: true and include_retired: true, then check created_at (the list sorts by priority, not time).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -740,6 +740,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
                                 "include_context": { "type": "boolean", "description": "Defaults to true. Set false to omit auto_retrieved_context and subagent_prompt_injection when filing a task for later (saves tokens). Existing callers omit this and get full context." },
+                                "create_anyway": { "type": "string", "description": "Only after a reply with created: false: one short sentence, 1 to 300 bytes after redaction, saying how the new work differs from the tasks it named. Creates the task without the duplicate check and saves the sentence in its history; describe only the new work." },
                             },
                             "required": ["namespace", "title"]
                         }
@@ -6297,6 +6298,7 @@ pub(crate) async fn embed_dedup_and_upsert(
                 RawDistanceQuery {
                     limit,
                     scope: scope.clone(),
+                    exclude_ids: Vec::new(),
                 },
             )
             .await;
@@ -13746,6 +13748,7 @@ async fn nearest_live_claims(
                     crate::traits::RawDistanceQuery {
                         limit,
                         scope: scope.clone(),
+                        exclude_ids: Vec::new(),
                     },
                 )
                 .await;

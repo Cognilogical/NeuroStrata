@@ -363,6 +363,7 @@ async fn quarantined_rows_never_leak_through_read_export_or_lexical_paths() {
             crate::traits::RawDistanceQuery {
                 limit: 5,
                 scope: crate::traits::DedupCandidateScope::Domain,
+                exclude_ids: Vec::new(),
             },
         )
         .await

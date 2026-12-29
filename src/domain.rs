@@ -189,6 +189,13 @@ fn bare_id_rule_reason(id: &str) -> Option<String> {
     None
 }
 
+/// True for a plain task id: no `::` anywhere, then the bare-id rule (1 to
+/// 128 characters of `A-Z a-z 0-9 . _ : -`). `task_create` only allocates
+/// such ids; a qualified, padded or oversized id is not one.
+pub fn is_plain_task_id(id: &str) -> bool {
+    !id.contains(NAMESPACE_SEPARATOR) && bare_id_rule_reason(id).is_none()
+}
+
 /// Validate an id under DR-2.
 ///
 /// A bare id is 1 to 128 ASCII characters from `[A-Za-z0-9._:-]`. A qualified
@@ -520,6 +527,18 @@ pub fn is_legacy_taxonomy_row_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_task_id_rules() {
+        assert!(super::is_plain_task_id("neurostrata-ab12"));
+        assert!(super::is_plain_task_id("a:b"));
+        for bad in ["foo::bar", "::x", "x::", "a ", "", &"x".repeat(129)] {
+            assert!(
+                !super::is_plain_task_id(bad),
+                "{bad:?} is not a plain task id"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

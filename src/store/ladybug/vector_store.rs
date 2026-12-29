@@ -2,14 +2,15 @@ use super::{
     active_generation_of_source, active_generation_snapshot_of, async_trait, bounded,
     bump_access_count, cypher_float_array, escape_ladybug_string, estimate_bulk_delete_bytes,
     estimate_edge_targets_bytes, estimate_field_row_bytes, estimate_maintenance_wal_bytes,
-    guarded_checkpoint, is_archived, is_mesh_conflicting, is_retired_at, memory_payload_from_row,
-    parse_metadata_or_warn, raw_distance_row_passes, reconcile_contains_parents_on,
-    reconcile_declared_edges_on, reject_embedded_namespace, reject_quarantine_namespace,
-    search_inner, search_lexical_paged, task_not_done_sql, vector_from_value, write_timeout,
-    write_turn_budget, ActiveGenerations, CheckpointRun, DomainSearchOutcome, DomainSearchRequest,
-    HashMap, HashSet, HybridDomainSearchRequest, LadybugStore, LexicalSearchRequest, MemoryPayload,
-    ProvenancedEdge, RelocateOutcome, RowResult, SearchInnerRequest, SearchResult, VectorStore,
-    QUARANTINE_NAMESPACE, READ_TURN_BUDGET, STRUCTURAL_MEMORY_TYPES,
+    guarded_checkpoint, is_archived, is_mesh_conflicting, is_retired_at, legacy_alias_for_read,
+    memory_payload_from_row, parse_metadata_or_warn, raw_distance_row_passes,
+    reconcile_contains_parents_on, reconcile_declared_edges_on, reject_embedded_namespace,
+    reject_quarantine_namespace, search_inner, search_lexical_paged, task_not_done_sql,
+    vector_from_value, write_timeout, write_turn_budget, ActiveGenerations, CheckpointRun,
+    DomainSearchOutcome, DomainSearchRequest, HashMap, HashSet, HybridDomainSearchRequest,
+    LadybugStore, LexicalSearchRequest, MemoryPayload, ProvenancedEdge, RelocateOutcome, RowResult,
+    SearchInnerRequest, SearchResult, VectorStore, QUARANTINE_NAMESPACE, READ_TURN_BUDGET,
+    STRUCTURAL_MEMORY_TYPES,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -286,6 +287,7 @@ impl VectorStore for LadybugStore {
         let identity_gate = self.identity_gate();
         let scope = query.scope;
         let limit = query.limit;
+        let exclude_ids = query.exclude_ids;
         let namespace = namespace.to_string();
         let is_procedure_scope =
             matches!(scope, crate::traits::DedupCandidateScope::Procedure { .. });
@@ -304,6 +306,7 @@ impl VectorStore for LadybugStore {
             // filtering so superseded or staged/unpublished rows cannot block
             // writes or be linked as existing memories.
             let active = ActiveGenerations::read_checked(conn, &namespace)?;
+            let exclude_filter = raw_distance_exclude_filter(conn, &namespace, &exclude_ids)?;
 
             // The task scope drops done rows in the query itself and reads the
             // limit. When the Rust filters below drop rows, it reads the next
@@ -353,8 +356,8 @@ impl VectorStore for LadybugStore {
             let mut slice = fetch_limit;
             loop {
                 let search_query = format!(
-                    "MATCH (m:Memory) WHERE m.namespace = '{}' {} RETURN m.id, array_distance(m.embedding, {}) AS dist, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata{} ORDER BY dist ASC, m.id ASC SKIP {} LIMIT {}",
-                    safe_ns, type_filter, vec_str, embedding_column, skip, slice
+                    "MATCH (m:Memory) WHERE m.namespace = '{}' {}{} RETURN m.id, array_distance(m.embedding, {}) AS dist, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata{} ORDER BY dist ASC, m.id ASC SKIP {} LIMIT {}",
+                    safe_ns, type_filter, exclude_filter, vec_str, embedding_column, skip, slice
                 );
 
                 let result = conn.query(&search_query)?;
@@ -1592,4 +1595,43 @@ pub(super) fn retire_replaced_stubs(
         removed += 1;
     }
     Ok(removed)
+}
+
+/// The `AND NOT m.id IN [...]` clause for a raw-distance lookup's excluded
+/// ids, or an empty string when none are given. A qualified id that names no
+/// row itself is resolved through its legacy alias, inside the caller's store
+/// turn, so the row an older release stored bare is left out too; a row that
+/// carries the id itself wins, as on every read.
+fn raw_distance_exclude_filter(
+    conn: &lbug::Connection,
+    namespace: &str,
+    exclude_ids: &[String],
+) -> Result<String> {
+    if exclude_ids.is_empty() {
+        return Ok(String::new());
+    }
+    let safe_ns = escape_ladybug_string(namespace);
+    let mut stored: Vec<String> = Vec::with_capacity(exclude_ids.len());
+    for id in exclude_ids {
+        let direct = format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' RETURN m.id LIMIT 1",
+            safe_ns,
+            escape_ladybug_string(id)
+        );
+        let has_direct = conn.query(&direct)?.next().is_some();
+        if !has_direct {
+            if let Some(aliased) = legacy_alias_for_read(conn, namespace, id)? {
+                stored.push(aliased);
+            }
+        }
+        stored.push(id.clone());
+    }
+    stored.sort();
+    stored.dedup();
+    let list = stored
+        .iter()
+        .map(|id| format!("'{}'", escape_ladybug_string(id)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!(" AND NOT m.id IN [{}]", list))
 }

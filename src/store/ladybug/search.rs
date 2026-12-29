@@ -213,7 +213,11 @@ pub(super) fn rows_by_id<'a>(
 /// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
 /// `legacy_alias_in_conn` is the writer's form and refuses protected rows,
 /// which a read must still find.
-fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result<Option<String>> {
+pub(super) fn legacy_alias_for_read(
+    conn: &Connection,
+    namespace: &str,
+    id: &str,
+) -> Result<Option<String>> {
     if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
         if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
             return Ok(None);

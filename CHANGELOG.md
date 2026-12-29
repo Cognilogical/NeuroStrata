@@ -4,6 +4,15 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- **`neurostrata_task_create` holds back a likely duplicate.** When up to 3 unfinished tasks the caller may read (open, in progress or blocked) score a cosine of 0.75 or more against the new title, nothing is created: the reply is `created: false` with `similar_tasks` and `similar_tasks_note`, and has no `id`, `task` or context. Calling again with `create_anyway` (one short sentence saying how the work differs) creates the task and saves the sentence in its history. Created replies add `created: true`, and `similar_tasks_error` when the check could not run; the task is still created then. The new task's parent chain never holds it back, and bootstrap, setup, beads import and completion follow-ups never run the check. [capability:task-create-hold-back]
+  - Clients: read `created` before using `id` or `task`. An older daemon never holds back and sends no `created`; treat its reply as created only when it has `id` and `task`. An older daemon's secret scan reads unknown fields, so a `create_anyway` holding a detected secret can make it refuse the create.
+  - Existing projects: setup does not overwrite an existing AGENTS.md, so refresh its workflow text or add the `created` check by hand.
+  - Store trait: `RawDistanceQuery` gains `exclude_ids` (no `Default`; existing callers pass an empty list). A store without the `Task` scope now refuses it with the typed error `TaskLookupUnsupported`, whose text is unchanged. `nearest_page_by_raw_distance`, `task_row_still_eligible` and `RawDistancePage` are removed; nothing called them.
+
 ## [1.20.0] - 2026-12-27
 
 ## Upgrade Notes

@@ -589,20 +589,33 @@ pub struct RawDistanceCandidate {
     /// metadata-only write) comes back with 0, so a caller that divides by it
     /// must skip such rows. Filled for `Task` scope only; `None` for
     /// `Domain` and `Procedure`.
-    // Read only by tests until a caller uses the Task scope.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub stored_norm: Option<f32>,
 }
 
-/// The error text of a store without the `Task` scope lookup (the trait
-/// defaults). A caller tells it from other lookup failures by this text.
+/// The display text of [`TaskLookupUnsupported`], the error of a store
+/// without the `Task` scope lookup (the trait defaults). A caller tells that
+/// refusal from other lookup failures by downcasting to the type, not by
+/// comparing this text.
 pub const TASK_LOOKUP_UNSUPPORTED: &str = "task similarity lookup is not supported by this store";
+
+/// A store that has not implemented the `Task` scope lookup. Downcast an
+/// `anyhow::Error` to this type to tell the refusal from a failed lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskLookupUnsupported;
+
+impl std::fmt::Display for TaskLookupUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(TASK_LOOKUP_UNSUPPORTED)
+    }
+}
+
+impl std::error::Error for TaskLookupUnsupported {}
 
 /// The trait defaults' answer to the `Task` scope: a store that has not
 /// implemented the task lookup says so instead of returning no rows.
 pub(crate) fn refuse_task_scope(scope: &DedupCandidateScope) -> Result<()> {
     if matches!(scope, DedupCandidateScope::Task) {
-        return Err(anyhow::anyhow!(TASK_LOOKUP_UNSUPPORTED));
+        return Err(anyhow::Error::new(TaskLookupUnsupported));
     }
     Ok(())
 }
@@ -631,8 +644,6 @@ pub enum DedupCandidateScope {
     /// and the rows every raw-distance scope drops (retired, archived,
     /// mesh-conflicting, registry, inactive generation), and keeps reading
     /// until the page is full or the rows run out.
-    // Built only by tests until a caller uses the Task scope.
-    #[cfg_attr(not(test), allow(dead_code))]
     Task,
 }
 
@@ -641,6 +652,10 @@ pub enum DedupCandidateScope {
 pub struct RawDistanceQuery {
     pub limit: usize,
     pub scope: DedupCandidateScope,
+    /// Ids left out in the query, before the limit. A store resolves each
+    /// through its legacy alias too, since a qualified id can name a row
+    /// stored bare. Empty leaves nothing out.
+    pub exclude_ids: Vec<String>,
 }
 
 /// The core interface for vector storage and retrieval.
@@ -774,7 +789,7 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// Unboosted raw-distance dedup candidate query. Returns up to `query.limit`
     /// active domain-memory candidates ordered by the unboosted distance metric.
     /// Default: empty (stores that cannot filter stay honest); the `Task`
-    /// scope errors with `TASK_LOOKUP_UNSUPPORTED`.
+    /// scope errors with [`TaskLookupUnsupported`].
     async fn nearest_by_raw_distance(
         &self,
         _namespace: &str,
@@ -787,7 +802,7 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// Exact UTF-8 content lookup over eligible active rows, independent of
     /// vector rank. Default: empty; the `Task` scope errors with
-    /// `TASK_LOOKUP_UNSUPPORTED`.
+    /// [`TaskLookupUnsupported`].
     async fn find_active_exact_content(
         &self,
         _namespace: &str,

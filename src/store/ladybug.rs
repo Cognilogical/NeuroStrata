@@ -669,6 +669,7 @@ use self::search::finalize_prefilter;
 use self::search::is_archived;
 use self::search::is_mesh_conflicting;
 use self::search::is_registry_row;
+use self::search::legacy_alias_for_read;
 #[cfg(test)]
 use self::search::prefilter_query;
 #[cfg(test)]

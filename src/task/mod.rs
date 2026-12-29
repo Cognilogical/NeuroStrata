@@ -22,6 +22,7 @@ pub mod resolve;
 pub mod routing;
 mod ruling_text;
 pub mod session_events;
+pub(crate) mod similar_tasks;
 
 use ruling_text::ruling_nudge;
 #[cfg(test)]
@@ -720,6 +721,9 @@ pub(crate) fn is_automatic_note(entry: &Value, note: &str) -> bool {
         entry.get("from").and_then(Value::as_str) == Some(from)
             && entry.get("to").and_then(Value::as_str) == Some(to)
     };
+    if entry.get("kind").and_then(Value::as_str) == Some(DUPLICATE_OVERRIDE_KIND) {
+        return true;
+    }
     let starts = |prefixes: &[&str]| prefixes.iter().any(|p| note.starts_with(p));
     if moved("open", "in_progress") {
         return note == CLAIM_NOTE
@@ -1652,6 +1656,9 @@ struct TaskWrite<'a> {
     task_meta: Map<String, Value>,
     top_level: Map<String, Value>,
     surface: &'a str,
+    /// The title's vector when the caller already embedded it; `None` embeds
+    /// here.
+    vector: Option<Vec<f32>>,
 }
 
 async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload, usize), String> {
@@ -1665,6 +1672,7 @@ async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload
         task_meta,
         top_level,
         surface,
+        vector,
     } = write;
     if let Some(rejection) =
         scan_task_row_payload(user_id, agent_name, &task_meta, &top_level, surface)
@@ -1678,10 +1686,13 @@ async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload
         .map_err(|_| "Failed to initialize table.".to_string())?;
     let (payload, redactions) =
         build_task_payload(content, user_id, agent_name, task_meta, top_level);
-    let vector = emb
-        .embed(&payload.content)
-        .await
-        .map_err(|e| format!("Failed to embed the task title: {}", e))?;
+    let vector = match vector {
+        Some(vector) => vector,
+        None => emb
+            .embed(&payload.content)
+            .await
+            .map_err(|e| format!("Failed to embed the task title: {}", e))?,
+    };
     store
         .upsert(namespace, id, vector, payload.clone())
         .await
@@ -1701,6 +1712,7 @@ async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload),
         task_meta,
         top_level,
         surface,
+        vector,
     } = write;
     // Judge the assembled payload before the schema init below: a refused
     // creation must not leave a freshly initialized namespace behind.
@@ -1733,6 +1745,7 @@ async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload),
             task_meta,
             top_level,
             surface,
+            vector,
         },
         &id,
     )
@@ -2311,15 +2324,180 @@ pub(crate) fn is_admin_or_owner(principal: &str) -> bool {
 
 /// The ids a task row names as its container (`contained_by`, one id or a list).
 fn task_parents(payload: &MemoryPayload) -> Vec<&str> {
-    match payload.metadata.get("contained_by") {
-        Some(Value::String(s)) => vec![s.as_str()],
-        Some(Value::Array(ids)) => ids.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
+    task_parents_iter(payload).collect()
+}
+
+/// The declared parent ids, trimmed, blanks and non-strings skipped, read
+/// without collecting the stored list.
+fn task_parents_iter(payload: &MemoryPayload) -> impl Iterator<Item = &str> {
+    let (single, list) = match payload.metadata.get("contained_by") {
+        Some(Value::String(s)) => (Some(s.as_str()), None),
+        Some(Value::Array(ids)) => (None, Some(ids.iter())),
+        _ => (None, None),
+    };
+    single
+        .into_iter()
+        .chain(list.into_iter().flatten().filter_map(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+/// A retired row's live successor as parent resolution and the tree walk read
+/// it: `superseded_by`, trimmed; a blank or non-string value names none.
+fn normalized_successor(metadata: &Value) -> Option<&str> {
+    metadata
+        .get("superseded_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|next| !next.is_empty())
+}
+
+/// How a walk of the task tree ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkEnd {
+    /// Every reachable ancestor was visited.
+    Done,
+    /// The visitor asked to stop.
+    Stopped,
+    /// More distinct ids were found than the budget allows.
+    OverBudget,
+    /// The chain is deeper than `MAX_PARENT_CHAIN`.
+    DepthLimit,
+}
+
+/// What a walk of the task tree saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WalkReport {
+    end: WalkEnd,
+    /// Some id on the way named no row.
+    saw_missing: bool,
+}
+
+/// Walk up the task tree from `start`, breadth first: each row's declared
+/// parents, or a retired row's live successor. `visit` sees every id met (the
+/// effective id of each row read and each parent or successor named), once
+/// per spelling. With a `budget`, the walk stops before it takes in more
+/// distinct ids than that. Bounded by `MAX_PARENT_CHAIN` and cycle-safe; a
+/// store error is returned as text.
+async fn walk_ancestors(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    start: &str,
+    budget: Option<usize>,
+    mut visit: impl FnMut(&str) -> std::ops::ControlFlow<()>,
+) -> Result<WalkReport, String> {
+    use std::ops::ControlFlow;
+    let now = chrono::Utc::now().timestamp();
+    let mut saw_missing = false;
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(start.to_string());
+    if visit(start).is_break() {
+        return Ok(WalkReport {
+            end: WalkEnd::Stopped,
+            saw_missing,
+        });
     }
-    .into_iter()
-    .map(str::trim)
-    .filter(|id| !id.is_empty())
-    .collect()
+    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+    queue.push_back((start.to_string(), 0));
+    while let Some((current, depth)) = queue.pop_front() {
+        if depth >= MAX_PARENT_CHAIN {
+            return Ok(WalkReport {
+                end: WalkEnd::DepthLimit,
+                saw_missing,
+            });
+        }
+        let row =
+            match crate::server::lookup_effective_row(store.as_ref(), namespace, &current).await {
+                Ok(Some((effective, _, row))) => {
+                    if effective != current && seen.insert(effective.clone()) {
+                        if budget.is_some_and(|limit| seen.len() > limit) {
+                            return Ok(WalkReport {
+                                end: WalkEnd::OverBudget,
+                                saw_missing,
+                            });
+                        }
+                        if let ControlFlow::Break(()) = visit(&effective) {
+                            return Ok(WalkReport {
+                                end: WalkEnd::Stopped,
+                                saw_missing,
+                            });
+                        }
+                    }
+                    row
+                }
+                Ok(None) => {
+                    saw_missing = true;
+                    continue;
+                }
+                Err(e) => return Err(format!("ERROR: could not read the task tree: {}", e)),
+            };
+        let retired = gate::is_retired(&row.metadata, now);
+        let successor = if retired {
+            normalized_successor(&row.metadata)
+        } else {
+            None
+        };
+        let parents: Box<dyn Iterator<Item = &str>> = if retired {
+            Box::new(successor.into_iter())
+        } else {
+            Box::new(task_parents_iter(&row))
+        };
+        for next in parents {
+            if seen.contains(next) {
+                continue;
+            }
+            if budget.is_some_and(|limit| seen.len() >= limit) {
+                return Ok(WalkReport {
+                    end: WalkEnd::OverBudget,
+                    saw_missing,
+                });
+            }
+            seen.insert(next.to_string());
+            if let ControlFlow::Break(()) = visit(next) {
+                return Ok(WalkReport {
+                    end: WalkEnd::Stopped,
+                    saw_missing,
+                });
+            }
+            queue.push_back((next.to_string(), depth + 1));
+        }
+    }
+    Ok(WalkReport {
+        end: WalkEnd::Done,
+        saw_missing,
+    })
+}
+
+/// The most distinct ids the duplicate check takes in while it walks up from
+/// the new task's parent.
+const SIMILAR_CHECK_ANCESTOR_BUDGET: usize = 64;
+
+/// The new task's effective parent and every ancestor above it, for the
+/// duplicate check to leave out. Any doubt ends the check instead of leaving a
+/// partial list: a store error, a missing row, the depth bound or more than
+/// `SIMILAR_CHECK_ANCESTOR_BUDGET` distinct ids.
+pub(crate) async fn ancestor_ids_for_check(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    effective_parent: &str,
+) -> Result<Vec<String>, ()> {
+    let mut ids: Vec<String> = Vec::new();
+    let report = walk_ancestors(
+        store,
+        namespace,
+        effective_parent,
+        Some(SIMILAR_CHECK_ANCESTOR_BUDGET),
+        |id| {
+            ids.push(id.to_string());
+            std::ops::ControlFlow::Continue(())
+        },
+    )
+    .await
+    .map_err(|_| ())?;
+    if report.saw_missing || report.end != WalkEnd::Done {
+        return Err(());
+    }
+    Ok(ids)
 }
 
 /// The chain bound for parent resolution and tree walks: a namespace is
@@ -2352,18 +2530,12 @@ async fn resolve_parent_task(
                 if !gate::is_retired(&row.metadata, now) {
                     return Ok(effective);
                 }
-                let next = row
-                    .metadata
-                    .get("superseded_by")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|next| !next.is_empty())
-                    .ok_or_else(|| {
-                        format!(
-                            "ERROR: parent_id '{}' is retired and has no live successor.",
-                            parent
-                        )
-                    })?;
+                let next = normalized_successor(&row.metadata).ok_or_else(|| {
+                    format!(
+                        "ERROR: parent_id '{}' is retired and has no live successor.",
+                        parent
+                    )
+                })?;
                 if !seen.insert(next.to_string()) {
                     return Err(format!(
                         "ERROR: parent_id '{}' has a cycle in its supersession chain.",
@@ -2404,51 +2576,24 @@ async fn task_is_within(
     start: &str,
     target: &str,
 ) -> Result<bool, String> {
-    let now = chrono::Utc::now().timestamp();
-    if start == target {
+    let mut found = false;
+    let report = walk_ancestors(store, namespace, start, None, |id| {
+        if id == target {
+            found = true;
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })
+    .await?;
+    if found {
         return Ok(true);
     }
-    let mut seen: HashSet<String> = HashSet::new();
-    seen.insert(start.to_string());
-    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
-    queue.push_back((start.to_string(), 0));
-    while let Some((current, depth)) = queue.pop_front() {
-        if depth >= MAX_PARENT_CHAIN {
-            return Err(format!(
-                "ERROR: task ancestry walk exceeded MAX_PARENT_CHAIN ({}) while checking for a cycle.",
-                MAX_PARENT_CHAIN
-            ));
-        }
-        let nexts: Vec<String> =
-            match crate::server::lookup_effective_row(store.as_ref(), namespace, &current).await {
-                Ok(Some((effective, _, row))) => {
-                    if effective == target {
-                        return Ok(true);
-                    }
-                    if gate::is_retired(&row.metadata, now) {
-                        row.metadata
-                            .get("superseded_by")
-                            .and_then(Value::as_str)
-                            .map(|s| vec![s.to_string()])
-                            .unwrap_or_default()
-                    } else {
-                        task_parents(&row)
-                            .into_iter()
-                            .map(|s| s.to_string())
-                            .collect()
-                    }
-                }
-                Ok(None) => Vec::new(),
-                Err(e) => return Err(format!("ERROR: could not read the task tree: {}", e)),
-            };
-        for next in nexts {
-            if next == target {
-                return Ok(true);
-            }
-            if seen.insert(next.clone()) {
-                queue.push_back((next, depth + 1));
-            }
-        }
+    if report.end == WalkEnd::DepthLimit {
+        return Err(format!(
+            "ERROR: task ancestry walk exceeded MAX_PARENT_CHAIN ({}) while checking for a cycle.",
+            MAX_PARENT_CHAIN
+        ));
     }
     Ok(false)
 }
@@ -2624,6 +2769,11 @@ fn assemble_related_rulings(
             .and_then(|t| t.get("history"))
             .and_then(Value::as_array);
         for entry in history.into_iter().flatten() {
+            // A create_anyway reason says how one task differs; it is not a
+            // ruling, whatever its words.
+            if entry.get("kind").and_then(Value::as_str) == Some(DUPLICATE_OVERRIDE_KIND) {
+                continue;
+            }
             let Some(note) = entry.get("note").and_then(Value::as_str) else {
                 continue;
             };
@@ -8869,6 +9019,59 @@ pub async fn handle_task_create(
     task_create_with_delivery(args, emb, store, &Default::default()).await
 }
 
+/// The note a held `task_create` reply carries.
+const SIMILAR_TASKS_NOTE: &str = "Not created: these unfinished tasks look like the same work. Read them all with neurostrata_task_get first. If one is the same work and task_list with ready: true lists it with no other session holding it, claim it. If one is the same work but another session holds it, leave it. If none is still unfinished work you can act on (done, gone, or never claimable), or the work is different, call neurostrata_task_create again with create_anyway set to one short sentence saying why; describe only the new work and do not quote the matched tasks. If you are not sure, ask your user.";
+
+/// The history kind of a `create_anyway` reason: automatic, never a handoff
+/// and never a ruling.
+pub(crate) const DUPLICATE_OVERRIDE_KIND: &str = "duplicate_override";
+
+/// The longest `create_anyway` reason, in bytes after redaction.
+const CREATE_ANYWAY_MAX_BYTES: usize = 300;
+
+/// `args` without one top-level key; nested values are untouched.
+fn without_top_level_key(args: &Value, key: &str) -> Value {
+    let mut copy = args.clone();
+    if let Some(object) = copy.as_object_mut() {
+        object.remove(key);
+    }
+    copy
+}
+
+/// The `create_anyway` reason: a string, redacted like the title, trimmed,
+/// 1 to 300 bytes. Absent or null is no override.
+fn parse_create_anyway(
+    args: &Value,
+    redactions: &mut Vec<&'static str>,
+) -> Result<Option<String>, String> {
+    match args.get("create_anyway") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let redacted = redact_into(raw, redactions);
+            let reason = redacted.trim();
+            if reason.is_empty() || reason.len() > CREATE_ANYWAY_MAX_BYTES {
+                return Err(format!(
+                    "ERROR: 'create_anyway' must be one short sentence of 1 to {CREATE_ANYWAY_MAX_BYTES} bytes saying how the new work differs."
+                ));
+            }
+            Ok(Some(reason.to_string()))
+        }
+        Some(_) => Err("ERROR: 'create_anyway' must be a string.".to_string()),
+    }
+}
+
+/// A created reply: `created: true`, and the check's fixed error message when
+/// the duplicate check could not run.
+fn with_created(mut reply: Value, similar_tasks_error: Option<&str>) -> Value {
+    if let Some(object) = reply.as_object_mut() {
+        object.insert("created".to_string(), json!(true));
+        if let Some(message) = similar_tasks_error {
+            object.insert("similar_tasks_error".to_string(), json!(message));
+        }
+    }
+    reply
+}
+
 pub async fn task_create_with_delivery(
     args: Value,
     emb: Arc<dyn Embedder>,
@@ -8893,7 +9096,11 @@ pub async fn task_create_with_delivery(
     // Judge the raw caller payload first. Redaction and namespace resolution
     // below are write-path defenses; they must not erase the secret the
     // scanner is meant to refuse before any row or namespace state changes.
-    if let Some(rejection) = scan_raw_task_args(&args, "task_create") {
+    // The override reason is free text, redacted below like the title; only
+    // the top-level argument leaves the structured scan, so the shared
+    // free-text key list stays as it is for every other surface.
+    let scanned_args = without_top_level_key(&args, "create_anyway");
+    if let Some(rejection) = scan_raw_task_args(&scanned_args, "task_create") {
         return rejection;
     }
     // Format validation must precede any store access: resolve_namespace lists
@@ -8920,6 +9127,10 @@ pub async fn task_create_with_delivery(
         None => {
             return "ERROR: 'title' is required.".to_string();
         }
+    };
+    let create_anyway = match parse_create_anyway(&args, &mut redactions) {
+        Ok(reason) => reason,
+        Err(e) => return e,
     };
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
     // Before the first store read that feeds the reply, so a clear or compact
@@ -9002,6 +9213,39 @@ pub async fn task_create_with_delivery(
         }
     }
 
+    // The title is embedded once: the duplicate check, the write and the
+    // reply's graph context all use this vector.
+    let vector = match emb.embed(&title).await {
+        Ok(vector) => vector,
+        Err(e) => return format!("Failed to embed the task title: {}", e),
+    };
+    let similar_tasks_error = if create_anyway.is_some() {
+        None
+    } else {
+        match similar_tasks::check_similar_tasks(
+            &store,
+            emb.as_ref(),
+            &namespace,
+            &vector,
+            parent_id.as_deref(),
+            &principal,
+        )
+        .await
+        {
+            similar_tasks::CheckOutcome::Clear => None,
+            similar_tasks::CheckOutcome::Failed(message) => Some(message),
+            similar_tasks::CheckOutcome::Held(similar) => {
+                return encode_task_reply(json!({
+                    "created": false,
+                    "namespace": namespace,
+                    "similar_tasks": similar,
+                    "similar_tasks_note": SIMILAR_TASKS_NOTE,
+                    "redactions": redactions_json(&redactions),
+                }));
+            }
+        }
+    };
+
     let mut task_meta = Map::new();
     task_meta.insert("priority".to_string(), json!(priority));
     task_meta.insert("task_type".to_string(), json!(task_type));
@@ -9013,6 +9257,25 @@ pub async fn task_create_with_delivery(
     }
     if let Some(d) = &description {
         task_meta.insert("description".to_string(), json!(d));
+    }
+    if let Some(reason) = &create_anyway {
+        let now = machine::timestamp();
+        let by = caller_session_id(arg_str(&args, "session_id"))
+            .map(|session| claim::opaque_session_token(&session))
+            .or_else(|| agent_name.clone())
+            .unwrap_or_else(|| user_id.clone());
+        task_meta.insert("created_at".to_string(), json!(now));
+        task_meta.insert(
+            "history".to_string(),
+            json!([{
+                "at": now,
+                "by": by,
+                "from": Value::Null,
+                "to": "open",
+                "kind": DUPLICATE_OVERRIDE_KIND,
+                "note": format!("create_anyway: {reason}"),
+            }]),
+        );
     }
     let mut top_level = Map::new();
     if let Some(parent) = &parent_id {
@@ -9031,19 +9294,22 @@ pub async fn task_create_with_delivery(
         task_meta,
         top_level,
         surface: "task_create",
+        vector: Some(vector.clone()),
     })
     .await
     {
         Ok((id, mut payload)) => {
             if !include_context {
-                return encode_task_reply(json!({
-                    "id": id,
-                    "namespace": namespace,
-                    "task": task_summary(&id, &payload, false),
-                    "redactions": redactions_json(&redactions),
-                }));
+                return encode_task_reply(with_created(
+                    json!({
+                        "id": id,
+                        "namespace": namespace,
+                        "task": task_summary(&id, &payload, false),
+                        "redactions": redactions_json(&redactions),
+                    }),
+                    similar_tasks_error,
+                ));
             }
-            let vector = emb.embed(&payload.content).await.unwrap_or_default();
             let (mut hits_json, subagent_prompt) =
                 build_task_graph_context_with_delivery_for_principal(
                     &store,
@@ -9237,14 +9503,17 @@ pub async fn task_create_with_delivery(
                     }
                 }
             }
-            encode_task_reply(json!({
-                "id": id,
-                "namespace": namespace,
-                "task": task_summary(&id, &payload, false),
-                "auto_retrieved_context": hits_for_reply,
-                "subagent_prompt_injection": subagent_prompt,
-                "redactions": redactions_json(&redactions),
-            }))
+            encode_task_reply(with_created(
+                json!({
+                    "id": id,
+                    "namespace": namespace,
+                    "task": task_summary(&id, &payload, false),
+                    "auto_retrieved_context": hits_for_reply,
+                    "subagent_prompt_injection": subagent_prompt,
+                    "redactions": redactions_json(&redactions),
+                }),
+                similar_tasks_error,
+            ))
         }
         Err(e) => e,
     }
@@ -13378,6 +13647,7 @@ pub async fn handle_task_complete(
                             crate::traits::RawDistanceQuery {
                                 limit,
                                 scope: scope.clone(),
+                                exclude_ids: Vec::new(),
                             },
                         )
                         .await
@@ -14723,7 +14993,9 @@ No code or file edits until a task exists AND is claimed by this session:
    (`query` finds a task by text; rows leave out the description, which
    `neurostrata_task_get` returns), or
 2. `neurostrata_task_create` (namespace, title) then `neurostrata_task_claim`
-   (id, namespace, assignee, session_id).
+   (id, namespace, assignee, session_id). Read `created` first: with
+   `created: false` nothing was made (no id, no context) because unfinished
+   tasks look like the same work; follow `similar_tasks_note` before claiming.
 Never use TodoWrite, TaskCreate, `bd`, or markdown TODO lists: tasks live in
 NeuroStrata, not in the repo.
 
@@ -14890,6 +15162,7 @@ pub async fn handle_bootstrap(
         task_meta,
         top_level: Map::new(),
         surface: "task_bootstrap",
+        vector: None,
     })
     .await
     {
@@ -14944,6 +15217,7 @@ pub async fn handle_bootstrap(
             task_meta: gp_meta,
             top_level: Map::new(),
             surface: "task_bootstrap",
+            vector: None,
         })
         .await
         {
@@ -16780,6 +17054,7 @@ async fn new_setup_task(
         task_meta,
         top_level: Map::new(),
         surface: "task_setup",
+        vector: None,
     })
     .await
 }
@@ -17438,6 +17713,7 @@ pub async fn import_beads(
                 task_meta,
                 top_level: Map::new(),
                 surface: "task_import",
+                vector: None,
             },
             id,
         )
@@ -17454,6 +17730,7 @@ pub async fn import_beads(
 
 #[cfg(test)]
 mod tests {
+    mod hold_back_tests;
     mod restricted_non_rule_tests;
     mod ruling_nudge_tests;
     mod ruling_reader_check_tests;
@@ -21831,6 +22108,121 @@ mod tests {
         );
         let (_, row) = store.get("MyProj", &mover).await.unwrap().unwrap();
         assert_eq!(row.metadata["contained_by"], json!([hub]));
+    }
+
+    async fn set_meta(store: &Arc<dyn VectorStore>, id: &str, key: &str, value: Value) {
+        let (vector, mut payload) = store.get("MyProj", id).await.unwrap().unwrap();
+        payload.metadata[key] = value;
+        store.upsert("MyProj", id, vector, payload).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ancestors_for_check_collect_the_chain() {
+        let store = store_with_namespace("MyProj").await;
+        let root = create_task(&store, "MyProj", "root", 2).await;
+        let mid = create_child(&store, "mid", &root).await;
+        let ids = ancestor_ids_for_check(&store, "MyProj", &mid)
+            .await
+            .unwrap();
+        assert_eq!(ids, vec![mid.clone(), root.clone()]);
+    }
+
+    #[tokio::test]
+    async fn ancestors_follow_a_padded_successor() {
+        let store = store_with_namespace("MyProj").await;
+        let live = create_task(&store, "MyProj", "live grandparent", 2).await;
+        let old = create_task(&store, "MyProj", "retired grandparent", 2).await;
+        set_meta(&store, &old, "valid_to", json!(1)).await;
+        set_meta(&store, &old, "superseded_by", json!(format!(" {live} "))).await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        set_meta(&store, &parent, "contained_by", json!([old.clone()])).await;
+        let ids = ancestor_ids_for_check(&store, "MyProj", &parent)
+            .await
+            .unwrap();
+        assert!(
+            ids.contains(&live),
+            "the padded successor resolves: {ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blank_successor_names_none_for_both_walks() {
+        let store = store_with_namespace("MyProj").await;
+        let old = create_task(&store, "MyProj", "retired", 2).await;
+        set_meta(&store, &old, "valid_to", json!(1)).await;
+        set_meta(&store, &old, "superseded_by", json!("   ")).await;
+        let err = resolve_parent_task(&store, "MyProj", &old)
+            .await
+            .unwrap_err();
+        assert!(err.contains("no live successor"), "{err}");
+        let ids = ancestor_ids_for_check(&store, "MyProj", &old)
+            .await
+            .unwrap();
+        assert_eq!(ids, vec![old.clone()]);
+    }
+
+    #[tokio::test]
+    async fn ancestors_for_check_refuse_a_missing_row() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        set_meta(&store, &parent, "contained_by", json!(["myproj-gone"])).await;
+        assert!(ancestor_ids_for_check(&store, "MyProj", &parent)
+            .await
+            .is_err());
+        // The cycle check still treats a missing row as the end of the tree.
+        assert!(!task_is_within(&store, "MyProj", &parent, "myproj-else")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn ancestors_for_check_stop_past_the_depth_bound() {
+        let store = store_with_namespace("MyProj").await;
+        let mut below = create_task(&store, "MyProj", "c-0", 2).await;
+        for i in 1..=(MAX_PARENT_CHAIN + 1) {
+            below = create_child(&store, &format!("c-{i}"), &below).await;
+        }
+        assert!(ancestor_ids_for_check(&store, "MyProj", &below)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn ancestors_for_check_stop_past_the_id_budget() {
+        let store = store_with_namespace("MyProj").await;
+        let mut parents: Vec<String> = Vec::new();
+        for i in 0..SIMILAR_CHECK_ANCESTOR_BUDGET {
+            parents.push(create_task(&store, "MyProj", &format!("p-{i}"), 2).await);
+        }
+        let hub = create_task(&store, "MyProj", "hub", 2).await;
+        // The hub plus 63 parents is 64 distinct ids: inside the budget.
+        set_meta(&store, &hub, "contained_by", json!(parents[..63].to_vec())).await;
+        assert_eq!(
+            ancestor_ids_for_check(&store, "MyProj", &hub)
+                .await
+                .unwrap()
+                .len(),
+            64
+        );
+        // One more distinct id is over it.
+        set_meta(&store, &hub, "contained_by", json!(parents.clone())).await;
+        assert!(ancestor_ids_for_check(&store, "MyProj", &hub)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn repeated_and_malformed_parent_entries_are_read_once() {
+        let store = store_with_namespace("MyProj").await;
+        let root = create_task(&store, "MyProj", "root", 2).await;
+        let hub = create_task(&store, "MyProj", "hub", 2).await;
+        let mut entries: Vec<Value> = vec![json!(root.clone()); 1000];
+        entries.extend([json!(7), json!(null), json!(""), json!({"id": "x"})]);
+        set_meta(&store, &hub, "contained_by", Value::Array(entries)).await;
+        let ids = ancestor_ids_for_check(&store, "MyProj", &hub)
+            .await
+            .unwrap();
+        assert_eq!(ids, vec![hub.clone(), root.clone()]);
     }
 
     #[tokio::test]
@@ -40390,6 +40782,7 @@ mod tests {
             task_meta,
             top_level: Map::new(),
             surface: "test_follow_up",
+            vector: None,
         })
         .await
         .expect("a legacy parked child");
@@ -40436,6 +40829,7 @@ mod tests {
             task_meta,
             top_level: Map::new(),
             surface: "test_follow_up",
+            vector: None,
         })
         .await
         .expect("a still owned child");
@@ -40464,6 +40858,7 @@ mod tests {
             task_meta,
             top_level,
             surface: "test_follow_up",
+            vector: None,
         })
         .await
         .expect("a follow-up row can be staged");
@@ -40532,6 +40927,7 @@ mod tests {
             task_meta,
             top_level: Map::new(),
             surface: "test_follow_up",
+            vector: None,
         })
         .await
         .expect("staged child");
@@ -47517,6 +47913,7 @@ mod tests {
             task_meta: meta,
             top_level: Map::new(),
             surface: "task_follow_up",
+            vector: None,
         })
         .await
         .expect("staged child");
@@ -47557,6 +47954,7 @@ mod tests {
             task_meta: meta,
             top_level: Map::new(),
             surface: "task_follow_up",
+            vector: None,
         })
         .await
         .expect("legacy child");

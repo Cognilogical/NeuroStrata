@@ -8,6 +8,7 @@ fn task_scope_query(limit: usize) -> crate::traits::RawDistanceQuery {
     crate::traits::RawDistanceQuery {
         limit,
         scope: crate::traits::DedupCandidateScope::Task,
+        exclude_ids: Vec::new(),
     }
 }
 
@@ -261,6 +262,7 @@ async fn domain_and_procedure_scopes_unchanged() {
             crate::traits::RawDistanceQuery {
                 limit: 20,
                 scope: crate::traits::DedupCandidateScope::Domain,
+                exclude_ids: Vec::new(),
             },
         )
         .await
@@ -280,6 +282,7 @@ async fn domain_and_procedure_scopes_unchanged() {
                 scope: crate::traits::DedupCandidateScope::Procedure {
                     trigger: "before-edit".into(),
                 },
+                exclude_ids: Vec::new(),
             },
         )
         .await
@@ -299,6 +302,91 @@ async fn trait_default_task_scope_is_unsupported() {
         .await
         .expect_err("a store without the lookup refuses the task scope");
     assert_eq!(err.to_string(), crate::traits::TASK_LOOKUP_UNSUPPORTED);
+    assert!(err
+        .downcast_ref::<crate::traits::TaskLookupUnsupported>()
+        .is_some());
+}
+
+#[test]
+fn unsupported_scope_is_typed() {
+    let refused = crate::traits::refuse_task_scope(&crate::traits::DedupCandidateScope::Task)
+        .expect_err("the task scope is refused");
+    assert!(refused
+        .downcast_ref::<crate::traits::TaskLookupUnsupported>()
+        .is_some());
+    assert_eq!(refused.to_string(), crate::traits::TASK_LOOKUP_UNSUPPORTED);
+    let wrapped = refused.context("while checking for duplicates");
+    assert!(
+        wrapped
+            .downcast_ref::<crate::traits::TaskLookupUnsupported>()
+            .is_some(),
+        "a wrapped refusal still downcasts"
+    );
+    let lookalike = anyhow::anyhow!(crate::traits::TASK_LOOKUP_UNSUPPORTED);
+    assert!(
+        lookalike
+            .downcast_ref::<crate::traits::TaskLookupUnsupported>()
+            .is_none(),
+        "an ordinary error with the same text is not the refusal"
+    );
+}
+
+fn task_scope_query_excluding(limit: usize, exclude: &[&str]) -> crate::traits::RawDistanceQuery {
+    crate::traits::RawDistanceQuery {
+        limit,
+        scope: crate::traits::DedupCandidateScope::Task,
+        exclude_ids: exclude.iter().map(|id| id.to_string()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn exclude_ids_cut_rows_before_limit() {
+    let store = retired_test_store().await;
+    put_task_row(&store, "t-1", vec![1.0, 0.0, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-2", vec![1.0, 0.1, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-3", vec![1.0, 0.2, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-4", vec![1.0, 0.3, 0.0, 0.0], json!({})).await;
+
+    let page = store
+        .nearest_by_raw_distance(
+            "probe",
+            vec![1.0, 0.0, 0.0, 0.0],
+            task_scope_query_excluding(2, &["t-1", "t-2"]),
+        )
+        .await
+        .expect("task lookup answers");
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-3", "t-4"], "excluded rows never take a slot");
+}
+
+#[tokio::test]
+async fn exclude_ids_encode_odd_ids() {
+    let store = retired_test_store().await;
+    let long = format!("probe::{}", "p".repeat(200));
+    for id in ["probe::a [b] c", long.as_str(), "legacy-bare.1", "t-kept"] {
+        put_task_row(&store, id, vec![1.0, 0.0, 0.0, 0.0], json!({})).await;
+    }
+    let page = store
+        .nearest_by_raw_distance(
+            "probe",
+            vec![1.0, 0.0, 0.0, 0.0],
+            task_scope_query_excluding(10, &["probe::a [b] c", long.as_str(), "legacy-bare.1"]),
+        )
+        .await
+        .expect("odd ids do not break the query");
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-kept"]);
+}
+
+#[tokio::test]
+async fn empty_exclude_ids_change_nothing() {
+    let store = retired_test_store().await;
+    put_task_row(&store, "t-1", vec![1.0, 0.0, 0.0, 0.0], json!({})).await;
+    let page = store
+        .nearest_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(10))
+        .await
+        .expect("task lookup answers");
+    assert_eq!(page.len(), 1);
 }
 
 /// A store that implements only the required methods, so every optional
@@ -409,6 +497,7 @@ async fn trait_defaults_refuse_only_the_task_scope() {
     let domain = RawDistanceQuery {
         limit: 5,
         scope: DedupCandidateScope::Domain,
+        exclude_ids: Vec::new(),
     };
     assert!(store
         .nearest_by_raw_distance("probe", v, domain)
@@ -766,4 +855,51 @@ async fn task_scope_reads_on_when_the_first_slice_has_a_filtered_row() {
         .expect("task lookup answers");
     let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["t-b", "t-c"]);
+}
+
+// ---- The readable-rows helper the duplicate check uses ----
+
+async fn put_tasks_for_readability(store: &LadybugStore, unreadable: usize) {
+    // `unreadable` restricted rows nearest the query, then public rows,
+    // ten rows in all.
+    for i in 0..10 {
+        let metadata = if i < unreadable {
+            json!({"visible_to": ["alice"]})
+        } else {
+            json!({})
+        };
+        let id = format!("t-{i:02}");
+        put_task_row(
+            store,
+            &id,
+            vec![1.0, 0.01 * (i as f32 + 1.0), 0.0, 0.0],
+            metadata,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn nearest_readable_drops_unreadable_rows() {
+    for (unreadable, readable) in [(7usize, 3usize), (8, 2), (10, 0)] {
+        let store = retired_test_store().await;
+        put_tasks_for_readability(&store, unreadable).await;
+        let rows = crate::task::similar_tasks::nearest_readable(
+            &store,
+            "probe",
+            &[1.0, 0.0, 0.0, 0.0],
+            task_scope_query(10),
+            "bob",
+        )
+        .await
+        .expect("the helper answers");
+        assert_eq!(
+            rows.len(),
+            readable,
+            "{unreadable} nearer unreadable rows of 10"
+        );
+        assert!(rows
+            .windows(2)
+            .all(|w| w[0].raw_distance <= w[1].raw_distance));
+    }
 }

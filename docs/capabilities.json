@@ -43,7 +43,10 @@
         "patch": "tests/capability-mutations/fixture-memory-roundtrip.patch",
         "expected_failure": "CAPABILITY_FIXTURE_SENTINEL"
       },
-      "docs": ["CONTRIBUTING.md", "docs/capabilities/README.md"]
+      "docs": [
+        "CONTRIBUTING.md",
+        "docs/capabilities/README.md"
+      ]
     },
     {
       "id": "ontology-catalog-roundtrip",
@@ -87,7 +90,10 @@
         "patch": "tests/capability-mutations/ontology-catalog-roundtrip.patch",
         "expected_failure": "ONTOLOGY_CATALOG_FIXTURE_MISSING"
       },
-      "docs": ["CONTRIBUTING.md", "docs/capabilities/README.md"]
+      "docs": [
+        "CONTRIBUTING.md",
+        "docs/capabilities/README.md"
+      ]
     },
     {
       "id": "action-task-holder-guard",
@@ -172,7 +178,9 @@
         "patch": "tests/capability-mutations/session-end-report-queue.patch",
         "expected_failure": "reports the active token cannot flush stay queued"
       },
-      "docs": ["docs/extend/harness-plugins.md"]
+      "docs": [
+        "docs/extend/harness-plugins.md"
+      ]
     },
     {
       "id": "harness-plugin-session-stamp",
@@ -218,7 +226,9 @@
         "patch": "tests/capability-mutations/harness-plugin-session-stamp.patch",
         "expected_failure": "HARNESS_SESSION_STAMP_WITNESS"
       },
-      "docs": ["docs/extend/harness-plugins.md"]
+      "docs": [
+        "docs/extend/harness-plugins.md"
+      ]
     },
     {
       "id": "single-active-handoff",
@@ -262,6 +272,49 @@
       "docs": [
         "docs/features-api/mcp-and-http-api.md",
         "docs/extend/harness-plugins.md"
+      ]
+    },
+    {
+      "id": "task-create-hold-back",
+      "claim": "task_create creates nothing when an unfinished task the caller may read looks like the same work, names it in a created: false reply, and creates the task with its reason in history when called again with create_anyway.",
+      "entrypoints": [
+        {
+          "kind": "mcp_tool",
+          "file": "src/server.rs",
+          "symbol": "neurostrata_task_create"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/task/similar_tasks.rs",
+          "symbol": "check_similar_tasks"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "task_create_with_delivery"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/similar_tasks.rs",
+          "symbol": "nearest_readable"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "task::tests::hold_back_tests::near_copy_is_held_and_nothing_written"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/task-create-hold-back.patch",
+        "expected_failure": "TASK_CREATE_HOLD_BACK_WITNESS"
+      },
+      "docs": [
+        "docs/features-api/mcp-and-http-api.md"
       ]
     }
   ]

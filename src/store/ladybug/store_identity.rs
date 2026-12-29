@@ -779,6 +779,7 @@ async fn raw_distance_queries_check_the_persisted_marker() {
     let query = crate::traits::RawDistanceQuery {
         scope: crate::traits::DedupCandidateScope::Domain,
         limit: 5,
+        exclude_ids: Vec::new(),
     };
     let error = store
         .nearest_by_raw_distance("probe", vector(), query)
