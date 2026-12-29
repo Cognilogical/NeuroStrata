@@ -2224,7 +2224,10 @@ mod tests {
         let _ = l.open_touch(&s, &[], &["p1"], true).expect("opened");
         assert!(l.is_delivered(&s, "m#a"), "the late settlement counted");
         let _ = l.open_touch(&s, &["p1"], &[], true).expect("opened");
-        assert!(!l.is_delivered(&s, "m#a"), "a give-back still takes it back");
+        assert!(
+            !l.is_delivered(&s, "m#a"),
+            "a give-back still takes it back"
+        );
     }
 
     /// A session's first call may be a give-back alone (its reply never
