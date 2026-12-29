@@ -43,11 +43,12 @@ pub(super) async fn drop_unreadable_evidence(
     visibility: RuleHitVisibility<'_>,
     hits: &mut [SearchResult],
 ) {
+    // The hit's own id is read too: a path may name another row with that
+    // id (a custom store can hold one in `global` as well).
     let named = |hit: &SearchResult| -> Vec<String> {
         let edges = hit.evidence.iter().flatten().flat_map(|ev| &ev.path);
         edges
             .flat_map(|edge| [edge.source.clone(), edge.target.clone()])
-            .filter(|id| *id != hit.id)
             .collect()
     };
     let ids: Vec<String> = hits
@@ -83,12 +84,15 @@ pub(super) async fn drop_unreadable_evidence(
         };
         evidence.retain(|ev| {
             ev.path.iter().all(|edge| {
-                [&edge.source, &edge.target].into_iter().all(|id| {
-                    *id == own
-                        || admitted
-                            .as_ref()
-                            .is_some_and(|m| m.get(id).copied().unwrap_or(false))
-                })
+                [&edge.source, &edge.target]
+                    .into_iter()
+                    .all(|id| match &admitted {
+                        // The hit itself passed the caller's check, so its own id
+                        // stays unless a row with it was read and refused.
+                        Some(m) if *id == own => m.get(id).copied().unwrap_or(true),
+                        Some(m) => m.get(id).copied().unwrap_or(false),
+                        None => *id == own,
+                    })
             })
         });
     }
@@ -247,6 +251,16 @@ mod tests {
             drop_unreadable_evidence(&store, "VisNs", visibility, &mut hits).await;
             let text = serde_json::to_string(&hits[0].evidence).expect("serialize");
             assert_eq!(text.contains("twin"), keeps, "{label}: {text}");
+            // The hit's own id gets the same check: a path from the twin to
+            // itself is kept only for a reader of both rows.
+            let mut own = vec![hit_via("twin", "twin")];
+            drop_unreadable_evidence(&store, "VisNs", visibility, &mut own).await;
+            let paths = own[0].evidence.as_ref().expect("evidence");
+            let through_twin = paths
+                .iter()
+                .any(|ev| ev.path.iter().any(|e| e.source == "twin"));
+            assert_eq!(through_twin, keeps, "{label}, own id: {paths:?}");
+            assert!(paths.iter().any(|ev| ev.explanation == "direct"), "{label}");
         }
     }
 }
