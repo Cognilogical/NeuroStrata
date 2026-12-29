@@ -25923,6 +25923,8 @@ mod tests {
             "a link that was not saved is not a reuse success: {reply}"
         );
         assert!(reply.contains("task-that-does-not-exist"), "got {reply}");
+        // The ruling nudge stops on this wording, so it is pinned here.
+        assert!(reply.contains("Found an exact copy"), "got {reply}");
         let (_, stored) = store
             .get("probe", &row)
             .await
@@ -27283,7 +27285,9 @@ mod tests {
         // replies, so this hint to retire what waited on the task applies.
         assert!(completed["retire_hint"].is_string(), "{completed}");
         assert!(
-            nudge.contains("even where the add_memory or supersede_memory reply says to"),
+            nudge.contains(
+                "even where the add_memory or supersede_memory reply or tool description says to"
+            ),
             "{nudge}"
         );
     }
@@ -27324,7 +27328,7 @@ mod tests {
             .unwrap_or_else(|| panic!("a ruling note gets the nudge: {updated}"));
         for step in [
             "save it with neurostrata_add_memory",
-            "while you correct the rules the ruling changes, do not archive or supersede it, even where the add_memory or supersede_memory reply says to",
+            "while you correct the rules the ruling changes, do not archive or supersede it, even where the add_memory or supersede_memory reply or tool description says to",
             "supersede every rule or fact the ruling changes",
         ] {
             assert!(nudge.contains(step), "the nudge says {step:?}: {nudge}");

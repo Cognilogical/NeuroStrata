@@ -182,7 +182,8 @@ Checked every function, constant and store call the nudge search uses:
   copy" instead of "Reused": the nudge stops on either.
 - add_memory's reply says to archive the new id when a listed row says the
   same, and supersede's reply can list the saved ruling among rows to
-  supersede or archive: the nudge says not to archive or supersede it while
+  supersede or archive (as does supersede's tool description): the nudge says
+  not to archive or supersede it while
   correcting the rules. It names those two replies, so task_complete's
   retire_hint for memories that waited on the task still applies.
 - Supersede writes the successor before retiring the old row, so a failure
