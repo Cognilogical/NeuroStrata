@@ -167,6 +167,7 @@ const RULING_OWNER_MARKERS: &[&str] = &[
     "owner wants",
 ];
 
+#[cfg(test)]
 /// Whether `marker` occurs in `text` as a standalone phrase: the character
 /// before it is not a word character (so "homeowner:" does not name an owner)
 /// and neither is the character after it (so "owner:less" does not either,
@@ -187,6 +188,7 @@ fn contains_marker_phrase(text: &str, marker: &str) -> bool {
     false
 }
 
+#[cfg(test)]
 /// Whether the text attributes its ruling to an owner. Only phrases naming an
 /// owner are recognized: a ruling attributed to a person by name ("Alice
 /// ruled...") is a known false negative, not an owner citation (P3-15).
@@ -288,7 +290,8 @@ pub fn names_an_owner_for_ruling(text: &str) -> bool {
 }
 
 /// Every place `marker` occurs in `text` as a standalone phrase, as
-/// [`contains_marker_phrase`] judges one, as (start, end) byte offsets.
+/// the owner-phrase rules judge one (a non-word character on each side), as
+/// (start, end) byte offsets.
 fn marker_phrase_spans<'a>(
     text: &'a str,
     marker: &'a str,
