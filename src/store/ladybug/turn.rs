@@ -673,7 +673,7 @@ use super::explain_engine_error;
 use super::is_write_collision;
 use super::measure_store_bytes_at;
 use super::migration_write_budget;
-use super::stop_checkpoints_after_pool_failure;
+use super::stop_checkpoints_after_failure;
 #[cfg(test)]
 use super::store_fault_key;
 use super::store_full_error;
@@ -1044,11 +1044,11 @@ impl LadybugStore {
             if let Some(message) = outcome.as_ref().err().and_then(store_busy_message) {
                 tracing::debug!("write turn ended busy: {message}");
             }
-            eprintln!(
+            crate::util::stderr_line(format_args!(
                 "DIAGNOSTIC: gave up waiting on {} -- engine: {}",
                 what,
                 engine_stats()
-            );
+            ));
         }
 
         // Dirty marking moved into the blocking task: a caller that gave up
@@ -1104,7 +1104,7 @@ impl LadybugStore {
                 let _dirty = dirty.map(|dirty| MarkDirtyOnDrop { dirty });
                 let result = f(&conn);
                 if let Err(e) = &result {
-                    stop_checkpoints_after_pool_failure(&conn, &latch, e, false);
+                    stop_checkpoints_after_failure(&conn, &latch, e, false);
                 }
                 result
             })()
@@ -1224,7 +1224,7 @@ impl LadybugStore {
                 let conn = Connection::new(&db)?;
                 let result = f(&conn);
                 if let Err(e) = &result {
-                    stop_checkpoints_after_pool_failure(&conn, &latch, e, false);
+                    stop_checkpoints_after_failure(&conn, &latch, e, false);
                 }
                 result
             })()

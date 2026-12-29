@@ -11,4 +11,5 @@ mod meaning_ranks;
 mod prefilter;
 mod ranking;
 mod support;
+mod task_scope;
 mod visibility;
