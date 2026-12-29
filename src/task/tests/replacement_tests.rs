@@ -146,7 +146,8 @@ async fn completing_a_superseded_rule_is_not_sent_to_its_replacement() {
     )
     .await
     .expect_err("a rule is not completed");
-    assert!(err.starts_with("ERROR:"), "{err}");
+    // Main's refusal for a row that carries no task object.
+    assert!(err.contains("has no readable task row"), "{err}");
     assert!(
         !err.contains("myproj-r2") && !err.contains("replaced"),
         "{err}"
@@ -156,11 +157,21 @@ async fn completing_a_superseded_rule_is_not_sent_to_its_replacement() {
 /// A task replaced after the completion's early read is refused by the
 /// check under the claim lock: the refusal names the replacement, the old
 /// row is unchanged and nothing is extracted.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::await_holding_lock)] // holds the serial guard across awaits on purpose
-async fn a_task_replaced_after_the_early_read_is_not_completed() {
+#[test]
+fn a_task_replaced_after_the_early_read_is_not_completed() {
+    // The serial guard is taken outside the runtime, so no lock is held
+    // across an await.
     let _serial = complete_precheck_hook_lock();
     let _clear = CompletePrecheckTestHookGuard;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(replaced_after_the_early_read());
+}
+
+async fn replaced_after_the_early_read() {
     let store = store_with_namespace("MyProj").await;
     let id = create_task(&store, "MyProj", "the work", 2).await;
     claim(&store, &id).await;
@@ -168,7 +179,12 @@ async fn a_task_replaced_after_the_early_read_is_not_completed() {
     let (hit_tx, hit_rx) = std::sync::mpsc::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = std::sync::Mutex::new(release_rx);
-    set_complete_precheck_test_hook(Some(Box::new(move |_ns, _id| {
+    let target = id.clone();
+    set_complete_precheck_test_hook(Some(Box::new(move |ns, task_id| {
+        // Another test's completion passes through untouched.
+        if ns != "MyProj" || task_id != target {
+            return;
+        }
         let _ = hit_tx.send(());
         let rx = release_rx.lock().expect("release rx lock");
         let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
