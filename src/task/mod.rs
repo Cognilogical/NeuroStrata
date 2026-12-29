@@ -7366,7 +7366,8 @@ async fn build_task_graph_context_with_rules(
                     error = %e,
                     namespace,
                     fetch,
-                    "task context search round failed; keeping earlier eligible hits"
+                    kept = eligible_hits.len(),
+                    "task context search round failed"
                 );
                 if eligible_hits.is_empty() {
                     golden_lines.push(TASK_BLOCK_SEARCH_FAILED_LINE.to_string());
@@ -47927,6 +47928,8 @@ mod tests {
         /// Fail every memory search asking for at least this many rows, as a
         /// busy store refuses one (`Some(0)` fails them all).
         fail_search_from: Option<usize>,
+        /// How many searches `fail_search_from` refused.
+        search_failures: std::sync::atomic::AtomicUsize,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
@@ -47955,6 +47958,7 @@ mod tests {
                 fail_get_id: None,
                 fail_namespaces: false,
                 fail_search_from: None,
+                search_failures: std::sync::atomic::AtomicUsize::new(0),
                 clear_on_namespaces: None,
             }
         }
@@ -47996,6 +48000,8 @@ mod tests {
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
             if self.fail_search_from.is_some_and(|from| limit >= from) {
+                self.search_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("injected search failure");
             }
             self.inner

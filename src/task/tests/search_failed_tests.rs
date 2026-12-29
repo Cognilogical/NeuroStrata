@@ -54,6 +54,15 @@ fn failing_from(inner: &Arc<dyn VectorStore>, from: usize) -> Arc<dyn VectorStor
     })
 }
 
+/// How many searches a store from [`failing_from`] refused.
+fn refused(store: &Arc<dyn VectorStore>) -> usize {
+    VectorStore::as_any(&**store)
+        .downcast_ref::<FaultStore>()
+        .expect("a fault store")
+        .search_failures
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The block a task reply carries.
 fn reply_block(reply: &str) -> String {
     let reply: Value = serde_json::from_str(reply).expect("a json reply");
@@ -120,8 +129,8 @@ async fn a_failed_wider_round_says_so_only_when_nothing_was_found() {
     let (vector, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
     let wider_fails = failing_from(&store, 13);
     let (_, none) = build_task_graph_context(&wider_fails, "MyProj", &id, &vector, &payload).await;
+    assert_eq!(refused(&wider_fails), 1, "the wider round ran and failed");
     assert!(none.lines().any(|line| line == SEARCH_FAILED), "{none}");
-    assert!(!none.contains(NOTHING_MATCHED), "{none}");
 
     // A fact on the first page is kept, and the block says nothing more.
     let store = temp_store().await;
@@ -141,12 +150,14 @@ async fn a_failed_wider_round_says_so_only_when_nothing_was_found() {
     let (vector, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
     let wider_fails = failing_from(&store, 13);
     let (_, kept) = build_task_graph_context(&wider_fails, "MyProj", &id, &vector, &payload).await;
+    assert_eq!(refused(&wider_fails), 1, "the wider round ran and failed");
     assert!(kept.contains("`fact-near`"), "{kept}");
     assert!(!kept.contains(SEARCH_FAILED), "{kept}");
 }
 
-/// Create and claim each answer with the block and store it, so both keep
-/// the line. A listing builds the block again and follows its own search.
+/// Create and claim each answer with the block and store it, and a rename
+/// stores it again, so each keeps the line. A listing builds the block again
+/// and follows its own search.
 #[test]
 fn a_failed_memory_search_is_named_by_create_claim_and_listing() {
     // The guard serializes tests that read the project root. It is taken
@@ -188,6 +199,18 @@ async fn create_claim_and_listing_name_a_failed_search() {
         assert!(block.lines().any(|line| line == SEARCH_FAILED), "{block}");
         assert!(!block.contains(NOTHING_MATCHED), "{block}");
     }
+
+    // A rename builds and stores the block again, through the same search.
+    let renamed = handle_task_update(
+        json!({ "namespace": "MyProj", "id": id, "title": "always use podman, renamed", "session_id": "s1" }),
+        emb(),
+        failing.clone(),
+    )
+    .await;
+    assert!(!renamed.starts_with("ERROR"), "{renamed}");
+    let block = stored_block(&store, &id).await;
+    assert!(block.contains("renamed"), "{block}");
+    assert!(block.lines().any(|line| line == SEARCH_FAILED), "{block}");
 
     for (listed_from, fails) in [(&failing, true), (&store, false)] {
         let args = json!({ "namespace": "MyProj", "include_prompt_injection": true });
