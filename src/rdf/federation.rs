@@ -52,6 +52,9 @@ pub enum FederationError {
     Timeout(String),
     Parse(String),
     Evaluation(String),
+    /// The namespace's rows could not be read, so there is no dataset to
+    /// answer from; never reported as an empty result.
+    Storage(String),
 }
 
 impl fmt::Display for FederationError {
@@ -64,6 +67,7 @@ impl fmt::Display for FederationError {
             Self::Timeout(s) => write!(f, "Timeout: {}", s),
             Self::Parse(s) => write!(f, "Parse error: {}", s),
             Self::Evaluation(s) => write!(f, "Evaluation error: {}", s),
+            Self::Storage(s) => write!(f, "Store read failed: {}", s),
         }
     }
 }
@@ -195,12 +199,12 @@ pub fn contains_custom_neurostrata_function(query_str: &str) -> bool {
 /// Projects a federated dataset for `namespace`, excluding private,
 /// access-restricted, structural, task, retired, archived, mesh-conflicting
 /// and registry rows, and filtering out raw `ns:metadata` and `ns:visibleTo`
-/// quads.
+/// quads. A failed read of the namespace is an error, not an empty dataset.
 pub async fn project_federated_sparql_dataset_async(
     namespace: &str,
     store: &crate::store::ladybug::LadybugStore,
     max_quads: usize,
-) -> (oxrdf::Dataset, bool) {
+) -> Result<(oxrdf::Dataset, bool), FederationError> {
     use crate::rdf::projection::memory_to_quads;
     use crate::rdf::types::Tier;
 
@@ -212,7 +216,9 @@ pub async fn project_federated_sparql_dataset_async(
                 "federation dataset load failed for namespace '{}': {e}",
                 namespace
             );
-            return (dataset, false);
+            return Err(FederationError::Storage(format!(
+                "could not read namespace '{namespace}'"
+            )));
         }
     };
 
@@ -300,13 +306,13 @@ pub async fn project_federated_sparql_dataset_async(
                 continue;
             }
             if dataset.len() >= max_quads {
-                return (dataset, true);
+                return Ok((dataset, true));
             }
             dataset.insert(&q);
         }
     }
 
-    (dataset, false)
+    Ok((dataset, false))
 }
 
 // ------------------------------------------------------------------
@@ -410,7 +416,7 @@ pub async fn handle_remote_sparql_request(
 
     // Project federated dataset
     let (dataset, mut truncated) =
-        project_federated_sparql_dataset_async(namespace, store, config.max_dataset_quads).await;
+        project_federated_sparql_dataset_async(namespace, store, config.max_dataset_quads).await?;
 
     // Evaluate (no custom functions registered)
     let evaluator = spareval::QueryEvaluator::new();
@@ -765,8 +771,9 @@ mod tests {
                 .await
                 .expect("seed row");
         }
-        let (dataset, truncated) =
-            project_federated_sparql_dataset_async("fed", &store, 10_000).await;
+        let (dataset, truncated) = project_federated_sparql_dataset_async("fed", &store, 10_000)
+            .await
+            .expect("dataset");
         assert!(!truncated);
         let subjects: Vec<String> = dataset.iter().map(|q| q.subject.to_string()).collect();
         let served = |id: &str| {
@@ -791,6 +798,33 @@ mod tests {
         ] {
             assert!(!served(id), "{id} must stay out: {subjects:?}");
         }
+    }
+
+    /// A store whose read fails (here: no schema was ever created) gives an
+    /// error, never an empty, complete result.
+    #[tokio::test]
+    async fn a_failed_store_read_is_an_error_not_an_empty_result() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("store");
+        let projected = project_federated_sparql_dataset_async("fed", &store, 10_000).await;
+        assert!(
+            matches!(projected, Err(FederationError::Storage(_))),
+            "{:?}",
+            projected.map(|(d, t)| (d.len(), t))
+        );
+        let config = FederationConfig {
+            served_namespaces: vec!["fed".into()],
+            ..FederationConfig::default()
+        };
+        let reply =
+            handle_remote_sparql_request("ASK { ?s ?p ?o }", "fed", None, None, &config, &store)
+                .await;
+        assert!(
+            matches!(reply, Err(FederationError::Storage(_))),
+            "{:?}",
+            reply.map(|r| r.body)
+        );
     }
 
     #[test]
