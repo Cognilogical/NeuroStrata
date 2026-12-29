@@ -244,11 +244,10 @@ pub async fn project_federated_sparql_dataset_async(
             continue;
         }
 
-        // ReBAC restricted: visible_to is a non-empty array without "*"
-        if let Some(arr) = meta.get("visible_to").and_then(|v| v.as_array()) {
-            if !arr.is_empty() && !arr.iter().any(|v| v.as_str() == Some("*")) {
-                continue;
-            }
+        // ReBAC restricted, by the shared check: a visible_to that is not a
+        // list, or whose entries all fail to parse, counts as restricted.
+        if crate::rebac::is_restricted(meta) {
+            continue;
         }
 
         // Structural memory types
@@ -694,6 +693,63 @@ mod tests {
         assert_eq!(c.max_dataset_quads, 250_000);
         assert!(c.served_hosts.is_empty());
         assert!(c.served_namespaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restricted_or_malformed_access_list_keeps_a_row_out_of_the_federated_dataset() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+            .expect("store");
+        crate::traits::VectorStore::init(&store, "fed")
+            .await
+            .expect("schema");
+        let rows = [
+            ("open-row", serde_json::json!({"eligibility": "shareable"})),
+            (
+                "star-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": ["*"]}),
+            ),
+            (
+                "listed-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": ["alice"]}),
+            ),
+            (
+                "string-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": "alice"}),
+            ),
+            (
+                "object-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": {"principal": "alice"}}),
+            ),
+            (
+                "bad-entries-row",
+                serde_json::json!({"eligibility": "shareable", "visible_to": [7, null]}),
+            ),
+        ];
+        for (id, metadata) in rows {
+            let payload = crate::traits::MemoryPayload {
+                content: format!("federation row {id}"),
+                user_id: "alice".to_string(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            };
+            crate::traits::VectorStore::upsert(&store, "fed", id, vec![0.1; 4], payload)
+                .await
+                .expect("seed row");
+        }
+        let (dataset, truncated) =
+            project_federated_sparql_dataset_async("fed", &store, 10_000).await;
+        assert!(!truncated);
+        let subjects: Vec<String> = dataset.iter().map(|q| q.subject.to_string()).collect();
+        let served = |id: &str| subjects.iter().any(|s| s.contains(id));
+        assert!(served("open-row"), "{subjects:?}");
+        assert!(served("star-row"), "{subjects:?}");
+        for id in ["listed-row", "string-row", "object-row", "bad-entries-row"] {
+            assert!(!served(id), "{id} must stay out: {subjects:?}");
+        }
     }
 
     #[test]
