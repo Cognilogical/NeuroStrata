@@ -1143,6 +1143,7 @@ test('session start, compact and end through the runner each post one neurostrat
 
 const codexHooks = hookRunnerRulesTests({
   label: 'codex',
+  longRule: 'named',
   runner: () => CODEX_RUNNER,
   event: (hook_event_name) => ({
     hook_event_name,

@@ -8323,8 +8323,6 @@ export async function runWorkingSetToolCycle(input: {
 interface WorkingSetInjectionCycle {
   changed: boolean
   frame?: string
-  fingerprint?: string
-  goldenFingerprint?: string
 }
 /**
  * What a hook appends for the working-set frame: the frame without the Golden
@@ -9388,28 +9386,28 @@ function goldenRulesBlock(lines: string): string {
   return `${WORKING_SET_TIER0_OPEN}\n${lines}${WORKING_SET_TIER0_CLOSE}\n`
 }
 
-/** Bytes of text one reply to `event` may carry to the model; 0 when the host
- *  shows the model none. Claude Code takes 10,000 characters and Codex about
- *  2,500 tokens, counted here as 3 bytes each. Copilot CLI and the OpenCode
- *  CLI name no limit: they get the largest block the runners send already. */
+/** The hosts known to cut a longer hook text, in bytes: Claude Code takes
+ *  10,000 characters, Codex about 2,500 tokens (3 bytes each here). For a host
+ *  not listed no hard limit is known. */
+const HOOK_HARD_LIMITS = new Map([
+  ['claude', 10_000],
+  ['codex', 7500]
+])
+
+/** Bytes of text one reply to `event` normally carries to the model; 0 when
+ *  the host shows the model none. Without a known hard limit it is the largest
+ *  block the runners send already, and one longer rule may go over it. */
 export function hookRoom(harness: string, event: string): number {
-  const name = event.toLowerCase()
   // Copilot's own preToolUse reply carries a decision only.
   if (
-    !HOOKS_WITH_TEXT.has(name) ||
+    !HOOKS_WITH_TEXT.test(event) ||
     (harness === 'github-cli' && event === 'preToolUse')
   )
     return 0
-  if (harness === 'claude') return 10_000
-  return harness === 'codex' ? 7500 : PREFETCH_MAX_CHARS
+  return HOOK_HARD_LIMITS.get(harness) ?? PREFETCH_MAX_CHARS
 }
-const HOOKS_WITH_TEXT = new Set([
-  'sessionstart',
-  'userpromptsubmit',
-  'pretooluse',
-  'posttooluse',
-  'subagentstart'
-])
+const HOOKS_WITH_TEXT =
+  /^(sessionstart|userpromptsubmit|pretooluse|posttooluse|subagentstart)$/i
 
 /** How long a give-back after the reply may take: the pending record it
  *  removes expires by itself. */
@@ -9421,7 +9419,8 @@ const HOOK_GIVE_BACK_WAIT_MS = 500
  * a third of it when escaping made the block too long; without a limit when
  * no owed rule fits the free room; the first of several rules alone. The last
  * two may take `hardRoom`, for which the caller drops other text. A rule over
- * that stays owed and is named on every hook. What is shown is settled once
+ * that goes whole with `noHardLimit`; otherwise it stays owed and is named on
+ * every hook. What is shown is settled once
  * the reply is written; everything else, and all of it with `undelivered`, is
  * given back then.
  */
@@ -9431,11 +9430,12 @@ export async function rulesForHook(opts: {
   agentId?: string
   room: number
   hardRoom?: number
+  noHardLimit?: boolean
   contextEmptied?: boolean
   deadlineMs?: number
   undelivered?: boolean
 }): Promise<string> {
-  const { namespace, sessionId, agentId, deadlineMs, room } = opts
+  const { namespace, sessionId, agentId, deadlineMs, room, noHardLimit } = opts
   if (!(room >= 1)) return ''
   const hardRoom = Math.max(room, opts.hardRoom ?? 0)
   const free = Math.min(room, GOLDEN_RULES_MAX_BYTES)
@@ -9469,11 +9469,10 @@ export async function rulesForHook(opts: {
     contextEmptied = false
     return reply
   }
-  const settle = (reply: GoldenRulesReply) =>
-    confirmAfterWrite({}, async () => {
-      if (reply.status === 'ok' && reply.request)
-        await settleRequests(namespace, session, [reply.request])
-    })
+  const renderLast = (reply: GoldenRulesReply) => {
+    const one = reply.status === 'ok' && reply.rules.length === 1
+    return renderGoldenRules(reply, one && noHardLimit ? Infinity : hardRoom)
+  }
   const choose = async (): Promise<string> => {
     let reply = await ask(free)
     let text = renderGoldenRules(reply, room)
@@ -9489,16 +9488,12 @@ export async function rulesForHook(opts: {
     ) {
       giveBack(reply)
       reply = await ask()
-      text = renderGoldenRules(reply, hardRoom)
+      text = renderLast(reply)
       if (text === null && reply.status === 'ok' && reply.rules.length > 1) {
         const { id, text: rule } = reply.rules[0]
-        const alone = Buffer.byteLength(id) + Buffer.byteLength(rule) + 8
-        // A longer one can't be asked for alone, and is named below.
-        if (alone <= GOLDEN_RULES_MAX_BYTES) {
-          giveBack(reply)
-          reply = await ask(alone)
-          text = renderGoldenRules(reply, hardRoom)
-        }
+        giveBack(reply)
+        reply = await ask(Buffer.byteLength(id) + Buffer.byteLength(rule) + 8)
+        text = renderLast(reply)
       }
       if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
         giveBack(reply)
@@ -9511,8 +9506,12 @@ export async function rulesForHook(opts: {
     }
     if (reply.status === 'failed')
       return renderGoldenRules(reply, hardRoom) ?? ''
+    const { request } = reply
     if (opts.undelivered) giveBack(reply)
-    else await settle(reply)
+    else if (request)
+      await confirmAfterWrite({}, () =>
+        settleRequests(namespace, session, [request])
+      )
     return text ?? ''
   }
   const text = await choose()
@@ -9579,6 +9578,7 @@ export async function addHookRules<T extends object>(
     agentId: caller?.agentId,
     room: Math.max(1, room),
     hardRoom,
+    noHardLimit: !HOOK_HARD_LIMITS.has(harness),
     contextEmptied: start && asString(event.source) !== 'resume',
     deadlineMs: budget - (start ? performance.now() - startedAt : 0),
     undelivered: target.permissionDecision === 'deny'

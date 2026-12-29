@@ -1528,6 +1528,20 @@ describe('Golden Rules asked from the daemon', () => {
         assertAllAnswered(daemon)
       }))
 
+    it('with no known limit one long rule goes whole, several still share the normal room', () =>
+      withHook(
+        [rule('r1', 3000), rule('r2', 3000)],
+        async ({ core, daemon, written }) => {
+          const opts = { ...HOOK, room: 2000, noHardLimit: true }
+          const first = await core.rulesForHook(opts)
+          assert.ok(first.includes('r1 | xxx') && !first.includes('r2 | xxx'))
+          await written()
+          assert.match(await core.rulesForHook(opts), /r2 \| xxx/)
+          await written()
+          assertAllAnswered(daemon)
+        }
+      ))
+
     it('a deadline in the middle gives back what was not shown', async () => {
       const daemon = trackedRules([rule('r1', 2500, '[')])
       let asks = 0

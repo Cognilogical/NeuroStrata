@@ -1281,8 +1281,6 @@ export declare function runWorkingSetToolCycle(input: {
 interface WorkingSetInjectionCycle {
     changed: boolean;
     frame?: string;
-    fingerprint?: string;
-    goldenFingerprint?: string;
 }
 /**
  * What a hook appends for the working-set frame: the frame without the Golden
@@ -1430,10 +1428,9 @@ export declare function fetchGoldenRules(opts: {
  *  null, check `reply.status` to tell a failed read from rules that do not
  *  fit. `stale` puts the may-be-out-of-date line above the rules. */
 export declare function renderGoldenRules(reply: GoldenRulesReply, room: number, stale?: boolean): string | null;
-/** Bytes of text one reply to `event` may carry to the model; 0 when the host
- *  shows the model none. Claude Code takes 10,000 characters and Codex about
- *  2,500 tokens, counted here as 3 bytes each. Copilot CLI and the OpenCode
- *  CLI name no limit: they get the largest block the runners send already. */
+/** Bytes of text one reply to `event` normally carries to the model; 0 when
+ *  the host shows the model none. Without a known hard limit it is the largest
+ *  block the runners send already, and one longer rule may go over it. */
 export declare function hookRoom(harness: string, event: string): number;
 /**
  * The Golden Rules block a hook adds to its reply; empty when this context
@@ -1441,7 +1438,8 @@ export declare function hookRoom(harness: string, event: string): number;
  * a third of it when escaping made the block too long; without a limit when
  * no owed rule fits the free room; the first of several rules alone. The last
  * two may take `hardRoom`, for which the caller drops other text. A rule over
- * that stays owed and is named on every hook. What is shown is settled once
+ * that goes whole with `noHardLimit`; otherwise it stays owed and is named on
+ * every hook. What is shown is settled once
  * the reply is written; everything else, and all of it with `undelivered`, is
  * given back then.
  */
@@ -1451,6 +1449,7 @@ export declare function rulesForHook(opts: {
     agentId?: string;
     room: number;
     hardRoom?: number;
+    noHardLimit?: boolean;
     contextEmptied?: boolean;
     deadlineMs?: number;
     undelivered?: boolean;

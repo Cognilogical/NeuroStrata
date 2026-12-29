@@ -424,7 +424,8 @@ export function trackedRules(rules) {
  * extra)` is the hook input as the host spells it, for `SessionStart`,
  * `PostToolUse`, `PreToolUse` and, with `prompt`, `UserPromptSubmit`; `env`
  * adds to the runner's environment. `text(reply)` is what the model sees.
- * `reports`: the runner reports session starts.
+ * `reports`: the runner reports session starts. `longRule`: whether a
+ * 9,000-byte rule arrives `whole` or, over the host's known limit, is `named`.
  */
 export function hookRunnerRulesTests({
   label,
@@ -434,7 +435,8 @@ export function hookRunnerRulesTests({
   text = (reply) => reply.hookSpecificOutput?.additionalContext ?? '',
   prompt = true,
   preTool = true,
-  reports = true
+  reports = true,
+  longRule = 'whole'
 }) {
   const RULE = { id: 'rule-1', text: 'claim a task first' }
   const FILE_RULE = 'a rule only the session file has'
@@ -564,6 +566,35 @@ export function hookRunnerRulesTests({
       assert.ok(!resumed.includes(RULE.text))
       assert.equal(state.calls.at(-1).forget_request, undefined)
       assert.equal(state.settled.length, 3)
+    }))
+
+  test(`${label}: a 9,000-byte rule is ${longRule === 'whole' ? 'sent whole, once' : 'named and stays owed'}`, () =>
+    withHooks(async ({ state, hook }) => {
+      state.rules = [
+        { id: 'long-1', text: 'x'.repeat(9000) },
+        { id: 'long-2', text: 'y'.repeat(9000) }
+      ]
+      const shown = [
+        text(await hook('PostToolUse')),
+        text(await hook('PostToolUse')),
+        text(await hook('PostToolUse'))
+      ]
+      if (longRule === 'named') {
+        for (const each of shown) {
+          assert.match(each, /long-1 .*read it with neurostrata_get_memory/)
+          assert.ok(!each.includes('xxx'))
+        }
+        assert.deepEqual(state.settled, [])
+        assert.deepEqual(state.givenBack, state.recorded)
+        return
+      }
+      const all = shown.join('')
+      assert.ok(shown[0].includes(`| ${'x'.repeat(9000)}\n`))
+      assert.ok(shown[1].includes(`| ${'y'.repeat(9000)}\n`))
+      assert.equal(all.split('x'.repeat(9000)).length, 2)
+      assert.equal(all.split('y'.repeat(9000)).length, 2)
+      assert.deepEqual(state.settled, state.recorded)
+      assert.deepEqual(state.givenBack, [])
     }))
 
   test(`${label}: a failed stdout write never settles`, () =>

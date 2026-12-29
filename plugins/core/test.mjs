@@ -18163,6 +18163,23 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
+  it('creates the mark key readable by its owner only', async () => {
+    const { root, scope } = setup('ns-gr-keymode-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const { mode } = statSync(mod.__workingSetTest.injectionKeyPath(root))
+      // Windows reports no POSIX file modes (stat returns 0666).
+      if (process.platform !== 'win32') assert.equal(mode & 0o777, 0o600)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('golden: a rejected mark write warns instead of failing silently (#670 P2-1)', async () => {
     const { root, scope } = setup('ns-gr-loud-')
     try {
