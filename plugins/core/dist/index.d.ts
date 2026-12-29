@@ -1104,10 +1104,10 @@ export declare function hookRoom(harness: string, event: string): number;
  * a third of it when escaping made the block too long; without a limit when
  * no owed rule fits the free room; the first of several rules alone. The last
  * two may take `hardRoom`, for which the caller drops other text. A rule over
- * that goes whole with `noHardLimit`; otherwise it stays owed and is named on
- * every hook. What is shown is settled once
- * the reply is written; everything else, and all of it with `undelivered`, is
- * given back then.
+ * that goes whole with `noHardLimit`; otherwise it stays owed, and every hook
+ * names it and the rules it keeps from being sent. What is shown is settled
+ * once the reply is written; everything else, and all of it with
+ * `undelivered`, is given back then.
  */
 export declare function rulesForHook(opts: {
     namespace: string;

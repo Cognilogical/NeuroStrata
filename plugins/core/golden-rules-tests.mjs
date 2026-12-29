@@ -1528,6 +1528,75 @@ describe('Golden Rules asked from the daemon', () => {
         assertAllAnswered(daemon)
       }))
 
+    for (const [harness, big, mid] of [
+      ['claude', 11000, 8000],
+      ['codex', 9000, 6700]
+    ])
+      it(`every rule behind one over the limit is named on every hook: ${harness}`, () =>
+        withHook(
+          [rule('big', big), rule('mid', mid)],
+          async ({ core, daemon, written }) => {
+            for (let hook = 0; hook < 3; hook++) {
+              const reply = {}
+              const event = { session_id: 's1' }
+              await core.addHookRules(harness, 'PostToolUse', event, reply)
+              assert.match(
+                reply.additionalContext,
+                /big,mid .*read it with neurostrata_get_memory/
+              )
+              await written()
+            }
+            assertAllAnswered(daemon)
+          }
+        ))
+
+    it('a session start without room for rules says when they come, if that fits', () =>
+      withHook([RULE], async ({ core, daemon }) => {
+        const LATER = 'Golden Rules will be sent on the next hook.\n'
+        const run = async (harness, name, size) => {
+          const reply = { additionalContext: 'h'.repeat(size) }
+          await core.addHookRules(harness, name, { session_id: 's1' }, reply)
+          assert.ok(reply.additionalContext.endsWith('h'.repeat(size)))
+          return reply.additionalContext.slice(0, -size)
+        }
+        assert.equal(await run('claude', 'SessionStart', 9950), LATER)
+        assert.equal(await run('claude', 'SessionStart', 9990), '')
+        assert.equal(await run('claude', 'PostToolUse', 9950), '')
+        // No known hard limit: the line always fits.
+        assert.equal(await run('github-cli', 'sessionStart', 7000), LATER)
+        assert.deepEqual(daemon.calls, [])
+      }))
+
+    it('a session start with no time left still sends the wildcard after the reply', () =>
+      withHook([RULE], async ({ core, daemon, written }) => {
+        await core.rulesForHook({
+          ...HOOK,
+          room: 9000,
+          contextEmptied: true,
+          deadlineMs: 0
+        })
+        assert.deepEqual(daemon.givenBack, [])
+        await written()
+        assert.deepEqual(daemon.givenBack, ['*'])
+        assert.deepEqual(daemon.calls, [])
+      }))
+
+    it('a settle that gets no answer ends soon', async () => {
+      const daemon = trackedRules([RULE])
+      await withDaemon(
+        daemon.answer,
+        async ({ core }) => {
+          core.deferHookReplyConfirmation()
+          await core.rulesForHook({ ...HOOK, sessionId: 's-slow', room: 9000 })
+          const started = performance.now()
+          await core.hookReplyWritten()
+          core.deferHookReplyConfirmation(false)
+          assert.ok(performance.now() - started < 1500)
+        },
+        { giveBack: () => null }
+      )
+    })
+
     it('with no known limit one long rule goes whole, several still share the normal room', () =>
       withHook(
         [rule('r1', 3000), rule('r2', 3000)],

@@ -336,6 +336,14 @@ async function main() {
     return
   }
   let out
+  const startedAt = performance.now()
+  // A start's report resets the rules record even when this hook's own call
+  // is lost. The plugin reports ends and compactions, so this runner must not;
+  // the empty environment keeps the start from taking over another session.
+  const lifecycleText =
+    name === 'SessionStart'
+      ? ((await mod.lifecycleHookStep?.(name, event, {}).catch(() => '')) ?? '')
+      : ''
   if (name === 'SessionStart') {
     out = await contextReply(
       workingSetScope(projectDir, event),
@@ -368,7 +376,13 @@ async function main() {
   } else {
     out = noOpReply(name)
   }
-  await mod.addHookRules?.(HARNESS, name, event, out)
+  if (lifecycleText) {
+    const target = out.hookSpecificOutput
+    target.additionalContext = target.additionalContext
+      ? `${target.additionalContext}\n${lifecycleText}`
+      : lifecycleText
+  }
+  await mod.addHookRules?.(HARNESS, name, event, out, startedAt)
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }

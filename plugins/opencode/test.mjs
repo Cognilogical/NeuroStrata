@@ -3455,9 +3455,8 @@ test('a PreToolUse through the runner, in the OpenCode spelling, skips the task 
   assertLeanPreToolUse(assert, run, 'ses-oc-lean')
 })
 
-hookRunnerRulesTests({
+const openCodeHooks = hookRunnerRulesTests({
   label: 'opencode',
-  reports: false,
   runner: () => fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
   event: (hook_event_name) => ({
     hook_event_name,
@@ -3471,6 +3470,24 @@ hookRunnerRulesTests({
           tool_response: 'ok'
         }
       : {})
+  })
+})
+
+test('the OpenCode CLI runner reports starts only, and none replaces a session', async () => {
+  await openCodeHooks(async ({ state, hook }) => {
+    // The plugin itself reports ends and compactions of the same session.
+    const hookEnv = { CLAUDE_PID: '4242', NEUROSTRATA_HARNESS_PID: '4242' }
+    await hook('SessionStart', { session_id: 'ses-old' }, { hookEnv })
+    await hook('SessionEnd', { reason: 'clear' }, { hookEnv })
+    await hook('PreCompact', {}, { hookEnv })
+    await hook('SessionStart', { source: 'clear' }, { hookEnv })
+    assert.deepEqual(
+      state.reports.map((report) => [report.kind, report.replaces]),
+      [
+        ['start', undefined],
+        ['start', undefined]
+      ]
+    )
   })
 })
 

@@ -9070,17 +9070,22 @@ async function giveBackRequests(
 async function settleRequests(
   namespace: string,
   session: TouchSession,
-  requests: string[]
+  requests: string[],
+  timeoutMs?: number
 ): Promise<void> {
   if (!mcpClient || requests.length === 0 || !session.session_id) return
   try {
-    await mcpClient.callTool('neurostrata_context_plan', {
-      namespace,
-      trigger: 'file_touch',
-      files: [],
-      ...session,
-      settled: requests
-    })
+    await mcpClient.callTool(
+      'neurostrata_context_plan',
+      {
+        namespace,
+        trigger: 'file_touch',
+        files: [],
+        ...session,
+        settled: requests
+      },
+      timeoutMs
+    )
   } catch {
     appendBounded(settledPending, giveBackKey(namespace, session), requests)
   }
@@ -9409,9 +9414,9 @@ export function hookRoom(harness: string, event: string): number {
 const HOOKS_WITH_TEXT =
   /^(sessionstart|userpromptsubmit|pretooluse|posttooluse|subagentstart)$/i
 
-/** How long a give-back after the reply may take: the pending record it
- *  removes expires by itself. */
-const HOOK_GIVE_BACK_WAIT_MS = 500
+/** How long a settle or give-back after the reply may take: a lost one only
+ *  costs a second copy. */
+const HOOK_AFTER_REPLY_WAIT_MS = 500
 
 /**
  * The Golden Rules block a hook adds to its reply; empty when this context
@@ -9419,10 +9424,10 @@ const HOOK_GIVE_BACK_WAIT_MS = 500
  * a third of it when escaping made the block too long; without a limit when
  * no owed rule fits the free room; the first of several rules alone. The last
  * two may take `hardRoom`, for which the caller drops other text. A rule over
- * that goes whole with `noHardLimit`; otherwise it stays owed and is named on
- * every hook. What is shown is settled once
- * the reply is written; everything else, and all of it with `undelivered`, is
- * given back then.
+ * that goes whole with `noHardLimit`; otherwise it stays owed, and every hook
+ * names it and the rules it keeps from being sent. What is shown is settled
+ * once the reply is written; everything else, and all of it with
+ * `undelivered`, is given back then.
  */
 export async function rulesForHook(opts: {
   namespace: string
@@ -9455,8 +9460,10 @@ export async function rulesForHook(opts: {
       deadlineMs === undefined
         ? undefined
         : deadlineMs - (performance.now() - started)
-    if (left !== undefined && left <= 0)
+    if (left !== undefined && left <= 0) {
+      if (contextEmptied) queueGiveBacks(key, [FORGET_ALL_MARKER])
       return { status: 'failed', reason: 'no_answer' }
+    }
     const reply = await fetchGoldenRules({
       namespace,
       sessionId,
@@ -9497,9 +9504,13 @@ export async function rulesForHook(opts: {
       }
       if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
         giveBack(reply)
-        const id = wsEscapeManifestId(reply.rules[0].id)
+        const ids = [...reply.rules.map((rule) => rule.id), ...reply.notShown]
+        const line = wsRulesNotShownLine(
+          ids.map((id) => ({ id, summary: '', key: id })),
+          ids.length
+        )
         text = goldenRulesBlock(
-          `Golden Rule ${id} is too long for this hook; read it with neurostrata_get_memory\n`
+          `${line.trimEnd()} | too long for this hook; read it with neurostrata_get_memory\n`
         )
         return Buffer.byteLength(text) > hardRoom ? '' : text
       }
@@ -9510,7 +9521,7 @@ export async function rulesForHook(opts: {
     if (opts.undelivered) giveBack(reply)
     else if (request)
       await confirmAfterWrite({}, () =>
-        settleRequests(namespace, session, [request])
+        settleRequests(namespace, session, [request], HOOK_AFTER_REPLY_WAIT_MS)
       )
     return text ?? ''
   }
@@ -9519,10 +9530,15 @@ export async function rulesForHook(opts: {
     const owed = failedGiveBacks.get(key)
     if (!owed) return
     failedGiveBacks.delete(key)
-    await giveBackRequests(namespace, session, owed, HOOK_GIVE_BACK_WAIT_MS)
+    await giveBackRequests(namespace, session, owed, HOOK_AFTER_REPLY_WAIT_MS)
   })
   return text
 }
+
+const HOOK_RULES_LATER_LINE = 'Golden Rules will be sent on the next hook.\n'
+const HOOK_SMALLEST_BLOCK = Buffer.byteLength(
+  goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`)
+)
 
 /** How long the rules may hold up a hook, and all of a Codex session start. */
 const HOOK_RULES_WAIT_MS = 1500
@@ -9567,9 +9583,15 @@ export async function addHookRules<T extends object>(
     Buffer.byteLength(asString(target.permissionDecisionReason) ?? '')
   const hardRoom =
     room + (memory?.memory ? Buffer.byteLength(memory.memory.text) : 0)
-  if (hardRoom < 1) return reply
-  const caller = sessionId ? callerSession(sessionId, agentId) : undefined
   const start = kind === 'sessionstart'
+  const noHardLimit = !HOOK_HARD_LIMITS.has(harness)
+  // Too little for any rules block, the could-not-be-loaded one included.
+  if (hardRoom < HOOK_SMALLEST_BLOCK) {
+    if (start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
+      target.additionalContext = HOOK_RULES_LATER_LINE + context
+    return reply
+  }
+  const caller = sessionId ? callerSession(sessionId, agentId) : undefined
   const budget =
     start && harness !== 'codex' ? 2 * HOOK_RULES_WAIT_MS : HOOK_RULES_WAIT_MS
   const text = await rulesForHook({
@@ -9578,7 +9600,7 @@ export async function addHookRules<T extends object>(
     agentId: caller?.agentId,
     room: Math.max(1, room),
     hardRoom,
-    noHardLimit: !HOOK_HARD_LIMITS.has(harness),
+    noHardLimit,
     contextEmptied: start && asString(event.source) !== 'resume',
     deadlineMs: budget - (start ? performance.now() - startedAt : 0),
     undelivered: target.permissionDecision === 'deny'
@@ -10367,7 +10389,7 @@ async function confirmAfterWrite<T extends object>(
  *  is accepted for callers that pass the reply; it is not needed. */
 export async function hookReplyWritten(_reply?: unknown): Promise<void> {
   const pending = replyConfirmations.splice(0)
-  for (const { confirm } of pending) await confirm()
+  await Promise.all(pending.map(({ confirm }) => confirm()))
 }
 
 /**

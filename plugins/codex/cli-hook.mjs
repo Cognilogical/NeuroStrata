@@ -357,7 +357,6 @@ async function main() {
   }
   const name = eventName(event)
   let out
-  const startedAt = performance.now()
   // Codex names no earlier session on `/clear`; its own process, the same
   // across `/clear` and different per session, is the key that pairs them.
   const lifecycleEnv =
@@ -401,7 +400,8 @@ async function main() {
 ${lifecycleText}`
       : lifecycleText
   }
-  await mod.addHookRules?.(HARNESS, name, event, out, startedAt)
+  // 0 is when node started: Codex's budget covers that and the imports too.
+  await mod.addHookRules?.(HARNESS, name, event, out, 0)
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }

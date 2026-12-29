@@ -1169,3 +1169,20 @@ test('session start reports, then asks, inside one deadline', async () => {
     assert.deepEqual(state.calls, [])
   })
 })
+
+test('the time node takes to start counts against the session start deadline', async () => {
+  await codexHooks(async ({ state, hook }) => {
+    const block =
+      'data:text/javascript,Atomics.wait(new%20Int32Array(new%20SharedArrayBuffer(4)),0,0,1600)'
+    const start = await hook(
+      'SessionStart',
+      {},
+      { hookEnv: { NODE_OPTIONS: `--import ${block}` } }
+    )
+    assert.match(
+      start.hookSpecificOutput.additionalContext,
+      /Golden Rules could not be loaded/
+    )
+    assert.deepEqual(state.calls, [])
+  })
+})

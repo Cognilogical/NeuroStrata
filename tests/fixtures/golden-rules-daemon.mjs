@@ -424,7 +424,7 @@ export function trackedRules(rules) {
  * extra)` is the hook input as the host spells it, for `SessionStart`,
  * `PostToolUse`, `PreToolUse` and, with `prompt`, `UserPromptSubmit`; `env`
  * adds to the runner's environment. `text(reply)` is what the model sees.
- * `reports`: the runner reports session starts. `longRule`: whether a
+ * `longRule`: whether a
  * 9,000-byte rule arrives `whole` or, over the host's known limit, is `named`.
  */
 export function hookRunnerRulesTests({
@@ -435,7 +435,6 @@ export function hookRunnerRulesTests({
   text = (reply) => reply.hookSpecificOutput?.additionalContext ?? '',
   prompt = true,
   preTool = true,
-  reports = true,
   longRule = 'whole'
 }) {
   const RULE = { id: 'rule-1', text: 'claim a task first' }
@@ -444,6 +443,7 @@ export function hookRunnerRulesTests({
   async function withHooks(run) {
     const state = trackedRules([RULE])
     state.log = []
+    state.reports = []
     const server = http.createServer((req, res) => {
       let raw = ''
       req.on('data', (chunk) => (raw += chunk))
@@ -452,7 +452,13 @@ export function hookRunnerRulesTests({
         const rpc = JSON.parse(raw)
         const args = rpc.params?.arguments ?? {}
         if (report) state.log.push('report')
-        if (report && state.stallReports) return
+        if (state.stalled || (report && state.stallReports)) return
+        if (report) state.reports.push(report.report)
+        // The daemon starts the session's record over, its subagents' too.
+        if (report && report.report.reason !== 'resume')
+          for (const key of [...state.held.keys()])
+            if (key.startsWith(`${report.report.session_id}|`))
+              state.held.delete(key)
         const name = rpc.params?.name
         if (args.trigger === 'golden_rules') state.log.push('rules')
         if (args.settled) state.log.push('settled')
@@ -493,7 +499,11 @@ export function hookRunnerRulesTests({
         })
       )
       const script = runner(root)
-      const hook = (name, extra = {}, { closeStdout = false } = {}) =>
+      const hook = (
+        name,
+        extra = {},
+        { closeStdout = false, hookEnv = {} } = {}
+      ) =>
         new Promise((done, fail) => {
           const childEnv = { ...process.env }
           for (const key of [
@@ -505,7 +515,7 @@ export function hookRunnerRulesTests({
             delete childEnv[key]
           const child = spawn(process.execPath, [script], {
             cwd: root,
-            env: { ...childEnv, ...env(name) },
+            env: { ...childEnv, ...env(name), ...hookEnv },
             stdio: ['pipe', 'pipe', 'pipe']
           })
           let stdout = ''
@@ -557,11 +567,7 @@ export function hookRunnerRulesTests({
         assert.ok(shown.includes(RULE.text), `${source}: ${shown}`)
         assert.deepEqual(state.calls.at(-1).forget_request, ['*'], source)
       }
-      assert.deepEqual(state.log.slice(0, reports ? 3 : 2), [
-        ...(reports ? ['report'] : []),
-        'rules',
-        'settled'
-      ])
+      assert.deepEqual(state.log.slice(0, 3), ['report', 'rules', 'settled'])
       const resumed = text(await hook('SessionStart', { source: 'resume' }))
       assert.ok(!resumed.includes(RULE.text))
       assert.equal(state.calls.at(-1).forget_request, undefined)
@@ -581,8 +587,11 @@ export function hookRunnerRulesTests({
       ]
       if (longRule === 'named') {
         for (const each of shown) {
-          assert.match(each, /long-1 .*read it with neurostrata_get_memory/)
-          assert.ok(!each.includes('xxx'))
+          assert.match(
+            each,
+            /long-1,long-2 .*read it with neurostrata_get_memory/
+          )
+          assert.ok(!/xxx|yyy/.test(each))
         }
         assert.deepEqual(state.settled, [])
         assert.deepEqual(state.givenBack, state.recorded)
@@ -595,6 +604,17 @@ export function hookRunnerRulesTests({
       assert.equal(all.split('y'.repeat(9000)).length, 2)
       assert.deepEqual(state.settled, state.recorded)
       assert.deepEqual(state.givenBack, [])
+    }))
+
+  test(`${label}: a compaction while the daemon hangs is made up for by the next hook`, () =>
+    withHooks(async ({ state, hook }) => {
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+      state.stalled = true
+      const start = text(await hook('SessionStart', { source: 'compact' }))
+      assert.match(start, /Golden Rules could not be loaded/)
+      state.stalled = false
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+      assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
     }))
 
   test(`${label}: a failed stdout write never settles`, () =>
