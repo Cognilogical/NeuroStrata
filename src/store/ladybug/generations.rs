@@ -1,10 +1,10 @@
 use super::bare_id_of;
 use super::edge_specs;
+use super::edges::EdgeSpec;
 use super::escape_ladybug_string;
 #[cfg(test)]
 use super::estimate_bulk_delete_bytes;
 use super::estimate_maintenance_wal_bytes;
-use super::edges::EdgeSpec;
 use super::exact_target_exists;
 use super::existing_nodes;
 use super::hygiene_partial_error;

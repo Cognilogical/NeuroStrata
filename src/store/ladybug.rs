@@ -1056,7 +1056,6 @@ fn resolve_declared_targets_with<'a>(
         .collect()
 }
 
-
 #[cfg(test)]
 mod tests;
 
