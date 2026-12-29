@@ -7796,7 +7796,7 @@ async fn build_task_graph_context_with_rules(
             tracing::warn!(
                 task_id,
                 chars,
-                golden_rules = golden_lines.len(),
+                golden_rules = rules.golden_rules.len(),
                 "subagent prompt block is over its {SUBAGENT_PROMPT_TARGET_CHARS}-character target"
             );
         }
