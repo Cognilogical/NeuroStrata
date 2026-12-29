@@ -903,3 +903,52 @@ async fn nearest_readable_drops_unreadable_rows() {
             .all(|w| w[0].raw_distance <= w[1].raw_distance));
     }
 }
+
+async fn record_alias(store: &LadybugStore, canonical: &str, bare: &str) {
+    let (canonical, bare) = (canonical.to_string(), bare.to_string());
+    store
+        .with_conn(move |conn| {
+            conn.query(&format!(
+                "MERGE (a:LegacyIdAlias {{canonical_id: '{}'}}) ON CREATE SET a.id = '{}', a.namespace = 'probe'",
+                escape_ladybug_string(&canonical),
+                escape_ladybug_string(&bare)
+            ))?;
+            Ok(())
+        })
+        .await
+        .expect("the alias lands");
+}
+
+/// The exclude list compares stored ids: a qualified id that names no row
+/// itself is resolved through its legacy alias in the lookup turn, and a row
+/// that carries the qualified id itself wins over the alias.
+#[tokio::test]
+async fn exclude_ids_resolve_a_legacy_alias_with_direct_hits_first() {
+    let store = retired_test_store().await;
+    put_task_row(&store, "t-parent", vec![1.0, 0.0, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-both", vec![1.0, 0.1, 0.0, 0.0], json!({})).await;
+    put_task_row(
+        &store,
+        "probe::t-both",
+        vec![1.0, 0.2, 0.0, 0.0],
+        json!({}),
+    )
+    .await;
+    record_alias(&store, "probe::t-parent", "t-parent").await;
+    record_alias(&store, "probe::t-both", "t-both").await;
+
+    let page = store
+        .nearest_by_raw_distance(
+            "probe",
+            vec![1.0, 0.0, 0.0, 0.0],
+            task_scope_query_excluding(10, &["probe::t-parent", "probe::t-both"]),
+        )
+        .await
+        .expect("task lookup answers");
+    let ids: Vec<&str> = page.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["t-both"],
+        "the aliased bare parent is left out; the direct qualified row is the one excluded"
+    );
+}
