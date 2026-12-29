@@ -44,13 +44,27 @@ pub(super) const MAX_GOLDEN_RULE_SOURCES: usize = 1024;
 /// [`MAX_GOLDEN_RULE_SOURCES`] when it is over.
 pub(super) const MAX_GOLDEN_RULE_SOURCES_BYTES: usize = 256 * 1024;
 
-/// The most bytes a daemon write of the session file may take with
-/// [`GOLDEN_RULE_SOURCES_KEY`] in it: half the 1 MiB the plugin reads
-/// (`WORKING_SET_MAX_ACTIVE_SESSION_BYTES`), since the plugin keeps the other
-/// half (`WORKING_SET_MAX_CHILD_BYTES`) for its child-session slots. A write
-/// whose file would be longer leaves the key out; the file then does not say
-/// which rules it holds.
+/// The most bytes a daemon write of the session file (indented, as written)
+/// may take with [`GOLDEN_RULE_SOURCES_KEY`] in it: half the 1 MiB the plugin
+/// reads (`WORKING_SET_MAX_ACTIVE_SESSION_BYTES`). A write whose file would
+/// be longer leaves the key out; the file then does not say which rules it
+/// holds.
 pub(super) const SESSION_FILE_DAEMON_MAX_BYTES: usize = 512 * 1024;
+
+/// The session file as the daemon writes it (indented), for a refresh and
+/// for clearing a finished task alike: past [`SESSION_FILE_DAEMON_MAX_BYTES`]
+/// the optional [`GOLDEN_RULE_SOURCES_KEY`] is left out.
+pub(super) fn serialize_session_file(
+    active: &mut Map<String, Value>,
+) -> serde_json::Result<String> {
+    let serialized = serde_json::to_string_pretty(active)?;
+    if serialized.len() > SESSION_FILE_DAEMON_MAX_BYTES
+        && active.remove(GOLDEN_RULE_SOURCES_KEY).is_some()
+    {
+        return serde_json::to_string_pretty(active);
+    }
+    Ok(serialized)
+}
 
 /// What the re-read found, resolved against the session file under its lock
 /// by [`RereadRules::resolve`].
@@ -415,10 +429,7 @@ fn sources_list(rules: &[GoldenRule], lines: &[String]) -> Value {
 }
 
 /// Re-read the collected Golden Rule rows, each in its own namespace, just
-/// before the shared session file is saved: a rule restricted, retired or no
-/// longer qualifying between its collection and this read is not written
-/// into it. A change that lands after this read, while the refresh still
-/// runs, is not seen until the next refresh.
+/// before the shared session file is saved.
 pub(super) async fn reread_public_golden_rules(
     store: &Arc<dyn VectorStore>,
     namespace: &str,

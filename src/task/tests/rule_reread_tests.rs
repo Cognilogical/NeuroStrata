@@ -603,29 +603,42 @@ fn a_note_with_a_failed_rule_collection_writes_the_note() {
     });
 }
 
-/// A start that takes over an ended session's claim while the rule
-/// collection fails still writes the new session's entry; the rule fields
 /// A memory write's refresh while the rule collection fails still writes
-/// the session file, as every other refresh path does; it has no rule fields
-/// to keep here, so none are written.
+/// the session file, as every other refresh path does: with no file it writes
+/// no rule fields, and a file with rules keeps them as they are.
 #[test]
 fn a_memory_write_refresh_with_a_failed_rule_collection_writes_the_file() {
     with_store(|base, root| async move {
         put_rule(&base, "global", "g-a", "rule a", json!({})).await;
         let path = session_events::active_session_path(root.path());
+        let args = json!({ "project_root": root.path().to_string_lossy() });
         assert!(!path.exists());
         crate::task::refresh_session_file_after_memory_mutation(
             &failing_collection(&base),
             NS,
-            &json!({ "project_root": root.path().to_string_lossy() }),
+            &args,
         )
         .await;
         let file = stored_session(root.path());
         assert_eq!(file["namespace"], json!(NS), "{file}");
         assert!(file.get("golden_rules").is_none(), "{file}");
+
+        crate::task::refresh_session_file_after_memory_mutation(&base, NS, &args).await;
+        let before = rule_fields(root.path());
+        assert!(before.0.contains("g-a"), "{before:?}");
+        put_rule(&base, "global", "g-b", "added later", json!({})).await;
+        crate::task::refresh_session_file_after_memory_mutation(
+            &failing_collection(&base),
+            NS,
+            &args,
+        )
+        .await;
+        assert_eq!(rule_fields(root.path()), before);
     });
 }
 
+/// A start that takes over an ended session's claim while the rule
+/// collection fails still writes the new session's entry; the rule fields
 /// stay as the file has them.
 #[test]
 fn a_handover_with_a_failed_rule_collection_writes_the_new_session() {
@@ -861,6 +874,68 @@ fn a_session_file_past_the_daemons_share_leaves_the_source_list_out() {
         assert!(file["golden_rules"].to_string().contains("g-a"));
         assert!(file.get(key).is_none(), "the list is left out");
         assert!(written.len() <= max, "{} > {max}", written.len());
+    });
+}
+
+/// The daemon's one serializer, used by a refresh and by clearing a finished
+/// task, leaves the source list out only past the daemon's share.
+#[test]
+fn the_session_file_serializer_leaves_the_source_list_out_past_the_share() {
+    let key = rule_reread::GOLDEN_RULE_SOURCES_KEY;
+    let max = rule_reread::SESSION_FILE_DAEMON_MAX_BYTES;
+    let mut small = json!({ "namespace": NS, key: [] })
+        .as_object()
+        .unwrap()
+        .clone();
+    let written = rule_reread::serialize_session_file(&mut small).unwrap();
+    assert!(written.contains(key));
+    let mut big = json!({ "namespace": NS, key: [], "padding": "x".repeat(max) })
+        .as_object()
+        .unwrap()
+        .clone();
+    let written = rule_reread::serialize_session_file(&mut big).unwrap();
+    assert!(!written.contains(key));
+    assert!(big.get(key).is_none());
+}
+
+/// Clearing a finished task writes the session file through the same size
+/// check as a refresh: past the daemon's share the source list is left out.
+#[test]
+fn clearing_a_finished_task_leaves_the_source_list_out_past_the_share() {
+    with_store(|base, root| async move {
+        put_rule(&base, "global", "g-a", "rule a", json!({})).await;
+        let id = create_task(&base, NS, "clear past the share", 2).await;
+        handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "assignee": "agent-clear",
+                "session_id": "ses-clear", "worktree": root.path().to_string_lossy()
+            }),
+            base.clone(),
+        )
+        .await;
+        let key = rule_reread::GOLDEN_RULE_SOURCES_KEY;
+        let mut file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(id), "{file}");
+        assert!(file.get(key).is_some(), "{file}");
+        let max = rule_reread::SESSION_FILE_DAEMON_MAX_BYTES;
+        file["padding"] = json!("x".repeat(max));
+        let path = session_events::active_session_path(root.path());
+        std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+
+        // Releasing the task ends its claim, which clears it from the file.
+        handle_task_update(
+            json!({
+                "namespace": NS, "id": id, "session_id": "ses-clear",
+                "status": "open", "note": "released"
+            }),
+            emb(),
+            base.clone(),
+        )
+        .await;
+        let file = stored_session(root.path());
+        assert_ne!(file.get("task_id"), Some(&json!(id)), "the task is cleared");
+        assert_eq!(file["padding"].as_str().map(str::len), Some(max));
+        assert!(file.get(key).is_none(), "the list is left out");
     });
 }
 
