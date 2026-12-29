@@ -1423,7 +1423,21 @@ async fn a_mixed_handover_judges_each_claim_on_its_own_principal() {
     let mut start = event("start", NEW_SESSION, &f.root());
     start["replaces"] = json!("ses-a");
     start["replaced_ended"] = json!(true);
-    send(&f, "alice", start, now + 1).await;
+    let started = send(&f, "alice", start, now + 1).await;
+    // The reply marks only the claim alice may not sign for.
+    let entry = |id: &str| {
+        started["did"]
+            .as_array()
+            .and_then(|d| d.iter().find(|e| e["task_id"] == id))
+            .cloned()
+            .unwrap_or_else(|| panic!("no handover entry for {id}: {started}"))
+    };
+    let own_entry = entry(&own);
+    assert_eq!(own_entry["action"], "handed_over", "{started}");
+    assert!(own_entry.get("signed").is_none(), "{started}");
+    let other_entry = entry(&other);
+    assert_eq!(other_entry["action"], "handed_over", "{started}");
+    assert_eq!(other_entry["signed"], json!(false), "{started}");
     assert_eq!(
         claim_of(&f.store, &own).await.holder.session_id,
         NEW_SESSION

@@ -2015,8 +2015,14 @@ async fn hand_over_session(
             did.failed.push(format!("{}: {e}", task.id));
             continue;
         }
-        did.did
-            .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
+        let mut entry = json!({ "task_id": task.id, "action": "handed_over", "from": old });
+        // A claim the reporter may not sign for still moves, but the new
+        // session gets no proof for it: say so, so the caller does not read
+        // the move as a full handover.
+        if !may_sign {
+            entry["signed"] = json!(false);
+        }
+        did.did.push(entry);
         // Another principal's handover moves the claim but writes no session
         // file for it, in the start folder or the claim's own: any write or
         // refresh there would sign an entry for `new` that names the claim,
