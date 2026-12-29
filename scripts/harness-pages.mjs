@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { markerKind } from './smoke-manifest.mjs'
+import { REFUSED_KIND } from './smoke-model.mjs'
 
 const MAX_LINE = 5 * 1024 * 1024
 const MAX_FILE = 250 * 1024 * 1024
@@ -231,10 +232,10 @@ export async function loadRun(dir, { partial = false } = {}) {
   // The model refuses requests past its capture limit, so later ones are
   // missing from the page.
   const refused = planned.flatMap((p) =>
-    scenarios.get(p.key).requests.filter((r) => r.kind === 'refused')
+    scenarios.get(p.key).requests.filter((r) => r.kind === REFUSED_KIND)
   ).length
   if (refused) {
-    const lost = `${refused} requests were refused at the capture limit`
+    const lost = `${refused} request${refused === 1 ? ' was' : 's were'} refused at the capture limit`
     if (!partial) throw new Refused(`${dir}: ${lost}`)
     problems.push(lost)
   }
@@ -586,7 +587,8 @@ export function render(run) {
     // A failed check does not drop requests, so it does not make the run
     // partial; the page says which checks failed for this harness.
     if (Array.isArray(m.failed_checks)) {
-      const label = h.mode === 'code' ? `${h.name}-code` : h.name
+      // Older runs did not record the prefix; theirs followed this form.
+      const label = h.checks ?? (h.mode === 'code' ? `${h.name}-code` : h.name)
       const mine = m.failed_checks
         .filter((c) => c.startsWith(`${label} `))
         .map((c) => esc(c.slice(label.length + 1).split(':')[0]))
@@ -799,13 +801,13 @@ export function privacyProblems(text, run) {
   const lengths = run?.manifest?.private_name_lengths ?? []
   const checks = [
     [
-      /(?:^|[\s(`'"=:|,[>])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/[^\s/]+\/[\w.@~-]+\/[\w.@~-]+/,
+      /(?:^|[\s()`'"=:|,[>])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
       'an absolute Unix path'
     ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
     [/\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i, 'a URL with credentials'],
     [
-      /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{6,}|github_pat_\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))|[A-Za-z0-9+/]{40,}={0,2}/,
+      /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))|[A-Za-z0-9+/]{40,}={0,2}/,
       'something shaped like a key'
     ]
   ]

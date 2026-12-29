@@ -23,6 +23,19 @@ export function markerKind(value) {
   return found ? found[1] : null
 }
 
+/** One harness in run.json. `checks` is the prefix of its check lines
+ *  (`opencode-code rules`), which the page script reads to name failures. */
+export function harnessRecord(agent) {
+  const at = agent.pkg.lastIndexOf('@')
+  return {
+    name: (agent.sameInstallAs ?? agent).name,
+    package: agent.pkg.slice(0, at),
+    version: agent.pkg.slice(at + 1),
+    mode: agent.sameInstallAs ? 'code' : 'plain',
+    checks: agent.name
+  }
+}
+
 /** `${harness}/${mode}/${scenario}`: the scenario is a session label without
  *  its leading dash, or `first` when the label is empty. */
 export function scenarioKey(harness, code, label) {

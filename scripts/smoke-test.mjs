@@ -14,7 +14,12 @@ import { createInterface } from 'node:readline'
 import { parseArgs, isDeepStrictEqual } from 'node:util'
 import { Model } from './smoke-model.mjs'
 import { CaptureLog } from './smoke-capture.mjs'
-import { RunManifest, markerKind, scenarioKey } from './smoke-manifest.mjs'
+import {
+  RunManifest,
+  harnessRecord,
+  markerKind,
+  scenarioKey
+} from './smoke-manifest.mjs'
 
 const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PATH
            [--model-cache DIR] [--skip NAME[,NAME]] [--keep] [--logs DIR]
@@ -2735,12 +2740,7 @@ const userName = () => {
 manifest.start({
   newVersion,
   oldVersion,
-  harnesses: agents.map((a) => ({
-    name: (a.sameInstallAs ?? a).name,
-    package: a.pkg.slice(0, a.pkg.lastIndexOf('@')),
-    version: a.pkg.slice(a.pkg.lastIndexOf('@') + 1),
-    mode: a.sameInstallAs ? 'code' : 'plain'
-  })),
+  harnesses: agents.map(harnessRecord),
   planned,
   privateNames: [userName(), path.basename(os.homedir()), path.basename(root)],
   options: { skip: [...options.skip].sort() }

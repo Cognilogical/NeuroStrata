@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadRun } from './harness-pages.mjs'
+import { REFUSED_KIND } from './smoke-model.mjs'
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'harness-pages-'))
 
@@ -1754,7 +1755,7 @@ test('requests refused at the capture limit make the run partial', async () => {
         scenario: 'claude/plain/first',
         session: 'main',
         route: 'messages',
-        kind: 'refused',
+        kind: REFUSED_KIND,
         headers: {},
         bytes: 10
       }
@@ -1990,4 +1991,51 @@ test('a key shape right after an underscore is refused', () => {
     `mcp__${'ab'.repeat(16)}__read`
   ])
     assert.ok(privacyProblems(text, run).length > 0, text)
+})
+
+// ------------------------------------------------------------ review of a160c120
+
+test('a public URL is not a path; a home folder after a URL host is', () => {
+  const run = fakeRun({ scenarios: [] })
+  assert.deepEqual(
+    privacyProblems(
+      'See https://github.com/Cognilogical/NeuroStrata for it',
+      run
+    ),
+    []
+  )
+  for (const text of [
+    'see https://h/Users/shared/x',
+    'see https://h/home/someone/x',
+    'foo)/Users/secret/path',
+    `token gho_${'Zz'.repeat(18)}`,
+    `token ghu_${'Zz'.repeat(18)}`,
+    `token ghs_${'Zz'.repeat(18)}`,
+    `token ghr_${'Zz'.repeat(18)}`
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+})
+
+test('a page reads failed checks by the check prefix run.json records', () => {
+  const run = fakeRun({
+    harness: 'opencode',
+    scenarios: [
+      {
+        key: 'opencode/code/first',
+        requests: [
+          {
+            route: 'chat',
+            body: { messages: [{ role: 'user', content: 'Please start.' }] }
+          }
+        ]
+      }
+    ]
+  })
+  const h = run.manifest.harnesses.find((x) => x.name === 'opencode')
+  h.mode = 'code'
+  h.checks = 'oc-code'
+  run.manifest.failed_checks = ['oc-code rules', 'opencode-code mid-rule']
+  const page = [...render(run).values()].join('\n')
+  assert.match(page, /Checks that failed for this harness in this run: rules\./)
+  assert.doesNotMatch(page, /mid-rule/)
 })
