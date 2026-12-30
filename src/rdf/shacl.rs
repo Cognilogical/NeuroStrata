@@ -1348,8 +1348,9 @@ pub(super) fn memory_rule_violations(payload: &MemoryPayload) -> Vec<ShaclViolat
 
 /// W3C SHACL (embedded shapes) over projected Turtle. Fail closed on runtime error.
 /// The embedded shapes are compiled once per process, the data once per call.
-/// Runs for every metadata value: non-object metadata is projected as
-/// `ns:metadataRaw`, so a bare string/array cannot skip validation (#672 P2-7).
+/// Runs for every metadata value: metadata that is neither null nor an object
+/// is projected as `ns:metadataRaw`, so a bare string/array cannot skip
+/// validation (#672 P2-7).
 fn merge_embedded_shape_violations(out: &mut Vec<ShaclViolation>, payload: &MemoryPayload) {
     let data_ttl = project_memory_payload_to_turtle(payload);
     for (name, checked) in validate_against_embedded_shapes(&data_ttl) {

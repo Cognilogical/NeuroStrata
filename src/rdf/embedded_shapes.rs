@@ -46,7 +46,8 @@ type CompiledShape = Result<CompiledShapes, String>;
 ///
 /// One answer changes with this. The trigger property of a procedure has two
 /// untagged `sh:message` values, and the parser keeps one of them in no set
-/// order. It shows when a procedure's trigger is missing or not a string. When
+/// order. It shows when a `procedure` (lowercase, the only spelling the
+/// hand-written check knows) has a trigger that is missing or not a string. When
 /// it is missing, the procedure gets one or two trigger violations once merged
 /// with the hand-written check in `validate_memory`. When it is not a string,
 /// it always gets two, and only the text varies. The pick is now fixed for the
@@ -115,6 +116,41 @@ mod tests {
     fn embedded_shape_inventory_is_exactly_eight() {
         assert_eq!(embedded_ttl_shapes().len(), 8);
         assert_eq!(parse_embedded_shapes(), 8);
+    }
+
+    /// ontobug's own tests pin its skip rule, but CI runs only this crate's
+    /// tests. Shapes with a class target beside a node target, and data that
+    /// reaches the class through a subclass, must run and answer as a full run.
+    #[test]
+    fn shapes_with_mixed_targets_or_subclasses_are_not_skipped() {
+        use ontobug::validate::shacl_turtle;
+        let prefixes = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             @prefix ex: <http://example.org/> .\n";
+        // Named, because an unnamed property gets a new id on every parse.
+        let name = "sh:property ex:P . ex:P sh:path ex:name ; sh:minCount 1 .";
+        let cases = [
+            (
+                format!("{prefixes}ex:S a sh:NodeShape ; sh:targetClass ex:Person ; sh:targetNode ex:a ; {name}"),
+                "ex:a a ex:Robot .",
+            ),
+            (
+                format!("{prefixes}ex:S a sh:NodeShape ; sh:targetClass ex:Person ; {name}"),
+                "ex:a a ex:Student . ex:Student rdfs:subClassOf ex:Person .",
+            ),
+        ];
+        for (shapes, data) in &cases {
+            let data = format!("{prefixes}{data}");
+            let compiled = CompiledShapes::from_turtle(shapes).expect("shapes compile");
+            let graph = DataGraph::from_turtle(&data).expect("data parses");
+            let report = graph
+                .validate_if_targeted(&compiled, &Mode::Native)
+                .expect("validates")
+                .expect("not skipped");
+            assert!(!report.conforms, "{shapes}\n{data}");
+            let always_run = shacl_turtle(&data, shapes, &Mode::Native).expect("validates");
+            assert_eq!(report, always_run, "{shapes}\n{data}");
+        }
     }
 
     #[test]

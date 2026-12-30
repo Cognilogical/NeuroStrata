@@ -174,19 +174,25 @@ fn validated_keeping_trigger_message(payload: &MemoryPayload, keep: &str) -> Vec
 }
 
 /// The trigger shape has two untagged messages, and the parser keeps one of
-/// them, in no set order, on each parse. A procedure whose trigger is missing
-/// or not a string (the projection emits no triple then) must get exactly one
-/// of the two answers those choices give. When it is missing, the count
-/// varies: one trigger violation when the kept message repeats the
+/// them, in no set order, on each parse. A `procedure` whose trigger is
+/// missing or not a string (the projection emits no triple then) must get
+/// exactly one of the two answers those choices give. When it is missing, the
+/// count varies: one trigger violation when the kept message repeats the
 /// hand-written one, two when it does not. When it is not a string, there are
-/// always two, and only the text varies.
+/// always two, and only the text varies. The hand-written check knows only
+/// the lowercase spelling, so a `Procedure` always gets one, and only the text
+/// varies.
 #[test]
 fn a_procedure_without_a_string_trigger_gets_one_of_the_two_answers() {
     let triggers =
         |v: &[ShaclViolation]| v.iter().filter(|x| x.field == "metadata.trigger").count();
-    for (metadata, counts) in [(json!({}), (1, 2)), (json!({"trigger": 5}), (2, 2))] {
+    for (memory_type, metadata, counts) in [
+        ("procedure", json!({}), (1, 2)),
+        ("procedure", json!({"trigger": 5}), (2, 2)),
+        ("Procedure", json!({}), (1, 1)),
+    ] {
         let mut procedure = payload_with_metadata(metadata);
-        procedure.memory_type = "procedure".to_string();
+        procedure.memory_type = memory_type.to_string();
         let first = validated_keeping_trigger_message(&procedure, REQUIRED);
         let second = validated_keeping_trigger_message(&procedure, BAD_VALUE);
         assert_eq!(
