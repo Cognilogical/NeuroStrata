@@ -882,7 +882,8 @@ const claude = {
         '-p',
         ...['--input-format', 'stream-json', '--output-format', 'stream-json'],
         ...['--verbose', '--model', 'claude-sonnet-4-5'],
-        ...['--allowedTools', 'Read,Agent,mcp__neurostrata']
+        ...['--allowedTools', 'Read,Agent,mcp__neurostrata'],
+        ...(session.resume ? ['--resume', session.resume.id] : [])
       ],
       {
         home: HOME,
@@ -1078,7 +1079,12 @@ ${trusted.join('\n')}`
     model.note('prompt', 'requested')
     const c = child(
       path.join(bins('codex'), 'codex'),
-      [...['exec', '--json'], ...options.codexTrustArgs, 'Please start.'],
+      [
+        ...['exec', ...(session.resume ? ['resume'] : []), '--json'],
+        ...options.codexTrustArgs,
+        ...(session.resume ? [session.resume.id] : []),
+        'Please start.'
+      ],
       { home: HOME, cwd: p.dir, log: 'codex.log', env: { SMOKE_KEY: 'smoke' } }
     )
     session.process = c
@@ -1313,13 +1319,21 @@ const copilot = {
     )
   },
   async drive(p, model, session) {
+    // Without --trust-folder it runs no hook of the project. The user's own
+    // hooks folder needs no trust, so NeuroStrata's hooks stand there for a
+    // resume.
+    const own = path.join(HOME, '.copilot/hooks')
+    fs.rmSync(own, { recursive: true, force: true })
+    if (session.resume)
+      fs.cpSync(path.join(p.dir, '.github/hooks'), own, { recursive: true })
     model.note('prompt', 'requested')
     const c = child(
       path.join(bins('copilot'), 'copilot'),
       [
         ...['-p', 'Please start.'],
-        // Its own option for a run without a person: this folder is ours.
-        '--trust-folder',
+        // Its own option for a run without a person: this folder is ours. It
+        // cannot go with --continue, the newest session of this folder.
+        session.resume ? '--continue' : '--trust-folder',
         ...['--allow-all-tools', '--no-auto-update', '--log-level', 'info'],
         ...['--log-dir', path.join(logs, 'copilot-logs')]
       ],
@@ -2116,6 +2130,12 @@ const outageChecks = {
   'down-session': clean
 }
 
+/** The project of `daemon-down`, for the cases after it: a person asked to
+ *  trust Codex's hooks answers once per project. */
+const downProject = async (a) =>
+  a.caseProjects?.find((p) => p.ns === `smoke-${a.name}-down`) ??
+  caseProject(a, 'down')
+
 /** How long one file read may take while the daemon takes calls and never
  *  answers: the shortest time limit an agent sets for one hook (Copilot CLI). */
 const FROZEN_STEP_LIMIT = 30_000
@@ -2123,8 +2143,7 @@ const FROZEN_STEP_LIMIT = 30_000
 /** The daemon freezes during a session: its port still takes connections and
  *  nothing answers. Two file reads later it goes on. */
 async function frozenSession(a) {
-  const down = a.caseProjects?.find((p) => p.ns === `smoke-${a.name}-down`)
-  const p = down ?? (await caseProject(a, 'down'))
+  const p = await downProject(a)
   const s = { at: {}, asked: [], answered: [], project: p }
   let frozen = []
   const signal = (name) => frozen.forEach((pid) => process.kill(pid, name))
@@ -2209,6 +2228,59 @@ const frozenChecks = {
     }
   },
   'frozen-session': clean
+}
+
+/** A session gets its rules and a correction of one, and ends. The agent's
+ *  own resume option goes on with it in a new process. */
+async function resumedSession(a) {
+  const p = await downProject(a)
+  const steady = marker('rule')
+  await saveMemory(client, p, 'rule', steadyText(steady), {
+    metadata: { pinned: true }
+  })
+  const word = marker('liverule')
+  const first = await runSession(
+    a,
+    p,
+    [
+      () => a.look(p, p.plain),
+      async () => {
+        await correctRule(p, word, 'corrected before a resume')
+        return a.look(p, p.plain)
+      },
+      { say: 'Done.' }
+    ],
+    false,
+    '-resume'
+  )
+  clean(first)
+  const turns = [() => a.look(p, p.plain), { say: 'Done.' }]
+  const session = await runSession(a, p, turns, false, '-resumed', {
+    resume: { id: first.id }
+  })
+  return Object.assign(session, { project: p, first, word, steady })
+}
+
+const resumeChecks = {
+  'resume-rules'(s) {
+    const [steady, corrected] = [steadyText(s.steady), ruleText(s.word)]
+    // `mid-rule` asks for the correction in the session itself.
+    judge(
+      s.first,
+      s.first.model.added(0, steady) > 0,
+      `the first session started without "${steady}"`
+    )
+    judge(s, s.model.work.length > 0, 'the model was never asked')
+    const asked = JSON.stringify(s.model.work[0].body).split('Please start.')
+    judge(s, asked.length > 2, 'the agent did not go on with the session')
+    for (const text of [steady, corrected])
+      judge(
+        s,
+        s.model.added(0, text) > 0,
+        `the first request after the resume did not hold "${text}"`
+      )
+  },
+  'resumed-session': clean
 }
 
 /** Claude Code only: claim the task, /clear, go on. The new session takes
@@ -2770,6 +2842,7 @@ async function agentChecks(a, session, checks) {
         clearChecks[name] ??
         outageChecks[name] ??
         frozenChecks[name] ??
+        resumeChecks[name] ??
         bothChecks[name] ??
         sharedChecks[name]
       )(s, a, s.project ?? a.project)
@@ -3506,6 +3579,8 @@ const planned = [
   ['clear', [claude]],
   ['worktree', [claude, opencode]],
   ['child', [claude, codex, opencode, copilot]],
+  ['resume', [claude, codex, copilot]],
+  ['resumed', [claude, codex, copilot]],
   ['both', [copilot]],
   ['gate', [codex, opencode]],
   ['two', [opencode]],
@@ -3630,6 +3705,15 @@ for (const a of [claude, codex, opencode, opencodeCode, copilot])
     [
       ['daemon-frozen', ['kept']],
       ['frozen-session', ['kept']]
+    ]
+  )
+for (const a of [claude, codex, copilot])
+  await agentChecks(
+    a,
+    once(() => resumedSession(a)),
+    [
+      ['resume-rules', ['kept']],
+      ['resumed-session', ['kept']]
     ]
   )
 await agentChecks(
