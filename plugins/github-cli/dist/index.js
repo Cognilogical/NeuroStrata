@@ -3239,8 +3239,10 @@ export class NeuroStrataMCPClient {
     }
     /** `timeoutMs` bounds the whole call, queued reports included; without it
      *  the request alone has the client's own timeout. `skipReports` leaves
-     *  queued reports to the next call, for one whose answer they can't change. */
-    async callTool(name, args, timeoutMs, skipReports = false) {
+     *  queued reports to the next call, for one whose answer they can't change.
+     *  Aborting `controller` with a reason ends a request nobody needs; `hangs`
+     *  stays as it is then. */
+    async callTool(name, args, timeoutMs, skipReports = false, controller) {
         // The agent has its reply; what is lost now only costs a second copy.
         if (hookReplyIsOut)
             timeoutMs = Math.min(timeoutMs ?? HOOK_AFTER_REPLY_WAIT_MS, HOOK_AFTER_REPLY_WAIT_MS);
@@ -3259,7 +3261,7 @@ export class NeuroStrataMCPClient {
             throw mcpError('no_answer', new Error(`request timed out after ${timeoutMs}ms`));
         }
         const id = ++this.requestId;
-        const response = await this.post(buildToolCallRequest(id, name, args), left);
+        const response = await this.post(buildToolCallRequest(id, name, args), left, controller);
         // Compute tool text once; scan only error channel for advisory marker.
         const text = response.result === undefined || response.result === null
             ? ''
@@ -3543,9 +3545,8 @@ export class NeuroStrataMCPClient {
             throw mcpError('tool_failed', new Error(`[${response.error.code ?? '?'}] ${response.error.message ?? 'tools/list failed'}`));
         return extractToolNames(response.result);
     }
-    async post(body, timeoutMs = this.timeoutMs) {
+    async post(body, timeoutMs = this.timeoutMs, controller = new AbortController()) {
         const effectiveTimeoutMs = wsEffectiveTimeoutMs(timeoutMs, this.timeoutMs);
-        const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
         try {
             const response = await fetch(this.endpoint, {
@@ -7553,7 +7554,8 @@ export async function fetchGoldenRules(opts) {
         stateless: whole,
         forgetAll: opts.contextEmptied,
         maxIds: GOLDEN_RULES_MAX_CONTROL_IDS,
-        timeoutMs: left()
+        // A queued report that hangs leaves time for an untracked ask.
+        timeoutMs: deadlineMs === undefined ? undefined : deadlineMs / 2
     });
     const tracked = plan.session.session_id !== undefined;
     // A stateless call cannot carry the wildcard: the next tracked one does.
@@ -7581,7 +7583,9 @@ export async function fetchGoldenRules(opts) {
                     max_bytes: Math.max(1, Math.min(GOLDEN_RULES_MAX_BYTES, Math.floor(opts.maxBytes) || 1))
                 }
                 : {})
-        }, left(), whole && !sessionId)));
+        }, left(), 
+        // Nothing is recorded for it, so no reset has to come first.
+        !tracked, opts.controller)));
         reply = parseGoldenRules(body);
         // A daemon that does not know `whole_list` answers with a first batch.
         if (whole &&
@@ -10975,10 +10979,16 @@ async function negotiateCapabilities() {
 async function besideSlowLookup(lookup) {
     const client = mcpClient;
     const { namespace, requestTimeoutMs } = config;
+    const controller = new AbortController();
     let answered = false;
     const timer = setTimeout(() => {
         const deadlineMs = Math.min(HOOK_RULES_WAIT_MS, requestTimeoutMs / 2);
-        void fetchGoldenRules({ namespace, mode: 'whole', deadlineMs }).then((reply) => {
+        void fetchGoldenRules({
+            namespace,
+            mode: 'whole',
+            deadlineMs,
+            controller
+        }).then((reply) => {
             answered = reply.status === 'ok' || reply.reason !== 'no_answer';
         });
     }, Math.min(1000, requestTimeoutMs / 4));
@@ -10987,6 +10997,8 @@ async function besideSlowLookup(lookup) {
     }
     finally {
         clearTimeout(timer);
+        // Left open, it would keep the hook's process running.
+        controller.abort(new Error('the lookup has ended'));
         if (client && answered)
             client.hangs = false;
     }

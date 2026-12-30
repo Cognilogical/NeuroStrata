@@ -416,8 +416,10 @@ export declare class NeuroStrataMCPClient {
     flushWatchedSessionEvents(...callers: (string | null | undefined)[]): Promise<boolean>;
     /** `timeoutMs` bounds the whole call, queued reports included; without it
      *  the request alone has the client's own timeout. `skipReports` leaves
-     *  queued reports to the next call, for one whose answer they can't change. */
-    callTool(name: string, args: unknown, timeoutMs?: number, skipReports?: boolean): Promise<string>;
+     *  queued reports to the next call, for one whose answer they can't change.
+     *  Aborting `controller` with a reason ends a request nobody needs; `hangs`
+     *  stays as it is then. */
+    callTool(name: string, args: unknown, timeoutMs?: number, skipReports?: boolean, controller?: AbortController): Promise<string>;
     /** Send one lifecycle report as MCP tool call; never throws. */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
     /** True when a report other than an end is queued or in flight for this
@@ -1059,6 +1061,8 @@ export declare function fetchGoldenRules(opts: {
     skip?: string[];
     contextEmptied?: boolean;
     deadlineMs?: number;
+    /** Ends the request when aborted with a reason. */
+    controller?: AbortController;
 }): Promise<GoldenRulesReply>;
 /** The Golden Rules block of `reply`: each rule whole on one line, then the
  *  left-out line, or the line that says the read failed. Empty when no rule is
