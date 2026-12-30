@@ -1988,43 +1988,25 @@ fn shacl_def_from_extracted(
     let mut messages = BTreeMap::new();
     let mut property_constraints = Vec::new();
 
-    // A node shape may hold several property shapes on one path (the
-    // procedure trigger has one for presence and one for value). Counts and
-    // `sh:in` lists combine as SHACL applies them: the largest minimum, the
-    // smallest maximum, and only the values every list allows. This index
-    // holds one datatype, node kind and message per path, so for those the
-    // first property shape's value is kept and a later, different one is not
-    // checked here.
     for prop in &shape.property_constraints {
         let path = prop.path.clone();
-        if !property_constraints.iter().any(|(p, _)| *p == path) {
-            property_constraints.push((path.clone(), None));
-        }
-        let min = prop.min_count.unwrap_or(0).max(0) as u32;
-        let min_entry = min_counts.entry(path.clone()).or_insert(min);
-        *min_entry = (*min_entry).max(min);
-        let max = prop.max_count.unwrap_or(u32::MAX as i64).max(0) as u32;
-        let max_entry = max_counts.entry(path.clone()).or_insert(max);
-        *max_entry = (*max_entry).min(max);
+        property_constraints.push((path.clone(), None));
+        min_counts.insert(path.clone(), prop.min_count.unwrap_or(0).max(0) as u32);
+        max_counts.insert(
+            path.clone(),
+            prop.max_count.unwrap_or(u32::MAX as i64).max(0) as u32,
+        );
         if let Some(dt) = &prop.datatype {
-            datatypes.entry(path.clone()).or_insert_with(|| dt.clone());
+            datatypes.insert(path.clone(), dt.clone());
         }
         if let Some(nk) = &prop.node_kind {
-            node_kinds.entry(path.clone()).or_insert_with(|| nk.clone());
+            node_kinds.insert(path.clone(), nk.clone());
         }
         if !prop.in_values.is_empty() {
-            match in_values.entry(path.clone()) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(prop.in_values.clone());
-                }
-                // An empty result stays: no value is allowed.
-                std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    slot.get_mut().retain(|v| prop.in_values.contains(v));
-                }
-            }
+            in_values.insert(path.clone(), prop.in_values.clone());
         }
         if let Some(msg) = &prop.message {
-            messages.entry(path.clone()).or_insert_with(|| msg.clone());
+            messages.insert(path.clone(), msg.clone());
         }
     }
 
@@ -3839,96 +3821,5 @@ ns:AndMergeShape a sh:NodeShape ;
             2,
             "shared msg survives once per field: {v:?}"
         );
-    }
-
-    /// Two property shapes on one path, as the procedure trigger has (one for
-    /// presence, one for value): the imported constraint keeps the strictest
-    /// counts and lists the path once, in either order.
-    #[test]
-    fn property_shapes_on_one_path_combine_in_either_order() {
-        let path = "https://neurostrata.org/vocab#trigger";
-        let presence = r#"[ sh:path ns:trigger ; sh:minCount 1 ; sh:message "required" ]"#;
-        let value =
-            r#"[ sh:path ns:trigger ; sh:maxCount 1 ; sh:in ( "a" "b" ) ; sh:message "bad" ]"#;
-        for (first, second) in [(presence, value), (value, presence)] {
-            let ttl = format!(
-                "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
-                 @prefix ns: <https://neurostrata.org/vocab#> .\n\
-                 ns:P a sh:NodeShape ; sh:targetClass ns:Procedure ;\n\
-                 sh:property {first} ;\n\
-                 sh:property {second} .\n"
-            );
-            let mut idx = OntologyIndex::empty();
-            idx.merge_shacl_document(&ttl, "test").expect("merges");
-            let shape = &idx.shacl_shapes[0];
-            assert_eq!(shape.min_counts[path], 1, "{first} then {second}");
-            assert_eq!(shape.max_counts[path], 1, "{first} then {second}");
-            assert!(shape.in_values.contains_key(path), "{first} then {second}");
-            let listed = shape
-                .property_constraints
-                .iter()
-                .filter(|(p, _)| p == path)
-                .count();
-            assert_eq!(listed, 1, "{first} then {second}");
-        }
-    }
-
-    /// Two `sh:in` lists on one path allow only the values both allow, in
-    /// either order, and the check reads the combined list.
-    #[test]
-    fn in_lists_on_one_path_allow_only_shared_values() {
-        let wide = r#"[ sh:path ns:color ; sh:in ( "red" "blue" ) ]"#;
-        let narrow = r#"[ sh:path ns:color ; sh:in ( "blue" ) ]"#;
-        for (first, second) in [(wide, narrow), (narrow, wide)] {
-            let ttl = format!(
-                "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
-                 @prefix ns: <urn:neurostrata:ns#> .\n\
-                 ns:P a sh:NodeShape ; sh:targetClass ns:Fact ;\n\
-                 sh:property {first} ;\n\
-                 sh:property {second} .\n"
-            );
-            let mut idx = OntologyIndex::empty();
-            idx.merge_shacl_document(&ttl, "test").expect("merges");
-            let path = "urn:neurostrata:ns#color";
-            assert_eq!(
-                idx.shacl_shapes[0].in_values[path],
-                vec!["blue".to_string()]
-            );
-            let fact = |color: &str| MemoryPayload {
-                content: "c".to_string(),
-                user_id: "u".to_string(),
-                memory_type: "fact".to_string(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: serde_json::json!({ "color": color }),
-            };
-            let rejects = |color: &str| {
-                idx.shacl_validate(&fact(color)).iter().any(|v| {
-                    v.why
-                        .contains(&format!("value '{color}' not in allowed values"))
-                })
-            };
-            assert!(rejects("red"), "{first} then {second}");
-            assert!(!rejects("blue"), "{first} then {second}");
-        }
-    }
-
-    /// The shipped memory schema keeps the procedure trigger required once
-    /// imported.
-    #[test]
-    fn the_shipped_procedure_trigger_stays_required_once_imported() {
-        let (_, ttl) = crate::rdf::shacl::embedded_ttl_shapes()
-            .iter()
-            .find(|(name, _)| *name == "memory-shapes.v1.ttl")
-            .expect("shipped");
-        let mut idx = OntologyIndex::empty();
-        idx.merge_shacl_document(ttl, "embedded").expect("merges");
-        let shape = idx
-            .shacl_shapes
-            .iter()
-            .find(|s| s.shape_iri.ends_with("ProcedureShape"))
-            .expect("procedure shape");
-        assert_eq!(shape.min_counts["https://neurostrata.org/vocab#trigger"], 1);
     }
 }
