@@ -1296,8 +1296,8 @@ describe('Golden Rules asked from the daemon', () => {
       // Without a limit the text alone counts; with one the id and 8 bytes too.
       assert.deepEqual(ask({}), ['r1', 'r2'])
       assert.deepEqual(ask({ max_bytes: 6500 }), ['r1'])
-      assert.deepEqual(ask({ max_bytes: 30720 }), ['r1', 'r2'])
-      assert.equal(ask({ max_bytes: 30721 }), false)
+      assert.equal(ask({ max_bytes: 6501 }), false)
+      assert.deepEqual(ask({ skip: ['r1'] }), ['r2'])
     })
 
     for (const [harness, size] of [
@@ -1363,64 +1363,116 @@ describe('Golden Rules asked from the daemon', () => {
     }
     const TOOLS = Array(3).fill('PostToolUse')
 
-    for (const [name, harness, big, mid] of [
-      ['claude', 'claude', rule('big', 12000), rule('mid', 8000, 'y')],
-      ['codex', 'codex', rule('big', 9000), rule('mid', 7000, 'y')],
-      ['github-cli', 'github-cli', rule('big', 12000), rule('mid', 9000, 'y')],
+    const escaped = (id, size, brackets) => ({
+      id,
+      text: '['.repeat(brackets) + 'e'.repeat(size - brackets)
+    })
+    // `fits` arrive whole, once each; `never` are named on every hook that
+    // shows no other rule.
+    for (const [name, harness, never, fits] of [
       [
-        'claude, both of 2 bytes a letter',
+        'codex, one that escaping makes too long',
+        'codex',
+        [escaped('big', 5500, 1100)],
+        [rule('b', 6000, 'y')]
+      ],
+      [
+        'codex, with a short one last',
+        'codex',
+        [escaped('big', 5500, 1100)],
+        [rule('b', 6000, 'y'), rule('c', 1000, 'z')]
+      ],
+      [
+        'codex, two too long',
+        'codex',
+        [rule('big', 9000), escaped('big2', 5500, 1100)],
+        [rule('b', 6000, 'y')]
+      ],
+      ['codex, long', 'codex', [rule('big', 9000)], [rule('b', 7000, 'y')]],
+      [
+        'claude, one that escaping makes too long',
         'claude',
-        rule('big', 12000, '\u00e8'),
-        rule('mid', 9000, '\u00e9')
+        [escaped('big', 5500, 2400)],
+        [rule('b', 6000, 'y')]
+      ],
+      [
+        'claude, with a short one last',
+        'claude',
+        [escaped('big', 5500, 2400)],
+        [rule('b', 6000, 'y'), rule('c', 1000, 'z')]
+      ],
+      ['claude, long', 'claude', [rule('big', 12000)], [rule('b', 8000, 'y')]],
+      [
+        'claude, non-ASCII',
+        'claude',
+        [rule('big', 12000)],
+        [rule('b', 9000, '\u00e9'), rule('c', 9500, '\u8a9e')]
+      ],
+      [
+        'github-cli, long',
+        'github-cli',
+        [rule('big', 12000)],
+        [rule('b', 9000, 'y')]
       ]
     ]) {
+      const rules = [...never, ...fits]
       const count = (texts, { text }) => texts.join('').split(text).length - 1
 
-      it(`a rule behind one over the limit arrives once, and that one stays named: ${name}`, () =>
-        withHook([big, mid], async ({ core, daemon }) => {
+      it(`every rule that fits arrives behind one that never does: ${name}`, () =>
+        withHook(rules, async ({ core, daemon }) => {
           const texts = await hookTexts(core, harness, TOOLS)
-          assert.ok(texts[0].includes(mid.text), texts[0].slice(0, 300))
-          assert.equal(count(texts, mid), 1)
-          assert.equal(count(texts, big), 0)
-          for (const text of texts.slice(1)) assert.match(text, /ids:big \|/)
+          for (const each of fits) assert.equal(count(texts, each), 1, each.id)
+          for (const text of texts) assert.ok(!/xxx|%5B/.test(text))
+          const names = never.map((each) => each.id).join()
+          assert.match(
+            texts.at(-1),
+            new RegExp(`ids:${names} \\| not shown in`)
+          )
           assertAllAnswered(daemon)
         }))
 
-      it(`an older daemon refuses the longer limit once, and both stay named: ${name}`, () =>
-        withHook([big, mid], async ({ core, daemon }) => {
-          daemon.maxLimit = 6500
+      it(`an older daemon that ignores skip: the rules are named: ${name}`, () =>
+        withHook(rules, async ({ core, daemon }) => {
+          daemon.knowsSkip = false
           const texts = await hookTexts(core, harness, TOOLS)
-          for (const text of texts)
-            assert.match(text, /count=2 \| ids:big,mid \| not shown in this/)
-          assert.equal(daemon.refused.length, 1)
-          assert.ok(daemon.refused[0].max_bytes > 6500)
-          assert.deepEqual(daemon.settled, [])
-          // What the refused call carried is given back all the same.
-          for (const id of daemon.refused[0].forget_request ?? [])
-            assert.ok(daemon.givenBack.includes(id), id)
-          for (const id of daemon.recorded)
-            assert.ok(daemon.givenBack.includes(id), id)
+          for (const text of texts.slice(1)) assert.match(text, /ids:big,/)
+          for (const text of texts) assert.ok(!/xxx|%5B/.test(text))
+          assert.ok(daemon.calls.length <= 4 * TOOLS.length)
+          assertAllAnswered(daemon)
         }))
     }
 
-    // The daemon can't leave out the first rule here, so nothing can be
-    // recorded: a start shows the second one, a tool hook would repeat it.
-    it('a wide rule that takes more bytes than the one over the limit arrives at every start', () =>
+    it('many rules that do not fit the little room left take a few asks only', () =>
       withHook(
-        [rule('big', 12000), rule('wide', 9000, '\u00e9'), RULE],
+        Array.from({ length: 40 }, (_, i) => rule(`r${i}`, 600)),
         async ({ core, daemon }) => {
-          const wide = '\u00e9'.repeat(9000)
-          const names = ['SessionStart', ...TOOLS, 'SessionStart']
-          const texts = await hookTexts(core, 'claude', names)
-          assert.deepEqual(
-            texts.map((text) => text.includes(wide)),
-            [true, false, false, false, true]
-          )
-          assert.ok(texts.every((text) => text.length <= 10000))
-          assert.equal(texts.join('').split(RULE.text).length, 2)
-          for (const text of texts.slice(1, 4))
-            assert.match(text, /ids:big,wide/)
-          assertAllAnswered(daemon)
+          const reply = { additionalContext: 'h'.repeat(9600) }
+          const event = { session_id: 's1' }
+          await core.addHookRules('claude', 'PostToolUse', event, reply)
+          assert.match(reply.additionalContext, /count=40 \| ids:r0,/)
+          assert.ok(daemon.calls.length <= 8, String(daemon.calls.length))
+        }
+      ))
+
+    it('a rule changed since the brief that a subagent start does not show is named', () =>
+      withHook(
+        [rule('a', 4000), rule('b', 2000, 'y'), rule('c', 2000, 'z')],
+        async ({ core, daemon }) => {
+          const line = ({ id, text }) => `  - [rule] \`${id}\`: ${text}`
+          const brief = `Rules:\n${daemon.rules.map(line).join('\n')}`
+          daemon.rules = [...daemon.rules]
+          daemon.rules[2] = rule('c', 2000, 'n')
+          const event = { session_id: 's1', agent_id: 'a1' }
+          const reply = { additionalContext: brief }
+          await core.addHookRules('claude', 'SubagentStart', event, reply)
+          assert.match(reply.additionalContext, /count=1 \| ids:c \|/)
+          assert.ok(reply.additionalContext.endsWith(brief))
+          await core.hookReplyWritten()
+          core.deferHookReplyConfirmation()
+          const next = {}
+          await core.addHookRules('claude', 'PostToolUse', event, next)
+          assert.ok(next.additionalContext.includes('n'.repeat(2000)))
+          assert.ok(!/xxx|yyy/.test(next.additionalContext))
         }
       ))
 
@@ -1975,16 +2027,16 @@ describe('Golden Rules asked from the daemon', () => {
     })
   })
 
-  it('max_bytes is kept within 1 to 30,720', async () => {
+  it('max_bytes is kept within 1 to 6,500', async () => {
     await withDaemon(
       () => okReply(),
       async ({ core, calls }) => {
-        for (const maxBytes of [30721, Infinity, 6501, 10.5, 1, 0, -5, NaN])
+        for (const maxBytes of [6501, Infinity, 6500, 10.5, 1, 0, -5, NaN])
           await core.fetchGoldenRules({ ...tracked, maxBytes })
         await core.fetchGoldenRules(tracked)
         assert.deepEqual(
           calls.map((args) => args.max_bytes),
-          [30720, 30720, 6501, 10, 1, 1, 1, 1, undefined]
+          [6500, 6500, 6500, 10, 1, 1, 1, 1, undefined]
         )
         assert.equal('max_bytes' in calls.at(-1), false)
       }

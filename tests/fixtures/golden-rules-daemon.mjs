@@ -487,22 +487,15 @@ export function trackedRules(rules) {
     settled: [],
     givenBack: [],
     held: new Map(),
-    // An older daemon takes 6,500 at most.
-    maxLimit: 30_720,
-    refused: []
+    // An older daemon ignores `skip`.
+    knowsSkip: true
   }
   state.answer = (args) => {
     const rulesCall = args.trigger === 'golden_rules'
     const limit = args.max_bytes
     // Refused before anything in the call is applied.
-    if (
-      rulesCall &&
-      limit !== undefined &&
-      !(limit >= 1 && limit <= state.maxLimit)
-    ) {
-      state.refused.push(args)
+    if (rulesCall && limit !== undefined && !(limit >= 1 && limit <= 6500))
       return { ok: false, trigger: 'golden_rules', give_backs_applied: false }
-    }
     const key = `${args.session_id}|${args.agent_id ?? ''}`
     const held = state.held.get(key) ?? new Map()
     state.held.set(key, held)
@@ -534,6 +527,10 @@ export function trackedRules(rules) {
     let used = 0
     for (const rule of state.rules) {
       if (!args.stateless && isHeld(rule)) continue
+      if (state.knowsSkip && args.skip?.includes(rule.id)) {
+        notShown.push({ id: rule.id })
+        continue
+      }
       const size = ruleBytes(rule, max !== undefined)
       const first = max === undefined && chosen.length === 0
       if (first || used + size <= (max ?? 6500)) {

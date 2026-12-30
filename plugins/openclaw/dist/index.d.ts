@@ -709,8 +709,6 @@ export declare class NeuroStrataMCPClient {
     /** The last call to end ran into its time limit. In memory only: the next
      *  hook is a new process and asks again. */
     hangs: boolean;
-    /** The daemon refused a `max_bytes` over 6,500, so it is not asked again. */
-    shortLimitOnly: boolean;
     /** Project folder with pending lifecycle reports to flush before next call. */
     private pendingRoot;
     /** Lifecycle reports that empty context, sent but not answered yet. */
@@ -1367,6 +1365,8 @@ export declare function fetchGoldenRules(opts: {
     agentId?: string | null;
     mode: 'tracked' | 'whole';
     maxBytes?: number;
+    /** Ids the reply leaves out: they stay owed and are in `notShown`. */
+    skip?: string[];
     contextEmptied?: boolean;
     deadlineMs?: number;
 }): Promise<GoldenRulesReply>;
@@ -1389,9 +1389,9 @@ export declare function hookRoom(harness: string, event: string): number;
  * those behind one that fits no hook. The last three may take `hardRoom`, for
  * which the caller drops other text. A whole rule goes before the line that
  * names the rest. A rule over `hardRoom` goes whole with `noHardLimit`;
- * otherwise it stays owed, and a hook that shows no rule names it, given room
- * for one id, and counts the owed ones. A rule behind such a one that takes
- * more bytes (non-ASCII text) comes at each start only, unrecorded. Without any limit (`room` Infinity, Copilot CLI's session start) a
+ * otherwise it stays owed, the hook asks again without it, and a hook that
+ * shows no rule names it, given room for one id, and counts the owed ones.
+ * Without any limit (`room` Infinity, Copilot CLI's session start) a
  * context that owes every rule takes the whole list at once: the hooks after it
  * have a limit that a long rule never fits.
  * `size` measures text in the unit of the rooms.
@@ -1415,9 +1415,6 @@ export declare function rulesForHook(opts: {
     deadlineMs?: number;
     undelivered?: boolean;
     start?: boolean;
-    /** This event comes once per context, so a rule that can't be recorded may
-     *  be shown: it comes again with the next such event only. */
-    once?: boolean;
     /** The launch brief in the same reply: a rule it holds whole is not added
      *  again, only recorded. */
     brief?: string;
