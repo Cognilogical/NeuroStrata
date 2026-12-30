@@ -3601,7 +3601,8 @@ pub fn mcp_tools_list_result() -> Value {
                         "max_solutions": { "type": "integer", "description": "Maximum number of solutions to return (default 1000)." },
                         "max_dataset_quads": { "type": "integer", "description": "Maximum dataset quads to load (default 250000)." },
                         "max_algebra_nodes": { "type": "integer", "description": "Maximum SPARQL algebra nodes (default 1000)." },
-                        "federated": { "type": "boolean", "description": "When true, execute via the federated SPARQL SERVICE gateway. Defaults to false." }
+                        "federated": { "type": "boolean", "description": "When true, execute via the federated SPARQL SERVICE gateway. Defaults to false." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers). Local queries return only rows this principal may read." }
                     },
                     "required": ["query"]
                 }
@@ -10523,7 +10524,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
 }
 
 pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    use crate::rdf::sparql::execute_sparql_query_with_config;
+    use crate::rdf::sparql::execute_sparql_query_as;
 
     let query = match arguments.get("query").and_then(|v| v.as_str()) {
         Some(q) => q.to_string(),
@@ -10635,7 +10636,9 @@ pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn Vector
         }
     }
 
-    let execution = execute_sparql_query_with_config(
+    // Local queries see only the rows the caller may read, as search does.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
+    let execution = execute_sparql_query_as(
         ladybug_store,
         &namespace,
         &query,
@@ -10643,6 +10646,7 @@ pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn Vector
         include_retired,
         include_archived,
         cfg,
+        &principal,
     )
     .await;
     match execution {

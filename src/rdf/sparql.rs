@@ -103,11 +103,37 @@ pub fn compute_memory_salience(metadata: &serde_json::Value, now: i64) -> f64 {
     ((1.0 + access_term + feedback) * neural_gain).max(0.0)
 }
 
-/// Async projection with metadata mapping (for custom functions).
+/// Async projection with metadata mapping (for custom functions), built as
+/// `admin`, which reads every row.
 pub async fn project_sparql_dataset_with_meta_async(
     namespace: &str,
     include_retired: bool,
     include_archived: bool,
+    store: &crate::store::ladybug::LadybugStore,
+) -> Result<
+    (
+        Dataset,
+        std::collections::HashMap<String, serde_json::Value>,
+    ),
+    String,
+> {
+    project_sparql_dataset_for_principal_async(
+        namespace,
+        include_retired,
+        include_archived,
+        "admin",
+        store,
+    )
+    .await
+}
+
+/// Async projection with metadata mapping, holding only the rows `principal`
+/// may read (`rebac::can_read_memory`).
+pub async fn project_sparql_dataset_for_principal_async(
+    namespace: &str,
+    include_retired: bool,
+    include_archived: bool,
+    principal: &str,
     store: &crate::store::ladybug::LadybugStore,
 ) -> Result<
     (
@@ -138,8 +164,8 @@ pub async fn project_sparql_dataset_with_meta_async(
         .as_secs() as i64;
 
     // A memory reaches the projection only when it clears every row-level
-    // filter: active generation, not retired/archived/mesh-conflicting, and
-    // not a registry row.
+    // filter: active generation, not retired/archived/mesh-conflicting, not a
+    // registry row, and readable by `principal`.
     let passes = |m: &crate::traits::SearchResult| -> bool {
         crate::store::ladybug::is_active_scoped_row(
             &m.id,
@@ -155,6 +181,7 @@ pub async fn project_sparql_dataset_with_meta_async(
             && (include_archived || !is_archived(&m.payload.metadata))
             && !is_mesh_conflicting(&m.payload.metadata)
             && !crate::registry::is_registry_row(&m.payload.metadata)
+            && crate::rebac::can_read_memory(principal, &m.payload.user_id, &m.payload.metadata)
     };
 
     // Best active generation per bare_id among passing rows (dedup key: keep
@@ -260,7 +287,7 @@ pub async fn project_sparql_dataset_with_meta_async(
     };
     let tax_view = if has_concepts {
         Some(crate::rdf::taxonomy::build_principal_taxonomy_view(
-            &kept_rows, &edges, "admin",
+            &kept_rows, &edges, principal,
         ))
     } else {
         None
@@ -580,7 +607,7 @@ pub async fn execute_sparql_query(
 
 /// Evaluate a SPARQL query over the projected namespace dataset with an
 /// explicit `SparqlConfig`, letting callers apply per-request budget
-/// overrides without resorting to environment mutation.
+/// overrides without resorting to environment mutation. Runs as `admin`.
 pub async fn execute_sparql_query_with_config(
     store: &crate::store::ladybug::LadybugStore,
     namespace: &str,
@@ -589,6 +616,31 @@ pub async fn execute_sparql_query_with_config(
     include_retired: bool,
     include_archived: bool,
     config: SparqlConfig,
+) -> Result<(String, usize, bool, bool), String> {
+    execute_sparql_query_as(
+        store,
+        namespace,
+        query_str,
+        format,
+        include_retired,
+        include_archived,
+        config,
+        "admin",
+    )
+    .await
+}
+
+/// `execute_sparql_query_with_config` over only the rows `principal` may read.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sparql_query_as(
+    store: &crate::store::ladybug::LadybugStore,
+    namespace: &str,
+    query_str: &str,
+    format: QueryResultsFormat,
+    include_retired: bool,
+    include_archived: bool,
+    config: SparqlConfig,
+    principal: &str,
 ) -> Result<(String, usize, bool, bool), String> {
     // Parse the SPARQL query using spargebra with pre-registered prefixes
     let query = parser_with_prefixes()
@@ -612,9 +664,14 @@ pub async fn execute_sparql_query_with_config(
     // handles SELECT/ASK/CONSTRUCT/DESCRIBE only, so an UPDATE input errors here.
 
     // Build the dataset from namespace projection (live LadybugDB) with meta mapping
-    let (dataset, meta_map) =
-        project_sparql_dataset_with_meta_async(namespace, include_retired, include_archived, store)
-            .await?;
+    let (dataset, meta_map) = project_sparql_dataset_for_principal_async(
+        namespace,
+        include_retired,
+        include_archived,
+        principal,
+        store,
+    )
+    .await?;
     let meta_arc = std::sync::Arc::new(meta_map);
 
     if dataset.len() > config.max_dataset_quads {

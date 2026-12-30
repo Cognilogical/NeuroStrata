@@ -134,7 +134,7 @@ The daemon's MCP route dispatches through `process_mcp_request_with_watch_and_pr
 - `neurostrata_import_scip` — import SCIP code graph data.
 - `neurostrata_ingest_scip` — ingest a compiler-produced SCIP protobuf index (.scip) into a namespace, linking exact cross-file/cross-module definitions, references, and implementations onto code_ast symbols.
 - `neurostrata_graphql_query` — execute GraphQL queries against the ontology.
-- `neurostrata_sparql_query` — run SPARQL 1.1 ask offline.
+- `neurostrata_sparql_query` — run a SPARQL 1.1 query offline. A local query (no `federated`) sees only the rows the caller may read; an admin caller may pass `principal` to query as someone else.
 
 ## Enterprise Ontology, Digital Twins, Scenarios & Kinetic Actions
 
