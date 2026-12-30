@@ -111,6 +111,15 @@ export async function longRuleSessions(a, beside) {
   return Object.assign(resumed, all)
 }
 
+/** Copilot CLI's context window for a session that shall compact: the size a
+ *  `reportsFull` turn reports is over both thresholds, the real one is not. */
+export const SMALL_WINDOW = {
+  COPILOT_PROVIDER_MAX_PROMPT_TOKENS: '80000',
+  // At the second one it waits for the summary before it goes on.
+  COPILOT_BACKGROUND_COMPACTION_THRESHOLD: '0.7',
+  COPILOT_BUFFER_EXHAUSTION_THRESHOLD: '0.72'
+}
+
 /** Copilot CLI only: a small context window, so it compacts on its own after
  *  the second call, in a session that claims no task. Then one more tool
  *  call, whose hook can bring back what the compaction dropped. */
@@ -123,14 +132,7 @@ export async function compactedSession(a) {
     [look, () => ({ ...look(), reportsFull: true }), look, { say: 'Done.' }],
     false,
     '-compacted',
-    {
-      env: {
-        COPILOT_PROVIDER_MAX_PROMPT_TOKENS: '80000',
-        // At the second one it waits for the summary before it goes on.
-        COPILOT_BACKGROUND_COMPACTION_THRESHOLD: '0.7',
-        COPILOT_BUFFER_EXHAUSTION_THRESHOLD: '0.72'
-      }
-    }
+    { env: SMALL_WINDOW }
   )
   return Object.assign(s, { project: p })
 }

@@ -60,6 +60,7 @@ import { kept, restart, start } from './smoke/program.mjs'
 import {
   autoCompactSession,
   clearSession,
+  compactedSubagent,
   gateSession,
   subagentSession,
   twoSessions,
@@ -225,6 +226,7 @@ const planned = [
   ['worktree', [claude, opencode]],
   ['child', [claude, codex, opencode, copilot]],
   ['child-both', [copilot]],
+  ['child-compacted', [codex, copilot]],
   ['resume', [claude, codex, copilot]],
   ['resumed', [claude, codex, copilot]],
   ['both', [copilot]],
@@ -469,6 +471,12 @@ await agentChecks(
   once(() => subagentSession(copilot, true)),
   [['subagent-rule-both', ['kept']]]
 )
+for (const a of [codex, copilot])
+  await agentChecks(
+    a,
+    once(() => compactedSubagent(a)),
+    [['subagent-compacted', ['kept']]]
+  )
 for (const a of [codex, opencode])
   await agentChecks(
     a,

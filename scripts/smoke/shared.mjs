@@ -12,7 +12,7 @@ import {
   state
 } from './context.mjs'
 import { judge, runSession } from './agents.mjs'
-import { addClaudeHooks } from './copilot.mjs'
+import { SMALL_WINDOW, addClaudeHooks } from './copilot.mjs'
 import { makeProject, readTask, sessionToken } from './daemon.mjs'
 import {
   CLAIMED,
@@ -232,32 +232,33 @@ export async function gateSession(a) {
   return Object.assign(await runSession(a, p, turns, false, '-gate'), s)
 }
 
+/** Whose request it is shows in its first user message: the parent's is the
+ *  prompt, the subagent's is what the parent asked it. The subagent starts
+ *  without the parent's history. */
+function fromChild(a, p, model, index) {
+  const body = model?.work[index]?.body ?? {}
+  const said = (body.messages ?? body.input ?? [])
+    .filter((m) => m.role === 'user')
+    .map((m) => JSON.stringify(m.content ?? ''))
+  // Codex sends the subagent its task encrypted, so only the parent's
+  // prompt tells them apart there.
+  return (
+    !said.some((t) => t.includes('Please start.')) &&
+    (a.encryptsTasks ||
+      said.some((t) => t.includes(`Please look at ${p.plain}.`)))
+  )
+}
+
 /** The agent's own subagent: it must be told its parent's task and no
  *  other, and the parent's claim must outlive it. */
 export async function subagentSession(a, beside = false) {
   const p = await caseProject(a, beside ? 'child-both' : 'child')
   if (beside) await addClaudeHooks(p)
   const s = { at: {}, project: p }
-  const asked = `Please look at ${p.plain}.`
-  // Whose request it is shows in its first user message: the parent's is
-  // the prompt, the subagent's is what the parent asked it. The subagent
-  // starts without the parent's history.
-  const fromChild = (index) => {
-    const body = s.model?.work[index]?.body ?? {}
-    const said = (body.messages ?? body.input ?? [])
-      .filter((m) => m.role === 'user')
-      .map((m) => JSON.stringify(m.content ?? ''))
-    // Codex sends the subagent its task encrypted, so only the parent's
-    // prompt tells them apart there.
-    return (
-      !said.some((t) => t.includes('Please start.')) &&
-      (a.encryptsTasks || said.some((t) => t.includes(asked)))
-    )
-  }
   // The parent waits for its subagent in Claude Code and goes on in OpenCode;
   // the order is read from each request, not assumed.
   const next = async (index) => {
-    if (fromChild(index)) {
+    if (fromChild(a, p, s.model, index)) {
       if (s.at.child !== undefined) {
         s.at.childAgain ??= index
         return { say: 'Looked.' }
@@ -321,6 +322,37 @@ export async function subagentSession(a, beside = false) {
     }
   )
   return Object.assign(session, s)
+}
+
+/** Copilot CLI and Codex: a subagent compacts on its own, then calls one more
+ *  tool, whose hook can bring back the rules its brief held. */
+export async function compactedSubagent(a) {
+  const p = await caseProject(a, 'child-compacted')
+  const s = { project: p, child: [] }
+  let model, spawned, waited
+  const next = (index) => {
+    model.turns.unshift(next)
+    if (fromChild(a, p, model, index)) {
+      const nth = s.child.push(index)
+      if (nth > 3) return { say: 'Looked.' }
+      return { ...a.look(p, p.plain), reportsFull: nth === 2 }
+    }
+    if (!spawned) {
+      spawned = true
+      return a.spawn(p)
+    }
+    if (a.waitChild && !waited) {
+      waited = true
+      return a.waitChild
+    }
+    return { say: 'Done.' }
+  }
+  const more = { env: SMALL_WINDOW, onModel: (m) => (model = m) }
+  // Codex's gate refuses the shell call the parent waits with unless it has a
+  // claimed task.
+  const turns = a.waitChild ? [claimTurn(a, p), next] : [next]
+  const label = '-child-compacted'
+  return Object.assign(await runSession(a, p, turns, false, label, more), s)
 }
 
 /** Claude Code and OpenCode: the session runs in a second git worktree
@@ -486,6 +518,22 @@ export const sharedChecks = {
     }
     const n = s.model.added(childAgain, now)
     judge(s, n === 1, `the subagent held the corrected rule ${n} times`)
+  },
+  'subagent-compacted'(s, a, p) {
+    const [first, before, after, later] = s.child
+    judge(s, later !== undefined, `the subagent asked ${s.child.length} times`)
+    const size = (i) => {
+      const { messages, input } = s.model.work[i].body
+      return (messages ?? input).length
+    }
+    judge(s, size(after) < size(before), 'the subagent did not compact')
+    const text = ruleText(p.rule)
+    judge(s, s.model.added(first, text) > 0, 'it started without the rule')
+    judge(
+      s,
+      s.model.added(later, text) > 0,
+      "the subagent's request after its first tool call since the compaction did not hold the whole rule"
+    )
   },
   'subagent-rule'(s, a) {
     const { child, childAgain, parentLast } = s.at
