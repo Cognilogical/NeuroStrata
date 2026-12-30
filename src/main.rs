@@ -7079,6 +7079,10 @@ mod tests {
         true
     }
 
+    /// A smoke test under load: probes a just-dropped lock while other
+    /// threads fork children, as parallel tests do. Forks are not frequent
+    /// enough to hit the release window on every run, so it shows the probe
+    /// copes with that load, not that each retry is needed.
     #[test]
     fn a_dropped_lock_reads_free_while_other_tests_spawn_children() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7091,11 +7095,14 @@ mod tests {
         }
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let spawned = std::sync::Arc::new(AtomicUsize::new(0));
+        // Children that could not be killed or reaped in time.
+        let unreaped = std::sync::Arc::new(AtomicUsize::new(0));
         let stop_guard = StopOnDrop(stop.clone());
         let spawners: Vec<_> = (0..4)
             .map(|_| {
                 let stop = stop.clone();
                 let spawned = spawned.clone();
+                let unreaped = unreaped.clone();
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
                         let Ok(mut child) =
@@ -7130,6 +7137,9 @@ mod tests {
                                 std::thread::sleep(std::time::Duration::from_millis(5));
                             }
                         }
+                        if !matches!(child.try_wait(), Ok(Some(_))) {
+                            unreaped.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 })
             })
@@ -7140,9 +7150,17 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(spawned.load(Ordering::Relaxed) > 0, "no child was spawned");
+        // Probe at least 200 times and until 8 more children have started,
+        // so the probes overlap spawning however fast they run.
         let spawned_before_probes = spawned.load(Ordering::Relaxed);
+        let probe_until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut probes = 0;
         let mut stuck = 0;
-        for _ in 0..200 {
+        while probes < 200
+            || (spawned.load(Ordering::Relaxed) - spawned_before_probes < 8
+                && std::time::Instant::now() < probe_until)
+        {
+            probes += 1;
             let root = std::env::temp_dir().join(format!("ns-spawn-lock-{}", uuid::Uuid::new_v4()));
             let db = root.join("ladybug.db");
             drop(take_daemon_lock(&db).expect("take the lock"));
@@ -7159,6 +7177,11 @@ mod tests {
         assert!(
             spawned_during_probes > 0,
             "no child was spawned while the probes ran"
+        );
+        assert_eq!(
+            unreaped.load(Ordering::Relaxed),
+            0,
+            "a child was not killed and reaped"
         );
         assert_eq!(stuck, 0, "a dropped lock stayed held");
     }
