@@ -874,6 +874,12 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                     id.is_some(),
                                 )
                                 .await
+                            } else if arguments.get("skip").is_some() {
+                                serde_json::json!({
+                                    "ok": false,
+                                    "error": "skip is only for trigger golden_rules",
+                                })
+                                .to_string()
                             } else if is_file_touch {
                                 file_touch_plan(&arguments, &store, &delivered).await
                             } else {
@@ -3903,7 +3909,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "file_path": { "type": "string", "description": "Optional governed file path." },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths. With trigger file_touch: the files the tool call touches, as neurostrata_memories_for_file takes a path." },
                         "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
-                        "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown. For golden_rules: an integer 1-30720, a hard limit on the rules chosen, charging each rule's id bytes + text bytes + 8 (memory types, delivery keys and the JSON around them are not counted); a rule that does not fit is left out and named in not_shown, so a rule over max_bytes is never sent under it. Without it the budget is 6,500 bytes of rule text and the first owed rule is sent whole at any size: when a reply with max_bytes sends nothing but not_shown is not empty, call again without max_bytes." },
+                        "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown. For golden_rules: an integer 1-6500, a hard limit on the rules chosen, charging each rule's id bytes + text bytes + 8 (memory types, delivery keys and the JSON around them are not counted); a rule that does not fit is left out and named in not_shown, so a rule over max_bytes is never sent under it. Without it the budget is 6,500 bytes of rule text and the first owed rule is sent whole at any size: when a reply with max_bytes sends nothing but not_shown is not empty, call again without max_bytes." },
                         "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale from the context plan." },
                         "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
                         "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
@@ -3914,7 +3920,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
                         "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
                         "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
-                        "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Its handler reads only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless (the receipt and the mesh recorder read their usual arguments). \"golden_rules\": the Golden Rules (the global rules and the project's pinned rules) this context does not hold yet, each whole, as JSON data: golden_rules (id, memory_type, text, delivery_key) in rank order; not_shown, the id of each owed rule left out because it did not fit (read it whole with neurostrata_get_memory and its id: an id that names its namespace (<namespace>::...) with that namespace, since any other namespace refuses it; any other id first with namespace \"global\", then with the request's namespace if global has no such row: when both hold the id, the reply chose the global row); give_backs_applied; and trigger. Rules are those the authenticated principal may read, through neurostrata_task_claim's access check (unlike a claim, a principal argument is not read). A tracked call shares the delivery record of neurostrata_task_claim and neurostrata_task_create both ways: a rule one of them sent this context is not sent again here, and the other way round in their golden_rules (their subagent_prompt_injection still quotes every Golden Rule whole). A rule sent here is also left out of a later file_touch and a later snapshot's body, but a rule file_touch or a snapshot sent is still owed here (they record no metadata key). namespace is required (no default to global). Only trigger, namespace, session_id, agent_id, request_id, pending, settled, forget_request, stateless, give_back_only, max_bytes, whole_list and reports_resets are read; a value of the wrong kind refuses the call with nothing applied. A JSON-RPC notification (no id) reads, applies and records nothing." },
+                        "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Its handler reads only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless (the receipt and the mesh recorder read their usual arguments). \"golden_rules\": the Golden Rules (the global rules and the project's pinned rules) this context does not hold yet, each whole, as JSON data: golden_rules (id, memory_type, text, delivery_key) in rank order; not_shown, the id of each owed rule left out because it did not fit or was in skip (read it whole with neurostrata_get_memory and its id: an id that names its namespace (<namespace>::...) with that namespace, since any other namespace refuses it; any other id first with namespace \"global\", then with the request's namespace if global has no such row: when both hold the id, the reply chose the global row); give_backs_applied; and trigger. Rules are those the authenticated principal may read, through neurostrata_task_claim's access check (unlike a claim, a principal argument is not read). A tracked call shares the delivery record of neurostrata_task_claim and neurostrata_task_create both ways: a rule one of them sent this context is not sent again here, and the other way round in their golden_rules (their subagent_prompt_injection still quotes every Golden Rule whole). A rule sent here is also left out of a later file_touch and a later snapshot's body, but a rule file_touch or a snapshot sent is still owed here (they record no metadata key). namespace is required (no default to global). Only trigger, namespace, session_id, agent_id, request_id, pending, settled, forget_request, stateless, give_back_only, max_bytes, skip, whole_list and reports_resets are read; a value of the wrong kind refuses the call with nothing applied. A JSON-RPC notification (no id) reads, applies and records nothing." },
                         "session_id": { "type": "string", "description": "file_touch and golden_rules: the caller's session; without it the call is stateless. file_touch: the daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now; the reply names the epoch in context_epoch. golden_rules: rules this session's context already holds are left out and not listed; a session whose start or compaction the daemon was not told about is untracked (every call gets the same first batch and nothing is recorded) unless the call sends reports_resets: true; a blank one is always untracked." },
                         "agent_id": { "type": "string", "description": "file_touch and golden_rules: a subagent's id. file_touch: a subagent has its own context, so its own delivered set. golden_rules: with reports_resets: true a subagent has its own record, apart from its parent's; without it a subagent's call is untracked (it gets the rules, nothing is recorded). A blank or non-string one is refused." },
                         "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
@@ -3924,7 +3930,8 @@ pub fn mcp_tools_list_result() -> Value {
                         "request_id": { "type": "string", "description": "file_touch and golden_rules: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments. golden_rules: required when pending is true, stateless or not; this id and every settled and forget_request entry is trimmed of spaces and tabs and must then be non-blank printable ASCII without spaces (0x21-0x7E) of at most 128 bytes, with at most 64 entries per array; request_id may not be \"*\" (file_touch too: \"*\" is the wildcard give-back)." },
                         "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session (with a tracked agent_id, for that subagent only) and refuses the record of a call still in flight, a recovery path when a caller lost a request_id." },
                         "give_back_only": { "type": "boolean", "default": false, "description": "golden_rules only: apply settled and forget_request, then return an empty reply without reading or recording any rule." },
-                        "whole_list": { "type": "boolean", "default": false, "description": "golden_rules only: every rule in this one reply, whole, with not_shown empty and whole_list: true echoed, for a host that rebuilds its prompt on every model call. It needs stateless: true and cannot be combined with max_bytes; either refuses the call. The reply has no echo unless it was applied." },
+                        "skip": { "type": "array", "items": { "type": "string" }, "maxItems": 1024, "description": "golden_rules only (any other plan refuses it): ids of rules the caller can't show in this hook, spelled as a reply spelled them. They are left out of the selection, take no budget and are never recorded for this request; those still owed stay in not_shown. The rest is picked as usual, so without max_bytes the first remaining rule is whole at any size. Unknown ids are ignored. Cannot be combined with whole_list." },
+                        "whole_list": { "type": "boolean", "default": false, "description": "golden_rules only: every rule in this one reply, whole, with not_shown empty and whole_list: true echoed, for a host that rebuilds its prompt on every model call. It needs stateless: true and cannot be combined with max_bytes or skip; each refuses the call. The reply has no echo unless it was applied." },
                         "reports_resets": { "type": "boolean", "default": false, "description": "golden_rules only: true promises that the caller reports this context's clears and compactions (neurostrata_session_report, or forget_request \"*\"). The call is then tracked for a subagent (agent_id) and for a session the daemon does not know, as after a daemon restart; and a rule changed back to an earlier text is sent again, unless both changes fell between two such calls (it can then count as held until the next reset). After the session's end was reported, nothing is left out or recorded until it starts or resumes. The reply carries tracked only when this argument is sent. Sent as true: tracked is false with stateless, without a session_id or after the session's end, and true otherwise. Sent as false: tracked is also false for a subagent and for a session the daemon was not told about." }
                     },
                     "required": ["namespace"]
@@ -40207,6 +40214,33 @@ mod context_plan_tests {
         }
     }
 
+    /// Only golden_rules can skip rules: any other plan refuses the argument.
+    #[tokio::test]
+    async fn context_plan_skip_is_for_golden_rules_only() {
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        for trigger in [json!("file_touch"), json!(null)] {
+            let args = json!({
+                "namespace": "ns", "trigger": trigger, "files": ["src/a.rs"], "skip": ["gr:project"]
+            });
+            let params = json!({"name": "neurostrata_context_plan", "arguments": args});
+            let id = Some(json!(1));
+            let response = golden_request(&store, &ledger, "alice", id, "tools/call", params).await;
+            let text = response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("text: {response}"));
+            let reply: Value = serde_json::from_str(text).expect("json");
+            assert_eq!(reply["ok"], json!(false), "{reply}");
+            assert!(
+                reply["error"].as_str().is_some_and(|e| e.contains("skip")),
+                "{reply}"
+            );
+        }
+        let args = json!({"namespace": "ns", "skip": ["gr:project"]});
+        let reply = golden_reply(&golden_call(&store, &ledger, "alice", args).await);
+        assert_eq!(golden_ids(&reply), ["gr:global"], "{reply}");
+    }
+
     /// tools/list names the trigger, how the session fields act there, and
     /// its new property; `required` is unchanged.
     #[tokio::test]
@@ -40331,9 +40365,14 @@ mod context_plan_tests {
         assert!(text("give_back_only").contains("golden_rules"), "{props}");
         let max_bytes = text("max_bytes");
         assert!(
-            max_bytes.contains("golden_rules") && max_bytes.contains("30720"),
+            max_bytes.contains("golden_rules") && max_bytes.contains("6500"),
             "{max_bytes}"
         );
+        assert_eq!(props["skip"]["type"], json!("array"), "{props}");
+        for needle in ["golden_rules only", "not_shown", "whole_list"] {
+            assert!(text("skip").contains(needle), "{props}");
+        }
+        assert!(trigger.contains("skip"), "{trigger}");
         assert_eq!(schema["required"], json!(["namespace"]), "{schema}");
     }
 

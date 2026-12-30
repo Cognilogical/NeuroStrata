@@ -215,9 +215,31 @@ fn golden_rules_args_max_bytes_not_integer_refused() {
 #[test]
 fn golden_rules_args_max_bytes_out_of_range_refused() {
     assert_refused_naming(with("max_bytes", json!(0)), "max_bytes");
-    let got = validate_golden_args(&with("max_bytes", json!(30_720))).expect("valid");
-    assert_eq!(got.max_bytes, Some(30_720));
-    assert_refused_naming(with("max_bytes", json!(30_721)), "max_bytes");
+    assert_refused_naming(with("max_bytes", json!(6501)), "max_bytes");
+}
+
+/// An id is taken as the reply spelled it: a qualified one can pass 128 bytes.
+#[test]
+fn golden_rules_args_skip() {
+    let ids = |n: usize| (0..n).map(|i| format!("r{i}")).collect::<Vec<_>>();
+    let long = format!("Some-Namespace::{}", "x".repeat(128));
+    for ok in [json!([]), json!([long]), json!(ids(1024))] {
+        validate_golden_args(&with("skip", ok)).expect("valid");
+    }
+    for bad in [
+        json!("gr-1"),
+        json!(null),
+        json!({}),
+        json!(["gr-1", 1]),
+        json!([" "]),
+        json!(ids(1025)),
+    ] {
+        assert_refused_naming(with("skip", bad), "skip");
+    }
+    let mut whole = with("skip", json!(["gr-1"]));
+    whole["stateless"] = json!(true);
+    whole["whole_list"] = json!(true);
+    assert_eq!(refused(whole), "whole_list cannot be combined with skip");
 }
 
 #[test]

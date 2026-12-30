@@ -47,7 +47,7 @@ async fn golden_rules_oversized_first_default() {
     assert_eq!(not_shown(&reply), strings(&["gr-2"]));
 }
 
-/// A rule over the caller's max_bytes is still reachable: once the rules ranked
+/// A rule over every max_bytes is still reachable: once the rules ranked
 /// above it are held, a call without max_bytes sends it whole, first.
 #[tokio::test]
 async fn golden_rules_oversized_owed_rule_comes_whole_after_held_ones() {
@@ -88,7 +88,7 @@ async fn golden_rules_max_bytes_hard_limit() {
     let reply = call(&store, &ledger, json!({"max_bytes": 6500})).await;
     assert_eq!(shown(&reply), strings(&["gr-2"]));
     assert_eq!(not_shown(&reply), strings(&["gr-1"]));
-    for bad in [json!(0), json!(30_721), json!("100"), json!(1.5)] {
+    for bad in [json!(0), json!(6501), json!("100"), json!(1.5)] {
         let refused = call(&store, &ledger, json!({"max_bytes": bad})).await;
         assert_eq!(refused["ok"], json!(false), "{refused}");
         assert_eq!(refused["give_backs_applied"], json!(false));
@@ -97,23 +97,85 @@ async fn golden_rules_max_bytes_hard_limit() {
     }
 }
 
-/// A rule over the default budget, behind one no hook can carry, arrives whole
-/// under the caller's larger limit. Without a limit the default budget holds.
+/// A rule the hook can't carry no longer blocks the one behind it, stays
+/// owed, and settling the reply records only what it showed.
 #[tokio::test]
-async fn golden_rules_larger_max_bytes_reaches_a_rule_behind_an_oversized_one() {
+async fn golden_rules_skip_reaches_the_rule_behind() {
     let (_tmp, store) = temp_store().await;
     let second = sized("two", 8_000);
     pinned(&store, "gr-1", &sized("one", 12_000)).await;
     pinned(&store, "gr-2", &second).await;
     let ledger = started();
-    let reply = call(&store, &ledger, json!({"max_bytes": 10_000})).await;
-    assert_ok(&reply, false);
+    let skipping = |request: &str| {
+        merged(
+            tracked(request),
+            json!({"pending": true, "skip": ["gr-1", "no-such-rule"]}),
+        )
+    };
+    let reply = call(&store, &ledger, skipping("r1")).await;
+    assert_ok(&reply, true);
     assert_eq!(shown(&reply), strings(&["gr-2"]));
     assert_eq!(reply["golden_rules"][0]["text"], json!(second));
     assert_eq!(not_shown(&reply), strings(&["gr-1"]));
-    let reply = call(&store, &ledger, json!({})).await;
+    let settling = merged(skipping("r2"), json!({"settled": ["r1"]}));
+    let reply = call(&store, &ledger, settling).await;
+    assert!(shown(&reply).is_empty(), "{reply}");
+    assert_eq!(not_shown(&reply), strings(&["gr-1"]));
+    let reply = call(&store, &ledger, tracked("r3")).await;
     assert_eq!(shown(&reply), strings(&["gr-1"]));
-    assert_eq!(not_shown(&reply), strings(&["gr-2"]));
+    assert!(not_shown(&reply).is_empty(), "{reply}");
+    // Held now, so skipping it no longer names it.
+    let reply = call(&store, &ledger, skipping("r4")).await;
+    assert!(shown(&reply).is_empty(), "{reply}");
+    assert!(not_shown(&reply).is_empty(), "{reply}");
+}
+
+/// Untracked and under max_bytes too; not_shown keeps rank order.
+#[tokio::test]
+async fn golden_rules_skip_keeps_rank_order_and_budget() {
+    let (_tmp, store) = temp_store().await;
+    for (id, size) in [("gr-1", 4000), ("gr-2", 4000), ("gr-3", 4000), ("gr-4", 10)] {
+        pinned(&store, id, &sized(id, size)).await;
+    }
+    let ledger = DeliveredLedger::default();
+    for extra in [json!({}), json!({"max_bytes": 6500})] {
+        let args = merged(extra, json!({"skip": ["gr-3", "gr-1"]}));
+        let reply = call(&store, &ledger, args).await;
+        assert_eq!(shown(&reply), strings(&["gr-2", "gr-4"]));
+        assert_eq!(not_shown(&reply), strings(&["gr-1", "gr-3"]));
+    }
+}
+
+#[tokio::test]
+async fn golden_rules_skip_all_shows_none_and_names_all() {
+    let (_tmp, store) = three_rules().await;
+    let ledger = started();
+    let all: Vec<String> = rows(&store).await.iter().map(|r| r.id.clone()).collect();
+    let args = merged(tracked("r1"), json!({"skip": all}));
+    let reply = call(&store, &ledger, args).await;
+    assert_ok(&reply, true);
+    assert!(shown(&reply).is_empty(), "{reply}");
+    assert_eq!(not_shown(&reply), all);
+    let next = call(&store, &ledger, tracked("r2")).await;
+    assert_eq!(shown(&next), all);
+}
+
+/// A reply chosen again, because a compaction landed before its record,
+/// leaves the skipped rule out too.
+#[tokio::test]
+async fn golden_rules_skip_holds_when_the_record_is_refused() {
+    let (_tmp, store) = temp_store().await;
+    pinned(&store, "gr-1", &sized("a", 100)).await;
+    pinned(&store, "gr-2", &sized("b", 100)).await;
+    let ledger = Arc::new(started());
+    let compacted = ledger.clone();
+    let _hook = set_before_record_hook(move || {
+        compacted.begin_session_epoch(&scope(), EpochStart::Compact);
+    });
+    let args = merged(tracked("r1"), json!({"skip": ["gr-1"]}));
+    let reply = call(&store, &ledger, args).await;
+    assert_eq!(shown(&reply), strings(&["gr-2"]));
+    assert_eq!(not_shown(&reply), strings(&["gr-1"]));
 }
 
 #[tokio::test]

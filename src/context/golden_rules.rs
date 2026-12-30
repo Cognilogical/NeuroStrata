@@ -6,18 +6,18 @@
 
 use serde_json::Value;
 
-// The budget without `max_bytes`: claim's.
+// Largest `max_bytes` a caller may ask for: claim's Golden Rule budget.
 use crate::task::TASK_GOLDEN_RULE_MAX_BYTES;
-
-/// Largest `max_bytes` a caller may ask for: the largest hook, 10,240
-/// characters, at 3 bytes each.
-pub const GOLDEN_RULES_MAX_BYTES_LIMIT: usize = 30_720;
 
 /// Most entries `forget_request` or `settled` may carry.
 pub const GOLDEN_RULES_MAX_CONTROLS: usize = 64;
 
 /// Longest `request_id` or give-back entry, in bytes, after trimming.
 pub const GOLDEN_RULES_MAX_ID_BYTES: usize = 128;
+
+/// Most ids `skip` may carry: more than the give-back limit, because a caller
+/// refused for naming too many rules would get none.
+pub const GOLDEN_RULES_MAX_SKIP: usize = 1024;
 
 /// Arguments that passed validation.
 #[derive(Debug, Clone)]
@@ -36,6 +36,9 @@ pub struct GoldenArgs {
     /// subagent or a session unknown after a daemon restart is tracked too.
     /// `None` when not sent.
     pub reports_resets: Option<bool>,
+    /// Ids of rules the caller can't show in this hook: left out of the
+    /// selection, never recorded, and named in `not_shown` while owed.
+    pub skip: std::collections::HashSet<String>,
 }
 
 /// Validate the trigger's arguments, refusing with a message that names the
@@ -76,11 +79,11 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
     let max_bytes = match object.get("max_bytes") {
         None => None,
         Some(v) => match v.as_u64() {
-            Some(n) if (1..=GOLDEN_RULES_MAX_BYTES_LIMIT as u64).contains(&n) => Some(n as usize),
+            Some(n) if (1..=TASK_GOLDEN_RULE_MAX_BYTES as u64).contains(&n) => Some(n as usize),
             _ => {
                 return Err(format!(
                     "max_bytes must be an integer from 1 to {}",
-                    GOLDEN_RULES_MAX_BYTES_LIMIT
+                    TASK_GOLDEN_RULE_MAX_BYTES
                 ))
             }
         },
@@ -95,6 +98,10 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
     }
     if whole_list && max_bytes.is_some() {
         return Err("whole_list cannot be combined with max_bytes".to_string());
+    }
+    let skip = skipped_ids(object.get("skip"))?;
+    if whole_list && object.contains_key("skip") {
+        return Err("whole_list cannot be combined with skip".to_string());
     }
 
     let mut args = raw.clone();
@@ -133,7 +140,30 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
         max_bytes,
         whole_list,
         reports_resets: object.get("reports_resets").and_then(Value::as_bool),
+        skip,
     })
+}
+
+/// The ids in `skip`, exactly as a reply spelled them: a rule's id can be
+/// longer than a request id when it names its namespace.
+fn skipped_ids(raw: Option<&Value>) -> Result<std::collections::HashSet<String>, String> {
+    let entries = match raw {
+        None => return Ok(Default::default()),
+        Some(Value::Array(entries)) => entries,
+        Some(_) => return Err("skip must be an array".to_string()),
+    };
+    if entries.len() > GOLDEN_RULES_MAX_SKIP {
+        return Err(format!(
+            "skip must have at most {GOLDEN_RULES_MAX_SKIP} entries"
+        ));
+    }
+    entries
+        .iter()
+        .map(|v| match v.as_str() {
+            Some(id) if !id.trim().is_empty() => Ok(id.to_string()),
+            _ => Err("skip entries must be non-blank strings".to_string()),
+        })
+        .collect()
 }
 
 /// One id trimmed of ASCII spaces and tabs: non-blank printable ASCII, at
@@ -296,7 +326,7 @@ pub async fn golden_rules_plan(
     };
     // Without max_bytes, claim's budget and oversized-first exception; with
     // it, a hard limit charging the id and the frame's per-rule framing too.
-    let select = |is_held: &dyn Fn(&Value) -> bool| match golden.max_bytes {
+    let pick = |is_held: &dyn Fn(&Value) -> bool| match golden.max_bytes {
         None => select_golden_rules(
             &entries,
             is_held,
@@ -311,6 +341,18 @@ pub async fn golden_rules_plan(
             max,
             false,
         ),
+    };
+    // A skipped rule takes no room, like a held one, but it is still owed.
+    let select = |is_held: &dyn Fn(&Value) -> bool| {
+        let mut chosen = pick(&|e| golden.skip.contains(&id_of(e)) || is_held(e));
+        if !golden.skip.is_empty() {
+            let (held, owed): (Vec<usize>, Vec<usize>) =
+                chosen.held.iter().partition(|&&i| is_held(&entries[i]));
+            chosen.held = held;
+            chosen.deferred.extend(owed);
+            chosen.deferred.sort_unstable();
+        }
+        chosen
     };
     let selection = match &reply {
         // Validation made it stateless, so there is nothing to hold or record.
