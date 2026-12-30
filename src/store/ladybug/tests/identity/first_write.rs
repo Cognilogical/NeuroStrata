@@ -521,8 +521,7 @@ fn a_symlink_to_a_config_folder_name_is_refused() {
     let alias = dir.path().join("plain");
     std::os::unix::fs::symlink(&target, &alias).expect("symlink");
     let err = crate::store::ladybug::lifecycle::test_embed_config_dir(&alias)
-        .err()
-        .expect("an alias of a config folder name must be refused");
+        .expect_err("an alias of a config folder name must be refused");
     assert!(
         format!("{err:#}").contains("the name of a test store's embedder config folder"),
         "the guard refused it: {err:#}"
