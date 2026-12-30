@@ -1282,6 +1282,14 @@ impl LadybugStore {
     pub(crate) async fn hold_turn_for_tests(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.write_lock).lock_owned().await
     }
+
+    /// Tests only: how many read turns this store has been asked for, busy
+    /// or not, so a test can pin how many times a call waits for the store.
+    #[cfg(test)]
+    pub(crate) fn read_attempts_for_tests(&self) -> usize {
+        self.read_attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Commit a write transaction, rolling back on either an inner error or a

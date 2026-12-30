@@ -7,7 +7,7 @@
 
 use crate::guard::models::BehavioralRule;
 use crate::store::ladybug::BusyRetry;
-use crate::traits::{Embedder, MemoryPayload, SearchResult, VectorStore};
+use crate::traits::{Embedder, MemoryPayload, SearchResult, TypedListing, VectorStore};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ use std::sync::Arc;
 /// The memory-type families the guard treats as rules. `guard_rule` is what
 /// `add_constraint` writes; `rule` is the vocabulary's generic rule type, so
 /// rules seeded through the normal memory surface stay visible to the guard.
-const RULE_MEMORY_TYPES: [&str; 2] = ["rule", "guard_rule"];
+pub(crate) const RULE_MEMORY_TYPES: [&str; 2] = ["rule", "guard_rule"];
 
 /// The most rules one evaluation will enforce.
 ///
@@ -133,8 +133,9 @@ impl SemanticEvaluator {
     /// the payload, now fires. That is the enforcement the rule asked for, but
     /// a store holding such rules will see rejections it did not see before.
     ///
-    /// Cost: one listing per rule type per namespace. It grows with the number
-    /// of `rule` and `guard_rule` rows, not with the size of the namespace, and
+    /// Cost: one store turn, with one scan per namespace filtered to both rule
+    /// types. It grows with the number of `rule` and `guard_rule` rows, not
+    /// with the size of the namespace, and
     /// it projects no embedding column, unlike the general `search` call this
     /// replaces, which ranks every row in the namespace by distance.
     ///
@@ -150,16 +151,21 @@ impl SemanticEvaluator {
     /// validator rejects instead of passing with fewer rules than exist.
     ///
     /// The four rule listings (one per rule type per namespace) are the
-    /// enforcement reads. Each listing is read on its own snapshot; this does
-    /// not claim a multi-query transaction, so a concurrent write may be
-    /// observed by one listing and missed by another.
+    /// enforcement reads. They are one store read: the store lists every
+    /// namespace and type in one turn, so the guard waits for the store once.
     ///
     /// A read that finds the store turn busy is retried within `retry`, the
     /// window the caller shares with its other reads. Still busy after that
     /// is an error: the validator rejects on it.
     pub async fn candidate_rules_within(&self, retry: BusyRetry) -> Result<Vec<BehavioralRule>> {
         let namespaces = self.rule_namespaces();
-        self.candidate_rules_by_listing(&namespaces, retry).await
+        let listed = retry
+            .read("guard rule listing", || {
+                self.store
+                    .list_types_in_namespaces(&namespaces, &RULE_MEMORY_TYPES)
+            })
+            .await;
+        self.candidate_rules_from(listed)
     }
 
     /// `candidate_rules_within`, for a call with no other reads to retry.
@@ -167,8 +173,9 @@ impl SemanticEvaluator {
         self.candidate_rules_within(BusyRetry::start()).await
     }
 
-    /// This namespace, then `global` (once, when they are the same).
-    fn rule_namespaces(&self) -> Vec<&str> {
+    /// This namespace, then `global` (once, when they are the same): the
+    /// namespaces a caller must list for [`Self::candidate_rules_from`].
+    pub(crate) fn rule_namespaces(&self) -> Vec<&str> {
         let own = self.namespace.as_str();
         let mut namespaces = vec![own];
         if own != "global" {
@@ -177,32 +184,35 @@ impl SemanticEvaluator {
         namespaces
     }
 
-    /// Lists every rule row in `namespaces` and converts them to enforceable
-    /// candidates. Each listing is an independent store read (per-listing
-    /// snapshot semantics, no multi-query transaction).
-    async fn candidate_rules_by_listing(
+    /// The enforceable candidates in `listed`, the result of one
+    /// `list_types_in_namespaces` read that covers [`Self::rule_namespaces`]
+    /// and both rule types. Listings of other types or namespaces are
+    /// ignored, so a caller can share one read with its own listings.
+    ///
+    /// A failed read is an error, for `global` too: passing with fewer rules
+    /// than exist would drop blocking rules from this evaluation. The listings
+    /// were one read, so a failure is the whole read; the message names the
+    /// first listing, as when each listing was read on its own.
+    pub(crate) fn candidate_rules_from(
         &self,
-        namespaces: &[&str],
-        retry: BusyRetry,
+        listed: Result<Vec<TypedListing>>,
     ) -> Result<Vec<BehavioralRule>> {
         let now = chrono::Utc::now().timestamp();
         let own = self.namespace.as_str();
+        let listed = listed
+            .with_context(|| format!("could not list {} rows in '{own}'", RULE_MEMORY_TYPES[0]))?;
 
         let mut rows: Vec<SearchResult> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
-        for &namespace in namespaces {
+        for namespace in self.rule_namespaces() {
             for memory_type in RULE_MEMORY_TYPES {
-                // Any failure is an error, for `global` too: skipping it would
-                // drop that namespace's blocking rules from this evaluation.
-                let listed = retry
-                    .read("guard rule listing", || {
-                        self.store.list(namespace, None, Some(memory_type))
-                    })
-                    .await
-                    .with_context(|| {
-                        format!("could not list {memory_type} rows in '{namespace}'")
-                    })?;
-                for row in listed {
+                let Some(listing) = listed
+                    .iter()
+                    .find(|l| l.namespace == namespace && l.memory_type == memory_type)
+                else {
+                    anyhow::bail!("could not list {memory_type} rows in '{namespace}': the read did not cover them");
+                };
+                for row in &listing.rows {
                     // The replaced `search` call dropped retired, conflicting
                     // and registry rows before returning them, so `rule` rows
                     // keep that behaviour here. `guard_rule` rows were always
@@ -213,7 +223,7 @@ impl SemanticEvaluator {
                         continue;
                     }
                     if seen_ids.insert(row.id.clone()) {
-                        rows.push(row);
+                        rows.push(row.clone());
                     }
                 }
             }
@@ -776,17 +786,22 @@ mod tests {
                 .candidate_rules_within(retry)
                 .await
                 .expect_err("a failed global listing must not pass with fewer rules");
-            assert!(format!("{err:#}").contains("'global'"), "{err:#}");
+            assert!(
+                format!("{err:#}").starts_with("could not list rule rows in 'guard': "),
+                "{err:#}"
+            );
             assert_eq!(is_store_busy(&err), failure == ListFailure::Busy, "{err:#}");
-            // Two listings of `guard`, then the tries of the failing one.
-            assert_eq!(mock.list_calls() - before, 2 + tries, "{failure:?}");
+            // The listings are one read, so each try lists both of `guard`
+            // and then the failing one of `global`.
+            assert_eq!(mock.list_calls() - before, 3 * tries, "{failure:?}");
         }
     }
 
-    /// A busy last listing is retried on its own: the listings that finished
-    /// before it are not read again.
+    /// A busy last listing retries the read: the listings are one read, so
+    /// the retry lists them all again and the rules come out whole and in
+    /// order.
     #[tokio::test]
-    async fn a_busy_last_listing_is_retried_alone() {
+    async fn a_busy_last_listing_retries_the_read() {
         use crate::guard::testkit::ListFailure;
         let (mock, evaluator) = mock_with_rule().await;
         let store: Arc<dyn VectorStore> = mock.clone();
@@ -802,7 +817,7 @@ mod tests {
             .expect("the retry lists the last type");
         let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["seeded-rule", "last-rule"]);
-        assert_eq!(mock.list_calls() - before, 5, "four listings and one retry");
+        assert_eq!(mock.list_calls() - before, 8, "four listings, twice");
     }
 
     /// Retry budget for a concurrent hit-count write. The store's write-queue

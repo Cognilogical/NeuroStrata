@@ -833,126 +833,8 @@ impl LadybugStore {
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(Vec::new());
         }
-        self.with_conn(move |conn| {
-            let safe_ns = escape_ladybug_string(&namespace);
-
-            // The active generations for this namespace, resolved per source so a
-            // row is validated against the source that owns it (not just any
-            // active generation in the namespace). Read once per search.
-            let (by_source, active_set, max_code_gen) =
-                checked_generations_by_source_of(conn, &namespace)?;
-
-            let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
-
-            let filtered = !conditions.is_empty();
-            let mut where_parts = vec![format!("m.namespace = '{}'", safe_ns)];
-            where_parts.extend(conditions);
-            let where_clause = where_parts.join(" AND ");
-
-            let query = format!("MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", where_clause);
-
-            let result = conn.query(&query)?;
-            let mut results = Vec::new();
-
-            for row in result {
-                let row = row.row_result()?;
-                let id: String = format!("{}", row[0]);
-                let content: String = format!("{}", row[1]);
-                let uid: String = format!("{}", row[2]);
-                let memory_type: String = format!("{}", row[3]);
-                let agent_name: String = format!("{}", row[4]);
-                let location: String = format!("{}", row[5]);
-                let location_lines: String = format!("{}", row[6]);
-                let metadata_str: String = format!("{}", row[7]);
-
-                let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
-
-                // Wave 2.1 row filter: same generation-scoped reachability the
-                // search path applies, so diagnostics never see superseded rows.
-                if is_active_scoped_row(
-                    &id,
-                    &namespace,
-                    &memory_type,
-                    &metadata_val,
-                    &by_source,
-                    &active_set,
-                    max_code_gen,
-                ).is_none() {
-                    continue;
-                }
-
-                let sr = SearchResult {
-                    id: id.clone(),
-                    score: 0.0,
-                    payload: MemoryPayload {
-                        content,
-                        user_id: uid,
-                        memory_type,
-                        agent_name: Some(agent_name),
-                        location,
-                        location_lines,
-                        metadata: metadata_val,
-                    },
-                    evidence: None,
-                };
-
-                // Dedup by bare_id across generations: keep the highest
-                // generation for each logical id. Unscoped rows (bare_id_of
-                // returns None) are never deduped.
-                if let Some(bare) = bare_id_of(&id) {
-                    let gen = split_scoped_id(&id)
-                        .map(|(_, g, _)| g)
-                        .unwrap_or(0);
-                    match best_by_bare.get(&bare) {
-                        Some(&(existing_gen, idx)) if gen > existing_gen => {
-                            results[idx] = sr.clone();
-                            best_by_bare.insert(bare, (gen, idx));
-                        }
-                        Some(_) => {
-                            // existing entry has higher or equal gen; skip.
-                            continue;
-                        }
-                        None => {
-                            let idx = results.len();
-                            best_by_bare.insert(bare, (gen, idx));
-                            results.push(sr);
-                        }
-                    }
-                } else {
-                    results.push(sr);
-                }
-            }
-
-            // The filter ran before the dedup above, so a row can survive it
-            // while a newer active generation of the same bare id, the row the
-            // unfiltered list keeps, did not. Drop those rows: a filtered list
-            // is the unfiltered list's rows that match, never a shadowed one.
-            if filtered && !best_by_bare.is_empty() {
-                let shadowed = bare_ids_with_a_newer_active_twin(
-                    conn,
-                    &namespace,
-                    &best_by_bare,
-                    &by_source,
-                    &active_set,
-                    max_code_gen,
-                )?;
-                if !shadowed.is_empty() {
-                    let drop: HashSet<usize> = shadowed
-                        .iter()
-                        .filter_map(|bare| best_by_bare.get(bare).map(|&(_, idx)| idx))
-                        .collect();
-                    results = results
-                        .into_iter()
-                        .enumerate()
-                        .filter(|(idx, _)| !drop.contains(idx))
-                        .map(|(_, row)| row)
-                        .collect();
-                }
-            }
-
-            Ok(results)
-        })
-        .await
+        self.with_conn(move |conn| list_rows_on(conn, &namespace, conditions))
+            .await
     }
 
     /// Repairs row shape and dangling refs.
@@ -1896,4 +1778,131 @@ pub(super) fn active_generation_of_source(
             0
         }
     }
+}
+
+/// The body of [`LadybugStore::list_rows_where`] on a connection the caller
+/// already holds, so one store turn can run several listings. The caller
+/// keeps `_quarantine` out.
+pub(super) fn list_rows_on(
+    conn: &Connection,
+    namespace: &str,
+    conditions: Vec<String>,
+) -> Result<Vec<SearchResult>> {
+    let namespace = namespace.to_string();
+    let safe_ns = escape_ladybug_string(&namespace);
+
+    // The active generations for this namespace, resolved per source so a
+    // row is validated against the source that owns it (not just any
+    // active generation in the namespace). Read once per search.
+    let (by_source, active_set, max_code_gen) = checked_generations_by_source_of(conn, &namespace)?;
+
+    let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
+
+    let filtered = !conditions.is_empty();
+    let mut where_parts = vec![format!("m.namespace = '{}'", safe_ns)];
+    where_parts.extend(conditions);
+    let where_clause = where_parts.join(" AND ");
+
+    let query = format!("MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", where_clause);
+
+    let result = conn.query(&query)?;
+    let mut results = Vec::new();
+
+    for row in result {
+        let row = row.row_result()?;
+        let id: String = format!("{}", row[0]);
+        let content: String = format!("{}", row[1]);
+        let uid: String = format!("{}", row[2]);
+        let memory_type: String = format!("{}", row[3]);
+        let agent_name: String = format!("{}", row[4]);
+        let location: String = format!("{}", row[5]);
+        let location_lines: String = format!("{}", row[6]);
+        let metadata_str: String = format!("{}", row[7]);
+
+        let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
+
+        // Wave 2.1 row filter: same generation-scoped reachability the
+        // search path applies, so diagnostics never see superseded rows.
+        if is_active_scoped_row(
+            &id,
+            &namespace,
+            &memory_type,
+            &metadata_val,
+            &by_source,
+            &active_set,
+            max_code_gen,
+        )
+        .is_none()
+        {
+            continue;
+        }
+
+        let sr = SearchResult {
+            id: id.clone(),
+            score: 0.0,
+            payload: MemoryPayload {
+                content,
+                user_id: uid,
+                memory_type,
+                agent_name: Some(agent_name),
+                location,
+                location_lines,
+                metadata: metadata_val,
+            },
+            evidence: None,
+        };
+
+        // Dedup by bare_id across generations: keep the highest
+        // generation for each logical id. Unscoped rows (bare_id_of
+        // returns None) are never deduped.
+        if let Some(bare) = bare_id_of(&id) {
+            let gen = split_scoped_id(&id).map(|(_, g, _)| g).unwrap_or(0);
+            match best_by_bare.get(&bare) {
+                Some(&(existing_gen, idx)) if gen > existing_gen => {
+                    results[idx] = sr.clone();
+                    best_by_bare.insert(bare, (gen, idx));
+                }
+                Some(_) => {
+                    // existing entry has higher or equal gen; skip.
+                    continue;
+                }
+                None => {
+                    let idx = results.len();
+                    best_by_bare.insert(bare, (gen, idx));
+                    results.push(sr);
+                }
+            }
+        } else {
+            results.push(sr);
+        }
+    }
+
+    // The filter ran before the dedup above, so a row can survive it
+    // while a newer active generation of the same bare id, the row the
+    // unfiltered list keeps, did not. Drop those rows: a filtered list
+    // is the unfiltered list's rows that match, never a shadowed one.
+    if filtered && !best_by_bare.is_empty() {
+        let shadowed = bare_ids_with_a_newer_active_twin(
+            conn,
+            &namespace,
+            &best_by_bare,
+            &by_source,
+            &active_set,
+            max_code_gen,
+        )?;
+        if !shadowed.is_empty() {
+            let drop: HashSet<usize> = shadowed
+                .iter()
+                .filter_map(|bare| best_by_bare.get(bare).map(|&(_, idx)| idx))
+                .collect();
+            results = results
+                .into_iter()
+                .enumerate()
+                .filter(|(idx, _)| !drop.contains(idx))
+                .map(|(_, row)| row)
+                .collect();
+        }
+    }
+
+    Ok(results)
 }

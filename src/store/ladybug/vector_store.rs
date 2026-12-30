@@ -1146,6 +1146,60 @@ impl VectorStore for LadybugStore {
         self.list_rows(namespace, user_id, memory_type, None).await
     }
 
+    /// One store turn and one scan per namespace, filtered to all of
+    /// `memory_types` at once, then split by type. Each type's rows are what
+    /// `list(namespace, None, Some(memory_type))` returns: a filtered scan
+    /// keeps the unfiltered scan's relative order, and `list_rows_on` drops a
+    /// row a newer active generation of the same bare id shadows, whatever
+    /// that twin's type.
+    async fn list_types_in_namespaces(
+        &self,
+        namespaces: &[&str],
+        memory_types: &[&str],
+    ) -> Result<Vec<crate::traits::TypedListing>> {
+        let namespaces: Vec<String> = namespaces.iter().map(|n| n.to_string()).collect();
+        let memory_types: Vec<String> = memory_types.iter().map(|t| t.to_string()).collect();
+        if memory_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(move |conn| {
+            let types = memory_types
+                .iter()
+                .map(|t| format!("'{}'", escape_ladybug_string(t)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let condition = format!("m.memory_type IN [{types}]");
+            let mut out = Vec::with_capacity(namespaces.len() * memory_types.len());
+            for namespace in &namespaces {
+                // `_quarantine` is reachable only through the explicit
+                // recovery path, as in `list_rows_where`.
+                let rows = if namespace == QUARANTINE_NAMESPACE {
+                    Vec::new()
+                } else {
+                    super::generations::list_rows_on(conn, namespace, vec![condition.clone()])?
+                };
+                let mut by_type: Vec<Vec<SearchResult>> = vec![Vec::new(); memory_types.len()];
+                for row in rows {
+                    if let Some(i) = memory_types
+                        .iter()
+                        .position(|t| *t == row.payload.memory_type)
+                    {
+                        by_type[i].push(row);
+                    }
+                }
+                for (memory_type, rows) in memory_types.iter().zip(by_type) {
+                    out.push(crate::traits::TypedListing {
+                        namespace: namespace.clone(),
+                        memory_type: memory_type.clone(),
+                        rows,
+                    });
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     async fn list_pinned(&self, namespace: &str) -> Result<Vec<SearchResult>> {
         self.list_rows(namespace, None, None, Some("pinned")).await
     }

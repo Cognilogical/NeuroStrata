@@ -262,3 +262,73 @@ async fn list_pinned_keeps_every_pinned_row_and_drops_rows_that_never_mention_pi
         "no needle is the same as list"
     );
 }
+
+/// One read of several namespaces and types returns, for each pair, what
+/// `list(namespace, None, Some(memory_type))` returns, in the same order, in
+/// one read turn; a type no row has gives an empty listing.
+#[tokio::test]
+async fn list_types_in_namespaces_matches_one_listing_per_pair() {
+    let store = retired_test_store().await;
+    for (namespace, id, memory_type, metadata) in [
+        ("probe", "t-1", "task", json!({ "task": { "status": "open" } })),
+        ("probe", "r-2", "rule", json!({})),
+        ("probe", "g-3", "guard_rule", json!({ "trigger_pattern": "x" })),
+        ("probe", "f-4", "fact", json!({})),
+        ("probe", "r-5", "rule", json!({ "archived": true })),
+        ("probe", "t-6", "task", json!({ "task": { "status": "in_progress" } })),
+        ("global", "r-7", "rule", json!({})),
+        ("global", "g-8", "guard_rule", json!({})),
+        ("global", "f-9", "fact", json!({})),
+    ] {
+        store
+            .upsert(
+                namespace,
+                id,
+                vec![0.1; 4],
+                retired_test_payload(memory_type, "agent", metadata),
+            )
+            .await
+            .unwrap();
+    }
+    let ids =
+        |rows: &[SearchResult]| -> Vec<String> { rows.iter().map(|r| r.id.clone()).collect() };
+    let namespaces = ["probe", "global"];
+    let types = ["task", "rule", "guard_rule", "it's"];
+
+    let before = store.read_attempts_for_tests();
+    let listed = store
+        .list_types_in_namespaces(&namespaces, &types)
+        .await
+        .unwrap();
+    assert_eq!(store.read_attempts_for_tests() - before, 1, "one read turn");
+
+    let mut pairs = Vec::new();
+    for namespace in namespaces {
+        for memory_type in types {
+            pairs.push((namespace, memory_type));
+        }
+    }
+    assert_eq!(listed.len(), pairs.len());
+    for (listing, (namespace, memory_type)) in listed.iter().zip(pairs) {
+        assert_eq!(
+            (listing.namespace.as_str(), listing.memory_type.as_str()),
+            (namespace, memory_type)
+        );
+        let one = store
+            .list(namespace, None, Some(memory_type))
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(&listing.rows),
+            ids(&one),
+            "{namespace}/{memory_type}: same rows in the same order"
+        );
+    }
+    assert_eq!(ids(&listed[0].rows).len(), 2, "both probe tasks");
+    assert!(listed[3].rows.is_empty() && listed[7].rows.is_empty());
+    assert!(store
+        .list_types_in_namespaces(&namespaces, &[])
+        .await
+        .unwrap()
+        .is_empty());
+}

@@ -203,6 +203,15 @@ pub struct SearchResult {
     pub evidence: Option<Vec<SearchEvidence>>,
 }
 
+/// One listing from [`VectorStore::list_types_in_namespaces`]: the rows
+/// `list(namespace, None, Some(memory_type))` would return.
+#[derive(Debug, Clone)]
+pub struct TypedListing {
+    pub namespace: String,
+    pub memory_type: String,
+    pub rows: Vec<SearchResult>,
+}
+
 /// How a search result was discovered relative to the direct matches.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -1113,6 +1122,30 @@ pub trait VectorStore: Send + Sync + AsAny {
         user_id: Option<&str>,
         memory_type: Option<&str>,
     ) -> Result<Vec<SearchResult>>;
+
+    /// What `list(namespace, None, Some(memory_type))` returns, for every
+    /// namespace in `namespaces` and type in `memory_types`, namespace-major
+    /// in the order given. A store that can reads them all in one turn, so a
+    /// caller that needs several listings waits for the store once. This
+    /// default lists them one at a time.
+    async fn list_types_in_namespaces(
+        &self,
+        namespaces: &[&str],
+        memory_types: &[&str],
+    ) -> Result<Vec<TypedListing>> {
+        let mut out = Vec::with_capacity(namespaces.len() * memory_types.len());
+        for &namespace in namespaces {
+            for &memory_type in memory_types {
+                let rows = self.list(namespace, None, Some(memory_type)).await?;
+                out.push(TypedListing {
+                    namespace: namespace.to_string(),
+                    memory_type: memory_type.to_string(),
+                    rows,
+                });
+            }
+        }
+        Ok(out)
+    }
 
     /// What ingest needs to know about each row of one generation, without the
     /// row's content or full metadata.

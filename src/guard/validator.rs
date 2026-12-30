@@ -155,11 +155,51 @@ impl GuardValidator {
             "Validating action: {} in namespace: {}",
             action_type, self.namespace
         );
-
-        // Step 1: Semantic evaluation - find matching behavioral rules
         // Busy reads are retried within `retry`; a store still busy after that
-        // rejects below, as any rule-listing error does.
-        let matching_rules = match self.semantic.candidate_rules_within(retry).await {
+        // rejects in `validate_candidates`, as any rule-listing error does.
+        let candidates = self.semantic.candidate_rules_within(retry).await;
+        self.validate_candidates(action_type, payload, cwd, use_sandbox, candidates)
+            .await
+    }
+
+    /// [`Self::validate`] on rules the caller already listed: `listed` is one
+    /// `list_types_in_namespaces` read that covers this validator's rule
+    /// namespaces and both rule types (see [`Self::rule_namespaces`]), so a
+    /// caller that reads other types in the same turn waits for the store
+    /// once.
+    pub(crate) async fn validate_listed(
+        &self,
+        action_type: &str,
+        payload: &str,
+        cwd: &str,
+        use_sandbox: bool,
+        listed: anyhow::Result<Vec<crate::traits::TypedListing>>,
+    ) -> (ValidateVerdict, Vec<String>) {
+        info!(
+            "Validating action: {} in namespace: {}",
+            action_type, self.namespace
+        );
+        let candidates = self.semantic.candidate_rules_from(listed);
+        self.validate_candidates(action_type, payload, cwd, use_sandbox, candidates)
+            .await
+    }
+
+    /// The namespaces whose rules this validator enforces, for a caller that
+    /// lists them itself before [`Self::validate_listed`].
+    pub(crate) fn rule_namespaces(&self) -> Vec<&str> {
+        self.semantic.rule_namespaces()
+    }
+
+    async fn validate_candidates(
+        &self,
+        action_type: &str,
+        payload: &str,
+        cwd: &str,
+        use_sandbox: bool,
+        candidates: anyhow::Result<Vec<BehavioralRule>>,
+    ) -> (ValidateVerdict, Vec<String>) {
+        // Step 1: Semantic evaluation - find matching behavioral rules
+        let matching_rules = match candidates {
             Ok(rules) => rules,
             Err(e) => {
                 tracing::error!("Semantic evaluation failed: {e:#}");
