@@ -42,6 +42,7 @@ const HANDOFF_CHECKS = [
   'subagent',
   'parent-claim',
   'subagent-rule',
+  'subagent-rule-both',
   'beside',
   'resume',
   'auto-compact',
@@ -2127,6 +2128,13 @@ async function longRuleSessions(a, beside) {
 /** With Claude Code's hooks beside ours, a start may show a rule twice. */
 const heldRight = (n, beside) => (beside ? n > 0 : n === 1)
 
+/** How many lines of request `i` name the rule as not shown. */
+const namings = (s, i, { id }) =>
+  JSON.stringify(s.model.work[i].body)
+    .split('[NeuroStrata Golden Rules Not Shown]')
+    .slice(1)
+    .filter((rest) => rest.split('\\n')[0].includes(id)).length
+
 /** Fails when request `i` holds a piece of a long rule but not all of it. */
 function neverCut(s, i, { word }) {
   const [starts, whole] = [`Long rule ${word} starts.`, longRule(word)]
@@ -2165,6 +2173,12 @@ const longChecks = {
         resumed,
         heldRight(n, beside),
         `resumed: request ${i} held it whole ${n} times`
+      )
+      // The naming lines of the first session come back with its tool replies.
+      judge(
+        resumed,
+        i === 0 || namings(resumed, i, added) === namings(resumed, 0, added),
+        `resumed: request ${i} named the rule as not shown, though it stood whole`
       )
     })
   },
@@ -2668,8 +2682,9 @@ async function gateSession(a) {
 
 /** The agent's own subagent: it must be told its parent's task and no
  *  other, and the parent's claim must outlive it. */
-async function subagentSession(a) {
-  const p = await caseProject(a, 'child')
+async function subagentSession(a, beside = false) {
+  const p = await caseProject(a, beside ? 'child-both' : 'child')
+  if (beside) await addClaudeHooks(p)
   const s = { at: {}, project: p }
   const asked = `Please look at ${p.plain}.`
   // Whose request it is shows in its first user message: the parent's is
@@ -2743,9 +2758,16 @@ async function subagentSession(a) {
   ]
   const model = { work: [] }
   s.model = model
-  const session = await runSession(a, p, turns, false, '-child', {
-    onModel: (m) => (s.model = m)
-  })
+  const session = await runSession(
+    a,
+    p,
+    turns,
+    false,
+    beside ? '-child-both' : '-child',
+    {
+      onModel: (m) => (s.model = m)
+    }
+  )
   return Object.assign(session, s)
 }
 
@@ -2883,6 +2905,19 @@ const sharedChecks = {
   },
   // The parent is judged too: a subagent's hooks must not use up the rules
   // its parent is owed.
+  // Claude Code's hooks run beside ours: the subagent's rules blocks still hold
+  // each rule once. The task briefs quote rules too, in lines of another form.
+  'subagent-rule-both'(s, a) {
+    sharedChecks['subagent-rule'](s, a)
+    const { child, childAgain } = s.at
+    for (const [i, rule] of [
+      [child, s.oldRule],
+      [childAgain, s.childRule]
+    ]) {
+      const n = s.model.added(i, ` | ${ruleText(rule)}`)
+      judge(s, n === 1, `the subagent's request ${i} held the rule ${n} times`)
+    }
+  },
   'subagent-rule'(s, a) {
     const { child, childAgain, parentLast } = s.at
     judge(s, child !== undefined, 'no subagent asked the model')
@@ -3748,7 +3783,15 @@ if (agents.length)
 
 // The scenarios the main flow below runs, for the manifest: each is one
 // runSession label per harness and mode.
-const HANDOFF_SCENARIOS = ['clear', 'worktree', 'child', 'gate', 'two', 'auto']
+const HANDOFF_SCENARIOS = [
+  'clear',
+  'worktree',
+  'child',
+  'child-both',
+  'gate',
+  'two',
+  'auto'
+]
 const planned = [
   ['first', [claude, codex, opencode, opencodeCode, copilot]],
   ['next', [claude, codex, opencode, opencodeCode, copilot]],
@@ -3758,6 +3801,7 @@ const planned = [
   ['clear', [claude]],
   ['worktree', [claude, opencode]],
   ['child', [claude, codex, opencode, copilot]],
+  ['child-both', [copilot]],
   ['resume', [claude, codex, copilot]],
   ['resumed', [claude, codex, copilot]],
   ['both', [copilot]],
@@ -3965,6 +4009,11 @@ for (const a of [claude, codex, opencode, copilot])
       ['subagent-session', ['kept']]
     ]
   )
+await agentChecks(
+  copilot,
+  once(() => subagentSession(copilot, true)),
+  [['subagent-rule-both', ['kept']]]
+)
 for (const a of [codex, opencode])
   await agentChecks(
     a,
