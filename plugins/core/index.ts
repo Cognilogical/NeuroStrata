@@ -11601,6 +11601,16 @@ export function resetAllSessionEpochs(): void {
  *  not waited for. */
 const startWaits = new Map<string, Promise<void> | null>()
 
+/** `waitForStart`, then the token again: on its first start ever the daemon
+ *  makes the token file during the wait. */
+async function waitForDaemon(client: NeuroStrataMCPClient): Promise<boolean> {
+  const { bearerToken, tokenFile } = config
+  const waited = await client.waitForStart()
+  const token = bearerToken ?? loadDaemonToken(tokenFile)
+  if (token) client.replaceToken(token)
+  return waited
+}
+
 /** The wait to share, or nothing once it is over. */
 function waitForProjectDaemon(projectRoot: string): Promise<void> | null {
   const client = mcpClient
@@ -11609,7 +11619,7 @@ function waitForProjectDaemon(projectRoot: string): Promise<void> | null {
   if (wait === undefined) {
     wait = (async () => {
       // A start reported meanwhile is queued; its answer names the handoffs.
-      if (await client.waitForStart())
+      if (await waitForDaemon(client))
         // In the order of the other reports, or two could send the same one.
         await finishedWithin(
           queueOpenCodeReport(async () => {
@@ -13993,7 +14003,7 @@ export async function waitForStartingDaemon(
     (harness === 'claude' && ourCopilotHookRan('sessionStart', event))
   )
     return
-  await mcpClient?.waitForStart().catch(() => {})
+  if (mcpClient) await waitForDaemon(mcpClient).catch(() => {})
 }
 
 /**

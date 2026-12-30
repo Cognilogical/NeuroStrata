@@ -1169,6 +1169,43 @@ wholeListHostTests(
   { waitsForStart: true }
 )
 
+test('a first call that waits reads a token file made meanwhile, for the handoff note too', async () => {
+  const root = canonicalTempDir('ns-opencode-token-')
+  const daemon = await startRulesDaemon([{ id: 'r1', text: 'Ask first.' }])
+  try {
+    writeMarker(root, 'late-token')
+    daemon.state.token = 'tok'
+    daemon.state.reportReply = {
+      ok: true,
+      handoffs: [{ task_id: 't-1', note: 'stopped at the parser' }]
+    }
+    resetClientForTesting()
+    const sessionHooks = new Map()
+    const tokenFile = join(root, 'daemon.token')
+    await daemon.stop()
+    await plugin.initialize({
+      location: { directory: root, project: { root, canonical: root } },
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: { namespace: 'late-token', endpoint: daemon.url, tokenFile }
+    })
+    setTimeout(() => writeFileSync(tokenFile, 'tok'), 700)
+    daemon.startIn(1000)
+    const event = {
+      sessionID: 'ses-token',
+      system: [],
+      messages: [{ role: 'user', content: 'host text' }]
+    }
+    await sessionHooks.get('context')(event)
+    const seen = JSON.stringify([event.system, event.messages])
+    assert.ok(seen.includes('Ask first.'), seen)
+    assert.equal(seen.split('stopped at the parser').length, 2, seen)
+  } finally {
+    daemon.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test("an OpenCode child session gets the daemon's rules", async () => {
   const root = canonicalTempDir('ns-opencode-child-rules-')
   const daemon = await startRulesDaemon([{ id: 'r1', text: 'Ask first.' }])

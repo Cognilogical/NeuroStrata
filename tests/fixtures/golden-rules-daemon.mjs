@@ -39,6 +39,14 @@ export function refusedGet(req, res) {
   return true
 }
 
+/** With `state.token` set, any other token is refused. */
+function refusedToken({ token }, req, res) {
+  if (!token || req.headers.authorization === `Bearer ${token}`) return false
+  res.writeHead(401)
+  res.end()
+  return true
+}
+
 /** Takes a listening daemon off its port and puts it back: connections are
  *  refused in between. */
 function daemonSwitch(server) {
@@ -66,6 +74,7 @@ export async function startRulesDaemon(rules) {
     let raw = ''
     req.on('data', (chunk) => (raw += chunk))
     req.on('end', () => {
+      if (refusedToken(state, req, res)) return
       const report = sessionReportCall(raw)
       const rpc = JSON.parse(raw)
       const args = rpc.params?.arguments ?? {}
@@ -579,6 +588,7 @@ export function hookRunnerRulesTests({
       let raw = ''
       req.on('data', (chunk) => (raw += chunk))
       req.on('end', () => {
+        if (refusedToken(state, req, res)) return
         const report = sessionReportCall(raw)
         const rpc = JSON.parse(raw)
         const args = rpc.params?.arguments ?? {}
@@ -896,6 +906,26 @@ export function hookRunnerRulesTests({
 
     const handoffs = [{ task_id: 't-1', note: 'stopped at the parser' }]
     const notes = (shown) => shown.split('stopped at the parser').length - 1
+
+    // A first start ever: the daemon writes its token file before it listens.
+    test(`${label}: a session start reads a token file that appears while it waits`, () =>
+      withHooks(async ({ state, daemon, hook, root }) => {
+        const file = join(root, '.NeuroStrata', 'neurostrata-plugin.json')
+        const { bearerToken, ...config } = JSON.parse(
+          readFileSync(file, 'utf8')
+        )
+        const tokenFile = join(root, 'daemon.token')
+        writeFileSync(file, JSON.stringify({ ...config, tokenFile }))
+        state.token = bearerToken
+        state.reportReply = { ok: true, handoffs }
+        await daemon.stop()
+        daemon.startIn(2500)
+        setTimeout(() => writeFileSync(tokenFile, `${bearerToken}\n`), 2000)
+        const shown = text(await hook('SessionStart'))
+        assert.equal(shown.split(RULE.text).length, 2, shown)
+        assert.equal(notes(shown), 1, shown)
+        assert.equal(state.reports.length, 1)
+      }))
 
     test(`${label}: a session start that waited shows the rule and the handoff note, each once`, () =>
       withHooks(async ({ state, daemon, hook }) => {

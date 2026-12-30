@@ -9615,6 +9615,16 @@ export function resetAllSessionEpochs() {
  *  once per project, beside the first model call. A daemon that stops later is
  *  not waited for. */
 const startWaits = new Map();
+/** `waitForStart`, then the token again: on its first start ever the daemon
+ *  makes the token file during the wait. */
+async function waitForDaemon(client) {
+    const { bearerToken, tokenFile } = config;
+    const waited = await client.waitForStart();
+    const token = bearerToken ?? loadDaemonToken(tokenFile);
+    if (token)
+        client.replaceToken(token);
+    return waited;
+}
 /** The wait to share, or nothing once it is over. */
 function waitForProjectDaemon(projectRoot) {
     const client = mcpClient;
@@ -9624,7 +9634,7 @@ function waitForProjectDaemon(projectRoot) {
     if (wait === undefined) {
         wait = (async () => {
             // A start reported meanwhile is queued; its answer names the handoffs.
-            if (await client.waitForStart())
+            if (await waitForDaemon(client))
                 // In the order of the other reports, or two could send the same one.
                 await finishedWithin(queueOpenCodeReport(async () => {
                     await client.flushWatchedSessionEvents();
@@ -11633,7 +11643,8 @@ export async function waitForStartingDaemon(harness, name, event) {
         source === 'compact' ||
         (harness === 'claude' && ourCopilotHookRan('sessionStart', event)))
         return;
-    await mcpClient?.waitForStart().catch(() => { });
+    if (mcpClient)
+        await waitForDaemon(mcpClient).catch(() => { });
 }
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and
