@@ -14,7 +14,7 @@ const KNOWN_MANIFESTS: [&str; 7] = [
     "plugins/core/package.json",
     "plugins/claude/package.json",
     "plugins/codex/package.json",
-    "plugins/hermes/package.json",
+    "plugins/nous-hermes/package.json",
     "plugins/opencode/package.json",
     "plugins/github-cli/package.json",
     "plugins/openclaw/package.json",
@@ -1599,7 +1599,7 @@ fn extra_manifest_breaks_the_recorded_count() {
     for name in [
         "claude",
         "codex",
-        "hermes",
+        "nous-hermes",
         "opencode",
         "github-cli",
         "openclaw",

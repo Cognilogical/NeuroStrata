@@ -13,6 +13,8 @@ adapters=()
 for d in plugins/*/; do
   d="${d%/}"
   [ "$d" = "plugins/core" ] && continue
+  # nous-hermes is a Python shim + Node bridge (bridge.mjs), not a JS adapter bundle.
+  [ "$d" = "plugins/nous-hermes" ] && continue
   [ -f "$d/package.json" ] && adapters+=("$d")
 done
 
@@ -72,6 +74,20 @@ if [ -n "$untracked" ]; then
   status=1
 fi
 
+
+# Official Nous Hermes bridge (Python shim + Node bridge, not a JS adapter bundle).
+# Source-of-truth is plugins/nous-hermes/bridge.ts; dist is committed.
+if [ -f plugins/nous-hermes/bridge.ts ]; then
+  echo "check-plugin-dist-drift: validating committed nous-hermes bridge dist"
+  nous_expected="bridge.d.ts bridge.d.ts.map bridge.js bridge.js.map bridge.mjs"
+  nous_actual=$(cd plugins/nous-hermes/dist && find . -maxdepth 1 -type f | sed 's|^\./||' | sort | tr '\n' ' ')
+  if [ "$nous_actual" != "$nous_expected " ]; then
+    echo "::error::plugins/nous-hermes emits [$nous_actual], expected [$nous_expected]" >&2
+    status=1
+  fi
+  node --check plugins/nous-hermes/dist/bridge.mjs || { echo "::error::plugins/nous-hermes/dist/bridge.mjs does not parse" >&2; status=1; }
+  node --check plugins/nous-hermes/dist/bridge.js || { echo "::error::plugins/nous-hermes/dist/bridge.js does not parse" >&2; status=1; }
+fi
 # Per-adapter artifact set and parse checks (#746 F0463/F0601): each layer must
 # emit exactly its four tracked artifacts, each bundle must parse, and each
 # sourcemap must embed THIS core source -- so a stale adapter fails by name

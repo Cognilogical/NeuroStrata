@@ -26,8 +26,13 @@ const OPENCLAW_PKG_JSON: &str = include_str!("../../plugins/openclaw/package.jso
 const CLAUDE_INDEX_JS: &str = include_str!("../../plugins/claude/dist/index.js");
 const CLAUDE_PKG_JSON: &str = include_str!("../../plugins/claude/package.json");
 
-const HERMES_INDEX_JS: &str = include_str!("../../plugins/hermes/dist/index.js");
-const HERMES_PKG_JSON: &str = include_str!("../../plugins/hermes/package.json");
+// Official Nous Hermes (hermesagent.com) plugin shim — Python register(ctx) + Node bridge.
+const NOUS_HERMES_PLUGIN_YAML: &str = include_str!("../../plugins/nous-hermes/plugin.yaml");
+const NOUS_HERMES_INIT_PY: &str = include_str!("../../plugins/nous-hermes/__init__.py");
+const NOUS_HERMES_BRIDGE_CLIENT_PY: &str =
+    include_str!("../../plugins/nous-hermes/bridge_client.py");
+const NOUS_HERMES_README_MD: &str = include_str!("../../plugins/nous-hermes/README.md");
+const NOUS_HERMES_BRIDGE_MJS: &str = include_str!("../../plugins/nous-hermes/dist/bridge.mjs");
 
 const CODEX_INDEX_JS: &str = include_str!("../../plugins/codex/dist/index.js");
 const CODEX_PKG_JSON: &str = include_str!("../../plugins/codex/package.json");
@@ -386,7 +391,8 @@ fn bundle_for(harness: &str) -> Option<(&'static str, &'static str)> {
         "opencode" => Some((OPENCODE_INDEX_JS, OPENCODE_PKG_JSON)),
         "openclaw" => Some((OPENCLAW_INDEX_JS, OPENCLAW_PKG_JSON)),
         "claude" => Some((CLAUDE_INDEX_JS, CLAUDE_PKG_JSON)),
-        "hermes" => Some((HERMES_INDEX_JS, HERMES_PKG_JSON)),
+        // Hermes uses the real Nous Python plugin installer (not the JS bundle path).
+        "hermes" => None,
         "codex" => Some((CODEX_INDEX_JS, CODEX_PKG_JSON)),
         "github-cli" => Some((GITHUB_CLI_INDEX_JS, GITHUB_CLI_PKG_JSON)),
         _ => None,
@@ -1836,7 +1842,11 @@ const PLUGIN_NAMESPACE_CONFIGS: [(&str, &str, &str); 5] = [
         "/neurostrata/namespace",
     ),
     ("codex", ".codex/plugins/neurostrata.json", "/namespace"),
-    ("hermes", ".hermes/plugins/neurostrata.json", "/namespace"),
+    (
+        "hermes",
+        ".hermes/plugins/neurostrata/neurostrata.json",
+        "/namespace",
+    ),
     (
         "openclaw",
         ".openclaw/plugins/neurostrata.json",
@@ -2831,6 +2841,31 @@ pub fn auto_install_detected_plugins(
         }));
     }
 
+    // Real Nous Hermes plugin (Python shim + Node bridge), separate from JS bundle installers.
+    if detected.contains(&"hermes") {
+        let hermes_wired =
+            install_nous_hermes_plugin(project_root, active == Some("hermes"), &mut warnings);
+        let wired_config = if hermes_wired.is_some() {
+            wire_harness_config(
+                project_root,
+                namespace,
+                "hermes",
+                active == Some("hermes"),
+                &detected,
+                "",
+                "",
+                &mut warnings,
+            )
+        } else {
+            None
+        };
+        installed.push(json!({
+            "harness": "hermes",
+            "bundle_path": hermes_wired,
+            "config_wired": wired_config,
+        }));
+    }
+
     let (skills_installed, patched_agents) =
         sync_skills_and_agent_rules(project_root, active, &detected, &mut warnings);
 
@@ -3197,6 +3232,118 @@ fn write_staged_atomically(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn node_version_ok() -> Result<String, String> {
+    let out = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .map_err(|_| "node not found in PATH".to_string())?;
+    if !out.status.success() {
+        return Err("node --version failed".to_string());
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let ver = v.strip_prefix('v').unwrap_or(&v);
+    let mut parts = ver.split('.');
+    let major = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    if major < 22 || (major == 22 && minor < 13) {
+        return Err(format!("Node.js {ver} too old (need >= 22.13)"));
+    }
+    Ok(ver.to_string())
+}
+
+fn install_nous_hermes_plugin(
+    project_root: &Path,
+    is_active: bool,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let hermes_dir = project_root.join(".hermes");
+    if !(is_active || hermes_dir.exists()) {
+        return None;
+    }
+    match node_version_ok() {
+        Ok(_) => {}
+        Err(reason) => {
+            warnings.push(format!(
+                "NeuroStrata Hermes plugin requires Node.js runtime ({reason}). Install Node.js and restart Hermes. Plugin not installed."
+            ));
+            return None;
+        }
+    }
+    let plugin_dir = hermes_dir.join("plugins").join("neurostrata");
+    let dist_dir = plugin_dir.join("dist");
+    if let Err(e) = refuse_symlink_components(project_root, &plugin_dir)
+        .and_then(|()| std::fs::create_dir_all(&dist_dir))
+    {
+        warnings.push(format!(
+            "create hermes plugin dir {}: {e}",
+            plugin_dir.display()
+        ));
+        return None;
+    }
+    let files: [(PathBuf, &str, &str); 5] = [
+        (
+            plugin_dir.join("plugin.yaml"),
+            NOUS_HERMES_PLUGIN_YAML,
+            "write hermes plugin.yaml",
+        ),
+        (
+            plugin_dir.join("__init__.py"),
+            NOUS_HERMES_INIT_PY,
+            "write hermes __init__.py",
+        ),
+        (
+            plugin_dir.join("bridge_client.py"),
+            NOUS_HERMES_BRIDGE_CLIENT_PY,
+            "write hermes bridge_client.py",
+        ),
+        (
+            plugin_dir.join("README.md"),
+            NOUS_HERMES_README_MD,
+            "write hermes README.md",
+        ),
+        (
+            dist_dir.join("bridge.mjs"),
+            NOUS_HERMES_BRIDGE_MJS,
+            "write hermes bridge.mjs",
+        ),
+    ];
+    let mut ok = true;
+    for (path, content, label) in files {
+        match refuse_symlink_components(project_root, &path)
+            .and_then(|()| std::fs::write(&path, content))
+        {
+            Ok(()) => {}
+            Err(e) => {
+                ok = false;
+                warnings.push(format!("{label} {}: {e}", path.display()));
+            }
+        }
+    }
+    // Remove legacy wrong-schema config if present (old JS adapter).
+    let legacy = hermes_dir.join("plugins").join("neurostrata.json");
+    if legacy.exists() {
+        if let Err(e) = std::fs::remove_file(&legacy) {
+            warnings.push(format!(
+                "remove legacy hermes config {}: {e}",
+                legacy.display()
+            ));
+        }
+    }
+    if ok {
+        Some(plain_abs_path(&plugin_dir.join("plugin.yaml")))
+    } else {
+        warnings.push("skip wiring hermes: plugin file could not be written".to_string());
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wire_harness_config(
     project_root: &Path,
     namespace: ConfigNamespace<'_>,
@@ -3535,17 +3682,19 @@ fn wire_harness_config(
             None
         }
         "hermes" => {
+            // Real Nous Hermes plugin is installed by install_nous_hermes_plugin().
+            // Write only a namespace config (no JS entry/runner schema).
             if is_active || project_root.join(".hermes").exists() {
                 if namespace.is_none() && !wire_without_namespace {
                     return None;
                 }
-                let cfg_path = project_root.join(".hermes/plugins/neurostrata.json");
+                let cfg_path = project_root
+                    .join(".hermes")
+                    .join("plugins")
+                    .join("neurostrata")
+                    .join("neurostrata.json");
                 let doc = with_namespace(
-                    json!({
-                        "id": "neurostrata-hermes",
-                        "entry": abs_dist,
-                        "cliHookRunner": abs_runner
-                    }),
+                    json!({ "id": "neurostrata-hermes-nous" }),
                     namespace.as_deref(),
                 );
                 return write_json_if_changed(&cfg_path, &doc);
@@ -3845,8 +3994,8 @@ mod tests {
         let _env = no_namespace_env();
         let (_tmp, dir) = git_project();
         write_file(
-            &dir.join(".hermes/plugins/neurostrata.json"),
-            r#"{"id": "neurostrata-hermes", "namespace": "from-config"}"#,
+            &dir.join(".hermes/plugins/neurostrata/neurostrata.json"),
+            r#"{"id": "neurostrata-hermes-nous", "namespace": "from-config"}"#,
         );
         assert_eq!(
             boot_namespaces_for(&dir),
@@ -3880,10 +4029,10 @@ mod tests {
             .unwrap()
             .join("example-project");
         std::fs::create_dir_all(dir.join(".git")).unwrap();
-        let cfg = dir.join(".hermes/plugins/neurostrata.json");
+        let cfg = dir.join(".hermes/plugins/neurostrata/neurostrata.json");
         write_file(
             &cfg,
-            r#"{"id": "neurostrata-hermes", "namespace": "example-project"}"#,
+            r#"{"id": "neurostrata-hermes-nous", "namespace": "example-project"}"#,
         );
         boot_install_plugins(&dir);
         assert_eq!(namespace_in(&cfg), "example-project");
@@ -3901,11 +4050,11 @@ mod tests {
         boot_install_plugins(&dir);
         // PR #388: a detected harness with no listed namespace is still
         // registered — the runner discovers the namespace when it runs.
-        let cfg = dir.join(".hermes/plugins/neurostrata.json");
+        let cfg = dir.join(".hermes/plugins/neurostrata/neurostrata.json");
         assert!(cfg.exists(), "detected Hermes harness left unwired");
         assert_eq!(namespace_in(&cfg), Value::Null);
         assert!(dir
-            .join(".NeuroStrata/plugins/hermes/dist/index.js")
+            .join(".hermes/plugins/neurostrata/dist/bridge.mjs")
             .exists());
     }
 
@@ -3928,14 +4077,14 @@ mod tests {
             .join("example-project");
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         let codex = dir.join(".codex/plugins/neurostrata.json");
-        let hermes = dir.join(".hermes/plugins/neurostrata.json");
+        let hermes = dir.join(".hermes/plugins/neurostrata/neurostrata.json");
         write_file(
             &codex,
             r#"{"id": "neurostrata-codex", "namespace": "alpha", "entry": "stale"}"#,
         );
         write_file(
             &hermes,
-            r#"{"id": "neurostrata-hermes", "namespace": "beta", "entry": "stale"}"#,
+            r#"{"id": "neurostrata-hermes-nous", "namespace": "beta", "entry": "stale"}"#,
         );
         std::fs::create_dir_all(dir.join(".openclaw")).unwrap();
         boot_install_plugins(&dir);
@@ -3962,16 +4111,16 @@ mod tests {
             .unwrap()
             .join("example-project");
         std::fs::create_dir_all(top.join(".git")).unwrap();
-        let top_cfg = top.join(".hermes/plugins/neurostrata.json");
+        let top_cfg = top.join(".hermes/plugins/neurostrata/neurostrata.json");
         write_file(
             &top_cfg,
-            r#"{"id": "neurostrata-hermes", "namespace": "outer", "entry": "stale"}"#,
+            r#"{"id": "neurostrata-hermes-nous", "namespace": "outer", "entry": "stale"}"#,
         );
         let sub = top.join("packages").join("api");
-        let sub_cfg = sub.join(".hermes/plugins/neurostrata.json");
+        let sub_cfg = sub.join(".hermes/plugins/neurostrata/neurostrata.json");
         write_file(
             &sub_cfg,
-            r#"{"id": "neurostrata-hermes", "namespace": "api", "entry": "stale"}"#,
+            r#"{"id": "neurostrata-hermes-nous", "namespace": "api", "entry": "stale"}"#,
         );
         boot_install_plugins(&sub);
         assert_eq!(namespace_in(&sub_cfg), "api");
@@ -3992,14 +4141,14 @@ mod tests {
             .join("example-project");
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::create_dir_all(dir.join(".NeuroStrata")).unwrap();
-        let hermes = dir.join(".hermes/plugins/neurostrata.json");
+        let hermes = dir.join(".hermes/plugins/neurostrata/neurostrata.json");
         write_file(
             &hermes,
-            r#"{"id": "neurostrata-hermes", "namespace": "example-project"}"#,
+            r#"{"id": "neurostrata-hermes-nous", "namespace": "example-project"}"#,
         );
         boot_install_project_context(&dir.join(".NeuroStrata"));
         assert!(dir
-            .join(".NeuroStrata/plugins/hermes/dist/index.js")
+            .join(".hermes/plugins/neurostrata/dist/bridge.mjs")
             .exists());
         assert!(!dir.join(".NeuroStrata/.NeuroStrata").exists());
         assert_eq!(namespace_in(&hermes), "example-project");
@@ -4655,10 +4804,17 @@ mod tests {
                 .any(|v| v["harness"].as_str() == Some("hermes")),
             "detected Hermes harness left unwired: {installed:?}"
         );
-        let cfg = root.join(".hermes/plugins/neurostrata.json");
+        // Real Nous plugin layout (no JS cliHookRunner/entry).
+        assert!(root
+            .join(".hermes/plugins/neurostrata/plugin.yaml")
+            .exists());
+        assert!(root
+            .join(".hermes/plugins/neurostrata/dist/bridge.mjs")
+            .exists());
+        let cfg = root.join(".hermes/plugins/neurostrata/neurostrata.json");
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert!(doc.get("namespace").is_none(), "baked namespace: {doc}");
-        assert!(doc["cliHookRunner"].is_string(), "no hook runner: {doc}");
+        assert_eq!(doc["id"], "neurostrata-hermes-nous");
     }
 
     /// A refresh keeps each config's own usable namespace and gives the
@@ -4939,7 +5095,7 @@ mod tests {
         let cases = [
             ("opencode", ".opencode/neurostrata-plugin.json"),
             ("claude", ".claude/settings.local.json"),
-            ("hermes", ".hermes/plugins/neurostrata.json"),
+            ("hermes", ".hermes/plugins/neurostrata/neurostrata.json"),
             ("codex", ".codex/plugins/neurostrata.json"),
             ("openclaw", ".openclaw/plugins/neurostrata.json"),
             (
@@ -5360,8 +5516,8 @@ mod tests {
         let _env = no_namespace_env();
         let (_tmp, dir) = git_project();
         write_file(
-            &dir.join(".hermes/plugins/neurostrata.json"),
-            r#"{"id": "neurostrata-hermes", "namespace": "alpha"}"#,
+            &dir.join(".hermes/plugins/neurostrata/neurostrata.json"),
+            r#"{"id": "neurostrata-hermes-nous", "namespace": "alpha"}"#,
         );
         assert_eq!(explicit_namespace(&dir), Ok("alpha".to_string()));
         write_file(
@@ -5376,8 +5532,8 @@ mod tests {
         let _env = no_namespace_env();
         let (_tmp, dir) = git_project();
         write_file(
-            &dir.join(".hermes/plugins/neurostrata.json"),
-            r#"{"id": "neurostrata-hermes", "namespace": "Example-Project"}"#,
+            &dir.join(".hermes/plugins/neurostrata/neurostrata.json"),
+            r#"{"id": "neurostrata-hermes-nous", "namespace": "Example-Project"}"#,
         );
         write_file(
             &dir.join(".NeuroStrata").join("session_queries.json"),
@@ -5395,8 +5551,8 @@ mod tests {
         let _env = no_namespace_env();
         let (_tmp, dir) = git_project();
         write_file(
-            &dir.join(".hermes/plugins/neurostrata.json"),
-            r#"{"id": "neurostrata-hermes", "namespace": "from-config"}"#,
+            &dir.join(".hermes/plugins/neurostrata/neurostrata.json"),
+            r#"{"id": "neurostrata-hermes-nous", "namespace": "from-config"}"#,
         );
         write_file(&dir.join(".NeuroStrata").join("config.json"), "{ not json");
         assert_eq!(
@@ -6131,7 +6287,6 @@ mod tests {
             ("opencode", OPENCODE_INDEX_JS),
             ("openclaw", OPENCLAW_INDEX_JS),
             ("claude", CLAUDE_INDEX_JS),
-            ("hermes", HERMES_INDEX_JS),
             ("codex", CODEX_INDEX_JS),
             ("github-cli", GITHUB_CLI_INDEX_JS),
         ] {
@@ -8387,7 +8542,7 @@ export default {};
             vec!["New", "Legacy", "Ledger"]
         );
         write_file(
-            &dir.join(".hermes/plugins/neurostrata.json"),
+            &dir.join(".hermes/plugins/neurostrata/neurostrata.json"),
             r#"{"namespace":"legacy"}"#,
         );
         assert_eq!(

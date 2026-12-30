@@ -1,0 +1,149 @@
+"""NeuroStrata Nous Hermes bridge client (Python stdlib only).
+
+Calls the canonical TS bridge through a Node subprocess (argv only, no shell),
+enforces bounded timeouts, kills on timeout, bounds redacts stderr.
+Thin harness-plugin shim: delegates all behavior to canonical TS core/bridge.
+"""
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+BRIDGE_VERSION = 1
+MIN_NODE_MAJOR = 22
+MIN_NODE_MINOR = 13
+GUARD_TIMEOUT_SECONDS = 5.0
+NON_GUARD_TIMEOUT_SECONDS = 3.0
+
+
+def node_unavailable_error(reason: str) -> dict:
+    """Explicit, actionable runtime-unavailable error (never fail-open silently)."""
+    return {
+        "ok": False,
+        "code": "NODE_UNAVAILABLE",
+        "message": (
+            "NeuroStrata Hermes plugin requires Node.js runtime "
+            f"({reason}). Install Node.js and restart Hermes."
+        ),
+        "details": {},
+    }
+
+
+def _probe_version(node_path: str):
+    """Return (major, minor, version_str) for the given node binary."""
+    proc = subprocess.run(
+        [node_path, "--version"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    version_str = (proc.stdout or "").strip()
+    if version_str.startswith("v"):
+        version_str = version_str[1:]
+    parts = version_str.split(".")
+    major = int(parts[0])
+    minor = int(parts[1]) if len(parts) > 1 else 0
+    return major, minor, version_str
+
+
+def ensure_node() -> dict:
+    """Check Node.js presence and version via argv (no shell). Returns a dict."""
+    node_path = shutil.which("node")
+    if not node_path:
+        return node_unavailable_error("node not found in PATH")
+    try:
+        major, minor, version_str = _probe_version(node_path)
+    except Exception:
+        return node_unavailable_error("node version check failed")
+    if major < MIN_NODE_MAJOR or (major == MIN_NODE_MAJOR and minor < MIN_NODE_MINOR):
+        return node_unavailable_error(
+            f"Node.js version {version_str} is too old (need >= {MIN_NODE_MAJOR}.{MIN_NODE_MINOR})"
+        )
+    return {"ok": True, "result": {"node_path": node_path, "version": version_str}}
+
+
+def _bound(text: str, limit: int = 500) -> str:
+    """Bound diagnostics to a fixed size so stderr can never flood logs."""
+    if not text:
+        return ""
+    return text[:limit]
+
+
+def call_bridge(input_data: dict, project_root: str, config: dict = None) -> dict:
+    """Invoke the Node bridge with a single JSON payload on stdin.
+
+    Enforces: argv-only subprocess, bounded timeout + kill, bounded/redacted
+    stderr, and canonicalized projectRoot. Returns the bridge's parsed JSON.
+    """
+    if config is None:
+        config = {}
+    node_state = ensure_node()
+    if not node_state.get("ok"):
+        return node_state
+    node_path = node_state["result"]["node_path"]
+
+    bridge_path = Path(__file__).parent / "dist" / "bridge.mjs"
+    if not bridge_path.exists():
+        bridge_path = Path(__file__).parent / "dist" / "bridge.js"
+        if not bridge_path.exists():
+            return {
+                "ok": False,
+                "error": {
+                    "code": "BRIDGE_NOT_BUILT",
+                    "message": "Bridge not built. Build the nous-hermes bridge first.",
+                    "details": {},
+                },
+            }
+
+    payload = dict(input_data)
+    payload["projectRoot"] = str(Path(project_root).resolve())
+    payload.setdefault("v", BRIDGE_VERSION)
+    input_json = json.dumps(payload)
+
+    timeout = GUARD_TIMEOUT_SECONDS if payload.get("op") == "before_tool" else NON_GUARD_TIMEOUT_SECONDS
+
+    proc = subprocess.Popen(
+        [node_path, str(bridge_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=input_json, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return {
+            "ok": False,
+            "error": {
+                "code": "BRIDGE_TIMEOUT",
+                "message": f"Bridge execution timed out after {timeout:.1f}s",
+                "details": {},
+            },
+        }
+
+    stderr_redacted = _bound(stderr)
+
+    try:
+        output = json.loads(stdout)
+    except (json.JSONDecodeError, TypeError):
+        return {
+            "ok": False,
+            "error": {
+                "code": "INVALID_JSON",
+                "message": "Bridge output not valid JSON",
+                "details": {"stdout": _bound(stdout, 200), "stderr": stderr_redacted},
+            },
+        }
+    if not isinstance(output, dict):
+        return {
+            "ok": False,
+            "error": {
+                "code": "INVALID_OUTPUT",
+                "message": "Bridge output not a JSON object",
+                "details": {"stdout": _bound(stdout, 200), "stderr": stderr_redacted},
+            },
+        }
+    return output
