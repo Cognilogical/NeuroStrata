@@ -62,11 +62,11 @@ import {
   clearSession,
   compactedSubagent,
   gateSession,
-  slowLookup,
   subagentSession,
   twoSessions,
   worktreeSession
 } from './smoke/shared.mjs'
+import { slowLookup, startReportHangs } from './smoke/held-call.mjs'
 import {
   upgrade,
   upgradeChecks,
@@ -373,6 +373,12 @@ for (const a of [claude, codex, opencode, opencodeCode, copilot])
       ['daemon-frozen', ['kept']],
       ['frozen-session', ['kept']]
     ]
+  )
+for (const a of [claude, codex, copilot])
+  await agentChecks(
+    a,
+    once(() => startReportHangs(a)),
+    [['start-report-hangs', ['kept']]]
   )
 for (const a of [claude, codex, copilot])
   await agentChecks(

@@ -235,7 +235,7 @@ export async function gateSession(a) {
 /** Whose request it is shows in its first user message: the parent's is the
  *  prompt, the subagent's is what the parent asked it. The subagent starts
  *  without the parent's history. */
-function fromChild(a, p, model, index) {
+export function fromChild(a, p, model, index) {
   const body = model?.work[index]?.body ?? {}
   const said = (body.messages ?? body.input ?? [])
     .filter((m) => m.role === 'user')
@@ -353,48 +353,6 @@ export async function compactedSubagent(a) {
   const turns = a.waitChild ? [claimTurn(a, p), next] : [next]
   const label = '-child-compacted'
   return Object.assign(await runSession(a, p, turns, false, label, more), s)
-}
-
-/** The daemon answers everything at once but the task lookup, from the moment
- *  the subagent is launched. The subagent calls no tool, so its first request
- *  is the only one that can bring it the rules. */
-export async function slowLookup(a) {
-  const p = await caseProject(a, 'child-slow')
-  const s = { project: p }
-  const flag = path.join(state.HOME, `${a.name}-slow-lookup`)
-  let model, spawned, waited
-  const next = (index) => {
-    model.turns.unshift(next)
-    if (fromChild(a, p, model, index)) {
-      s.child ??= index
-      return { say: 'Looked.' }
-    }
-    if (!spawned) {
-      spawned = true
-      fs.writeFileSync(flag, '')
-      return a.spawn(p)
-    }
-    if (a.waitChild && !waited) {
-      waited = true
-      return a.waitChild
-    }
-    return { say: 'Done.' }
-  }
-  const turns = a.waitChild ? [claimTurn(a, p), next] : [next]
-  const preload = path.join(import.meta.dirname, 'slow-lookup-preload.mjs')
-  state.extraEnv = {
-    NODE_OPTIONS: `--import=${preload}`,
-    SMOKE_SLOW_LOOKUP: flag
-  }
-  try {
-    const more = { onModel: (m) => (model = m) }
-    const session = await runSession(a, p, turns, false, '-child-slow', more)
-    s.held = fs.existsSync(flag) && fs.readFileSync(flag, 'utf8') !== ''
-    return Object.assign(session, s)
-  } finally {
-    delete state.extraEnv
-    fs.rmSync(flag, { force: true })
-  }
 }
 
 /** Claude Code and OpenCode: the session runs in a second git worktree
@@ -575,15 +533,6 @@ export const sharedChecks = {
       s,
       s.model.added(later, text) > 0,
       "the subagent's request after its first tool call since the compaction did not hold the whole rule"
-    )
-  },
-  'subagent-slow-lookup'(s, a, p) {
-    judge(s, s.held, 'no task lookup was held back')
-    judge(s, s.child !== undefined, 'no subagent asked the model')
-    judge(
-      s,
-      s.model.added(s.child, ruleText(p.rule)) > 0,
-      "the subagent's first request did not hold the whole rule after a task lookup that timed out"
     )
   },
   'subagent-rule'(s, a) {

@@ -9,6 +9,7 @@ import {
   manyChecks
 } from './copilot.mjs'
 import { firstChecks, liveChecks, nextChecks } from './first.mjs'
+import { heldCallChecks } from './held-call.mjs'
 import { frozenChecks, outageChecks, resumeChecks } from './outage.mjs'
 import { clearChecks, sharedChecks } from './shared.mjs'
 
@@ -25,6 +26,7 @@ export async function agentChecks(a, session, checks) {
         clearChecks[name] ??
         outageChecks[name] ??
         frozenChecks[name] ??
+        heldCallChecks[name] ??
         resumeChecks[name] ??
         bothChecks[name] ??
         compactedChecks[name] ??

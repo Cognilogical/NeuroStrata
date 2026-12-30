@@ -17,7 +17,7 @@ import { caseProject } from './shared.mjs'
 
 /** The line a plugin that shows the whole list puts above rules it holds
  *  from before the daemon went away (plugins/core/index.ts). */
-const FAILED_WORDS = 'Golden Rules could not be loaded'
+export const FAILED_WORDS = 'Golden Rules could not be loaded'
 const STALE_LINE =
   'NeuroStrata is not answering; these rules may be out of date.'
 
