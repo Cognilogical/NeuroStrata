@@ -4852,16 +4852,37 @@ fn run_ac4_commit_test_hook(_namespace: &str, _task_id: &str) {}
 #[cfg(test)]
 type RuntimeSeamHooks = std::sync::Mutex<Vec<(tokio::runtime::Id, Ac4CommitTestHookShared)>>;
 
+/// Removes its runtime's hook when it drops, also when the test panics.
+/// It holds the runtime id, so dropping it needs no runtime.
 #[cfg(test)]
-fn set_runtime_seam_hook(hooks: &RuntimeSeamHooks, hook: Option<Ac4CommitTestHook>) {
+#[must_use = "the hook is removed when this guard drops"]
+struct SeamHookGuard {
+    hooks: &'static RuntimeSeamHooks,
+    runtime: tokio::runtime::Id,
+}
+
+#[cfg(test)]
+impl Drop for SeamHookGuard {
+    fn drop(&mut self) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(owner, _)| *owner != self.runtime);
+    }
+}
+
+#[cfg(test)]
+fn set_runtime_seam_hook(
+    hooks: &'static RuntimeSeamHooks,
+    hook: Ac4CommitTestHook,
+) -> SeamHookGuard {
     let runtime = tokio::runtime::Handle::current().id();
     let mut slots = hooks
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     slots.retain(|(owner, _)| *owner != runtime);
-    if let Some(hook) = hook {
-        slots.push((runtime, std::sync::Arc::from(hook)));
-    }
+    slots.push((runtime, std::sync::Arc::from(hook)));
+    SeamHookGuard { hooks, runtime }
 }
 
 #[cfg(test)]
@@ -4886,8 +4907,8 @@ fn run_runtime_seam_hook(hooks: &RuntimeSeamHooks, namespace: &str, id: &str) {
 static COMPLETE_PRECHECK_TEST_HOOKS: RuntimeSeamHooks = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn set_complete_precheck_test_hook(hook: Option<Ac4CommitTestHook>) {
-    set_runtime_seam_hook(&COMPLETE_PRECHECK_TEST_HOOKS, hook);
+fn set_complete_precheck_test_hook(hook: Ac4CommitTestHook) -> SeamHookGuard {
+    set_runtime_seam_hook(&COMPLETE_PRECHECK_TEST_HOOKS, hook)
 }
 
 #[cfg(test)]
@@ -4902,8 +4923,8 @@ fn run_complete_precheck_test_hook(namespace: &str, task_id: &str) {
 static REPLAY_OUTBOX_BEFORE_LOCK_HOOKS: RuntimeSeamHooks = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn set_replay_outbox_before_lock_hook(hook: Option<Ac4CommitTestHook>) {
-    set_runtime_seam_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOKS, hook);
+fn set_replay_outbox_before_lock_hook(hook: Ac4CommitTestHook) -> SeamHookGuard {
+    set_runtime_seam_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOKS, hook)
 }
 
 #[cfg(test)]
@@ -34557,18 +34578,42 @@ mod tests {
         }
     }
 
-    /// Clears the F0320 completion-precheck seam even when an assertion panics.
-    struct CompletePrecheckTestHookGuard;
-
-    impl Drop for CompletePrecheckTestHookGuard {
-        fn drop(&mut self) {
-            set_complete_precheck_test_hook(None);
-        }
-    }
-
     /// #1037: a seam hook belongs to the test (runtime) that installed it. A
     /// completion in another test's runtime must not run it: that runtime may
     /// be current-thread, where the hook's `block_in_place` panics.
+    /// #1097 review: a seam hook goes when its test ends, even when the test
+    /// panics while holding it, and dropping it needs no runtime.
+    #[test]
+    fn a_seam_hook_goes_with_its_guard_even_on_panic_and_outside_a_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let id = rt.handle().id();
+        let held = || {
+            COMPLETE_PRECHECK_TEST_HOOKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|(owner, _)| *owner == id)
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(async {
+                let _hook = set_complete_precheck_test_hook(Box::new(|_, _| {}));
+                panic!("the test fails while it holds the hook");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert!(!held(), "a failed test leaves its hook behind");
+
+        let hook = rt.block_on(async { set_complete_precheck_test_hook(Box::new(|_, _| {})) });
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(hook)));
+        assert!(
+            dropped.is_ok(),
+            "dropping the hook outside a runtime panics"
+        );
+        assert!(!held(), "the dropped hook is gone");
+    }
+
     #[test]
     fn completion_seam_hooks_fire_only_in_the_runtime_that_set_them() {
         let installer = tokio::runtime::Builder::new_multi_thread()
@@ -34580,13 +34625,15 @@ mod tests {
             .unwrap();
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (a, b) = (fired.clone(), fired.clone());
-        installer.block_on(async {
-            set_complete_precheck_test_hook(Some(Box::new(move |_, _| {
-                a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })));
-            set_replay_outbox_before_lock_hook(Some(Box::new(move |_, _| {
-                b.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })));
+        let (precheck_hook, replay_hook) = installer.block_on(async {
+            (
+                set_complete_precheck_test_hook(Box::new(move |_, _| {
+                    a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+                set_replay_outbox_before_lock_hook(Box::new(move |_, _| {
+                    b.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
         });
         other.block_on(async {
             run_complete_precheck_test_hook("MyProj", "t-other");
@@ -34600,8 +34647,8 @@ mod tests {
         installer.block_on(async {
             run_complete_precheck_test_hook("MyProj", "t-own");
             run_replay_outbox_before_lock_hook("MyProj", "row-own");
-            set_complete_precheck_test_hook(None);
-            set_replay_outbox_before_lock_hook(None);
+            drop(precheck_hook);
+            drop(replay_hook);
             run_complete_precheck_test_hook("MyProj", "t-own");
         });
         assert_eq!(
@@ -38001,11 +38048,11 @@ mod tests {
         let (hit_tx, hit_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
-        set_complete_precheck_test_hook(Some(Box::new(move |_ns, _id| {
+        let precheck_hook = set_complete_precheck_test_hook(Box::new(move |_ns, _id| {
             let _ = hit_tx.send(());
             let rx = release_rx.lock().expect("release rx lock");
             let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
-        })));
+        }));
 
         let store_c = store.clone();
         let id_c = id.clone();
@@ -38051,7 +38098,7 @@ mod tests {
 
         let _ = release_tx.send(());
         let _out = complete.await.expect("complete join");
-        set_complete_precheck_test_hook(None);
+        drop(precheck_hook);
     }
 
     /// F0559: a stale task target head (same status, changed updated_at) must be
@@ -49792,7 +49839,7 @@ mod tests {
         let hook_store = store.clone();
         let hook_row_b = row_b.clone();
         let hook_outbox_id = outbox_id.clone();
-        set_replay_outbox_before_lock_hook(Some(Box::new(move |_ns, row_id| {
+        let replay_hook = set_replay_outbox_before_lock_hook(Box::new(move |_ns, row_id| {
             if row_id == hook_outbox_id {
                 let store = hook_store.clone();
                 let payload = hook_row_b.clone();
@@ -49806,11 +49853,11 @@ mod tests {
                     })
                 });
             }
-        })));
+        }));
 
         let (good_bus, seen) = recording_bus();
         let pass = replay_pending_completion_events(&store, &good_bus).await;
-        set_replay_outbox_before_lock_hook(None);
+        drop(replay_hook);
 
         // Must NOT emit A and must NOT delete B's row.
         assert!(
@@ -51471,7 +51518,7 @@ mod tests {
 
         let hook_store = store.clone();
         let hook_id = id.clone();
-        set_complete_precheck_test_hook(Some(Box::new(move |_ns, _id| {
+        let precheck_hook = set_complete_precheck_test_hook(Box::new(move |_ns, _id| {
             let store = hook_store.clone();
             let id = hook_id.clone();
             tokio::task::block_in_place(|| {
@@ -51495,8 +51542,7 @@ mod tests {
                     assert!(!out.starts_with("ERROR"), "takeover: {out}");
                 });
             });
-        })));
-        let _guard = CompletePrecheckTestHookGuard;
+        }));
 
         let err = handle_task_complete(
             json!({
