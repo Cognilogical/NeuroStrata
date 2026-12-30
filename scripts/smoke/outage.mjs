@@ -23,7 +23,7 @@ export const FAILED_WORDS = [
 ]
 /** The line a plugin that shows the whole list puts above rules it holds
  *  from before the daemon went away (plugins/core/index.ts). */
-const STALE_LINE =
+export const STALE_LINE =
   'NeuroStrata is not answering; these rules may be out of date.'
 
 /** The daemon stops during a session, stays away for two model calls and

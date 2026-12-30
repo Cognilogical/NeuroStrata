@@ -24,6 +24,7 @@ import {
   saveMemory,
   sessionToken
 } from './daemon.mjs'
+import { STALE_LINE } from './outage.mjs'
 import { ownProject } from './program.mjs'
 
 /** First session: read, touch the linked file twice, claim, look a file up,
@@ -541,19 +542,34 @@ export const liveChecks = {
       `${s.daemons} daemons ran after the agent started one`
     )
   },
-  /** The daemon answers late here, and the handoff note must not be lost for
-   *  it. The agent's first session left the note. */
-  'cold-start-note'(s) {
+  /** A start with saved rules does not wait for the daemon, so the handoff
+   *  note comes with the first hook or model call the daemon answers, once. A
+   *  start the daemon answered has it already. The agent's first session left
+   *  the note. */
+  'cold-start-note'(s, a) {
     judge(s, s.model.work.length > 0, 'the model was never asked')
     judge(s, s.waiting, 'no handoff note was waiting')
-    const heads = s.model.added(0, noteHead(s.waiting))
+    // The daemon is up once the agent's first call is answered. Claude Code
+    // runs no hook at that call, so its next one brings the note.
+    const later = a.wholeList || a.hookOnList ? 1 : 2
+    const by = s.model.added(0, STALE_LINE) > 0 ? later : 0
+    judge(s, s.model.work[by], 'the session ended too soon')
+    const head = noteHead(s.waiting)
+    const came = firstAt(s, head)
     judge(
       s,
-      heads === 1 && s.model.addedTogether(0, s.waiting.text.trim()),
-      heads === 0
-        ? late(s, noteHead(s.waiting), 'the waiting handoff note')
-        : `the first request held the waiting handoff note ${heads} times, or not whole`
+      came >= 0 && came <= by,
+      came < 0
+        ? 'the waiting handoff note reached no request'
+        : `the waiting handoff note came with request ${came}, not by request ${by}`
     )
+    for (let i = came; i < s.model.work.length; i++)
+      judge(
+        s,
+        s.model.added(i, head) === 1 &&
+          s.model.addedTogether(i, s.waiting.text.trim()),
+        `request ${i} held the waiting handoff note ${s.model.added(i, head)} times, or not whole`
+      )
   },
   'mid-rule'(s, a, p) {
     const at = s.at.ruleChanged
@@ -567,6 +583,9 @@ export const liveChecks = {
     const at = s.at.restart
     judge(s, at !== undefined, 'the session did not reach the restart')
     judge(s, s.model.work[at + 3], 'the session ended too soon after it')
+    // A start with saved rules shows them before the daemon is up; the daemon's
+    // own copy follows. The corrected text was not saved yet.
+    const saved = !a.wholeList && s.model.added(0, STALE_LINE) > 0 ? 1 : 0
     for (const word of [p.liveRule, s.steady]) {
       // Whole requests are counted: Copilot CLI puts a hook's text into the
       // tool's reply, and no reply in this session names a rule itself.
@@ -576,11 +595,9 @@ export const liveChecks = {
       // The hooks' texts stay in the conversation, so one more copy stands
       // there once a hook ran. The call right after the restart runs none in
       // Claude Code, whose hooks leave out neurostrata_task_list.
-      const want = a.wholeList
-        ? [1, 1, 1, 1]
-        : a.hookOnList
-          ? [1, 2, 2, 2]
-          : [1, 1, 2, 2]
+      const want = (
+        a.wholeList ? [1, 1, 1, 1] : a.hookOnList ? [1, 2, 2, 2] : [1, 1, 2, 2]
+      ).map((n) => n + (word === s.steady ? saved : 0))
       judge(
         s,
         n.join() === want.join(),

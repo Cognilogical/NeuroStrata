@@ -346,13 +346,6 @@ function neverWithoutRules(s, a) {
   })
 }
 
-/** What v1.20.0 writes to the session file for its plugins to show. */
-const RULE_FIELDS = [
-  'golden_rules',
-  'golden_rule_sources',
-  'subagent_prompt_injection'
-]
-
 /** A second pinned rule, for `retire`. */
 async function addRetiring(p) {
   const word = marker('rule')
@@ -372,45 +365,36 @@ async function retire(p) {
   p.gone = [p.retiring.word]
 }
 
-/** Judges the session file of an upgraded project after a write. A plugin
- *  that hooks load anew each time is current at once, so its lines go. A
- *  program that loads it once may run the older one for days: its lines stay
- *  and hold the current rule, the last of `words`, and none that is replaced
- *  or retired. */
-function rightLines({ file, gone }, stay, words, when) {
+/** Judges the session file of an upgraded project after a write. It holds the
+ *  current rules for a start without the daemon and for an older plugin that
+ *  still runs: the current rule, the last of `words`, once, and none that is
+ *  replaced or retired. The write also drops an older daemon's list of which
+ *  rule each line was. */
+function rightLines({ file, gone }, words, when) {
   need(file, `${when} the session file is empty or gone`)
-  if (stay) {
-    const { golden_rules: lines } = JSON.parse(file)
-    need(
-      Array.isArray(lines) && lines.every((line) => typeof line === 'string'),
-      `${when} the session file has no list of rule lines an older plugin can read`
-    )
-    const current = lines.filter(
-      (line) => line.startsWith('[rule] ') && line.includes(words.at(-1))
-    )
-    need(
-      current.length === 1,
-      `${when} the session file's list holds the current rule ${current.length} times for an older plugin`
-    )
-    need(
-      !words.slice(0, -1).some((word) => file.includes(word)),
-      `${when} the session file still holds a replaced rule`
-    )
-    need(
-      !gone.some((word) => file.includes(word)),
-      `${when} the session file still holds a retired rule`
-    )
-  } else {
-    const active = JSON.parse(file)
-    const left = [
-      ...RULE_FIELDS.filter((field) => field in active),
-      ...[...words, ...gone].filter((word) => file.includes(word))
-    ]
-    need(
-      !left.length,
-      `${when} the session file still holds rule lines: ${left.join(', ')}`
-    )
-  }
+  const active = JSON.parse(file)
+  const { golden_rules: lines } = active
+  need(
+    Array.isArray(lines) && lines.every((line) => typeof line === 'string'),
+    `${when} the session file has no list of rule lines an older plugin can read`
+  )
+  const current = lines.filter((line) => line.includes(words.at(-1)))
+  need(
+    current.length === 1 && current[0].startsWith('[rule] '),
+    `${when} the session file's list holds the current rule ${current.length} times, or not as a rule`
+  )
+  need(
+    !words.slice(0, -1).some((word) => file.includes(word)),
+    `${when} the session file still holds a replaced rule`
+  )
+  need(
+    !gone.some((word) => file.includes(word)),
+    `${when} the session file still holds a retired rule`
+  )
+  need(
+    !('golden_rule_sources' in active),
+    `${when} the session file still holds the list of sources`
+  )
 }
 
 export const upgradeChecks = {
@@ -418,7 +402,7 @@ export const upgradeChecks = {
   'upgrade-open-rules': ({ opened }, a) => neverWithoutRules(opened, a),
   'upgrade-new': ({ started }, a) => pluginReplaced(started, a),
   'upgrade-new-rules': ({ started }, a) => neverWithoutRules(started, a),
-  'upgrade-lines'({ opened, started }, a) {
+  'upgrade-lines'({ opened, started }) {
     for (const s of [opened, started]) {
       const both = [s.rule, s.project.retiring.word]
       judge(
@@ -428,13 +412,8 @@ export const upgradeChecks = {
       )
       judge(s, s.afterWrite, 'the session ended too soon')
       const words = [s.rule, ...s.fixes.map((f) => f.word)]
-      rightLines(
-        s.afterClaim,
-        a.wholeList,
-        words.slice(0, -1),
-        'after the claim'
-      )
-      rightLines(s.afterWrite, a.wholeList, words, 'after the next write')
+      rightLines(s.afterClaim, words.slice(0, -1), 'after the claim')
+      rightLines(s.afterWrite, words, 'after the next write')
     }
   },
   'upgrade-restart'({ restarted: s }) {
@@ -500,14 +479,14 @@ export async function upgradeFiles() {
         isNewBundle(now.bundle),
         `after the first write the ${harness} plugin is not the new program's`
       )
-      rightLines(now, true, [p.rule], `${harness}: after the first write`)
+      rightLines(now, [p.rule], `${harness}: after the first write`)
       await correctRule(p, word, 'corrected after an upgrade')
       const later = installedState(p, harness)
       need(
         isNewBundle(later.bundle),
         `after the next write the ${harness} plugin is not the new program's`
       )
-      rightLines(later, true, words, `${harness}: after the next write`)
+      rightLines(later, words, `${harness}: after the next write`)
     }
   } finally {
     await state.client.close().catch(() => {})
