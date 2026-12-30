@@ -1088,7 +1088,7 @@ mod tests {
         );
         write(
             &wt,
-            ".hermes/plugins/neurostrata.json",
+            ".hermes/plugins/neurostrata/neurostrata.json",
             "{\"namespace\":\"wt-ns\"}",
         );
         let sha = commit_all(&wt, "configs in both checkouts");
