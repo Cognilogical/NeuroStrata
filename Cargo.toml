@@ -165,7 +165,8 @@ tokio = { version = "1.53", features = ["test-util"] }
 # transitive dependency, so the lock diff is this one edge.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 # Counts shapes compiles per thread, so a test can check that validation keeps
-# its compiled shapes. Off in every build that is not a test.
+# its compiled shapes. Enabled only through this dev-dependency; a plain
+# `cargo build` or `cargo build --release` leaves it out.
 ontobug = { path = "crates/ontobug", features = ["compile-counter"] }
 
 # Canonicalize the nightly verification cfg name used by the formal-kernel

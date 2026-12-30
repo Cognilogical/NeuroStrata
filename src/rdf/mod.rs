@@ -1,6 +1,7 @@
 pub mod action;
 pub mod canonical;
 pub mod dataset_canonical;
+mod embedded_shapes;
 pub mod federation;
 pub mod ingest;
 pub mod namespace;
@@ -14,6 +15,9 @@ pub mod sparql;
 pub mod taxonomy;
 pub mod types;
 pub mod types_oxrdf;
+
+#[cfg(test)]
+mod tests;
 
 #[allow(unused_imports)]
 pub use action::*;

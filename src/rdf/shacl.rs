@@ -3,13 +3,22 @@ use serde_json::Value;
 
 use crate::rdf::provenance::validate_epistemic_metadata;
 
-// An explicit path, because tests/shacl_validation_test.rs compiles this file
-// through #[path], where a plain `mod` would look in src/rdf/.
-#[path = "shacl/embedded.rs"]
-mod embedded;
+use super::embedded_shapes::check_embedded_shapes;
+pub use super::embedded_shapes::{embedded_ttl_shapes, parse_embedded_shapes};
 
-use embedded::validate_against_embedded_shapes;
-pub use embedded::{embedded_ttl_shapes, parse_embedded_shapes};
+/// Violations of each embedded shapes graph for one Turtle data graph, in
+/// order. A skipped shapes graph answers none, as a full run of it would.
+pub(super) fn validate_against_embedded_shapes(
+    data_ttl: &str,
+) -> Vec<(&'static str, Result<Vec<ShaclViolation>, String>)> {
+    check_embedded_shapes(data_ttl)
+        .into_iter()
+        .map(|(name, checked)| {
+            let violations = checked.map(|report| report.map(violations_from_report));
+            (name, violations.map(Option::unwrap_or_default))
+        })
+        .collect()
+}
 
 /// Validate RDF data against SHACL shapes using ontobug/rudof.
 ///
@@ -820,6 +829,13 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
     triples.join("\n") + "\n"
 }
 pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
+    let mut out = memory_rule_violations(payload);
+    merge_embedded_shape_violations(&mut out, payload);
+    out
+}
+
+/// The hand-written checks of `validate_memory`, before the embedded shapes.
+pub(super) fn memory_rule_violations(payload: &MemoryPayload) -> Vec<ShaclViolation> {
     // Embedded .ttl SHACL schemas must parse cleanly. A decode error here
     // means the shipped schemas drifted — surface it as a violation instead
     // of silently validating against nothing.
@@ -1327,26 +1343,26 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
         });
     }
 
-    // W3C SHACL (embedded shapes) over projected Turtle. Fail closed on runtime error.
-    // The embedded shapes are compiled once per process, the data once per call.
-    // Runs for every metadata value: non-object metadata is projected as
-    // `ns:metadataRaw`, so a bare string/array cannot skip validation (#672 P2-7).
-    {
-        let data_ttl = project_memory_payload_to_turtle(payload);
-        for (name, checked) in validate_against_embedded_shapes(&data_ttl) {
-            match checked {
-                Ok(violations) => merge_w3c_violations(&mut out, violations),
-                Err(e) => {
-                    out.push(ShaclViolation {
-                        field: "shacl.runtime".to_string(),
-                        why: format!("W3C SHACL validation failed for {name}: {e}"),
-                    });
-                }
+    out
+}
+
+/// W3C SHACL (embedded shapes) over projected Turtle. Fail closed on runtime error.
+/// The embedded shapes are compiled once per process, the data once per call.
+/// Runs for every metadata value: non-object metadata is projected as
+/// `ns:metadataRaw`, so a bare string/array cannot skip validation (#672 P2-7).
+fn merge_embedded_shape_violations(out: &mut Vec<ShaclViolation>, payload: &MemoryPayload) {
+    let data_ttl = project_memory_payload_to_turtle(payload);
+    for (name, checked) in validate_against_embedded_shapes(&data_ttl) {
+        match checked {
+            Ok(violations) => merge_w3c_violations(out, violations),
+            Err(e) => {
+                out.push(ShaclViolation {
+                    field: "shacl.runtime".to_string(),
+                    why: format!("W3C SHACL validation failed for {name}: {e}"),
+                });
             }
         }
     }
-
-    out
 }
 
 const ARTIFACT_TYPES: [&str; 6] = [
@@ -1676,7 +1692,7 @@ mod tests {
         );
     }
 
-    pub(super) fn payload_with_metadata(metadata: Value) -> MemoryPayload {
+    fn payload_with_metadata(metadata: Value) -> MemoryPayload {
         MemoryPayload {
             content: "content".to_string(),
             user_id: "u1".to_string(),
