@@ -1,7 +1,8 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    read_sidecar, restore_model_env, serving_descriptor_dims, serving_descriptor_for,
-    store_state_fixture, store_state_payload, without_model_env, write_embedders_config,
+    read_sidecar, restore_model_env, result_ids, search_row, serving_descriptor_dims,
+    serving_descriptor_for, store_state_fixture, store_state_payload, without_model_env,
+    write_embedders_config,
 };
 use serde_json::json;
 
@@ -365,20 +366,32 @@ async fn refused_first_write_then_restart_under_chosen_model_records_identity() 
     restore_model_env(previous);
 }
 
-/// A test store resolves its embedder config beside its own database, never
-/// under the home folder: tests that point HOME at a temp folder ran in
-/// parallel with stores built in that window, which then wrote their default
-/// embedders.json there and refused every search once that folder was deleted
-/// (the task_claim/task_create epoch tests lost their searched fact).
-#[test]
-fn a_test_store_keeps_its_embedder_config_beside_its_database() {
+/// A `for_testing` store resolves its embedder config beside its own
+/// database, not from HOME. Tests that point HOME at a temporary folder run in
+/// parallel; a store built in that window used to write its default
+/// embedders.json into that folder, and once the folder was deleted every
+/// vector search on the store was refused (the task_claim/task_create epoch
+/// tests lost their searched fact).
+#[tokio::test]
+async fn a_test_store_built_under_a_temporary_home_still_searches_after_it_is_gone() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let db = dir.path().join("db");
-    let store = LadybugStore::for_testing(&db, 4).expect("open temp database");
-    assert!(
-        store.embed_config_dir.starts_with(dir.path()),
-        "embedder config {} is not beside the database in {}",
-        store.embed_config_dir.display(),
-        dir.path().display()
-    );
+    let home = crate::rebac::tests::HomeGuard::empty();
+    let store = LadybugStore::for_testing(dir.path().join("db"), 4).expect("open temp database");
+    store.init("probe").await.expect("init");
+    store
+        .upsert(
+            "probe",
+            "row",
+            vec![1.0, 0.0, 0.0, 0.0],
+            search_row("fact", "a searched fact", json!({})),
+        )
+        .await
+        .expect("first write records the store's embedding identity");
+    // The other test ends: its temporary home, with anything written there, is deleted.
+    drop(home);
+    let hits = store
+        .search("probe", vec![1.0, 0.0, 0.0, 0.0], 5, false, false)
+        .await
+        .expect("a vector search still runs after the temporary home is gone");
+    assert_eq!(result_ids(&hits), vec!["row".to_string()]);
 }

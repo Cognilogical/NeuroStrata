@@ -57,11 +57,14 @@ impl LadybugStore {
     /// open well under container memory ceilings and ends the open-time
     /// `Mmap for size 8796093022208 failed` flake (task neurostrata-c8te).
     ///
-    /// In unit tests the embedder config (`embedders.json`) is read from a
-    /// folder beside the database, not from the home folder: tests that point
-    /// HOME at a temporary folder run in parallel, and a store built in that
-    /// window would keep a config folder that is deleted under it. A test
-    /// that needs a particular config still passes `with_embed_config_dir`.
+    /// In unit tests a store from this constructor reads its embedder config
+    /// (`embedders.json`) from a folder beside its database, not from HOME:
+    /// tests that point HOME at a temporary folder run in parallel, and a
+    /// store built in that window kept a config folder that was deleted under
+    /// it, after which its vector searches were refused. A test that needs a
+    /// particular config still passes `with_embed_config_dir`. The production
+    /// constructors keep reading HOME, also in unit tests, because tests of
+    /// production paths set an isolated HOME's `embedders.json` on purpose.
     pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {
         let local_path = local_path.into();
         #[cfg(test)]
