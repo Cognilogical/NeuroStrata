@@ -369,10 +369,6 @@ impl LadybugStore {
         !self.open_provenance.is_verified()
     }
 
-    /// Override the directory the configured embedding model is resolved
-    /// from. Production processes use `crate::embed::config_dir()`; tests
-    /// point the store at a fixture config dir to control which model
-    /// `embedders.json` selects.
     /// Test-only: remove `dir` (the folder holding this store's database and
     /// its `.embed-config` folder) when the store is dropped.
     #[cfg(test)]
@@ -381,6 +377,10 @@ impl LadybugStore {
         self
     }
 
+    /// Override the directory the configured embedding model is resolved
+    /// from. Production processes use `crate::embed::config_dir()`; tests
+    /// point the store at a fixture config dir to control which model
+    /// `embedders.json` selects.
     #[cfg(test)]
     pub fn with_embed_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.embed_config_dir = dir.into();
