@@ -509,3 +509,22 @@ fn a_symlinked_database_path_shares_the_config_folder() {
         crate::store::ladybug::lifecycle::test_embed_config_dir(&alias).expect("alias accepted");
     assert_eq!(config_of_alias, direct.embed_config_dir);
 }
+
+/// A symlink whose target is named like a config folder is refused too: the
+/// guard checks the canonical name, not only the spelling given.
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_config_folder_name_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("x.embed-config");
+    std::fs::create_dir(&target).expect("target folder");
+    let alias = dir.path().join("plain");
+    std::os::unix::fs::symlink(&target, &alias).expect("symlink");
+    let err = crate::store::ladybug::lifecycle::test_embed_config_dir(&alias)
+        .err()
+        .expect("an alias of a config folder name must be refused");
+    assert!(
+        format!("{err:#}").contains("the name of a test store's embedder config folder"),
+        "the guard refused it: {err:#}"
+    );
+}

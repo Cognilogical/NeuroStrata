@@ -43,10 +43,11 @@ use super::STAGING_TTL_SECS;
 /// The embedder config folder of a `for_testing` store: `<name>.embed-config`
 /// beside the database. Built from the database's canonical path (the
 /// database itself when it exists, else its canonical folder joined with its
-/// name), so every spelling of one database (a symlink, a relative path, a
-/// trailing separator) gets the same sibling folder, never one inside the
-/// database. Refuses a database whose name, as given or canonical, would
-/// itself be such a folder.
+/// name), so spellings that resolve to one database (a symlink, a relative
+/// path, a trailing separator) get the same sibling folder, never one inside
+/// the database. A spelling that cannot be resolved (say `alias/` where
+/// `alias` links to a file) falls back to its own folder and name. Refuses a
+/// database whose name, as given or canonical, would itself be such a folder.
 #[cfg(test)]
 pub(in crate::store::ladybug) fn test_embed_config_dir(
     local_path: &std::path::Path,
