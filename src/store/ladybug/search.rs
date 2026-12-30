@@ -1912,6 +1912,15 @@ pub(super) fn task_not_done_sql() -> String {
     )
 }
 
+/// The memory types the domain-scoped duplicate checks leave out: the
+/// structural types above, tasks and procedures (each has its own scope), and
+/// the ingested code graph.
+pub(crate) fn dedup_excluded_memory_types() -> Vec<&'static str> {
+    let mut types = STRUCTURAL_MEMORY_TYPES.to_vec();
+    types.extend(["task", "procedure", "symbol", "code_ast"]);
+    types
+}
+
 /// The Rust-side row filters of the raw-distance dedup lookup, stated once:
 /// every scope of the lookup calls this.
 pub(super) fn raw_distance_row_passes(
