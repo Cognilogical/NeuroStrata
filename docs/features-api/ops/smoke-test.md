@@ -6,6 +6,9 @@ restarts it, runs real Claude Code, Codex, OpenCode and Copilot CLI sessions
 against a scripted model, and opens a store that an older release wrote. Each check
 prints one `PASS`, `FAIL` or `SKIP` line.
 
+The script holds the order of the checks; the sessions and what is asked of them
+are in `scripts/smoke/`, one file per topic.
+
 The Rust tests cover the daemon's functions in-process, and the plugin tests
 cover the plugin code against stand-in hosts. Neither runs the built program
 with a real agent, so neither sees what the model is actually sent. This script
