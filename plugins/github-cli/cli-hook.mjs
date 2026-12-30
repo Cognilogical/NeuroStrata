@@ -429,8 +429,8 @@ async function main() {
     out = stopReply(await handler(event))
   } else if (name === 'subagentStart' || name === 'SubagentStart') {
     // The launch's Golden Rules, in Copilot's shape: a top-level
-    // additionalContext. The event has no agent id, and the general-purpose
-    // agent may not fire it.
+    // additionalContext. The event's session is the parent's, and the
+    // general-purpose agent may not fire it.
     const reply = await handler({
       ...event,
       hook_event_name: 'SubagentStart',

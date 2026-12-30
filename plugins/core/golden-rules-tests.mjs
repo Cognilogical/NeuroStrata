@@ -1514,6 +1514,34 @@ describe('Golden Rules asked from the daemon', () => {
             })
           })
 
+    for (const [harness, limit] of [
+      ['claude', 10_000],
+      ['codex', 7500]
+    ])
+      it(`a brief over the limit records nothing, and the next hook brings the rules: ${harness}`, () =>
+        withHook(
+          [RULE, rule('big', limit + 2000)],
+          async ({ core, daemon }) => {
+            const line = ({ id, text }) => `  - [rule] \`${id}\`: ${text}`
+            const brief = `Rules:\n${daemon.rules.map(line).join('\n')}`
+            const event = { session_id: 's1', agent_id: 'a1' }
+            const run = async (name, reply) => {
+              await core.addHookRules(harness, name, event, reply)
+              await core.hookReplyWritten()
+              core.deferHookReplyConfirmation()
+              return reply.additionalContext
+            }
+            const start = { additionalContext: brief }
+            assert.equal(await run('SubagentStart', start), brief)
+            assert.deepEqual(daemon.recorded, [])
+            const first = await run('PostToolUse', {})
+            assert.ok(first.includes(`| ${RULE.text}\n`), first)
+            const second = await run('PostToolUse', {})
+            assert.match(second, /count=1 \| ids:big \|/)
+            assert.ok(!second.includes(RULE.text))
+          }
+        ))
+
     it("a subagent without an agent id is recorded under its parent's call, never as the parent", () =>
       withHook([RULE], async ({ core, daemon }) => {
         const ask = async (extra) => {

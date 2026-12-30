@@ -1080,3 +1080,29 @@ for (const oldCompact of [false, true])
       assert.equal(state.reports.at(-1).kind, 'compact')
       assert.equal(await shows(), !oldCompact)
     }))
+
+// The fields of Copilot CLI 1.0.129: a subagent's tools and its compaction
+// name the subagent's own session, and no other hook runs after it.
+test('github-cli: a compaction inside a subagent brings its rules again', () =>
+  copilotHooks(async ({ state, hook }) => {
+    const agentId = 'fe3f1d27-9121-425c-b977-691358a1ed24'
+    const subagent = {
+      sessionId: agentId,
+      agentId,
+      agentType: 'explore',
+      parentAgentId: 'ses-rules'
+    }
+    const shows = async () =>
+      (await hook('PostToolUse', subagent)).additionalContext?.includes(
+        'claim a task first'
+      ) ?? false
+    assert.equal(await shows(), true)
+    assert.equal(await shows(), false)
+    await hook('PreCompact', {
+      ...subagent,
+      trigger: 'auto',
+      customInstructions: ''
+    })
+    assert.equal(await shows(), true)
+    assert.equal(await shows(), false)
+  }))

@@ -1185,3 +1185,24 @@ test('the time node takes to start counts against the session start deadline', a
     assert.deepEqual(state.calls, [])
   })
 })
+
+// The fields of Codex 0.179.0: a subagent's hooks name the parent's session
+// and the agent, and no SessionStart follows its compaction.
+test('codex: a compaction inside a subagent brings its rules again', () =>
+  codexHooks(async ({ hook }) => {
+    const subagent = {
+      agent_id: '01a2c65e-4c2d-73f2-83a6-c0d9a76295ea',
+      agent_type: 'default'
+    }
+    const shows = async () =>
+      (
+        await hook('PostToolUse', subagent)
+      ).hookSpecificOutput?.additionalContext?.includes('claim a task first') ??
+      false
+    assert.equal(await shows(), true)
+    assert.equal(await shows(), false)
+    await hook('PreCompact', { ...subagent, trigger: 'auto' })
+    await hook('PostCompact', { ...subagent, trigger: 'auto' })
+    assert.equal(await shows(), true)
+    assert.equal(await shows(), false)
+  }))
