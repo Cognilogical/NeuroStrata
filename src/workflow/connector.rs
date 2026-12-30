@@ -51,41 +51,52 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// The ONE shared committed-diff baseline for changed-set consumers
 /// (Git connector `changed_paths`, doc gate `watched_added_lines`).
 ///
-/// Baseline, named deliberately: `@{u}..HEAD` when an upstream resolves,
-/// else `origin/main..HEAD` when `origin/main` resolves, else `None`.
+/// Baseline, named deliberately: the branch's own changes,
+/// `<merge-base of origin/main and HEAD>..HEAD`, when `origin/main` and HEAD
+/// have a merge base; else `@{u}..HEAD` when an upstream resolves; else
+/// `refs/remotes/origin/main..HEAD` (a tree diff) when `origin/main` resolves;
+/// else `None`. `origin/main` is the local remote-tracking ref, as last
+/// fetched.
+/// Not `@{u}..HEAD` first: after a merge of main that range holds main's own
+/// changes, and it drops the branch's commits from before its last push (a
+/// doc updated there no longer counts).
 /// There is deliberately NO silent `HEAD~1..HEAD` degradation: a one-commit
 /// range would make enforcement depend on checkout shape and under-report
 /// multi-commit work. `None` means "no committed range is knowable here";
 /// callers fall back to the uncommitted (porcelain) set only.
 pub(crate) fn committed_diff_range(root: &Path) -> Option<String> {
-    for candidate in ["@{u}", "origin/main"] {
-        let ok = run_git(root, &["rev-parse", "--verify", "--quiet", candidate])
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if ok {
-            return Some(format!("{candidate}..HEAD"));
-        }
+    let merge_base = run_git(root, &["merge-base", "refs/remotes/origin/main", "HEAD"])
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(base) = merge_base {
+        return Some(format!("{base}..HEAD"));
     }
-    None
+    let resolves = |rev: &str| {
+        run_git(root, &["rev-parse", "--verify", "--quiet", rev])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    if resolves("@{u}") {
+        return Some("@{u}..HEAD".to_string());
+    }
+    // No merge base (a shallow or unrelated history may lack one) and no
+    // upstream: compare origin/main's tree with HEAD, as before this range
+    // change. A two-dot diff of two commits compares their trees and needs no
+    // shared history.
+    resolves("refs/remotes/origin/main").then(|| "refs/remotes/origin/main..HEAD".to_string())
 }
 
+/// A path from NUL-delimited Git output (`-z`): never quoted, and with
+/// renames off never `old -> new`. Git always separates with `/`, so a `\\`
+/// is part of a file name and is kept.
 fn normalize_path(p: &str) -> String {
-    let p = p.trim();
-    let p = if p.starts_with('"') && p.ends_with('"') && p.len() >= 2 {
-        &p[1..p.len() - 1]
-    } else {
-        p
-    };
-    let p = p
-        .split(" -> ")
-        .map(|s| s.to_string())
-        .next()
-        .unwrap_or_default();
-    let p = p.trim().replace('\\', "/");
     p.trim_start_matches('/').to_string()
 }
 
-/// Default Git-backed connector preserving the pre-existing hardwired behavior.
+/// Default Git-backed connector. Its committed changes come from
+/// [`committed_diff_range`]; uncommitted ones from `git status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GitWorkflowConnector;
 
@@ -150,9 +161,12 @@ impl WorkflowConnector for GitWorkflowConnector {
         // committed_diff_range): a clean/committed checkout — CI, a merged
         // PR, the strict task gate — must not report an empty changed set.
         if let Some(range) = committed_diff_range(root) {
-            if let Some(out) = run_git(root, &["diff", "--name-only", &range]) {
+            // --no-renames: a rename reports both its old and new path, so a
+            // watched file renamed away still counts as changed.
+            if let Some(out) = run_git(root, &["diff", "--name-only", "--no-renames", "-z", &range])
+            {
                 if out.status.success() {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    for line in String::from_utf8_lossy(&out.stdout).split('\0') {
                         let norm = normalize_path(line);
                         if !norm.is_empty() {
                             paths.insert(norm);
@@ -161,24 +175,15 @@ impl WorkflowConnector for GitWorkflowConnector {
                 }
             }
         }
-        if let Some(out) = run_git(root, &["status", "--porcelain"]) {
+        if let Some(out) = run_git(root, &["status", "--porcelain", "--no-renames", "-z"]) {
             if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                for line in String::from_utf8_lossy(&out.stdout).split('\0') {
                     if line.len() < 4 {
                         continue;
                     }
-                    let path = &line[3..];
-                    if let Some(arrow) = path.find(" -> ") {
-                        let new = &path[arrow + 4..];
-                        let norm = normalize_path(new);
-                        if !norm.is_empty() {
-                            paths.insert(norm);
-                        }
-                    } else {
-                        let norm = normalize_path(path);
-                        if !norm.is_empty() {
-                            paths.insert(norm);
-                        }
+                    let norm = normalize_path(&line[3..]);
+                    if !norm.is_empty() {
+                        paths.insert(norm);
                     }
                 }
             }
@@ -315,7 +320,6 @@ fn default_triggers() -> Vec<String> {
 #[derive(Debug, Clone)]
 pub struct ManifestWorkflowConnector {
     pub manifest: WorkflowConnectorManifest,
-    pub manifest_path: PathBuf,
 }
 
 impl ManifestWorkflowConnector {
@@ -332,15 +336,12 @@ impl ManifestWorkflowConnector {
                 "workflow-connector manifest must not declare connector_id \"git\""
             ));
         }
-        Ok(Self {
-            manifest,
-            manifest_path,
-        })
+        Ok(Self { manifest })
     }
 
     pub fn from_file(root: &Path) -> Result<Self> {
         // Check NEUROSTRATA_WORKFLOW_CONNECTOR_FILE env var
-        if let Some(env_path) = std::env::var("NEUROSTRATA_WORKFLOW_CONNECTOR_FILE").ok() {
+        if let Ok(env_path) = std::env::var("NEUROSTRATA_WORKFLOW_CONNECTOR_FILE") {
             let env_path = PathBuf::from(env_path);
             if env_path.is_file() {
                 return Self::load_manifest_file(env_path);
@@ -647,6 +648,46 @@ mod tests {
         assert!(
             changed.iter().any(|p| p == "watched.txt"),
             "committed change must be in changed_paths, got {changed:?}"
+        );
+    }
+
+    /// A `\\` is part of a file name on Unix, not a separator: such a file
+    /// must not stand in for the `/` path of the same spelling.
+    #[cfg(unix)]
+    #[test]
+    fn git_connector_changed_paths_keep_backslashes_in_names() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .expect("git available in test env");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "worker@example.com"]);
+        run(&["config", "user.name", "worker"]);
+        std::fs::write(root.join("base.txt"), "v1").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "baseline"]);
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(root.join("docs\\committed.md"), "x").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "backslash name"]);
+        std::fs::write(root.join("docs\\dirty.md"), "x").unwrap();
+        let changed = GitWorkflowConnector.changed_paths(root);
+        for name in ["docs\\committed.md", "docs\\dirty.md"] {
+            assert!(
+                changed.iter().any(|p| p == name),
+                "{name} missing: {changed:?}"
+            );
+        }
+        assert!(
+            !changed.iter().any(|p| p.starts_with("docs/")),
+            "a backslash name became a docs/ path: {changed:?}"
         );
     }
 
