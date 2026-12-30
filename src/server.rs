@@ -18235,7 +18235,8 @@ mod tests {
         // guard read.
         args.as_object_mut().unwrap().remove("session_id");
 
-        for (action_type, payload) in [("write", "/tmp/scratch.txt"), ("read", "/tmp/scratch.txt")] {
+        for (action_type, payload) in [("write", "/tmp/scratch.txt"), ("read", "/tmp/scratch.txt")]
+        {
             let mut call = args.clone();
             call["action_type"] = serde_json::json!(action_type);
             call["payload"] = serde_json::json!(payload);

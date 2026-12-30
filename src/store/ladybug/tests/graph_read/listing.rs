@@ -270,12 +270,27 @@ async fn list_pinned_keeps_every_pinned_row_and_drops_rows_that_never_mention_pi
 async fn list_types_in_namespaces_matches_one_listing_per_pair() {
     let store = retired_test_store().await;
     for (namespace, id, memory_type, metadata) in [
-        ("probe", "t-1", "task", json!({ "task": { "status": "open" } })),
+        (
+            "probe",
+            "t-1",
+            "task",
+            json!({ "task": { "status": "open" } }),
+        ),
         ("probe", "r-2", "rule", json!({})),
-        ("probe", "g-3", "guard_rule", json!({ "trigger_pattern": "x" })),
+        (
+            "probe",
+            "g-3",
+            "guard_rule",
+            json!({ "trigger_pattern": "x" }),
+        ),
         ("probe", "f-4", "fact", json!({})),
         ("probe", "r-5", "rule", json!({ "archived": true })),
-        ("probe", "t-6", "task", json!({ "task": { "status": "in_progress" } })),
+        (
+            "probe",
+            "t-6",
+            "task",
+            json!({ "task": { "status": "in_progress" } }),
+        ),
         ("global", "r-7", "rule", json!({})),
         ("global", "g-8", "guard_rule", json!({})),
         ("global", "f-9", "fact", json!({})),
