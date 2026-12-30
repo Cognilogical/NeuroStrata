@@ -7190,6 +7190,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
     if matches!(row.as_ref(), Some(Err(()))) {
         return;
     }
+    type DropPlan = (String, Vec<String>, bool, Option<String>, Option<i64>);
     /// One root's decision, made before the lock: the top-level claim to
     /// clear (as the session it names), each session entry's surviving task
     /// ids, and the moment the decision was observed.
@@ -7197,7 +7198,10 @@ pub(crate) async fn clear_finished_task_from_session_file(
         session_path: std::path::PathBuf,
         ns_dir: std::path::PathBuf,
         clear_top: Option<Option<String>>,
-        drop_plans: Vec<(String, Vec<String>, bool, Option<String>)>,
+        /// Per session: its entry's surviving task ids, whether it stays as
+        /// the proof, its proof state at the read, and the promoted
+        /// sibling's own stamp.
+        drop_plans: Vec<DropPlan>,
         observed_at: i64,
         attest_root: String,
     }
@@ -7310,19 +7314,30 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // resurrected as the session's active claim (#517).
         // The flag keeps an entry left with no task as the session's proof in
         // this folder while it still holds a claim in another worktree.
-        let mut drop_plans: Vec<(String, Vec<String>, bool, Option<String>)> = Vec::new();
+        // The last field is the promoted sibling's own row stamp, when read.
+        let mut drop_plans: Vec<DropPlan> = Vec::new();
         for (session, held_ids, signed, at_read) in named_sessions {
             if still_held(Some(session.as_str())) {
                 continue;
             }
             let remaining: Vec<String> = held_ids.into_iter().filter(|id| id != task_id).collect();
             let mut kept = Vec::with_capacity(remaining.len());
+            let mut promoted_ts = None;
             for sibling in remaining {
                 #[cfg(test)]
                 run_stale_read_hook("siblings");
                 match in_progress_task(store, namespace, &sibling).await {
                     // Confirmed in progress: promotable.
-                    Ok(Some(_)) => kept.push(sibling),
+                    Ok(Some(task)) => {
+                        if kept.is_empty() {
+                            promoted_ts = task
+                                .payload
+                                .metadata
+                                .get("task")
+                                .and_then(|t| session_updated_at(t.get("updated_at")));
+                        }
+                        kept.push(sibling)
+                    }
                     // Store read failed: keep the claim rather than lose a
                     // sibling to a transient error.
                     Err(()) => kept.push(sibling),
@@ -7338,7 +7353,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 && session_events::session_holds_claim(store, namespace, &session)
                     .await
                     .unwrap_or(true);
-            drop_plans.push((session, kept, proof, at_read));
+            drop_plans.push((session, kept, proof, at_read, promoted_ts));
         }
         plans.push(CleanupPlan {
             session_path,
@@ -7422,7 +7437,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 }
             }
             let mut claims = take_session_claims(&mut active);
-            for (session, kept, proof, at_read) in drop_plans {
+            for (session, kept, proof, at_read, promoted_ts) in drop_plans {
                 let Some(entry) = claims.get(session.as_str()).cloned() else {
                     continue;
                 };
@@ -7467,6 +7482,12 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     next.insert("task_id".to_string(), json!(kept[0].clone()));
                     next.insert("task_ids".to_string(), json!(kept));
                     next.insert("status".to_string(), json!("in_progress"));
+                    // The promoted sibling ranks by its own stamp, not the
+                    // finished task's; unread, it carries none.
+                    match promoted_ts {
+                        Some(ts) => next.insert("task_updated_at".to_string(), json!(ts)),
+                        None => next.remove("task_updated_at"),
+                    };
                     claims.insert(session, Value::Object(next));
                 }
                 changed = true;

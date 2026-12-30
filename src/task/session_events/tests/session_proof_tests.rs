@@ -2118,3 +2118,52 @@ async fn a_finished_task_leaves_no_handoff_note_for_the_next_session() {
         );
     }
 }
+
+/// Releasing the session's primary task promotes its sibling with the
+/// sibling's own stamp, so the finished task's newer stamp does not keep a
+/// later claim from becoming the session's primary.
+#[cfg(test)]
+#[tokio::test]
+async fn a_promoted_sibling_carries_its_own_stamp() {
+    let f = fixture().await;
+    let parent = claim_from(&f, "ses-a", &f.root(), &f.root()).await;
+    let sub = create_task_with(&f, json!({ "title": "a subtask", "parent_id": parent })).await;
+    let claimed = super::super::super::handle_task_claim(
+        json!({
+            "namespace": NS, "id": sub, "session_id": "ses-a",
+            "worktree": f.root(), "cwd": f.root(),
+        }),
+        f.store.clone(),
+    )
+    .await;
+    assert!(!claimed.starts_with("ERROR"), "{claimed}");
+    // Date the parent's row a minute back: its stamp is then distinct from
+    // the subtask's, whatever the claims' timing.
+    let (mut task, vector) = load_task(&f.store, NS, &parent).await.unwrap();
+    let back = (chrono::Utc::now() - chrono::Duration::seconds(60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    task_obj_mut(&mut task.payload).insert("updated_at".into(), json!(back));
+    save_task(&f.store, NS, &parent, vector, task.payload)
+        .await
+        .unwrap();
+    let parent_ts = super::super::super::session_updated_at(Some(&json!(back))).unwrap();
+    let entry = &session_file(f.repo.path())["sessions"]["ses-a"];
+    assert_eq!(entry["task_id"], json!(sub), "{entry}");
+    assert_ne!(entry["task_updated_at"], json!(parent_ts), "{entry}");
+    let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+    let released = super::super::super::handle_task_update(
+        json!({ "namespace": NS, "id": sub, "status": "open", "session_id": "ses-a" }),
+        emb,
+        f.store.clone(),
+    )
+    .await;
+    assert!(!released.starts_with("ERROR"), "{released}");
+    let file = session_file(f.repo.path());
+    let entry = &file["sessions"]["ses-a"];
+    assert_eq!(entry["task_id"], json!(parent), "{file}");
+    assert_eq!(
+        entry["task_updated_at"],
+        json!(parent_ts),
+        "the sibling ranks by its own stamp: {file}"
+    );
+}
