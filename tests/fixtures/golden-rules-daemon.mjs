@@ -641,8 +641,7 @@ export function hookRunnerRulesTests({
   waitsForStart = false,
   // A resumed session has the text of its start hook back.
   resumeKeepsText = true,
-  // After a start report that timed out the rules are not asked for: they
-  // come with the prompt hook, still before the first request.
+  // The start asks for no rules once nothing was answered in time.
   oneDeadline = false
 }) {
   const RULE = { id: 'rule-1', text: 'claim a task first' }
@@ -1063,11 +1062,15 @@ export function hookRunnerRulesTests({
       }))
 
     // The daemon takes longer over its first report than the report may take.
+    // The start then shows the rules, untracked; the next hook sends the report
+    // again and brings the note, and the rules once more.
     const lateStart = async ({ state, hook }) => {
       state.dropReports = 1
       const shown = text(await hook('SessionStart'))
-      if (!oneDeadline) return shown
-      return shown + text(await hook('UserPromptSubmit'))
+      for (const { text: rule } of state.rules)
+        assert.ok(shown.includes(rule), shown)
+      assert.equal(notes(shown), 0, shown)
+      return text(await hook(prompt ? 'UserPromptSubmit' : 'PostToolUse'))
     }
 
     test(`${label}: a note that only the rules call brings is shown after the rules, once`, () =>
@@ -1212,13 +1215,60 @@ export function hookRunnerRulesTests({
       assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
     }))
 
+  // The Codex runner looks up its Codex process first, for up to 0.9 s.
+  const startMs = label === 'codex' ? 3300 : 2400
+
+  test(`${label}: a start whose own report hangs still brings the rules`, () =>
+    withHooks(async ({ state, hook }) => {
+      const long = { id: 'long-1', text: 'x'.repeat(12000) }
+      state.rules = [RULE, long]
+      state.stallReports = true
+      const { shown, took } = await timed(hook, 'SessionStart')
+      assert.ok(shown.includes(`| ${RULE.text}\n`), shown)
+      assert.ok(
+        /count=1 \| ids:long-1 \|/.test(shown) || shown.includes(long.text),
+        shown
+      )
+      assert.ok(!shown.includes(RULES_FAILED_LINE), shown)
+      assert.ok(took < startMs, `took ${took} ms`)
+      assert.equal(state.log.filter((entry) => entry === 'report').length, 1)
+      assert.deepEqual(state.recorded, [])
+      state.stallReports = false
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+      assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
+    }))
+
+  test(`${label}: a start waits no longer than before when nothing answers`, () =>
+    withHooks(async ({ state, hook }) => {
+      state.stalled = true
+      const { shown, took } = await timed(hook, 'SessionStart')
+      assert.ok(shown.includes(RULES_FAILED_LINE), shown)
+      // Copilot CLI's start asks all the same: some rules fit no other hook.
+      assert.ok(took < (oneDeadline ? startMs : 3900), `took ${took} ms`)
+    }))
+
+  if (preTool)
+    test(`${label}: the agent's own call brings the rules although a report hangs`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.stalled = true
+        await hook('PreCompact')
+        Object.assign(state, { stalled: false, stallReports: true })
+        const { shown, took } = await timed(hook, 'PreToolUse', {
+          tool_name: 'mcp__neurostrata__neurostrata_get_snapshot',
+          tool_input: { namespace: 'hook-rules' }
+        })
+        assert.ok(shown.includes(RULE.text), shown)
+        assert.ok(took < 2400, `took ${took} ms`)
+      }))
+
   if (label === 'claude' || label === 'codex')
     test(`${label}: a start whose report timed out does not wait for the rules too`, () =>
       withHooks(async ({ state, hook }) => {
         state.stalled = true
         const start = text(await hook('SessionStart', { source: 'compact' }))
         assert.match(start, /Golden Rules could not be loaded/)
-        assert.deepEqual(state.log, ['report'])
+        // The rules call beside the report is the only one.
+        assert.deepEqual(state.log, ['report', 'rules'])
         state.stalled = false
         assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
       }))

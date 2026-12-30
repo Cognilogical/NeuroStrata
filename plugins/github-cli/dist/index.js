@@ -3182,6 +3182,8 @@ export class NeuroStrataMCPClient {
     /** The last call to end ran into its time limit. In memory only: the next
      *  hook is a new process and asks again. */
     hangs = false;
+    /** An untracked rules call was answered beside a call that was slow. */
+    answeredBeside = false;
     /** Project folder whose queue of lifecycle reports this client sends. That
      *  file alone tells which reports the daemon may not have yet. */
     queueRoot = null;
@@ -3189,10 +3191,8 @@ export class NeuroStrataMCPClient {
     flushDue = false;
     /** Reports sent but not answered yet, by id. */
     sending = new Map();
-    /** Queued reports not to send again before `retryOtherReports`, by id: those
-     *  that got no answer in time, and other sessions' reports that failed at
-     *  all. The first send of a new report doesn't count: the hook's next call
-     *  tries it once more, for the handoff note in the answer. */
+    /** Reports not to send again before `retryOtherReports`, by id: those that
+     *  got no answer in time, and other sessions' reports that failed at all. */
     failedReports = new Map();
     /** Queued reports that wait here for their turn, by id, with the answer if a
      *  flush of this client sent one meanwhile. */
@@ -3489,8 +3489,11 @@ export class NeuroStrataMCPClient {
                 return done({ ok: false, status: 410 });
             }
             const result = await this.sendOnce(id, aged);
-            if (!result.ok && sessionEventRetriable(result.status))
+            if (!result.ok && sessionEventRetriable(result.status)) {
+                if (this.hangs)
+                    this.failedReports.set(id, { result, hung: true });
                 return keep(result);
+            }
             rememberStartHandoffs(body, result);
             return done(result);
         };
@@ -8086,7 +8089,8 @@ async function addOwedRules(harness, name, event, reply, startedAt) {
         size,
         noHardLimit,
         contextEmptied: start && startsEmpty(event),
-        deadlineMs: budget - (start ? performance.now() - startedAt : 0),
+        // A report that hangs can use up the budget although the daemon answers.
+        deadlineMs: Math.max(mcpClient?.answeredBeside ? HOOK_AFTER_REPLY_WAIT_MS : 0, budget - (start ? performance.now() - startedAt : 0)),
         undelivered: target.permissionDecision === 'deny',
         start,
         // A brief that the host cuts holds no rule for sure.
@@ -11023,11 +11027,11 @@ async function negotiateCapabilities() {
         });
     }
 }
-/** Waits for a launch's task lookup. When that is slow, an untracked rules call
- *  beside it finds out whether the daemon hangs or only the lookup does, so the
- *  rules can still be asked for after a lookup that timed out. A daemon that
- *  answers nothing costs no more time than the lookup alone. */
-async function besideSlowLookup(lookup) {
+/** Waits for a launch's task lookup or for a session report. When that is slow,
+ *  an untracked rules call beside it finds out whether the daemon hangs or only
+ *  this call does, so the rules can still be asked for after it timed out. A
+ *  daemon that answers nothing costs no more time than the call alone. */
+async function besideSlowCall(call) {
     const client = mcpClient;
     const { namespace, requestTimeoutMs } = config;
     const controller = new AbortController();
@@ -11044,14 +11048,16 @@ async function besideSlowLookup(lookup) {
         });
     }, Math.min(1000, requestTimeoutMs / 4));
     try {
-        return await lookup;
+        return await call;
     }
     finally {
         clearTimeout(timer);
         // Left open, it would keep the hook's process running.
-        controller.abort(new Error('the lookup has ended'));
-        if (client && answered)
+        controller.abort(new Error('the slow call has ended'));
+        if (client && answered) {
             client.hangs = false;
+            client.answeredBeside = true;
+        }
     }
 }
 // ──────────────────────────────────────────────────────────────────────
@@ -11100,7 +11106,7 @@ export async function handleHookEvent(event) {
         // Persisted session state covers the stateless runner too: the daemon's
         // per-session map names this session's task without a prior hook process.
         const persistedTaskId = readActiveTaskId(effectiveProjectRoot(config), eventSessionId ?? activeSessionId);
-        const resolved = await besideSlowLookup(resolveSubagentPromptInjection(config.namespace, persistedTaskId ?? activeTaskId, eventSessionId ?? activeSessionId));
+        const resolved = await besideSlowCall(resolveSubagentPromptInjection(config.namespace, persistedTaskId ?? activeTaskId, eventSessionId ?? activeSessionId));
         // A failed rules read still brings the brief, headed by the line that says
         // so: this hook cannot refuse the launch.
         const agentContext = resolved.ok
@@ -11122,7 +11128,7 @@ export async function handleHookEvent(event) {
         // this call's reply shows the handoffs it named.
         let startHandoffs;
         if (toolNameRaw.startsWith('neurostrata_')) {
-            await mcpClient.flushSessionEvents(effectiveProjectRoot(config), eventSessionId);
+            await besideSlowCall(mcpClient.flushSessionEvents(effectiveProjectRoot(config), eventSessionId));
             startHandoffs = takeStartHandoffs(eventSessionId);
         }
         // task_claim / get_snapshot get the session's project folder as
@@ -11867,7 +11873,7 @@ export async function lifecycleHookStep(name, event, env = process.env) {
             return '';
         }
         if (lower === 'sessionstart') {
-            const started = await reportSessionStart(event, env);
+            const started = await besideSlowCall(reportSessionStart(event, env));
             const text = renderHandoffs(started?.handoffs);
             // Shown with this frame, so not again after the rules.
             if (text)

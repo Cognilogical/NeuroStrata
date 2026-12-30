@@ -711,6 +711,8 @@ export declare class NeuroStrataMCPClient {
     /** The last call to end ran into its time limit. In memory only: the next
      *  hook is a new process and asks again. */
     hangs: boolean;
+    /** An untracked rules call was answered beside a call that was slow. */
+    answeredBeside: boolean;
     /** Project folder whose queue of lifecycle reports this client sends. That
      *  file alone tells which reports the daemon may not have yet. */
     private queueRoot;
@@ -718,10 +720,8 @@ export declare class NeuroStrataMCPClient {
     private flushDue;
     /** Reports sent but not answered yet, by id. */
     private readonly sending;
-    /** Queued reports not to send again before `retryOtherReports`, by id: those
-     *  that got no answer in time, and other sessions' reports that failed at
-     *  all. The first send of a new report doesn't count: the hook's next call
-     *  tries it once more, for the handoff note in the answer. */
+    /** Reports not to send again before `retryOtherReports`, by id: those that
+     *  got no answer in time, and other sessions' reports that failed at all. */
     private readonly failedReports;
     /** Queued reports that wait here for their turn, by id, with the answer if a
      *  flush of this client sent one meanwhile. */

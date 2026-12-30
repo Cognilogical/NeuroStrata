@@ -1159,13 +1159,15 @@ const codexHooks = hookRunnerRulesTests({
   })
 })
 
-test('session start reports, then asks, inside one deadline', async () => {
+test('session start asks for the rules although its report hangs', async () => {
   await codexHooks(async ({ state, hook }) => {
     state.stallReports = true
     const shown = (await hook('SessionStart')).hookSpecificOutput
       .additionalContext
-    assert.match(shown, /Golden Rules could not be loaded/)
-    assert.deepEqual(state.calls, [])
+    assert.match(shown, /claim a task first/)
+    assert.doesNotMatch(shown, /Golden Rules could not be loaded/)
+    // The daemon has no reset yet, so no call may be recorded.
+    assert.ok(state.calls.every((call) => call.stateless))
   })
 })
 
