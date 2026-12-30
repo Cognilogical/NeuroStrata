@@ -164,8 +164,8 @@ tokio = { version = "1.53", features = ["test-util"] }
 # Property tests for the pure identity helpers; already in Cargo.lock as a
 # transitive dependency, so the lock diff is this one edge.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
-# Counts shapes compiles per thread, so a test can check that validation keeps
-# its compiled shapes. Enabled only through this dev-dependency; a plain
+# Counts shapes compiles and data parses per thread, so a test can check that
+# validation keeps its compiled shapes and parses each memory once. Enabled only through this dev-dependency; a plain
 # `cargo build` or `cargo build --release` leaves it out.
 ontobug = { path = "crates/ontobug", features = ["compile-counter"] }
 

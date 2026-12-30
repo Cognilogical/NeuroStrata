@@ -180,7 +180,8 @@ fn validated_keeping_trigger_message(payload: &MemoryPayload, keep: &str) -> Vec
 /// count varies: one trigger violation when the kept message repeats the
 /// hand-written one, two when it does not. When it is not a string, there are
 /// always two, and only the text varies. The hand-written check knows only
-/// the lowercase spelling, so a `Procedure` always gets one, and only the text
+/// the lowercase spelling, so any other casing, such as `Procedure`, always
+/// gets one, and only the text
 /// varies.
 #[test]
 fn a_procedure_without_a_string_trigger_gets_one_of_the_two_answers() {
@@ -224,4 +225,21 @@ fn validate_memory_compiles_no_shapes_once_they_are_kept() {
         ontobug::validate::shapes_compiled_on_this_thread(),
         before + 1
     );
+}
+
+/// `validate_memory` must parse a memory's data once for all eight shapes
+/// files, not once per file.
+#[test]
+fn validate_memory_parses_the_data_once() {
+    use ontobug::validate::data_graphs_parsed_on_this_thread as parsed;
+    let mut fact = payload_with_metadata(json!({"domain": "a"}));
+    fact.memory_type = "fact".to_string();
+    let mut rule = payload_with_metadata(json!({"enforcement": "sometimes"}));
+    rule.memory_type = "rule".to_string();
+    for payload in [fact, rule] {
+        let _ = validate_memory(&payload);
+        let before = parsed();
+        let _ = validate_memory(&payload);
+        assert_eq!(parsed(), before + 1, "{payload:?}");
+    }
 }

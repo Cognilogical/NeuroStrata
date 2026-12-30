@@ -50,8 +50,10 @@ type CompiledShape = Result<CompiledShapes, String>;
 /// hand-written check knows) has a trigger that is missing or not a string. When
 /// it is missing, the procedure gets one or two trigger violations once merged
 /// with the hand-written check in `validate_memory`. When it is not a string,
-/// it always gets two, and only the text varies. The pick is now fixed for the
-/// process; before, it was picked again for each memory.
+/// it always gets two, and only the text varies. Any other casing, such as
+/// `Procedure`, always gets one trigger violation, and only its text varies.
+/// The pick is now fixed for the process; before, it was picked again for
+/// each memory.
 fn compiled_embedded_shapes() -> &'static [(&'static str, CompiledShape)] {
     static COMPILED: OnceLock<Vec<(&'static str, CompiledShape)>> = OnceLock::new();
     COMPILED.get_or_init(|| {
@@ -118,8 +120,8 @@ mod tests {
         assert_eq!(parse_embedded_shapes(), 8);
     }
 
-    /// ontobug's own tests pin its skip rule, but CI runs only this crate's
-    /// tests. Shapes with a class target beside a node target, and data that
+    /// ontobug's own tests pin its skip rule, but CI does not run ontobug's
+    /// own tests. Shapes with a class target beside a node target, and data that
     /// reaches the class through a subclass, must run and answer as a full run.
     #[test]
     fn shapes_with_mixed_targets_or_subclasses_are_not_skipped() {

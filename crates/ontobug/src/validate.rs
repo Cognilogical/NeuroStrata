@@ -124,13 +124,23 @@ fn short(iri: &str) -> String {
 
 /// Parse RDF content into an Oxigraph in-memory graph.
 fn graph(data: &str, format: &RDFFormat) -> Result<OxigraphInMemory> {
-    OxigraphInMemory::from_str(data, format, None, &ReaderMode::Strict)
-        .map_err(|e| Error::Validation(format!("data graph: {e}")))
+    let data = OxigraphInMemory::from_str(data, format, None, &ReaderMode::Strict)
+        .map_err(|e| Error::Validation(format!("data graph: {e}")))?;
+    #[cfg(feature = "compile-counter")]
+    DATA_PARSED.with(|count| count.set(count.get() + 1));
+    Ok(data)
 }
 
 #[cfg(feature = "compile-counter")]
 thread_local! {
     static SHAPES_COMPILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DATA_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Data graphs this thread has parsed so far; failed attempts do not count.
+#[cfg(feature = "compile-counter")]
+pub fn data_graphs_parsed_on_this_thread() -> usize {
+    DATA_PARSED.with(std::cell::Cell::get)
 }
 
 /// Shapes graphs this thread has compiled so far; failed attempts do not

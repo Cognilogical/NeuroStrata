@@ -8,8 +8,9 @@ rust-version = "1.85"
 [features]
 default = []
 cli = ["dep:clap"]
-# Counts shapes graphs compiled on each thread, so a caller's tests can check
-# that it keeps its compiled shapes. Off by default.
+# Counts shapes graphs compiled and data graphs parsed on each thread, so a
+# caller's tests can check that it keeps its compiled shapes and parses its
+# data once. Off by default.
 compile-counter = []
 
 [dependencies]
