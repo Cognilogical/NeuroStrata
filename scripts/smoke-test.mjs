@@ -2129,8 +2129,9 @@ async function longRuleSessions(a, beside) {
 const heldRight = (n, beside) => (beside ? n > 0 : n === 1)
 
 /** Copilot CLI only: more rule text at a session start than any one rule. */
-async function manyLongRules(a, label, sizes) {
+async function manyLongRules(a, label, sizes, beside) {
   const p = await caseProject(a, label)
+  if (beside) await addClaudeHooks(p)
   const texts = []
   for (const size of sizes) {
     texts.push(longRule(marker('rule'), size))
@@ -2140,7 +2141,7 @@ async function manyLongRules(a, label, sizes) {
   }
   const turns = [() => a.look(p, p.plain), { say: 'Done.' }]
   const s = await runSession(a, p, turns, false, `-${label}`)
-  return Object.assign(s, { project: p, texts })
+  return Object.assign(s, { project: p, texts, beside })
 }
 
 const manyChecks = {
@@ -2149,7 +2150,11 @@ const manyChecks = {
     s.model.work.forEach((_, i) =>
       s.texts.forEach((text, k) => {
         const n = s.model.added(i, text)
-        judge(s, n === 1, `request ${i} held long rule ${k} whole ${n} times`)
+        judge(
+          s,
+          heldRight(n, s.beside),
+          `request ${i} held long rule ${k} whole ${n} times`
+        )
       })
     )
     clean(s)
@@ -3085,7 +3090,7 @@ async function agentChecks(a, session, checks) {
         frozenChecks[name] ??
         resumeChecks[name] ??
         bothChecks[name] ??
-        manyChecks[name] ??
+        manyChecks[name.replace(/-both$/, '')] ??
         longChecks[name.replace(/-both$/, '')] ??
         againChecks[name] ??
         sharedChecks[name]
@@ -3355,6 +3360,12 @@ async function upgradeSession() {
   }
 }
 
+/** Whether a plugin bundle is one that the program under test installs: it
+ *  carries them as they are. A bundle that is gone or empty is none. */
+const isNewBundle = (bundle) =>
+  bundle.trim() !== '' &&
+  fs.readFileSync(options.binary.source).includes(bundle)
+
 /** The program and the rules a project's plugin files and session file hold. */
 function installedState(p, harness) {
   const read = (file) => {
@@ -3500,6 +3511,11 @@ function pluginReplaced(s, a) {
     s.afterClaim.bundle !== s.before.bundle,
     "the claim left the older release's plugin in place"
   )
+  judge(
+    s,
+    isNewBundle(s.afterClaim.bundle),
+    "after the claim the plugin is not the new program's"
+  )
   judge(s, s.fixes.length === 2, 'the session ended before both corrections')
   // A running OpenCode need not load the new files; its restart does.
   if (!a.wholeList) broughtFix(s, a, s.fixes.at(-1))
@@ -3523,14 +3539,17 @@ function neverWithoutRules(s, a) {
   )
   judge(s, s.fixes.length === 2, 'the session ended before both corrections')
   for (const fix of s.fixes) broughtFix(s, a, fix)
-  if (!a.wholeList) return
   const words = [s.rule, ...s.fixes.map((f) => f.word)]
   s.model.work.forEach((_, i) => {
     const current = s.fixes.filter((f) => f.at < i).length
     const n = words.map((word) => s.model.added(i, word))
+    // Where hook text stays in the conversation, an earlier copy counts and
+    // the older texts stay too.
     judge(
       s,
-      n.every((k, w) => k === (w === current ? 1 : 0)),
+      a.wholeList
+        ? n.every((k, w) => k === (w === current ? 1 : 0))
+        : n[current] > 0,
       `request ${i} held the rule and its corrections ${n.join(', ')} times`
     )
   })
@@ -3628,6 +3647,10 @@ async function upgradeFiles() {
       need(
         now.bundle !== before.bundle,
         `the first write left the older ${harness} plugin in place`
+      )
+      need(
+        isNewBundle(now.bundle),
+        `after the first write the ${harness} plugin is not the new program's`
       )
       rightLines(now.file, true, words, `${harness}: after the first write`)
     }
@@ -3835,8 +3858,9 @@ const planned = [
   ['resume', [claude, codex, copilot]],
   ['resumed', [claude, codex, copilot]],
   ['both', [copilot]],
-  ['long-many', [copilot]],
-  ['long-two', [copilot]],
+  ...['long-many', 'long-two', 'long-many-both', 'long-two-both'].map(
+    (name) => [name, [copilot]]
+  ),
   ...['long', 'long-both'].flatMap((name) => [
     [name, [copilot]],
     [`${name}-later`, [copilot]],
@@ -3991,17 +4015,17 @@ await agentChecks(
     ['both-session', ['kept']]
   ]
 )
-for (const [name, sizes] of [
-  ['many', [39_840, 8_960, 8_960, 8_960, 8_960]],
-  ['two', [30_000, 15_000]]
-])
-  await agentChecks(
-    copilot,
-    once(() => manyLongRules(copilot, `long-${name}`, sizes)),
-    [[`long-rules-${name}`, ['kept']]]
-  )
 for (const beside of [false, true]) {
   const end = beside ? '-both' : ''
+  for (const [name, sizes] of [
+    ['many', [39_840, 8_960, 8_960, 8_960, 8_960]],
+    ['two', [30_000, 15_000]]
+  ])
+    await agentChecks(
+      copilot,
+      once(() => manyLongRules(copilot, `long-${name}${end}`, sizes, beside)),
+      [[`long-rules-${name}${end}`, ['kept']]]
+    )
   await agentChecks(
     copilot,
     once(() => longRuleSessions(copilot, beside)),
