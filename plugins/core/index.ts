@@ -666,7 +666,7 @@ const HARNESS_CONFIG_FILES: Record<string, { file: string[]; key: string[] }> =
       key: ['namespace']
     },
     hermes: {
-      file: ['.hermes', 'plugins', 'neurostrata.json'],
+      file: ['.hermes', 'plugins', 'neurostrata', 'neurostrata.json'],
       key: ['namespace']
     },
     openclaw: {

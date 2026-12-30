@@ -11963,14 +11963,7 @@ describe('nb9q FIX3: no task-intent intake from read-only tool output', () => {
 // wrong decision on stdout, not as a passing string-count on dist text.
 
 describe('installer CLI hook runner contract', () => {
-  const ADAPTERS = [
-    'claude',
-    'codex',
-    'github-cli',
-    'opencode',
-    'hermes',
-    'openclaw'
-  ]
+  const ADAPTERS = ['claude', 'codex', 'github-cli', 'opencode', 'openclaw']
 
   const runnerMatch = readFileSync(
     join(REPO_ROOT, 'src', 'task', 'harness_plugins.rs'),

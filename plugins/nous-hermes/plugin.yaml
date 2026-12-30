@@ -1,29 +1,17 @@
 name: neurostrata
-version: 0.1.0
-description: NeuroStrata Nous Hermes plugin shim (Python bridge + Node canonical bridge)
-hooks:
-  # The plugin provides hook registration via register(ctx)
-  # - pre_tool_call -> core guard deny handler
-  # - post_tool_call -> result settle/intent nudge
-  # - transform_tool_result -> result modification
-  # - on_session_start / on_session_end -> session lifecycle
-  # - subagent_start / subagent_stop -> subagent injection
-  supported:
-    - pre_tool_call
-    - post_tool_call
-    - transform_tool_result
-    - on_session_start
-    - on_session_end
-    - subagent_start
-    - subagent_stop
+version: '1.0'
+description: NeuroStrata continuity guard and context hooks for Nous Hermes
+provides_hooks:
+  - session_start
+  - session_end
+  - pre_tool_call
+  - post_tool_call
+  - user_prompt_submit
+  - pre_compact
+  - subagent_start
+  - subagent_stop
 config:
-  type: object
-  properties:
-    namespace:
-      type: string
-      description: NeuroStrata namespace (optional; defaults to project config)
-    strictMode:
-      type: boolean
-      default: false
-      description: 'When true, fail closed on pre_tool_call guard errors/timeouts'
-  required: []
+  strictMode:
+    type: boolean
+    default: false
+    description: Fail closed on mutating tools when NeuroStrata claim is missing (coarse v1 guard).

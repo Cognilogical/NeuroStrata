@@ -3257,34 +3257,154 @@ fn node_version_ok() -> Result<String, String> {
     Ok(ver.to_string())
 }
 
-fn install_nous_hermes_plugin(
-    project_root: &Path,
-    is_active: bool,
-    warnings: &mut Vec<String>,
-) -> Option<String> {
-    let hermes_dir = project_root.join(".hermes");
-    if !(is_active || hermes_dir.exists()) {
-        return None;
-    }
-    match node_version_ok() {
-        Ok(_) => {}
-        Err(reason) => {
-            warnings.push(format!(
-                "NeuroStrata Hermes plugin requires Node.js runtime ({reason}). Install Node.js and restart Hermes. Plugin not installed."
-            ));
-            return None;
+fn hermes_home_dir() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("HERMES_HOME") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
         }
     }
-    let plugin_dir = hermes_dir.join("plugins").join("neurostrata");
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| PathBuf::from(h).join(".hermes"))
+}
+
+fn enable_hermes_plugin_in_config(config_path: &Path, name: &str, warnings: &mut Vec<String>) {
+    let raw = match std::fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    if raw.contains(&format!("- {name}"))
+        || raw.contains(&format!("- \"{name}\""))
+        || raw.contains(&format!("- '{name}'"))
+    {
+        return;
+    }
+    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+    let mut in_plugins = false;
+    let mut plugins_indent: usize = 0;
+    let mut enabled_idx: Option<usize> = None;
+    let mut enabled_indent: usize = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let indent = line.len().saturating_sub(trimmed.len());
+        if trimmed.starts_with("plugins:") {
+            in_plugins = true;
+            plugins_indent = indent;
+            continue;
+        }
+        if in_plugins
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && indent <= plugins_indent
+            && !trimmed.starts_with('-')
+        {
+            in_plugins = false;
+        }
+        if in_plugins && trimmed.starts_with("enabled:") {
+            enabled_idx = Some(i);
+            enabled_indent = indent;
+            break;
+        }
+    }
+    if let Some(idx) = enabled_idx {
+        let line = lines[idx].clone();
+        let trimmed = line.trim_start();
+        if trimmed == "enabled: []" {
+            lines[idx] = format!("{:indent$}enabled:", "", indent = enabled_indent);
+            lines.insert(
+                idx + 1,
+                format!("{:indent$}  - {name}", "", indent = enabled_indent),
+            );
+        } else if let Some(start) = trimmed.find('[') {
+            if trimmed.ends_with(']') {
+                lines[idx] = format!("{:indent$}enabled:", "", indent = enabled_indent);
+                let inner = trimmed[start + 1..trimmed.len() - 1].trim();
+                let mut insert_at = idx + 1;
+                if !inner.is_empty() {
+                    for part in inner.split(',') {
+                        let p = part.trim().trim_matches('"').trim_matches('\'');
+                        if !p.is_empty() {
+                            lines.insert(
+                                insert_at,
+                                format!("{:indent$}  - {p}", "", indent = enabled_indent),
+                            );
+                            insert_at += 1;
+                        }
+                    }
+                }
+                lines.insert(
+                    insert_at,
+                    format!("{:indent$}  - {name}", "", indent = enabled_indent),
+                );
+            } else {
+                let item = format!("{:indent$}- {name}", "", indent = enabled_indent + 2);
+                lines.insert(idx + 1, item);
+            }
+        } else {
+            let item = format!("{:indent$}- {name}", "", indent = enabled_indent + 2);
+            let mut insert_at = idx + 1;
+            while insert_at < lines.len() {
+                let t = lines[insert_at].trim_start();
+                let ind = lines[insert_at].len().saturating_sub(t.len());
+                if t.is_empty() {
+                    insert_at += 1;
+                    continue;
+                }
+                if t.starts_with("- ") && ind > enabled_indent {
+                    insert_at += 1;
+                    continue;
+                }
+                break;
+            }
+            lines.insert(insert_at, item);
+        }
+    } else if raw.contains("plugins:") {
+        // add enabled under plugins
+        if let Some((i, _)) = lines
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.trim_start().starts_with("plugins:"))
+        {
+            let indent = lines[i].len() - lines[i].trim_start().len();
+            let enabled = format!("{:indent$}  enabled:", "", indent = indent);
+            let item = format!("{:indent$}    - {name}", "", indent = indent);
+            lines.insert(i + 1, item);
+            lines.insert(i + 1, enabled);
+        } else {
+            return;
+        }
+    } else {
+        lines.push("plugins:".to_string());
+        lines.push("  enabled:".to_string());
+        lines.push(format!("    - {name}"));
+    }
+    let mut out = lines.join("\n");
+    if raw.ends_with('\n') {
+        out.push('\n');
+    }
+    if let Err(e) = std::fs::write(config_path, out) {
+        warnings.push(format!(
+            "enable hermes plugin in {}: {e}",
+            config_path.display()
+        ));
+    }
+}
+
+fn install_nous_hermes_plugin_files(
+    plugin_dir: &Path,
+    root_for_symlink: &Path,
+    warnings: &mut Vec<String>,
+) -> bool {
     let dist_dir = plugin_dir.join("dist");
-    if let Err(e) = refuse_symlink_components(project_root, &plugin_dir)
+    if let Err(e) = refuse_symlink_components(root_for_symlink, plugin_dir)
         .and_then(|()| std::fs::create_dir_all(&dist_dir))
     {
         warnings.push(format!(
             "create hermes plugin dir {}: {e}",
             plugin_dir.display()
         ));
-        return None;
+        return false;
     }
     let files: [(PathBuf, &str, &str); 5] = [
         (
@@ -3315,7 +3435,7 @@ fn install_nous_hermes_plugin(
     ];
     let mut ok = true;
     for (path, content, label) in files {
-        match refuse_symlink_components(project_root, &path)
+        match refuse_symlink_components(root_for_symlink, &path)
             .and_then(|()| std::fs::write(&path, content))
         {
             Ok(()) => {}
@@ -3325,22 +3445,90 @@ fn install_nous_hermes_plugin(
             }
         }
     }
-    // Remove legacy wrong-schema config if present (old JS adapter).
-    let legacy = hermes_dir.join("plugins").join("neurostrata.json");
-    if legacy.exists() {
-        if let Err(e) = std::fs::remove_file(&legacy) {
+    ok
+}
+
+fn install_nous_hermes_plugin(
+    project_root: &Path,
+    is_active: bool,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let project_hermes_dir = project_root.join(".hermes");
+    let home = hermes_home_dir();
+    let home_exists = home.as_ref().is_some_and(|h| h.exists());
+    let project_target = is_active || project_hermes_dir.exists();
+    let home_target = is_active || home_exists;
+    if !project_target && !home_target {
+        return None;
+    }
+    match node_version_ok() {
+        Ok(_) => {}
+        Err(reason) => {
             warnings.push(format!(
-                "remove legacy hermes config {}: {e}",
-                legacy.display()
+                "NeuroStrata Hermes plugin requires Node.js runtime ({reason}). Install Node.js and restart Hermes. Plugin not installed."
             ));
+            return None;
         }
     }
-    if ok {
-        Some(plain_abs_path(&plugin_dir.join("plugin.yaml")))
-    } else {
-        warnings.push("skip wiring hermes: plugin file could not be written".to_string());
-        None
+
+    let mut installed_path: Option<String> = None;
+
+    if project_target {
+        let plugin_dir = project_hermes_dir.join("plugins").join("neurostrata");
+        if install_nous_hermes_plugin_files(&plugin_dir, project_root, warnings) {
+            let legacy = project_hermes_dir.join("plugins").join("neurostrata.json");
+            if legacy.exists() {
+                if let Err(e) = std::fs::remove_file(&legacy) {
+                    warnings.push(format!(
+                        "remove legacy hermes config {}: {e}",
+                        legacy.display()
+                    ));
+                }
+            }
+            installed_path = Some(plain_abs_path(&plugin_dir.join("plugin.yaml")));
+        } else {
+            warnings.push("skip wiring hermes: plugin file could not be written".to_string());
+        }
     }
+
+    if home_target {
+        if let Some(home_dir) = home.as_ref() {
+            let plugin_dir = home_dir.join("plugins").join("neurostrata");
+            // Symlink refusal rooted at the home .hermes dir when possible.
+            let root_for_symlink = home_dir.clone();
+            if let Err(e) = std::fs::create_dir_all(&plugin_dir) {
+                warnings.push(format!(
+                    "create hermes user plugin dir {}: {e}",
+                    plugin_dir.display()
+                ));
+            } else if install_nous_hermes_plugin_files(&plugin_dir, &root_for_symlink, warnings) {
+                // Enable in Hermes config (opt-in plugins require plugins.enabled).
+                let config_path = if home_dir.join("config.yaml").exists() {
+                    home_dir.join("config.yaml")
+                } else if home_dir.join("config.yml").exists() {
+                    home_dir.join("config.yml")
+                } else {
+                    home_dir.join("config.yaml")
+                };
+                if config_path.exists() {
+                    enable_hermes_plugin_in_config(&config_path, "neurostrata", warnings);
+                } else {
+                    let minimal = "plugins:\n  enabled:\n    - neurostrata\n";
+                    if let Err(e) = std::fs::write(&config_path, minimal) {
+                        warnings.push(format!(
+                            "write hermes config {}: {e}",
+                            config_path.display()
+                        ));
+                    }
+                }
+                if installed_path.is_none() {
+                    installed_path = Some(plain_abs_path(&plugin_dir.join("plugin.yaml")));
+                }
+            }
+        }
+    }
+
+    installed_path
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4193,7 +4381,10 @@ mod tests {
         // codex comes before hermes in the fixed order.
         std::fs::remove_file(dir.join(".claude").join("settings.local.json")).unwrap();
         write_file(
-            &dir.join(".hermes").join("plugins").join("neurostrata.json"),
+            &dir.join(".hermes")
+                .join("plugins")
+                .join("neurostrata")
+                .join("neurostrata.json"),
             r#"{"namespace": "c"}"#,
         );
         assert_eq!(ns_of(dir), "b");
