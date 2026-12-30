@@ -457,7 +457,11 @@ impl Inner {
     fn forget_all(&mut self, scope: &SessionScope) {
         if let Some(state) = self.scopes.get_mut(scope) {
             state.delivered.clear();
-            state.requests.clear();
+            // A given-up request has delivered nothing; its mark stays, so
+            // that request still records nothing if it arrives late.
+            state
+                .requests
+                .retain(|_, record| matches!(record.what, Request::GivenUp));
             state.forget_generation = state.forget_generation.wrapping_add(1);
         }
     }
@@ -2380,6 +2384,106 @@ mod tests {
         );
         assert!(!l.is_delivered(&s, "m#a"));
         assert_eq!(generation, late_generation);
+    }
+
+    /// A wildcard keeps a named give-back, in one list in either order or in
+    /// separate calls: the named request stays given up, so its late record
+    /// is refused, on file touch's open and on the golden_rules trigger's.
+    #[test]
+    fn a_wildcard_keeps_a_named_give_back_in_either_order() {
+        for order in [["r1", "*"], ["*", "r1"]] {
+            let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+            l.open_touch(&s, &["r1"], &[], true).expect("opened");
+            l.open_touch(&s, &["*"], &[], true).expect("opened");
+            let (epoch, generation) = l.open_touch(&s, &[], &[], true).expect("opened");
+            assert_eq!(
+                l.record_with_generation(
+                    &s,
+                    Some(epoch),
+                    Some(generation),
+                    Some("r1"),
+                    false,
+                    &keys("m#a")
+                ),
+                RecordOutcome::GivenUp,
+                "separate calls"
+            );
+
+            let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+            let (epoch, generation) = l.open_touch(&s, &order, &[], true).expect("opened");
+            assert_eq!(
+                l.record_with_generation(
+                    &s,
+                    Some(epoch),
+                    Some(generation),
+                    Some("r1"),
+                    false,
+                    &keys("m#a")
+                ),
+                RecordOutcome::GivenUp,
+                "file touch, {order:?}"
+            );
+            assert!(!l.is_delivered(&s, "m#a"));
+
+            let l = DeliveredLedger::new(8);
+            l.begin_session_epoch(&s, EpochStart::Startup);
+            let args = serde_json::json!({"session_id": "s1", "forget_request": order});
+            let rc = l
+                .open_reply_wildcard(&args, "ns")
+                .expect("valid")
+                .expect("tracked");
+            assert_eq!(
+                l.record_with_generation(
+                    &s,
+                    Some(rc.epoch),
+                    Some(rc.generation),
+                    Some("r1"),
+                    false,
+                    &keys("m#a")
+                ),
+                RecordOutcome::GivenUp,
+                "golden_rules, {order:?}"
+            );
+            assert!(!l.is_delivered(&s, "m#a"));
+        }
+    }
+
+    /// The same on [`DeliveredLedger::open_reporting`], for a session and for
+    /// a subagent.
+    #[test]
+    fn a_reporting_wildcard_keeps_a_named_give_back_in_either_order() {
+        for agent in [None, Some("a1")] {
+            for lists in [
+                vec![vec!["r1", "*"]],
+                vec![vec!["*", "r1"]],
+                vec![vec!["r1"], vec!["*"]],
+            ] {
+                let (l, s) = (DeliveredLedger::new(8), scope("s1", agent));
+                let mut opened = None;
+                for list in &lists {
+                    let args = serde_json::json!({
+                        "session_id": "s1",
+                        "agent_id": agent,
+                        "forget_request": list,
+                    });
+                    opened = l.open_reporting(&args, "ns").expect("valid");
+                }
+                let rc = opened.expect("tracked");
+                assert_eq!(
+                    l.record_with_generation(
+                        &s,
+                        Some(rc.epoch),
+                        Some(rc.generation),
+                        Some("r1"),
+                        false,
+                        &keys("m#a")
+                    ),
+                    RecordOutcome::GivenUp,
+                    "{agent:?}, {lists:?}"
+                );
+                assert!(!l.is_delivered(&s, "m#a"));
+            }
+        }
     }
 
     /// A wildcard recovery that lands while a request is still being planned
