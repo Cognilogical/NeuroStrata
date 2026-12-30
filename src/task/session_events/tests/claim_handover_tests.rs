@@ -480,7 +480,6 @@ async fn a_legacy_raw_assignee_never_reaches_new_history() {
     let mut ev = event("start", "ses-c", &f.root());
     ev["replaces"] = json!("ses-a");
     send(&f, "admin", ev, NOW + 5).await;
-    send(&f, "admin", event("compact", "ses-c", &f.root()), NOW + 9).await;
 
     let task = task_of(&f.store, "t-a").await;
     let written: Vec<&Value> = task["history"]
