@@ -98,7 +98,7 @@ async fn shape_warnings_behind_a_held_turn_report_busy() {
     drop(held);
 }
 
-/// Rows that link to nothing, or only into quarantine, need no store turn:
+/// Rows that declare no links, or link only into quarantine, need no store turn:
 /// their own warnings come back while another caller holds it.
 #[tokio::test]
 async fn shape_warnings_without_links_need_no_turn() {
@@ -135,6 +135,41 @@ async fn shape_warnings_without_links_need_no_turn() {
             "{warnings:?}"
         );
     }
+}
+
+/// The shape check yields to other tasks during a long list, as the per-row
+/// reads it replaced did.
+#[tokio::test]
+async fn shape_warnings_yield_during_a_long_list() {
+    let (_dir, store) = fresh_store().await;
+    let rows: Vec<SearchResult> = (0..1000)
+        .map(|i| {
+            let row = serde_json::json!({
+                "content": "a", "user_id": "u", "location": "", "location_lines": "",
+                "memory_type": "fact", "metadata": {},
+            });
+            SearchResult {
+                id: format!("r{i}"),
+                score: 0.0,
+                payload: serde_json::from_value(row).unwrap(),
+                evidence: None,
+            }
+        })
+        .collect();
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ticker = {
+        let ticks = Arc::clone(&ticks);
+        tokio::spawn(async move {
+            loop {
+                ticks.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    store.shape_warnings_for("probe", &rows).await.unwrap();
+    let seen = ticks.load(Ordering::Relaxed);
+    ticker.abort();
+    assert!(seen > 0, "the ticker never ran during the shape check");
 }
 
 /// The typed classification must not mistake an ordinary failure for a

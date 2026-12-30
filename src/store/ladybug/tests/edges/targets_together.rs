@@ -321,6 +321,32 @@ async fn an_id_read_once_serves_every_target_that_needs_it() {
         .unwrap();
 }
 
+/// A failed batch of the type read whose ids read fine on their own is no
+/// error.
+#[tokio::test]
+async fn the_type_read_recovers_a_failed_batch_one_id_at_a_time() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            let ids: std::collections::BTreeSet<String> = ["a".to_string(), "b".to_string()].into();
+            let reader = |_: &Connection, batch: &[&str]| -> Result<HashMap<String, LinkedNode>> {
+                if batch.len() > 1 {
+                    anyhow::bail!("this batch failed");
+                }
+                let node = LinkedNode {
+                    namespace: Some("probe".to_string()),
+                    memory_type: "fact".to_string(),
+                };
+                Ok([(batch[0].to_string(), node)].into())
+            };
+            let nodes = linked_nodes_with(conn, &ids, &reader).expect("the singles read fine");
+            assert_eq!(nodes.len(), 2);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 /// The type read stops at the first id it cannot read: a failing store costs
 /// one batch read and one single read, not one per id.
 #[tokio::test]
