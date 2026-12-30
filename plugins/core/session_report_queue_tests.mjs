@@ -16,6 +16,7 @@ import {
   NeuroStrataMCPClient as LifecycleClient,
   queuePendingSessionEvent,
   sessionEventAuthBinding,
+  SESSION_EVENT_PENDING_MAX,
   SESSION_EVENT_PENDING_TTL_MS,
   SESSION_EVENT_START_PENDING_TTL_MS
 } from './dist/index.js'
@@ -668,7 +669,8 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       // Orphan ends (no queued start replaces them) are expendable before
       // the pair is ever touched (#672 PR #631 P3-20): each new end drops
       // the oldest compactions first, then the oldest orphan ends. The
-      // pair survives whole — never one half while the other stays.
+      // pair survives whole — never one half while the other stays — and
+      // so does the session's last compaction.
       for (let i = 0; i < 10; i++)
         queuePendingSessionEvent(
           root,
@@ -679,8 +681,24 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       assert.deepEqual(sessions, [
         'ses-a',
         'ses-b',
-        ...Array.from({ length: 8 }, (_, i) => `ses-${i + 2}`)
+        'ses-b',
+        ...Array.from({ length: 7 }, (_, i) => `ses-${i + 3}`)
       ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('at the cap, a report that empties no context goes before a compaction', () => {
+    const root = folder()
+    try {
+      queuePendingSessionEvent(root, report('compact', 'ses-first'))
+      for (let i = 0; i < SESSION_EVENT_PENDING_MAX; i++)
+        queuePendingSessionEvent(root, report('end', `ses-${i}`))
+      const ids = pendingOf(root).map((e) => e.body.session_id)
+      assert.equal(ids.length, SESSION_EVENT_PENDING_MAX)
+      assert.ok(ids.includes('ses-first'), ids.join())
+      assert.ok(!ids.includes('ses-0'), ids.join())
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -879,7 +897,7 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
   // Only end and compact reports are held to the daemon's 300 s: it trusts
   // a start's occurred_at for up to a day, and a clear or compact start
   // opens a new recall epoch, so a start keeps its 10 minutes.
-  it('a start is kept for 10 minutes, an end or compaction only under 5', async () => {
+  it('a start is kept whole for 10 minutes, a compaction under 5, then only its reset', async () => {
     assert.equal(SESSION_EVENT_START_PENDING_TTL_MS, 10 * 60 * 1000)
     const d = await daemon(200)
     const root = folder()
@@ -906,8 +924,11 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       })
       assert.equal(await client.flushSessionEvents(root), true)
       assert.deepEqual(
-        d.reports.map((r) => r.session_id),
-        ['ses-start']
+        d.reports.map((r) => [r.session_id, r.recall_only]),
+        [
+          ['ses-compact', true],
+          ['ses-start', undefined]
+        ]
       )
       assert.deepEqual(pendingOf(root), [])
     } finally {

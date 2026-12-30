@@ -870,6 +870,24 @@ export function hookRunnerRulesTests({
       assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
     }))
 
+  test(`${label}: a compaction reported 11 minutes late still brings the rule back`, () =>
+    withHooks(async ({ state, hook, sessionFile }) => {
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+      state.stalled = true
+      await hook('SessionStart', { source: 'compact' })
+      const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
+      assert.equal(session.pending_events.length, 1)
+      for (const queued of session.pending_events) {
+        queued.at -= 11 * 60 * 1000
+        queued.body.occurred_at = new Date(queued.at).toISOString()
+      }
+      writeFileSync(sessionFile, JSON.stringify(session))
+      state.stalled = false
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+      assert.equal(state.reports.at(-1).recall_only, true)
+      assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
+    }))
+
   for (const queued of [false, true])
     for (const name of ['UserPromptSubmit', 'PostToolUse', 'PreToolUse'])
       if (name === 'PostToolUse' || (name === 'PreToolUse' ? preTool : prompt))

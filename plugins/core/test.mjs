@@ -19905,7 +19905,7 @@ describe('session reports go to the daemon as an MCP tool call', () => {
       }
     })
 
-    it('a report expires after the TTL', async () => {
+    it('past the TTL a compaction still reports its reset, for a day', async () => {
       const d = await reportDaemon(olderDaemon)
       const root = folder()
       try {
@@ -19916,11 +19916,15 @@ describe('session reports go to the daemon as an MCP tool call', () => {
         d.state.answer = accepted
         const before = d.reports().length
         assert.equal(await c.flushSessionEvents(root), true)
-        assert.equal(
-          d.reports().length,
-          before,
-          'an expired report is not sent'
-        )
+        assert.equal(d.reports().length, before + 1)
+        assert.equal(d.reports().at(-1).report.recall_only, true)
+        assert.equal(pendingOf(root).length, 0)
+        d.state.answer = olderDaemon
+        await c.sendSessionEvent(report('compact', 'ses-a'), root)
+        assert.equal(d.reports().at(-1).report.recall_only, undefined)
+        ageQueue(root, 24 * 60 * 60 * 1000 + 1000)
+        assert.equal(await c.flushSessionEvents(root), true)
+        assert.equal(d.reports().length, before + 2, 'too old to send')
       } finally {
         d.close()
         rmSync(root, { recursive: true, force: true })

@@ -2638,6 +2638,8 @@ export const SESSION_EVENT_PENDING_MAX = 10
 export const SESSION_EVENT_PENDING_TTL_MS = 290 * 1000
 /** Start TTL: start is trusted longer and opens a recall epoch, so keep 10m. */
 export const SESSION_EVENT_START_PENDING_TTL_MS = 10 * 60 * 1000
+/** A reset's TTL: the daemon drops an idle session's record after a day. */
+const SESSION_EVENT_RESET_TTL_MS = 24 * 60 * 60 * 1000
 /** Future skew allowed before a queued stamp is treated as not live. */
 export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000
 
@@ -3051,18 +3053,32 @@ function eventTimeMs(raw: unknown): number {
   return Date.parse(s.replace(' ', 'T'))
 }
 
-/** Too old to send: age from older of queued-at and occurred_at, per kind TTL. */
-function pendingEventExpired(
-  e: { at: number; body: SessionEventBody },
+/** Whether the report says that the session's context was emptied. */
+function reportsReset({ kind, reason }: SessionEventBody): boolean {
+  return (
+    kind === 'compact' ||
+    (kind === 'start' && /^(startup|clear|compact)$/.test(reason ?? ''))
+  )
+}
+
+/** The body to send at `now`, its age taken from the older of queued-at and
+ *  occurred_at. Past the daemon's trust window a reset goes out as that alone,
+ *  because without it the session's record would keep hiding rules. Null when
+ *  the report is too old for that too. */
+function bodyAtAge(
+  { at, body }: { at: number; body: SessionEventBody },
   now: number
-): boolean {
-  const happened = eventTimeMs(e.body.occurred_at)
-  const start = Number.isFinite(happened) ? Math.min(e.at, happened) : e.at
+): SessionEventBody | null {
+  const happened = eventTimeMs(body.occurred_at)
+  const age = now - (Number.isFinite(happened) ? Math.min(at, happened) : at)
   const ttl =
-    e.body.kind === 'start'
+    body.kind === 'start'
       ? SESSION_EVENT_START_PENDING_TTL_MS
       : SESSION_EVENT_PENDING_TTL_MS
-  return now - start > ttl
+  if (age <= ttl) return body
+  return reportsReset(body) && age <= SESSION_EVENT_RESET_TTL_MS
+    ? { ...body, recall_only: true }
+    : null
 }
 
 /** Live pending reports, oldest first; respects ownership/cap/pair/future-skew rules. */
@@ -3092,17 +3108,26 @@ function livePendingEvents(
       (e) =>
         !(e.id === excludeId && owned(e)) &&
         e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
-        !pendingEventExpired(e, now)
+        bodyAtAge(e, now) !== null
     )
     .sort((a, b) => a.at - b.at)
   while (live.filter(owned).length > cap) {
     // Never drop newest/protected entry; evict only owned expendable entries/pairs.
     const protectedAt = (e: PendingSessionEvent, k: number): boolean =>
       k === live.length - 1 || e.id === protectedId
-    const i = live.findIndex(
-      (e, k) =>
-        !protectedAt(e, k) && owned(e) && expendablePendingEvent(e, live)
-    )
+    const canGo = (e: PendingSessionEvent, k: number): boolean =>
+      !protectedAt(e, k) && owned(e) && expendablePendingEvent(e, live)
+    // A session's last reset goes last: losing it would hide rules.
+    const lastReset = (e: PendingSessionEvent, k: number): boolean =>
+      reportsReset(e.body) &&
+      !live.some(
+        (o, n) =>
+          n > k &&
+          reportsReset(o.body) &&
+          o.body.session_id === e.body.session_id
+      )
+    const other = live.findIndex((e, k) => canGo(e, k) && !lastReset(e, k))
+    const i = other >= 0 ? other : live.findIndex(canGo)
     if (i >= 0) {
       live.splice(i, 1)
       continue
@@ -3648,7 +3673,8 @@ export class NeuroStrataMCPClient {
     }
     // The flush above may have waited on slow answers: a report past the
     // window is dropped, not sent for the daemon to stamp at receipt.
-    if (pendingEventExpired({ at: now, body }, Date.now())) {
+    const aged = bodyAtAge({ at: now, body }, Date.now())
+    if (!aged) {
       console.warn(
         '[NeuroStrata] Dropped expired session report (past daemon trust window)',
         {
@@ -3663,7 +3689,7 @@ export class NeuroStrataMCPClient {
         )
       return { ok: false, status: 410 }
     }
-    const result = await this.postSessionEvent(body)
+    const result = await this.postSessionEvent(aged)
     // Compact clears stale pre-compaction handoffs even on retriable failure;
     // a later successful flush stores fresh handoffs.
     rememberStartHandoffs(body, result)
@@ -3731,9 +3757,10 @@ export class NeuroStrataMCPClient {
       // which can stall), then the age is checked right before the send:
       // slow answers or a slow read may have carried the report past the
       // daemon's trust window.
-      const body = pendingBody(e)
+      const whole = pendingBody(e)
       const at = Date.now()
-      if (pendingEventExpired(e, at)) {
+      const body = bodyAtAge({ at: e.at, body: whole }, at)
+      if (!body) {
         console.warn(
           '[NeuroStrata] Dropped expired session report (past daemon trust window)',
           {
