@@ -1,4 +1,7 @@
-import { trackedRules } from '../../tests/fixtures/golden-rules-daemon.mjs'
+import {
+  hookRunnerHost,
+  trackedRules
+} from '../../tests/fixtures/golden-rules-daemon.mjs'
 import { adapterRulesTests } from '../../tests/fixtures/adapter-rules-tests.mjs'
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
@@ -267,7 +270,7 @@ describe('@neurostrata/cursor-plugin cli-hook contract', () => {
   })
 })
 
-adapterRulesTests({
+const cursorRules = {
   label: 'cursor',
   runner: () => join(HERE, 'cli-hook.mjs'),
   // Only the session hooks have a session_id.
@@ -285,6 +288,109 @@ adapterRulesTests({
   start: 'sessionStart',
   startIsTracked: false,
   later: ['postToolUse'],
-  silent: ['beforeSubmitPrompt', 'afterShellExecution', 'afterFileEdit'],
+  ownTool: {
+    tool_name: 'mcp__neurostrata__neurostrata_get_snapshot',
+    tool_input: { namespace: 'hook-rules' }
+  },
+  silent: [
+    'preToolUse',
+    'beforeSubmitPrompt',
+    'afterShellExecution',
+    'afterFileEdit'
+  ],
   compact: 'preCompact'
-})
+}
+adapterRulesTests(cursorRules)
+
+const { runner, event, text } = cursorRules
+const withHooks = hookRunnerHost({ runner, event })
+const RULE = 'claim a task first'
+const count = (reply, part) => (text(reply) ?? '').split(part).length - 1
+const note = (state) => {
+  const handoffs = [{ task_id: 't-1', note: 'Carry on' }]
+  state.reportReply = { ok: true, handoffs }
+}
+
+test('what Cursor may drop from its start comes again after the first tool call', () =>
+  withHooks(async ({ state, hook }) => {
+    note(state)
+    const parts = [RULE, 'Carry on', '[NeuroStrata Active Context]']
+    const start = await hook('sessionStart')
+    await hook('beforeSubmitPrompt')
+    await hook('preToolUse')
+    const first = await hook('postToolUse')
+    for (const part of parts) {
+      assert.equal(count(start, part), 1, part)
+      assert.equal(count(first, part), 1, part)
+    }
+    const next = await hook('postToolUse')
+    assert.deepEqual([count(next, RULE), count(next, 'Carry on')], [0, 0])
+  }))
+
+const CLAUDE = join(HERE, '..', 'claude', 'cli-hook.mjs')
+const claudeText = (reply) => reply.hookSpecificOutput?.additionalContext ?? ''
+/** Runs our Claude Code hook: in Cursor, or with `cursor` false in Claude Code. */
+const claudeHook = (hook, name, cursor = true) =>
+  hook(
+    name,
+    {
+      session_id: 'ses-cursor',
+      source: 'startup',
+      tool_name: 'Read',
+      tool_input: { file_path: 'b.txt' },
+      ...(cursor ? { cursor_version: '3.9.1' } : { conversation_id: undefined })
+    },
+    { use: CLAUDE }
+  )
+const wireCursor = (root, command = `node '${join(HERE, 'cli-hook.mjs')}'`) => {
+  mkdirSync(join(root, '.cursor'))
+  writeFileSync(
+    join(root, '.cursor', 'hooks.json'),
+    JSON.stringify({ version: 1, hooks: { postToolUse: [{ command }] } })
+  )
+}
+
+for (const claudeFirst of [true, false])
+  test(`our Claude Code hook in Cursor takes nothing from our Cursor hook, ${claudeFirst ? 'before' : 'after'} it`, () =>
+    withHooks(async ({ state, hook, root }) => {
+      wireCursor(root)
+      note(state)
+      const both = async (cursorName, claudeName) => {
+        const runs = [
+          () => claudeHook(hook, claudeName),
+          () => hook(cursorName)
+        ]
+        const [a, b] = claudeFirst ? runs : runs.reverse()
+        const replies = [await a(), await b()]
+        return claudeFirst ? replies : replies.reverse()
+      }
+      const [start] = await both('sessionStart', 'SessionStart')
+      assert.equal(claudeText(start), '')
+      await both('beforeSubmitPrompt', 'UserPromptSubmit')
+      await both('preToolUse', 'PreToolUse')
+      const [claude, cursor] = await both('postToolUse', 'PostToolUse')
+      assert.doesNotMatch(claudeText(claude), /claim a task first|Carry on/)
+      for (const part of [RULE, 'Carry on', '[NeuroStrata Active Context]'])
+        assert.equal(count(cursor, part), 1, part)
+      assert.equal(count(await hook('postToolUse'), RULE), 0)
+    }))
+
+test('without our Cursor hook, the Claude Code hook brings the rules in Cursor', () =>
+  withHooks(async ({ hook, root }) => {
+    assert.match(claudeText(await claudeHook(hook, 'SessionStart')), /claim a/)
+    wireCursor(root, "node '/gone/plugins/cursor/cli-hook.mjs'")
+    assert.match(claudeText(await claudeHook(hook, 'SessionStart')), /claim a/)
+  }))
+
+test('a Claude Code event is never taken for one of Cursor', () =>
+  withHooks(async ({ state, hook, root }) => {
+    wireCursor(root)
+    note(state)
+    const start = claudeText(await claudeHook(hook, 'SessionStart', false))
+    assert.match(start, /claim a task first/)
+    assert.match(start, /Carry on/)
+    assert.equal(
+      claudeText(await claudeHook(hook, 'PostToolUse', false)).includes(RULE),
+      false
+    )
+  }))

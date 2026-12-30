@@ -202,6 +202,21 @@ function normalizeKiroTool(event) {
   }
 }
 
+// The working-set frame, as far as Kiro's limit leaves room below the rules.
+function frameOf(scope, cycle, event, sessionStart) {
+  if (!cycle) return undefined
+  const subagent = isSubagentEvent(event)
+  return (fits) =>
+    mod.workingSetInjection(scope, cycle, { sessionStart, subagent, fits })
+}
+
+async function textWithRules(name, event, startedAt, more) {
+  return (
+    (await mod.withHookRules?.(HARNESS, name, event, '', startedAt, more)) ??
+    [await more.frame?.(), more.note].filter(Boolean).join('\n\n')
+  )
+}
+
 async function main() {
   console.log = console.error
   console.info = console.error
@@ -377,35 +392,27 @@ async function main() {
             )
             .catch(() => '')
         : ''
-    let frameText = ''
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
-    if (scope) {
-      const cycle = await mod.runWorkingSetContextCycle(
+    const cycle =
+      scope &&
+      (await mod.runWorkingSetContextCycle(
         scope,
-        canonicalEventId('agentSpawn', event.event_id ?? event.id)
-      )
-      frameText =
-        (await mod.workingSetInjection(scope, cycle, {
-          sessionStart: true,
-          subagent: isSubagentEvent(event)
-        })) ?? ''
-    }
-    const text = [frameText, lifecycleText].filter(Boolean).join('\n\n')
-    const combined =
-      (await mod.withHookRules?.(
-        HARNESS,
-        'SessionStart',
-        event,
-        text,
-        startedAt
-      )) ?? text
-    if (combined) await writeStdout(`${combined}\n`)
+        canonicalEventId('agentSpawn', event.event_id ?? event.id),
+        false
+      ))
+    const written = (text) => `${text}\n`
+    const text = await textWithRules('SessionStart', event, startedAt, {
+      note: lifecycleText,
+      frame: frameOf(scope, cycle, event, true),
+      written
+    })
+    if (text) await writeStdout(written(text))
     await mod.hookReplyWritten?.()
     return
   }
 
   if (lower === 'posttooluse') {
-    let text = ''
+    let cycle = null
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
     if (scope) {
       const { toolName, toolInput } = normalizeKiroTool(event)
@@ -413,7 +420,7 @@ async function main() {
         typeof event.tool_response === 'string'
           ? event.tool_response.slice(0, 16384)
           : null
-      const cycle = await mod.runWorkingSetToolCycle({
+      cycle = await mod.runWorkingSetToolCycle({
         scope,
         turnId: asString(event.turn_id ?? event.turnId),
         eventId: canonicalEventId(
@@ -426,25 +433,22 @@ async function main() {
         outputIsText: rawOutput !== null,
         isError: event.is_error === true || Boolean(event.error),
         advanceTurn: false,
-        subagent: isSubagentEvent(event)
+        // `frameOf` records the frame, if there is room for it.
+        subagent: true
       })
-      text =
-        (await mod.workingSetInjection(scope, cycle, {
-          subagent: isSubagentEvent(event)
-        })) ?? ''
     }
-    text =
-      (await mod.withHookRules?.(HARNESS, 'PostToolUse', event, text)) ?? text
-    if (text) {
-      await writeStdout(
-        `${JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: 'PostToolUse',
-            additionalContext: text
-          }
-        })}\n`
-      )
-    }
+    const written = (text) =>
+      `${JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: 'PostToolUse',
+          additionalContext: text
+        }
+      })}\n`
+    const text = await textWithRules('PostToolUse', event, undefined, {
+      frame: frameOf(scope, cycle, event, false),
+      written
+    })
+    if (text) await writeStdout(written(text))
     await mod.hookReplyWritten?.()
     return
   }

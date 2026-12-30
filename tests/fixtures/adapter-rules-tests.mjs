@@ -20,6 +20,8 @@ const count = (text, part) => text.split(part).length - 1
  * next hook sends the rules once more. `limit`: the most characters the host
  * takes from one hook. `compact`: the event before a compaction, for a host that
  * runs no start after it. `compacted`: the one after it, which shows text.
+ * `reportsAt`: the event that reports the start, if it isn't `start`.
+ * `ownTool`: hook input for a call to a NeuroStrata tool.
  */
 export function adapterRulesTests({
   label,
@@ -35,7 +37,9 @@ export function adapterRulesTests({
   launch,
   limit,
   compact,
-  compacted
+  compacted,
+  reportsAt = start,
+  ownTool
 }) {
   const withHooks = hookRunnerHost({ runner, event, env, parse })
   const rulesCalls = (state) =>
@@ -97,6 +101,31 @@ export function adapterRulesTests({
       assert.equal(count(text(await hook(later[0])), RULE), 1)
     }))
 
+  test(`${label}: a start answered late has its handoff note shown once, past hooks without text`, () =>
+    withHooks(async ({ state, daemon, hook, sessionFile }) => {
+      const golden_rules = ['[rule] rule-1: the saved rule']
+      writeFileSync(
+        sessionFile,
+        JSON.stringify({ namespace: 'hook-rules', golden_rules })
+      )
+      state.reportReply = {
+        ok: true,
+        handoffs: [{ task_id: 't-1', note: 'Carry on' }]
+      }
+      await daemon.stop()
+      assert.equal(count(text(await hook(reportsAt)), 'Carry on'), 0)
+      await daemon.listen()
+      for (const name of silent.filter((each) => each !== reportsAt))
+        for (const extra of [{}, ownTool])
+          assert.equal(count(text(await hook(name, extra)), 'Carry on'), 0)
+      const shown = [await hook(later[0]), await hook(later[0])].map(text)
+      assert.deepEqual(
+        shown.map((each) => count(each, 'Carry on')),
+        [1, 0]
+      )
+      assert.equal(count(shown[0], RULE), 1)
+    }))
+
   test(`${label}: a reply that was never read gives its rules back`, () =>
     withHooks(async ({ hook }) => {
       await hook(later[0], {}, { closeStdout: true })
@@ -106,15 +135,20 @@ export function adapterRulesTests({
   if (limit)
     test(`${label}: no reply goes over the host's limit, and what waits comes later`, () =>
       withHooks(async ({ state, hook }) => {
-        const rule = (id, size) => ({ id, text: `${id} ${'x'.repeat(size)}.` })
+        const rule = (id, size) => ({
+          id,
+          text: `${id} ${'"x'.repeat(size / 2)}.`
+        })
         const fits = [1, 2, 3].map((n) => rule(`fits-${n}`, limit * 0.4))
         const tooLong = rule('too-long', limit)
         state.rules = [...fits, tooLong]
         const replies = []
-        for (const name of [start, later[0], later[0], later[0]])
-          replies.push(text(await hook(name)))
-        for (const reply of replies)
-          assert.ok(reply.length <= limit, `${reply.length} characters`)
+        for (const name of [start, later[0], later[0], later[0]]) {
+          const reply = await hook(name)
+          replies.push(text(reply))
+          const size = reply.stdout?.length ?? text(reply).length
+          assert.ok(size <= limit, `${size} characters`)
+        }
         assert.ok(!fits.every((one) => replies[0].includes(one.text)))
         for (const one of fits)
           assert.equal(count(replies.join('\n'), one.text), 1, one.id)

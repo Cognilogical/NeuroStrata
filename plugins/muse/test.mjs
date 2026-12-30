@@ -202,6 +202,10 @@ const museRules = {
   later: ['PostToolUse'],
   silent: ['PreToolUse', 'Stop'],
   launch: 'SubagentStart',
+  ownTool: {
+    tool_name: 'mcp__neurostrata__neurostrata_get_snapshot',
+    tool_input: { namespace: 'hook-rules' }
+  },
   limit: 16_000,
   compact: 'PreCompact'
 }
@@ -229,4 +233,31 @@ test("a subagent's own ids keep its rules apart, and goal-reminder gets nothing"
       assert.equal(shows(await hook('SubagentStart', agent)), 1)
     }
     assert.equal(shows(await hook('PostToolUse')), 0)
+  }))
+
+test('a corrected rule reaches each of two subagents of one kind', () =>
+  withHooks(async ({ state, hook }) => {
+    const agents = ['child-2', 'child-3'].map((child_session_id) => ({
+      subagent_id: 'worker',
+      child_session_id
+    }))
+    for (const agent of agents) await hook('SubagentStart', agent)
+    state.rules = [{ id: 'rule-1', text: 'claim a task first, corrected' }]
+    for (const agent of agents)
+      assert.equal(shows(await hook('PostToolUse', agent)), 1)
+  }))
+
+test('a start with twenty long notes stays within 16,000 characters', () =>
+  withHooks(async ({ state, hook }) => {
+    state.reportReply = {
+      ok: true,
+      handoffs: Array.from({ length: 20 }, (_, k) => ({
+        task_id: `t-${k}`,
+        note: 'n'.repeat(1000)
+      }))
+    }
+    const reply = await hook('SessionStart')
+    assert.equal(shows(reply), 1)
+    assert.match(text(reply), /t-0, .*t-19/)
+    assert.ok(text(reply).length <= 16_000)
   }))

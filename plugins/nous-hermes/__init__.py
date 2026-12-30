@@ -23,7 +23,8 @@ _HOOK_SPECS = [
     ("pre_llm_call", "before_tool", "pre_llm_call", False),
     ("post_llm_call", "after_tool", "post_llm_call", False),
     ("on_session_start", "session_start", "session_start", False),
-    ("on_session_end", "session_end", "session_end", False),
+    # Not on_session_end: Hermes calls that after every prompt.
+    ("on_session_finalize", "session_end", "session_end", False),
     # After a compaction the rules are due again. Not every version has it.
     ("post_compaction", "session_end", "post_compaction", False),
     ("subagent_start", "before_tool", "subagent_start", False),
@@ -171,6 +172,8 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                 bridge_payload["payload"]["start_context"] = start
             if hook_name == "on_session_start":
                 held[session_id] = ""
+            elif hook_name == "on_session_finalize":
+                held.pop(session_id, None)
             result = call_bridge(
                 bridge_payload,
                 project_root,

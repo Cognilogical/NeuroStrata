@@ -1,4 +1,7 @@
-import { trackedRules } from '../../tests/fixtures/golden-rules-daemon.mjs'
+import {
+  hookRunnerHost,
+  trackedRules
+} from '../../tests/fixtures/golden-rules-daemon.mjs'
 import { adapterRulesTests } from '../../tests/fixtures/adapter-rules-tests.mjs'
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
@@ -643,7 +646,7 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
   })
 })
 
-adapterRulesTests({
+const kiroRules = {
   label: 'kiro',
   runner: () => join(HERE, 'cli-hook.mjs'),
   event: (hook_event_name) => ({
@@ -655,12 +658,69 @@ adapterRulesTests({
   }),
   // A start prints plain text, a tool hook JSON.
   parse: (stdout) =>
-    stdout.startsWith('{') ? JSON.parse(stdout) : { plain: stdout },
+    stdout.startsWith('{')
+      ? { ...JSON.parse(stdout), stdout }
+      : { plain: stdout, stdout },
   text: (reply) =>
     reply.plain ?? reply.hookSpecificOutput?.additionalContext ?? '',
   start: 'agentSpawn',
   later: ['postToolUse'],
-  silent: ['stop'],
+  ownTool: {
+    tool_name: 'mcp__neurostrata__neurostrata_get_snapshot',
+    tool_input: { namespace: 'hook-rules' }
+  },
+  silent: ['preToolUse', 'stop'],
   limit: 3000,
   compacted: 'PostCompact'
-})
+}
+adapterRulesTests(kiroRules)
+
+const { runner, event, parse, text } = kiroRules
+const withHooks = hookRunnerHost({ runner, event, parse })
+
+test('with a full frame, six notes and text that JSON escapes, Kiro gets the rules first and 3,000 characters at most', () =>
+  withHooks(async ({ state, hook }) => {
+    const rule = (id, word) => ({ id, text: `${word} ${'"\\'.repeat(40)}` })
+    state.rules = Array.from({ length: 40 }, (_, k) =>
+      rule(`r-${k}`, `is ${k}`)
+    )
+    state.reportReply = {
+      ok: true,
+      handoffs: [1, 2, 3, 4, 5, 6].map((k) => ({
+        task_id: `t-${k}`,
+        note: `Note ${k} ${'n'.repeat(550)}`
+      }))
+    }
+    const shown = async (...args) => {
+      const reply = await hook(...args)
+      const { length } = reply.stdout
+      assert.ok(length <= 3000, `${args[0]}: ${length} characters`)
+      return text(reply)
+    }
+    const start = await shown('agentSpawn')
+    assert.match(start, /- r-0 \| is 0 /)
+    for (let k = 1; k <= 6; k++) assert.match(start, new RegExp(`\\bt-${k}\\b`))
+    const read = (k) => ({
+      tool_name: 'fs_read',
+      tool_input: { path: `src/${'long-folder-name/'.repeat(12)}file-${k}.ts` }
+    })
+    const all = [start]
+    for (let k = 0; k < 16; k++)
+      all.push(await shown('postToolUse', read(Math.min(k, 2))))
+    const together = all.join('\n')
+    for (const { id, text: whole } of state.rules)
+      assert.equal(together.split(`- ${id} | ${whole}`).length - 1, 1, id)
+    // The frame had no room at first and has not changed since.
+    assert.match(all.slice(3).join('\n'), /file-2\.ts/)
+    for (let k = 3; k < 16; k++) await shown('postToolUse', read(k))
+    state.rules[7] = rule('r-7', 'corrected')
+    assert.match(await shown('postToolUse', read(16)), /- r-7 \| corrected /)
+    // The compaction took the frame too: a cut one now, all that fits later.
+    state.rules = state.rules.slice(0, 4)
+    const compacted = await shown('PostCompact')
+    assert.match(compacted, /- r-0 \| is 0 /)
+    assert.match(compacted, /\[Root\] file:/)
+    const later = await shown('postToolUse', read(16))
+    const files = (reply) => reply.split('[Root] file:').length - 1
+    assert.ok(files(later) > files(compacted), later)
+  }))

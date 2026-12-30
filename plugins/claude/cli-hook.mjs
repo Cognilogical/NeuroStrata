@@ -225,14 +225,20 @@ function stopReply(reply) {
   return out
 }
 
+// In Cursor our Cursor hook shows the frame: this text may not arrive.
+async function injection(scope, cycle, options) {
+  if (mod.ourCursorHookRuns?.(currentEvent)) return ''
+  return mod.workingSetInjection(scope, cycle, options)
+}
+
 async function contextReply(scope, name, nativeId) {
   const output = { hookSpecificOutput: { hookEventName: name } }
-  if (!scope) return output
+  if (!scope || mod.ourCursorHookRuns?.(currentEvent)) return output
   const cycle = await mod.runWorkingSetContextCycle(
     scope,
     canonicalEventId(name, nativeId)
   )
-  const text = await mod.workingSetInjection(scope, cycle, {
+  const text = await injection(scope, cycle, {
     sessionStart: name === 'SessionStart',
     subagent: isSubagent(currentEvent)
   })
@@ -263,9 +269,10 @@ async function postToolUseReply(projectDir, event) {
       event.tool_response?.is_error === true ||
       event.tool_response?.isError === true,
     advanceTurn: false,
-    subagent: isSubagent(event)
+    // Nothing is recorded as sent where our Cursor hook sends it.
+    subagent: isSubagent(event) || !!mod.ourCursorHookRuns?.(event)
   })
-  const text = await mod.workingSetInjection(scope, cycle, {
+  const text = await injection(scope, cycle, {
     subagent: isSubagent(event)
   })
   if (text) {
@@ -388,7 +395,7 @@ async function main() {
           event.event_id ?? event.eventId ?? event.id
         )
       })
-      const text = await mod.workingSetInjection(scope, cycle, {
+      const text = await injection(scope, cycle, {
         subagent: isSubagent(event)
       })
       if (text) {

@@ -2672,6 +2672,17 @@ const startHandoffsToShow = new Map();
 /** Sessions whose hook has looked for its note: one that comes now is for the
  *  next hook, a process of its own. */
 const startHandoffsTaken = new Set();
+/** Hosts with hooks of ours whose text the model never sees. There a hook takes
+ *  a note only once it is known to show it (`noteWanted`). */
+const HOSTS_WITH_SILENT_HOOKS = new Set([
+    'Antigravity',
+    'Cursor',
+    'Kiro',
+    'Muse Code',
+    'Nous Hermes',
+    'Pi'
+]);
+let noteWanted = false;
 /** In-flight start reports per session so the first context hook can wait for
  *  the start handoffs instead of polling. */
 const pendingStartReports = new Map();
@@ -2865,7 +2876,10 @@ function rememberStartHandoffs(body, result) {
     if (body.kind !== 'start' || !result.ok)
         return true;
     const text = renderHandoffs(result.handoffs);
-    if (text && startHandoffsTaken.has(body.session_id))
+    const unseen = perEventProcess() &&
+        !noteWanted &&
+        HOSTS_WITH_SILENT_HOOKS.has(activeHarnessName ?? '');
+    if (text && (unseen || startHandoffsTaken.has(body.session_id)))
         return false;
     if (text)
         startHandoffsToShow.set(body.session_id, text);
@@ -6704,8 +6718,10 @@ async function runWorkingSetContextCycleInternal(scopeInput, markInjected) {
     };
 }
 /** Render current state without advancing turns or marking touches. */
-export async function runWorkingSetContextCycle(scopeInput, eventId) {
-    return runWorkingSetContextCycleInternal(scopeInput, true);
+export async function runWorkingSetContextCycle(scopeInput, eventId, 
+/** False when the frame may not be shown: `workingSetInjection` marks it. */
+markShown = true) {
+    return runWorkingSetContextCycleInternal(scopeInput, markShown);
 }
 /** Linear, bounded extraction of explicit prompt anchors (no model parsing). */
 function wsPromptAnchors(promptText, projectRoot) {
@@ -6986,19 +7002,55 @@ export async function workingSetInjection(scope, cycle, options) {
         if (!active)
             return '';
         const state = await loadWorkingSet(active);
-        const { text, fingerprint } = renderWorkingSetFrame(state, wsActiveParent(active));
+        const { text: whole, fingerprint } = renderWorkingSetFrame(state, wsActiveParent(active));
+        const { text, owed } = options?.fits
+            ? fittingFrame(whole, options.fits, sessionStart)
+            : { text: whole, owed: false };
+        if (owed) {
+            // What an earlier context was shown does not count after a start.
+            if (sessionStart && !options?.subagent)
+                await persistFrameMarks(active, wsSha(text));
+            return text;
+        }
         if (!options?.subagent && !wsLeavesSlotAlone(active, text))
-            await persistFrameMarks(active, sessionStart ? fingerprint : null, fingerprint);
+            await persistFrameMarks(active, sessionStart || options?.fits ? fingerprint : null, fingerprint);
         return text;
     }
     catch (error) {
-        const text = typeof cycle.frame === 'string' ? cycle.frame : '';
+        let text = typeof cycle.frame === 'string' ? cycle.frame : '';
+        if (options?.fits)
+            text = fittingFrame(text, options.fits, sessionStart).text;
         const detail = String(error?.message ?? error ?? 'unknown error')
             .replace(/[\r\n]+/gu, ' ')
             .slice(0, 200);
         console.error(`[NeuroStrata] warning: working-set injection failed (${detail}); ${text ? 'sending the cycle frame' : 'no frame to send'}`);
         return text;
     }
+}
+/** `frame` without the last lines that `fits` has no room for; empty when none
+ *  of its working lines fits. */
+function cutFrame(frame, fits) {
+    if (fits(frame))
+        return frame;
+    const lines = frame.trimEnd().split('\n');
+    const close = lines.pop();
+    const heading = lines.indexOf(WORKING_SET_HEADING.trimEnd());
+    while (heading >= 0 && lines.length > heading + 2) {
+        lines.pop();
+        const text = `${lines.join('\n')}\n${close}\n`;
+        if (fits(text))
+            return text;
+    }
+    return '';
+}
+/** What a hook shows of `frame`: at most what fits a whole hook. When there is
+ *  no room for that now, it waits for a hook that has (`owed`), and a session
+ *  start or compaction shows the lines that fit meanwhile. */
+function fittingFrame(frame, fits, sessionStart) {
+    const most = cutFrame(frame, (text) => fits(text, true));
+    if (fits(most))
+        return { text: most, owed: false };
+    return { text: sessionStart ? cutFrame(frame, fits) : '', owed: true };
 }
 /**
  * Write only the injection fingerprints inside the session file lock, so a
@@ -7880,8 +7932,9 @@ const COPILOT_TOOL_HOOK_LIMIT = 10_240;
  *  characters, Codex about 2,500 tokens (3 bytes each here). Hermes 0.19.0
  *  cuts over 10,000 characters to 1,000 (its code, and a run with 12,000).
  *  Muse Code 1.5.5 drops a whole start text of 16,400 characters without a
- *  message; 16,200 arrived in a run. Kiro writes a text over 3,000 characters
- *  to a file and gives the agent its first part (its docs, no run). */
+ *  message; 16,200 arrived in a run. Kiro saves the output to a file when the hook
+ *  writes more than 3,000 characters, and gives the agent its first part (its
+ *  docs, no run). */
 function hookHardLimit(harness, event) {
     if (harness === 'claude')
         return 10_000;
@@ -7914,6 +7967,18 @@ export function hookRoom(harness, event) {
         (harness === 'github-cli' && /^sessionstart$/i.test(event)
             ? Infinity
             : PREFETCH_MAX_CHARS));
+}
+/** The room of a hook and how much of it a text takes. With `written`, what the
+ *  hook writes for a text, both count that: JSON around it and its escapes. */
+function hookMeasure(harness, name, written) {
+    const limit = hookRoom(harness, name);
+    if (!written || limit === 0)
+        return { limit, size: (text) => hookTextSize(harness, text) };
+    const around = written('').length;
+    return {
+        limit: limit - around,
+        size: (text) => written(text).length - around
+    };
 }
 /** Whose limits hold for `event`: Copilot CLI's for a session start of Claude
  *  Code's hook there, or a rule our Copilot hook showed would stay owed. */
@@ -8185,14 +8250,17 @@ const HOOK_RULES_WAIT_MS = 1500;
  * it a handoff note that only this hook's own calls brought: a start report
  * that failed is sent again with the next call, after the frame was built.
  */
-export async function addHookRules(harness, name, event, reply, startedAt = performance.now()) {
+export async function addHookRules(harness, name, event, reply, startedAt = performance.now(), written) {
+    if (ourCursorHookRuns(event))
+        return reply;
     harness = limitsOf(harness, name, event);
     const until = performance.now() + HOOK_RULES_WAIT_MS;
     const session = lifecycleSession(event);
     if (session)
         startHandoffsTaken.delete(session);
-    await addOwedRules(harness, name, event, reply, startedAt);
-    const limit = hookRoom(harness, name);
+    const { limit, size } = hookMeasure(harness, name, written);
+    noteWanted = limit > 0 && !!session && !isSubagentEvent(event);
+    await addOwedRules(harness, name, event, reply, startedAt, written);
     if (limit > 0 && session)
         await mcpClient
             ?.startAnswered?.(session, Math.max(0, until - performance.now()))
@@ -8205,28 +8273,60 @@ export async function addHookRules(harness, name, event, reply, startedAt = perf
     const out = reply;
     const target = out.hookSpecificOutput ?? out;
     const shown = asString(target.additionalContext) ?? '';
-    const size = (each) => hookTextSize(harness, each);
     const left = limit - size(shown) - size(asString(target.permissionDecisionReason) ?? '');
-    const tasks = [...note.matchAll(/^- (\S+?)(?=:| \()/gm)].map(([, id]) => id);
-    const text = [
-        note,
-        `${SESSION_HANDOFFS_OPEN} too long for this hook; read them with neurostrata_task_get: ${tasks.join(', ')}`
-    ]
+    const text = [note, namedHandoffs(note)]
         .map((each) => (shown ? `\n${each}` : each))
         .find((each) => size(each) <= left);
     if (text)
         target.additionalContext = shown + text;
     return reply;
 }
+/** The line that names the tasks of a handoff note without room. */
+function namedHandoffs(note) {
+    const tasks = [...note.matchAll(/^- (\S+?)(?=:| \()/gm)].map(([, id]) => id);
+    return `${SESSION_HANDOFFS_OPEN} too long for this hook; read them with neurostrata_task_get: ${tasks.join(', ')}`;
+}
+/** The handoff note that a start sent from the queue brought, for a hook that
+ *  shows it; given once. */
+export async function lateStartHandoffs(sessionId) {
+    if (!sessionId || !mcpClient)
+        return '';
+    if (!mcpClient.hangs)
+        await besideSlowCall(mcpClient.flushSessionEvents(effectiveProjectRoot(config), sessionId)).catch(() => { });
+    return takeStartHandoffs(sessionId) ?? '';
+}
 /** `addHookRules` for a host with a reply format of its own: takes the text the
  *  hook would show and returns it with the rules. Only for hooks whose text
- *  the host shows; `name` is Claude Code's name for the event. */
-export async function withHookRules(harness, name, event, text, startedAt) {
-    const reply = text
-        ? { additionalContext: text }
+ *  the host shows; `name` is Claude Code's name for the event. Within the
+ *  host's limit the rules go first, then `note`, the handoffs (named by task
+ *  when they don't fit), then what `frame` returns for the room left.
+ *  `written`: what the hook writes for a text, where the limit counts that. */
+export async function withHookRules(harness, name, event, text, startedAt, more = {}) {
+    const { limit, size } = hookMeasure(harness, name, more.written);
+    const cuts = hookHardLimit(harness, name) !== undefined;
+    const fits = (each) => !cuts || size(each) <= limit;
+    const session = lifecycleSession(event);
+    noteWanted = limit > 0 && !!session && !isSubagentEvent(event);
+    const late = noteWanted ? await lateStartHandoffs(session) : '';
+    const note = [more.note, late].filter(Boolean).join('\n');
+    // The rules leave room for the names of the tasks at least.
+    const names = note && namedHandoffs(note);
+    const held = names.length < note.length ? names : note;
+    const joined = [text, held].filter(Boolean).join('\n\n');
+    const reply = joined
+        ? { additionalContext: joined }
         : {};
-    await addHookRules(harness, name, event, reply, startedAt);
-    return reply.additionalContext ?? '';
+    await addHookRules(harness, name, event, reply, startedAt, more.written);
+    let shown = reply.additionalContext ?? '';
+    if (held !== note) {
+        const at = shown.lastIndexOf(held);
+        const whole = shown.slice(0, at) + note + shown.slice(at + held.length);
+        if (at >= 0 && fits(whole))
+            shown = whole;
+    }
+    const above = shown ? `${shown}\n\n` : '';
+    const frame = await more.frame?.((each, alone) => fits(alone ? each : above + each));
+    return frame ? above + frame : shown;
 }
 /**
  * Asks once the reply is finished, so that the room left is known. File memory
@@ -8234,8 +8334,8 @@ export async function withHookRules(harness, name, event, text, startedAt) {
  * (`performance.now()`) is when a session start began: its report and its rules
  * share one deadline. Changes `reply`.
  */
-async function addOwedRules(harness, name, event, reply, startedAt) {
-    const limit = hookRoom(harness, name);
+async function addOwedRules(harness, name, event, reply, startedAt, written) {
+    const { limit, size } = hookMeasure(harness, name, written);
     const kind = name.toLowerCase();
     const named = asString(event.session_id ?? event.sessionId ?? event.sessionID);
     // A placeholder is no session: two of them would share one record.
@@ -8259,7 +8359,6 @@ async function addOwedRules(harness, name, event, reply, startedAt) {
         ? shown.replace(ownFailure, '').trimStart()
         : shown;
     const memory = replyConfirmations.find((entry) => entry.memory && context.startsWith(entry.memory.text));
-    const size = (each) => hookTextSize(harness, each);
     const room = limit -
         size(context) -
         size(asString(target.permissionDecisionReason) ?? '');
@@ -9756,6 +9855,7 @@ export function resetClientForTesting() {
     heldRules.clear();
     startHandoffsToShow.clear();
     startHandoffsTaken.clear();
+    noteWanted = false;
     pendingStartReports.clear();
     startReportsStarted.clear();
     openCodeReports = Promise.resolve();
@@ -11382,7 +11482,9 @@ export async function handleHookEvent(event) {
         let startHandoffs;
         if (toolNameRaw.startsWith('neurostrata_')) {
             await besideSlowCall(mcpClient.flushSessionEvents(effectiveProjectRoot(config), eventSessionId));
-            startHandoffs = takeStartHandoffs(eventSessionId);
+            // A long-lived host without this text shows the note with its next prompt.
+            if (!HOSTS_WITH_SILENT_HOOKS.has(activeHarnessName ?? ''))
+                startHandoffs = takeStartHandoffs(eventSessionId);
         }
         // task_claim / get_snapshot get the session's project folder as
         // `worktree`; the allow below carries the changed input.
@@ -12069,6 +12171,34 @@ function hasCopilotHook(event, projectRoot) {
         return false;
     }
 }
+/** Whether Cursor runs our own hook in this project, by the one whose text it
+ *  shows for sure. */
+function hasCursorHook(projectRoot) {
+    try {
+        const { hooks } = JSON.parse(readFileSync(join(projectRoot, '.cursor', 'hooks.json'), 'utf8'));
+        return hooks.postToolUse.some((entry) => {
+            const command = String(entry.command);
+            // Both shells' way to write a quote inside single quotes.
+            const runner = /(['"])(\S.*[\\/]cursor[\\/]cli-hook\.mjs)\1/
+                .exec(command)?.[2]
+                .replace(/'\\''|''/g, "'") ??
+                /\S+[\\/]cursor[\\/]cli-hook\.mjs/.exec(command)?.[0];
+            return !!runner && existsSync(resolve(projectRoot, runner));
+        });
+    }
+    catch {
+        return false;
+    }
+}
+/** Whether this is Claude Code's hook in Cursor, which runs our own hook beside
+ *  it, in no known order, and calls the conversation by the same id. Ours then
+ *  brings the rules, the handoff note and the frame. Cursor gives every hook a
+ *  `cursor_version` (its hooks page); Claude Code sends no such field. */
+export function ourCursorHookRuns(event) {
+    return (activeHarnessName === 'Claude Code' &&
+        typeof event.cursor_version === 'string' &&
+        hasCursorHook(effectiveProjectRoot(config)));
+}
 /** Whether Copilot CLI sent this input to Claude Code's hook. Claude Code never
  *  calls a start `new` and sends no timestamp. */
 export function isClaudeHookInCopilot(event) {
@@ -12107,7 +12237,8 @@ export async function waitForStartingDaemon(harness, name, event) {
     if (name.toLowerCase() !== 'sessionstart' ||
         source === 'clear' ||
         source === 'compact' ||
-        (harness === 'claude' && ourCopilotHookRan('sessionStart', event)))
+        (harness === 'claude' &&
+            (ourCopilotHookRan('sessionStart', event) || ourCursorHookRuns(event))))
         return;
     if (mcpClient && !hasSavedRules())
         await waitForDaemon(mcpClient).catch(() => { });
@@ -12122,11 +12253,21 @@ export async function waitForStartingDaemon(harness, name, event) {
 export async function lifecycleHookStep(name, event, env = process.env) {
     try {
         const lower = name.toLowerCase();
+        if (ourCursorHookRuns(event)) {
+            const session = lifecycleSession(event);
+            if (session)
+                startHandoffsTaken.add(session);
+            if (lower === 'sessionstart')
+                return '';
+        }
         if (lower === 'sessionend' || lower === 'precompact') {
             await writeSessionHandoff({ ...event, hook_event_name: name }, env);
             return '';
         }
         if (lower === 'sessionstart') {
+            // Cursor can drop the text of its start (a known bug): the note is shown
+            // there and stays queued for the first hook after a tool call.
+            noteWanted = activeHarnessName !== 'Cursor';
             // Early, so that a slow daemon has time to answer before the report's
             // time is up: some rules fit no later hook.
             const started = await besideSlowCall(reportSessionStart(event, env), 250);
@@ -12254,15 +12395,24 @@ function hermesWorkingSetScope(projectRoot, sessionId) {
     }
 }
 /** The text of `pre_llm_call`, the only one Hermes gives the model: it stays in
- *  the user message. The first turn also brings what the session start had to
- *  say, held by the shim, and then the rules count as a start's. */
-async function hermesPromptText(payload, ids, frame) {
+ *  the user message. The first turn also brings the handoff note of the session
+ *  start, held by the shim, and then the rules count as a start's. */
+async function hermesPromptText(payload, ids, scope) {
     const held = payload.start_context;
     const first = held !== undefined || hermesAsRecord(payload.event).is_first_turn === true;
-    const text = [hermesAsString(held), frame].filter(Boolean).join('\n\n');
-    return withHookRules('hermes', first ? 'SessionStart' : 'UserPromptSubmit', { ...ids, source: 'startup' }, text, 
+    const cycle = scope && (await runWorkingSetContextCycle(scope, undefined, false));
+    return withHookRules('hermes', first ? 'SessionStart' : 'UserPromptSubmit', { ...ids, source: 'startup' }, '', 
     // The shim ends this hook after 3 s: half of a start's own time.
-    performance.now() - 1500);
+    performance.now() - 1500, {
+        note: hermesAsString(held),
+        frame: async (fits) => scope && cycle
+            ? workingSetInjection(scope, cycle, {
+                sessionStart: first,
+                subagent: isSubagentEvent(payload),
+                fits
+            })
+            : ''
+    });
 }
 function hermesTextResult(value) {
     if (typeof value === 'string') {
@@ -12412,15 +12562,15 @@ export async function runBridge(input) {
         // pre_llm_call or other before_tool hooks: deliver working-set context if available.
         const scope = hermesWorkingSetScope(projectRoot, sessionId);
         let context;
-        if (scope) {
+        if (input.hook === 'pre_llm_call')
+            context = await hermesPromptText(payload, { session_id: sessionId, agent_id: agentId }, scope);
+        else if (scope) {
             const cycle = await runWorkingSetContextCycle(scope);
             context =
                 (await workingSetInjection(scope, cycle, {
                     subagent: isSubagentEvent(payload)
                 })) ?? undefined;
         }
-        if (input.hook === 'pre_llm_call')
-            context = await hermesPromptText(payload, { session_id: sessionId, agent_id: agentId }, context ?? '');
         return {
             ok: true,
             result: {
@@ -12460,33 +12610,22 @@ export async function runBridge(input) {
             }
         };
     }
-    // Session lifecycle: delegate to canonical lifecycleHookStep + session-start working set.
+    // Session lifecycle: delegate to canonical lifecycleHookStep.
     if (input.op === 'session_start') {
         const rawEvent = hermesAsRecord(payload.event);
-        // The shim holds this text for the first `pre_llm_call`, which asks for the
-        // rules. No waitForStartingDaemon: the shim ends the hook after 3 s.
+        // The shim holds this note for the first `pre_llm_call`, which adds the
+        // rules and the frame. No waitForStartingDaemon: the shim ends the hook after 3 s.
         const lifecycleText = await lifecycleHookStep('SessionStart', {
             ...rawEvent,
             hook_event_name: 'SessionStart',
             session_id: sessionId,
             cwd: projectRoot
         }, process.env).catch(() => '');
-        let frameText = '';
-        const scope = hermesWorkingSetScope(projectRoot, sessionId);
-        if (scope) {
-            const cycle = await runWorkingSetContextCycle(scope);
-            frameText =
-                (await workingSetInjection(scope, cycle, {
-                    sessionStart: true,
-                    subagent: isSubagentEvent(payload)
-                })) ?? '';
-        }
-        const combined = [frameText, lifecycleText].filter(Boolean).join('\n\n');
         return {
             ok: true,
             result: {
                 decision: 'allow',
-                ...(combined ? { context: combined } : {}),
+                ...(lifecycleText ? { context: lifecycleText } : {}),
                 details: { sessionId: sessionId ?? null }
             }
         };

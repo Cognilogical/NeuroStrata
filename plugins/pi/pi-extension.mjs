@@ -151,7 +151,7 @@ export default function neurostrataPiExtension(pi, options = {}) {
         subagent: isSubagentEvent(asRecord(event))
       })
       // A frame with nothing but its header says nothing to the model.
-      return mod.workingSetFrameHasContent(text) ? text : ''
+      return mod.workingSetFrameHasContent?.(text) === false ? '' : text
     })()
     const rules = await mod.currentRulesBlock?.(
       mod.adapterStatus().namespace,
@@ -159,7 +159,9 @@ export default function neurostrataPiExtension(pi, options = {}) {
       undefined,
       frame.catch(() => {})
     )
-    const content = [startText, await frame].filter(Boolean).join('\n\n')
+    // Of a start that the daemon answered only now.
+    const late = await mod.lateStartHandoffs?.(sessionIdOf(event, ctx))
+    const content = [startText, late, await frame].filter(Boolean).join('\n\n')
     startText = ''
     const reply = {}
     if (content)

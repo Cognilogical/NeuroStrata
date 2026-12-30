@@ -89,9 +89,9 @@ async function main() {
       await writeStdout('{}')
       return
     }
-    // `subagent_id` can name a kind of agent, `child_session_id` one agent.
-    event.agent_id ??= event.child_session_id
   }
+  // `subagent_id` can name a kind of agent, `child_session_id` one agent.
+  if (event.subagent_id) event.agent_id ??= event.child_session_id
   currentEvent = event
   const projectDir = resolveHookProjectDir(HARNESS, event)
   const namespace = usableNamespace(process.env.NEUROSTRATA_NAMESPACE)
@@ -122,26 +122,28 @@ async function main() {
   if (name === 'PreToolUse') {
     out = await handler(event)
   } else if (name === 'SessionStart') {
-    const output = { hookSpecificOutput: { hookEventName: name } }
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
-    if (scope) {
-      const cycle = await mod.runWorkingSetContextCycle(
+    const cycle =
+      scope &&
+      (await mod.runWorkingSetContextCycle(
         scope,
-        canonicalEventId(name, event.event_id ?? event.id)
-      )
-      const text = await mod.workingSetInjection(scope, cycle, {
-        sessionStart: true,
-        subagent: isSubagentEvent(currentEvent)
-      })
-      if (text) output.hookSpecificOutput.additionalContext = text
-    }
-    if (lifecycleText) {
-      output.hookSpecificOutput.additionalContext = output.hookSpecificOutput
-        .additionalContext
-        ? `${output.hookSpecificOutput.additionalContext}\n${lifecycleText}`
-        : lifecycleText
-    }
-    out = output
+        canonicalEventId(name, event.event_id ?? event.id),
+        false
+      ))
+    const frame = async (fits) =>
+      cycle
+        ? mod.workingSetInjection(scope, cycle, {
+            sessionStart: true,
+            subagent: isSubagentEvent(currentEvent),
+            fits
+          })
+        : ''
+    const more = { note: lifecycleText, frame }
+    const text =
+      (await mod.withHookRules?.(HARNESS, name, event, '', startedAt, more)) ??
+      [await frame(), lifecycleText].filter(Boolean).join('\n')
+    out = { hookSpecificOutput: { hookEventName: name } }
+    if (text) out.hookSpecificOutput.additionalContext = text
   } else if (name === 'PostToolUse') {
     const output = { hookSpecificOutput: { hookEventName: name } }
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
@@ -195,7 +197,7 @@ async function main() {
   }
 
   // Muse Code is not known to show the model a PreToolUse text.
-  if (name !== 'PreToolUse')
+  if (name !== 'PreToolUse' && name !== 'SessionStart')
     await mod.addHookRules?.(HARNESS, name, event, out, startedAt)
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()

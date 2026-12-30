@@ -1255,7 +1255,9 @@ export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, e
     duplicateEvent?: boolean;
 }>;
 /** Render current state without advancing turns or marking touches. */
-export declare function runWorkingSetContextCycle(scopeInput: WorkingSetScope, eventId?: string): Promise<{
+export declare function runWorkingSetContextCycle(scopeInput: WorkingSetScope, eventId?: string, 
+/** False when the frame may not be shown: `workingSetInjection` marks it. */
+markShown?: boolean): Promise<{
     frame: string;
     fingerprint: string;
     /** @deprecated Never set: a frame holds no rules. */
@@ -1318,7 +1320,12 @@ interface WorkingSetInjectionCycle {
 export declare function workingSetInjection(scope: WorkingSetScope, cycle: WorkingSetInjectionCycle, options?: {
     sessionStart?: boolean;
     subagent?: boolean;
+    /** A frame without room is not recorded (`fittingFrame`). Its cycle must
+     *  have recorded none either: `markShown` false, or `subagent` true. */
+    fits?: HookFits;
 }): Promise<string>;
+/** Whether a hook has room for a text: now, or `alone` in it. */
+type HookFits = (text: string, alone?: boolean) => boolean;
 /**
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
@@ -1517,11 +1524,21 @@ export declare function rulesForHook(opts: {
  * it a handoff note that only this hook's own calls brought: a start report
  * that failed is sent again with the next call, after the frame was built.
  */
-export declare function addHookRules<T extends object>(harness: string, name: string, event: Record<string, unknown>, reply: T, startedAt?: number): Promise<T>;
+export declare function addHookRules<T extends object>(harness: string, name: string, event: Record<string, unknown>, reply: T, startedAt?: number, written?: (text: string) => string): Promise<T>;
+/** The handoff note that a start sent from the queue brought, for a hook that
+ *  shows it; given once. */
+export declare function lateStartHandoffs(sessionId: string | undefined): Promise<string>;
 /** `addHookRules` for a host with a reply format of its own: takes the text the
  *  hook would show and returns it with the rules. Only for hooks whose text
- *  the host shows; `name` is Claude Code's name for the event. */
-export declare function withHookRules(harness: string, name: string, event: Record<string, unknown>, text: string, startedAt?: number): Promise<string>;
+ *  the host shows; `name` is Claude Code's name for the event. Within the
+ *  host's limit the rules go first, then `note`, the handoffs (named by task
+ *  when they don't fit), then what `frame` returns for the room left.
+ *  `written`: what the hook writes for a text, where the limit counts that. */
+export declare function withHookRules(harness: string, name: string, event: Record<string, unknown>, text: string, startedAt?: number, more?: {
+    note?: string;
+    frame?: (fits: HookFits) => Promise<string>;
+    written?: (text: string) => string;
+}): Promise<string>;
 /** The Golden Rules block for a host that rebuilds its prompt on every model
  *  call: the newest whole list held once this call's own read, `onAnswer` and
  *  `work` (which must not reject) have ended. Calls count in the order they
@@ -1867,6 +1884,11 @@ export declare function openCodeSessionReport(event: unknown, folder: string, no
  * stream that ends or fails stops the reports, never the plugin.
  */
 export declare function watchOpenCodeSessions(stream: unknown, folder: string, sessionDir?: string): Promise<void>;
+/** Whether this is Claude Code's hook in Cursor, which runs our own hook beside
+ *  it, in no known order, and calls the conversation by the same id. Ours then
+ *  brings the rules, the handoff note and the frame. Cursor gives every hook a
+ *  `cursor_version` (its hooks page); Claude Code sends no such field. */
+export declare function ourCursorHookRuns(event: Record<string, unknown>): boolean;
 /** Whether Copilot CLI sent this input to Claude Code's hook. Claude Code never
  *  calls a start `new` and sends no timestamp. */
 export declare function isClaudeHookInCopilot(event: Record<string, unknown>): boolean;

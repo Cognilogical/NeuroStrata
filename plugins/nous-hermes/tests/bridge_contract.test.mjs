@@ -1,9 +1,18 @@
 import { adapterRulesTests } from '../../../tests/fixtures/adapter-rules-tests.mjs'
-import { trackedRules } from '../../../tests/fixtures/golden-rules-daemon.mjs'
+import {
+  hookRunnerHost,
+  trackedRules
+} from '../../../tests/fixtures/golden-rules-daemon.mjs'
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -260,18 +269,19 @@ describe('nous-hermes canonical bridge contract', () => {
   })
 })
 
-const HERMES_HOOKS = {
-  on_session_start: ['session_start', 'session_start'],
-  post_compaction: ['session_end', 'post_compaction'],
-  'first pre_llm_call': ['before_tool', 'pre_llm_call'],
-  pre_llm_call: ['before_tool', 'pre_llm_call'],
-  post_tool_call: ['after_tool', 'post_tool_call'],
-  post_llm_call: ['after_tool', 'post_llm_call']
-}
-adapterRulesTests({
+const HERE = dirname(fileURLToPath(import.meta.url))
+/** What the shim sends for each Hermes hook, from its own table. */
+const HERMES_HOOKS = Object.fromEntries(
+  [
+    ...readFileSync(join(HERE, '..', '__init__.py'), 'utf8').matchAll(
+      /^ {4}\("(\w+)", "(\w+)", "(\w+)", (?:True|False)\),/gm
+    )
+  ].map(([, name, op, hook]) => [name, [op, hook]])
+)
+HERMES_HOOKS['first pre_llm_call'] = HERMES_HOOKS.pre_llm_call
+const hermesRules = {
   label: 'hermes',
-  runner: () =>
-    join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'bridge.mjs'),
+  runner: () => join(HERE, '..', 'dist', 'bridge.mjs'),
   event: (name, root) => ({
     v: 1,
     op: HERMES_HOOKS[name][0],
@@ -288,7 +298,72 @@ adapterRulesTests({
   text: (reply) => reply.result.context ?? '',
   start: 'first pre_llm_call',
   later: ['pre_llm_call'],
-  silent: ['on_session_start', 'post_tool_call', 'post_llm_call'],
+  silent: [
+    'on_session_start',
+    'pre_tool_call',
+    'post_tool_call',
+    'post_llm_call'
+  ],
+  reportsAt: 'on_session_start',
+  ownTool: {
+    payload: {
+      tool_name: 'mcp__neurostrata__neurostrata_get_snapshot',
+      tool_input: { namespace: 'hook-rules' },
+      event: {}
+    }
+  },
   limit: 10_000,
   compact: 'post_compaction'
-})
+}
+adapterRulesTests(hermesRules)
+
+const { runner, event, text } = hermesRules
+const withHooks = hookRunnerHost({ runner, event })
+
+test('with a claimed task, rules too long for one prompt all come with later prompts', () =>
+  withHooks(async ({ state, hook }) => {
+    // As the daemon: after an end it records nothing until the next start.
+    state.holdsClaim = true
+    const { answer } = state
+    state.answer = (args) =>
+      state.reports.at(-1)?.kind === 'end'
+        ? {
+            ...answer({ ...args, stateless: true }),
+            give_backs_applied: true,
+            tracked: false
+          }
+        : answer(args)
+    state.rules = [1, 2, 3, 4].map((k) => ({
+      id: `rule-${k}`,
+      text: `long ${k} ${'x'.repeat(4000)}`
+    }))
+    await hook('on_session_start')
+    let shown = ''
+    for (let prompt = 0; prompt < 5; prompt++) {
+      shown += text(await hook(prompt ? 'pre_llm_call' : 'first pre_llm_call'))
+      await hook('post_llm_call')
+      // Hermes calls it after every prompt.
+      if (HERMES_HOOKS.on_session_end) await hook('on_session_end')
+    }
+    for (const rule of state.rules)
+      assert.equal(shown.split(rule.text).length - 1, 1, rule.id)
+    assert.ok(!state.reports.some(({ kind }) => kind === 'end'))
+    await hook('on_session_finalize')
+    assert.equal(state.reports.at(-1).kind, 'end')
+  }))
+
+test('notes too long for a prompt are named, below the rules and within the limit', () =>
+  withHooks(async ({ state, hook }) => {
+    state.reportReply = {
+      ok: true,
+      handoffs: Array.from({ length: 20 }, (_, k) => ({
+        task_id: `t-${k}`,
+        note: 'n'.repeat(600)
+      }))
+    }
+    const start_context = text(await hook('on_session_start'))
+    const payload = { start_context, event: { is_first_turn: true } }
+    const shown = text(await hook('first pre_llm_call', { payload }))
+    assert.ok(shown.length <= 10_000, `${shown.length} characters`)
+    assert.match(shown, /claim a task first[^]*t-0, .*t-19[^]*Active Context/)
+  }))

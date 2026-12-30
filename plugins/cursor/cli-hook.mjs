@@ -240,10 +240,10 @@ async function main() {
           event.tool_output?.success === false ||
           Boolean(event.error),
         advanceTurn: false,
-        subagent: isSubagentEvent(event)
+        // Cursor shows the text of postToolUse only; the others would use up
+        // what the next postToolUse still has to show.
+        subagent: lower !== 'posttooluse' || isSubagentEvent(event)
       })
-      // Cursor shows the text of postToolUse only; the others would use up
-      // what the next postToolUse still has to show.
       if (lower === 'posttooluse')
         text =
           (await mod.workingSetInjection(scope, cycle, {
@@ -280,18 +280,20 @@ async function main() {
     if (scope) {
       const cycle = await mod.runWorkingSetContextCycle(
         scope,
-        canonicalEventId('sessionStart', event.event_id ?? event.id)
+        canonicalEventId('sessionStart', event.event_id ?? event.id),
+        false
       )
+      // `subagent`: not recorded as sent.
       frameText =
         (await mod.workingSetInjection(scope, cycle, {
           sessionStart: true,
-          subagent: isSubagentEvent(event)
+          subagent: true
         })) ?? ''
     }
     const text = [frameText, lifecycleText].filter(Boolean).join('\n\n')
-    // Cursor can drop this text (a known bug of its own), so the rules go out
-    // without a session: nothing is recorded as shown, and the first
-    // postToolUse sends them again.
+    // Cursor can drop this text (a known bug of its own), so nothing in it is
+    // recorded as shown, the rules go out without a session, and the first
+    // postToolUse sends it all again.
     const combined =
       (await mod.withHookRules?.(
         HARNESS,

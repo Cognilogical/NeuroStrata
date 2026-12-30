@@ -104,24 +104,36 @@ function hermesWorkingSetScope(
 }
 
 /** The text of `pre_llm_call`, the only one Hermes gives the model: it stays in
- *  the user message. The first turn also brings what the session start had to
- *  say, held by the shim, and then the rules count as a start's. */
+ *  the user message. The first turn also brings the handoff note of the session
+ *  start, held by the shim, and then the rules count as a start's. */
 async function hermesPromptText(
   payload: Record<string, unknown>,
   ids: { session_id?: string; agent_id?: string },
-  frame: string
+  scope: ReturnType<typeof hermesWorkingSetScope>
 ): Promise<string> {
   const held = payload.start_context
   const first =
     held !== undefined || hermesAsRecord(payload.event).is_first_turn === true
-  const text = [hermesAsString(held), frame].filter(Boolean).join('\n\n')
+  const cycle =
+    scope && (await runWorkingSetContextCycle(scope, undefined, false))
   return withHookRules(
     'hermes',
     first ? 'SessionStart' : 'UserPromptSubmit',
     { ...ids, source: 'startup' },
-    text,
+    '',
     // The shim ends this hook after 3 s: half of a start's own time.
-    performance.now() - 1500
+    performance.now() - 1500,
+    {
+      note: hermesAsString(held),
+      frame: async (fits) =>
+        scope && cycle
+          ? workingSetInjection(scope, cycle, {
+              sessionStart: first,
+              subagent: isSubagentEvent(payload),
+              fits
+            })
+          : ''
+    }
   )
 }
 
@@ -307,19 +319,19 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
     // pre_llm_call or other before_tool hooks: deliver working-set context if available.
     const scope = hermesWorkingSetScope(projectRoot, sessionId)
     let context: string | undefined
-    if (scope) {
+    if (input.hook === 'pre_llm_call')
+      context = await hermesPromptText(
+        payload,
+        { session_id: sessionId, agent_id: agentId },
+        scope
+      )
+    else if (scope) {
       const cycle = await runWorkingSetContextCycle(scope)
       context =
         (await workingSetInjection(scope, cycle, {
           subagent: isSubagentEvent(payload)
         })) ?? undefined
     }
-    if (input.hook === 'pre_llm_call')
-      context = await hermesPromptText(
-        payload,
-        { session_id: sessionId, agent_id: agentId },
-        context ?? ''
-      )
     return {
       ok: true,
       result: {
@@ -365,11 +377,11 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
     }
   }
 
-  // Session lifecycle: delegate to canonical lifecycleHookStep + session-start working set.
+  // Session lifecycle: delegate to canonical lifecycleHookStep.
   if (input.op === 'session_start') {
     const rawEvent = hermesAsRecord(payload.event)
-    // The shim holds this text for the first `pre_llm_call`, which asks for the
-    // rules. No waitForStartingDaemon: the shim ends the hook after 3 s.
+    // The shim holds this note for the first `pre_llm_call`, which adds the
+    // rules and the frame. No waitForStartingDaemon: the shim ends the hook after 3 s.
     const lifecycleText = await lifecycleHookStep(
       'SessionStart',
       {
@@ -380,22 +392,11 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
       },
       process.env
     ).catch(() => '')
-    let frameText = ''
-    const scope = hermesWorkingSetScope(projectRoot, sessionId)
-    if (scope) {
-      const cycle = await runWorkingSetContextCycle(scope)
-      frameText =
-        (await workingSetInjection(scope, cycle, {
-          sessionStart: true,
-          subagent: isSubagentEvent(payload)
-        })) ?? ''
-    }
-    const combined = [frameText, lifecycleText].filter(Boolean).join('\n\n')
     return {
       ok: true,
       result: {
         decision: 'allow',
-        ...(combined ? { context: combined } : {}),
+        ...(lifecycleText ? { context: lifecycleText } : {}),
         details: { sessionId: sessionId ?? null }
       }
     }

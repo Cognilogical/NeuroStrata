@@ -38,6 +38,9 @@ normalizes to `path` for core/guard classification.
   for a daemon that is still starting.
 - Golden Rules: each is sent once per session, and again with the next
   `PostToolUse` when its text changes. `PostCompact` sends all of them again.
-  Kiro takes 3,000 characters from one hook: rules that don't fit come with the
-  next one, and a rule that is too long for any is named by its id.
+- One hook writes 3,000 characters at most, JSON included, because Kiro puts a
+  longer output into a file. The rules go first; those that don't fit come with
+  the next hook, and a rule that is too long for any is named by its id. Then
+  come the handoff notes, or the ids of their tasks, and the working set as far
+  as there is room.
 - `Stop`: runs Stop hook + working-set turn boundary and emits `{}`.

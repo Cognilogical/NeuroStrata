@@ -1,4 +1,5 @@
 import {
+  hookRunnerHost,
   trackedRules,
   wholeListHostTests
 } from '../../tests/fixtures/golden-rules-daemon.mjs'
@@ -6,6 +7,7 @@ import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -14,6 +16,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import neurostrataPiExtension from './pi-extension.mjs'
 
 function startMockDaemon(handler) {
@@ -277,3 +280,65 @@ wholeListHostTests(
   },
   { promptIsTurn: true }
 )
+
+const withDaemon = hookRunnerHost({ runner: () => '', event: () => ({}) })
+/** Pi's hooks in the project of `withDaemon`. */
+const piIn = ({ root }, extension = neurostrataPiExtension) => {
+  const pi = makeFakePi()
+  const marker = join(root, '.NeuroStrata', 'neurostrata-plugin.json')
+  const { endpoint, bearerToken } = JSON.parse(readFileSync(marker, 'utf8'))
+  extension(pi, { namespace: 'hook-rules', endpoint, bearerToken })
+  return (name, event) =>
+    pi.handlers.get(name)(event, { cwd: root, sessionId: 'pi-late' })
+}
+
+test('a start answered late has its handoff note shown once, with the next prompt', () =>
+  withDaemon(async (host) => {
+    const { state, daemon, sessionFile } = host
+    const golden_rules = ['[rule] rule-1: the saved rule']
+    writeFileSync(
+      sessionFile,
+      JSON.stringify({ namespace: 'hook-rules', golden_rules })
+    )
+    const handoffs = [{ task_id: 't-1', note: 'Carry on' }]
+    state.reportReply = { ok: true, handoffs }
+    const run = piIn(host)
+    await daemon.stop()
+    await run('session_start', { reason: 'startup' })
+    const asked = await run('before_agent_start', piPrompt())
+    assert.doesNotMatch(asked.message?.content ?? '', /Carry on/)
+    await daemon.listen()
+    await run('tool_call', {
+      toolName: 'mcp__neurostrata__neurostrata_get_snapshot',
+      input: { namespace: 'hook-rules' }
+    })
+    const shown = []
+    for (let k = 0; k < 2; k++) {
+      const reply = await run('before_agent_start', piPrompt())
+      shown.push((reply.message?.content ?? '').split('Carry on').length - 1)
+    }
+    assert.deepEqual(shown, [1, 0])
+  }))
+
+test('the extension beside a bundle from before it still shows its text', () =>
+  withDaemon(async (host) => {
+    const dir = join(host.root, 'old')
+    mkdirSync(join(dir, 'dist'), { recursive: true })
+    const at = (path) => new URL(path, import.meta.url)
+    writeFileSync(join(dir, 'package.json'), '{"type":"module"}')
+    copyFileSync(at('./pi-extension.mjs'), join(dir, 'pi-extension.mjs'))
+    const real = at('./dist/index.js').href
+    writeFileSync(
+      join(dir, 'dist', 'index.js'),
+      `export * from '${real}'
+export { default } from '${real}'
+export const workingSetFrameHasContent = undefined
+export const lateStartHandoffs = undefined
+`
+    )
+    const old = await import(pathToFileURL(join(dir, 'pi-extension.mjs')).href)
+    const run = piIn(host, old.default)
+    await run('session_start', {})
+    const reply = await run('before_agent_start', piPrompt())
+    assert.match(reply.message.content, /NeuroStrata Active Context/)
+  }))

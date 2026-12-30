@@ -512,5 +512,11 @@ adapterRulesTests({
       .join(''),
   start: 'SessionStart',
   later: ['PreInvocation 0', 'PreInvocation 3'],
-  silent: ['PreToolUse', 'PostToolUse', 'Stop']
+  silent: ['PreToolUse', 'PostToolUse', 'Stop'],
+  ownTool: {
+    toolCall: {
+      name: 'mcp__neurostrata__neurostrata_get_snapshot',
+      args: { namespace: 'hook-rules' }
+    }
+  }
 })
