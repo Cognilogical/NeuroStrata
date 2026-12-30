@@ -5,6 +5,8 @@ use super::*;
 use crate::task::similar_tasks::{self, CheckOutcome};
 
 const SESSION_B: &str = "ses-b";
+/// The session the once-per-context fixtures report as started.
+const SESSION_S1: &str = "s1";
 
 /// An embedder that reports the model the cutoff was measured on and maps
 /// each known title to a fixed unit vector; any other title gets a vector far
@@ -734,9 +736,11 @@ async fn a_held_reply_records_nothing_as_delivered() {
         call(json!({"namespace": "OnceNs", "title": "alpha work", "include_context": false})).await;
     assert_eq!(first["created"], json!(true), "{first}");
     let held =
-        call(json!({"namespace": "OnceNs", "title": "alpha work again", "session_id": "s1"})).await;
+        call(json!({"namespace": "OnceNs", "title": "alpha work again", "session_id": SESSION_S1}))
+            .await;
     assert_eq!(held["created"], json!(false), "{held}");
-    let next = call(json!({"namespace": "OnceNs", "title": "beta work", "session_id": "s1"})).await;
+    let next =
+        call(json!({"namespace": "OnceNs", "title": "beta work", "session_id": SESSION_S1})).await;
     assert_eq!(next["created"], json!(true), "{next}");
     assert_eq!(sent_and_held(&next), (BOTH.to_vec(), vec![]), "{next}");
 }
