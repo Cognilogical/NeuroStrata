@@ -1244,10 +1244,9 @@ export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 /**
  * Whether a hook event comes from a subagent. A subagent shares its parent's
- * session id, so a missed signal lets it take the only copy of a changed rule
- * and the main agent never sees it. Every field the hosts are known to send is
- * consulted; a false positive only costs the main agent one resend, while a
- * false negative loses a rule.
+ * session id, so a missed signal lets it use up what the main agent is owed: a
+ * changed frame, or a rule. Every field the hosts are known to send is
+ * consulted.
  */
 export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
@@ -1365,22 +1364,25 @@ export declare function fetchGoldenRules(opts: {
 }): Promise<GoldenRulesReply>;
 /** The Golden Rules block of `reply`: each rule whole on one line, then the
  *  left-out line, or the line that says the read failed. Empty when no rule is
- *  owed. Null when the block is over `room` bytes, for a failed reply too: on
+ *  owed. Null when the block's `size` is over `room`, for a failed reply too: on
  *  null, check `reply.status` to tell a failed read from rules that do not
  *  fit. `stale` puts the may-be-out-of-date line above the rules. */
-export declare function renderGoldenRules(reply: GoldenRulesReply, room: number, stale?: boolean): string | null;
-/** Bytes of text one reply to `event` normally carries to the model; 0 when
- *  the host shows the model none. Without a known hard limit it is the largest
- *  block the runners send already, and one longer rule may go over it. */
+export declare function renderGoldenRules(reply: GoldenRulesReply, room: number, stale?: boolean, size?: (text: string) => number): string | null;
+/** How much text one reply to `event` normally carries to the model, as
+ *  `hookTextSize` counts it; 0 when the host shows the model none. Without a
+ *  known hard limit one longer rule may go over it. */
 export declare function hookRoom(harness: string, event: string): number;
 /**
  * The Golden Rules block a hook adds to its reply; empty when this context
- * holds every rule. At most four asks, all inside `deadlineMs`: the free room;
- * a third of it when escaping made the block too long; without a limit when
- * no owed rule fits the free room; the first of several rules alone. The last
- * two may take `hardRoom`, for which the caller drops other text. A rule over
- * that goes whole with `noHardLimit`; otherwise it stays owed, and every hook
- * with room for one id names it and counts the rules it keeps from being sent.
+ * holds every rule. It asks inside `deadlineMs`: with the free room; with a
+ * third of it when escaping made the block too long; without a limit when
+ * no owed rule fits the free room; for the first of several rules alone. The
+ * last two may take `hardRoom`, for which the caller drops other text. A rule
+ * over that goes whole with `noHardLimit`; otherwise it stays owed, and every
+ * hook with room for one id names it and counts the rules it keeps from being
+ * sent. A `start` with `noHardLimit` goes on asking while rules are left and it
+ * has room: the hooks after it may have a limit that a long rule never fits.
+ * `size` measures text in the unit of the rooms.
  * Without that room a session `start` says they come later, and any other hook
  * says nothing. What is shown is settled
  * once the reply is written; everything else, and all of it with
@@ -1393,6 +1395,7 @@ export declare function rulesForHook(opts: {
     agentId?: string;
     room: number;
     hardRoom?: number;
+    size?: (text: string) => number;
     noHardLimit?: boolean;
     contextEmptied?: boolean;
     deadlineMs?: number;
@@ -1756,9 +1759,8 @@ export declare function watchOpenCodeSessions(stream: unknown, folder: string, s
  * they start their MCP server, and with it the daemon, beside this hook and
  * hold the first model call for it. Runs before the start report, so that its
  * answer, the handoffs, is still shown. After a clear or compaction the MCP
- * server runs already and starts no daemon. Copilot CLI runs Claude Code's hooks too, after
- * its own, and calls a start `new`: when our Copilot hook waited, that is
- * enough.
+ * server runs already and starts no daemon. Copilot CLI runs Claude Code's
+ * hooks too, after its own: when our Copilot hook waited, that is enough.
  */
 export declare function waitForStartingDaemon(harness: string, name: string, event: Record<string, unknown>): Promise<void>;
 /**

@@ -1134,7 +1134,9 @@ describe('Golden Rules asked from the daemon', () => {
       const { hookRoom } = await import('./dist/index.js')
       assert.equal(hookRoom('claude', 'SessionStart'), 10000)
       assert.equal(hookRoom('codex', 'PostToolUse'), 7500)
-      assert.equal(hookRoom('github-cli', 'postToolUse'), 6500)
+      assert.equal(hookRoom('github-cli', 'postToolUse'), 10240)
+      assert.equal(hookRoom('github-cli', 'sessionStart'), 15400)
+      assert.equal(hookRoom('opencode', 'SessionStart'), 6500)
       assert.equal(hookRoom('github-cli', 'preToolUse'), 0)
       for (const name of ['Stop', 'SubagentStop', 'SessionEnd', 'PreCompact'])
         assert.equal(hookRoom('claude', name), 0, name)
@@ -1300,6 +1302,105 @@ describe('Golden Rules asked from the daemon', () => {
           }
         ))
 
+    it("a subagent without an agent id is recorded under its parent's call, never as the parent", () =>
+      withHook([RULE], async ({ core, daemon }) => {
+        const ask = async (extra) => {
+          const reply = {}
+          const event = { session_id: 's1', ...extra }
+          await core.addHookRules('claude', 'PostToolUse', event, reply)
+          return reply.additionalContext ?? ''
+        }
+        assert.match(await ask({ parent_tool_use_id: 'toolu_1' }), /Claim a/)
+        assert.match(
+          await ask({ agent_id: ' ', parentToolUseId: 'toolu_2' }),
+          /Claim a/
+        )
+        // Nothing names this one apart from the parent, so it does not ask.
+        assert.equal(await ask({ subagent_type: 'explore' }), '')
+        // A blank id names no subagent.
+        assert.match(await ask({ parent_tool_use_id: ' ' }), /Claim a/)
+        assert.deepEqual(
+          daemon.calls.map((call) => call.agent_id),
+          ['toolu_1', 'toolu_2', undefined]
+        )
+      }))
+
+    it('a Claude hook has room for 10,000 characters, a Codex hook for 7,500 bytes', () =>
+      withHook([rule('wide', 3400, '\u8a9e')], async ({ core, written }) => {
+        const run = async (harness, session_id) => {
+          const reply = {}
+          await core.addHookRules(harness, 'PostToolUse', { session_id }, reply)
+          await written()
+          return reply.additionalContext
+        }
+        assert.ok((await run('claude', 's1')).includes('\u8a9e'.repeat(3400)))
+        assert.match(await run('codex', 's2'), /count=1 \| ids:wide \|/)
+      }))
+
+    describe('Copilot CLI', () => {
+      const run = async (core, name, size = 0, extra = {}) => {
+        const reply = size ? { additionalContext: 'h'.repeat(size) } : {}
+        const event = { sessionId: 's1', ...extra }
+        await core.addHookRules('github-cli', name, event, reply)
+        await core.hookReplyWritten()
+        core.deferHookReplyConfirmation()
+        return reply.additionalContext ?? ''
+      }
+
+      it('a rule that a tool hook would cut is named and stays owed', () =>
+        withHook([rule('big', 12000)], async ({ core, daemon }) => {
+          for (let hook = 0; hook < 2; hook++)
+            assert.match(
+              await run(core, 'postToolUse'),
+              /count=1 \| ids:big \| not shown in this hook/
+            )
+          assert.deepEqual(daemon.settled, [])
+          assertAllAnswered(daemon)
+        }))
+
+      it('a tool hook counts characters, and the frame with them', () =>
+        withHook([rule('wide', 6000, '\u00e9')], async ({ core, daemon }) => {
+          const wide = '\u00e9'.repeat(6000)
+          const crowded = await run(core, 'postToolUse', 4200)
+          assert.match(crowded, /count=1 \| ids:wide \|/)
+          assert.ok(crowded.length <= 10240)
+          assert.deepEqual(daemon.settled, [])
+          const shown = await run(core, 'postToolUse', 4000)
+          assert.ok(shown.includes(wide))
+          assert.ok(shown.length <= 10240)
+          assert.equal(daemon.settled.length, 1)
+        }))
+
+      for (const char of ['x', '\u00e9'])
+        it(`a session start brings a 12,000-letter rule whole behind a short one: ${char}`, () =>
+          withHook(
+            [RULE, rule('big', 12000, char)],
+            async ({ core, daemon }) => {
+              const start = await run(core, 'sessionStart', 4000)
+              assert.match(start, /Claim a task first/)
+              assert.ok(start.includes(char.repeat(12000)))
+              assert.ok(!start.includes('Not Shown'))
+              assert.equal(await run(core, 'postToolUse'), '')
+              assert.deepEqual(daemon.settled, daemon.recorded)
+              assert.deepEqual(daemon.givenBack, ['*'])
+            }
+          ))
+
+      it('a session start brings two long rules; a third is named', () =>
+        withHook(
+          ['a', 'b', 'c'].map((id) => rule(id, 12000, id)),
+          async ({ core, daemon }) => {
+            const start = await run(core, 'sessionStart')
+            assert.ok(start.includes('a'.repeat(12000)))
+            assert.ok(start.includes('b'.repeat(12000)))
+            assert.ok(!start.includes('ccc'))
+            assert.match(start, /count=1 \| ids:c\b/)
+            assert.match(await run(core, 'postToolUse'), /count=1 \| ids:c \|/)
+            assert.equal(daemon.settled.length, 2)
+          }
+        ))
+    })
+
     it('a session start without room for rules says when they come, if that fits', () =>
       withHook([RULE], async ({ core, daemon }) => {
         const LATER = 'Golden Rules will be sent on the next hook.\n'
@@ -1313,7 +1414,7 @@ describe('Golden Rules asked from the daemon', () => {
         assert.equal(await run('claude', 'SessionStart', 9990), '')
         assert.equal(await run('claude', 'PostToolUse', 9950), '')
         // No known hard limit: the line always fits.
-        assert.equal(await run('github-cli', 'sessionStart', 7000), LATER)
+        assert.equal(await run('github-cli', 'sessionStart', 15400), LATER)
         assert.deepEqual(daemon.calls, [])
       }))
 

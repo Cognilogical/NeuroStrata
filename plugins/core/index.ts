@@ -8111,10 +8111,9 @@ export function isSubagentTool(name: string): boolean {
 
 /**
  * Whether a hook event comes from a subagent. A subagent shares its parent's
- * session id, so a missed signal lets it take the only copy of a changed rule
- * and the main agent never sees it. Every field the hosts are known to send is
- * consulted; a false positive only costs the main agent one resend, while a
- * false negative loses a rule.
+ * session id, so a missed signal lets it use up what the main agent is owed: a
+ * changed frame, or a rule. Every field the hosts are known to send is
+ * consulted.
  */
 export function isSubagentEvent(event: any): boolean {
   if (!event || typeof event !== 'object') return false
@@ -8123,6 +8122,19 @@ export function isSubagentEvent(event: any): boolean {
   if (asString(event.parent_tool_use_id) ?? asString(event.parentToolUseId))
     return true
   return !!(asString(event.subagent_type) ?? asString(event.subagentType))
+}
+
+/** The id a subagent's record goes under: its own, or else that of the call
+ *  that launched it. */
+function hookAgentId(event: Record<string, unknown>): string | undefined {
+  return [
+    event.agent_id,
+    event.agentId,
+    event.parent_tool_use_id,
+    event.parentToolUseId
+  ]
+    .map(asString)
+    .find(Boolean)
 }
 
 export function isCodeExecTool(name: string): boolean {
@@ -8950,13 +8962,14 @@ export async function fetchGoldenRules(opts: {
 
 /** The Golden Rules block of `reply`: each rule whole on one line, then the
  *  left-out line, or the line that says the read failed. Empty when no rule is
- *  owed. Null when the block is over `room` bytes, for a failed reply too: on
+ *  owed. Null when the block's `size` is over `room`, for a failed reply too: on
  *  null, check `reply.status` to tell a failed read from rules that do not
  *  fit. `stale` puts the may-be-out-of-date line above the rules. */
 export function renderGoldenRules(
   reply: GoldenRulesReply,
   room: number,
-  stale = false
+  stale = false,
+  size: (text: string) => number = Buffer.byteLength
 ): string | null {
   let lines: string
   if (reply.status === 'failed') lines = `${GOLDEN_RULES_FAILED_LINE}\n`
@@ -8969,24 +8982,37 @@ export function renderGoldenRules(
   if (lines === '') return ''
   if (stale) lines = `${GOLDEN_RULES_STALE_LINE}\n${lines}`
   const block = goldenRulesBlock(lines)
-  return Buffer.byteLength(block) > room ? null : block
+  return size(block) > room ? null : block
 }
 
 function goldenRulesBlock(lines: string): string {
   return `${WORKING_SET_TIER0_OPEN}\n${lines}${WORKING_SET_TIER0_CLOSE}\n`
 }
 
-/** The hosts known to cut a longer hook text, in bytes: Claude Code takes
- *  10,000 characters, Codex about 2,500 tokens (3 bytes each here). For a host
- *  not listed no hard limit is known. */
-const HOOK_HARD_LIMITS = new Map([
-  ['claude', 10_000],
-  ['codex', 7500]
-])
+/** Copilot CLI joins the texts of all hooks of a tool call and cuts the end
+ *  without a word: 10,240 characters, measured on 1.0.129. Ours goes first. */
+const COPILOT_TOOL_HOOK_LIMIT = 10_240
+/** The longest text of one Copilot CLI session start seen to arrive whole. */
+const COPILOT_START_ROOM = 15_400
 
-/** Bytes of text one reply to `event` normally carries to the model; 0 when
- *  the host shows the model none. Without a known hard limit it is the largest
- *  block the runners send already, and one longer rule may go over it. */
+/** Where a host is known to cut a longer hook text: Claude Code takes 10,000
+ *  characters, Codex about 2,500 tokens (3 bytes each here). */
+function hookHardLimit(harness: string, event: string): number | undefined {
+  if (harness === 'claude') return 10_000
+  if (harness === 'codex') return 7500
+  if (harness === 'github-cli' && /^posttooluse$/i.test(event))
+    return COPILOT_TOOL_HOOK_LIMIT
+  return undefined
+}
+
+/** The size of `text` in the unit of `harness`'s limit: bytes for Codex,
+ *  characters (UTF-16 units) for the others. */
+const hookTextSize = (harness: string, text: string): number =>
+  harness === 'codex' ? Buffer.byteLength(text) : text.length
+
+/** How much text one reply to `event` normally carries to the model, as
+ *  `hookTextSize` counts it; 0 when the host shows the model none. Without a
+ *  known hard limit one longer rule may go over it. */
 export function hookRoom(harness: string, event: string): number {
   // Copilot's own preToolUse reply carries a decision only.
   if (
@@ -8994,7 +9020,12 @@ export function hookRoom(harness: string, event: string): number {
     (harness === 'github-cli' && event === 'preToolUse')
   )
     return 0
-  return HOOK_HARD_LIMITS.get(harness) ?? PREFETCH_MAX_CHARS
+  return (
+    hookHardLimit(harness, event) ??
+    (harness === 'github-cli' && /^sessionstart$/i.test(event)
+      ? COPILOT_START_ROOM
+      : PREFETCH_MAX_CHARS)
+  )
 }
 const HOOKS_WITH_TEXT =
   /^(sessionstart|userpromptsubmit|pretooluse|posttooluse|subagentstart)$/i
@@ -9005,12 +9036,15 @@ const HOOK_AFTER_REPLY_WAIT_MS = 500
 
 /**
  * The Golden Rules block a hook adds to its reply; empty when this context
- * holds every rule. At most four asks, all inside `deadlineMs`: the free room;
- * a third of it when escaping made the block too long; without a limit when
- * no owed rule fits the free room; the first of several rules alone. The last
- * two may take `hardRoom`, for which the caller drops other text. A rule over
- * that goes whole with `noHardLimit`; otherwise it stays owed, and every hook
- * with room for one id names it and counts the rules it keeps from being sent.
+ * holds every rule. It asks inside `deadlineMs`: with the free room; with a
+ * third of it when escaping made the block too long; without a limit when
+ * no owed rule fits the free room; for the first of several rules alone. The
+ * last two may take `hardRoom`, for which the caller drops other text. A rule
+ * over that goes whole with `noHardLimit`; otherwise it stays owed, and every
+ * hook with room for one id names it and counts the rules it keeps from being
+ * sent. A `start` with `noHardLimit` goes on asking while rules are left and it
+ * has room: the hooks after it may have a limit that a long rule never fits.
+ * `size` measures text in the unit of the rooms.
  * Without that room a session `start` says they come later, and any other hook
  * says nothing. What is shown is settled
  * once the reply is written; everything else, and all of it with
@@ -9023,6 +9057,7 @@ export async function rulesForHook(opts: {
   agentId?: string
   room: number
   hardRoom?: number
+  size?: (text: string) => number
   noHardLimit?: boolean
   contextEmptied?: boolean
   deadlineMs?: number
@@ -9033,6 +9068,9 @@ export async function rulesForHook(opts: {
 }): Promise<string> {
   const { namespace, sessionId, agentId, deadlineMs, room, noHardLimit } = opts
   const hardRoom = Math.max(room, opts.hardRoom ?? 0)
+  const size = opts.size ?? Buffer.byteLength
+  const render = (reply: GoldenRulesReply, max: number) =>
+    renderGoldenRules(reply, max, false, size)
   const free = Math.min(room, GOLDEN_RULES_MAX_BYTES)
   const started = performance.now()
   const session: TouchSession = sessionId
@@ -9066,15 +9104,15 @@ export async function rulesForHook(opts: {
   }
   const renderLast = (reply: GoldenRulesReply) => {
     const one = reply.status === 'ok' && reply.rules.length === 1
-    return renderGoldenRules(reply, one && noHardLimit ? Infinity : hardRoom)
+    return render(reply, one && noHardLimit ? Infinity : hardRoom)
   }
   const choose = async (): Promise<string> => {
     let reply = await ask(free)
-    let text = renderGoldenRules(reply, room)
+    let text = render(reply, room)
     if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
       giveBack(reply)
       reply = await ask(Math.max(1, Math.floor(free / 3)))
-      text = renderGoldenRules(reply, room)
+      text = render(reply, room)
     }
     if (
       reply.status === 'ok' &&
@@ -9101,28 +9139,50 @@ export async function rulesForHook(opts: {
               'not shown in this hook; read it with neurostrata_get_memory'
             )
           )
-          if (Buffer.byteLength(text) <= hardRoom) return text
+          if (size(text) <= hardRoom) return text
         }
         return opts.start && hardRoom >= HOOK_RULES_LATER_LINE.length
           ? HOOK_RULES_LATER_LINE
           : ''
       }
     }
-    if (reply.status === 'failed')
-      return renderGoldenRules(reply, hardRoom) ?? ''
+    if (reply.status === 'failed') return render(reply, hardRoom) ?? ''
     if (reply.rules.length + reply.notShown.length === 0) opts.onNone?.()
-    const { request } = reply
-    if (opts.undelivered) giveBack(reply)
-    else if (request)
+    const requests = reply.request ? [reply.request] : []
+    while (
+      opts.start &&
+      noHardLimit &&
+      text &&
+      size(text) < room &&
+      reply.status === 'ok' &&
+      reply.notShown.length > 0
+    ) {
+      const more = await ask()
+      if (more.status === 'failed' || more.rules.length === 0) break
+      const both: GoldenRulesReply = {
+        ...more,
+        rules: [...reply.rules, ...more.rules]
+      }
+      const longer = render(both, more.rules.length === 1 ? Infinity : room)
+      if (longer === null) {
+        giveBack(more)
+        break
+      }
+      if (more.request) requests.push(more.request)
+      reply = both
+      text = longer
+    }
+    if (opts.undelivered) queueGiveBacks(key, requests)
+    else if (requests.length > 0)
       await confirmAfterWrite({}, () =>
-        settleRequests(namespace, session, [request], HOOK_AFTER_REPLY_WAIT_MS)
+        settleRequests(namespace, session, requests, HOOK_AFTER_REPLY_WAIT_MS)
       )
     return text ?? ''
   }
   const failed: GoldenRulesReply = { status: 'failed', reason: 'malformed' }
   const text = !(room >= 1)
     ? ''
-    : await choose().catch(() => renderGoldenRules(failed, hardRoom) ?? '')
+    : await choose().catch(() => render(failed, hardRoom) ?? '')
   if (contextEmptied) queueGiveBacks(key, [FORGET_ALL_MARKER])
   await confirmAfterWrite({}, async () => {
     const owed = failedGiveBacks.get(key)
@@ -9142,7 +9202,8 @@ const LAUNCH_RULES_FAILED_BLOCK = goldenRulesBlock(
   `Some or all ${GOLDEN_RULES_FAILED_LINE}\n`
 )
 
-/** How long the rules may hold up a hook, and all of a Codex session start. */
+/** How long the rules may hold up a hook. In a Codex session start the report
+ *  before them shares it. */
 const HOOK_RULES_WAIT_MS = 1500
 
 /**
@@ -9165,17 +9226,16 @@ export async function addHookRules<T extends object>(
   const out = reply as Record<string, any>
   const target = out.hookSpecificOutput ?? out
   const shown = asString(target.additionalContext) ?? ''
+  const size = (each: string) => hookTextSize(harness, each)
   const left =
-    limit -
-    Buffer.byteLength(shown) -
-    Buffer.byteLength(asString(target.permissionDecisionReason) ?? '')
+    limit - size(shown) - size(asString(target.permissionDecisionReason) ?? '')
   const tasks = [...note.matchAll(/^- (\S+?)(?=:| \()/gm)].map(([, id]) => id)
   const text = [
     note,
     `${SESSION_HANDOFFS_OPEN} too long for this hook; read them with neurostrata_task_get: ${tasks.join(', ')}`
   ]
     .map((each) => (shown ? `\n${each}` : each))
-    .find((each) => Buffer.byteLength(each) <= left)
+    .find((each) => size(each) <= left)
   if (text) target.additionalContext = shown + text
   return reply
 }
@@ -9198,14 +9258,16 @@ async function addOwedRules(
   const named = asString(event.session_id ?? event.sessionId ?? event.sessionID)
   // A placeholder is no session: two of them would share one record.
   const sessionId = named === 'unknown' ? undefined : named
-  const agentId = asString(event.agent_id) ?? asString(event.agentId)
+  const agentId = hookAgentId(event)
   // Without a session nothing records what was sent, so only a start asks. A
-  // launch that names no agent would use up its parent's rules; its brief has
-  // them.
+  // subagent that nothing names would use up its parent's rules; the brief it
+  // was launched with has them. Copilot CLI may cut what Claude Code's tool
+  // hook adds, so there our own hook brings the rules.
   if (
     limit === 0 ||
     (!sessionId && kind !== 'sessionstart') ||
-    (!agentId && kind === 'subagentstart')
+    (!agentId && (kind === 'subagentstart' || isSubagentEvent(event))) ||
+    (kind === 'posttooluse' && ourCopilotHookRan('postToolUse', event))
   )
     return
   const out = reply as Record<string, any>
@@ -9220,14 +9282,14 @@ async function addOwedRules(
   const memory = replyConfirmations.find(
     (entry) => entry.memory && context.startsWith(entry.memory.text)
   )
+  const size = (each: string) => hookTextSize(harness, each)
   const room =
     limit -
-    Buffer.byteLength(context) -
-    Buffer.byteLength(asString(target.permissionDecisionReason) ?? '')
-  const hardRoom =
-    room + (memory?.memory ? Buffer.byteLength(memory.memory.text) : 0)
+    size(context) -
+    size(asString(target.permissionDecisionReason) ?? '')
+  const hardRoom = room + (memory?.memory ? size(memory.memory.text) : 0)
   const start = kind === 'sessionstart'
-  const noHardLimit = !HOOK_HARD_LIMITS.has(harness)
+  const noHardLimit = hookHardLimit(harness, name) === undefined
   // Too little for any rules block, the could-not-be-loaded one included.
   const noRoom = hardRoom < HOOK_SMALLEST_BLOCK
   const caller = sessionId ? callerSession(sessionId, agentId) : undefined
@@ -9240,8 +9302,9 @@ async function addOwedRules(
     agentId: caller?.agentId,
     room: noRoom ? 0 : Math.max(1, room),
     hardRoom,
+    size,
     noHardLimit,
-    contextEmptied: start && asString(event.source) !== 'resume',
+    contextEmptied: start && startsEmpty(event),
     deadlineMs: budget - (start ? performance.now() - startedAt : 0),
     undelivered: target.permissionDecision === 'deny',
     start,
@@ -9264,10 +9327,9 @@ async function addOwedRules(
     return
   // A block without a rule line only names rules, so the brief's line stays if
   // there is room for both.
-  const onlyNames =
-    !text.includes('\n  - ') && Buffer.byteLength(text + shown) <= limit
+  const onlyNames = !text.includes('\n  - ') && size(text + shown) <= limit
   let rest = onlyNames ? shown : context
-  if (memory?.memory && Buffer.byteLength(text) > room) {
+  if (memory?.memory && size(text) > room) {
     rest = context.slice(memory.memory.text.length).trimStart()
     if (out.systemMessage === memory.memory.text) delete out.systemMessage
     memory.confirm = memory.memory.giveBack
@@ -13362,6 +13424,9 @@ function lifecycleBody(
   }
   const reason = asString(event.reason ?? event.trigger ?? event.source)
   if (reason) body.reason = reason
+  // `resume` would keep the daemon's record of what the session holds.
+  if (kind === 'start' && reason === 'resume' && startsEmpty(event))
+    body.reason = 'startup'
   return body
 }
 
@@ -13696,8 +13761,8 @@ export async function watchOpenCodeSessions(
   await openCodeReports
 }
 
-/** Whether Copilot CLI runs our own session start hook in this project. */
-function hasCopilotStartHook(projectRoot: string): boolean {
+/** Whether Copilot CLI runs our own hook for `event` in this project. */
+function hasCopilotHook(event: string, projectRoot: string): boolean {
   try {
     const { hooks } = JSON.parse(
       readFileSync(
@@ -13715,7 +13780,7 @@ function hasCopilotStartHook(projectRoot: string): boolean {
           'cli-hook.mjs'
         )
       ) &&
-      hooks.sessionStart.some((entry: Record<string, unknown>) =>
+      hooks[event].some((entry: Record<string, unknown>) =>
         [entry.bash, entry.powershell].some((command) =>
           /[\\/]github-cli[\\/]cli-hook\.mjs/.test(String(command))
         )
@@ -13726,14 +13791,44 @@ function hasCopilotStartHook(projectRoot: string): boolean {
   }
 }
 
+/** Whether Copilot CLI sent this input to Claude Code's hook. Claude Code never
+ *  calls a start `new`, sends no timestamp and always names a transcript. */
+function isClaudeHookInCopilot(event: Record<string, unknown>): boolean {
+  return (
+    event.sessionId === undefined &&
+    (event.source === 'new' ||
+      (event.timestamp !== undefined && event.transcript_path === undefined))
+  )
+}
+
+/** Whether this is Claude Code's hook in Copilot CLI, which ran our own hook
+ *  for the same event before it. */
+function ourCopilotHookRan(
+  name: string,
+  event: Record<string, unknown>
+): boolean {
+  return (
+    isClaudeHookInCopilot(event) &&
+    hasCopilotHook(name, effectiveProjectRoot(config))
+  )
+}
+
+/** Whether a session start begins without the text of earlier hooks. A resumed
+ *  session has it back, but not in Copilot CLI (whose own input says
+ *  `sessionId`): there the text of a start hook lasts as long as the process. */
+function startsEmpty(event: Record<string, unknown>): boolean {
+  if (isClaudeHookInCopilot(event))
+    return !ourCopilotHookRan('sessionStart', event)
+  return event.source !== 'resume' || event.sessionId !== undefined
+}
+
 /**
  * The first step of a session start hook in Claude Code, Codex and Copilot CLI:
  * they start their MCP server, and with it the daemon, beside this hook and
  * hold the first model call for it. Runs before the start report, so that its
  * answer, the handoffs, is still shown. After a clear or compaction the MCP
- * server runs already and starts no daemon. Copilot CLI runs Claude Code's hooks too, after
- * its own, and calls a start `new`: when our Copilot hook waited, that is
- * enough.
+ * server runs already and starts no daemon. Copilot CLI runs Claude Code's
+ * hooks too, after its own: when our Copilot hook waited, that is enough.
  */
 export async function waitForStartingDaemon(
   harness: string,
@@ -13745,9 +13840,7 @@ export async function waitForStartingDaemon(
     name.toLowerCase() !== 'sessionstart' ||
     source === 'clear' ||
     source === 'compact' ||
-    (harness === 'claude' &&
-      source === 'new' &&
-      hasCopilotStartHook(effectiveProjectRoot(config)))
+    (harness === 'claude' && ourCopilotHookRan('sessionStart', event))
   )
     return
   await mcpClient?.waitForStart().catch(() => {})

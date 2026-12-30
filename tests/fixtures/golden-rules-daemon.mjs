@@ -31,9 +31,6 @@ export function wholeListReply(rules, extra = {}) {
   }
 }
 
-/** A stub daemon that serves `state.rules`, or answers 503 to a golden_rules
- *  call while `state.down` is set. While `state.stalled` is set it takes every
- *  request and never answers. */
 /** The daemon takes only POST on its MCP address. */
 export function refusedGet(req, res) {
   if (req.method === 'POST') return false
@@ -59,6 +56,9 @@ function daemonSwitch(server) {
   }
 }
 
+/** A stub daemon that serves `state.rules`, or answers 503 to a golden_rules
+ *  call while `state.down` is set. While `state.stalled` is set it takes every
+ *  request and never answers. */
 export async function startRulesDaemon(rules) {
   const state = { rules, down: false, stalled: false, calls: [], reports: [] }
   const server = http.createServer((req, res) => {
@@ -542,6 +542,8 @@ export function hookRunnerRulesTests({
   launch = false,
   // The host starts its MCP server, and so the daemon, beside this hook.
   waitsForStart = false,
+  // A resumed session has the text of its start hook back.
+  resumeKeepsText = true,
   // The start report and the rules share one short deadline: what a slow
   // report leaves out comes with the prompt hook, still before the first
   // request.
@@ -684,7 +686,7 @@ export function hookRunnerRulesTests({
       assert.deepEqual(state.givenBack, [])
     }))
 
-  test(`${label}: startup, clear and compact send the wildcard; resume does not`, () =>
+  test(`${label}: startup, clear and compact send the wildcard; resume ${resumeKeepsText ? 'does not' : 'does too'}`, () =>
     withHooks(async ({ state, hook }) => {
       for (const source of ['startup', 'clear', 'compact']) {
         const shown = text(await hook('SessionStart', { source }))
@@ -693,9 +695,16 @@ export function hookRunnerRulesTests({
       }
       assert.deepEqual(state.log.slice(0, 3), ['report', 'rules', 'settled'])
       const resumed = text(await hook('SessionStart', { source: 'resume' }))
-      assert.ok(!resumed.includes(RULE.text))
-      assert.equal(state.calls.at(-1).forget_request, undefined)
-      assert.equal(state.settled.length, 3)
+      assert.equal(resumed.includes(RULE.text), !resumeKeepsText)
+      assert.deepEqual(
+        state.calls.at(-1).forget_request,
+        resumeKeepsText ? undefined : ['*']
+      )
+      assert.equal(
+        state.reports.at(-1).reason,
+        resumeKeepsText ? 'resume' : 'startup'
+      )
+      assert.equal(state.settled.length, resumeKeepsText ? 3 : 4)
     }))
 
   test(`${label}: a 9,000-byte rule is ${longRule === 'whole' ? 'sent whole, once' : 'named and stays owed'}`, () =>
@@ -747,15 +756,52 @@ export function hookRunnerRulesTests({
       state.reportReply = {
         ok: true,
         skipped: 'the session file could not be read',
-        handoffs: [{ task_id: 't-1', note: 'h'.repeat(12000) }]
+        handoffs: [{ task_id: 't-1', note: 'h'.repeat(20000) }]
       }
       const start = text(await hook('SessionStart', { source: 'clear' }))
-      assert.ok(start.includes('h'.repeat(12000)))
+      assert.ok(start.includes('h'.repeat(20000)))
       assert.ok(!start.includes(RULE.text))
       assert.equal(state.calls.length, 1)
       assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
       assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
     }))
+
+  if (!resumeKeepsText) {
+    test(`${label}: a resume brings the rule, the frame and the handoff note again, each once`, () =>
+      withHooks(async ({ state, hook, sessionFile }) => {
+        writeFileSync(
+          sessionFile,
+          JSON.stringify({
+            namespace: 'hook-rules',
+            task_id: 'task-1',
+            status: 'in_progress'
+          })
+        )
+        state.reportReply = {
+          ok: true,
+          handoffs: [{ task_id: 't-1', note: 'stopped at the parser' }]
+        }
+        for (const source of ['new', 'resume']) {
+          const shown = text(await hook('SessionStart', { source }))
+          for (const part of [
+            RULE.text,
+            '[NeuroStrata Active Context]',
+            'stopped at the parser'
+          ])
+            assert.equal(shown.split(part).length, 2, `${source}: ${shown}`)
+          assert.equal(text(await hook('PostToolUse')), '')
+        }
+      }))
+
+    test(`${label}: a resume while the daemon hangs is made up for by the next hook`, () =>
+      withHooks(async ({ state, hook }) => {
+        assert.ok(text(await hook('SessionStart')).includes(RULE.text))
+        state.stalled = true
+        await hook('SessionStart', { source: 'resume' })
+        state.stalled = false
+        assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+      }))
+  }
 
   const timed = async (hook, name, extra) => {
     const started = performance.now()
@@ -824,7 +870,7 @@ export function hookRunnerRulesTests({
 
     test(`${label}: such a note without room is named, and the rules stay whole`, () =>
       withHooks(async (h) => {
-        const note = 'n'.repeat(12_000)
+        const note = 'n'.repeat(20_000)
         h.state.reportReply = { ok: true, handoffs: [{ task_id: 't-1', note }] }
         const shown = await lateStart(h)
         assert.equal(shown.split(RULE.text).length, 2, shown)
@@ -924,6 +970,51 @@ export function hookRunnerRulesTests({
       )
     }
 
+    // What sets Copilot CLI's input for these hooks apart: Claude Code sends
+    // no timestamp and always a transcript_path.
+    const COPILOT_INPUT = { timestamp: '2026-12-29T00:00:00.000Z' }
+
+    for (const both of [false, true])
+      test(`${label}: a Copilot resume ${both ? 'leaves the rules to our Copilot hook' : "resets the record when only Claude Code's hooks are set up"}`, () =>
+        withHooks(async ({ state, hook, root }) => {
+          if (both) copilotHooks(root)
+          assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+          const source = 'resume'
+          const own = text(await hook('SessionStart', { source }))
+          assert.ok(!own.includes(RULE.text), 'Claude Code itself')
+          const event = { source, ...COPILOT_INPUT }
+          const shown = text(await hook('SessionStart', event))
+          assert.equal(shown.includes(RULE.text), !both, shown)
+          assert.equal(state.reports.at(-1).reason, both ? 'resume' : 'startup')
+        }))
+
+    // Copilot CLI joins the texts of a tool call's hooks, ours of Copilot
+    // first, and cuts the end.
+    test(`${label}: under Copilot a tool hook leaves the rules to our Copilot hook`, () =>
+      withHooks(async ({ state, hook, root }) => {
+        const inCopilot = {
+          ...COPILOT_INPUT,
+          tool_response: undefined,
+          tool_result: { result_type: 'success', text_result_for_llm: 'ok' }
+        }
+        state.rules = [
+          { id: 'long', text: 'x'.repeat(8000) },
+          { id: 'wide', text: '\u00e9'.repeat(8000) }
+        ]
+        copilotHooks(root, { event: 'postToolUse' })
+        assert.ok(!/xxx|long/.test(text(await hook('PostToolUse', inCopilot))))
+        assert.deepEqual(state.calls, [])
+        // Claude Code itself, in the same project.
+        assert.ok(text(await hook('PostToolUse')).includes('x'.repeat(8000)))
+        // Only Claude Code's hooks are set up: nobody else brings the rules.
+        copilotHooks(root, { event: 'sessionStart' })
+        assert.ok(
+          text(await hook('PostToolUse', inCopilot)).includes(
+            '\u00e9'.repeat(8000)
+          )
+        )
+      }))
+
     test(`${label}: a Copilot start does not wait again after our Copilot hook`, () =>
       withHooks(async ({ daemon, hook, root }) => {
         copilotHooks(root)
@@ -994,6 +1085,15 @@ export function hookRunnerRulesTests({
       assert.equal(state.calls[0].agent_id, 'agent-1')
       assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
       assert.equal(state.calls[1].agent_id, undefined)
+    }))
+
+  test(`${label}: a subagent hook that names only its parent's call leaves the parent's rule owed`, () =>
+    withHooks(async ({ state, hook }) => {
+      const event = { parent_tool_use_id: 'toolu_1' }
+      const sub = text(await hook('PostToolUse', event))
+      assert.ok(sub.includes(RULE.text), sub)
+      assert.equal(state.calls[0].agent_id, 'toolu_1')
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
     }))
 
   test(`${label}: hooks show no rule from the session file and leave another session's working set alone`, () =>

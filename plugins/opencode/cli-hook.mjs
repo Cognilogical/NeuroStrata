@@ -54,8 +54,8 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-// Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule.
+// Subagent hooks share the parent's session id; core keeps them from
+// using up a changed frame that the parent is owed.
 function isSubagent(event) {
   return isSubagentEvent(event)
 }

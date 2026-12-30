@@ -43,9 +43,9 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-// Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule. Classification lives in core so all
-// adapters read the same host signals.
+// Subagent hooks share the parent's session id; core keeps them from
+// using up a changed frame that the parent is owed. Classification lives in
+// core so all adapters read the same host signals.
 function isSubagent(event) {
   return mod.isSubagentEvent(event)
 }

@@ -731,7 +731,7 @@ test('a subagent PostToolUse gets a changed frame and never marks it sent (F0588
         'postToolUse',
         root
       ).reply
-    // Copilot names the parent call, not an agent id: still a subagent.
+    // An event that names only the parent call is still a subagent's.
     const sub = touch('s1', { parentToolUseId: 'call-9' })
     assert.match(sub.additionalContext, /src\/s1\.ts/)
     const after = read()
@@ -1044,6 +1044,7 @@ hookRunnerRulesTests({
   label: 'github-cli',
   launch: true,
   waitsForStart: true,
+  resumeKeepsText: false,
   runner: () => GITHUB_RUNNER,
   env: (name) => ({
     NEUROSTRATA_HOOK_EVENT: name[0].toLowerCase() + name.slice(1)
