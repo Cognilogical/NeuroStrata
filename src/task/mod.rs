@@ -34631,6 +34631,44 @@ mod tests {
         set_scoped_test_hook(&SLOT, None);
     }
 
+    /// The stale-read slot is free while its hook runs, so a hook that waits
+    /// never holds another test's read site. The slot is shared, so the probe
+    /// retries briefly while another test reads it.
+    #[tokio::test]
+    async fn stale_read_hook_runs_with_its_slot_released() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _hook_tests = STALE_READ_HOOK_TESTS.lock().await;
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _clear = ClearHook;
+        let this_test = std::thread::current().id();
+        let free = std::sync::Arc::new(AtomicBool::new(false));
+        let seen = free.clone();
+        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::sync::Arc::new(move |_site: &'static str| {
+                if std::thread::current().id() != this_test {
+                    return;
+                }
+                let released = (0..200).any(|_| {
+                    STALE_READ_HOOK.try_lock().is_ok() || {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        false
+                    }
+                });
+                seen.store(released, Ordering::SeqCst);
+            }));
+
+        run_stale_read_hook("probe");
+        assert!(
+            free.load(Ordering::SeqCst),
+            "the slot is held during the hook"
+        );
+    }
+
     /// The cleanup seam is scoped the same way: another runtime's cleanup
     /// passes the seam without running this test's hook.
     #[tokio::test]
