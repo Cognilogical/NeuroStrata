@@ -1135,7 +1135,7 @@ describe('Golden Rules asked from the daemon', () => {
       assert.equal(hookRoom('claude', 'SessionStart'), 10000)
       assert.equal(hookRoom('codex', 'PostToolUse'), 7500)
       assert.equal(hookRoom('github-cli', 'postToolUse'), 10240)
-      assert.equal(hookRoom('github-cli', 'sessionStart'), 15400)
+      assert.equal(hookRoom('github-cli', 'sessionStart'), 25000)
       assert.equal(hookRoom('opencode', 'SessionStart'), 6500)
       assert.equal(hookRoom('github-cli', 'preToolUse'), 0)
       for (const name of ['Stop', 'SubagentStop', 'SessionEnd', 'PreCompact'])
@@ -1386,17 +1386,42 @@ describe('Golden Rules asked from the daemon', () => {
             }
           ))
 
-      it('a session start brings two long rules; a third is named', () =>
+      for (const source of ['new', 'resume', undefined])
+        for (const longFirst of [false, true])
+          it(`a start brings a short and a long rule whole, once: ${source ?? 'no session id'}, ${longFirst ? 'long' : 'short'} first`, () => {
+            const rules = [RULE, rule('big', 12000)]
+            if (longFirst) rules.reverse()
+            return withHook(rules, async ({ core, daemon }) => {
+              const extra = source ? { source } : { sessionId: undefined }
+              const start = await run(core, 'sessionStart', 0, extra)
+              assert.equal(start.split('Claim a task first').length, 2)
+              assert.equal(start.split('x'.repeat(12000)).length, 2)
+              assert.ok(!start.includes('Not Shown'), start.slice(-300))
+              if (!source) return
+              assert.equal(await run(core, 'postToolUse'), '')
+              assert.ok(daemon.givenBack.filter((id) => id === '*').length <= 1)
+            })
+          })
+
+      it('a start whose write fails leaves every rule owed', () =>
+        withHook([RULE, rule('big', 12000)], async ({ core, daemon }) => {
+          const event = { sessionId: 's1', source: 'new' }
+          await core.addHookRules('github-cli', 'sessionStart', event, {})
+          assert.deepEqual(daemon.settled, [])
+        }))
+
+      it('a session start brings three long rules; a fourth is named', () =>
         withHook(
-          ['a', 'b', 'c'].map((id) => rule(id, 12000, id)),
+          ['a', 'b', 'c', 'd'].map((id) => rule(id, 12000, id)),
           async ({ core, daemon }) => {
             const start = await run(core, 'sessionStart')
             assert.ok(start.includes('a'.repeat(12000)))
             assert.ok(start.includes('b'.repeat(12000)))
-            assert.ok(!start.includes('ccc'))
-            assert.match(start, /count=1 \| ids:c\b/)
-            assert.match(await run(core, 'postToolUse'), /count=1 \| ids:c \|/)
-            assert.equal(daemon.settled.length, 2)
+            assert.ok(start.includes('c'.repeat(12000)))
+            assert.ok(!start.includes('ddd'))
+            assert.match(start, /count=1 \| ids:d\b/)
+            assert.match(await run(core, 'postToolUse'), /count=1 \| ids:d \|/)
+            assert.equal(daemon.settled.length, 3)
           }
         ))
     })
@@ -1414,7 +1439,7 @@ describe('Golden Rules asked from the daemon', () => {
         assert.equal(await run('claude', 'SessionStart', 9990), '')
         assert.equal(await run('claude', 'PostToolUse', 9950), '')
         // No known hard limit: the line always fits.
-        assert.equal(await run('github-cli', 'sessionStart', 15400), LATER)
+        assert.equal(await run('github-cli', 'sessionStart', 25000), LATER)
         assert.deepEqual(daemon.calls, [])
       }))
 
@@ -1637,7 +1662,7 @@ describe('Golden Rules asked from the daemon', () => {
         }
       ))
 
-    it('a deadline in the middle gives back what was not shown', async () => {
+    it('a deadline in the middle settles nothing and waits for no give-back', async () => {
       const daemon = trackedRules([rule('r1', 2500, '[')])
       let asks = 0
       const answer = (args) => {
@@ -1657,11 +1682,9 @@ describe('Golden Rules asked from the daemon', () => {
           await core.hookReplyWritten()
           core.deferHookReplyConfirmation(false)
           assert.deepEqual(daemon.settled, [])
-          // The unanswered ask carried the first give-back, so it is repeated.
-          assert.deepEqual(
-            new Set(daemon.givenBack),
-            new Set(daemon.calls.map((call) => call.request_id))
-          )
+          // Only the unanswered ask carried a give-back; nothing waits for a
+          // daemon that stopped answering, and what is unsettled expires there.
+          assert.deepEqual(daemon.givenBack, [daemon.calls[0].request_id])
         },
         { giveBack: daemon.answer }
       )

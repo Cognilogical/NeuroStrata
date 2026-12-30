@@ -2807,6 +2807,9 @@ export class NeuroStrataMCPClient {
     formerBindings = new Set();
     timeoutMs;
     requestId = 0;
+    /** The last call to end ran into its time limit. In memory only: the next
+     *  hook is a new process and asks again. */
+    hangs = false;
     /** Project folder with pending lifecycle reports to flush before next call. */
     pendingRoot = null;
     /** Lifecycle reports that empty context, sent but not answered yet. */
@@ -2872,14 +2875,21 @@ export class NeuroStrataMCPClient {
      *  the request alone has the client's own timeout. `skipReports` leaves
      *  queued reports to the next call, for one whose answer they can't change. */
     async callTool(name, args, timeoutMs, skipReports = false) {
+        // The agent has its reply; what is lost now only costs a second copy.
+        if (hookReplyIsOut)
+            timeoutMs = Math.min(timeoutMs ?? HOOK_AFTER_REPLY_WAIT_MS, HOOK_AFTER_REPLY_WAIT_MS);
         const started = performance.now();
-        if (!skipReports)
+        // With no time left a queued report is not sent either: nothing would
+        // wait for it, but it would keep a hook process alive.
+        if (!skipReports && !(timeoutMs !== undefined && timeoutMs <= 0))
             await finishedWithin(this.flushWatchedSessionEvents(), timeoutMs);
         const left = timeoutMs === undefined
             ? undefined
             : timeoutMs - (performance.now() - started);
-        if (left !== undefined && left <= 0)
+        if (left !== undefined && left <= 0) {
+            this.hangs = true;
             throw mcpError('no_answer', new Error(`request timed out after ${timeoutMs}ms`));
+        }
         const id = ++this.requestId;
         const response = await this.post(buildToolCallRequest(id, name, args), left);
         // Compute tool text once; scan only error channel for advisory marker.
@@ -2961,8 +2971,10 @@ export class NeuroStrataMCPClient {
                     body: JSON.stringify(buildToolCallRequest(id, SESSION_REPORT_TOOL, { report: body })),
                     signal: controller.signal
                 });
+                this.hangs = false;
             }
             catch {
+                this.hangs = controller.signal.aborted;
                 return { ok: false, status: 0 };
             }
             if (!response.ok)
@@ -3125,6 +3137,7 @@ export class NeuroStrataMCPClient {
                 body: JSON.stringify(body),
                 signal: controller.signal
             });
+            this.hangs = false;
             if (!response.ok)
                 throw mcpError(response.status === 401 || response.status === 403
                     ? 'refused'
@@ -3132,8 +3145,10 @@ export class NeuroStrataMCPClient {
             return (await response.json());
         }
         catch (err) {
-            if (err instanceof Error && err.name === 'AbortError')
+            if (err instanceof Error && err.name === 'AbortError') {
+                this.hangs = true;
                 throw mcpError('no_answer', new Error(`request timed out after ${effectiveTimeoutMs}ms`));
+            }
             if (err instanceof Error && mcpErrorKind(err) === undefined)
                 throw mcpError(err instanceof SyntaxError ? 'malformed' : 'no_answer', err);
             throw err;
@@ -6969,7 +6984,7 @@ async function giveBackRequests(namespace, session, requests, timeoutMs) {
     }
 }
 /** Settles `requests` on daemon; on failure queues for next touch. */
-async function settleRequests(namespace, session, requests, timeoutMs) {
+async function settleRequests(namespace, session, requests) {
     if (!mcpClient || requests.length === 0 || !session.session_id)
         return;
     try {
@@ -6979,7 +6994,7 @@ async function settleRequests(namespace, session, requests, timeoutMs) {
             files: [],
             ...session,
             settled: requests
-        }, timeoutMs);
+        });
     }
     catch {
         appendBounded(settledPending, giveBackKey(namespace, session), requests);
@@ -7135,7 +7150,7 @@ export async function fetchGoldenRules(opts) {
                     max_bytes: Math.max(1, Math.min(GOLDEN_RULES_MAX_BYTES, Math.floor(opts.maxBytes) || 1))
                 }
                 : {})
-        }, left(), whole)));
+        }, left(), whole && !sessionId)));
         reply = parseGoldenRules(body);
     }
     catch (err) {
@@ -7153,7 +7168,14 @@ export async function fetchGoldenRules(opts) {
         plan.taken();
     if (reply.status === 'failed') {
         // The daemon may still finish the call and record rules never shown.
-        await giveBackRequests(namespace, plan.session, [...(applied ? [] : plan.forget), plan.requestId], left());
+        const owed = [...(applied ? [] : plan.forget), plan.requestId];
+        // One that hangs is not waited for again: the session's next call carries
+        // it. When this process ends first, the queued start report has the reset
+        // and the daemon drops the unsettled request after 60 seconds.
+        if (client.hangs)
+            queueGiveBacks(plan.key, owed);
+        else
+            await giveBackRequests(namespace, plan.session, owed, left());
         return reply;
     }
     // An older daemon does not track every session and then forgets nothing.
@@ -7194,8 +7216,8 @@ function goldenRulesBlock(lines) {
 /** Copilot CLI joins the texts of all hooks of a tool call and cuts the end
  *  without a word: 10,240 characters, measured on 1.0.129. Ours goes first. */
 const COPILOT_TOOL_HOOK_LIMIT = 10_240;
-/** The longest text of one Copilot CLI session start seen to arrive whole. */
-const COPILOT_START_ROOM = 15_400;
+/** The longest text of one Copilot CLI session start tried; it arrived whole. */
+const COPILOT_START_ROOM = 25_000;
 /** Where a host is known to cut a longer hook text: Claude Code takes 10,000
  *  characters, Codex about 2,500 tokens (3 bytes each here). */
 function hookHardLimit(harness, event) {
@@ -7235,14 +7257,16 @@ const HOOK_AFTER_REPLY_WAIT_MS = 500;
  * last two may take `hardRoom`, for which the caller drops other text. A rule
  * over that goes whole with `noHardLimit`; otherwise it stays owed, and every
  * hook with room for one id names it and counts the rules it keeps from being
- * sent. A `start` with `noHardLimit` goes on asking while rules are left and it
- * has room: the hooks after it may have a limit that a long rule never fits.
+ * sent. A `start` with `noHardLimit` that owes every rule takes the whole list
+ * at once: the hooks after it may have a limit that a long rule never fits.
  * `size` measures text in the unit of the rooms.
  * Without that room a session `start` says they come later, and any other hook
  * says nothing. What is shown is settled
  * once the reply is written; everything else, and all of it with
  * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
- * when no ask took it: no room, no time left or an exception.
+ * when no ask took it: no room, no time left or an exception. Once a call of
+ * this hook has run into its time limit, nothing here is asked or given back,
+ * except at a `start`, the only hook some rules fit.
  */
 export async function rulesForHook(opts) {
     const { namespace, sessionId, agentId, deadlineMs, room, noHardLimit } = opts;
@@ -7261,11 +7285,57 @@ export async function rulesForHook(opts) {
             queueGiveBacks(key, [reply.request]);
     };
     let contextEmptied = opts.contextEmptied;
+    /** Every rule in one reply: a pending request holds nothing back, so asking
+     *  again would bring the same rules. Recorded once the reply is written. */
+    const chooseAll = async () => {
+        const reply = await fetchGoldenRules({
+            namespace,
+            sessionId,
+            agentId,
+            mode: 'whole',
+            deadlineMs: deadlineMs === undefined
+                ? undefined
+                : Math.max(0, deadlineMs - (performance.now() - started))
+        });
+        if (reply.status === 'failed')
+            return render(reply, hardRoom) ?? '';
+        if (reply.rules.length === 0) {
+            opts.onNone?.();
+            return '';
+        }
+        const shown = new Set();
+        const show = (max) => {
+            const isShown = (rule) => shown.has(rule);
+            const rest = reply.rules.filter((rule) => !isShown(rule));
+            return render({
+                ...reply,
+                rules: reply.rules.filter(isShown),
+                notShown: rest.map((rule) => rule.id)
+            }, max);
+        };
+        let text = '';
+        // Those that fit, then one longer rule in the room still left.
+        for (const max of [room, Infinity])
+            for (const rule of reply.rules) {
+                if (shown.has(rule) || size(text) >= room)
+                    continue;
+                shown.add(rule);
+                const longer = show(max);
+                if (longer === null)
+                    shown.delete(rule);
+                else
+                    text = longer;
+            }
+        const emptied = contextEmptied;
+        contextEmptied = false;
+        await confirmAfterWrite({}, () => recordShown(namespace, sessionId, agentId, [...shown], emptied));
+        return text;
+    };
     const ask = async (maxBytes) => {
         const left = deadlineMs === undefined
             ? undefined
             : deadlineMs - (performance.now() - started);
-        if (left !== undefined && left <= 0)
+        if ((left !== undefined && left <= 0) || (!opts.start && mcpClient?.hangs))
             return { status: 'failed', reason: 'no_answer' };
         const reply = await fetchGoldenRules({
             namespace,
@@ -7321,49 +7391,54 @@ export async function rulesForHook(opts) {
         if (reply.rules.length + reply.notShown.length === 0)
             opts.onNone?.();
         const requests = reply.request ? [reply.request] : [];
-        while (opts.start &&
-            noHardLimit &&
-            text &&
-            size(text) < room &&
-            reply.status === 'ok' &&
-            reply.notShown.length > 0) {
-            const more = await ask();
-            if (more.status === 'failed' || more.rules.length === 0)
-                break;
-            const both = {
-                ...more,
-                rules: [...reply.rules, ...more.rules]
-            };
-            const longer = render(both, more.rules.length === 1 ? Infinity : room);
-            if (longer === null) {
-                giveBack(more);
-                break;
-            }
-            if (more.request)
-                requests.push(more.request);
-            reply = both;
-            text = longer;
-        }
         if (opts.undelivered)
             queueGiveBacks(key, requests);
         else if (requests.length > 0)
-            await confirmAfterWrite({}, () => settleRequests(namespace, session, requests, HOOK_AFTER_REPLY_WAIT_MS));
+            await confirmAfterWrite({}, () => settleRequests(namespace, session, requests));
         return text ?? '';
     };
     const failed = { status: 'failed', reason: 'malformed' };
+    const all = opts.start && noHardLimit && (contextEmptied || !sessionId);
     const text = !(room >= 1)
         ? ''
-        : await choose().catch(() => render(failed, hardRoom) ?? '');
+        : await (all ? chooseAll() : choose()).catch(() => render(failed, hardRoom) ?? '');
     if (contextEmptied)
         queueGiveBacks(key, [FORGET_ALL_MARKER]);
     await confirmAfterWrite({}, async () => {
         const owed = failedGiveBacks.get(key);
-        if (!owed)
+        if (!owed || mcpClient?.hangs)
             return;
         failedGiveBacks.delete(key);
-        await giveBackRequests(namespace, session, owed, HOOK_AFTER_REPLY_WAIT_MS);
+        await giveBackRequests(namespace, session, owed);
     });
     return text;
+}
+/** Records the rules of a start that showed the whole list. The daemon names
+ *  them again, a part per call; a part with a rule that was not shown is given
+ *  back, and what stays unrecorded only comes twice. */
+async function recordShown(namespace, sessionId, agentId, shown, contextEmptied) {
+    if (!sessionId)
+        return;
+    const session = touchSession(sessionId, agentId);
+    const keyOf = (rule) => JSON.stringify([rule.id, rule.text]);
+    const left = new Set(shown.map(keyOf));
+    while (left.size > 0) {
+        const reply = await fetchGoldenRules({
+            namespace,
+            sessionId,
+            agentId,
+            mode: 'tracked',
+            contextEmptied,
+            deadlineMs: HOOK_AFTER_REPLY_WAIT_MS
+        });
+        contextEmptied = false;
+        if (reply.status === 'failed' || !reply.request)
+            return;
+        const known = reply.rules.map((rule) => left.delete(keyOf(rule)));
+        if (known.includes(false))
+            return giveBackRequests(namespace, session, [reply.request]);
+        await settleRequests(namespace, session, [reply.request]);
+    }
 }
 const HOOK_RULES_LATER_LINE = 'Golden Rules will be sent on the next hook.\n';
 const RULES_FAILED_BLOCK = goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`);
@@ -11150,11 +11225,10 @@ function hasCopilotHook(event, projectRoot) {
     }
 }
 /** Whether Copilot CLI sent this input to Claude Code's hook. Claude Code never
- *  calls a start `new`, sends no timestamp and always names a transcript. */
-function isClaudeHookInCopilot(event) {
-    return (event.sessionId === undefined &&
-        (event.source === 'new' ||
-            (event.timestamp !== undefined && event.transcript_path === undefined)));
+ *  calls a start `new` and sends no timestamp. */
+export function isClaudeHookInCopilot(event) {
+    return (activeHarnessName === 'Claude Code' &&
+        (event.source === 'new' || event.timestamp !== undefined));
 }
 /** Whether this is Claude Code's hook in Copilot CLI, which ran our own hook
  *  for the same event before it. */
@@ -11164,11 +11238,15 @@ function ourCopilotHookRan(name, event) {
 }
 /** Whether a session start begins without the text of earlier hooks. A resumed
  *  session has it back, but not in Copilot CLI (whose own input says
- *  `sessionId`): there the text of a start hook lasts as long as the process. */
+ *  `sessionId`): there the text of a start hook lasts as long as the process.
+ *  Our Copilot hook may have been killed, so on a resume Claude Code's hook
+ *  there resets too: the rules may come twice, but none is missing. */
 function startsEmpty(event) {
-    if (isClaudeHookInCopilot(event))
+    if (isClaudeHookInCopilot(event) && event.source !== 'resume')
         return !ourCopilotHookRan('sessionStart', event);
-    return event.source !== 'resume' || event.sessionId !== undefined;
+    return (event.source !== 'resume' ||
+        event.sessionId !== undefined ||
+        isClaudeHookInCopilot(event));
 }
 /**
  * The first step of a session start hook in Claude Code, Codex and Copilot CLI:

@@ -372,6 +372,9 @@ export declare class NeuroStrataMCPClient {
     private readonly formerBindings;
     private readonly timeoutMs;
     private requestId;
+    /** The last call to end ran into its time limit. In memory only: the next
+     *  hook is a new process and asks again. */
+    hangs: boolean;
     /** Project folder with pending lifecycle reports to flush before next call. */
     private pendingRoot;
     /** Lifecycle reports that empty context, sent but not answered yet. */
@@ -993,12 +996,13 @@ export declare const __giveBackTest: {
 /** This bundle takes its Golden Rules from the daemon. The daemon looks for
  *  this export before it stops writing rules to the session file. */
 export declare const RULES_FROM_DAEMON = true;
+interface GoldenRule {
+    id: string;
+    text: string;
+}
 export type GoldenRulesReply = {
     status: 'ok';
-    rules: {
-        id: string;
-        text: string;
-    }[];
+    rules: GoldenRule[];
     /** Ids of owed rules that did not fit. */
     notShown: string[];
     /** Settles or gives back every rule of this reply; absent when the
@@ -1046,14 +1050,16 @@ export declare function hookRoom(harness: string, event: string): number;
  * last two may take `hardRoom`, for which the caller drops other text. A rule
  * over that goes whole with `noHardLimit`; otherwise it stays owed, and every
  * hook with room for one id names it and counts the rules it keeps from being
- * sent. A `start` with `noHardLimit` goes on asking while rules are left and it
- * has room: the hooks after it may have a limit that a long rule never fits.
+ * sent. A `start` with `noHardLimit` that owes every rule takes the whole list
+ * at once: the hooks after it may have a limit that a long rule never fits.
  * `size` measures text in the unit of the rooms.
  * Without that room a session `start` says they come later, and any other hook
  * says nothing. What is shown is settled
  * once the reply is written; everything else, and all of it with
  * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
- * when no ask took it: no room, no time left or an exception.
+ * when no ask took it: no room, no time left or an exception. Once a call of
+ * this hook has run into its time limit, nothing here is asked or given back,
+ * except at a `start`, the only hook some rules fit.
  */
 export declare function rulesForHook(opts: {
     namespace: string;
@@ -1420,6 +1426,9 @@ export declare function openCodeSessionReport(event: unknown, folder: string, no
  * stream that ends or fails stops the reports, never the plugin.
  */
 export declare function watchOpenCodeSessions(stream: unknown, folder: string, sessionDir?: string): Promise<void>;
+/** Whether Copilot CLI sent this input to Claude Code's hook. Claude Code never
+ *  calls a start `new` and sends no timestamp. */
+export declare function isClaudeHookInCopilot(event: Record<string, unknown>): boolean;
 /**
  * The first step of a session start hook in Claude Code, Codex and Copilot CLI:
  * they start their MCP server, and with it the daemon, beside this hook and

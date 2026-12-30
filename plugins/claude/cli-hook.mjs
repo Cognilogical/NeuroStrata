@@ -50,12 +50,26 @@ function isSubagent(event) {
   return mod.isSubagentEvent(event)
 }
 
-function eventName(event) {
-  return (
-    asString(event?.hook_event_name) ??
-    asString(event?.eventName) ??
-    'PreToolUse'
+// Copilot CLI runs these hooks too and does not name its subagent events
+// (captured from 1.0.129).
+function nameCopilotSubagentEvent(event) {
+  if (
+    eventNameGiven(event) ||
+    !asString(event?.agent_type) ||
+    event.tool_name ||
+    !mod.isClaudeHookInCopilot?.(event)
   )
+    return
+  event.hook_event_name =
+    event.stop_reason || event.stopReason ? 'SubagentStop' : 'SubagentStart'
+}
+
+function eventNameGiven(event) {
+  return asString(event?.hook_event_name) ?? asString(event?.eventName)
+}
+
+function eventName(event) {
+  return eventNameGiven(event) ?? 'PreToolUse'
 }
 
 function workingSetScope(projectDir, event) {
@@ -310,6 +324,7 @@ async function main() {
     await writeStdout('{}')
     return
   }
+  nameCopilotSubagentEvent(event)
   currentEvent = event
   // The namespace comes from the harness config the installer wrote; the
   // plugin reads NEUROSTRATA_NAMESPACE itself, after the project marker and
@@ -413,6 +428,9 @@ ${lifecycleText}`
       : lifecycleText
   }
   await mod.addHookRules?.(HARNESS, name, event, out, startedAt)
+  // Copilot CLI reads this event's text only from the top level.
+  if (name === 'SubagentStart' && mod.isClaudeHookInCopilot?.(event))
+    out = { additionalContext: out.hookSpecificOutput?.additionalContext }
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }
