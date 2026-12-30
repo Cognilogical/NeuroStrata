@@ -7479,16 +7479,36 @@ mod tests {
         cmd.output().expect("git push runs")
     }
 
-    /// The CLI binary `cargo test` builds beside the test profile dir:
-    /// unit tests run from `<profile>/deps/<test-binary>`, the CLI itself
-    /// is at `<profile>/neurostrata-mcp`.
+    /// The CLI binary beside the test profile dir: check nextest/cargo binary
+    /// env vars first, then resolve `<profile>/neurostrata-mcp` from either
+    /// `<profile>/deps/<bin>` or Cargo's `<profile>/build/<pkg>/<hash>/out/<bin>`
+    /// layout (including extracted nextest archives).
     #[cfg(unix)]
     fn t4_cli_binary() -> std::path::PathBuf {
+        for key in [
+            "NEXTEST_BIN_EXE_neurostrata-mcp",
+            "CARGO_BIN_EXE_neurostrata-mcp",
+        ] {
+            if let Some(path) = std::env::var_os(key).map(std::path::PathBuf::from) {
+                if path.is_file() {
+                    return path;
+                }
+            }
+        }
         let exe = std::env::current_exe().expect("the test binary has a path");
-        exe.parent()
-            .and_then(|deps| deps.parent())
-            .map(|profile| profile.join("neurostrata-mcp"))
-            .expect("the CLI binary path derives from the test binary path")
+        let profile = exe
+            .ancestors()
+            .skip(1)
+            .find(|p| {
+                matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("deps" | "build")
+                )
+            })
+            .and_then(|p| p.parent())
+            .or_else(|| exe.parent().and_then(|deps| deps.parent()))
+            .expect("the CLI binary path derives from the test binary path");
+        profile.join("neurostrata-mcp")
     }
 
     /// A plain `cargo test` builds the test harness, not the CLI bin; CI builds
