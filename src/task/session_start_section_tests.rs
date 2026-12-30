@@ -804,3 +804,27 @@ fn latest_session_handoff_note_picks_handoff_but_skips_replacement() {
         Some("Next: run the parser tests")
     );
 }
+
+/// A room the count-only notice fills exactly keeps the notice, so no rule
+/// is left out unnamed; one byte less holds no notice, and the rules that
+/// fit stay.
+#[test]
+fn session_start_keeps_a_notice_that_fills_the_room_exactly() {
+    let rules = [rule("a", "small one"), rule("b", &"y".repeat(40))];
+    let exact = golden_rules_short_notice(1).len() + 1;
+    let lines = session_start_rules_within(&rules, exact);
+    let used: usize = lines.iter().map(|l| l.len() + 1).sum();
+    assert!(used <= exact, "{used} > {exact}: {lines:?}");
+    assert_eq!(
+        lines,
+        vec![golden_rules_short_notice(2)],
+        "every rule left out is named: {lines:?}"
+    );
+    let short = session_start_rules_within(&rules, exact - 1);
+    let used: usize = short.iter().map(|l| l.len() + 1).sum();
+    assert!(used < exact, "{used} >= {exact}: {short:?}");
+    assert!(
+        short.iter().all(|l| !l.starts_with("(+")),
+        "no notice fits one byte short: {short:?}"
+    );
+}

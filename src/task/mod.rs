@@ -976,7 +976,8 @@ fn session_start_rules_within(golden_rules: &[SearchResult], budget: usize) -> V
             // leaves more rules out, so the count only grows; widen the room
             // until the count's own notice fits it.
             let mut short = golden_rules_short_notice(1).len() + 1;
-            while short < budget {
+            // `<=`: a room the notice fills exactly still holds it.
+            while short <= budget {
                 let (kept, left_out) =
                     pack_golden_rules_within(golden_rules, budget - short, budget, render);
                 let fits = golden_rules_short_notice(left_out.len()).len() + 1;
