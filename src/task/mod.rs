@@ -11916,7 +11916,10 @@ pub async fn handle_task_update(
         if let Some(a) = &assignee {
             claim::set_assignee(obj, a);
         }
-        if !add_labels.is_empty() || !remove_labels.is_empty() {
+        // A remove alone leaves a stored labels value that is not a list as
+        // it was; an add replaces it, as before.
+        let labels_readable = obj.get("labels").is_none_or(Value::is_array);
+        if !add_labels.is_empty() || (!remove_labels.is_empty() && labels_readable) {
             let mut labels: Vec<Value> = obj
                 .get("labels")
                 .and_then(|l| l.as_array())
@@ -12588,9 +12591,12 @@ async fn task_list_with_warnings(
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return "ERROR: 'assignee' must be a string.".to_string(),
     };
-    let label_filter = match string_list(&args, "labels") {
-        Ok(v) => v,
-        Err(e) => return e,
+    let label_filter = match args.get("labels") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => match string_list(&args, "labels") {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
     };
     // A blank query is no filter, as in neurostrata_context_plan.
     // Another type is refused: ignoring it would return the whole listing.
