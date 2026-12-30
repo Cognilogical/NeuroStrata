@@ -2773,7 +2773,7 @@ pub fn mcp_tools_list_result() -> Value {
         "tools": [
             {
                 "name": "neurostrata_add_memory",
-                "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Before saving a rule or fact, search with its key words (neurostrata_search_memory). If a stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving a new one. Save yours and follow the reply instead when the stored row records a failed attempt or is the domain registry, or, in a project joined to a SynapticMesh, when the row may have come from another instance (search does not mark those). If the supersede is refused, save yours and keep it. For a ruling recorded in a task note, follow task_update's ruling_nudge instead, and keep the saved ruling even when a reply suggests archiving it. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
+                "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Before saving a rule or fact, search with its key words (neurostrata_search_memory). If a stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving a new one. Save yours and follow the reply instead when the stored row records a failed attempt or is the domain registry, or, in a project joined to a SynapticMesh, when the row may have come from another instance (search does not mark those). For a ruling recorded in a task note, follow task_update's ruling_nudge instead, and keep the saved ruling even when a reply suggests archiving it. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -30428,9 +30428,9 @@ mod tests {
                  stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving \
                  a new one. Save yours and follow the reply instead when the stored row records a failed attempt \
                  or is the domain registry, or, in a project joined to a SynapticMesh, when the row may have come \
-                 from another instance (search does not mark those). If the supersede is refused, save yours and \
-                 keep it. For a ruling recorded in a task note, follow task_update's ruling_nudge instead, and \
-                 keep the saved ruling even when a reply suggests archiving it."
+                 from another instance (search does not mark those). For a ruling recorded in a task note, \
+                 follow task_update's ruling_nudge instead, and keep the saved ruling even when a reply suggests \
+                 archiving it."
             ),
             "search first: {add}"
         );
