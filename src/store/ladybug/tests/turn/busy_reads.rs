@@ -98,8 +98,8 @@ async fn shape_warnings_behind_a_held_turn_report_busy() {
     drop(held);
 }
 
-/// Rows that declare no links, or link only into quarantine, need no store turn:
-/// their own warnings come back while another caller holds it.
+/// A list whose rows declare no links, or link only into quarantine, needs no
+/// store turn: its warnings come back while another caller holds it.
 #[tokio::test]
 async fn shape_warnings_without_links_need_no_turn() {
     let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
@@ -169,7 +169,12 @@ async fn shape_warnings_yield_during_a_long_list() {
     store.shape_warnings_for("probe", &rows).await.unwrap();
     let seen = ticks.load(Ordering::Relaxed);
     ticker.abort();
-    assert!(seen > 0, "the ticker never ran during the shape check");
+    // On this single-threaded runtime each yield lets the ticker run once.
+    assert!(
+        seen >= rows.len() / 2,
+        "the ticker ran {seen} times for {} rows",
+        rows.len()
+    );
 }
 
 /// The typed classification must not mistake an ordinary failure for a

@@ -1292,7 +1292,9 @@ impl LadybugStore {
         wanted: HashSet<(String, String)>,
     ) -> Result<HashMap<(String, String), String>> {
         // Quarantine rows are never found, as in `get`. Nothing to read takes
-        // no turn, so a busy store cannot hold up warnings that need no target.
+        // no turn, so when no row of the list links outside quarantine, a
+        // busy store cannot hold up the warnings. One row that does link
+        // makes the whole read wait for the turn.
         let wanted: HashSet<(String, String)> = wanted
             .into_iter()
             .filter(|(namespace, _)| namespace != QUARANTINE_NAMESPACE)
