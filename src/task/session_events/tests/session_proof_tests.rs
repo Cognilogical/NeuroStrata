@@ -1400,6 +1400,7 @@ async fn an_admin_repeat_claim_signs_the_worktree_it_names() {
 /// worktree B, on a store whose `global` listing (the Golden Rules read)
 /// fails or not. Returns the file's task fields with the task id masked, and
 /// whether B proves `ses-a`.
+#[cfg(test)]
 async fn mallory_repeat_into_other_worktree(fail_rules: bool) -> (Value, bool) {
     let f = fixture().await;
     let wt = side_worktree(&f);
@@ -1452,6 +1453,7 @@ async fn mallory_repeat_into_other_worktree(fail_rules: bool) -> (Value, bool) {
 /// neurostrata-ehnw: a failed Golden Rules read does not let another
 /// principal's repeat claim sign the folder it names. The task fields match
 /// the healthy-store outcome and an anonymous End from there is refused.
+#[cfg(test)]
 #[tokio::test]
 async fn a_repeat_claim_by_another_principal_signs_nothing_when_the_rules_read_fails() {
     let (healthy, healthy_proved) = mallory_repeat_into_other_worktree(false).await;
@@ -1667,6 +1669,7 @@ async fn a_refresh_never_signs_a_planted_top_level_task() {
 
 /// Plants an unsigned top level in `folder` naming alice's held `task` under
 /// `ses-a`, stamped far ahead of any real claim.
+#[cfg(test)]
 fn plant_stamped_top_level(folder: &Path, task: &str) {
     edit_session_file(folder, |file| {
         let top = file.as_object_mut().unwrap();
@@ -1679,6 +1682,7 @@ fn plant_stamped_top_level(folder: &Path, task: &str) {
 
 /// A planted top level the refresh rejects carries no rank: the folder's
 /// own claim, older than the planted stamp, takes the top level.
+#[cfg(test)]
 #[tokio::test]
 async fn a_rejected_top_level_stamp_does_not_keep_an_older_claim_off_the_top_level() {
     let f = fixture().await;
