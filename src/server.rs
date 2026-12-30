@@ -18187,11 +18187,11 @@ mod tests {
             );
         }
 
-        let mut rule = payload("never write scratch files");
+        let mut rule = payload("never write");
         rule.memory_type = "guard_rule".to_string();
         rule.metadata = serde_json::json!({
             "id": "global-rule", "version": 1, "rule_class": "blocking",
-            "trigger_pattern": "scratch", "hit_count": 0, "status": "active"
+            "trigger_pattern": "write", "hit_count": 0, "status": "active"
         });
         store
             .upsert("global", "global-rule", vec![0.0; 4], rule)
