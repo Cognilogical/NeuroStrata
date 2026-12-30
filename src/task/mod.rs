@@ -8138,6 +8138,7 @@ fn leave_out_delivered(
     full_rows: bool,
     ledger: &crate::context::delivered::DeliveredLedger,
     scope: &crate::context::delivered::SessionScope,
+    epoch: u64,
 ) -> Vec<String> {
     use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
     let field = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
@@ -8174,7 +8175,7 @@ fn leave_out_delivered(
                 // Sent whole here, so an older version no longer counts, also
                 // when the rule changes back before the next hook asks.
                 let current = rows.iter().map(|r| (field(r, "id"), golden_rule_keys(r)));
-                ledger.drop_older_versions(scope, ledger.epoch(scope), &current.collect());
+                ledger.drop_older_versions(scope, epoch, &current.collect());
             }
             for row in rows.iter() {
                 let id = field(row, "id");
@@ -9345,9 +9346,9 @@ pub async fn task_create_with_delivery(
             // No await from planning through record: hold turn so overlapping replies
             // cannot plan against the same undelivered keys.
             let _turn = delivered.reply_turn();
-            let mut keys = reply_scope
-                .as_ref()
-                .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
+            let mut keys = reply_scope.as_ref().map(|rc| {
+                leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope, rc.epoch)
+            });
             #[cfg(test)]
             if let Some(hook) = take_task_delivery_after_plan_hook() {
                 hook();
@@ -10953,7 +10954,7 @@ pub async fn task_claim_with_delivery(
     let _turn = delivered.reply_turn();
     let mut keys = reply_scope
         .as_ref()
-        .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
+        .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope, rc.epoch));
     #[cfg(test)]
     if let Some(hook) = take_task_delivery_after_plan_hook() {
         hook();
@@ -45412,7 +45413,7 @@ mod tests {
         let ledger = DeliveredLedger::default();
         let scope = SessionScope::new("probe", "s1", None);
         ledger.begin_session_epoch(&scope, EpochStart::Startup);
-        let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
+        let keys = leave_out_delivered(&mut first, false, &ledger, &scope, ledger.epoch(&scope));
         let _ = ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
 
         // The decorated shown rules must be recognized as held (key matches).
@@ -45509,7 +45510,7 @@ mod tests {
                 let whole = format!("`gr-{n:02}`: R{n:02}-{}", "x".repeat(320));
                 assert!(prompt.contains(&whole), "call {call}: no {whole}");
             }
-            let keys = leave_out_delivered(&mut ctx, false, &ledger, &scope);
+            let keys = leave_out_delivered(&mut ctx, false, &ledger, &scope, ledger.epoch(&scope));
             let _ = ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
         }
         assert_eq!(sent, 22, "the second call sends the deferred rules");
@@ -45836,7 +45837,7 @@ mod tests {
                 "metadata": {},
             }],
         });
-        let keys = leave_out_delivered(&mut ctx, false, &ledger, &scope);
+        let keys = leave_out_delivered(&mut ctx, false, &ledger, &scope, ledger.epoch(&scope));
         assert!(
             !keys.contains(&delivery_key("empty-1", "")),
             "an empty snippet must not record the constant key: {keys:?}"
@@ -46044,7 +46045,7 @@ mod tests {
         let ledger = DeliveredLedger::default();
         let scope = SessionScope::new("probe", "s1", None);
         ledger.begin_session_epoch(&scope, EpochStart::Startup);
-        let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
+        let keys = leave_out_delivered(&mut first, false, &ledger, &scope, ledger.epoch(&scope));
         let _ = ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
 
         // Full-mode second call: builder must not re-emit held rules, and
@@ -46058,7 +46059,7 @@ mod tests {
             Some((&ledger, &scope)),
         )
         .await;
-        let keys2 = leave_out_delivered(&mut second, true, &ledger, &scope);
+        let keys2 = leave_out_delivered(&mut second, true, &ledger, &scope, ledger.epoch(&scope));
         let second_ids = shown_ids(&second);
         assert!(
             !second_ids.contains(&"gr-a".to_string()) && !second_ids.contains(&"gr-b".to_string()),

@@ -181,7 +181,7 @@ async fn changed_back_before_the_next_call(shown_by: &str) {
     let held = call(&store, &ledger, reporting("r2", &["r1"])).await;
     assert!(shown(&held).is_empty(), "{held}");
     write("text B").await;
-    let got_b = show(&store, &ledger, &task, shown_by).await;
+    let got_b = show(&store, &ledger, &task, shown_by, json!({})).await;
     assert!(got_b.contains("text B"), "{got_b}");
     write("text A").await;
     let back = call(&store, &ledger, reporting("r3", &[])).await;
@@ -196,10 +196,11 @@ async fn show(
     ledger: &DeliveredLedger,
     task: &str,
     by: &str,
+    extra: Value,
 ) -> String {
-    let session = json!({"session_id": "s1"});
+    let session = merged(json!({"session_id": "s1"}), extra.clone());
     match by {
-        "claim" => claim_task(store, ledger, task, json!({})).await.to_string(),
+        "claim" => claim_task(store, ledger, task, extra).await.to_string(),
         "create" => create_task(store, ledger, session).await.to_string(),
         "snapshot" => super::delivery::snapshot(store, ledger).await,
         _ => touch(store, ledger, session).await.to_string(),
@@ -227,11 +228,15 @@ async fn a_rule_changed_back_right_after_a_file_touch_is_sent_again() {
 }
 
 /// Dropping older versions costs no second copy of an unchanged rule, banner
-/// and all: what a claim or this trigger sent stays held, whatever follows.
+/// and all: what a claim or this trigger sent stays held, whatever follows,
+/// also when no call is settled before the last one.
 #[cfg(test)]
 #[tokio::test]
 async fn an_unchanged_rule_stays_held_whatever_shows_it_next() {
-    for first in ["claim", "create", "trigger"] {
+    for (first, pending) in ["claim", "create", "trigger"]
+        .into_iter()
+        .flat_map(|first| [(first, false), (first, true)])
+    {
         for next in [
             &["touch"][..],
             &["snapshot", "touch"],
@@ -241,23 +246,70 @@ async fn an_unchanged_rule_stays_held_whatever_shows_it_next() {
             let (_tmp, store, task) = store_with_task().await;
             let ledger = started();
             put(&store, NS, "gr-1", "rule", "text A", governed_meta()).await;
-            for step in [&[first][..], next].concat() {
+            let mut settles = Vec::new();
+            for (n, step) in [&[first][..], next].concat().into_iter().enumerate() {
+                let request = format!("p{n}");
+                let control = json!({"request_id": request, "pending": pending});
                 if step == "trigger" {
-                    call(
-                        &store,
-                        &ledger,
-                        merged(reporting("t", &[]), json!({"pending": false})),
-                    )
-                    .await;
+                    let args = merged(reporting(&request, &[]), control);
+                    call(&store, &ledger, args).await;
                 } else {
-                    show(&store, &ledger, &task, step).await;
+                    show(&store, &ledger, &task, step, control).await;
                 }
+                settles.push(request);
             }
-            let last = call(&store, &ledger, reporting("r9", &[])).await;
-            assert!(shown(&last).is_empty(), "{first}, {next:?}: {last}");
-            let touched = show(&store, &ledger, &task, "touch").await;
-            assert!(!touched.contains("text A"), "{first}, {next:?}: {touched}");
+            let case = format!("{first}, {next:?}, pending {pending}");
+            let settles: Vec<&str> = settles.iter().map(String::as_str).collect();
+            let last = call(&store, &ledger, reporting("r9", &settles)).await;
+            assert!(shown(&last).is_empty(), "{case}: {last}");
+            let touched = show(&store, &ledger, &task, "touch", json!({})).await;
+            assert!(!touched.contains("text A"), "{case}: {touched}");
         }
+    }
+}
+
+/// Two tool hooks at once after a rule changed: one's rules call and the
+/// other's file touch both send it before either is settled. It is held then.
+#[cfg(test)]
+#[tokio::test]
+async fn a_changed_rule_two_unsettled_hooks_sent_is_not_sent_a_third_time() {
+    let (_tmp, store) = temp_store().await;
+    let ledger = started();
+    let write = |text: &'static str| put(&store, NS, "gr-1", "rule", text, governed_meta());
+    write("text A").await;
+    call(&store, &ledger, reporting("r1", &[])).await;
+    call(&store, &ledger, reporting("r2", &["r1"])).await;
+    write("text B").await;
+    let first = call(&store, &ledger, reporting("h1", &[])).await;
+    assert!(first.to_string().contains("text B"), "{first}");
+    let control = json!({"session_id": "s1", "request_id": "h2", "pending": true});
+    let second = touch(&store, &ledger, control).await;
+    assert!(second.to_string().contains("text B"), "{second}");
+    let next = call(&store, &ledger, reporting("r3", &["h1", "h2"])).await;
+    assert!(shown(&next).is_empty(), "{next}");
+}
+
+/// The context is compacted while a claim or creation reads the rules, and the
+/// new one gets a newer text: the late reply leaves that record alone.
+#[cfg(test)]
+#[tokio::test]
+async fn a_reply_from_before_a_compaction_drops_nothing_after_it() {
+    for by in ["claim", "create"] {
+        let (_tmp, inner, task) = store_with_task().await;
+        let ledger = started();
+        put(&inner, NS, "gr-1", "rule", "text B", governed_meta()).await;
+        let scope = SessionScope::new(NS, "s1", None);
+        let newer = [crate::context::delivered::delivery_key("gr-1", "text C")];
+        let store = Arc::new(FailStore::wrap(inner));
+        let (late, at, key) = (ledger.clone(), scope.clone(), newer.clone());
+        *store.after_pinned.lock().unwrap() = Some(Box::new(move || {
+            late.begin_epoch(&at, crate::context::delivered::EpochStart::Compact);
+            late.mark_delivered(&at, &key);
+        }));
+        let store: Arc<dyn VectorStore> = store;
+        let reply = show(&store, &ledger, &task, by, json!({})).await;
+        assert!(reply.contains("text B"), "{by}: {reply}");
+        assert!(ledger.is_delivered(&scope, &newer[0]), "{by}: {reply}");
     }
 }
 

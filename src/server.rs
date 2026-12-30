@@ -2215,7 +2215,7 @@ pub(crate) async fn file_touch_plan(
     // Keys the decision above suppressed: kept out of the reply only while the
     // ledger still holds them (see the render/record step below).
     let mut suppressed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // The keys of each Golden Rule among them that no claim has sent as it is now.
+    // The keys of each Golden Rule among them, by id.
     let mut rule_keys = std::collections::HashMap::new();
     for path in paths {
         let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
@@ -2286,10 +2286,7 @@ pub(crate) async fn file_touch_plan(
                         let keys = crate::task::golden_rule_keys(&serde_json::json!({
                             "id": hit.id, "metadata": hit.metadata, "snippet": row["content"],
                         }));
-                        let claimed = |s| delivered.is_delivered(s, &keys[2]);
-                        if !scope.as_ref().is_some_and(claimed) {
-                            rule_keys.insert(hit.id.clone(), keys);
-                        }
+                        rule_keys.insert(hit.id.clone(), keys);
                     }
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
@@ -2326,6 +2323,14 @@ pub(crate) async fn file_touch_plan(
         if let Some(hook) = crate::task::take_task_delivery_before_record_hook() {
             hook();
         }
+        // An older version of a rule sent whole here no longer counts. With a
+        // current text on record, pending or not, its sender dropped them, and
+        // its metadata key, which a touch cannot build, must stay.
+        let _turn = delivered.reply_turn();
+        rule_keys.retain(|_, [_, texts @ ..]| {
+            sent.contains(&texts[0]) && !texts.iter().any(|k| delivered.is_recorded(scope, k))
+        });
+        delivered.drop_older_versions(scope, epoch, &rule_keys);
         if delivered
             .record_with_generation(
                 scope,
@@ -2338,9 +2343,6 @@ pub(crate) async fn file_touch_plan(
             .is_recorded()
         {
             reply["already_delivered"] = serde_json::json!(already_delivered);
-            // An older version of a rule sent whole here no longer counts.
-            rule_keys.retain(|_, keys| sent.contains(&keys[1]));
-            delivered.drop_older_versions(scope, epoch, &rule_keys);
         } else {
             // The context was cleared or compacted after the lookup, or a
             // wildcard recovery landed while it was in flight: nothing in it

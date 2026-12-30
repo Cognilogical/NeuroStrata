@@ -987,6 +987,13 @@ impl DeliveredLedger {
             .is_some_and(|s| s.is_delivered(key))
     }
 
+    /// Whether `key` is on record in any state, a pending request included.
+    pub fn is_recorded(&self, scope: &SessionScope, key: &str) -> bool {
+        let inner = self.lock();
+        let state = inner.scopes.get(scope);
+        state.is_some_and(|s| s.delivered.contains_key(key))
+    }
+
     /// Whether an active session already holds `key`, so a file touch should
     /// leave it out. An ended session keeps its set for a resume but
     /// suppresses nothing until a lifecycle report revives it.
