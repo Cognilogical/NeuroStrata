@@ -133,28 +133,28 @@ pub(super) fn parse_edge_specs(
     //
     // The check is soft. A malformed claim warns and is still written, because
     // a rejected write would lose the claim entirely.
-    if payload.memory_type.trim() == "fact" {
-        if let Some(topology) = payload.metadata.get("topology") {
-            let mut defects: Vec<String> = Vec::new();
-            match topology {
-                Value::Object(fields) => {
-                    for key in TOPOLOGY_KEYS {
-                        match fields.get(key) {
-                            None => defects.push(format!("is missing the required key {:?}", key)),
-                            Some(Value::String(_)) => { /* a string: as declared */ }
-                            Some(_) => defects.push(format!("key {:?} must be a string", key)),
-                        }
+    if payload.memory_type.trim() == "fact"
+        && let Some(topology) = payload.metadata.get("topology")
+    {
+        let mut defects: Vec<String> = Vec::new();
+        match topology {
+            Value::Object(fields) => {
+                for key in TOPOLOGY_KEYS {
+                    match fields.get(key) {
+                        None => defects.push(format!("is missing the required key {:?}", key)),
+                        Some(Value::String(_)) => { /* a string: as declared */ }
+                        Some(_) => defects.push(format!("key {:?} must be a string", key)),
                     }
                 }
-                _ => defects.push("must be an object".to_string()),
             }
-            if !defects.is_empty() {
-                warnings.push(WriteShapeWarning {
-                    field: "metadata.topology".to_string(),
-                    why: format!("metadata.topology {}", defects.join("; ")),
-                    skipped: "the topology shape check; the fact is still written".to_string(),
-                });
-            }
+            _ => defects.push("must be an object".to_string()),
+        }
+        if !defects.is_empty() {
+            warnings.push(WriteShapeWarning {
+                field: "metadata.topology".to_string(),
+                why: format!("metadata.topology {}", defects.join("; ")),
+                skipped: "the topology shape check; the fact is still written".to_string(),
+            });
         }
     }
 
@@ -216,10 +216,11 @@ pub(super) fn bind_unpinned_own_target(
         crate::parser::ingest::unpinned_target(candidate).as_deref() == Some(declared)
     };
     let path = crate::parser::ingest::own_namespace_path(namespace, declared)?;
-    if let Some(resolved) = rewritten.get(declared) {
-        if same_path(resolved) && matches!(exact_target_exists(conn, resolved), Ok(true)) {
-            return Some(resolved.clone());
-        }
+    if let Some(resolved) = rewritten.get(declared)
+        && same_path(resolved)
+        && matches!(exact_target_exists(conn, resolved), Ok(true))
+    {
+        return Some(resolved.clone());
     }
     match resolve_target_on_write(conn, namespace, path) {
         crate::traits::TargetResolution::Resolved(found) if same_path(&found) => Some(found),
@@ -620,14 +621,14 @@ pub(super) fn create_missing_edges(
                     sources.push(entry);
                 }
             }
-            if sources.len() != before {
-                if let Ok(new_meta) = serde_json::to_string(&meta) {
-                    let update = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' SET m.metadata = '{}'",
-                        escape_ladybug_string(&new_meta)
-                    );
-                    conn.query(&update)?;
-                }
+            if sources.len() != before
+                && let Ok(new_meta) = serde_json::to_string(&meta)
+            {
+                let update = format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' SET m.metadata = '{}'",
+                    escape_ladybug_string(&new_meta)
+                );
+                conn.query(&update)?;
             }
         }
     }
@@ -719,15 +720,13 @@ pub(super) fn reconcile_declared_edges_on(
                     });
                     changed = sources.len() != before;
                 }
-                if changed {
-                    if let Ok(new_meta) = serde_json::to_string(&meta) {
-                        let update_query = format!(
-                            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' \
+                if changed && let Ok(new_meta) = serde_json::to_string(&meta) {
+                    let update_query = format!(
+                        "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' \
                              SET m.metadata = '{}'",
-                            escape_ladybug_string(&new_meta)
-                        );
-                        conn.query(&update_query)?;
-                    }
+                        escape_ladybug_string(&new_meta)
+                    );
+                    conn.query(&update_query)?;
                 }
             }
         }
@@ -829,14 +828,12 @@ pub(super) fn reconcile_contains_parents_on(
                     });
                     changed = sources.len() != before;
                 }
-                if changed {
-                    if let Ok(new_meta) = serde_json::to_string(&meta) {
-                        let update_query = format!(
-                            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' SET m.metadata = '{}'",
-                            escape_ladybug_string(&new_meta)
-                        );
-                        conn.query(&update_query)?;
-                    }
+                if changed && let Ok(new_meta) = serde_json::to_string(&meta) {
+                    let update_query = format!(
+                        "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' SET m.metadata = '{}'",
+                        escape_ladybug_string(&new_meta)
+                    );
+                    conn.query(&update_query)?;
                 }
             }
         }

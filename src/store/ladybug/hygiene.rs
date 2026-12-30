@@ -467,27 +467,24 @@ pub(super) fn plan_hygiene_row(
                 || trigger == "after-mutation"
                 || trigger.starts_with("every-n-sessions:")
                 || trigger.starts_with("every-n-days:"));
-        if !is_valid {
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert(
-                    "trigger".to_string(),
-                    Value::String("session-start".to_string()),
-                );
-                shape_changed = true;
-            }
+        if !is_valid && let Some(obj) = meta.as_object_mut() {
+            obj.insert(
+                "trigger".to_string(),
+                Value::String("session-start".to_string()),
+            );
+            shape_changed = true;
         }
         if meta
             .get("remaining_fires")
             .and_then(|v| v.as_u64())
             .is_none()
+            && let Some(obj) = meta.as_object_mut()
         {
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert(
-                    "remaining_fires".to_string(),
-                    Value::Number(serde_json::Number::from(5)),
-                );
-                shape_changed = true;
-            }
+            obj.insert(
+                "remaining_fires".to_string(),
+                Value::Number(serde_json::Number::from(5)),
+            );
+            shape_changed = true;
         }
     }
     // (a3) task memory repair: backfill metadata.task defaults
@@ -636,11 +633,11 @@ pub(super) fn plan_hygiene_row(
                 }
             }
         }
-        if kept.len() != arr.len() {
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert(k.to_string(), Value::Array(kept));
-                dangling_changed = true;
-            }
+        if kept.len() != arr.len()
+            && let Some(obj) = meta.as_object_mut()
+        {
+            obj.insert(k.to_string(), Value::Array(kept));
+            dangling_changed = true;
         }
     }
     if !unresolvable.is_empty() {

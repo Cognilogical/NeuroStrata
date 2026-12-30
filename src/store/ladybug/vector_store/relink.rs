@@ -696,8 +696,9 @@ impl LadybugStore {
                         let mut rows = conn.query(&read_q)?;
                         if let Some(row) = rows.next().map(|r| r.row_result()).transpose()? {
                             if let lbug::Value::String(meta_str) = &row[0] {
-                                if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
-                                    if let Some(obj) = meta.as_object_mut() {
+                                if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str)
+    && let Some(obj) = meta.as_object_mut() {
+
                                         let sources = obj
                                             .entry("edge_sources".to_string())
                                             .or_insert_with(|| serde_json::json!([]));
@@ -728,7 +729,6 @@ impl LadybugStore {
                                             conn.query(&update_q)?;
                                         }
                                     }
-                                }
                             }
                         }
                     }

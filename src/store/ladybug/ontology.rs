@@ -1348,10 +1348,9 @@ pub(super) fn ensure_no_dependent_managed_imports_on_conn(
     if let Some(entry) = entries
         .iter()
         .find(|entry| entry.graph.to_string() == target_token)
+        && let Some(iri) = &entry.iri
     {
-        if let Some(iri) = &entry.iri {
-            identities.insert(iri.as_str().to_string());
-        }
+        identities.insert(iri.as_str().to_string());
     }
     let rdf_type = format!("<{}>", ontobug::registry::RDF_TYPE);
     let owl_ontology = format!("<{}>", ontobug::registry::owl::ONTOLOGY);

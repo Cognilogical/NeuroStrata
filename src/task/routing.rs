@@ -372,10 +372,8 @@ pub fn next_action(trigger: &RouteTrigger, ids: &[String]) -> Value {
             .get("id")
             .and_then(Value::as_str)
             .map_or(true, str::is_empty);
-        if missing_id {
-            if let Some(seed) = ids.iter().find(|id| !id.is_empty()) {
-                args["id"] = Value::String(seed.clone());
-            }
+        if missing_id && let Some(seed) = ids.iter().find(|id| !id.is_empty()) {
+            args["id"] = Value::String(seed.clone());
         }
     }
     let action_id = action_id(trigger.id, &args, ids);

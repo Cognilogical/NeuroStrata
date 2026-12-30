@@ -563,15 +563,15 @@ fn lex_rust(src: &str) -> Result<Vec<Tok>, String> {
         } else {
             None
         };
-        if let Some(quote) = char_prefix {
-            if let Some(end) = char_literal_end(bytes, quote)? {
-                out.push(Tok {
-                    kind: TokKind::Literal,
-                    text: src[i..end].to_string(),
-                });
-                i = end;
-                continue;
-            }
+        if let Some(quote) = char_prefix
+            && let Some(end) = char_literal_end(bytes, quote)?
+        {
+            out.push(Tok {
+                kind: TokKind::Literal,
+                text: src[i..end].to_string(),
+            });
+            i = end;
+            continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;

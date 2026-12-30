@@ -652,10 +652,10 @@ fn collect_yaml_uses(value: &YamlValue, out: &mut Vec<String>) {
             collect_job_uses(job, out);
         }
     }
-    if let Some(runs) = root.get("runs").and_then(|value| value.as_mapping()) {
-        if let Some(steps) = runs.get("steps") {
-            collect_step_uses(steps, out);
-        }
+    if let Some(runs) = root.get("runs").and_then(|value| value.as_mapping())
+        && let Some(steps) = runs.get("steps")
+    {
+        collect_step_uses(steps, out);
     }
 }
 

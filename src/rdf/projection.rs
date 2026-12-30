@@ -189,15 +189,15 @@ pub fn memory_to_quads(
             xsd_string.clone()
         );
     }
-    if let Some(topology) = payload.metadata.get("topology") {
-        if let Some(obj) = topology.as_object() {
-            for (k, v) in obj {
-                json_quad!(
-                    ns_predicate(&format!("topology_{}", sanitize_iri_suffix(k))),
-                    v.to_string(),
-                    ldp_json.clone()
-                );
-            }
+    if let Some(topology) = payload.metadata.get("topology")
+        && let Some(obj) = topology.as_object()
+    {
+        for (k, v) in obj {
+            json_quad!(
+                ns_predicate(&format!("topology_{}", sanitize_iri_suffix(k))),
+                v.to_string(),
+                ldp_json.clone()
+            );
         }
     }
 
@@ -224,134 +224,130 @@ pub fn memory_to_quads(
     // Digital twin schema RDF projection (interfaces -> owl:Class + rdfs:subClassOf)
     if payload.memory_type == "digital_twin_schema" || payload.metadata.get("twin_schema").is_some()
     {
-        if let Some(schema) = crate::digital_twin::TwinSchema::from_metadata(&payload.metadata) {
-            if schema.kind == "interface" {
-                let slug = schema
-                    .interface_slug
-                    .or(schema.schema_id)
-                    .unwrap_or_else(|| id.to_string());
-                let iface_iri = format!("urn:neurostrata:interface:{}", sanitize_iri_suffix(&slug));
-                let iface_subj = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(iface_iri));
+        if let Some(schema) = crate::digital_twin::TwinSchema::from_metadata(&payload.metadata)
+            && schema.kind == "interface"
+        {
+            let slug = schema
+                .interface_slug
+                .or(schema.schema_id)
+                .unwrap_or_else(|| id.to_string());
+            let iface_iri = format!("urn:neurostrata:interface:{}", sanitize_iri_suffix(&slug));
+            let iface_subj = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(iface_iri));
+            quads.push(Quad {
+                subject: iface_subj.clone(),
+                predicate: NamedNode::new_unchecked(
+                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                ),
+                object: Term::NamedNode(NamedNode::new_unchecked(
+                    "http://www.w3.org/2002/07/owl#Class",
+                )),
+                graph_name: graph.clone(),
+            });
+            for parent in &schema.implements_interfaces {
+                let parent_iri =
+                    format!("urn:neurostrata:interface:{}", sanitize_iri_suffix(parent));
                 quads.push(Quad {
                     subject: iface_subj.clone(),
                     predicate: NamedNode::new_unchecked(
-                        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                        "http://www.w3.org/2000/01/rdf-schema#subClassOf",
                     ),
-                    object: Term::NamedNode(NamedNode::new_unchecked(
-                        "http://www.w3.org/2002/07/owl#Class",
-                    )),
+                    object: Term::NamedNode(NamedNode::new_unchecked(parent_iri)),
                     graph_name: graph.clone(),
                 });
-                for parent in &schema.implements_interfaces {
-                    let parent_iri =
-                        format!("urn:neurostrata:interface:{}", sanitize_iri_suffix(parent));
-                    quads.push(Quad {
-                        subject: iface_subj.clone(),
-                        predicate: NamedNode::new_unchecked(
-                            "http://www.w3.org/2000/01/rdf-schema#subClassOf",
-                        ),
-                        object: Term::NamedNode(NamedNode::new_unchecked(parent_iri)),
-                        graph_name: graph.clone(),
-                    });
-                }
             }
         }
     }
 
     // Digital twin RDF projection
-    if payload.memory_type == "digital_twin" {
-        if let Some(dt) = payload
+    if payload.memory_type == "digital_twin"
+        && let Some(dt) = payload
             .metadata
             .get("digital_twin")
             .or_else(|| payload.metadata.get("twin"))
             .and_then(|v| v.as_object())
+    {
+        let xsd_int = NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer");
+        let xsd_bool = NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#boolean");
+        quads.push(Quad {
+            subject: subject.clone(),
+            predicate: NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+            object: Term::NamedNode(NamedNode::new_unchecked(ns_predicate("TwinState"))),
+            graph_name: graph.clone(),
+        });
+        if let Some(twin_id) = dt
+            .get("twin_id")
+            .or_else(|| dt.get("id"))
+            .and_then(|v| v.as_str())
         {
-            let xsd_int = NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer");
-            let xsd_bool = NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#boolean");
-            quads.push(Quad {
-                subject: subject.clone(),
-                predicate: NamedNode::new_unchecked(
-                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-                ),
-                object: Term::NamedNode(NamedNode::new_unchecked(ns_predicate("TwinState"))),
-                graph_name: graph.clone(),
-            });
-            if let Some(twin_id) = dt
-                .get("twin_id")
-                .or_else(|| dt.get("id"))
-                .and_then(|v| v.as_str())
-            {
-                lit_quad!(
-                    ns_predicate("twinId"),
-                    twin_id.to_string(),
-                    xsd_string.clone()
+            lit_quad!(
+                ns_predicate("twinId"),
+                twin_id.to_string(),
+                xsd_string.clone()
+            );
+        }
+        if let Some(obs) = dt
+            .get("observed_at")
+            .and_then(|v| v.as_i64())
+            .or_else(|| payload.metadata.get("valid_from").and_then(|v| v.as_i64()))
+        {
+            lit_quad!(ns_predicate("observedAt"), obs.to_string(), xsd_int.clone());
+        }
+        if let Some(props) = dt
+            .get("properties")
+            .or_else(|| dt.get("variables"))
+            .and_then(|v| v.as_object())
+        {
+            for (k, v) in props {
+                let sfx = sanitize_iri_suffix(k);
+                json_quad!(
+                    ns_predicate(&format!("twinProp_{sfx}")),
+                    v.to_string(),
+                    ldp_json.clone()
                 );
-            }
-            if let Some(obs) = dt
-                .get("observed_at")
-                .and_then(|v| v.as_i64())
-                .or_else(|| payload.metadata.get("valid_from").and_then(|v| v.as_i64()))
-            {
-                lit_quad!(ns_predicate("observedAt"), obs.to_string(), xsd_int.clone());
-            }
-            if let Some(props) = dt
-                .get("properties")
-                .or_else(|| dt.get("variables"))
-                .and_then(|v| v.as_object())
-            {
-                for (k, v) in props {
-                    let sfx = sanitize_iri_suffix(k);
-                    json_quad!(
-                        ns_predicate(&format!("twinProp_{sfx}")),
-                        v.to_string(),
-                        ldp_json.clone()
-                    );
-                    if let Some(f) = v.as_f64().filter(|n| n.is_finite()) {
-                        quads.push(Quad {
-                            subject: subject.clone(),
-                            predicate: NamedNode::new_unchecked(ns_predicate(&format!(
-                                "twinVar_{sfx}"
-                            ))),
-                            object: Term::Literal(Literal::from(f)),
-                            graph_name: graph.clone(),
-                        });
-                    }
-                }
-            }
-            if let Some(attrs) = dt.get("attributes").and_then(|v| v.as_object()) {
-                for (k, v) in attrs {
-                    let pred = ns_predicate(&format!("twinAttr_{}", sanitize_iri_suffix(k)));
-                    if let Some(b) = v.as_bool() {
-                        lit_quad!(pred, b.to_string(), xsd_bool.clone());
-                    } else if let Some(i) = v.as_i64() {
-                        lit_quad!(pred, i.to_string(), xsd_int.clone());
-                    } else if let Some(s) = v.as_str() {
-                        lit_quad!(pred, s.to_string(), xsd_string.clone());
-                    }
-                }
-            }
-            if let Some(derived) = dt.get("derived_variables").and_then(|v| v.as_object()) {
-                for (k, v) in derived {
-                    json_quad!(
-                        ns_predicate(&format!("twinDerived_{}", sanitize_iri_suffix(k))),
-                        v.to_string(),
-                        ldp_json.clone()
-                    );
-                }
-            }
-            if let Some(ifaces) = dt.get("implements_interfaces").and_then(|v| v.as_array()) {
-                for iface in ifaces.iter().filter_map(|v| v.as_str()) {
-                    let iface_iri =
-                        format!("urn:neurostrata:interface:{}", sanitize_iri_suffix(iface));
+                if let Some(f) = v.as_f64().filter(|n| n.is_finite()) {
                     quads.push(Quad {
                         subject: subject.clone(),
-                        predicate: NamedNode::new_unchecked(
-                            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-                        ),
-                        object: Term::NamedNode(NamedNode::new_unchecked(iface_iri)),
+                        predicate: NamedNode::new_unchecked(ns_predicate(&format!(
+                            "twinVar_{sfx}"
+                        ))),
+                        object: Term::Literal(Literal::from(f)),
                         graph_name: graph.clone(),
                     });
                 }
+            }
+        }
+        if let Some(attrs) = dt.get("attributes").and_then(|v| v.as_object()) {
+            for (k, v) in attrs {
+                let pred = ns_predicate(&format!("twinAttr_{}", sanitize_iri_suffix(k)));
+                if let Some(b) = v.as_bool() {
+                    lit_quad!(pred, b.to_string(), xsd_bool.clone());
+                } else if let Some(i) = v.as_i64() {
+                    lit_quad!(pred, i.to_string(), xsd_int.clone());
+                } else if let Some(s) = v.as_str() {
+                    lit_quad!(pred, s.to_string(), xsd_string.clone());
+                }
+            }
+        }
+        if let Some(derived) = dt.get("derived_variables").and_then(|v| v.as_object()) {
+            for (k, v) in derived {
+                json_quad!(
+                    ns_predicate(&format!("twinDerived_{}", sanitize_iri_suffix(k))),
+                    v.to_string(),
+                    ldp_json.clone()
+                );
+            }
+        }
+        if let Some(ifaces) = dt.get("implements_interfaces").and_then(|v| v.as_array()) {
+            for iface in ifaces.iter().filter_map(|v| v.as_str()) {
+                let iface_iri = format!("urn:neurostrata:interface:{}", sanitize_iri_suffix(iface));
+                quads.push(Quad {
+                    subject: subject.clone(),
+                    predicate: NamedNode::new_unchecked(
+                        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                    ),
+                    object: Term::NamedNode(NamedNode::new_unchecked(iface_iri)),
+                    graph_name: graph.clone(),
+                });
             }
         }
     }
@@ -451,30 +447,30 @@ pub fn memory_to_quads(
                     xsd_int.clone()
                 );
             }
-            if let Some(rev_by) = ar.get("reverted_by_receipt_id").and_then(|v| v.as_str()) {
-                if !rev_by.trim().is_empty() {
-                    iri_quad!(
-                        ns_predicate("revertedByReceipt"),
-                        super::namespace::memory_iri(rev_by, None)
-                    );
-                }
+            if let Some(rev_by) = ar.get("reverted_by_receipt_id").and_then(|v| v.as_str())
+                && !rev_by.trim().is_empty()
+            {
+                iri_quad!(
+                    ns_predicate("revertedByReceipt"),
+                    super::namespace::memory_iri(rev_by, None)
+                );
             }
-            if let Some(reverts) = ar.get("reverts_receipt_id").and_then(|v| v.as_str()) {
-                if !reverts.trim().is_empty() {
-                    iri_quad!(
-                        ns_predicate("revertsReceipt"),
-                        super::namespace::memory_iri(reverts, None)
-                    );
-                }
+            if let Some(reverts) = ar.get("reverts_receipt_id").and_then(|v| v.as_str())
+                && !reverts.trim().is_empty()
+            {
+                iri_quad!(
+                    ns_predicate("revertsReceipt"),
+                    super::namespace::memory_iri(reverts, None)
+                );
             }
-            if let Some(forced_by) = ar.get("forced_by").and_then(|v| v.as_str()) {
-                if !forced_by.trim().is_empty() {
-                    lit_quad!(
-                        ns_predicate("forcedBy"),
-                        forced_by.to_string(),
-                        xsd_string.clone()
-                    );
-                }
+            if let Some(forced_by) = ar.get("forced_by").and_then(|v| v.as_str())
+                && !forced_by.trim().is_empty()
+            {
+                lit_quad!(
+                    ns_predicate("forcedBy"),
+                    forced_by.to_string(),
+                    xsd_string.clone()
+                );
             }
             if let Some(forced_at) = ar.get("forced_at").and_then(|v| v.as_i64()) {
                 lit_quad!(
@@ -485,21 +481,21 @@ pub fn memory_to_quads(
             }
             if let Some(pairs) = ar.get("superseded_pairs").and_then(|v| v.as_array()) {
                 for pair in pairs {
-                    if let Some(before_id) = pair.get("before_id").and_then(|v| v.as_str()) {
-                        if !before_id.trim().is_empty() {
-                            iri_quad!(
-                                ns_predicate("supersededMemory"),
-                                super::namespace::memory_iri(before_id, None)
-                            );
-                        }
+                    if let Some(before_id) = pair.get("before_id").and_then(|v| v.as_str())
+                        && !before_id.trim().is_empty()
+                    {
+                        iri_quad!(
+                            ns_predicate("supersededMemory"),
+                            super::namespace::memory_iri(before_id, None)
+                        );
                     }
-                    if let Some(after_id) = pair.get("after_id").and_then(|v| v.as_str()) {
-                        if !after_id.trim().is_empty() {
-                            iri_quad!(
-                                ns_predicate("replacementMemory"),
-                                super::namespace::memory_iri(after_id, None)
-                            );
-                        }
+                    if let Some(after_id) = pair.get("after_id").and_then(|v| v.as_str())
+                        && !after_id.trim().is_empty()
+                    {
+                        iri_quad!(
+                            ns_predicate("replacementMemory"),
+                            super::namespace::memory_iri(after_id, None)
+                        );
                     }
                 }
             }
@@ -515,14 +511,14 @@ pub fn memory_to_quads(
             }
             if let Some(twins) = ar.get("twin_deltas").and_then(|v| v.as_array()) {
                 for td in twins {
-                    if let Some(tid) = td.get("twin_id").and_then(|v| v.as_str()) {
-                        if !tid.trim().is_empty() {
-                            lit_quad!(
-                                ns_predicate("mutatedTwin"),
-                                tid.to_string(),
-                                xsd_string.clone()
-                            );
-                        }
+                    if let Some(tid) = td.get("twin_id").and_then(|v| v.as_str())
+                        && !tid.trim().is_empty()
+                    {
+                        lit_quad!(
+                            ns_predicate("mutatedTwin"),
+                            tid.to_string(),
+                            xsd_string.clone()
+                        );
                     }
                 }
             }
@@ -715,13 +711,13 @@ pub fn memory_to_quads(
                     xsd_string.clone()
                 );
             }
-            if let Some(ext_iri) = c.get("concept_iri").and_then(|v| v.as_str()) {
-                if !ext_iri.trim().is_empty() {
-                    iri_quad!(ns_predicate("conceptIri"), ext_iri.to_string());
-                    let ext_nn = Term::NamedNode(NamedNode::new_unchecked(ext_iri.to_string()));
-                    push_concept_quad!(&concept_subject, &skos("exactMatch"), ext_nn.clone());
-                    push_concept_quad!(&subject, &skos("exactMatch"), ext_nn);
-                }
+            if let Some(ext_iri) = c.get("concept_iri").and_then(|v| v.as_str())
+                && !ext_iri.trim().is_empty()
+            {
+                iri_quad!(ns_predicate("conceptIri"), ext_iri.to_string());
+                let ext_nn = Term::NamedNode(NamedNode::new_unchecked(ext_iri.to_string()));
+                push_concept_quad!(&concept_subject, &skos("exactMatch"), ext_nn.clone());
+                push_concept_quad!(&subject, &skos("exactMatch"), ext_nn);
             }
 
             let broader_vec: Vec<String> = c
@@ -1210,10 +1206,10 @@ pub fn twin_schema_and_reducer_quads_for_row(
 /// Construct the canonical SKOS concept IRI (`urn:neurostrata:concept:{namespace}:{slug}`)
 /// per Spec §4.2, honoring an explicit valid `custom_iri` when present.
 pub fn canonical_concept_node(namespace: &str, slug: &str, custom_iri: Option<&str>) -> NamedNode {
-    if let Some(iri) = custom_iri.map(str::trim).filter(|s| !s.is_empty()) {
-        if NamedNode::new(iri).is_ok() {
-            return NamedNode::new_unchecked(iri.to_string());
-        }
+    if let Some(iri) = custom_iri.map(str::trim).filter(|s| !s.is_empty())
+        && NamedNode::new(iri).is_ok()
+    {
+        return NamedNode::new_unchecked(iri.to_string());
     }
     if slug.contains(':') && NamedNode::new(slug).is_ok() {
         return NamedNode::new_unchecked(slug.to_string());
@@ -1412,12 +1408,12 @@ pub fn rows_to_quads(
                 }
             }
         }
-        if let Some(ref view) = tax_view {
-            if payload.memory_type == "concept" {
-                reconcile_concept_quads_with_view(
-                    id, payload, namespace, tier, generation, view, &mut qs,
-                );
-            }
+        if let Some(ref view) = tax_view
+            && payload.memory_type == "concept"
+        {
+            reconcile_concept_quads_with_view(
+                id, payload, namespace, tier, generation, view, &mut qs,
+            );
         }
         out.extend(quads_to_legacy(&qs));
     }

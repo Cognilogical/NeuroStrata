@@ -232,10 +232,10 @@ impl LadybugStore {
                             } else if is_unpinned_own_target(&namespace, s) {
                                 // Already stored as `ns::path` (a re-save): the
                                 // same lookup finds the node it means now.
-                                if let Some(resolved) = known.resolve(s) {
-                                    if resolved != s {
-                                        rewritten_targets.insert(s.to_string(), resolved);
-                                    }
+                                if let Some(resolved) = known.resolve(s)
+                                    && resolved != s
+                                {
+                                    rewritten_targets.insert(s.to_string(), resolved);
                                 }
                             }
                         }
@@ -280,17 +280,14 @@ impl LadybugStore {
                     for key in ["component", "target_system"] {
                         if let (Some(Value::String(r)), Some(Value::String(c))) =
                             (raw_obj.get(key), topo_obj.get(key))
+                            && r != c
                         {
-                            if r != c {
-                                changed = true;
-                            }
+                            changed = true;
                         }
                     }
                 }
-                if changed {
-                    if let Some(obj) = payload.metadata.as_object_mut() {
-                        obj.insert("topology_original".to_string(), raw.clone());
-                    }
+                if changed && let Some(obj) = payload.metadata.as_object_mut() {
+                    obj.insert("topology_original".to_string(), raw.clone());
                 }
             }
         }
@@ -340,12 +337,10 @@ impl LadybugStore {
                             for e in &entries {
                                 if e.get("slug").and_then(|s| s.as_str()) == Some(slug.as_str()) {
                                     if let Some(iri) = e.get("concept_iri").and_then(|v| v.as_str())
+                                        && !iri.trim().is_empty()
+                                        && !iris.contains(&iri.to_string())
                                     {
-                                        if !iri.trim().is_empty()
-                                            && !iris.contains(&iri.to_string())
-                                        {
-                                            iris.push(iri.to_string());
-                                        }
+                                        iris.push(iri.to_string());
                                     }
                                 }
                             }
@@ -395,16 +390,14 @@ impl LadybugStore {
                         }
                     }
 
-                    if strict_missing {
-                        if let Some(obj) = payload.metadata.as_object_mut() {
-                            obj.insert(
-                                "validation_warning".to_string(),
-                                serde_json::json!(format!(
-                                    "ontology: no concept_iri for domain(s) {}",
-                                    slugs.join(", ")
-                                )),
-                            );
-                        }
+                    if strict_missing && let Some(obj) = payload.metadata.as_object_mut() {
+                        obj.insert(
+                            "validation_warning".to_string(),
+                            serde_json::json!(format!(
+                                "ontology: no concept_iri for domain(s) {}",
+                                slugs.join(", ")
+                            )),
+                        );
                     }
                 }
             }
@@ -580,8 +573,8 @@ impl LadybugStore {
             if fault_injected!(StagingMarkerAfterAliasMatch) {
                 if let Some((scoped_namespace, generation, _)) =
                     crate::parser::generation::split_scoped_id(&requested_id)
-                {
-                    if scoped_namespace == namespace {
+    && scoped_namespace == namespace {
+
                         conn.query(&format!(
                             "MERGE (s:StagingGeneration {{id: '{}::race'}}) SET s.namespace = '{}', s.source_key = 'race', s.generation = {generation}, s.base_generation = 0, s.created_at = {}",
                             escape_ladybug_string(&crate::parser::ingest::generation_key(
@@ -591,7 +584,6 @@ impl LadybugStore {
                             chrono::Utc::now().timestamp()
                         ))?;
                     }
-                }
             }
             // Ownership and the in-place decision read the caller's canonical
             // identity and its raw spelling — never the alias resolved before
@@ -603,8 +595,9 @@ impl LadybugStore {
             };
             let canonical_owner = owner_of(conn, &canonical_id)?;
             for (candidate, owner) in [(&raw_id, &raw_owner), (&canonical_id, &canonical_owner)] {
-                if let Some(existing_ns) = owner {
-                    if existing_ns != &namespace {
+                if let Some(existing_ns) = owner
+    && existing_ns != &namespace {
+
                         anyhow::bail!(
                             "cross-namespace id collision: memory '{}' belongs to namespace '{}', cannot upsert into '{}'",
                             candidate,
@@ -612,7 +605,6 @@ impl LadybugStore {
                             namespace
                         );
                     }
-                }
             }
             // A differently-spelled row that already lives in this namespace is
             // updated in place: forking a second row under the new spelling
@@ -695,8 +687,9 @@ impl LadybugStore {
                 write_id = canonical_id.clone();
                 write_owner = owner_of(conn, &write_id)?;
             }
-            if let Some(existing_ns) = &write_owner {
-                if existing_ns != &namespace {
+            if let Some(existing_ns) = &write_owner
+    && existing_ns != &namespace {
+
                     anyhow::bail!(
                         "cross-namespace id collision: memory '{}' belongs to namespace '{}', cannot upsert into '{}'",
                         write_id,
@@ -704,7 +697,6 @@ impl LadybugStore {
                         namespace
                     );
                 }
-            }
             let row_exists = write_owner.is_some();
             let id = write_id;
             // The final id decides managed validation: alias/staging/legacy
@@ -1212,8 +1204,9 @@ impl LadybugStore {
                     // Disposition: mirror this read's failure handling (skipped on query failure; a failed row reads as no row).
                     if let Some(Ok(row)) = res.next().map(|r| r.row_result()) {
                         if let lbug::Value::String(meta_str) = &row[0] {
-                            if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(meta_str) {
-                                if let Some(obj) = meta.as_object_mut() {
+                            if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(meta_str)
+    && let Some(obj) = meta.as_object_mut() {
+
                                     obj.insert("edge_sources".to_string(), edge_sources);
                                     let new_meta = serde_json::to_string(&meta).unwrap_or_default();
                                     let safe_new_meta = escape_ladybug_string(&new_meta);
@@ -1227,7 +1220,6 @@ impl LadybugStore {
                                         tracing::warn!("edge_sources provenance update failed for '{namespace}:{id}': {e}");
                                     }
                                 }
-                            }
                         }
                     }
                 }

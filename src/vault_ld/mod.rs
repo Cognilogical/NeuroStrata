@@ -221,10 +221,12 @@ impl VaultNote {
             .map(|line| {
                 let trimmed = line.trim_start();
                 let indent = &line[..line.len() - trimmed.len()];
-                if trimmed.starts_with('@') && !trimmed.starts_with('"') && trimmed.contains(':') {
-                    if let Some(pos) = trimmed.find(':') {
-                        return format!("{}\"{}\"{}", indent, &trimmed[..pos], &trimmed[pos..]);
-                    }
+                if trimmed.starts_with('@')
+                    && !trimmed.starts_with('"')
+                    && trimmed.contains(':')
+                    && let Some(pos) = trimmed.find(':')
+                {
+                    return format!("{}\"{}\"{}", indent, &trimmed[..pos], &trimmed[pos..]);
                 }
                 line.to_string()
             })

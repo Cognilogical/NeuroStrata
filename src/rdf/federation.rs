@@ -245,10 +245,11 @@ pub async fn project_federated_sparql_dataset_async(
         }
 
         // ReBAC restricted: visible_to is a non-empty array without "*"
-        if let Some(arr) = meta.get("visible_to").and_then(|v| v.as_array()) {
-            if !arr.is_empty() && !arr.iter().any(|v| v.as_str() == Some("*")) {
-                continue;
-            }
+        if let Some(arr) = meta.get("visible_to").and_then(|v| v.as_array())
+            && !arr.is_empty()
+            && !arr.iter().any(|v| v.as_str() == Some("*"))
+        {
+            continue;
         }
 
         // Structural memory types
@@ -262,10 +263,11 @@ pub async fn project_federated_sparql_dataset_async(
         }
 
         // Retired: valid_to > 0 and <= now
-        if let Some(v) = meta.get("valid_to").and_then(|v| v.as_i64()) {
-            if v > 0 && v <= now {
-                continue;
-            }
+        if let Some(v) = meta.get("valid_to").and_then(|v| v.as_i64())
+            && v > 0
+            && v <= now
+        {
+            continue;
         }
 
         // Archived

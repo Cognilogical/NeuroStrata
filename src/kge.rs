@@ -638,17 +638,17 @@ pub fn cli_train(
                 .map(String::from);
             if let (Some(s), Some(t), Some(rel)) = (src, tgt, rel_str) {
                 if collected.contains(&s) && collected.contains(&t) {
-                    if let Ok(et) = rel.parse::<EdgeType>() {
-                        if matches!(
+                    if let Ok(et) = rel.parse::<EdgeType>()
+                        && matches!(
                             et,
                             EdgeType::Governs
                                 | EdgeType::Contains
                                 | EdgeType::RelatesTo
                                 | EdgeType::DependsOn
                                 | EdgeType::ExtractedFrom
-                        ) {
-                            edges.push((s.clone(), et, t.clone()));
-                        }
+                        )
+                    {
+                        edges.push((s.clone(), et, t.clone()));
                     }
                 }
             }
@@ -709,20 +709,20 @@ pub fn cli_train(
         if let Ok(cfg) = crate::config::Config::from_default_path() {
             let (db_model_path, db_meta_path) =
                 artifact_paths(std::path::Path::new(&cfg.db_path), scope);
-            if db_model_path != model_path {
-                if let Err(e) = model.save(
+            if db_model_path != model_path
+                && let Err(e) = model.save(
                     &db_model_path,
                     &db_meta_path,
                     epochs,
                     edges.len(),
                     model.final_loss,
                     Some(effective_weight),
-                ) {
-                    tracing::warn!(
-                        "Failed to mirror KGE model artifact to {}: {e}",
-                        db_model_path.display()
-                    );
-                }
+                )
+            {
+                tracing::warn!(
+                    "Failed to mirror KGE model artifact to {}: {e}",
+                    db_model_path.display()
+                );
             }
         }
     }
@@ -769,10 +769,11 @@ pub fn artifact_paths(
 pub fn load_for_scope(db_path: &std::path::Path, scope: &str) -> Option<KgeModel> {
     // Layout 1: `<db_parent>/kge/<scope>/`.
     let (model_path, meta_path) = artifact_paths(db_path, scope);
-    if model_path.exists() && meta_path.exists() {
-        if let Ok(model) = KgeModel::load(&model_path, &meta_path) {
-            return Some(model);
-        }
+    if model_path.exists()
+        && meta_path.exists()
+        && let Ok(model) = KgeModel::load(&model_path, &meta_path)
+    {
+        return Some(model);
     }
 
     // Layout 2: `.NeuroStrata/kge/<scope>/` under cwd, or NEUROSTRATA_KGE_DIR.
@@ -786,10 +787,11 @@ pub fn load_for_scope(db_path: &std::path::Path, scope: &str) -> Option<KgeModel
         });
     let model_path = kge_dir.join(scope).join("model.bin");
     let meta_path = kge_dir.join(scope).join("meta.json");
-    if model_path.exists() && meta_path.exists() {
-        if let Ok(model) = KgeModel::load(&model_path, &meta_path) {
-            return Some(model);
-        }
+    if model_path.exists()
+        && meta_path.exists()
+        && let Ok(model) = KgeModel::load(&model_path, &meta_path)
+    {
+        return Some(model);
     }
     None
 }

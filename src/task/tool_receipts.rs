@@ -240,10 +240,10 @@ fn mutate_session_ledger_inner<F>(path: &std::path::Path, namespace: &str, mutat
 where
     F: FnOnce(&mut Value),
 {
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
     }
     let mut doc: Value = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => match serde_json::from_str::<Value>(&text) {
@@ -322,10 +322,10 @@ pub fn append_event(doc: &mut Value, mut event: Value) {
     // Defense in depth: bound `returned_ids` even on events built by hand, not
     // only through `ReceiptFields::new`. The ledger can never grow without bound
     // from a single oversized response.
-    if let Some(ids) = event.get_mut("returned_ids").and_then(Value::as_array_mut) {
-        if ids.len() > MAX_RETURNED_IDS {
-            ids.truncate(MAX_RETURNED_IDS);
-        }
+    if let Some(ids) = event.get_mut("returned_ids").and_then(Value::as_array_mut)
+        && ids.len() > MAX_RETURNED_IDS
+    {
+        ids.truncate(MAX_RETURNED_IDS);
     }
     let events = doc
         .get_mut("events")
@@ -458,10 +458,10 @@ fn is_ask_verdict(v: &Value) -> bool {
 
 /// Append a non-empty id, bounded to [`MAX_RETURNED_IDS`]. No raw text is kept.
 fn push_bounded(ids: &mut Vec<String>, id: Option<&str>) {
-    if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) {
-        if ids.len() < MAX_RETURNED_IDS {
-            ids.push(id.to_string());
-        }
+    if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty())
+        && ids.len() < MAX_RETURNED_IDS
+    {
+        ids.push(id.to_string());
     }
 }
 
@@ -743,15 +743,15 @@ pub fn taxonomy_operation_fallback(
     is_taxonomy: bool,
     args: Option<&Value>,
 ) -> String {
-    if is_taxonomy && operation == "taxonomy" {
-        if let Some(op) = args
+    if is_taxonomy
+        && operation == "taxonomy"
+        && let Some(op) = args
             .and_then(|a| a.get("operation"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            return op.to_string();
-        }
+    {
+        return op.to_string();
     }
     operation.to_string()
 }
@@ -770,15 +770,15 @@ pub fn trigger_context_from_result(result_text: &str) -> (String, Vec<String>) {
             continue;
         };
         for action in actions {
-            if let Some(id) = action.get("trigger_id").and_then(Value::as_str) {
-                if !id.trim().is_empty() {
-                    triggers.insert(id.to_string());
-                }
+            if let Some(id) = action.get("trigger_id").and_then(Value::as_str)
+                && !id.trim().is_empty()
+            {
+                triggers.insert(id.to_string());
             }
-            if let Some(id) = action.get("action_id").and_then(Value::as_str) {
-                if !id.trim().is_empty() {
-                    action_ids.push(id.to_string());
-                }
+            if let Some(id) = action.get("action_id").and_then(Value::as_str)
+                && !id.trim().is_empty()
+            {
+                action_ids.push(id.to_string());
             }
         }
     }

@@ -132,10 +132,9 @@ impl<'a> KnownIds<'a> {
                     if settled || !generations.is_empty() {
                         if let Some((_, generation_no, _)) =
                             crate::parser::ingest::split_scoped_id(id)
+                            && !generations.contains(&generation_no)
                         {
-                            if !generations.contains(&generation_no) {
-                                continue; // history, not a live target
-                            }
+                            continue; // history, not a live target
                         }
                     }
                 }
@@ -149,21 +148,20 @@ impl<'a> KnownIds<'a> {
                 let path = crate::parser::ingest::logical_path_of(id);
                 if let Some((namespace, _)) =
                     id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
+                    && !path.is_empty()
                 {
-                    if !path.is_empty() {
-                        match by_ns_path.entry((namespace, path)) {
-                            std::collections::hash_map::Entry::Vacant(slot) => {
-                                slot.insert(Some(id));
-                            }
-                            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                                // F0181: several generations of one namespace keep
-                                // a deterministic candidate (lowest generation,
-                                // then smallest id) instead of collapsing to None
-                                // (which misclassifies as Orphaned) or depending on
-                                // row-return order.
-                                if let Some(existing) = *slot.get() {
-                                    slot.insert(Some(known_path_candidate(existing, id)));
-                                }
+                    match by_ns_path.entry((namespace, path)) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(Some(id));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            // F0181: several generations of one namespace keep
+                            // a deterministic candidate (lowest generation,
+                            // then smallest id) instead of collapsing to None
+                            // (which misclassifies as Orphaned) or depending on
+                            // row-return order.
+                            if let Some(existing) = *slot.get() {
+                                slot.insert(Some(known_path_candidate(existing, id)));
                             }
                         }
                     }
@@ -249,52 +247,49 @@ impl<'a> KnownIds<'a> {
         // not superseded and must not silently rebind onto an older row.
         if let Some((namespace, rest)) =
             declared.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
+            && !namespace.contains('/')
         {
-            if !namespace.contains('/') {
-                if let Some((scoped_ns, declared_gen, bare)) =
-                    crate::parser::ingest::split_scoped_id(&declared)
-                {
-                    match self.by_ns_path.get(&(scoped_ns.as_str(), bare.as_str())) {
-                        Some(Some(found)) => {
-                            let found_gen = crate::parser::ingest::split_scoped_id(found)
-                                .map(|(_, generation, _)| generation);
-                            // A declaration whose own generation is still
-                            // active is not superseded, whatever number the
-                            // found row carries: generation numbers are per
-                            // source, so a higher one may belong to another
-                            // source entirely. Rebinding would point this
-                            // source's edge at that source's row (#632).
-                            let declaration_is_pinned = match self.generation_scope {
-                                GenerationScope::NamespacePinned {
-                                    active_generations: generations,
-                                    ..
-                                } => generations.contains(&declared_gen),
-                                GenerationScope::SourceActive(_) | GenerationScope::Unpinned => {
-                                    false
-                                }
-                            };
-                            if declaration_is_pinned {
-                                return None;
-                            }
-                            // `None` means the indexed row predates generation
-                            // scoping: there is no generation to compare, so the
-                            // historical remap stands.
-                            if found_gen.is_none_or(|found_gen| declared_gen < found_gen) {
-                                return Some((*found).to_string());
-                            }
+            if let Some((scoped_ns, declared_gen, bare)) =
+                crate::parser::ingest::split_scoped_id(&declared)
+            {
+                match self.by_ns_path.get(&(scoped_ns.as_str(), bare.as_str())) {
+                    Some(Some(found)) => {
+                        let found_gen = crate::parser::ingest::split_scoped_id(found)
+                            .map(|(_, generation, _)| generation);
+                        // A declaration whose own generation is still
+                        // active is not superseded, whatever number the
+                        // found row carries: generation numbers are per
+                        // source, so a higher one may belong to another
+                        // source entirely. Rebinding would point this
+                        // source's edge at that source's row (#632).
+                        let declaration_is_pinned = match self.generation_scope {
+                            GenerationScope::NamespacePinned {
+                                active_generations: generations,
+                                ..
+                            } => generations.contains(&declared_gen),
+                            GenerationScope::SourceActive(_) | GenerationScope::Unpinned => false,
+                        };
+                        if declaration_is_pinned {
                             return None;
                         }
-                        Some(None) => return None,
-                        None => {}
+                        // `None` means the indexed row predates generation
+                        // scoping: there is no generation to compare, so the
+                        // historical remap stands.
+                        if found_gen.is_none_or(|found_gen| declared_gen < found_gen) {
+                            return Some((*found).to_string());
+                        }
+                        return None;
                     }
-                } else if let Some(found) = self.by_ns_path.get(&(namespace, rest)) {
-                    return found.map(str::to_string);
+                    Some(None) => return None,
+                    None => {}
                 }
-                // Ids became qualified in the same change that made them
-                // repository-relative, so a qualified declaration is never a
-                // legacy absolute path. A suffix of it names a different file.
-                return None;
+            } else if let Some(found) = self.by_ns_path.get(&(namespace, rest)) {
+                return found.map(str::to_string);
             }
+            // Ids became qualified in the same change that made them
+            // repository-relative, so a qualified declaration is never a
+            // legacy absolute path. A suffix of it names a different file.
+            return None;
         }
 
         // The other direction: a declaration longer than the id it means, which

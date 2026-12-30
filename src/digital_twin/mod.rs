@@ -325,10 +325,10 @@ pub fn resolve_effective_twin_schema(
         .map(|i| (i.clone(), 1usize))
         .collect();
     let mut resolved_ifaces = Vec::new();
-    if schema.kind == "interface" {
-        if let Some(ref slug) = schema.interface_slug {
-            resolved_ifaces.push(slug.clone());
-        }
+    if schema.kind == "interface"
+        && let Some(ref slug) = schema.interface_slug
+    {
+        resolved_ifaces.push(slug.clone());
     }
 
     while let Some((iface_key, depth)) = queue.pop_front() {
@@ -416,10 +416,10 @@ pub fn get_state(payload: &crate::traits::MemoryPayload) -> BTreeMap<String, f64
     {
         if let Some(obj) = vars.as_object() {
             for (k, v) in obj {
-                if let Some(val) = v.as_f64() {
-                    if val.is_finite() {
-                        result.insert(k.clone(), val);
-                    }
+                if let Some(val) = v.as_f64()
+                    && val.is_finite()
+                {
+                    result.insert(k.clone(), val);
                 }
             }
         }
@@ -551,16 +551,15 @@ pub fn get_attributes(payload: &crate::traits::MemoryPayload) -> BTreeMap<String
         .metadata
         .get("twin")
         .and_then(|t| t.get("attributes"))
+        && let Some(obj) = attrs.as_object()
     {
-        if let Some(obj) = attrs.as_object() {
-            for (k, v) in obj {
-                if let Some(b) = v.as_bool() {
-                    result.insert(k.clone(), TwinAttrValue::Bool(b));
-                } else if let Some(i) = v.as_i64() {
-                    result.insert(k.clone(), TwinAttrValue::I64(i));
-                } else if let Some(s) = v.as_str() {
-                    result.insert(k.clone(), TwinAttrValue::String(s.to_string()));
-                }
+        for (k, v) in obj {
+            if let Some(b) = v.as_bool() {
+                result.insert(k.clone(), TwinAttrValue::Bool(b));
+            } else if let Some(i) = v.as_i64() {
+                result.insert(k.clone(), TwinAttrValue::I64(i));
+            } else if let Some(s) = v.as_str() {
+                result.insert(k.clone(), TwinAttrValue::String(s.to_string()));
             }
         }
     }
@@ -659,13 +658,13 @@ pub fn validate_attributes(
                 ("i64", TwinAttrValue::I64(_)) => {}
                 ("string", TwinAttrValue::String(_)) => {}
                 ("enum", TwinAttrValue::String(st)) => {
-                    if let Some(ref allowed) = spec.in_values {
-                        if !allowed.iter().any(|a| a == st) {
-                            warnings.push(TwinWarning::InvalidAttribute {
-                                name: name.clone(),
-                                reason: format!("value '{}' not in allowed enum {:?}", st, allowed),
-                            });
-                        }
+                    if let Some(ref allowed) = spec.in_values
+                        && !allowed.iter().any(|a| a == st)
+                    {
+                        warnings.push(TwinWarning::InvalidAttribute {
+                            name: name.clone(),
+                            reason: format!("value '{}' not in allowed enum {:?}", st, allowed),
+                        });
                     }
                 }
                 (expected, actual) => {
@@ -1157,10 +1156,10 @@ fn collect_neighbor_row_ids(
         if let Some(active_rid) = active_twin_row_by_twin_id.get(raw_target) {
             return active_rid.clone();
         }
-        if let Some(tid) = twin_id_by_any_row_id.get(raw_target) {
-            if let Some(active_rid) = active_twin_row_by_twin_id.get(tid) {
-                return active_rid.clone();
-            }
+        if let Some(tid) = twin_id_by_any_row_id.get(raw_target)
+            && let Some(active_rid) = active_twin_row_by_twin_id.get(tid)
+        {
+            return active_rid.clone();
         }
         raw_target.to_string()
     };
@@ -1207,12 +1206,11 @@ fn collect_neighbor_row_ids(
                     .get("bi_directional_anchors")
                     .and_then(|b| b.get(ak))
                     .and_then(|v| v.as_array())
+                    && arr.iter().filter_map(|v| v.as_str()).any(&is_parent_ref)
                 {
-                    if arr.iter().filter_map(|v| v.as_str()).any(&is_parent_ref) {
-                        let c = canonicalize_target(rid);
-                        if seen.insert(c.clone()) {
-                            targets.push(c);
-                        }
+                    let c = canonicalize_target(rid);
+                    if seen.insert(c.clone()) {
+                        targets.push(c);
                     }
                 }
             }
@@ -1236,14 +1234,12 @@ fn neighbor_matches_target_schema_or_interface(
     if let Some(ifaces) = twin_obj
         .get("implements_interfaces")
         .and_then(|v| v.as_array())
-    {
-        if ifaces
+        && ifaces
             .iter()
             .filter_map(|v| v.as_str())
             .any(|i| i == target)
-        {
-            return true;
-        }
+    {
+        return true;
     }
     let Some(sid) = twin_obj.get("schema_id").and_then(|v| v.as_str()) else {
         return false;
@@ -1292,10 +1288,10 @@ pub fn validate_link_constraints(
         let mut count = 0u32;
         for cid in candidate_ids {
             if let Some(pl) = row_by_id.get(cid.as_str()) {
-                if let Some(ref mt) = lc.target_memory_type {
-                    if &pl.memory_type != mt {
-                        continue;
-                    }
+                if let Some(ref mt) = lc.target_memory_type
+                    && &pl.memory_type != mt
+                {
+                    continue;
                 }
                 if !neighbor_matches_target_schema_or_interface(
                     pl,
@@ -1387,10 +1383,10 @@ pub fn compute_twin_reducers(
             matched_neighbors += 1;
             if let Some(ref src_var) = spec.source_variable {
                 let n_vars = get_state(n_payload);
-                if let Some(&v) = n_vars.get(src_var) {
-                    if v.is_finite() {
-                        values.push(v);
-                    }
+                if let Some(&v) = n_vars.get(src_var)
+                    && v.is_finite()
+                {
+                    values.push(v);
                 }
             }
         }
@@ -1416,17 +1412,17 @@ pub fn compute_twin_reducers(
                 derived.insert(reducer_name.clone(), avg);
             }
             ReducerAgg::Min => {
-                if let Some(min_v) = values.iter().copied().reduce(f64::min) {
-                    if min_v.is_finite() {
-                        derived.insert(reducer_name.clone(), min_v);
-                    }
+                if let Some(min_v) = values.iter().copied().reduce(f64::min)
+                    && min_v.is_finite()
+                {
+                    derived.insert(reducer_name.clone(), min_v);
                 }
             }
             ReducerAgg::Max => {
-                if let Some(max_v) = values.iter().copied().reduce(f64::max) {
-                    if max_v.is_finite() {
-                        derived.insert(reducer_name.clone(), max_v);
-                    }
+                if let Some(max_v) = values.iter().copied().reduce(f64::max)
+                    && max_v.is_finite()
+                {
+                    derived.insert(reducer_name.clone(), max_v);
                 }
             }
         }

@@ -651,13 +651,13 @@ fn merge_task_json(
         .get("status")
         .and_then(|v| v.as_str())
         .unwrap_or("open");
-    if task_status_rank(old_status) > task_status_rank(new_status) {
-        if let Some(obj) = merged.as_object_mut() {
-            obj.insert(
-                "status".to_string(),
-                serde_json::Value::String(old_status.to_string()),
-            );
-        }
+    if task_status_rank(old_status) > task_status_rank(new_status)
+        && let Some(obj) = merged.as_object_mut()
+    {
+        obj.insert(
+            "status".to_string(),
+            serde_json::Value::String(old_status.to_string()),
+        );
     }
     if let (Some(old_notes), Some(new_notes)) = (
         existing.get("notes").and_then(|v| v.as_array()),

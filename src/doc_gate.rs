@@ -241,13 +241,12 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
                 .args(&args)
                 .current_dir(root)
                 .output()
+                && out.status.success()
             {
-                if out.status.success() {
-                    inspected = true;
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        if line.starts_with('+') && !line.starts_with("+++") {
-                            added.push(line[1..].to_string());
-                        }
+                inspected = true;
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if line.starts_with('+') && !line.starts_with("+++") {
+                        added.push(line[1..].to_string());
                     }
                 }
             }
@@ -318,16 +317,14 @@ pub fn evaluate_doc_gate(
                     detail: format!("unclassified docs directory '{}' at docs/ root", name),
                 });
             }
-        } else if path.is_file() {
-            if !manifest.allowed_root_files.iter().any(|f| f == &name) {
-                hygiene_failed = true;
-                violations.push(DocViolation {
-                    rule_id: "tier-layout".to_string(),
-                    kind: "unclassified_root_file".to_string(),
-                    path: path.to_string_lossy().to_string(),
-                    detail: format!("unclassified docs file '{}' at docs/ root", name),
-                });
-            }
+        } else if path.is_file() && !manifest.allowed_root_files.iter().any(|f| f == &name) {
+            hygiene_failed = true;
+            violations.push(DocViolation {
+                rule_id: "tier-layout".to_string(),
+                kind: "unclassified_root_file".to_string(),
+                path: path.to_string_lossy().to_string(),
+                detail: format!("unclassified docs file '{}' at docs/ root", name),
+            });
         }
     }
 

@@ -418,11 +418,11 @@ impl VectorStore for LadybugStore {
                         continue;
                     }
                     // spent?
-                    if let Some(rf) = metadata_val.get("remaining_fires") {
-                        if !rf.is_null() && rf.as_i64() == Some(0) {
+                    if let Some(rf) = metadata_val.get("remaining_fires")
+    && !rf.is_null() && rf.as_i64() == Some(0) {
+
                             continue;
                         }
-                    }
                 }
 
                 let stored_norm = if is_task_scope {
@@ -585,11 +585,11 @@ impl VectorStore for LadybugStore {
                     if is_retired_at(&metadata_val, now) {
                         continue;
                     }
-                    if let Some(rf) = metadata_val.get("remaining_fires") {
-                        if !rf.is_null() && rf.as_i64() == Some(0) {
+                    if let Some(rf) = metadata_val.get("remaining_fires")
+    && !rf.is_null() && rf.as_i64() == Some(0) {
+
                             continue;
                         }
-                    }
                 }
 
                 out.push(crate::traits::ExactContentCandidate {
@@ -1361,14 +1361,14 @@ impl VectorStore for LadybugStore {
                 .or_default()
                 .push(id.clone());
             for namespace in &namespaces {
-                if let Some(aliased) = self.resolve_legacy_alias(namespace, id).await? {
-                    if aliased != *id {
-                        requested_for
-                            .entry(aliased.clone())
-                            .or_default()
-                            .push(id.clone());
-                        lookup_ids.push(aliased);
-                    }
+                if let Some(aliased) = self.resolve_legacy_alias(namespace, id).await?
+                    && aliased != *id
+                {
+                    requested_for
+                        .entry(aliased.clone())
+                        .or_default()
+                        .push(id.clone());
+                    lookup_ids.push(aliased);
                 }
             }
         }

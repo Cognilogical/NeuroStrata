@@ -648,10 +648,9 @@ fn ledger_namespaces(top: &Path, main_top: Option<&Path>) -> Result<Vec<String>,
             .get("namespace")
             .and_then(serde_json::Value::as_str)
             .and_then(crate::task::harness_plugins::usable_namespace)
+            && !out.contains(&ns)
         {
-            if !out.contains(&ns) {
-                out.push(ns);
-            }
+            out.push(ns);
         }
         Ok(())
     };
@@ -743,10 +742,10 @@ pub fn namespaces_for_push_with(
             // from the gate by removing its marker. One that was not valid
             // there named no namespace.
             if let (Some(base), Some((folder, _))) = (&changes.remote_base, marker_entry(path)) {
-                if let Some(Ok(ns)) = resolver.committed_marker(base, &folder)? {
-                    if let Some(ns) = gate_ready(ns) {
-                        out.insert(ns);
-                    }
+                if let Some(Ok(ns)) = resolver.committed_marker(base, &folder)?
+                    && let Some(ns) = gate_ready(ns)
+                {
+                    out.insert(ns);
                 }
             }
         }

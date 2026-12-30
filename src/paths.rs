@@ -500,10 +500,11 @@ fn main_checkout_of_common(common: &Path) -> Option<PathBuf> {
     // Ask git which checkout owns this git dir. It honours `core.bare` from
     // included config and reports the actual main worktree, so unrelated files
     // beside a separate git dir are never mistaken for a checkout.
-    if let Some(main) = git_main_worktree(common) {
-        if main != common && main.is_dir() {
-            return Some(main);
-        }
+    if let Some(main) = git_main_worktree(common)
+        && main != common
+        && main.is_dir()
+    {
+        return Some(main);
     }
     // A separate git dir with no core.worktree makes git call the gitdir itself
     // the worktree; synthetic dirs and hosts without git answer nothing at all.
@@ -657,19 +658,19 @@ fn parse_core_config(path: &Path, out: &mut CoreConfig, section: &mut ConfigSect
             None => (line, None),
         };
         if *section == ConfigSection::Include {
-            if key.eq_ignore_ascii_case("path") {
-                if let Some(inc_path) = raw.and_then(git_config_value) {
-                    let include = if is_absolute_any(&inc_path) {
-                        host_path(&inc_path)
-                    } else {
-                        path.parent().and_then(|parent| {
-                            let combined = parent.join(&inc_path).to_string_lossy().to_string();
-                            host_path(&combined)
-                        })
-                    };
-                    if let Some(include) = include {
-                        parse_core_config(&include, out, section, depth + 1);
-                    }
+            if key.eq_ignore_ascii_case("path")
+                && let Some(inc_path) = raw.and_then(git_config_value)
+            {
+                let include = if is_absolute_any(&inc_path) {
+                    host_path(&inc_path)
+                } else {
+                    path.parent().and_then(|parent| {
+                        let combined = parent.join(&inc_path).to_string_lossy().to_string();
+                        host_path(&combined)
+                    })
+                };
+                if let Some(include) = include {
+                    parse_core_config(&include, out, section, depth + 1);
                 }
             }
             continue;
@@ -829,15 +830,14 @@ pub fn to_project_relative(
                         RootSource::RegistryRoot,
                         &marker,
                         &marker_rel,
-                    ) {
-                        if depth(&reg_rel) < depth(&rel) {
-                            alternates.push(with_disk_spelling(
-                                &input,
-                                &reg_resolved_root,
-                                reg_rel.clone(),
-                            ));
-                            alternates.push(reg_rel);
-                        }
+                    ) && depth(&reg_rel) < depth(&rel)
+                    {
+                        alternates.push(with_disk_spelling(
+                            &input,
+                            &reg_resolved_root,
+                            reg_rel.clone(),
+                        ));
+                        alternates.push(reg_rel);
                     }
                 }
             }
@@ -1082,10 +1082,9 @@ pub fn lookup_forms(raw: &str, lookup: &LookupPath, known_root: Option<&str>) ->
                     if let Some(rel) = known_root
                         .filter(|r| is_usable_root(r))
                         .and_then(|root| relative_to(&joined, root))
+                        && rel != raw
                     {
-                        if rel != raw {
-                            forms.push(rel);
-                        }
+                        forms.push(rel);
                     }
                 }
                 forms.push(joined);
@@ -1296,10 +1295,11 @@ pub fn resolve_in_scope_forms(
         });
     }
     let mut lookup = to_project_relative(raw, project_root, registry_root);
-    if lookup.source == RootSource::Outside && scope == PathResolutionScope::Prefix {
-        if let Some(root_lookup) = resolve_prefix_root_lookup(raw, project_root, registry_root) {
-            lookup = root_lookup;
-        }
+    if lookup.source == RootSource::Outside
+        && scope == PathResolutionScope::Prefix
+        && let Some(root_lookup) = resolve_prefix_root_lookup(raw, project_root, registry_root)
+    {
+        lookup = root_lookup;
     }
     if lookup.source == RootSource::Outside {
         return Err(unresolvable_absolute_path_error(
@@ -1333,10 +1333,10 @@ pub fn resolve_in_scope_forms(
                         || relative_to(&joined, reg).is_some()
                     {
                         if has_parent_traversal {
-                            if let Some(rel) = relative_to(&joined, reg) {
-                                if rel != raw {
-                                    forms.push(rel);
-                                }
+                            if let Some(rel) = relative_to(&joined, reg)
+                                && rel != raw
+                            {
+                                forms.push(rel);
                             }
                         }
                         forms.push(joined);

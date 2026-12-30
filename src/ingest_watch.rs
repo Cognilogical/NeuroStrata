@@ -600,10 +600,10 @@ fn translate_native_event(
                     // events, so both of their sides are re-checked (NF2).
                     // A reused cookie consumes its newest half in this root,
                     // never an older From that would mis-pair (P3-1).
-                    if let Some(root) = watch_root.as_ref() {
-                        if let Some(key) = newest_pending_in_root(&pending, root, cookie) {
-                            return pending.remove(&key).map(|half| (key.from, half.at));
-                        }
+                    if let Some(root) = watch_root.as_ref()
+                        && let Some(key) = newest_pending_in_root(&pending, root, cookie)
+                    {
+                        return pending.remove(&key).map(|half| (key.from, half.at));
                     }
                     // A move across a watched-root boundary (outer <-> nested)
                     // is one rename whose two sides land in different
@@ -937,18 +937,17 @@ impl NotifyEventSource {
         let dropped_roots_clone = Arc::clone(&dropped_roots);
         let tx_clone = tx.clone();
         let watcher = notify::recommended_watcher(move |res: Result<Event, Error>| {
-            if let Ok(ev) = res {
-                if let Some(watch_event) =
+            if let Ok(ev) = res
+                && let Some(watch_event) =
                     translate_native_event(&ev, &pending_renames_clone, &watched_roots_clone)
-                {
-                    enqueue_coalesced(
-                        &tx_clone,
-                        &queued_paths_clone,
-                        &dropped_roots_clone,
-                        &watched_roots_clone,
-                        watch_event,
-                    );
-                }
+            {
+                enqueue_coalesced(
+                    &tx_clone,
+                    &queued_paths_clone,
+                    &dropped_roots_clone,
+                    &watched_roots_clone,
+                    watch_event,
+                );
             }
         })?;
         Ok(NotifyEventSource {
@@ -1014,10 +1013,8 @@ impl WatchEventSource for NotifyEventSource {
                 .map_err(|err| format!("could not watch {}: {err}", normalized.display()))
         })();
         if let Err(err) = watch_result {
-            if newly_registered {
-                if let Ok(mut roots) = self.watched_roots.lock() {
-                    roots.remove(&normalized);
-                }
+            if newly_registered && let Ok(mut roots) = self.watched_roots.lock() {
+                roots.remove(&normalized);
             }
             return Err(err);
         }
@@ -1980,10 +1977,10 @@ impl IngestWatchService {
         entries.sort();
         let mut roots = Vec::new();
         for (entry_namespace, entry_path) in entries {
-            if let Some(filter) = namespace {
-                if entry_namespace != filter {
-                    continue;
-                }
+            if let Some(filter) = namespace
+                && entry_namespace != filter
+            {
+                continue;
             }
             let runtime = state
                 .roots
@@ -2127,10 +2124,10 @@ impl IngestWatchService {
             if active.contains(key) || now < *at || due.contains(key) {
                 continue;
             }
-            if let Some(burst) = bursts.get(key) {
-                if !flush_due(burst.first, burst.last, now) {
-                    continue;
-                }
+            if let Some(burst) = bursts.get(key)
+                && !flush_due(burst.first, burst.last, now)
+            {
+                continue;
             }
             due.push(key.clone());
         }
@@ -2178,10 +2175,11 @@ impl IngestWatchService {
                     earliest = candidate;
                 }
             }
-            if let Some(retry) = retries.get(&key) {
-                if *retry > now && *retry < earliest {
-                    earliest = *retry;
-                }
+            if let Some(retry) = retries.get(&key)
+                && *retry > now
+                && *retry < earliest
+            {
+                earliest = *retry;
             }
         }
         earliest
@@ -2259,12 +2257,10 @@ impl IngestWatchService {
             // re-created one for a root that is already gone (P3-3).
             let mut state = self.lock_state()?;
             let root_exists = state.roots.contains_key(key);
-            if root_exists {
-                if let Some(at) = retry_at {
-                    self.lock_retry_at()
-                        .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?
-                        .insert(key.clone(), at);
-                }
+            if root_exists && let Some(at) = retry_at {
+                self.lock_retry_at()
+                    .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?
+                    .insert(key.clone(), at);
             }
             let mut bursts = self
                 .lock_bursts()

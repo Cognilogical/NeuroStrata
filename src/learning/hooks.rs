@@ -95,17 +95,17 @@ fn recorded_trigger(task: &MemoryPayload, receipts: &[ActionReceiptPayload]) -> 
         task.metadata.get("trigger"),
         task_obj.and_then(|t| t.get("trigger")),
     ] {
-        if let Some(s) = v.and_then(Value::as_str) {
-            if !s.trim().is_empty() {
-                return s.trim().to_string();
-            }
+        if let Some(s) = v.and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
         }
     }
     for r in receipts {
-        if let Some(s) = r.params.get("trigger").and_then(Value::as_str) {
-            if !s.trim().is_empty() {
-                return s.trim().to_string();
-            }
+        if let Some(s) = r.params.get("trigger").and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
         }
     }
     String::new()
@@ -257,10 +257,10 @@ fn referenced_ids_from_ledger(
         if attributed.is_empty() {
             continue;
         }
-        if let Some(tid) = task_id {
-            if attributed != tid {
-                continue;
-            }
+        if let Some(tid) = task_id
+            && attributed != tid
+        {
+            continue;
         }
         for key in [
             "returned_ids",
@@ -1299,10 +1299,10 @@ mod tests {
         // Non-completed task delta: no positive.
         let mut r = receipt_row("r1", "t1", "do-thing", false);
         if let Some(ar) = r.payload.metadata.get_mut("action_receipt") {
-            if let Some(deltas) = ar.get_mut("task_deltas").and_then(|v| v.as_array_mut()) {
-                if let Some(d) = deltas.first_mut() {
-                    d["after_status"] = j!("in_progress");
-                }
+            if let Some(deltas) = ar.get_mut("task_deltas").and_then(|v| v.as_array_mut())
+                && let Some(d) = deltas.first_mut()
+            {
+                d["after_status"] = j!("in_progress");
             }
         }
         let outcome = ActionApplyOutcome::Applied {

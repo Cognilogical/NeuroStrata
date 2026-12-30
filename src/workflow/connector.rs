@@ -150,35 +150,35 @@ impl WorkflowConnector for GitWorkflowConnector {
         // committed_diff_range): a clean/committed checkout — CI, a merged
         // PR, the strict task gate — must not report an empty changed set.
         if let Some(range) = committed_diff_range(root) {
-            if let Some(out) = run_git(root, &["diff", "--name-only", &range]) {
-                if out.status.success() {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        let norm = normalize_path(line);
-                        if !norm.is_empty() {
-                            paths.insert(norm);
-                        }
+            if let Some(out) = run_git(root, &["diff", "--name-only", &range])
+                && out.status.success()
+            {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let norm = normalize_path(line);
+                    if !norm.is_empty() {
+                        paths.insert(norm);
                     }
                 }
             }
         }
-        if let Some(out) = run_git(root, &["status", "--porcelain"]) {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    if line.len() < 4 {
-                        continue;
+        if let Some(out) = run_git(root, &["status", "--porcelain"])
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let path = &line[3..];
+                if let Some(arrow) = path.find(" -> ") {
+                    let new = &path[arrow + 4..];
+                    let norm = normalize_path(new);
+                    if !norm.is_empty() {
+                        paths.insert(norm);
                     }
-                    let path = &line[3..];
-                    if let Some(arrow) = path.find(" -> ") {
-                        let new = &path[arrow + 4..];
-                        let norm = normalize_path(new);
-                        if !norm.is_empty() {
-                            paths.insert(norm);
-                        }
-                    } else {
-                        let norm = normalize_path(path);
-                        if !norm.is_empty() {
-                            paths.insert(norm);
-                        }
+                } else {
+                    let norm = normalize_path(path);
+                    if !norm.is_empty() {
+                        paths.insert(norm);
                     }
                 }
             }
@@ -432,19 +432,19 @@ impl WorkflowConnector for ManifestWorkflowConnector {
 pub fn resolve_workflow_connector(root: &Path) -> Box<dyn WorkflowConnector> {
     if let Ok(env_path) = std::env::var("NEUROSTRATA_WORKFLOW_CONNECTOR_FILE") {
         let env_path = PathBuf::from(env_path);
-        if env_path.is_file() {
-            if let Ok(connector) = ManifestWorkflowConnector::from_file(&env_path) {
-                return Box::new(connector);
-            }
+        if env_path.is_file()
+            && let Ok(connector) = ManifestWorkflowConnector::from_file(&env_path)
+        {
+            return Box::new(connector);
         }
     }
     let mut path = root.to_path_buf();
     for _ in 0..4 {
         let candidate = path.join(".NeuroStrata").join("workflow-connector.json");
-        if candidate.is_file() {
-            if let Ok(connector) = ManifestWorkflowConnector::from_file(root) {
-                return Box::new(connector);
-            }
+        if candidate.is_file()
+            && let Ok(connector) = ManifestWorkflowConnector::from_file(root)
+        {
+            return Box::new(connector);
         }
         path.pop();
     }

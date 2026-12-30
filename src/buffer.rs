@@ -173,14 +173,14 @@ pub(crate) fn append_entry(
     // it exists either — no link can have been planted — and the
     // post-creation check below remains the authority.
     if let Ok(canonical_root) = std::fs::canonicalize(project_root) {
-        if let Some(judged) = judged_resolution(&sessions_path) {
-            if !judged.starts_with(&canonical_root) {
-                return Err(sessions_outside_root(
-                    &sessions_path,
-                    &judged,
-                    &canonical_root,
-                ));
-            }
+        if let Some(judged) = judged_resolution(&sessions_path)
+            && !judged.starts_with(&canonical_root)
+        {
+            return Err(sessions_outside_root(
+                &sessions_path,
+                &judged,
+                &canonical_root,
+            ));
         }
     }
     std::fs::create_dir_all(&sessions_path)?;
@@ -194,17 +194,17 @@ pub(crate) fn append_entry(
         ));
     }
     let current = sessions.join("current.md");
-    if let Ok(link) = std::fs::symlink_metadata(&current) {
-        if link.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "refused: the session file {} is a symlink — the episodic \
+    if let Ok(link) = std::fs::symlink_metadata(&current)
+        && link.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refused: the session file {} is a symlink — the episodic \
                      buffer never writes through a link; nothing was written",
-                    current.display()
-                ),
-            ));
-        }
+                current.display()
+            ),
+        ));
     }
 
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");

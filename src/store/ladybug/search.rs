@@ -214,10 +214,11 @@ pub(super) fn rows_by_id<'a>(
 /// `legacy_alias_in_conn` is the writer's form and refuses protected rows,
 /// which a read must still find.
 fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result<Option<String>> {
-    if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
-        if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
-            return Ok(None);
-        }
+    if let Some((scoped_namespace, generation, _)) = split_scoped_id(id)
+        && scoped_namespace == namespace
+        && generation_is_closed(conn, namespace, generation)?
+    {
+        return Ok(None);
     }
     let canonical_id =
         crate::parser::ingest::qualified_id(namespace, logical_path_in_namespace(id, namespace));
@@ -473,8 +474,8 @@ pub(super) async fn search_inner_with_prefilter(
                 {
                     hybrid_lexical_primaries = tantivy_out.results;
                 }
-                if hybrid_lexical_primaries.is_empty() {
-                    if let Ok(fts_out) = store
+                if hybrid_lexical_primaries.is_empty()
+                    && let Ok(fts_out) = store
                         .search_lexical(crate::traits::LexicalSearchRequest {
                             namespace: &namespace,
                             query: q,
@@ -486,17 +487,16 @@ pub(super) async fn search_inner_with_prefilter(
                             fuzzy_max_distance: 1,
                         })
                         .await
-                    {
-                        hybrid_lexical_primaries = fts_out
-                            .results
-                            .into_iter()
-                            .filter(|r| {
-                                include_code_ast
-                                    || (r.payload.memory_type != "code_ast"
-                                        && r.payload.memory_type != "doc_section")
-                            })
-                            .collect();
-                    }
+                {
+                    hybrid_lexical_primaries = fts_out
+                        .results
+                        .into_iter()
+                        .filter(|r| {
+                            include_code_ast
+                                || (r.payload.memory_type != "code_ast"
+                                    && r.payload.memory_type != "doc_section")
+                        })
+                        .collect();
                 }
             }
         }
@@ -608,10 +608,12 @@ pub(super) async fn search_inner_with_prefilter(
                                 for t in &targets {
                                     let tl = t.to_lowercase();
                                     if location_l == tl || content_l == tl { matched = true; break; }
-                                    if let Some(sym) = &symbol { if *sym == tl { matched = true; break; } }
+                                    if let Some(sym) = &symbol
+    && *sym == tl {  matched = true; break; }
                                     if let Some(obj) = metadata_val.as_object() {
                                         for (_k, v) in obj.iter() {
-                                            if let Some(s) = v.as_str() { if s.to_lowercase() == tl { matched = true; break; } }
+                                            if let Some(s) = v.as_str()
+    && s.to_lowercase() == tl {  matched = true; break; }
                                         }
                                         if matched { break; }
                                     }
@@ -846,8 +848,9 @@ pub(super) async fn search_inner_with_prefilter(
                 // closeness to the top-ranked primary earns a small distance
                 // bonus, scaled by the model's own weight and a tenth of the
                 // raw distance so the tie-breaker stays a tie-breaker.
-                if let Some(ref model) = kge_model {
-                    if let Some(first_primary_id) = all_primaries.first().map(|p: &SearchResult| p.id.clone()) {
+                if let Some(ref model) = kge_model
+    && let Some(first_primary_id) = all_primaries.first().map(|p: &SearchResult| p.id.clone()) {
+
                         let kge_norm = model.normalized_structural_distance(&first_primary_id, &id);
                         if kge_norm < 1.0 {
                             let boost = (1.0 - kge_norm)
@@ -857,7 +860,6 @@ pub(super) async fn search_inner_with_prefilter(
                             boosted_distance -= boost;
                         }
                     }
-                }
 
                 let sr = SearchResult {
                     id: id.clone(),

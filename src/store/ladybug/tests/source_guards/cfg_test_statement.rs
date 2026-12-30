@@ -133,8 +133,8 @@ pub(in crate::store::ladybug::tests) fn cfg_test_statement_start(
             return Ok(false);
         };
         let next = skip_rust_ws(bytes, ident_end);
-        if let Some(&next_byte) = bytes.get(next) {
-            if matches!(
+        if let Some(&next_byte) = bytes.get(next)
+            && matches!(
                 next_byte,
                 b'.' | b':'
                     | b'('
@@ -157,9 +157,9 @@ pub(in crate::store::ladybug::tests) fn cfg_test_statement_start(
                     | b'&'
                     | b'|'
                     | b'^'
-            ) {
-                return Ok(true);
-            }
+            )
+        {
+            return Ok(true);
         }
         return Ok(false);
     }

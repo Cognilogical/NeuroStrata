@@ -217,17 +217,16 @@ impl WasmStore {
                         });
                         continue;
                     }
-                    if let Some(expected) = &existing.embedding_id {
-                        if !expected.is_empty()
-                            && rec.embedding_id.as_deref().map_or(true, |e| e != expected)
-                        {
-                            skipped += 1;
-                            warnings.push(LoadWarning {
-                                id: id.clone(),
-                                reason: "EmbeddingMismatch".to_string(),
-                            });
-                            continue;
-                        }
+                    if let Some(expected) = &existing.embedding_id
+                        && !expected.is_empty()
+                        && rec.embedding_id.as_deref().map_or(true, |e| e != expected)
+                    {
+                        skipped += 1;
+                        warnings.push(LoadWarning {
+                            id: id.clone(),
+                            reason: "EmbeddingMismatch".to_string(),
+                        });
+                        continue;
                     }
                 }
             }
@@ -235,10 +234,10 @@ impl WasmStore {
                 .namespaces
                 .entry(ns.clone())
                 .or_insert_with(NamespaceData::new);
-            if let Some(vec) = &rec.vector {
-                if ns_data.vector_dims.is_none() {
-                    ns_data.vector_dims = Some(vec.len());
-                }
+            if let Some(vec) = &rec.vector
+                && ns_data.vector_dims.is_none()
+            {
+                ns_data.vector_dims = Some(vec.len());
             }
             // Backfill so a first record with `embedding_id: None` does not
             // permanently block a later record from establishing it.
@@ -437,10 +436,10 @@ impl WasmEngine {
             include_structural: false,
         };
         if let Some(ns) = self.store.namespaces.get(namespace) {
-            if let Some(rec) = ns.records.get(id) {
-                if is_visible(rec, self.store.now_unix, &opts) {
-                    return serde_json::to_string(rec).unwrap();
-                }
+            if let Some(rec) = ns.records.get(id)
+                && is_visible(rec, self.store.now_unix, &opts)
+            {
+                return serde_json::to_string(rec).unwrap();
             }
         }
         "null".to_string()
@@ -665,14 +664,14 @@ impl WasmEngine {
             if !is_visible(rec, self.store.now_unix, &opts) {
                 continue;
             }
-            if let Some(vec) = &rec.vector {
-                if vec.len() == expected_dims {
-                    let score = cosine_similarity(query_vec, vec);
-                    hits.push(SearchHit {
-                        id: rec.id.clone(),
-                        score,
-                    });
-                }
+            if let Some(vec) = &rec.vector
+                && vec.len() == expected_dims
+            {
+                let score = cosine_similarity(query_vec, vec);
+                hits.push(SearchHit {
+                    id: rec.id.clone(),
+                    score,
+                });
             }
         }
         hits.sort_by(|a, b| {

@@ -140,11 +140,10 @@ async fn upsert_times_out_to_caller_but_committing_task_records_first_data() {
     while std::time::Instant::now() < deadline {
         if let crate::model_choice::StoreStateRead::Recorded(state) =
             crate::model_choice::read_store_state(&fx.db)
+            && state.has_data
         {
-            if state.has_data {
-                flipped = true;
-                break;
-            }
+            flipped = true;
+            break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

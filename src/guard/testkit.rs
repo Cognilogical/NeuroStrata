@@ -577,16 +577,17 @@ impl VectorStore for MockStore {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
         if let Some((ns, listed_type, failure, left)) =
             self.list_failure.lock().expect("mock store lock").as_mut()
+            && ns == namespace
+            && Some(listed_type.as_str()) == memory_type
+            && *left > 0
         {
-            if ns == namespace && Some(listed_type.as_str()) == memory_type && *left > 0 {
-                *left -= 1;
-                return Err(match failure {
-                    ListFailure::Busy => {
-                        crate::store::ladybug::StoreBusy::for_tests("listing rows", false)
-                    }
-                    ListFailure::Other => anyhow::anyhow!("mock list failure"),
-                });
-            }
+            *left -= 1;
+            return Err(match failure {
+                ListFailure::Busy => {
+                    crate::store::ladybug::StoreBusy::for_tests("listing rows", false)
+                }
+                ListFailure::Other => anyhow::anyhow!("mock list failure"),
+            });
         }
         let rows = self.rows.lock().expect("mock store lock");
         Ok(rows
@@ -617,14 +618,12 @@ impl VectorStore for MockStore {
             .lock()
             .expect("mock store lock")
             .as_ref()
-        {
-            if failing
+            && failing
                 .iter()
                 .map(String::as_str)
                 .eq(namespaces.iter().copied())
-            {
-                return Err(anyhow::anyhow!("MockStore get_many configured to fail"));
-            }
+        {
+            return Err(anyhow::anyhow!("MockStore get_many configured to fail"));
         }
         let mut out = Vec::new();
         for namespace in namespaces {

@@ -563,11 +563,11 @@ fn parse_markdown_sections(content: &str) -> Vec<DocSection> {
                     let after = &r[start..];
                     if let Some(bracket_end) = after.find(']') {
                         let rest2 = &after[bracket_end + 1..];
-                        if rest2.starts_with('(') {
-                            if let Some(paren_end) = rest2.find(')') {
-                                let url = &rest2[1..paren_end];
-                                links.push(url.to_string());
-                            }
+                        if rest2.starts_with('(')
+                            && let Some(paren_end) = rest2.find(')')
+                        {
+                            let url = &rest2[1..paren_end];
+                            links.push(url.to_string());
                         }
                         r = &after[bracket_end + 1..];
                     } else {
@@ -871,10 +871,10 @@ fn process_walked_entry(
 
     // Incremental skip.
     if !force_reparse {
-        if let Some(prev_hash) = prev_file_map.get(&entry.node_path) {
-            if prev_hash == &file_sha256 {
-                return Ok(ProcessedEntry::UnchangedFile { file_sha256 });
-            }
+        if let Some(prev_hash) = prev_file_map.get(&entry.node_path)
+            && prev_hash == &file_sha256
+        {
+            return Ok(ProcessedEntry::UnchangedFile { file_sha256 });
         }
     }
 
@@ -897,14 +897,14 @@ fn process_walked_entry(
     } else {
         None
     };
-    if let Some(text) = &scan_text {
-        if let Some(reason) = scan_for_ingest(text) {
-            return Ok(ProcessedEntry::SecretSkipped {
-                reason,
-                had_previous: prev_file_map.contains_key(&entry.node_path),
-                file_sha256,
-            });
-        }
+    if let Some(text) = &scan_text
+        && let Some(reason) = scan_for_ingest(text)
+    {
+        return Ok(ProcessedEntry::SecretSkipped {
+            reason,
+            had_previous: prev_file_map.contains_key(&entry.node_path),
+            file_sha256,
+        });
     }
 
     // ParsedFile.
@@ -1346,32 +1346,32 @@ fn replay_processed_entry(
                 return Err(anyhow::anyhow!("ingest consumer dropped: {}", e));
             }
 
-            if !doc_sections.is_empty() {
-                if let Err(e) = state.tx.blocking_send(IngestItem::DocSections {
+            if !doc_sections.is_empty()
+                && let Err(e) = state.tx.blocking_send(IngestItem::DocSections {
                     node_path: entry.node_path.clone(),
                     sections: doc_sections,
                     file_sha256: file_sha256.clone(),
-                }) {
-                    return Err(anyhow::anyhow!("ingest consumer dropped: {}", e));
-                }
+                })
+            {
+                return Err(anyhow::anyhow!("ingest consumer dropped: {}", e));
             }
 
             if !imports.is_empty() {
                 state.raw_imports.insert(entry.node_path.clone(), imports);
             }
 
-            if !symbols.is_empty() {
-                if let Some(ln) = lang_name {
-                    let path_display = entry.path_str.clone();
-                    if let Err(e) = state.tx.blocking_send(IngestItem::ParsedSymbols {
-                        node_path: entry.node_path.clone(),
-                        lang_name: ln,
-                        symbols,
-                        path_display,
-                        file_sha256: file_sha256.clone(),
-                    }) {
-                        return Err(anyhow::anyhow!("ingest consumer dropped: {}", e));
-                    }
+            if !symbols.is_empty()
+                && let Some(ln) = lang_name
+            {
+                let path_display = entry.path_str.clone();
+                if let Err(e) = state.tx.blocking_send(IngestItem::ParsedSymbols {
+                    node_path: entry.node_path.clone(),
+                    lang_name: ln,
+                    symbols,
+                    path_display,
+                    file_sha256: file_sha256.clone(),
+                }) {
+                    return Err(anyhow::anyhow!("ingest consumer dropped: {}", e));
                 }
             }
         }
@@ -2681,18 +2681,18 @@ pub async fn ingest_directory(
                                 calls: sym_calls,
                             });
                         }
-                    } else if row_kind == "file" && !dependency_map.contains_key(&file_path) {
-                        if let Some(arr) =
+                    } else if row_kind == "file"
+                        && !dependency_map.contains_key(&file_path)
+                        && let Some(arr) =
                             payload.metadata.get("imports").and_then(|v| v.as_array())
-                        {
-                            let targets: Vec<String> = arr
-                                .iter()
-                                .filter_map(|v| v.as_str().map(String::from))
-                                .filter(|p| current_paths.contains(p))
-                                .collect();
-                            if !targets.is_empty() {
-                                dependency_map.insert(file_path.clone(), targets);
-                            }
+                    {
+                        let targets: Vec<String> = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .filter(|p| current_paths.contains(p))
+                            .collect();
+                        if !targets.is_empty() {
+                            dependency_map.insert(file_path.clone(), targets);
                         }
                     }
                     if let Err(e) = vector_store.upsert(namespace, &new_id, vec, payload).await {
@@ -8724,17 +8724,16 @@ pub async fn dry_run_directory(
             if let Some(ts_lang) = get_language(&ln) {
                 parseable += 1;
                 let mut parser = tree_sitter::Parser::new();
-                if parser.set_language(&ts_lang).is_ok() {
-                    if let Some(tree) = parser.parse(&content, None) {
-                        let schema_lang = &schema.languages[&ln];
-                        for (_qname, qstr) in &schema_lang.queries {
-                            if let Ok(q) = tree_sitter::Query::new(&ts_lang, qstr) {
-                                let mut cursor = tree_sitter::QueryCursor::new();
-                                let mut iter =
-                                    cursor.matches(&q, tree.root_node(), content.as_bytes());
-                                while let Some(_) = iter.next() {
-                                    symbols += 1;
-                                }
+                if parser.set_language(&ts_lang).is_ok()
+                    && let Some(tree) = parser.parse(&content, None)
+                {
+                    let schema_lang = &schema.languages[&ln];
+                    for (_qname, qstr) in &schema_lang.queries {
+                        if let Ok(q) = tree_sitter::Query::new(&ts_lang, qstr) {
+                            let mut cursor = tree_sitter::QueryCursor::new();
+                            let mut iter = cursor.matches(&q, tree.root_node(), content.as_bytes());
+                            while let Some(_) = iter.next() {
+                                symbols += 1;
                             }
                         }
                     }

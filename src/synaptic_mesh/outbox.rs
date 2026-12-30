@@ -410,14 +410,14 @@ impl Outbox {
                 );
                 return Ok(());
             }
-        } else if let Some(seq) = entry.bus_seq {
-            if self.is_bus_seq_committed(seq)? {
-                tracing::debug!(
-                    seq,
-                    "mesh outbox: skipping an append for an already-committed bus sequence"
-                );
-                return Ok(());
-            }
+        } else if let Some(seq) = entry.bus_seq
+            && self.is_bus_seq_committed(seq)?
+        {
+            tracing::debug!(
+                seq,
+                "mesh outbox: skipping an append for an already-committed bus sequence"
+            );
+            return Ok(());
         }
         let mut line = serde_json::to_string(entry)
             .map_err(|e| format!("outbox entry could not be serialised: {e}"))?;

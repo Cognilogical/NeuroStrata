@@ -867,12 +867,11 @@ impl LadybugStore {
                         if let Some(by) = metadata
                             .get("superseded_by")
                             .and_then(|v| v.as_str())
-                        {
-                            if !by.is_empty()
+    && !by.is_empty()
                                 && !crate::registry::is_registry_row(&metadata)
                                 && is_active_id(by, &active_gens)
-                                && !seen.contains(by)
-                            {
+                                && !seen.contains(by) {
+
                                 let safe_by = escape_ladybug_string(by);
                                 let target_q = format!(
                                     "MATCH (t:Memory) WHERE t.id = '{safe_by}' AND t.namespace = '{safe_ns}' RETURN t.id, t.content, t.memory_type, t.metadata LIMIT 1"
@@ -923,7 +922,6 @@ impl LadybugStore {
                                     }
                                 }
                             }
-                        }
                     }
                 }
 

@@ -211,15 +211,13 @@ impl AttentionFilter {
                     | "neurostrata_task_update"
                     | "neurostrata_task_create"
                     | "neurostrata_task_complete"
-            ) {
-                if let Some(tid) = arguments
-                    .get("id")
-                    .or_else(|| arguments.get("task_id"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    ws.active_task_ids.insert(tid.to_string());
-                }
+            ) && let Some(tid) = arguments
+                .get("id")
+                .or_else(|| arguments.get("task_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                ws.active_task_ids.insert(tid.to_string());
             }
 
             if let Some(fp) = arguments

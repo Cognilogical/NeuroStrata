@@ -376,10 +376,10 @@ async fn a_failed_rebuild_swap_restores_the_original_tables() {
         .expect("restored Memory catalog")
     {
         let row = row.row_result().expect("table_info row");
-        if matches!(row.get(4), Some(lbug::Value::Bool(true))) {
-            if let Some(lbug::Value::String(name)) = row.get(1) {
-                pk_columns.push(name.clone());
-            }
+        if matches!(row.get(4), Some(lbug::Value::Bool(true)))
+            && let Some(lbug::Value::String(name)) = row.get(1)
+        {
+            pk_columns.push(name.clone());
         }
     }
     assert_eq!(

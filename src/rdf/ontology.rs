@@ -837,11 +837,11 @@ impl OntologyIndex {
 
     pub fn alt_labels_for(&self, symbol: &str) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        if let Some(slug) = self.canonical_slug(symbol) {
-            if let Some(alt) = self.alt_labels.get(&slug) {
-                for a in alt {
-                    out.insert(a.clone());
-                }
+        if let Some(slug) = self.canonical_slug(symbol)
+            && let Some(alt) = self.alt_labels.get(&slug)
+        {
+            for a in alt {
+                out.insert(a.clone());
             }
         }
         // Direct lookup for symbols not yet registered as domain slugs
@@ -1049,40 +1049,40 @@ impl OntologyIndex {
                 {
                     return None;
                 }
-                if let Some(v) = payload.metadata.get("valid_to") {
-                    if !v.is_null() {
-                        let retired = v.as_i64().map(|ts| ts > 0 && ts <= now_ts).unwrap_or(true);
-                        if retired {
-                            return None;
-                        }
+                if let Some(v) = payload.metadata.get("valid_to")
+                    && !v.is_null()
+                {
+                    let retired = v.as_i64().map(|ts| ts > 0 && ts <= now_ts).unwrap_or(true);
+                    if retired {
+                        return None;
                     }
                 }
                 if crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata) {
                     return None;
                 }
                 // Privacy-safe OntologyIndex hydration: exclude any concept row with a non-public access_policy.
-                if let Some(ap) = payload.metadata.get("access_policy") {
-                    if !ap.is_null() {
-                        let is_public = match ap.as_object() {
-                            Some(obj) if obj.is_empty() => true,
-                            Some(obj) => {
-                                obj.get("public").and_then(|v| v.as_bool()) == Some(true)
-                                    && obj
-                                        .get("allowed_users")
-                                        .and_then(|v| v.as_array())
-                                        .map(|a| a.is_empty())
-                                        .unwrap_or(true)
-                                    && obj
-                                        .get("allowed_roles")
-                                        .and_then(|v| v.as_array())
-                                        .map(|a| a.is_empty())
-                                        .unwrap_or(true)
-                            }
-                            None => false,
-                        };
-                        if !is_public {
-                            return None;
+                if let Some(ap) = payload.metadata.get("access_policy")
+                    && !ap.is_null()
+                {
+                    let is_public = match ap.as_object() {
+                        Some(obj) if obj.is_empty() => true,
+                        Some(obj) => {
+                            obj.get("public").and_then(|v| v.as_bool()) == Some(true)
+                                && obj
+                                    .get("allowed_users")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| a.is_empty())
+                                    .unwrap_or(true)
+                                && obj
+                                    .get("allowed_roles")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| a.is_empty())
+                                    .unwrap_or(true)
                         }
+                        None => false,
+                    };
+                    if !is_public {
+                        return None;
                     }
                 }
                 let vf = payload
@@ -1547,15 +1547,15 @@ impl OntologyIndex {
                 }
                 OWL_EQUIVALENT_CLASS => {
                     if let (Some(s), Some(o)) = (&subject, &object) {
-                        if let Some(previous) = self.equivalent_of(s) {
-                            if &previous != o {
-                                tracing::warn!(
-                                    "ontology source '{}' overrides equivalence for '{}' (was '{}')",
-                                    source_id,
-                                    s,
-                                    previous
-                                );
-                            }
+                        if let Some(previous) = self.equivalent_of(s)
+                            && &previous != o
+                        {
+                            tracing::warn!(
+                                "ontology source '{}' overrides equivalence for '{}' (was '{}')",
+                                source_id,
+                                s,
+                                previous
+                            );
                         }
                         self.add_equivalent(s, o);
                         self.add_equivalent_class(s, o);
@@ -1783,13 +1783,13 @@ impl OntologyIndex {
             Some(v) => v.clone(),
             None => {
                 // Check min_count
-                if let Some(min) = shape.min_counts.get(path) {
-                    if *min > 0 {
-                        out.push(ShaclViolation {
-                            field: path.to_string(),
-                            why: format!("{} is required (minCount {})", path, min),
-                        });
-                    }
+                if let Some(min) = shape.min_counts.get(path)
+                    && *min > 0
+                {
+                    out.push(ShaclViolation {
+                        field: path.to_string(),
+                        why: format!("{} is required (minCount {})", path, min),
+                    });
                 }
                 return out;
             }
@@ -1864,16 +1864,16 @@ impl OntologyIndex {
                 }
             } else if let Some(arr) = value.as_array() {
                 for item in arr {
-                    if let Some(item_s) = item.as_str() {
-                        if !allowed.iter().any(|a| a == item_s) {
-                            out.push(ShaclViolation {
-                                field: path.to_string(),
-                                why: format!(
-                                    "{} value '{}' not in allowed values {:?}",
-                                    path, item_s, allowed
-                                ),
-                            });
-                        }
+                    if let Some(item_s) = item.as_str()
+                        && !allowed.iter().any(|a| a == item_s)
+                    {
+                        out.push(ShaclViolation {
+                            field: path.to_string(),
+                            why: format!(
+                                "{} value '{}' not in allowed values {:?}",
+                                path, item_s, allowed
+                            ),
+                        });
                     }
                 }
             }
@@ -2056,10 +2056,10 @@ fn shape_subject_closure(triples: &[oxrdf::Triple], roots: &BTreeSet<String>) ->
             if !remove.contains(&subject_key(&triple.subject)) {
                 continue;
             }
-            if let oxrdf::Term::BlankNode(node) = &triple.object {
-                if remove.insert(format!("_:{}", node.as_str())) {
-                    changed = true;
-                }
+            if let oxrdf::Term::BlankNode(node) = &triple.object
+                && remove.insert(format!("_:{}", node.as_str()))
+            {
+                changed = true;
             }
         }
         if !changed {
@@ -2078,17 +2078,17 @@ fn overlay_index_map<K, V>(
     V: PartialEq + Clone + std::fmt::Debug,
 {
     for (key, value) in higher {
-        if let Some(previous) = lower.get(key) {
-            if previous != value {
-                tracing::warn!(
-                    "ontology source '{}' overrides {} {:?} from an earlier source: {:?} -> {:?}",
-                    source_id,
-                    label,
-                    key,
-                    previous,
-                    value
-                );
-            }
+        if let Some(previous) = lower.get(key)
+            && previous != value
+        {
+            tracing::warn!(
+                "ontology source '{}' overrides {} {:?} from an earlier source: {:?} -> {:?}",
+                source_id,
+                label,
+                key,
+                previous,
+                value
+            );
         }
         lower.insert(key.clone(), value.clone());
     }

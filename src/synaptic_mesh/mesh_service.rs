@@ -48,13 +48,13 @@ pub fn resolve_node_id_at(home: &Path) -> String {
         }
     }
     let fresh = Uuid::new_v4().to_string();
-    if let Some(dir) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            tracing::warn!(
-                "mesh-node-id dir {} could not be created: {e}",
-                dir.display()
-            );
-        }
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        tracing::warn!(
+            "mesh-node-id dir {} could not be created: {e}",
+            dir.display()
+        );
     }
     if let Err(e) = std::fs::write(&path, format!("{}\n", fresh)) {
         tracing::warn!("mesh-node-id write to {} failed: {e}", path.display());
@@ -773,10 +773,10 @@ impl StorageApi for MeshService {
         // restart: when the cached manifest says "no remote", re-read it from
         // disk and adopt the fresher storage if a remote now exists.
         if storage.manifest().remote.is_none() {
-            if let Ok(refreshed) = MeshStorage::open(storage.root()) {
-                if refreshed.manifest().remote.is_some() {
-                    *storage = refreshed;
-                }
+            if let Ok(refreshed) = MeshStorage::open(storage.root())
+                && refreshed.manifest().remote.is_some()
+            {
+                *storage = refreshed;
             }
         }
         // Ordering matters: a mesh with no remote is a CONFIG error and must

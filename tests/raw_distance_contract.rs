@@ -811,15 +811,15 @@ fn lex_rust(src: &str) -> Result<Vec<Tok>, String> {
         } else {
             None
         };
-        if let Some(quote) = char_prefix {
-            if let Some(end) = char_literal_end(bytes, quote)? {
-                out.push(Tok {
-                    kind: TokKind::Literal,
-                    text: src[i..end].to_string(),
-                });
-                i = end;
-                continue;
-            }
+        if let Some(quote) = char_prefix
+            && let Some(end) = char_literal_end(bytes, quote)?
+        {
+            out.push(Tok {
+                kind: TokKind::Literal,
+                text: src[i..end].to_string(),
+            });
+            i = end;
+            continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
@@ -3428,12 +3428,12 @@ fn fn_names_in_impl_block(block: &[Tok]) -> Vec<String> {
             }
         }
         if depth == 0 && tokens_ident_is(block, i, "fn") {
-            if let Some(next) = block.get(i + 1) {
-                if next.kind == TokKind::Ident {
-                    names.push(next.text.clone());
-                    i += 2;
-                    continue;
-                }
+            if let Some(next) = block.get(i + 1)
+                && next.kind == TokKind::Ident
+            {
+                names.push(next.text.clone());
+                i += 2;
+                continue;
             }
         }
         i += 1;

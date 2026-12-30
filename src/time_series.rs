@@ -90,11 +90,11 @@ fn split_metric_sample_id(id: &str) -> (Option<&str>, Option<&str>, Option<&str>
     let first = fields.next();
     let second = fields.next();
     let third = fields.next();
-    if let (Some(f0), Some(f1)) = (first, second) {
-        if MetricKind::from_str(f0).is_ok() {
-            // Legacy unprefixed id: metric :: stage :: ts :: seq
-            return (None, Some(f0), Some(f1));
-        }
+    if let (Some(f0), Some(f1)) = (first, second)
+        && MetricKind::from_str(f0).is_ok()
+    {
+        // Legacy unprefixed id: metric :: stage :: ts :: seq
+        return (None, Some(f0), Some(f1));
     }
     (first, second, third)
 }
@@ -394,10 +394,10 @@ impl TimeSeriesStore {
         let guard = self.series.read().unwrap_or_else(|e| e.into_inner());
         let mut result: Vec<(SeriesKey, Vec<Sample>, u64)> = Vec::new();
         for (key, series) in guard.iter() {
-            if let Some(ns) = namespace {
-                if key.0 != ns {
-                    continue;
-                }
+            if let Some(ns) = namespace
+                && key.0 != ns
+            {
+                continue;
             }
             let samples: Vec<Sample> = series
                 .samples
@@ -483,10 +483,10 @@ impl TimeSeriesStore {
             if id_metric != Some(metric.as_str()) {
                 continue;
             }
-            if let Some(req_stage) = stage {
-                if id_stage != Some(req_stage) {
-                    continue;
-                }
+            if let Some(req_stage) = stage
+                && id_stage != Some(req_stage)
+            {
+                continue;
             }
             // Include DB sample if it matches range
             if from.map_or(true, |f| samp.ts >= f) && to.map_or(true, |t| samp.ts <= t) {

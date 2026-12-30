@@ -197,29 +197,31 @@ impl ActionTypeDefinition {
                         .to_string(),
                 });
             }
-            if let Some(min) = spec.min {
-                if !min.is_finite() {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.bounds"),
-                        why: "min bound must be finite".to_string(),
-                    });
-                }
+            if let Some(min) = spec.min
+                && !min.is_finite()
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.bounds"),
+                    why: "min bound must be finite".to_string(),
+                });
             }
-            if let Some(max) = spec.max {
-                if !max.is_finite() {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.bounds"),
-                        why: "max bound must be finite".to_string(),
-                    });
-                }
+            if let Some(max) = spec.max
+                && !max.is_finite()
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.bounds"),
+                    why: "max bound must be finite".to_string(),
+                });
             }
-            if let (Some(min), Some(max)) = (spec.min, spec.max) {
-                if min.is_finite() && max.is_finite() && min > max {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.bounds"),
-                        why: "min bound must be <= max bound".to_string(),
-                    });
-                }
+            if let (Some(min), Some(max)) = (spec.min, spec.max)
+                && min.is_finite()
+                && max.is_finite()
+                && min > max
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.bounds"),
+                    why: "min bound must be <= max bound".to_string(),
+                });
             }
             if let Some(vals) = &spec.in_values {
                 if vals.is_empty() || vals.iter().any(|v| v.is_empty()) {
@@ -229,21 +231,21 @@ impl ActionTypeDefinition {
                     });
                 }
             }
-            if let Some(tmt) = &spec.target_memory_type {
-                if tmt.trim().is_empty() {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.target_memory_type"),
-                        why: "target_memory_type must be non-empty when set".to_string(),
-                    });
-                }
+            if let Some(tmt) = &spec.target_memory_type
+                && tmt.trim().is_empty()
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.target_memory_type"),
+                    why: "target_memory_type must be non-empty when set".to_string(),
+                });
             }
-            if let Some(tsi) = &spec.target_schema_id {
-                if tsi.trim().is_empty() {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.target_schema_id"),
-                        why: "target_schema_id must be non-empty when set".to_string(),
-                    });
-                }
+            if let Some(tsi) = &spec.target_schema_id
+                && tsi.trim().is_empty()
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.target_schema_id"),
+                    why: "target_schema_id must be non-empty when set".to_string(),
+                });
             }
         }
 
@@ -991,10 +993,9 @@ async fn resolve_namespace_target_row_with_staged(
         .get(namespace, raw_id)
         .await
         .map_err(|e| ActionError::Storage(e.to_string()))?
+        && is_active_payload(&payload, now_ts)
     {
-        if is_active_payload(&payload, now_ts) {
-            return Ok(Some((raw_id.to_string(), payload)));
-        }
+        return Ok(Some((raw_id.to_string(), payload)));
     }
 
     if is_twin_lookup {
@@ -1110,14 +1111,13 @@ pub async fn evaluate_action(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && req != invocation.security.authenticated_principal
         {
-            if req != invocation.security.authenticated_principal {
-                submission_failures.push(ActionSubmissionFailure {
-                    code: "unauthorized_principal".to_string(),
-                    target: "principal".to_string(),
-                    message: "non-admin caller cannot impersonate another principal".to_string(),
-                });
-            }
+            submission_failures.push(ActionSubmissionFailure {
+                code: "unauthorized_principal".to_string(),
+                target: "principal".to_string(),
+                message: "non-admin caller cannot impersonate another principal".to_string(),
+            });
         }
     }
 
@@ -1176,25 +1176,25 @@ pub async fn evaluate_action(
                         });
                         continue;
                     };
-                    if let Some(min) = spec.min {
-                        if f < min {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "out_of_bounds".to_string(),
-                                target: name.clone(),
-                                message: format!("parameter '{name}' is below minimum bound"),
-                            });
-                            continue;
-                        }
+                    if let Some(min) = spec.min
+                        && f < min
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "out_of_bounds".to_string(),
+                            target: name.clone(),
+                            message: format!("parameter '{name}' is below minimum bound"),
+                        });
+                        continue;
                     }
-                    if let Some(max) = spec.max {
-                        if f > max {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "out_of_bounds".to_string(),
-                                target: name.clone(),
-                                message: format!("parameter '{name}' is above maximum bound"),
-                            });
-                            continue;
-                        }
+                    if let Some(max) = spec.max
+                        && f > max
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "out_of_bounds".to_string(),
+                            target: name.clone(),
+                            message: format!("parameter '{name}' is above maximum bound"),
+                        });
+                        continue;
                     }
                     bound_params.insert(name.clone(), serde_json::json!(f));
                     if let Ok(var) = oxrdf::Variable::new(name.as_str()) {
@@ -1226,25 +1226,25 @@ pub async fn evaluate_action(
                         });
                         continue;
                     };
-                    if let Some(min) = spec.min {
-                        if (i as f64) < min {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "out_of_bounds".to_string(),
-                                target: name.clone(),
-                                message: format!("parameter '{name}' is below minimum bound"),
-                            });
-                            continue;
-                        }
+                    if let Some(min) = spec.min
+                        && (i as f64) < min
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "out_of_bounds".to_string(),
+                            target: name.clone(),
+                            message: format!("parameter '{name}' is below minimum bound"),
+                        });
+                        continue;
                     }
-                    if let Some(max) = spec.max {
-                        if (i as f64) > max {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "out_of_bounds".to_string(),
-                                target: name.clone(),
-                                message: format!("parameter '{name}' is above maximum bound"),
-                            });
-                            continue;
-                        }
+                    if let Some(max) = spec.max
+                        && (i as f64) > max
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "out_of_bounds".to_string(),
+                            target: name.clone(),
+                            message: format!("parameter '{name}' is above maximum bound"),
+                        });
+                        continue;
                     }
                     bound_params.insert(name.clone(), serde_json::json!(i));
                     if let Ok(var) = oxrdf::Variable::new(name.as_str()) {
@@ -1261,17 +1261,17 @@ pub async fn evaluate_action(
             },
             "string" => match raw_val {
                 serde_json::Value::String(s) => {
-                    if let Some(allowed) = &spec.in_values {
-                        if !allowed.contains(s) {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "invalid_enum_value".to_string(),
-                                target: name.clone(),
-                                message: format!(
-                                    "parameter '{name}' is not in the allowed enum values"
-                                ),
-                            });
-                            continue;
-                        }
+                    if let Some(allowed) = &spec.in_values
+                        && !allowed.contains(s)
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "invalid_enum_value".to_string(),
+                            target: name.clone(),
+                            message: format!(
+                                "parameter '{name}' is not in the allowed enum values"
+                            ),
+                        });
+                        continue;
                     }
                     bound_params.insert(name.clone(), serde_json::Value::String(s.clone()));
                     if let Ok(var) = oxrdf::Variable::new(name.as_str()) {
@@ -1306,17 +1306,17 @@ pub async fn evaluate_action(
             },
             "memory_id" | "twin_id" => match raw_val {
                 serde_json::Value::String(raw_id) if !raw_id.trim().is_empty() => {
-                    if let Some(allowed) = &spec.in_values {
-                        if !allowed.contains(raw_id) {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "invalid_enum_value".to_string(),
-                                target: name.clone(),
-                                message: format!(
-                                    "parameter '{name}' is not in the allowed enum values"
-                                ),
-                            });
-                            continue;
-                        }
+                    if let Some(allowed) = &spec.in_values
+                        && !allowed.contains(raw_id)
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "invalid_enum_value".to_string(),
+                            target: name.clone(),
+                            message: format!(
+                                "parameter '{name}' is not in the allowed enum values"
+                            ),
+                        });
+                        continue;
                     }
                     let is_twin_lookup = spec.param_type == "twin_id"
                         || spec.target_memory_type.as_deref() == Some("digital_twin");
@@ -1348,10 +1348,10 @@ pub async fn evaluate_action(
                                 None
                             });
                     let mut type_ok = true;
-                    if let Some(exp) = expected_type {
-                        if row_payload.memory_type != exp {
-                            type_ok = false;
-                        }
+                    if let Some(exp) = expected_type
+                        && row_payload.memory_type != exp
+                    {
+                        type_ok = false;
                     }
                     for effect in &definition.effects {
                         match effect {
@@ -1472,32 +1472,31 @@ pub async fn evaluate_action(
     if let Ok(action_rows) = store
         .list(&invocation.namespace, None, Some("action_type"))
         .await
-    {
-        if let Some(def_row) = action_rows.into_iter().rev().find(|r| {
+        && let Some(def_row) = action_rows.into_iter().rev().find(|r| {
             is_active_payload(&r.payload, now_ts)
                 && ActionTypeDefinition::from_payload(&r.payload)
                     .map(|d| d.slug == definition.slug)
                     .unwrap_or(false)
-        }) {
-            let has_explicit_acl =
-                !crate::rebac::extract_acl_with_roles(&def_row.payload.metadata).is_empty();
-            if (targets.is_empty() || has_explicit_acl)
-                && !crate::rebac::can_execute_action_on_row(
-                    &effective_principal,
-                    &def_row.payload.user_id,
-                    &definition.required_role,
-                    &def_row.payload.metadata,
-                )
-            {
-                submission_failures.push(ActionSubmissionFailure {
-                    code: "rebac_denied".to_string(),
-                    target: definition.slug.clone(),
-                    message: format!(
-                        "principal lacks required role '{}' for action '{}'",
-                        definition.required_role, definition.slug
-                    ),
-                });
-            }
+        })
+    {
+        let has_explicit_acl =
+            !crate::rebac::extract_acl_with_roles(&def_row.payload.metadata).is_empty();
+        if (targets.is_empty() || has_explicit_acl)
+            && !crate::rebac::can_execute_action_on_row(
+                &effective_principal,
+                &def_row.payload.user_id,
+                &definition.required_role,
+                &def_row.payload.metadata,
+            )
+        {
+            submission_failures.push(ActionSubmissionFailure {
+                code: "rebac_denied".to_string(),
+                target: definition.slug.clone(),
+                message: format!(
+                    "principal lacks required role '{}' for action '{}'",
+                    definition.required_role, definition.slug
+                ),
+            });
         }
     }
 
@@ -1572,29 +1571,29 @@ pub async fn evaluate_action(
                     });
                     continue;
                 };
-                if let Some(lo) = min {
-                    if val < *lo {
-                        submission_failures.push(ActionSubmissionFailure {
-                            code: "twin_precondition_failed".to_string(),
-                            target: target_label,
-                            message: format!(
-                                "twin variable '{variable}' on '{twin_param}' is below min bound"
-                            ),
-                        });
-                        continue;
-                    }
+                if let Some(lo) = min
+                    && val < *lo
+                {
+                    submission_failures.push(ActionSubmissionFailure {
+                        code: "twin_precondition_failed".to_string(),
+                        target: target_label,
+                        message: format!(
+                            "twin variable '{variable}' on '{twin_param}' is below min bound"
+                        ),
+                    });
+                    continue;
                 }
-                if let Some(hi) = max {
-                    if val > *hi {
-                        submission_failures.push(ActionSubmissionFailure {
-                            code: "twin_precondition_failed".to_string(),
-                            target: target_label,
-                            message: format!(
-                                "twin variable '{variable}' on '{twin_param}' is above max bound"
-                            ),
-                        });
-                        continue;
-                    }
+                if let Some(hi) = max
+                    && val > *hi
+                {
+                    submission_failures.push(ActionSubmissionFailure {
+                        code: "twin_precondition_failed".to_string(),
+                        target: target_label,
+                        message: format!(
+                            "twin variable '{variable}' on '{twin_param}' is above max bound"
+                        ),
+                    });
+                    continue;
                 }
             }
         }
@@ -1749,27 +1748,28 @@ fn render_template_value_inner(
 ) -> Result<serde_json::Value, ActionSubmissionFailure> {
     match template {
         serde_json::Value::String(s) => {
-            if let Some(inner) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}")) {
-                if !inner.contains("{{") && !inner.contains("}}") {
-                    if !is_valid_placeholder_ident(inner) {
-                        return Err(ActionSubmissionFailure {
-                            code: "invalid_template_placeholder".to_string(),
-                            target: "template".to_string(),
-                            message: "template placeholder must be a bare parameter identifier"
-                                .to_string(),
-                        });
-                    }
-                    let Some(bound) = params.get(inner) else {
-                        return Err(ActionSubmissionFailure {
-                            code: "unbound_template_parameter".to_string(),
-                            target: inner.to_string(),
-                            message: format!("unbound template parameter '{inner}'"),
-                        });
-                    };
-                    // Validate scalar & finite before returning exact JSON type
-                    let _ = scalar_value_to_string(inner, bound)?;
-                    return Ok(bound.clone());
+            if let Some(inner) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}"))
+                && !inner.contains("{{")
+                && !inner.contains("}}")
+            {
+                if !is_valid_placeholder_ident(inner) {
+                    return Err(ActionSubmissionFailure {
+                        code: "invalid_template_placeholder".to_string(),
+                        target: "template".to_string(),
+                        message: "template placeholder must be a bare parameter identifier"
+                            .to_string(),
+                    });
                 }
+                let Some(bound) = params.get(inner) else {
+                    return Err(ActionSubmissionFailure {
+                        code: "unbound_template_parameter".to_string(),
+                        target: inner.to_string(),
+                        message: format!("unbound template parameter '{inner}'"),
+                    });
+                };
+                // Validate scalar & finite before returning exact JSON type
+                let _ = scalar_value_to_string(inner, bound)?;
+                return Ok(bound.clone());
             }
             Ok(serde_json::Value::String(render_template_string(
                 s, params,

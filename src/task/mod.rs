@@ -1282,10 +1282,10 @@ async fn activate_staged_follow_up(
     if !follow_up_is_staged(&payload) {
         return Ok(());
     }
-    if let Some(obj) = payload.metadata.as_object_mut() {
-        if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
-            t.remove("follow_up_staged");
-        }
+    if let Some(obj) = payload.metadata.as_object_mut()
+        && let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut)
+    {
+        t.remove("follow_up_staged");
     }
     let task = Task {
         id: id.to_string(),
@@ -1606,10 +1606,10 @@ pub fn stage_task_transition_at(
             "updated_at".to_string(),
             serde_json::Value::String(at.clone()),
         );
-        if let Some(history) = task_obj.get_mut("history").and_then(|h| h.as_array_mut()) {
-            if let Some(last) = history.last_mut().and_then(|e| e.as_object_mut()) {
-                last.insert("at".to_string(), serde_json::Value::String(at));
-            }
+        if let Some(history) = task_obj.get_mut("history").and_then(|h| h.as_array_mut())
+            && let Some(last) = history.last_mut().and_then(|e| e.as_object_mut())
+        {
+            last.insert("at".to_string(), serde_json::Value::String(at));
         }
     }
 
@@ -3048,35 +3048,33 @@ fn restored_task_context(mut restored: Value, full_rows: bool) -> Value {
     if let Some(obj) = restored.as_object_mut() {
         obj.remove("already_delivered");
         obj.remove("already_delivered_note");
-        if let Some(held) = obj.remove("held_golden_rules_snapshot") {
-            if let Some(held_arr) = held.as_array() {
-                match obj.get_mut("golden_rules") {
-                    Some(golden) if golden.is_array() => {
-                        if let Some(golden_arr) = golden.as_array_mut() {
-                            let existing: std::collections::HashSet<String> = golden_arr
-                                .iter()
-                                .filter_map(|v| {
-                                    v.get("id").and_then(|x| x.as_str()).map(str::to_owned)
-                                })
-                                .collect();
-                            let mut merged: Vec<Value> = held_arr
-                                .iter()
-                                .filter(|v| {
-                                    v.get("id")
-                                        .and_then(|x| x.as_str())
-                                        .map(|id| !existing.contains(id))
-                                        .unwrap_or(true)
-                                })
-                                .cloned()
-                                .collect();
-                            merged.append(golden_arr);
-                            *golden_arr = merged;
-                        }
+        if let Some(held) = obj.remove("held_golden_rules_snapshot")
+            && let Some(held_arr) = held.as_array()
+        {
+            match obj.get_mut("golden_rules") {
+                Some(golden) if golden.is_array() => {
+                    if let Some(golden_arr) = golden.as_array_mut() {
+                        let existing: std::collections::HashSet<String> = golden_arr
+                            .iter()
+                            .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
+                            .collect();
+                        let mut merged: Vec<Value> = held_arr
+                            .iter()
+                            .filter(|v| {
+                                v.get("id")
+                                    .and_then(|x| x.as_str())
+                                    .map(|id| !existing.contains(id))
+                                    .unwrap_or(true)
+                            })
+                            .cloned()
+                            .collect();
+                        merged.append(golden_arr);
+                        *golden_arr = merged;
                     }
-                    _ => {
-                        // golden_rules absent or not an array: preserve the held snapshot.
-                        obj.insert("golden_rules".to_owned(), Value::Array(held_arr.clone()));
-                    }
+                }
+                _ => {
+                    // golden_rules absent or not an array: preserve the held snapshot.
+                    obj.insert("golden_rules".to_owned(), Value::Array(held_arr.clone()));
                 }
             }
         }
@@ -4404,15 +4402,15 @@ fn persist_session_file_classified(
         }
     }
 
-    if let Ok(serialized) = rule_reread::serialize_session_file(&mut active) {
-        if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
-            tracing::warn!(
-                operation = "persist_active_session",
-                path = %session_path.display(),
-                error = %err,
-                "could not write the session file"
-            );
-        }
+    if let Ok(serialized) = rule_reread::serialize_session_file(&mut active)
+        && let Err(err) = harness_plugins::write_atomically(&session_path, &serialized)
+    {
+        tracing::warn!(
+            operation = "persist_active_session",
+            path = %session_path.display(),
+            error = %err,
+            "could not write the session file"
+        );
     }
 }
 
@@ -5795,31 +5793,31 @@ pub(crate) fn session_root_denial(
             )));
         }
     };
-    if let Some(active) = active {
-        if let Some(existing) = active.get("namespace").and_then(Value::as_str) {
-            let existing = existing.trim();
-            if !existing.is_empty() && !existing.eq_ignore_ascii_case(namespace) {
-                return Some(Foreign(format!(
-                    "an active_session.json for namespace '{existing}'"
-                )));
-            }
+    if let Some(active) = active
+        && let Some(existing) = active.get("namespace").and_then(Value::as_str)
+    {
+        let existing = existing.trim();
+        if !existing.is_empty() && !existing.eq_ignore_ascii_case(namespace) {
+            return Some(Foreign(format!(
+                "an active_session.json for namespace '{existing}'"
+            )));
         }
     }
     if !marker_matches {
         if let Some(reg) = registry_root {
             let root_main = crate::paths::main_checkout_root(&root.to_string_lossy());
             let reg_main = crate::paths::main_checkout_root(&reg.to_string_lossy());
-            if let (Some(root_main), Some(reg_main)) = (root_main, reg_main) {
-                if !crate::paths::same_location(
+            if let (Some(root_main), Some(reg_main)) = (root_main, reg_main)
+                && !crate::paths::same_location(
                     &root_main.to_string_lossy(),
                     &reg_main.to_string_lossy(),
-                ) {
-                    return Some(Foreign(format!(
-                        "a different git checkout ({}) than the registry root ({})",
-                        root_main.display(),
-                        reg_main.display()
-                    )));
-                }
+                )
+            {
+                return Some(Foreign(format!(
+                    "a different git checkout ({}) than the registry root ({})",
+                    root_main.display(),
+                    reg_main.display()
+                )));
             }
         }
     }
@@ -6492,10 +6490,10 @@ async fn refresh_session_file_with_proof(
     // The task selected as the file's active top-level is live by construction
     // (revalidated above). Its holder must be attestable even if the pre-lock
     // scan missed it.
-    if let Some((_, ref payload)) = fresh {
-        if let Some(holder) = claim::holder_of(payload.metadata.get("task")) {
-            scan.verified_live.insert(holder.to_string());
-        }
+    if let Some((_, ref payload)) = fresh
+        && let Some(holder) = claim::holder_of(payload.metadata.get("task"))
+    {
+        scan.verified_live.insert(holder.to_string());
     }
     persist_active_session_file_async(
         project_root,
@@ -6608,15 +6606,15 @@ pub(crate) async fn refresh_session_file_after_memory_mutation(
 
     let mut seen = HashSet::new();
     let mut candidates: Vec<(std::path::PathBuf, bool)> = Vec::new();
-    if let Some(root) = explicit_root {
-        if seen.insert(root.join(".NeuroStrata")) {
-            candidates.push((root, true));
-        }
+    if let Some(root) = explicit_root
+        && seen.insert(root.join(".NeuroStrata"))
+    {
+        candidates.push((root, true));
     }
-    if let Some(root) = registry_root.clone() {
-        if seen.insert(root.join(".NeuroStrata")) {
-            candidates.push((root, false));
-        }
+    if let Some(root) = registry_root.clone()
+        && seen.insert(root.join(".NeuroStrata"))
+    {
+        candidates.push((root, false));
     }
     if candidates.is_empty() {
         return;
@@ -7309,15 +7307,15 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 return Ok(());
             }
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
-            if let Ok(serialized) = rule_reread::serialize_session_file(&mut active) {
-                if let Err(err) = harness_plugins::write_atomically(&write_path, &serialized) {
-                    tracing::warn!(
-                        operation = "clear_finished_task",
-                        path = %write_path.display(),
-                        error = %err,
-                        "could not write the cleaned session file"
-                    );
-                }
+            if let Ok(serialized) = rule_reread::serialize_session_file(&mut active)
+                && let Err(err) = harness_plugins::write_atomically(&write_path, &serialized)
+            {
+                tracing::warn!(
+                    operation = "clear_finished_task",
+                    path = %write_path.display(),
+                    error = %err,
+                    "could not write the cleaned session file"
+                );
             }
             Ok(())
         })
@@ -8735,10 +8733,10 @@ pub fn resolve_session_root_dir(dir: &std::path::Path) -> std::path::PathBuf {
         // project. Hand back the home folder, which every writer rejects.
         let check = dunce::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
         for home in session_home_dirs() {
-            if let Ok(canonical) = dunce::canonicalize(&home) {
-                if check.starts_with(&canonical) {
-                    return canonical;
-                }
+            if let Ok(canonical) = dunce::canonicalize(&home)
+                && check.starts_with(&canonical)
+            {
+                return canonical;
             }
         }
     }
@@ -8966,10 +8964,9 @@ pub(crate) async fn receipt_ledger_root_for_caller(
                 .get("project_root")
                 .and_then(Value::as_str)
                 .filter(|p| !p.trim().is_empty())
+                && let Some(root) = walk_to_worktree_marker(std::path::Path::new(p))
             {
-                if let Some(root) = walk_to_worktree_marker(std::path::Path::new(p)) {
-                    return Some(root);
-                }
+                return Some(root);
             }
         }
         Ok(None) | Ok(Some(_)) => {}
@@ -8991,10 +8988,9 @@ pub(crate) async fn receipt_ledger_root_for_caller(
                 .metadata
                 .get("absolute_path")
                 .and_then(Value::as_str)
+                && let Some(root) = walk_to_worktree_marker(std::path::Path::new(p))
             {
-                if let Some(root) = walk_to_worktree_marker(std::path::Path::new(p)) {
-                    return Some(root);
-                }
+                return Some(root);
             }
         }
     }
@@ -9164,11 +9160,10 @@ async fn record_graph_query_inner(
                     .metadata
                     .get("absolute_path")
                     .and_then(|v| v.as_str())
+                    && std::path::Path::new(p).join(".git").exists()
                 {
-                    if std::path::Path::new(p).join(".git").exists() {
-                        project_root = Some(p.to_string());
-                        break;
-                    }
+                    project_root = Some(p.to_string());
+                    break;
                 }
             }
         }
@@ -9347,10 +9342,10 @@ pub async fn task_create_with_delivery(
     // The parent id is an address checked before resolve_namespace lists the
     // catalog; a malformed value must never reach a store read.
     let mut parent_id = arg_str(&args, "parent_id").map(|s| s.to_string());
-    if let Some(parent) = &parent_id {
-        if let Err(e) = crate::domain::validate_id(parent) {
-            return e.to_string();
-        }
+    if let Some(parent) = &parent_id
+        && let Err(e) = crate::domain::validate_id(parent)
+    {
+        return e.to_string();
     }
     let mut redactions = Vec::new();
     let title = match arg_str(&args, "title") {
@@ -9372,10 +9367,10 @@ pub async fn task_create_with_delivery(
                 .to_string()
         }
     };
-    if let Some(parent) = &parent_id {
-        if let Err(e) = crate::domain::validate_id_for_namespace(parent, &namespace) {
-            return e.to_string();
-        }
+    if let Some(parent) = &parent_id
+        && let Err(e) = crate::domain::validate_id_for_namespace(parent, &namespace)
+    {
+        return e.to_string();
     }
 
     // A typo'd namespace would silently fork the stratum. New projects seed
@@ -9605,10 +9600,10 @@ pub async fn task_create_with_delivery(
                                     }
                                 } else {
                                     for row in held_arr.iter() {
-                                        if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
-                                            if !existing.contains(id) {
-                                                resend_ids.insert(id.to_string());
-                                            }
+                                        if let Some(id) = row.get("id").and_then(|v| v.as_str())
+                                            && !existing.contains(id)
+                                        {
+                                            resend_ids.insert(id.to_string());
                                         }
                                     }
                                 }
@@ -9624,20 +9619,17 @@ pub async fn task_create_with_delivery(
                                     .collect();
                                 merged.append(golden_arr);
                                 *golden_arr = merged;
-                                if !resend_ids.is_empty() {
-                                    if let Some(ad) = obj
+                                if !resend_ids.is_empty()
+                                    && let Some(ad) = obj
                                         .get_mut("already_delivered")
                                         .and_then(|v| v.as_array_mut())
-                                    {
-                                        ad.retain(|v| {
-                                            v.as_str()
-                                                .map(|s| !resend_ids.contains(s))
-                                                .unwrap_or(true)
-                                        });
-                                        if ad.is_empty() {
-                                            obj.remove("already_delivered");
-                                            obj.remove("already_delivered_note");
-                                        }
+                                {
+                                    ad.retain(|v| {
+                                        v.as_str().map(|s| !resend_ids.contains(s)).unwrap_or(true)
+                                    });
+                                    if ad.is_empty() {
+                                        obj.remove("already_delivered");
+                                        obj.remove("already_delivered_note");
                                     }
                                 }
                             }
@@ -9651,30 +9643,28 @@ pub async fn task_create_with_delivery(
             if let Some(obj) = hits_for_reply.as_object_mut() {
                 obj.remove("held_golden_rules_snapshot");
             }
-            if !stale_epoch {
-                if let Some((rc, keys)) = reply_scope.zip(keys) {
-                    #[cfg(test)]
-                    if let Some(hook) = take_task_delivery_before_record_hook() {
-                        hook();
-                    }
-                    if !delivered
-                        .record_with_generation(
-                            &rc.scope,
-                            Some(rc.epoch),
-                            Some(rc.generation),
-                            rc.request.as_deref(),
-                            rc.pending,
-                            &keys,
-                        )
-                        .is_recorded()
-                    {
-                        // The record was refused (stale epoch, wildcard recovery,
-                        // or given-up request): the new context never got what
-                        // this reply left out, so send it whole.
-                        hits_for_reply = restored_task_context(full_context_snapshot, full_rows);
-                        if let Some(obj) = hits_for_reply.as_object_mut() {
-                            obj.remove("held_golden_rules_snapshot");
-                        }
+            if !stale_epoch && let Some((rc, keys)) = reply_scope.zip(keys) {
+                #[cfg(test)]
+                if let Some(hook) = take_task_delivery_before_record_hook() {
+                    hook();
+                }
+                if !delivered
+                    .record_with_generation(
+                        &rc.scope,
+                        Some(rc.epoch),
+                        Some(rc.generation),
+                        rc.request.as_deref(),
+                        rc.pending,
+                        &keys,
+                    )
+                    .is_recorded()
+                {
+                    // The record was refused (stale epoch, wildcard recovery,
+                    // or given-up request): the new context never got what
+                    // this reply left out, so send it whole.
+                    hits_for_reply = restored_task_context(full_context_snapshot, full_rows);
+                    if let Some(obj) = hits_for_reply.as_object_mut() {
+                        obj.remove("held_golden_rules_snapshot");
                     }
                 }
             }
@@ -10096,10 +10086,10 @@ async fn resolve_task_scope(
     if let Some(ref r) = explicit_root {
         candidates.push(r.clone());
     } else {
-        if let Some(r) = registry_root {
-            if !candidates.contains(&r) {
-                candidates.push(r);
-            }
+        if let Some(r) = registry_root
+            && !candidates.contains(&r)
+        {
+            candidates.push(r);
         }
         if !candidates.contains(&daemon_root) {
             candidates.push(daemon_root.clone());
@@ -10122,15 +10112,15 @@ async fn resolve_task_scope(
     if let Some(explicit_branch) = arg_str(args, "branch") {
         scope.branch = Some(explicit_branch.to_string());
     }
-    if scope.worktree.is_none() {
-        if let Some(ref explicit_wt) = explicit_root {
-            let root_dir = resolve_session_root_dir(explicit_wt);
-            let canonical = root_dir
-                .canonicalize()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| root_dir.to_string_lossy().into_owned());
-            scope.worktree = Some(canonical);
-        }
+    if scope.worktree.is_none()
+        && let Some(ref explicit_wt) = explicit_root
+    {
+        let root_dir = resolve_session_root_dir(explicit_wt);
+        let canonical = root_dir
+            .canonicalize()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| root_dir.to_string_lossy().into_owned());
+        scope.worktree = Some(canonical);
     }
     Ok((chosen_root, scope))
 }
@@ -10928,44 +10918,43 @@ pub async fn task_claim_with_delivery(
                     );
                 }
             }
-            if let Some(root) = session_root {
-                if session_root_denied(
+            if let Some(root) = session_root
+                && session_root_denied(
                     &root,
                     &namespace,
                     registry_root.as_deref(),
                     &session_home_dirs(),
                 )
                 .is_none()
-                {
-                    match try_collect_golden_rules_public(&store, &namespace).await {
-                        Ok(golden) => {
-                            refresh_active_session_file(
-                                &store,
-                                &root,
-                                &namespace,
-                                &golden,
-                                Some((&id, &task.payload)),
-                                None,
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                operation = "task_claim",
-                                task_id = %id,
-                                error = %err,
-                                "could not read Golden Rules; the session file keeps its rules"
-                            );
-                            refresh_active_session_file_or_keep_rules(
-                                &store,
-                                &root,
-                                &namespace,
-                                None,
-                                Some((&id, &task.payload)),
-                                None,
-                            )
-                            .await;
-                        }
+            {
+                match try_collect_golden_rules_public(&store, &namespace).await {
+                    Ok(golden) => {
+                        refresh_active_session_file(
+                            &store,
+                            &root,
+                            &namespace,
+                            &golden,
+                            Some((&id, &task.payload)),
+                            None,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            operation = "task_claim",
+                            task_id = %id,
+                            error = %err,
+                            "could not read Golden Rules; the session file keeps its rules"
+                        );
+                        refresh_active_session_file_or_keep_rules(
+                            &store,
+                            &root,
+                            &namespace,
+                            None,
+                            Some((&id, &task.payload)),
+                            None,
+                        )
+                        .await;
                     }
                 }
             }
@@ -11204,12 +11193,10 @@ pub async fn task_claim_with_delivery(
     // context, so a stale reply sends them whole instead of naming them
     // already delivered. Kept so a refused record below can put them back.
     let rulings_before = ruling_sections(&reply);
-    if !stale_epoch {
-        if let (Some(rc), Some(keys)) = (reply_scope.as_ref(), keys.as_mut()) {
-            keys.extend(leave_out_delivered_rulings(
-                &mut reply, delivered, &rc.scope,
-            ));
-        }
+    if !stale_epoch && let (Some(rc), Some(keys)) = (reply_scope.as_ref(), keys.as_mut()) {
+        keys.extend(leave_out_delivered_rulings(
+            &mut reply, delivered, &rc.scope,
+        ));
     }
     let mut ctx = if stale_epoch {
         // Stale epoch: nothing was delivered in the new epoch, so restore
@@ -11266,10 +11253,10 @@ pub async fn task_claim_with_delivery(
                             }
                         } else {
                             for row in held_arr.iter() {
-                                if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
-                                    if !existing.contains(id) {
-                                        resend_ids.insert(id.to_string());
-                                    }
+                                if let Some(id) = row.get("id").and_then(|v| v.as_str())
+                                    && !existing.contains(id)
+                                {
+                                    resend_ids.insert(id.to_string());
                                 }
                             }
                         }
@@ -11285,18 +11272,17 @@ pub async fn task_claim_with_delivery(
                             .collect();
                         merged.append(golden_arr);
                         *golden_arr = merged;
-                        if !resend_ids.is_empty() {
-                            if let Some(ad) = obj
+                        if !resend_ids.is_empty()
+                            && let Some(ad) = obj
                                 .get_mut("already_delivered")
                                 .and_then(|v| v.as_array_mut())
-                            {
-                                ad.retain(|v| {
-                                    v.as_str().map(|s| !resend_ids.contains(s)).unwrap_or(true)
-                                });
-                                if ad.is_empty() {
-                                    obj.remove("already_delivered");
-                                    obj.remove("already_delivered_note");
-                                }
+                        {
+                            ad.retain(|v| {
+                                v.as_str().map(|s| !resend_ids.contains(s)).unwrap_or(true)
+                            });
+                            if ad.is_empty() {
+                                obj.remove("already_delivered");
+                                obj.remove("already_delivered_note");
                             }
                         }
                     }
@@ -11310,31 +11296,29 @@ pub async fn task_claim_with_delivery(
     if let Some(obj) = ctx.as_object_mut() {
         obj.remove("held_golden_rules_snapshot");
     }
-    if !stale_epoch {
-        if let Some((rc, keys)) = reply_scope.zip(keys) {
-            #[cfg(test)]
-            if let Some(hook) = take_task_delivery_before_record_hook() {
-                hook();
-            }
-            if !delivered
-                .record_with_generation(
-                    &rc.scope,
-                    Some(rc.epoch),
-                    Some(rc.generation),
-                    rc.request.as_deref(),
-                    rc.pending,
-                    &keys,
-                )
-                .is_recorded()
-            {
-                // The record was refused (stale epoch, wildcard recovery, or
-                // given-up request): the new context never got what this reply
-                // left out, so send it whole instead.
-                restore_ruling_sections(&mut reply, rulings_before);
-                ctx = restored_task_context(full_context_snapshot, full_rows);
-                if let Some(obj) = ctx.as_object_mut() {
-                    obj.remove("held_golden_rules_snapshot");
-                }
+    if !stale_epoch && let Some((rc, keys)) = reply_scope.zip(keys) {
+        #[cfg(test)]
+        if let Some(hook) = take_task_delivery_before_record_hook() {
+            hook();
+        }
+        if !delivered
+            .record_with_generation(
+                &rc.scope,
+                Some(rc.epoch),
+                Some(rc.generation),
+                rc.request.as_deref(),
+                rc.pending,
+                &keys,
+            )
+            .is_recorded()
+        {
+            // The record was refused (stale epoch, wildcard recovery, or
+            // given-up request): the new context never got what this reply
+            // left out, so send it whole instead.
+            restore_ruling_sections(&mut reply, rulings_before);
+            ctx = restored_task_context(full_context_snapshot, full_rows);
+            if let Some(obj) = ctx.as_object_mut() {
+                obj.remove("held_golden_rules_snapshot");
             }
         }
     }
@@ -11786,12 +11770,12 @@ pub async fn handle_task_update(
     // A rename that rides a status transition is still history: `apply`
     // records only the caller's note (or none), so annotate the rename fact
     // beside it rather than losing it from Working Memory.
-    if transition.is_some() {
-        if let Some(reason) = rename_note.clone() {
-            let mut hist_ctx = ctx.clone();
-            hist_ctx.reason = reason;
-            task = annotate(&task, &hist_ctx);
-        }
+    if transition.is_some()
+        && let Some(reason) = rename_note.clone()
+    {
+        let mut hist_ctx = ctx.clone();
+        hist_ctx.reason = reason;
+        task = annotate(&task, &hist_ctx);
     }
 
     // Parent and blocker changes are history facts too: a handoff reading the
@@ -11799,30 +11783,30 @@ pub async fn handle_task_update(
     // compared order-insensitively, and an unchanged value adds nothing.
     {
         let mut notes: Vec<String> = Vec::new();
-        if let Some((old_parents, new_parent, changed)) = &parent_plan {
-            if *changed {
-                let render = |ps: &[String]| {
-                    if ps.is_empty() {
-                        "none".to_string()
-                    } else if ps.len() == 1 {
-                        format!("'{}'", ps[0])
-                    } else {
-                        format!(
-                            "[{}]",
-                            ps.iter()
-                                .map(|id| format!("'{id}'"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    }
-                };
-                let new_parents: Vec<String> = new_parent.iter().cloned().collect();
-                notes.push(format!(
-                    "parent: {} -> {}",
-                    render(old_parents),
-                    render(&new_parents)
-                ));
-            }
+        if let Some((old_parents, new_parent, changed)) = &parent_plan
+            && *changed
+        {
+            let render = |ps: &[String]| {
+                if ps.is_empty() {
+                    "none".to_string()
+                } else if ps.len() == 1 {
+                    format!("'{}'", ps[0])
+                } else {
+                    format!(
+                        "[{}]",
+                        ps.iter()
+                            .map(|id| format!("'{id}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            };
+            let new_parents: Vec<String> = new_parent.iter().cloned().collect();
+            notes.push(format!(
+                "parent: {} -> {}",
+                render(old_parents),
+                render(&new_parents)
+            ));
         }
         if has_blocked_by {
             let mut before = blocked_by_of(&task.payload);
@@ -11855,10 +11839,10 @@ pub async fn handle_task_update(
     // matching the old words.
     if let Some(t) = &new_title {
         task.payload.content = t.clone();
-        if rename_note.is_some() {
-            if let Some(precomputed) = &precomputed_title_vector {
-                vector = precomputed.clone();
-            }
+        if rename_note.is_some()
+            && let Some(precomputed) = &precomputed_title_vector
+        {
+            vector = precomputed.clone();
         }
     }
 
@@ -11931,19 +11915,19 @@ pub async fn handle_task_update(
     // The parent lives at the top level of metadata, as create writes it. The
     // upsert below materializes the new parent's CONTAINS edge from this
     // declaration; stale old-parent edges are reconciled after the save.
-    if let Some((_, new_parent, changed)) = &parent_plan {
-        if *changed {
-            if !task.payload.metadata.is_object() {
-                task.payload.metadata = json!({});
-            }
-            if let Some(meta) = task.payload.metadata.as_object_mut() {
-                match new_parent {
-                    Some(parent) => {
-                        meta.insert("contained_by".to_string(), json!([parent]));
-                    }
-                    None => {
-                        meta.remove("contained_by");
-                    }
+    if let Some((_, new_parent, changed)) = &parent_plan
+        && *changed
+    {
+        if !task.payload.metadata.is_object() {
+            task.payload.metadata = json!({});
+        }
+        if let Some(meta) = task.payload.metadata.as_object_mut() {
+            match new_parent {
+                Some(parent) => {
+                    meta.insert("contained_by".to_string(), json!([parent]));
+                }
+                None => {
+                    meta.remove("contained_by");
                 }
             }
         }
@@ -12019,10 +12003,10 @@ pub async fn handle_task_update(
         };
         // An update that claims for another worktree is a claim route too:
         // the folder the session runs in gets its proof, as in task_claim.
-        if let (true, Some(holder)) = (caller_matches_holder, effective_session.as_deref()) {
-            if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
-                write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], holder).await;
-            }
+        if let (true, Some(holder)) = (caller_matches_holder, effective_session.as_deref())
+            && let Some(caller_root) = claim_caller_root(&args, session_root.as_deref())
+        {
+            write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], holder).await;
         }
         if let Some(root) = session_root {
             let denied = session_root_denied(
@@ -12296,10 +12280,8 @@ pub async fn task_get_with_delivery(
     let _turn = delivered.reply_turn();
     // A stale epoch means the context was emptied, so nothing is omitted
     // there: the rulings are sent whole and not recorded.
-    if !stale_epoch {
-        if let Some(rc) = reply_scope.as_ref() {
-            leave_out_and_record_rulings(&mut reply, delivered, rc);
-        }
+    if !stale_epoch && let Some(rc) = reply_scope.as_ref() {
+        leave_out_and_record_rulings(&mut reply, delivered, rc);
     }
     encode(&reply)
 }
@@ -12793,13 +12775,13 @@ async fn task_list_with_warnings(
             let should_recompute = cached
                 .map(|s| s.starts_with("### NeuroStrata Task & Graph Context"))
                 .unwrap_or(true);
-            if let Some(cached_str) = cached {
-                if !should_recompute {
-                    if let Some(obj) = summaries[i].as_object_mut() {
-                        obj.insert("subagent_prompt_injection".to_string(), json!(cached_str));
-                    }
-                    continue;
+            if let Some(cached_str) = cached
+                && !should_recompute
+            {
+                if let Some(obj) = summaries[i].as_object_mut() {
+                    obj.insert("subagent_prompt_injection".to_string(), json!(cached_str));
                 }
+                continue;
             }
             let vector = load_task(&store, &namespace, &m.id)
                 .await
@@ -13102,14 +13084,13 @@ pub async fn handle_task_complete(
         .get(&namespace, &effective_id)
         .await
         .map_err(|e| format!("ERROR: could not load task '{}': {}", effective_id, e))?
-    {
-        if let Some(why) = claim::refuse_non_holder(
+        && let Some(why) = claim::refuse_non_holder(
             early_payload.metadata.get("task").unwrap_or(&Value::Null),
             arg_str(&args, "session_id"),
             early_now,
-        ) {
-            return Err(format!("ERROR: task {} {}", effective_id, why));
-        }
+        )
+    {
+        return Err(format!("ERROR: task {} {}", effective_id, why));
     }
 
     // F0320: run precheck outside the claim lock so concurrent claimants are not
@@ -13203,67 +13184,67 @@ pub async fn handle_task_complete(
         }
     }
 
-    if let Some(fu) = args.get("follow_up_tasks") {
-        if !fu.is_null() {
-            let arr = match fu.as_array() {
-                Some(a) => a,
+    if let Some(fu) = args.get("follow_up_tasks")
+        && !fu.is_null()
+    {
+        let arr = match fu.as_array() {
+            Some(a) => a,
+            None => {
+                return Err("ERROR: 'follow_up_tasks' must be an array.".to_string());
+            }
+        };
+        for (i, item) in arr.iter().enumerate() {
+            if !item.is_object() {
+                return Err(format!("ERROR: follow_up_tasks[{}] must be an object.", i));
+            }
+            let title = match item.get("title").and_then(|t| t.as_str()) {
+                Some(t) => match check_title_redacted(t, &mut redactions) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Err(format!("ERROR: follow_up_tasks[{}].title: {}", i, e));
+                    }
+                },
                 None => {
-                    return Err("ERROR: 'follow_up_tasks' must be an array.".to_string());
+                    return Err(format!(
+                        "ERROR: follow_up_tasks[{}] requires a non-empty 'title'.",
+                        i
+                    ));
                 }
             };
-            for (i, item) in arr.iter().enumerate() {
-                if !item.is_object() {
-                    return Err(format!("ERROR: follow_up_tasks[{}] must be an object.", i));
+            let description = item
+                .get("description")
+                .and_then(|s| s.as_str())
+                .map(|s| redact_into(s, &mut redactions))
+                .filter(|s| !s.is_empty());
+            let task_type = match item.get("task_type").and_then(|t| t.as_str()) {
+                None => "task".to_string(),
+                Some(t) if ["task", "bug", "feature", "epic"].contains(&t) => t.to_string(),
+                Some(t) => {
+                    return Err(format!(
+                        "ERROR: follow_up_tasks[{}].task_type '{}' invalid.",
+                        i, t
+                    ));
                 }
-                let title = match item.get("title").and_then(|t| t.as_str()) {
-                    Some(t) => match check_title_redacted(t, &mut redactions) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            return Err(format!("ERROR: follow_up_tasks[{}].title: {}", i, e));
-                        }
-                    },
-                    None => {
-                        return Err(format!(
-                            "ERROR: follow_up_tasks[{}] requires a non-empty 'title'.",
-                            i
-                        ));
-                    }
-                };
-                let description = item
-                    .get("description")
-                    .and_then(|s| s.as_str())
-                    .map(|s| redact_into(s, &mut redactions))
-                    .filter(|s| !s.is_empty());
-                let task_type = match item.get("task_type").and_then(|t| t.as_str()) {
-                    None => "task".to_string(),
-                    Some(t) if ["task", "bug", "feature", "epic"].contains(&t) => t.to_string(),
-                    Some(t) => {
-                        return Err(format!(
-                            "ERROR: follow_up_tasks[{}].task_type '{}' invalid.",
-                            i, t
-                        ));
-                    }
-                };
-                let priority = match item.get("priority") {
-                    None => 2i64,
-                    Some(Value::Number(n))
-                        if n.as_i64().map(|p| (0..=4).contains(&p)).unwrap_or(false) =>
-                    {
-                        n.as_i64().unwrap_or(2)
-                    }
-                    Some(_) => {
-                        return Err(format!(
-                            "ERROR: follow_up_tasks[{}].priority must be an integer 0-4.",
-                            i
-                        ));
-                    }
-                };
-                let labels = match string_list(item, "labels") {
-                    Ok(v) => v,
-                    Err(e) => return Err(format!("ERROR: follow_up_tasks[{}].labels: {}", i, e)),
-                };
-                follow_up_specs.push((title, description, task_type, priority, labels));
-            }
+            };
+            let priority = match item.get("priority") {
+                None => 2i64,
+                Some(Value::Number(n))
+                    if n.as_i64().map(|p| (0..=4).contains(&p)).unwrap_or(false) =>
+                {
+                    n.as_i64().unwrap_or(2)
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "ERROR: follow_up_tasks[{}].priority must be an integer 0-4.",
+                        i
+                    ));
+                }
+            };
+            let labels = match string_list(item, "labels") {
+                Ok(v) => v,
+                Err(e) => return Err(format!("ERROR: follow_up_tasks[{}].labels: {}", i, e)),
+            };
+            follow_up_specs.push((title, description, task_type, priority, labels));
         }
     }
 
@@ -13376,16 +13357,15 @@ pub async fn handle_task_complete(
             if let Some(mesh) = metadata
                 .and_then(|m| m.get("mesh"))
                 .and_then(|m| m.as_object())
+                && let Some(origin) = mesh.get("origin").and_then(|o| o.as_str())
             {
-                if let Some(origin) = mesh.get("origin").and_then(|o| o.as_str()) {
-                    if origin.eq_ignore_ascii_case("foreign")
-                        || origin.eq_ignore_ascii_case("mesh-import")
-                    {
-                        return Err(format!(
-                            "ERROR: cannot link memory '{}' with foreign mesh provenance.",
-                            effective_link_id
-                        ));
-                    }
+                if origin.eq_ignore_ascii_case("foreign")
+                    || origin.eq_ignore_ascii_case("mesh-import")
+                {
+                    return Err(format!(
+                        "ERROR: cannot link memory '{}' with foreign mesh provenance.",
+                        effective_link_id
+                    ));
                 }
             }
             if !payload.metadata.is_object() {
@@ -13617,10 +13597,10 @@ pub async fn handle_task_complete(
             {
                 return Err(rejection.to_string());
             }
-            if let Some(slug) = crate::domain::domain_key(&meta) {
-                if let Some(meta_obj) = meta.as_object_mut() {
-                    meta_obj.insert("domain".to_string(), Value::String(slug));
-                }
+            if let Some(slug) = crate::domain::domain_key(&meta)
+                && let Some(meta_obj) = meta.as_object_mut()
+            {
+                meta_obj.insert("domain".to_string(), Value::String(slug));
             }
             if let Some(raw) = meta.get("domain").cloned() {
                 let register_domain = args
@@ -13886,14 +13866,12 @@ pub async fn handle_task_complete(
                                 if let Some(duplicates) =
                                     checker.check_duplicates(&payload, &search_results).await
                                 {
-                                    if let Some(dup) = duplicates.first() {
-                                        if search_results
+                                    if let Some(dup) = duplicates.first()
+                                        && search_results
                                             .iter()
                                             .any(|c| c.id == dup.existing_memory_id)
-                                        {
-                                            semantic_existing =
-                                                Some(dup.existing_memory_id.clone());
-                                        }
+                                    {
+                                        semantic_existing = Some(dup.existing_memory_id.clone());
                                     }
                                 }
                             }
@@ -14107,12 +14085,12 @@ pub async fn handle_task_complete(
         claim::EndReason::Completed,
         &machine::timestamp(),
     );
-    if let Some(meta) = completed.payload.metadata.as_object_mut() {
-        if let Some(t) = meta.get_mut("task").and_then(|v| v.as_object_mut()) {
-            t.insert("resolution".to_string(), json!(resolution));
-            if !reason.trim().is_empty() {
-                t.insert("close_reason".to_string(), json!(reason.trim()));
-            }
+    if let Some(meta) = completed.payload.metadata.as_object_mut()
+        && let Some(t) = meta.get_mut("task").and_then(|v| v.as_object_mut())
+    {
+        t.insert("resolution".to_string(), json!(resolution));
+        if !reason.trim().is_empty() {
+            t.insert("close_reason".to_string(), json!(reason.trim()));
         }
     }
 
@@ -14185,20 +14163,20 @@ pub async fn handle_task_complete(
     }
 
     if !follow_up_created_ids.is_empty() {
-        if let Some(obj) = completed.payload.metadata.as_object_mut() {
-            if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
-                let mut committed: Vec<Value> = t
-                    .get("committed_follow_ups")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for fid in &follow_up_created_ids {
-                    if !committed.iter().any(|v| v.as_str() == Some(fid.as_str())) {
-                        committed.push(json!(fid));
-                    }
+        if let Some(obj) = completed.payload.metadata.as_object_mut()
+            && let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut)
+        {
+            let mut committed: Vec<Value> = t
+                .get("committed_follow_ups")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for fid in &follow_up_created_ids {
+                if !committed.iter().any(|v| v.as_str() == Some(fid.as_str())) {
+                    committed.push(json!(fid));
                 }
-                t.insert("committed_follow_ups".to_string(), Value::Array(committed));
             }
+            t.insert("committed_follow_ups".to_string(), Value::Array(committed));
         }
     }
 
@@ -14221,19 +14199,18 @@ pub async fn handle_task_complete(
     };
     let mut registry_leg: Option<(String, Vec<String>)> = None;
     let mut registry_leg_index: Option<(usize, usize)> = None;
-    if let Some(domains) = &registry_domains {
-        if let Some((reg_id, reg_vector, reg_payload, reg_expected_head)) =
+    if let Some(domains) = &registry_domains
+        && let Some((reg_id, reg_vector, reg_payload, reg_expected_head)) =
             build_registry_write(&store, &emb, &namespace, domains).await?
-        {
-            registry_leg_index = Some((expected_heads.len(), batch_writes.len()));
-            registry_leg = Some((reg_id.clone(), domains.clone()));
-            expected_heads.push(reg_expected_head);
-            batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                id: reg_id,
-                vector: reg_vector,
-                payload: reg_payload,
-            });
-        }
+    {
+        registry_leg_index = Some((expected_heads.len(), batch_writes.len()));
+        registry_leg = Some((reg_id.clone(), domains.clone()));
+        expected_heads.push(reg_expected_head);
+        batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+            id: reg_id,
+            vector: reg_vector,
+            payload: reg_payload,
+        });
     }
 
     // Completion event outbox row (durable until confirmed delivery).
@@ -14550,33 +14527,34 @@ pub async fn handle_task_complete(
                         .split_once(crate::domain::NAMESPACE_SEPARATOR)
                         .is_none_or(|(prefix, _)| prefix.eq_ignore_ascii_case(&namespace))
                 });
-                if !is_staged && !effective_is_own {
-                    if let Some(owner) = foreign_owner {
-                        match store.get(&owner, &target).await {
-                            Ok(Some((_, p))) => {
-                                if gate::is_retired(&p.metadata, now_ts) {
-                                    return Err(format!(
-                                        "BLOCKED (AC4): completion target '{}' is retired/superseded at commit time; re-run completion after fixing targets.",
-                                        target
-                                    ));
-                                }
-                                continue;
-                            }
-                            Ok(None) => {
-                                if any_declared_or_materialized {
-                                    return Err(format!(
-                                        "BLOCKED (AC4): completion target '{}' is unmaterialized/dirty at commit time; re-run completion after fixing targets.",
-                                        target
-                                    ));
-                                }
-                                continue;
-                            }
-                            Err(e) => {
+                if !is_staged
+                    && !effective_is_own
+                    && let Some(owner) = foreign_owner
+                {
+                    match store.get(&owner, &target).await {
+                        Ok(Some((_, p))) => {
+                            if gate::is_retired(&p.metadata, now_ts) {
                                 return Err(format!(
-                                    "ERROR: could not verify AC4 target '{}' at commit time: {}",
-                                    target, e
+                                    "BLOCKED (AC4): completion target '{}' is retired/superseded at commit time; re-run completion after fixing targets.",
+                                    target
                                 ));
                             }
+                            continue;
+                        }
+                        Ok(None) => {
+                            if any_declared_or_materialized {
+                                return Err(format!(
+                                    "BLOCKED (AC4): completion target '{}' is unmaterialized/dirty at commit time; re-run completion after fixing targets.",
+                                    target
+                                ));
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "ERROR: could not verify AC4 target '{}' at commit time: {}",
+                                target, e
+                            ));
                         }
                     }
                 }
@@ -14758,8 +14736,8 @@ pub async fn handle_task_complete(
     // recursion refusal, queue eviction/drop, durable append failure, or
     // subscriber delivery failure preserves the durable row for replay.
     // When no pulse was emitted, preserve any existing pending outbox row.
-    if let Some(lesson_id) = inline_lesson.clone() {
-        if bus
+    if let Some(lesson_id) = inline_lesson.clone()
+        && bus
             .emit_confirmed(
                 crate::events::ThalamicPulse::Superseded {
                     old_id: id.clone(),
@@ -14770,43 +14748,42 @@ pub async fn handle_task_complete(
             )
             .await
             .is_ok()
-        {
-            clear_completion_event(&store, &namespace, &id).await;
-            // Best-effort like the refresh above: the outbox row was cleared
-            // after a confirmed emit, so a listing failure here loses nothing
-            // but freshness -- keep the rows already in hand.
-            match list_now().await {
-                Ok(fresh) => {
-                    let mut merged = fresh;
-                    for w in &batch.writes {
-                        if w.id != id && !merged.iter().any(|m| m.id == w.id) {
-                            merged.push(committed_completion_row(&w.id, &w.payload));
-                        }
+    {
+        clear_completion_event(&store, &namespace, &id).await;
+        // Best-effort like the refresh above: the outbox row was cleared
+        // after a confirmed emit, so a listing failure here loses nothing
+        // but freshness -- keep the rows already in hand.
+        match list_now().await {
+            Ok(fresh) => {
+                let mut merged = fresh;
+                for w in &batch.writes {
+                    if w.id != id && !merged.iter().any(|m| m.id == w.id) {
+                        merged.push(committed_completion_row(&w.id, &w.payload));
                     }
-                    // This list is the final, fresh one: an earlier warning
-                    // about a lagging refresh is stale now (F0454).
-                    refresh_warnings.clear();
-                    if !merged.iter().any(|m| m.id == id) {
-                        merged.push(committed_completion_row(&id, &completed.payload));
-                        // The row is backfilled, not listed: say so instead
-                        // of presenting a lagging success as fresh (F0444).
-                        refresh_warnings.push(format!(
+                }
+                // This list is the final, fresh one: an earlier warning
+                // about a lagging refresh is stale now (F0454).
+                refresh_warnings.clear();
+                if !merged.iter().any(|m| m.id == id) {
+                    merged.push(committed_completion_row(&id, &completed.payload));
+                    // The row is backfilled, not listed: say so instead
+                    // of presenting a lagging success as fresh (F0444).
+                    refresh_warnings.push(format!(
                             "post-emit listing did not include the completed task {id}; kept the committed row"
                         ));
-                    }
-                    memories = merged;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        "completion of {} delivered but the post-emit listing failed: {}",
-                        id,
-                        e
-                    );
-                    refresh_warnings.push(format!(
-                        "post-emit listing failed: {}",
-                        flatten_one_line(&e.to_string(), REFRESH_WARNING_MAX_CHARS)
-                    ));
-                }
+                memories = merged;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "completion of {} delivered but the post-emit listing failed: {}",
+                    id,
+                    e
+                );
+                refresh_warnings.push(format!(
+                    "post-emit listing failed: {}",
+                    flatten_one_line(&e.to_string(), REFRESH_WARNING_MAX_CHARS)
+                ));
             }
         }
     }
@@ -14860,11 +14837,11 @@ pub async fn handle_task_complete(
         .collect();
 
     let mut scan_text = reason.clone();
-    if let Some(mem) = &memory {
-        if let Some(c) = mem.get("content").and_then(|v| v.as_str()) {
-            scan_text.push(' ');
-            scan_text.push_str(c);
-        }
+    if let Some(mem) = &memory
+        && let Some(c) = mem.get("content").and_then(|v| v.as_str())
+    {
+        scan_text.push(' ');
+        scan_text.push_str(c);
     }
     let signals: Vec<Value> = crate::task::intent::detect_task_intents(&scan_text)
         .into_iter()
@@ -16193,12 +16170,11 @@ pub(crate) fn git_hooks_dir(root: &std::path::Path) -> std::path::PathBuf {
         .args(["rev-parse", "--git-path", "hooks"])
         .current_dir(root)
         .output()
+        && out.status.success()
     {
-        if out.status.success() {
-            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !v.is_empty() {
-                return from_relative(v);
-            }
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !v.is_empty() {
+            return from_relative(v);
         }
     }
     root.join(".git").join("hooks")
@@ -16511,10 +16487,10 @@ fn replace_stale_hook(
 /// The git hook and tracked hook-script part of [`hook_hygiene`].
 fn hook_hygiene_files(root: &std::path::Path) -> String {
     let hooks_dir = git_hooks_dir(root);
-    if !hooks_dir.is_dir() {
-        if let Err(e) = std::fs::create_dir_all(&hooks_dir) {
-            tracing::warn!("failed to create hooks dir {}: {e}", hooks_dir.display());
-        }
+    if !hooks_dir.is_dir()
+        && let Err(e) = std::fs::create_dir_all(&hooks_dir)
+    {
+        tracing::warn!("failed to create hooks dir {}: {e}", hooks_dir.display());
     }
     let version = env!("CARGO_PKG_VERSION");
     let mut statuses: Vec<String> = Vec::new();
@@ -16591,15 +16567,16 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
         ("task-coverage-gate.sh", SCAFFOLDED_TASK_COVERAGE_GATE),
     ] {
         let path = scripts_dir.join(rel);
-        if !path.exists() && std::fs::write(&path, content).is_ok() {
-            if let Err(e) = set_executable(&path) {
-                // The artifact is seeded but not runnable: say so instead of
-                // reporting the tree as complete (#714 P2-4).
-                statuses.push(format!(
-                    "HOOKS WARNING: {} is not executable: {e}",
-                    path.display()
-                ));
-            }
+        if !path.exists()
+            && std::fs::write(&path, content).is_ok()
+            && let Err(e) = set_executable(&path)
+        {
+            // The artifact is seeded but not runnable: say so instead of
+            // reporting the tree as complete (#714 P2-4).
+            statuses.push(format!(
+                "HOOKS WARNING: {} is not executable: {e}",
+                path.display()
+            ));
         }
     }
 
@@ -17012,10 +16989,10 @@ fn detect_project(root: &std::path::Path) -> ProjectScan {
                     .strip_prefix("[remote \"")
                     .and_then(|r| r.strip_suffix("\"]"))
                     .map(String::from);
-            } else if let Some(url) = line.strip_prefix("url = ") {
-                if let Some(name) = &current_remote {
-                    remotes.push((name.clone(), url.trim().to_string()));
-                }
+            } else if let Some(url) = line.strip_prefix("url = ")
+                && let Some(name) = &current_remote
+            {
+                remotes.push((name.clone(), url.trim().to_string()));
             }
         }
         scan.git_remote = remotes
@@ -19034,14 +19011,14 @@ mod tests {
         cmd.arg(hook).current_dir(dir);
         // Git for Windows puts its usr/bin (grep, sed, tr, ...) on PATH when it
         // runs a hook; a bare bash.exe launch does not, so add it the same way.
-        if cfg!(windows) {
-            if let Some(bin) = bash.parent() {
-                let mut paths = vec![bin.to_path_buf()];
-                paths.extend(std::env::split_paths(
-                    &std::env::var_os("PATH").unwrap_or_default(),
-                ));
-                cmd.env("PATH", std::env::join_paths(paths).expect("join PATH"));
-            }
+        if cfg!(windows)
+            && let Some(bin) = bash.parent()
+        {
+            let mut paths = vec![bin.to_path_buf()];
+            paths.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            cmd.env("PATH", std::env::join_paths(paths).expect("join PATH"));
         }
         let out = cmd.output().expect("the hook runs");
         String::from_utf8_lossy(&out.stderr).to_string()
@@ -37201,13 +37178,12 @@ mod tests {
         let mut legacy = file.clone();
         if let Some(obj) = legacy.as_object_mut() {
             obj.remove("session_attestation");
-            if let Some(sessions) = obj.get_mut("sessions").and_then(Value::as_object_mut) {
-                if let Some(entry) = sessions
+            if let Some(sessions) = obj.get_mut("sessions").and_then(Value::as_object_mut)
+                && let Some(entry) = sessions
                     .get_mut("ses-attested")
                     .and_then(Value::as_object_mut)
-                {
-                    entry.remove("attestation");
-                }
+            {
+                entry.remove("attestation");
             }
         }
         std::fs::write(&session_path, legacy.to_string()).unwrap();
@@ -39380,10 +39356,10 @@ mod tests {
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
             let found = self.inner.get(namespace, id).await?;
-            if let Some((_, payload)) = &found {
-                if payload.metadata.get("task").is_some() {
-                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                }
+            if let Some((_, payload)) = &found
+                && payload.metadata.get("task").is_some()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             }
             Ok(found)
         }
@@ -48554,10 +48530,10 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                     + 1
             });
-            if let (Some(nth), Some(call)) = (self.fail_list_on_call_after_commit, call) {
-                if nth == call {
-                    anyhow::bail!("{}", self.list_failure_message);
-                }
+            if let (Some(nth), Some(call)) = (self.fail_list_on_call_after_commit, call)
+                && nth == call
+            {
+                anyhow::bail!("{}", self.list_failure_message);
             }
             let mut rows = self.inner.list(namespace, user_id, memory_type).await?;
             if after_commit {
@@ -48626,10 +48602,11 @@ mod tests {
                 if self.fail_get_many_namespace.as_deref() == Some(*namespace) {
                     anyhow::bail!("injected get_many failure");
                 }
-                if let Some((ns, id, payload)) = &self.get_many_twin {
-                    if ns == namespace && ids.contains(id) {
-                        out.push((id.clone(), payload.clone()));
-                    }
+                if let Some((ns, id, payload)) = &self.get_many_twin
+                    && ns == namespace
+                    && ids.contains(id)
+                {
+                    out.push((id.clone(), payload.clone()));
                 }
                 for id in ids {
                     if let Some((_, payload)) = self.get(namespace, id).await? {
@@ -51042,10 +51019,10 @@ mod tests {
                             domains.sort();
                         }
                         let meta = crate::registry::registry_metadata(&domains);
-                        if let Some(obj) = payload.metadata.as_object_mut() {
-                            if let Some(dr) = meta.get("domain_registry").cloned() {
-                                obj.insert("domain_registry".to_string(), dr);
-                            }
+                        if let Some(obj) = payload.metadata.as_object_mut()
+                            && let Some(dr) = meta.get("domain_registry").cloned()
+                        {
+                            obj.insert("domain_registry".to_string(), dr);
                         }
                         let _ = self.inner.upsert(namespace, &reg_id, vec, payload).await;
                     }
@@ -51173,10 +51150,10 @@ mod tests {
                         "alpha".to_string(),
                         "gamma".to_string(),
                     ]);
-                    if let Some(obj) = p.metadata.as_object_mut() {
-                        if let Some(dr) = meta.get("domain_registry").cloned() {
-                            obj.insert("domain_registry".to_string(), dr);
-                        }
+                    if let Some(obj) = p.metadata.as_object_mut()
+                        && let Some(dr) = meta.get("domain_registry").cloned()
+                    {
+                        obj.insert("domain_registry".to_string(), dr);
                     }
                     let _ = self.inner.upsert(namespace, &reg_id, vector, p).await;
                 }

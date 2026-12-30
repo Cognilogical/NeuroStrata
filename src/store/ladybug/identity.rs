@@ -705,14 +705,14 @@ impl VectorIdentityGate {
             ));
         }
         let marker = read_store_identity_marker(conn)?;
-        if let Some(existing) = &marker {
-            if existing.marker_version != STORE_IDENTITY_MARKER_VERSION {
-                anyhow::bail!(
-                    "refusing to use this store: its persisted embedding marker has version {}, but this build understands version {}. Upgrade or repair the marker before searching or writing; the open itself is not blocked.",
-                    existing.marker_version,
-                    STORE_IDENTITY_MARKER_VERSION
-                );
-            }
+        if let Some(existing) = &marker
+            && existing.marker_version != STORE_IDENTITY_MARKER_VERSION
+        {
+            anyhow::bail!(
+                "refusing to use this store: its persisted embedding marker has version {}, but this build understands version {}. Upgrade or repair the marker before searching or writing; the open itself is not blocked.",
+                existing.marker_version,
+                STORE_IDENTITY_MARKER_VERSION
+            );
         }
         let persisted = marker.as_ref().map(|existing| existing.descriptor());
         let recorded = match &cached {
@@ -720,14 +720,14 @@ impl VectorIdentityGate {
             _ => None,
         };
         if let Some(persisted) = &persisted {
-            if let Some(recorded) = recorded {
-                if !persisted.compatible(&recorded.descriptor) {
-                    return Err(marker_sidecar_disagreement_refusal(
-                        &self.local_path,
-                        persisted,
-                        &recorded.descriptor,
-                    ));
-                }
+            if let Some(recorded) = recorded
+                && !persisted.compatible(&recorded.descriptor)
+            {
+                return Err(marker_sidecar_disagreement_refusal(
+                    &self.local_path,
+                    persisted,
+                    &recorded.descriptor,
+                ));
             }
         }
 
@@ -864,10 +864,10 @@ impl FirstWriteMarker {
             // recycle a store-read vector (which is already in the recorded
             // space) without embedding anything, so comparing it against the
             // *configured* model would refuse a write that mixes no spaces.
-            if let Some(descriptor) = &self.serving {
-                if !persisted.compatible(descriptor) {
-                    return Err(persisted_marker_refusal(&persisted, descriptor));
-                }
+            if let Some(descriptor) = &self.serving
+                && !persisted.compatible(descriptor)
+            {
+                return Err(persisted_marker_refusal(&persisted, descriptor));
             }
             return Ok(());
         }

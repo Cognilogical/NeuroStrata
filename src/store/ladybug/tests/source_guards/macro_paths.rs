@@ -450,17 +450,17 @@ pub(in crate::store::ladybug::tests) fn production_macro_invocation_end(
     let mut j = ident_end;
     loop {
         let sep = skip_rust_trivia(bytes, j)?;
-        if let Some(next) = cfg_path_sep_end(bytes, sep) {
-            if let Some(end) = rust_ident_end(bytes, next) {
-                let raw = String::from_utf8_lossy(&bytes[next..end]).into_owned();
-                if !is_valid_macro_path_segment(&raw, false) {
-                    return Ok(None);
-                }
-                segments.push(normalized_raw_ident(&bytes[next..end]));
-                last_raw = raw;
-                j = end;
-                continue;
+        if let Some(next) = cfg_path_sep_end(bytes, sep)
+            && let Some(end) = rust_ident_end(bytes, next)
+        {
+            let raw = String::from_utf8_lossy(&bytes[next..end]).into_owned();
+            if !is_valid_macro_path_segment(&raw, false) {
+                return Ok(None);
             }
+            segments.push(normalized_raw_ident(&bytes[next..end]));
+            last_raw = raw;
+            j = end;
+            continue;
         }
         j = sep;
         break;

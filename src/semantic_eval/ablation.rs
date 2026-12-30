@@ -271,10 +271,10 @@ pub fn validate_fixture_integrity(fixture: &RetrievalFixture) -> Result<()> {
     crate::registry::validate_domain_entries(&raw_entries)
         .map_err(|e| anyhow::anyhow!("invalid domain registry: {e}"))?;
     for domain in &fixture.domains {
-        if let Some(parent) = &domain.parent {
-            if !domain_slugs.contains(parent) {
-                bail!("domain {} has unknown parent {}", domain.slug, parent);
-            }
+        if let Some(parent) = &domain.parent
+            && !domain_slugs.contains(parent)
+        {
+            bail!("domain {} has unknown parent {}", domain.slug, parent);
         }
     }
     for (alias, canonical) in &fixture.flat_aliases {

@@ -392,10 +392,9 @@ impl MemoryPort for LadybugMemoryPort {
         if let Some(existing) = self
             .trusted_get_memory(namespace, &record.pointer_id)
             .await?
+            && !is_retired_data_metadata(&existing.metadata, chrono::Utc::now().timestamp())
         {
-            if !is_retired_data_metadata(&existing.metadata, chrono::Utc::now().timestamp()) {
-                anyhow::bail!("pointer_id '{}' already exists", record.pointer_id);
-            }
+            anyhow::bail!("pointer_id '{}' already exists", record.pointer_id);
         }
         let metadata = serde_json::json!({
             "eligibility": "private",
@@ -487,10 +486,10 @@ impl MemoryPort for LadybugMemoryPort {
                 continue;
             }
             let rec: DataPointerRecord = serde_json::from_value(pointer_val.clone())?;
-            if let Some(pid) = pool_id {
-                if rec.pool_id != pid {
-                    continue;
-                }
+            if let Some(pid) = pool_id
+                && rec.pool_id != pid
+            {
+                continue;
             }
             out.push(rec);
         }
@@ -589,14 +588,14 @@ impl MemoryPort for LadybugMemoryPort {
         let stored = resolved.map(|(_, payload)| payload);
         // Review 0fce913e#r4650457715: an archive that landed after the
         // effect hydrated the pool must reject the commit, not revive the row.
-        if let Some(row) = &stored {
-            if is_retired_data_metadata(&row.metadata, now) {
-                anyhow::bail!(
-                    "pool '{}:{}' is retired; refusing write-back persistence",
-                    schema.connector_id,
-                    schema.pool_id
-                );
-            }
+        if let Some(row) = &stored
+            && is_retired_data_metadata(&row.metadata, now)
+        {
+            anyhow::bail!(
+                "pool '{}:{}' is retired; refusing write-back persistence",
+                schema.connector_id,
+                schema.pool_id
+            );
         }
         let existing = stored.filter(|p| !is_retired_data_metadata(&p.metadata, now));
         let mut records: HashMap<String, Vec<Value>> = existing
@@ -616,14 +615,14 @@ impl MemoryPort for LadybugMemoryPort {
             .as_ref()
             .and_then(|p| p.metadata.get("pool_schema"))
             .and_then(|v| serde_json::from_value(v.clone()).ok());
-        if let Some(schema) = &stored_schema {
-            if schema.access_mode == DataPoolAccessMode::ReadOnly {
-                anyhow::bail!(
-                    "pool '{}:{}' became read-only; refusing write-back persistence",
-                    schema.connector_id,
-                    schema.pool_id
-                );
-            }
+        if let Some(schema) = &stored_schema
+            && schema.access_mode == DataPoolAccessMode::ReadOnly
+        {
+            anyhow::bail!(
+                "pool '{}:{}' became read-only; refusing write-back persistence",
+                schema.connector_id,
+                schema.pool_id
+            );
         }
         let effective_schema = stored_schema.as_ref().unwrap_or(schema);
 
@@ -738,28 +737,28 @@ impl MemoryPort for LadybugMemoryPort {
         };
         let now = chrono::Utc::now().timestamp();
         let stored = resolved.map(|(_, payload)| payload);
-        if let Some(row) = &stored {
-            if is_retired_data_metadata(&row.metadata, now) {
-                anyhow::bail!(
-                    "pool '{}:{}' is retired; refusing to persist a write-back receipt",
-                    schema.connector_id,
-                    schema.pool_id
-                );
-            }
+        if let Some(row) = &stored
+            && is_retired_data_metadata(&row.metadata, now)
+        {
+            anyhow::bail!(
+                "pool '{}:{}' is retired; refusing to persist a write-back receipt",
+                schema.connector_id,
+                schema.pool_id
+            );
         }
         let existing = stored.filter(|p| !is_retired_data_metadata(&p.metadata, now));
         let stored_schema: Option<DataPoolSchema> = existing
             .as_ref()
             .and_then(|p| p.metadata.get("pool_schema"))
             .and_then(|v| serde_json::from_value(v.clone()).ok());
-        if let Some(stored_schema) = &stored_schema {
-            if stored_schema.access_mode == DataPoolAccessMode::ReadOnly {
-                anyhow::bail!(
-                    "pool '{}:{}' became read-only; refusing to persist a write-back receipt",
-                    schema.connector_id,
-                    schema.pool_id
-                );
-            }
+        if let Some(stored_schema) = &stored_schema
+            && stored_schema.access_mode == DataPoolAccessMode::ReadOnly
+        {
+            anyhow::bail!(
+                "pool '{}:{}' became read-only; refusing to persist a write-back receipt",
+                schema.connector_id,
+                schema.pool_id
+            );
         }
         let effective_schema = stored_schema.as_ref().unwrap_or(schema);
         let mut idempotency: HashMap<String, ExternalEffectReceipt> = existing
@@ -898,10 +897,10 @@ impl MemoryPort for LadybugMemoryPort {
                 continue;
             };
             let schema: DataPoolSchema = serde_json::from_value(schema_val.clone())?;
-            if let Some(cid) = connector_id {
-                if schema.connector_id != cid {
-                    continue;
-                }
+            if let Some(cid) = connector_id
+                && schema.connector_id != cid
+            {
+                continue;
             }
             let records = payload
                 .metadata

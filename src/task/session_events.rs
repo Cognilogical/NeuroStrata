@@ -315,17 +315,16 @@ pub(crate) async fn handle_report(
     // report applies nothing, not even an epoch reset (F0374). Resolve to
     // the stored namespace id so it reaches the scope a file touch recorded
     // (#666 V20).
-    if reply.get("skipped").is_none_or(Value::is_null) {
-        if let Some(namespace) = event
+    if reply.get("skipped").is_none_or(Value::is_null)
+        && let Some(namespace) = event
             .namespace
             .as_deref()
             .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
-        {
-            let resolved_namespace = crate::server::resolve_namespace(&store, namespace).await;
-            crate::server::as_principal(principal, || {
-                begin_recall_epoch(&event, &resolved_namespace, delivered)
-            });
-        }
+    {
+        let resolved_namespace = crate::server::resolve_namespace(&store, namespace).await;
+        crate::server::as_principal(principal, || {
+            begin_recall_epoch(&event, &resolved_namespace, delivered)
+        });
     }
     reply
 }
@@ -1323,13 +1322,13 @@ fn annotate_handoff(task: &Task, ctx: &Ctx) -> Task {
     let mut noted = annotate(task, ctx);
     if let Some(idx) = existing {
         let obj = task_obj_mut(&mut noted.payload);
-        if let Some(history) = obj.get_mut("history").and_then(Value::as_array_mut) {
-            if let Some(entry) = history.pop() {
-                if idx < history.len() {
-                    history[idx] = entry;
-                } else {
-                    history.push(entry);
-                }
+        if let Some(history) = obj.get_mut("history").and_then(Value::as_array_mut)
+            && let Some(entry) = history.pop()
+        {
+            if idx < history.len() {
+                history[idx] = entry;
+            } else {
+                history.push(entry);
             }
         }
     }
@@ -1613,10 +1612,8 @@ async fn note_session_tasks(
             // when its text changed (a compaction's excerpt is read again
             // from a transcript that grew): this task's own note with that
             // id makes it a repeat, so the accepted handoff stays.
-            if !repeat {
-                if let Some(id) = handoff.event_id.filter(|s| !s.is_empty()) {
-                    repeat = task_has_event_note(&value, session, &safe_event_id(id));
-                }
+            if !repeat && let Some(id) = handoff.event_id.filter(|s| !s.is_empty()) {
+                repeat = task_has_event_note(&value, session, &safe_event_id(id));
             }
         }
         // A replayed end from before the claim's latest revival or claim cycle

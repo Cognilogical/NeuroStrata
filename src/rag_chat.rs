@@ -312,10 +312,10 @@ impl LlmProvider for OfflineProvider {
         for line in prompt.lines() {
             let trimmed = line.trim_start();
             if let Some(rest) = trimmed.strip_prefix('[') {
-                if let Some(end) = rest.find(']') {
-                    if rest[..end].chars().all(|c| c.is_ascii_digit()) {
-                        count += 1;
-                    }
+                if let Some(end) = rest.find(']')
+                    && rest[..end].chars().all(|c| c.is_ascii_digit())
+                {
+                    count += 1;
                 }
             }
         }

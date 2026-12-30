@@ -169,15 +169,16 @@ impl MemorySubscriber for MeshOutbox {
         // after the project left that mesh must never publish the pending
         // mutation into the NEW mesh; refuse so the entry stays unacknowledged
         // for an operator instead of silently crossing the boundary.
-        if let Some(capture) = capture {
-            if mesh_id != Uuid::nil() && capture.mesh_id != mesh_id {
-                return Err(anyhow::anyhow!(
-                    "durable event {} was captured for mesh {} but this daemon publishes to {}",
-                    delivery.map(|d| d.seq).unwrap_or(0),
-                    capture.mesh_id,
-                    mesh_id
-                ));
-            }
+        if let Some(capture) = capture
+            && mesh_id != Uuid::nil()
+            && capture.mesh_id != mesh_id
+        {
+            return Err(anyhow::anyhow!(
+                "durable event {} was captured for mesh {} but this daemon publishes to {}",
+                delivery.map(|d| d.seq).unwrap_or(0),
+                capture.mesh_id,
+                mesh_id
+            ));
         }
         let stamp = CaptureStamp {
             ts: ctx.ts,

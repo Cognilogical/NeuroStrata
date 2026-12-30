@@ -1435,12 +1435,12 @@ fn generate_rust_truth_table() -> Vec<String> {
 
 /// Locates the `lake` binary: PATH first, then the elan default install dir.
 fn find_lake() -> Option<PathBuf> {
-    if let Ok(out) = Command::new("which").arg("lake").output() {
-        if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Some(PathBuf::from(path));
-            }
+    if let Ok(out) = Command::new("which").arg("lake").output()
+        && out.status.success()
+    {
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
         }
     }
     let home = std::env::var_os("HOME")?;

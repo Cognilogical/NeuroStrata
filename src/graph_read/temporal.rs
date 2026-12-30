@@ -73,10 +73,11 @@ pub fn extract_query_timestamp(query: &str) -> Option<i64> {
                         .unwrap_or(0),
                 );
             }
-        } else if tok.contains('T') && tok.len() >= 19 {
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(tok) {
-                return Some(dt.timestamp());
-            }
+        } else if tok.contains('T')
+            && tok.len() >= 19
+            && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(tok)
+        {
+            return Some(dt.timestamp());
         }
     }
     None

@@ -667,10 +667,9 @@ impl LadybugStore {
             .tantivy_lexical
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            && let Err(e) = idx.delete_memory(namespace, id)
         {
-            if let Err(e) = idx.delete_memory(namespace, id) {
-                tracing::warn!("tantivy delete_memory failed for {namespace}:{id}: {e}");
-            }
+            tracing::warn!("tantivy delete_memory failed for {namespace}:{id}: {e}");
         }
         let loaded = self.lexical_loaded.read().expect("lexical loaded lock");
         if !loaded.contains(namespace) {
@@ -1047,10 +1046,8 @@ impl LadybugStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        if tantivy_open {
-            if let Err(e) = self.rebuild_tantivy_lexical_locked(Some(namespace)).await {
-                tracing::warn!("lexical refresh after publish failed for {namespace}: {e}");
-            }
+        if tantivy_open && let Err(e) = self.rebuild_tantivy_lexical_locked(Some(namespace)).await {
+            tracing::warn!("lexical refresh after publish failed for {namespace}: {e}");
         }
     }
 
@@ -1589,11 +1586,11 @@ impl LadybugStore {
                 };
                 let doc = Self::lexical_doc(&ns_owned, &id, &payload);
                 if !include_retired {
-                    if let Some(vt) = doc.valid_to {
-                        if vt <= now_ts {
+                    if let Some(vt) = doc.valid_to
+    && vt <= now_ts {
+
                             continue;
                         }
-                    }
                     if doc.archived {
                         continue;
                     }
@@ -1623,11 +1620,11 @@ impl LadybugStore {
                             let vf = format!("{}", erow[3]).parse::<i64>().ok().filter(|v| *v > 0);
                             let vt = format!("{}", erow[4]).parse::<i64>().ok().filter(|v| *v > 0);
                             if !include_retired {
-                                if let Some(vt_val) = vt {
-                                    if vt_val <= now_ts {
+                                if let Some(vt_val) = vt
+    && vt_val <= now_ts {
+
                                         continue;
                                     }
-                                }
                             }
                             if !src_str.is_empty() && src_str != *warn_ns {
                                 tracing::debug!(

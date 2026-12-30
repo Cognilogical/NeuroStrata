@@ -130,10 +130,10 @@ pub fn applicable_triggers_from_ledger(
         if !attributed(event, active_ids) {
             continue;
         }
-        if let Some(id) = event.get("trigger_id").and_then(Value::as_str) {
-            if is_trigger_id(id) {
-                found.insert(id.to_string());
-            }
+        if let Some(id) = event.get("trigger_id").and_then(Value::as_str)
+            && is_trigger_id(id)
+        {
+            found.insert(id.to_string());
         }
         if let Some(ids) = event.get("prescribed_action_ids").and_then(Value::as_array) {
             for value in ids {
@@ -266,10 +266,10 @@ fn merge_expected(map: &mut BTreeMap<String, Option<i64>>, id: &str, ts: Option<
         Some(slot) => {
             if slot.is_none() {
                 *slot = ts;
-            } else if let (Some(cur), Some(new)) = (*slot, ts) {
-                if new > cur {
-                    *slot = Some(new);
-                }
+            } else if let (Some(cur), Some(new)) = (*slot, ts)
+                && new > cur
+            {
+                *slot = Some(new);
             }
         }
         None => {
@@ -322,10 +322,10 @@ fn proof_proves(
             continue;
         }
         if let Some(prescribed_ts) = expected.get(value) {
-            if let (Some(real), Some(prescribed)) = (event_ts, *prescribed_ts) {
-                if real < prescribed {
-                    continue;
-                }
+            if let (Some(real), Some(prescribed)) = (event_ts, *prescribed_ts)
+                && real < prescribed
+            {
+                continue;
             }
             return true;
         }
@@ -362,10 +362,10 @@ pub fn compute_advisories(input: &AdvisoryInput<'_>) -> AdvisoryReport {
     // un-resolve a still-applicable prescription.
     let mut expected: BTreeMap<String, Option<i64>> = BTreeMap::new();
     for signal in input.applicable_trigger_ids {
-        if let Some((prefix, _)) = signal.split_once(':') {
-            if is_trigger_id(prefix) {
-                merge_expected(&mut expected, signal, None);
-            }
+        if let Some((prefix, _)) = signal.split_once(':')
+            && is_trigger_id(prefix)
+        {
+            merge_expected(&mut expected, signal, None);
         }
     }
     for event in unique_events(input.ledger) {
@@ -375,10 +375,10 @@ pub fn compute_advisories(input: &AdvisoryInput<'_>) -> AdvisoryReport {
         let ts = receipt_ts(event);
         if let Some(ids) = event.get("prescribed_action_ids").and_then(Value::as_array) {
             for value in ids.iter().filter_map(Value::as_str) {
-                if let Some((prefix, _)) = value.split_once(':') {
-                    if is_trigger_id(prefix) {
-                        merge_expected(&mut expected, value, ts);
-                    }
+                if let Some((prefix, _)) = value.split_once(':')
+                    && is_trigger_id(prefix)
+                {
+                    merge_expected(&mut expected, value, ts);
                 }
             }
         }

@@ -147,10 +147,11 @@ fn is_auditable(row: &SearchResult, now: i64) -> bool {
     {
         return false;
     }
-    if let Some(valid_to) = meta.get("valid_to").and_then(Value::as_i64) {
-        if valid_to > 0 && valid_to <= now {
-            return false;
-        }
+    if let Some(valid_to) = meta.get("valid_to").and_then(Value::as_i64)
+        && valid_to > 0
+        && valid_to <= now
+    {
+        return false;
     }
     true
 }
@@ -207,11 +208,11 @@ fn split_qualified<'a>(entry: &'a str, namespace: &str) -> (&'a str, &'a str) {
         prefix = &entry[..entry.len() - stripped.len()];
         rest = stripped;
     }
-    if let Some((head, tail)) = rest.split_once(sep) {
-        if head.parse::<u64>().is_ok() {
-            prefix = &entry[..entry.len() - tail.len()];
-            rest = tail;
-        }
+    if let Some((head, tail)) = rest.split_once(sep)
+        && head.parse::<u64>().is_ok()
+    {
+        prefix = &entry[..entry.len() - tail.len()];
+        rest = tail;
     }
     (prefix, rest)
 }

@@ -377,13 +377,13 @@ impl SecretScanner {
             // newline, so ending the chunk at one keeps the whole candidate in
             // the next chunk regardless of its length.
             let mut used_newline = false;
-            if end < text.len() {
-                if let Some(nl) = text[start..end].rfind('\n') {
-                    let candidate = start + nl + 1;
-                    if candidate - start > MAX_SCAN_BYTES / 2 {
-                        end = candidate;
-                        used_newline = true;
-                    }
+            if end < text.len()
+                && let Some(nl) = text[start..end].rfind('\n')
+            {
+                let candidate = start + nl + 1;
+                if candidate - start > MAX_SCAN_BYTES / 2 {
+                    end = candidate;
+                    used_newline = true;
                 }
             }
             if let Some(r) = self.scan_inner(&text[start..end], location) {
@@ -442,10 +442,10 @@ impl SecretScanner {
         // value-side from key=value pairs.
         for mat in self.provider_re.find_iter(text) {
             let candidate = mat.as_str();
-            if let Some(cat) = self.validate_provider_form(candidate) {
-                if !is_placeholder(&candidate.to_ascii_lowercase()) {
-                    return Some((cat, mat.range()));
-                }
+            if let Some(cat) = self.validate_provider_form(candidate)
+                && !is_placeholder(&candidate.to_ascii_lowercase())
+            {
+                return Some((cat, mat.range()));
             }
         }
 
@@ -603,10 +603,10 @@ impl SecretScanner {
         for mat in self.jwt_re.find_iter(text) {
             let jwt_str = mat.as_str();
             // Validate it's actually a JWT by decoding segment 1.
-            if let Some(dots) = find_jwt_segments(jwt_str) {
-                if is_valid_jwt_header(dots.0) {
-                    return Some(("jwt", mat.range()));
-                }
+            if let Some(dots) = find_jwt_segments(jwt_str)
+                && is_valid_jwt_header(dots.0)
+            {
+                return Some(("jwt", mat.range()));
             }
         }
         None
@@ -625,10 +625,10 @@ impl SecretScanner {
                 if let Some(suffix_pattern) = form.suffix_re {
                     // Extract the part after the prefix.
                     let suffix = &candidate[form.prefix.len()..];
-                    if let Ok(re) = Regex::new(suffix_pattern) {
-                        if !re.is_match(suffix) {
-                            continue;
-                        }
+                    if let Ok(re) = Regex::new(suffix_pattern)
+                        && !re.is_match(suffix)
+                    {
+                        continue;
                     }
                 }
                 // Determine category from prefix.

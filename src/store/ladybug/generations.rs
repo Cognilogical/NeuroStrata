@@ -455,14 +455,14 @@ impl LadybugStore {
                             &format!("{}", row[1]),
                             "metadata",
                         );
-                        if let Some(source) = row_source_key(&metadata) {
-                            if !source.is_empty() {
+                        if let Some(source) = row_source_key(&metadata)
+    && !source.is_empty() {
+
                                 by_source
                                     .entry(source.to_string())
                                     .or_default()
                                     .insert(generation);
                             }
-                        }
                     }
                 }
                 Ok((generations, by_source))
@@ -525,11 +525,11 @@ impl LadybugStore {
         for (source, active, previous) in &pointers {
             if *previous > 0 {
                 retained.insert(*previous);
-            } else if let Some(history) = by_source.get(source) {
-                if let Some(generation) = history.range(..*active).next_back() {
-                    retained.insert(*generation);
-                    backfill.push((source.clone(), *generation));
-                }
+            } else if let Some(history) = by_source.get(source)
+                && let Some(generation) = history.range(..*active).next_back()
+            {
+                retained.insert(*generation);
+                backfill.push((source.clone(), *generation));
             }
         }
         // Persist the recovered targets before deleting, with a CAS on
@@ -621,10 +621,10 @@ impl LadybugStore {
         let gens = self.active_generations_public(namespace).await?;
         {
             let guard = self.mention_symbol_ids.read().await;
-            if let Some((cached_gens, vec)) = guard.get(namespace) {
-                if *cached_gens == gens {
-                    return Ok(vec.clone());
-                }
+            if let Some((cached_gens, vec)) = guard.get(namespace)
+                && *cached_gens == gens
+            {
+                return Ok(vec.clone());
             }
         }
         // Only a complete list is cached: a busy read must not replace a good
@@ -1309,10 +1309,10 @@ pub(super) fn active_generation_of(conn: &Connection, namespace: &str) -> u64 {
                         return 0;
                     }
                 };
-                if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
-                    if g > 0 {
-                        latest = latest.max(g as u64);
-                    }
+                if let Ok(g) = format!("{}", row[0]).parse::<i64>()
+                    && g > 0
+                {
+                    latest = latest.max(g as u64);
                 }
             }
             latest
@@ -1505,10 +1505,10 @@ pub(super) fn all_active_generations(
                 } else {
                     continue;
                 };
-                if let Ok(g) = format!("{}", row[1]).parse::<i64>() {
-                    if g > 0 {
-                        pairs.insert((ns, g as u64));
-                    }
+                if let Ok(g) = format!("{}", row[1]).parse::<i64>()
+                    && g > 0
+                {
+                    pairs.insert((ns, g as u64));
                 }
             }
         }
@@ -1546,10 +1546,11 @@ fn bare_ids_with_a_newer_active_twin(
         for row in conn.query(&query)? {
             let row = row.row_result()?;
             let id = format!("{}", row[0]);
-            if let Some((ns, generation, bare)) = split_scoped_id(&id) {
-                if ns == namespace && kept.get(&bare).is_some_and(|&(g, _)| generation > g) {
-                    shadowed.insert(bare);
-                }
+            if let Some((ns, generation, bare)) = split_scoped_id(&id)
+                && ns == namespace
+                && kept.get(&bare).is_some_and(|&(g, _)| generation > g)
+            {
+                shadowed.insert(bare);
             }
         }
         return Ok(shadowed);
@@ -1589,10 +1590,9 @@ fn bare_ids_with_a_newer_active_twin(
                 max_code_gen,
             )
             .is_some()
+                && let Some(bare) = bare_id_of(&id)
             {
-                if let Some(bare) = bare_id_of(&id) {
-                    shadowed.insert(bare);
-                }
+                shadowed.insert(bare);
             }
         }
     }
@@ -1752,10 +1752,10 @@ fn previous_generations_of(
     let mut gens = std::collections::HashSet::new();
     for row in conn.query(&query)? {
         let row = row.row_result()?;
-        if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
-            if g > 0 {
-                gens.insert(g as u64);
-            }
+        if let Ok(g) = format!("{}", row[0]).parse::<i64>()
+            && g > 0
+        {
+            gens.insert(g as u64);
         }
     }
     Ok(gens)
@@ -1835,10 +1835,10 @@ fn staging_generations_at(
             continue;
         }
         for index in [0usize, 1usize] {
-            if let Ok(g) = format!("{}", row[index]).parse::<i64>() {
-                if g > 0 {
-                    gens.insert(g as u64);
-                }
+            if let Ok(g) = format!("{}", row[index]).parse::<i64>()
+                && g > 0
+            {
+                gens.insert(g as u64);
             }
         }
     }

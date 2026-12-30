@@ -1405,10 +1405,10 @@ pub async fn import_vault_with_limits(
                 // Rebinding mutates edges, so an untouched head still needs
                 // the same sovereignty gate as a changed one. A protected head
                 // stays a silent no-op, exactly as the unchanged path was before.
-                if writable_prior(principal, prior).is_ok() {
-                    if let Some(declared) = vault_declared_targets(prior) {
-                        unchanged_declarers.push((effective_id.clone(), declared));
-                    }
+                if writable_prior(principal, prior).is_ok()
+                    && let Some(declared) = vault_declared_targets(prior)
+                {
+                    unchanged_declarers.push((effective_id.clone(), declared));
                 }
                 continue;
             }
@@ -1591,12 +1591,12 @@ pub async fn import_vault_with_limits(
             Err(e) => {
                 // Never leave a head-without-history outcome: roll back the
                 // history row staged for this note.
-                if let Some(history_id) = cleanup_id {
-                    if let Err(cleanup_err) = store.delete(&config.namespace, &history_id).await {
-                        let msg = cleanup_orphan_error(&history_id, &cleanup_err.to_string());
-                        warn!("{}", msg);
-                        errors.push(msg);
-                    }
+                if let Some(history_id) = cleanup_id
+                    && let Err(cleanup_err) = store.delete(&config.namespace, &history_id).await
+                {
+                    let msg = cleanup_orphan_error(&history_id, &cleanup_err.to_string());
+                    warn!("{}", msg);
+                    errors.push(msg);
                 }
                 errors.push(format!("Failed to upsert {}: {}", item.id, e));
             }

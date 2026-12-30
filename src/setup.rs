@@ -403,10 +403,9 @@ fn wait_for_healthy_macos(
         if let Ok(status) = std::process::Command::new("curl")
             .args(["-s", "-f", &url])
             .status()
+            && status.success()
         {
-            if status.success() {
-                return Ok(true);
-            }
+            return Ok(true);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }

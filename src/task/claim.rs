@@ -158,15 +158,14 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                         .seen_at
                         .clone()
                         .filter(|s| parse_rfc3339_instant(s).is_some());
-                    if claim.ended.is_none() {
-                        if let Some(at) = at {
-                            // No surrounding mutation: the claim is returned
-                            // as read, so a suppressed outcome is inert.
-                            let outcome =
-                                end_claim(&mut claim, EndReason::Released, &at, None, None);
-                            if outcome == EndOutcome::Suppressed {
-                                tracing::debug!("synthesised release suppressed; claim kept");
-                            }
+                    if claim.ended.is_none()
+                        && let Some(at) = at
+                    {
+                        // No surrounding mutation: the claim is returned
+                        // as read, so a suppressed outcome is inert.
+                        let outcome = end_claim(&mut claim, EndReason::Released, &at, None, None);
+                        if outcome == EndOutcome::Suppressed {
+                            tracing::debug!("synthesised release suppressed; claim kept");
                         }
                     }
                     return Some(claim);
@@ -1079,10 +1078,10 @@ pub fn revive(claim: &mut Claim, at: &str) {
 
 /// Records that the holder claimed the task again at `at`.
 pub fn claim_again(claim: &mut Claim, at: &str) {
-    if let Some(earlier) = claim.last_claimed_at.replace(at.into()) {
-        if earlier != at {
-            claim.earlier_claims.push(earlier);
-        }
+    if let Some(earlier) = claim.last_claimed_at.replace(at.into())
+        && earlier != at
+    {
+        claim.earlier_claims.push(earlier);
     }
     let extra = claim
         .earlier_claims

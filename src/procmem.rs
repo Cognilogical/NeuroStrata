@@ -561,10 +561,9 @@ fn append(path: &std::path::Path, line: &str) -> std::io::Result<()> {
     if std::fs::metadata(path)
         .map(|m| m.len() > MAX_LOG_BYTES)
         .unwrap_or(false)
+        && let Err(e) = std::fs::rename(path, &rolled)
     {
-        if let Err(e) = std::fs::rename(path, &rolled) {
-            eprintln!("warning: could not rotate {}: {e}", path.display());
-        }
+        eprintln!("warning: could not rotate {}: {e}", path.display());
     }
     #[cfg(unix)]
     {

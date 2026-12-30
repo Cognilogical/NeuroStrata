@@ -63,24 +63,26 @@ impl ModelBundle {
         }
 
         // SHA-256 verification
-        if let Some(expected_sha) = manifest.get("model_sha256").and_then(|x| x.as_str()) {
-            if root.join("model.onnx").exists() {
-                let verified = crate::gliner::verify_bundle_sha256(&root, expected_sha)?;
-                if !verified {
-                    return Err(anyhow::anyhow!("Manifest SHA-256 mismatch for model.onnx"));
-                }
+        if let Some(expected_sha) = manifest.get("model_sha256").and_then(|x| x.as_str())
+            && root.join("model.onnx").exists()
+        {
+            let verified = crate::gliner::verify_bundle_sha256(&root, expected_sha)?;
+            if !verified {
+                return Err(anyhow::anyhow!("Manifest SHA-256 mismatch for model.onnx"));
             }
         }
 
         // Embedder mismatch check
-        if let Some(e) = manifest.get("embedder_id").and_then(|x| x.as_str()) {
-            if !e.is_empty() && !embedder_id.is_empty() && e != embedder_id {
-                return Err(anyhow::anyhow!(
-                    "Manifest embedder_id '{}' does not match expected '{}'",
-                    e,
-                    embedder_id
-                ));
-            }
+        if let Some(e) = manifest.get("embedder_id").and_then(|x| x.as_str())
+            && !e.is_empty()
+            && !embedder_id.is_empty()
+            && e != embedder_id
+        {
+            return Err(anyhow::anyhow!(
+                "Manifest embedder_id '{}' does not match expected '{}'",
+                e,
+                embedder_id
+            ));
         }
 
         Ok(Self {

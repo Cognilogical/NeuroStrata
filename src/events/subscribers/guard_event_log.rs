@@ -144,10 +144,10 @@ impl GuardEventLog {
         if counted.seen.insert(id.to_string()) {
             self.namespace_mismatch_drops.fetch_add(1, Ordering::SeqCst);
             counted.order.push_back(id.to_string());
-            if counted.order.len() > MAX_COUNTED_DROPS {
-                if let Some(oldest) = counted.order.pop_front() {
-                    counted.seen.remove(&oldest);
-                }
+            if counted.order.len() > MAX_COUNTED_DROPS
+                && let Some(oldest) = counted.order.pop_front()
+            {
+                counted.seen.remove(&oldest);
             }
         }
     }

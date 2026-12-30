@@ -404,10 +404,10 @@ impl SandboxEvaluator {
 
     async fn detect_engine() -> (String, bool) {
         // Prefer podman (per AGENTS.md: ALWAYS use podman, NEVER use docker)
-        if let Ok(output) = Command::new("podman").arg("--version").output().await {
-            if output.status.success() {
-                return ("podman".to_string(), true);
-            }
+        if let Ok(output) = Command::new("podman").arg("--version").output().await
+            && output.status.success()
+        {
+            return ("podman".to_string(), true);
         }
 
         // No fallback to docker per project constraints
@@ -1901,11 +1901,11 @@ mod tests {
 
         let mut calls = String::new();
         for _ in 0..50 {
-            if let Ok(text) = std::fs::read_to_string(&log) {
-                if text.contains("rm -f --ignore neurostrata-sandbox-cancelled") {
-                    calls = text;
-                    break;
-                }
+            if let Ok(text) = std::fs::read_to_string(&log)
+                && text.contains("rm -f --ignore neurostrata-sandbox-cancelled")
+            {
+                calls = text;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

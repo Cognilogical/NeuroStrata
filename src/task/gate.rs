@@ -622,9 +622,10 @@ pub fn evaluate_scoped(
             });
         }
         let enf = rule.get("enforcement").and_then(|e| e.as_str());
-        if let Some(enf) = enf {
-            if !matches!(enf, "ENFORCED" | "PARTIAL" | "NOT_ENFORCED") {
-                report.violations.push(Violation {
+        if let Some(enf) = enf
+            && !matches!(enf, "ENFORCED" | "PARTIAL" | "NOT_ENFORCED")
+        {
+            report.violations.push(Violation {
                     id: row.id.clone(),
                     kind: "invalid_enforcement_value",
                     detail: format!(
@@ -632,8 +633,7 @@ pub fn evaluate_scoped(
                         content_short(&row.payload.content), enf
                     ),
                 });
-                continue;
-            }
+            continue;
         }
         // One enforcement decision per rule: the value is parsed once above,
         // and exactly one arm below judges it.
