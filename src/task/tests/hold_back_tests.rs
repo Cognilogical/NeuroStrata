@@ -5,6 +5,7 @@ use super::*;
 use crate::task::similar_tasks::{self, CheckOutcome};
 
 const SESSION_B: &str = "ses-b";
+const ASSIGNEE: &str = "agent";
 /// The session the once-per-context fixtures report as started.
 const SESSION_S1: &str = "s1";
 
@@ -358,7 +359,7 @@ async fn a_match_on_the_callers_own_task_is_held_and_parent_id_files_the_part() 
     .await;
     let id = first["id"].as_str().unwrap().to_string();
     let claimed = handle_task_claim(
-        json!({"namespace": "MyProj", "id": id, "assignee": "agent", "session_id": SESSION_B}),
+        json!({"namespace": "MyProj", "id": id, "assignee": ASSIGNEE, "session_id": SESSION_B}),
         store.clone(),
     )
     .await;
