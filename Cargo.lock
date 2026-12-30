@@ -2347,9 +2347,9 @@ dependencies = [
 
 [[package]]
 name = "mie"
-version = "0.3.42"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be1ab1efe6ed77af98870096eecc7a704fe6d0152e06bc3a6b9f1ee29b6818e2"
+checksum = "eb37155e89b42723a77b82af99b8d0dcc87cdca39cdf9e45d409d813cf1d6622"
 dependencies = [
  "hashlink",
  "rudof_iri",
@@ -3124,9 +3124,9 @@ dependencies = [
 
 [[package]]
 name = "prefixmap"
-version = "0.3.43"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0aa750ee926dd895707cfe03d41846a9f2e3bde6d71bc0d5adb047f763ec9f96"
+checksum = "a8c61767aa9ab9df7d73c9ce026cd19aecff166f46f52a63796c3af7e7c9ecd6"
 dependencies = [
  "colored",
  "indexmap",
@@ -3465,9 +3465,9 @@ dependencies = [
 
 [[package]]
 name = "rbe"
-version = "0.3.42"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1596295de4b46155cf0463ab536949bed71d05d490847e4afadbd9dd9df9f7d3"
+checksum = "b3f51fec84ec18e2b5155c7da927901a664f0eb5568140053067ae0c9983921b"
 dependencies = [
  "either",
  "hashbag",
@@ -3477,7 +3477,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.24",
- "toml 0.9.12+spec-1.1.0",
  "tracing",
 ]
 
@@ -3683,9 +3682,9 @@ dependencies = [
 
 [[package]]
 name = "rudof_config"
-version = "0.3.43"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbdd7047f57423b17bc28ba5895fa3358bc2033c59bcbe998f46de9686c53286"
+checksum = "93c03421447f1f55cc31c2a7a2115b13c8436072ae4ebab7d65f71189d28050a"
 dependencies = [
  "dirs 6.0.0",
  "serde",
@@ -3695,12 +3694,11 @@ dependencies = [
 
 [[package]]
 name = "rudof_iri"
-version = "0.3.44"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "857c93d12bb3544c27591f5a37fbfb1d1ff7f2528d648e08fc23510fe754def9"
+checksum = "c323918218a8bdba5315e99d2bb6420df9c3af9ec4db33cf7fddd3031635da53"
 dependencies = [
  "getrandom 0.3.4",
- "getrandom 0.4.3",
  "indexmap",
  "oxiri 0.3.1",
  "oxrdf",
@@ -3713,9 +3711,9 @@ dependencies = [
 
 [[package]]
 name = "rudof_rdf"
-version = "0.3.42"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5440966790b8574779ce5c4ed9f9c470813fd82d9a08e72e16142ad9bd632f6"
+checksum = "25a8b4d220a4e04fdfb1234cff7d3940d5cb6006dc3e8544cb67a8dda4e50681"
 dependencies = [
  "colored",
  "const_format",
@@ -3757,9 +3755,9 @@ dependencies = [
 
 [[package]]
 name = "rudof_rdf_sink"
-version = "0.3.42"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f57d836dca16412f8f9172f2c19e89b11c426a1fd3aae92a5773e156ca4c27d"
+checksum = "36422dde7187426ceb58008edb6383698bb9b815d9c70260f20e8c15f8bd3ff5"
 dependencies = [
  "oxrdf",
  "oxttl",
@@ -3772,20 +3770,21 @@ dependencies = [
 
 [[package]]
 name = "rudof_typing"
-version = "0.3.42"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b8dbb3db5b5742f7aed52fb915b3340235636b7ab029f329aa02dd7e7d29b80"
+checksum = "a74938dc45411c0ac3707332ee9b4b2185d17653471f98316c637e91a7b28832"
 dependencies = [
  "either",
 ]
 
 [[package]]
 name = "rudof_viz"
-version = "0.3.43"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6220a9ac3f1e136cfd59b9de28ea1a254b2b43a053c3ce79e7b646c8d86b32de"
+checksum = "389bc3b99222b3fa4edec69a54ff8956a5fea40d95f04d3a86bdaff1c5483d91"
 dependencies = [
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.24",
 ]
@@ -4185,9 +4184,9 @@ dependencies = [
 
 [[package]]
 name = "shacl"
-version = "0.3.42"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "137729d0c6fb5fdb4e5d42ee38e0e09a0ac4edfd474010898274108b7553cb90"
+checksum = "1c769ebea6a6a29f74e9cb0ffdd5ac9059d1618f2dd9073cf3d122e50313db5d"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -4195,6 +4194,7 @@ dependencies = [
  "indexmap",
  "indoc",
  "itertools",
+ "oxigraph",
  "oxrdf",
  "petgraph",
  "prefixmap",
@@ -4204,9 +4204,11 @@ dependencies = [
  "rudof_rdf",
  "rudof_rdf_sink",
  "rudof_typing",
+ "rudof_viz",
  "rust_decimal",
  "schemars",
  "serde",
+ "spargebra",
  "sparql_service",
  "stacker",
  "thiserror 2.0.24",
@@ -4216,9 +4218,9 @@ dependencies = [
 
 [[package]]
 name = "shape_path"
-version = "0.3.42"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df98ac1eff3f9191b0aa19521c62d1245c17df63bc1233ba0d59c4488ab52851"
+checksum = "b2e2c33c88737b575e3b982d90f06dc9d34c301e0d24edf4ae0164cccffb3193"
 dependencies = [
  "nom 8.0.0",
  "nom_locate",
@@ -4240,9 +4242,9 @@ dependencies = [
 
 [[package]]
 name = "shex_ast"
-version = "0.3.42"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c73531ce9eb54fffc3a1a64ac7f80462859b1ff1989be90bc61e0ed7e82e279"
+checksum = "18c84fb95403ebd098ef597a8a91f1c697114adad790370ee0f8a0eb5f3d5be2"
 dependencies = [
  "colored",
  "const_format",
@@ -4266,7 +4268,6 @@ dependencies = [
  "serde_json",
  "shape_path",
  "tabled",
- "term_size",
  "thiserror 2.0.24",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
@@ -4274,9 +4275,9 @@ dependencies = [
 
 [[package]]
 name = "shex_validation"
-version = "0.3.42"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19052fd64f1962c2439ddcd07ac89a85f259e135813ec4c9ac89588bfaf1428a"
+checksum = "3f068df443c4471c16afc7e664286734ab382b2f65f8057c7575fc975a2a3f39"
 dependencies = [
  "colored",
  "either",
@@ -4440,9 +4441,9 @@ dependencies = [
 
 [[package]]
 name = "sparql_service"
-version = "0.3.42"
+version = "0.3.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2603dcfb4be1c1e1f63a4623f8a721ba26fff1a357f0b6249d79a99749867989"
+checksum = "97151a56c60dc81f29f015e6f6b2e26f5dee9cbbdf75f91b7320feb93b087786"
 dependencies = [
  "colored",
  "const_format",
@@ -4791,16 +4792,6 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "term_size"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e4129646ca0ed8f45d09b929036bafad5377103edd06e50bf574b353d2b08d9"
-dependencies = [
- "libc",
- "winapi",
 ]
 
 [[package]]
