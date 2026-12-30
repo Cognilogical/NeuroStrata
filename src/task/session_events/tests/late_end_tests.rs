@@ -203,6 +203,7 @@ async fn a_retry_after_a_partial_write_ends_the_claim_that_missed_it() {
             .unwrap();
     }
     let flaky = Arc::new(FlakyStore {
+        fail_lookup: Default::default(),
         inner: f.store.clone(),
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(false),
@@ -254,6 +255,7 @@ async fn an_untimed_retry_after_a_partial_write_ends_the_claim_that_missed_it() 
         f.store.upsert(NS, id, vector, task.payload).await.unwrap();
     }
     let flaky = Arc::new(FlakyStore {
+        fail_lookup: Default::default(),
         inner: f.store.clone(),
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(false),

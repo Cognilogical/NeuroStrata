@@ -301,6 +301,7 @@ async fn a_failed_rules_read_still_writes_the_handover_proof() {
     let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
     assert_eq!(ended["skipped"], Value::Null, "{ended}");
     let flaky: Arc<dyn VectorStore> = Arc::new(FlakyStore {
+        fail_lookup: Default::default(),
         inner: f.store.clone(),
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(false),

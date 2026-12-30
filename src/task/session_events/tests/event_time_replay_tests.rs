@@ -370,6 +370,7 @@ async fn a_partial_write_failure_lands_the_rest_on_replay() {
     seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
     seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
     let flaky = Arc::new(FlakyStore {
+        fail_lookup: Default::default(),
         inner: f.store.clone(),
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(false),
@@ -411,6 +412,7 @@ async fn a_partial_end_retry_keeps_the_handoff_on_the_original_target() {
     seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
     seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
     let flaky = Arc::new(FlakyStore {
+        fail_lookup: Default::default(),
         inner: f.store.clone(),
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(false),

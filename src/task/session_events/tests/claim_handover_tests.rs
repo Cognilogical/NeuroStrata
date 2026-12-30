@@ -55,6 +55,7 @@ async fn a_failed_write_is_not_acknowledged_and_a_replay_is_harmless() {
     let f = fixture().await;
     seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
     let flaky = Arc::new(FlakyStore {
+        fail_lookup: Default::default(),
         inner: f.store.clone(),
         fail_writes: AtomicBool::new(true),
         fail_list: AtomicBool::new(false),

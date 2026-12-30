@@ -180,6 +180,7 @@ async fn session_report_partial_compact_clears_and_a_retry_clears_again() {
     seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
     seed(&f.store, "t-2", ("ses-a", None), &f.root(), now).await;
     let flaky = Arc::new(FlakyStore {
+        fail_lookup: Default::default(),
         inner: f.store.clone(),
         fail_writes: AtomicBool::new(true),
         fail_list: AtomicBool::new(false),
@@ -210,6 +211,7 @@ async fn session_report_failed_session_check_keeps_the_ledger() {
     let now = chrono::Utc::now().timestamp();
     seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
     let flaky = Arc::new(FlakyStore {
+        fail_lookup: Default::default(),
         inner: f.store.clone(),
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(true),
@@ -295,6 +297,49 @@ async fn session_report_compact_refused_for_its_claim_still_resets() {
         for (scope, epoch) in scopes.iter().zip(epochs) {
             assert_eq!(!ledger.is_delivered(scope, "m1#abc"), resets, "{case}");
             assert_eq!(ledger.epoch(scope) != epoch, resets, "{case}");
+        }
+    }
+}
+
+/// A failed read of the namespace list or of the namespace's registry row is a
+/// passing failure: the report applies nothing and carries an `error`, so the
+/// plugin sends it again and its reset is not lost.
+#[tokio::test]
+async fn session_report_failed_registry_read_is_retried() {
+    let f = fixture().await;
+    let flaky = Arc::new(FlakyStore {
+        fail_lookup: Default::default(),
+        inner: f.store.clone(),
+        fail_writes: AtomicBool::new(false),
+        fail_list: AtomicBool::new(false),
+        fail_write_id: std::sync::Mutex::new(None),
+        fail_list_global: AtomicBool::new(false),
+    });
+    let store: Arc<dyn VectorStore> = flaky.clone();
+    for lookup in ["catalog", "registry"] {
+        for recall_only in [false, true] {
+            let case = format!("{lookup}, recall_only {recall_only}");
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            deliver_to(&ledger, "ses-a");
+            let mut ev = event("compact", "ses-a", &f.root());
+            ev["recall_only"] = json!(recall_only);
+            *flaky.fail_lookup.lock().unwrap() = Some(lookup);
+            let reply = handle_report(&ev, store.clone(), &ledger, "admin").await;
+            assert_eq!(
+                reply["skipped"],
+                json!(REGISTRY_UNREADABLE),
+                "{case}: {reply}"
+            );
+            assert_eq!(
+                reply["error"],
+                json!(REGISTRY_UNREADABLE),
+                "{case}: {reply}"
+            );
+            assert!(is_delivered_to(&ledger, "ses-a"), "{case}");
+            *flaky.fail_lookup.lock().unwrap() = None;
+            let reply = handle_report(&ev, store.clone(), &ledger, "admin").await;
+            assert!(reply["error"].is_null(), "{case}: {reply}");
+            assert!(!is_delivered_to(&ledger, "ses-a"), "{case}: no reset");
         }
     }
 }

@@ -6934,6 +6934,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let mut rig = ReportRig::new("report-partial-mcp").await;
         let flaky = Arc::new(crate::task::session_events::tests::FlakyStore {
+            fail_lookup: Default::default(),
             inner: rig.store.clone(),
             fail_writes: std::sync::atomic::AtomicBool::new(true),
             fail_list: std::sync::atomic::AtomicBool::new(false),
