@@ -69,7 +69,7 @@ fn receipt_events_are_local_not_mesh_exportable() {
     assert!(receipt.get("memory_type").is_none());
     assert!(receipt.get("eligibility").is_none());
 
-    let candidates = vec![
+    let candidates = [
         serde_json::json!({
             "memory_type": "fact",
             "eligibility": "shareable",

@@ -345,6 +345,7 @@ impl MeshOutbox {
     /// Build one outbox entry from a captured payload. Non-shareable types
     /// collapse to `None` (a no-op, not an error); the worker still re-checks
     /// the type as a second line of defence.
+    #[allow(clippy::too_many_arguments)]
     fn entry(
         &self,
         op: &str,
@@ -512,6 +513,9 @@ pub async fn shareable_rows_for_mesh(
         .collect())
 }
 
+// The module sits above the public handlers it exercises; moving them above
+// it would churn far more than this lint is worth.
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1350,7 +1354,7 @@ impl MeshOutbox {
                     bus_seq: None,
                     bus_key: None,
                 };
-                outbox.append(&entry).map_err(|e| format!("{}", e))?;
+                outbox.append(&entry).map_err(|e| e.to_string())?;
                 re_emitted += 1;
             }
         }

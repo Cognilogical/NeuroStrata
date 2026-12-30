@@ -596,26 +596,23 @@ fn apply_one(
     // RDF patch sidecar (spec: NEUROSTRATA_MESH_RDF_PATCH opt-in): rebuild a
     // Stream from the record's canonical N-Quads block and write its patch
     // serialization next to the record file. Fail-soft.
-    if let Some(ref rdf_block) = record.rdf {
-        if std::env::var("NEUROSTRATA_MESH_RDF_PATCH").is_ok() {
-            if let Ok(stream) = crate::streaming::Stream::from_nquads(
-                &rdf_block.quads,
-                crate::streaming::PatchOp::Add,
-            ) && !stream.is_empty()
-            {
-                let patch_path = path.with_extension("rdfpatch");
-                match std::fs::write(&patch_path, stream.to_patch()) {
-                    Ok(()) => tracing::debug!(
-                        "SynapticMesh RDF patch ({} quads) written to {}",
-                        stream.len(),
-                        patch_path.display()
-                    ),
-                    Err(e) => tracing::warn!(
-                        "SynapticMesh RDF patch write to {} failed: {e}",
-                        patch_path.display()
-                    ),
-                }
-            }
+    if let Some(ref rdf_block) = record.rdf
+        && std::env::var("NEUROSTRATA_MESH_RDF_PATCH").is_ok()
+        && let Ok(stream) =
+            crate::streaming::Stream::from_nquads(&rdf_block.quads, crate::streaming::PatchOp::Add)
+        && !stream.is_empty()
+    {
+        let patch_path = path.with_extension("rdfpatch");
+        match std::fs::write(&patch_path, stream.to_patch()) {
+            Ok(()) => tracing::debug!(
+                "SynapticMesh RDF patch ({} quads) written to {}",
+                stream.len(),
+                patch_path.display()
+            ),
+            Err(e) => tracing::warn!(
+                "SynapticMesh RDF patch write to {} failed: {e}",
+                patch_path.display()
+            ),
         }
     }
 

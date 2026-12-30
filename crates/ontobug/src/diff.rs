@@ -385,12 +385,12 @@ fn diff_snapshots(old: &OntologySnapshot, new: &OntologySnapshot) -> OntologyDif
             label.clone(),
             comment.clone(),
             kind.clone(),
-            datatypes_of(&new, iri),
+            datatypes_of(new, iri),
         );
         let before = old
             .properties
             .get(iri)
-            .map(|(l, c, k)| (l.clone(), c.clone(), k.clone(), datatypes_of(&old, iri)));
+            .map(|(l, c, k)| (l.clone(), c.clone(), k.clone(), datatypes_of(old, iri)));
         match before {
             None => {
                 d.added_properties.insert(OntologyPropertyDiff {
@@ -398,7 +398,7 @@ fn diff_snapshots(old: &OntologySnapshot, new: &OntologySnapshot) -> OntologyDif
                     kind: kind.clone(),
                     label: label.clone(),
                     comment: comment.clone(),
-                    range_datatypes: datatypes_of(&new, iri),
+                    range_datatypes: datatypes_of(new, iri),
                 });
             }
             Some(b) if b != after => {
@@ -407,7 +407,7 @@ fn diff_snapshots(old: &OntologySnapshot, new: &OntologySnapshot) -> OntologyDif
                     kind: kind.clone(),
                     label: label.clone(),
                     comment: comment.clone(),
-                    range_datatypes: datatypes_of(&new, iri),
+                    range_datatypes: datatypes_of(new, iri),
                 });
             }
             Some(_) => {}
@@ -420,7 +420,7 @@ fn diff_snapshots(old: &OntologySnapshot, new: &OntologySnapshot) -> OntologyDif
                 kind: kind.clone(),
                 label: label.clone(),
                 comment: comment.clone(),
-                range_datatypes: datatypes_of(&old, iri),
+                range_datatypes: datatypes_of(old, iri),
             });
         }
     }
@@ -1135,8 +1135,8 @@ ex:C a rdfs:Class .
         );
         let d = diff_ontologies(&old, &new).unwrap();
         let stmts = generate_cypher_ddl(&d, "g").unwrap();
-        let cid = format!("g\\u001fhttp://example.org/C");
-        let pid = format!("g\\u001fhttp://example.org/p");
+        let cid = "g\\u001fhttp://example.org/C".to_string();
+        let pid = "g\\u001fhttp://example.org/p".to_string();
         assert_eq!(
             stmts,
             vec![
@@ -1263,8 +1263,8 @@ ex:C a rdfs:Class .
     fn generated_ddl_is_exact_ordered_with_exact_metadata() {
         let d = diff_ontologies("", &exact_new_ttl()).unwrap();
         let stmts = generate_cypher_ddl(&d, "g").unwrap();
-        let cid = format!("g\\u001fhttp://example.org/Person");
-        let pid = format!("g\\u001fhttp://example.org/knows");
+        let cid = "g\\u001fhttp://example.org/Person".to_string();
+        let pid = "g\\u001fhttp://example.org/knows".to_string();
         let expected = vec![
             format!(
                 "MERGE (n:OntologyClass {{id: '{cid}'}}) ON CREATE SET n.iri = 'http://example.org/Person', n.label = 'Person', n.comment = 'A person.', n.namespace = 'http://example.org/', n.graph = 'g'"
@@ -1390,7 +1390,7 @@ ex:C a rdfs:Class .
                 "http://www.w3.org/2001/XMLSchema#string"
             ]
         );
-        let pid = format!("g\\u001fhttp://example.org/p");
+        let pid = "g\\u001fhttp://example.org/p".to_string();
         assert_eq!(
             generate_cypher_ddl(&d, "g").unwrap(),
             vec![format!(
@@ -1429,7 +1429,7 @@ ex:C a rdfs:Class .
             2,
             "datatypes must not be erased on a kind flip"
         );
-        let pid = format!("g\\u001fhttp://example.org/p");
+        let pid = "g\\u001fhttp://example.org/p".to_string();
         let flip_ddl = generate_cypher_ddl(&d, "g").unwrap();
         assert_eq!(
             flip_ddl,

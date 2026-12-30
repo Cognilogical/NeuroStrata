@@ -587,6 +587,9 @@ pub async fn undisposed_high_confidence_obligations(
     Ok(obligations)
 }
 
+// The module sits above the public handlers it exercises; moving them above
+// it would churn far more than this lint is worth.
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,7 +703,7 @@ mod tests {
         let p = ProvenanceSpan::from_value(v).expect("object shape");
         assert_eq!(p.role.as_deref(), Some("user"));
         assert_eq!(p.source_tool.as_deref(), Some("neurostrata_task_intake"));
-        assert_eq!((p.confidence - 0.95).abs() < f64::EPSILON, true);
+        assert!((p.confidence - 0.95).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -830,7 +833,7 @@ mod tests {
             .await
             .expect("create receipt 3");
 
-        let got = undisposed_high_confidence_obligations(&*intake, ns, None, None)
+        let got = undisposed_high_confidence_obligations(intake, ns, None, None)
             .await
             .expect("query obligations");
         assert_eq!(

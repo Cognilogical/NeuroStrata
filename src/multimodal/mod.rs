@@ -410,7 +410,7 @@ fn parse_vp8_lossy(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 30 {
         return None;
     }
-    if bytes.get(23..26)? != &[0x9D, 0x01, 0x2A] {
+    if bytes.get(23..26)? != [0x9D, 0x01, 0x2A] {
         return None;
     }
     let width_raw = u16::from_le_bytes([*bytes.get(26)?, *bytes.get(27)?]) & 0x3FFF;
@@ -442,8 +442,8 @@ fn parse_vp8l_lossless(bytes: &[u8]) -> Option<(u32, u32)> {
         *bytes.get(23)?,
         *bytes.get(24)?,
     ]);
-    let width = ((packed & 0x3FFF) + 1) as u32;
-    let height = (((packed >> 14) & 0x3FFF) + 1) as u32;
+    let width = (packed & 0x3FFF) + 1;
+    let height = ((packed >> 14) & 0x3FFF) + 1;
     if width == 0 || height == 0 {
         return None;
     }
@@ -540,13 +540,13 @@ pub fn validate_attachment(
                             max_height: config.max_height,
                         });
                     }
-                    if let (Some(dw), Some(dh)) = (att.width, att.height) {
-                        if w != dw || h != dh {
-                            warnings.push(MultimodalWarning::DimensionsMismatch {
-                                declared: (dw, dh),
-                                parsed: (w, h),
-                            });
-                        }
+                    if let (Some(dw), Some(dh)) = (att.width, att.height)
+                        && (w != dw || h != dh)
+                    {
+                        warnings.push(MultimodalWarning::DimensionsMismatch {
+                            declared: (dw, dh),
+                            parsed: (w, h),
+                        });
                     }
                 }
                 None => {
@@ -569,10 +569,14 @@ pub fn validate_attachment(
     warnings
 }
 
+/// Reads the bytes of an attachment referenced by URI. Absent means the caller
+/// only wants structural checks.
+type BytesResolver<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
 pub fn validate_attachments(
     atts: &[Attachment],
     config: &MultimodalConfig,
-    bytes_resolver: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+    bytes_resolver: Option<BytesResolver<'_>>,
 ) -> Vec<MultimodalWarning> {
     let mut warnings = Vec::new();
 
@@ -658,7 +662,7 @@ fn verify_inline_attachments(metadata: &serde_json::Value) -> Vec<MultimodalWarn
 pub fn validate_metadata_attachments(
     metadata: &serde_json::Value,
     config: &MultimodalConfig,
-    bytes_resolver: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
+    bytes_resolver: Option<BytesResolver<'_>>,
 ) -> Vec<MultimodalWarning> {
     match metadata.get("attachments") {
         None | Some(serde_json::Value::Null) => Vec::new(),

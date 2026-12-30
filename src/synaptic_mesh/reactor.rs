@@ -60,6 +60,7 @@ impl std::error::Error for ReactorApplyError {}
 
 #[derive(Debug, Clone)]
 struct TwinVarCell {
+    #[allow(dead_code)]
     value: f64,
     lamport_ts: u64,
     origin_node_id: String,
@@ -94,6 +95,7 @@ pub struct MeshReactor {
     twins: Mutex<BTreeMap<String, TwinMirrorState>>,
 }
 
+#[allow(dead_code)]
 impl MeshReactor {
     #[allow(clippy::too_many_arguments)]
     pub fn new(

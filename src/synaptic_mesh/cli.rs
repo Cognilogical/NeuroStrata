@@ -311,6 +311,7 @@ pub fn handle_synaptic_mesh_command(
 }
 
 /// Retained live NeuroMesh P2P transport + reactor runtime for a `base_root`.
+#[allow(dead_code)]
 pub struct ActiveMeshNode {
     pub mesh_id: String,
     pub epoch: u64,
@@ -362,6 +363,7 @@ where
     rx.recv().expect("neuromesh runtime task failed")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_active_mesh_node(
     bind: &str,
     mesh_id: String,
@@ -491,9 +493,13 @@ mod tests {
         assert_eq!(parse(&["h", "recover"]), SynapticMeshCommands::Recover);
     }
 
+    /// One recorded `init` call: root, mesh id, node DID, peers, and the
+    /// optional remote endpoint.
+    type InitCall = (PathBuf, String, String, Vec<String>, Option<String>);
+
     #[derive(Default, Debug)]
     struct MockMesh {
-        init_calls: Vec<(PathBuf, String, String, Vec<String>, Option<String>)>,
+        init_calls: Vec<InitCall>,
         mesh_id: String,
         pointer_removed: Option<PathBuf>,
         /// What push/status/pull answer with; `None` = a bare no-mesh error.
@@ -560,7 +566,7 @@ mod tests {
             Ok(())
         }
         fn status(&self) -> Result<String, String> {
-            Err(self.status_err.clone().unwrap_or_else(|| no_mesh_err()))
+            Err(self.status_err.clone().unwrap_or_else(no_mesh_err))
         }
         fn push(&mut self) -> Result<String, String> {
             if let Some(line) = self.push_ok.clone() {

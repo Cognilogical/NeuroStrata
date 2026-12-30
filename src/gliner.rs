@@ -531,92 +531,84 @@ impl GlinerEngine {
         };
 
         // Try ONNX path if both session and tokenizer loaded.
-        if let (Some(lock), Some(tokenizer)) = (&self.session, &self.tokenizer) {
-            if let Ok(mut session) = lock.lock() {
-                if let Ok(encoding) = tokenizer.encode(text, true) {
-                    let ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
-                    let offsets = encoding.get_offsets();
-                    let num_tokens = ids.len();
-                    if !ids.is_empty() {
-                        if let Ok(array) = Array2::<i64>::from_shape_vec((1, ids.len()), ids) {
-                            if let Ok(input_tensor) = TensorRef::from_array_view(&array)
-                                && let Ok(outputs) = session.run(ort::inputs![input_tensor])
-                            {
-                                let tensor: Option<(Vec<usize>, Vec<f32>)> =
-                                    outputs.iter().next().and_then(|(_name, value)| {
-                                        let (shape, data) =
-                                            value.try_extract_tensor::<f32>().ok()?;
-                                        Some((tensor_shape_to_vec(shape), data.to_vec()))
-                                    });
-                                if let Some((shape_vec, data)) = tensor {
-                                    match decode_gliner_outputs(
-                                        &shape_vec,
-                                        &data,
-                                        num_tokens,
-                                        active_labels.len(),
-                                        GLINER_DEFAULT_THRESHOLD,
-                                    ) {
-                                        Some(spans) if !spans.is_empty() => {
-                                            let spans = greedy_nms(spans, 1);
-                                            let char_index = char_index_by_byte(text);
-                                            let mut candidates: Vec<GlinerCandidate> = Vec::new();
-                                            for span in spans {
-                                                let (s0, _) = offsets
-                                                    .get(span.start_token)
-                                                    .copied()
-                                                    .unwrap_or((0, 0));
-                                                let (_, e1) = offsets
-                                                    .get(span.end_token)
-                                                    .copied()
-                                                    .unwrap_or((s0, s0));
-                                                if e1 <= s0 || e1 > text.len() {
-                                                    continue;
-                                                }
-                                                let span_text = text[s0..e1].trim();
-                                                if span_text.is_empty() {
-                                                    continue;
-                                                }
-                                                candidates.push(GlinerCandidate {
-                                                    text: span_text.to_string(),
-                                                    label: active_labels
-                                                        .get(span.label_idx)
-                                                        .copied()
-                                                        .unwrap_or("ENTITY")
-                                                        .to_string(),
-                                                    score: span.score.clamp(0.0, 1.0),
-                                                    review_only: true,
-                                                    extractor: "gliner-onnx".to_string(),
-                                                    start_offset: char_index[s0],
-                                                    end_offset: char_index[e1],
-                                                });
-                                            }
-                                            candidates.sort_by(|a, b| {
-                                                a.start_offset
-                                                    .cmp(&b.start_offset)
-                                                    .then(b.end_offset.cmp(&a.end_offset))
-                                                    .then(
-                                                        b.score
-                                                            .partial_cmp(&a.score)
-                                                            .unwrap_or(std::cmp::Ordering::Equal),
-                                                    )
-                                            });
-                                            candidates.dedup_by(|a, b| {
-                                                a.start_offset == b.start_offset
-                                                    && a.end_offset == b.end_offset
-                                                    && a.label == b.label
-                                                    && a.text == b.text
-                                            });
-                                            if !candidates.is_empty() {
-                                                return candidates;
-                                            }
-                                        }
-                                        Some(_) => {}
-                                        None => {
-                                            tracing::warn!(shape=?shape_vec, num_tokens, num_labels=active_labels.len(), "GLiNER ONNX output shape unrecognized; falling back to heuristic extractor");
-                                        }
-                                    }
+        if let (Some(lock), Some(tokenizer)) = (&self.session, &self.tokenizer)
+            && let Ok(mut session) = lock.lock()
+            && let Ok(encoding) = tokenizer.encode(text, true)
+        {
+            let ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
+            let offsets = encoding.get_offsets();
+            let num_tokens = ids.len();
+            if !ids.is_empty()
+                && let Ok(array) = Array2::<i64>::from_shape_vec((1, ids.len()), ids)
+                && let Ok(input_tensor) = TensorRef::from_array_view(&array)
+                && let Ok(outputs) = session.run(ort::inputs![input_tensor])
+            {
+                let tensor: Option<(Vec<usize>, Vec<f32>)> =
+                    outputs.iter().next().and_then(|(_name, value)| {
+                        let (shape, data) = value.try_extract_tensor::<f32>().ok()?;
+                        Some((tensor_shape_to_vec(shape), data.to_vec()))
+                    });
+                if let Some((shape_vec, data)) = tensor {
+                    match decode_gliner_outputs(
+                        &shape_vec,
+                        &data,
+                        num_tokens,
+                        active_labels.len(),
+                        GLINER_DEFAULT_THRESHOLD,
+                    ) {
+                        Some(spans) if !spans.is_empty() => {
+                            let spans = greedy_nms(spans, 1);
+                            let char_index = char_index_by_byte(text);
+                            let mut candidates: Vec<GlinerCandidate> = Vec::new();
+                            for span in spans {
+                                let (s0, _) =
+                                    offsets.get(span.start_token).copied().unwrap_or((0, 0));
+                                let (_, e1) =
+                                    offsets.get(span.end_token).copied().unwrap_or((s0, s0));
+                                if e1 <= s0 || e1 > text.len() {
+                                    continue;
                                 }
+                                let span_text = text[s0..e1].trim();
+                                if span_text.is_empty() {
+                                    continue;
+                                }
+                                candidates.push(GlinerCandidate {
+                                    text: span_text.to_string(),
+                                    label: active_labels
+                                        .get(span.label_idx)
+                                        .copied()
+                                        .unwrap_or("ENTITY")
+                                        .to_string(),
+                                    score: span.score.clamp(0.0, 1.0),
+                                    review_only: true,
+                                    extractor: "gliner-onnx".to_string(),
+                                    start_offset: char_index[s0],
+                                    end_offset: char_index[e1],
+                                });
                             }
+                            candidates.sort_by(|a, b| {
+                                a.start_offset
+                                    .cmp(&b.start_offset)
+                                    .then(b.end_offset.cmp(&a.end_offset))
+                                    .then(
+                                        b.score
+                                            .partial_cmp(&a.score)
+                                            .unwrap_or(std::cmp::Ordering::Equal),
+                                    )
+                            });
+                            candidates.dedup_by(|a, b| {
+                                a.start_offset == b.start_offset
+                                    && a.end_offset == b.end_offset
+                                    && a.label == b.label
+                                    && a.text == b.text
+                            });
+                            if !candidates.is_empty() {
+                                return candidates;
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            tracing::warn!(shape=?shape_vec, num_tokens, num_labels=active_labels.len(), "GLiNER ONNX output shape unrecognized; falling back to heuristic extractor");
                         }
                     }
                 }
@@ -911,7 +903,7 @@ mod tests {
         // [1,3,2,1]: t=3 tokens, max_width=2, one label. High cell at
         // start=1,width=1 => end token 2.
         let mut logits = vec![-5.0f32; 6];
-        logits[(1 * 2) + 1] = 5.0;
+        logits[2 + 1] = 5.0;
         let spans = decode_gliner_outputs(&[1, 3, 2, 1], &logits, 3, 1, 0.5).unwrap();
         assert_eq!(spans.len(), 1, "{spans:?}");
         assert_eq!(spans[0].start_token, 1);

@@ -223,13 +223,13 @@ impl ActionTypeDefinition {
                     why: "min bound must be <= max bound".to_string(),
                 });
             }
-            if let Some(vals) = &spec.in_values {
-                if vals.is_empty() || vals.iter().any(|v| v.is_empty()) {
-                    out.push(ShaclViolation {
-                        field: format!("metadata.action_type.parameters.{name}.in_values"),
-                        why: "in_values must be non-empty with non-empty strings".to_string(),
-                    });
-                }
+            if let Some(vals) = &spec.in_values
+                && (vals.is_empty() || vals.iter().any(|v| v.is_empty()))
+            {
+                out.push(ShaclViolation {
+                    field: format!("metadata.action_type.parameters.{name}.in_values"),
+                    why: "in_values must be non-empty with non-empty strings".to_string(),
+                });
             }
             if let Some(tmt) = &spec.target_memory_type
                 && tmt.trim().is_empty()
@@ -1104,21 +1104,20 @@ pub async fn evaluate_action(
             message: "authenticated principal is required".to_string(),
         });
     }
-    if invocation.security.authenticated_principal != "admin" {
-        if let Some(req) = invocation
+    if invocation.security.authenticated_principal != "admin"
+        && let Some(req) = invocation
             .security
             .requested_principal
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && req != invocation.security.authenticated_principal
-        {
-            submission_failures.push(ActionSubmissionFailure {
-                code: "unauthorized_principal".to_string(),
-                target: "principal".to_string(),
-                message: "non-admin caller cannot impersonate another principal".to_string(),
-            });
-        }
+        && req != invocation.security.authenticated_principal
+    {
+        submission_failures.push(ActionSubmissionFailure {
+            code: "unauthorized_principal".to_string(),
+            target: "principal".to_string(),
+            message: "non-admin caller cannot impersonate another principal".to_string(),
+        });
     }
 
     // 1. Reject unknown parameters without echoing caller-supplied values.
@@ -2955,11 +2954,10 @@ pub async fn apply_action(
         }
         if let Some(definition) = ont.action_types.get(&invocation.slug) {
             for effect in &definition.effects {
-                if let ActionEffectTemplate::TransitionTask { target_param, .. } = effect {
-                    if let Some(serde_json::Value::String(id)) = invocation.params.get(target_param)
-                    {
-                        task_ids.insert(id.clone());
-                    }
+                if let ActionEffectTemplate::TransitionTask { target_param, .. } = effect
+                    && let Some(serde_json::Value::String(id)) = invocation.params.get(target_param)
+                {
+                    task_ids.insert(id.clone());
                 }
             }
         }

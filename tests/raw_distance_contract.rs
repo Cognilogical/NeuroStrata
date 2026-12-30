@@ -3427,14 +3427,14 @@ fn fn_names_in_impl_block(block: &[Tok]) -> Vec<String> {
                 continue;
             }
         }
-        if depth == 0 && tokens_ident_is(block, i, "fn") {
-            if let Some(next) = block.get(i + 1)
-                && next.kind == TokKind::Ident
-            {
-                names.push(next.text.clone());
-                i += 2;
-                continue;
-            }
+        if depth == 0
+            && tokens_ident_is(block, i, "fn")
+            && let Some(next) = block.get(i + 1)
+            && next.kind == TokKind::Ident
+        {
+            names.push(next.text.clone());
+            i += 2;
+            continue;
         }
         i += 1;
     }

@@ -741,12 +741,11 @@ pub fn namespaces_for_push_with(
             // at the remote tip is gated too, so a push cannot drop a split
             // from the gate by removing its marker. One that was not valid
             // there named no namespace.
-            if let (Some(base), Some((folder, _))) = (&changes.remote_base, marker_entry(path)) {
-                if let Some(Ok(ns)) = resolver.committed_marker(base, &folder)?
-                    && let Some(ns) = gate_ready(ns)
-                {
-                    out.insert(ns);
-                }
+            if let (Some(base), Some((folder, _))) = (&changes.remote_base, marker_entry(path))
+                && let Some(Ok(ns)) = resolver.committed_marker(base, &folder)?
+                && let Some(ns) = gate_ready(ns)
+            {
+                out.insert(ns);
             }
         }
     }

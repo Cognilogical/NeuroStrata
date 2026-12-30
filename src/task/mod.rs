@@ -5812,22 +5812,20 @@ pub(crate) fn session_root_denial(
             )));
         }
     }
-    if !marker_matches {
-        if let Some(reg) = registry_root {
-            let root_main = crate::paths::main_checkout_root(&root.to_string_lossy());
-            let reg_main = crate::paths::main_checkout_root(&reg.to_string_lossy());
-            if let (Some(root_main), Some(reg_main)) = (root_main, reg_main)
-                && !crate::paths::same_location(
-                    &root_main.to_string_lossy(),
-                    &reg_main.to_string_lossy(),
-                )
-            {
-                return Some(Foreign(format!(
-                    "a different git checkout ({}) than the registry root ({})",
-                    root_main.display(),
-                    reg_main.display()
-                )));
-            }
+    if !marker_matches && let Some(reg) = registry_root {
+        let root_main = crate::paths::main_checkout_root(&root.to_string_lossy());
+        let reg_main = crate::paths::main_checkout_root(&reg.to_string_lossy());
+        if let (Some(root_main), Some(reg_main)) = (root_main, reg_main)
+            && !crate::paths::same_location(
+                &root_main.to_string_lossy(),
+                &reg_main.to_string_lossy(),
+            )
+        {
+            return Some(Foreign(format!(
+                "a different git checkout ({}) than the registry root ({})",
+                root_main.display(),
+                reg_main.display()
+            )));
         }
     }
     None
@@ -9161,19 +9159,20 @@ async fn record_graph_query_inner(
             }
         }
     }
-    if project_root.is_none() && !hint_under_home {
-        if let Ok(dirs) = store.list(&ns, None, Some("directory")).await {
-            for d in &dirs {
-                if let Some(p) = d
-                    .payload
-                    .metadata
-                    .get("absolute_path")
-                    .and_then(|v| v.as_str())
-                    && std::path::Path::new(p).join(".git").exists()
-                {
-                    project_root = Some(p.to_string());
-                    break;
-                }
+    if project_root.is_none()
+        && !hint_under_home
+        && let Ok(dirs) = store.list(&ns, None, Some("directory")).await
+    {
+        for d in &dirs {
+            if let Some(p) = d
+                .payload
+                .metadata
+                .get("absolute_path")
+                .and_then(|v| v.as_str())
+                && std::path::Path::new(p).join(".git").exists()
+            {
+                project_root = Some(p.to_string());
+                break;
             }
         }
     }
@@ -9561,87 +9560,78 @@ pub async fn task_create_with_delivery(
                 // full row was not delivered before (short->full mode switch). If the
                 // full-row key is already delivered, keep held (full->full).
                 let mut restored = hits_json;
-                if let Some(obj) = restored.as_object_mut() {
-                    if let Some(held) = obj.remove("held_golden_rules_snapshot") {
-                        if let (Some(golden), Some(held_arr)) =
-                            (obj.get_mut("golden_rules"), held.as_array())
-                        {
-                            if let Some(golden_arr) = golden.as_array_mut() {
-                                let existing: std::collections::HashSet<String> = golden_arr
-                                    .iter()
-                                    .filter_map(|v| {
-                                        v.get("id").and_then(|x| x.as_str()).map(str::to_owned)
-                                    })
-                                    .collect();
-                                let mut resend_ids: std::collections::HashSet<String> =
-                                    std::collections::HashSet::new();
-                                if let Some(ref mut k) = keys {
-                                    for row in held_arr.iter() {
-                                        let id = row
-                                            .get("id")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or_default()
-                                            .to_string();
-                                        if existing.contains(&id) {
-                                            continue;
-                                        }
-                                        let meta_key = crate::context::delivered::delivery_key(
-                                            &id,
-                                            &metadata_fingerprint(row),
-                                        );
-                                        let full_key = crate::context::delivered::delivery_key(
-                                            &id,
-                                            &full_row_text(row),
-                                        );
-                                        // The decision is the fingerprint alone: it
-                                        // suppresses an unchanged resend, while content
-                                        // or metadata changes miss.
-                                        let already = reply_scope.as_ref().is_some_and(|rc| {
-                                            delivered.is_delivered(&rc.scope, &meta_key)
-                                        });
-                                        if already {
-                                            continue;
-                                        }
-                                        resend_ids.insert(id.clone());
-                                        // Record only keys for the form actually sent (full row).
-                                        k.push(meta_key);
-                                        k.push(full_key);
-                                    }
-                                } else {
-                                    for row in held_arr.iter() {
-                                        if let Some(id) = row.get("id").and_then(|v| v.as_str())
-                                            && !existing.contains(id)
-                                        {
-                                            resend_ids.insert(id.to_string());
-                                        }
-                                    }
-                                }
-                                let mut merged: Vec<Value> = held_arr
-                                    .iter()
-                                    .filter(|v| {
-                                        v.get("id")
-                                            .and_then(|x| x.as_str())
-                                            .map(|id| resend_ids.contains(id))
-                                            .unwrap_or(false)
-                                    })
-                                    .cloned()
-                                    .collect();
-                                merged.append(golden_arr);
-                                *golden_arr = merged;
-                                if !resend_ids.is_empty()
-                                    && let Some(ad) = obj
-                                        .get_mut("already_delivered")
-                                        .and_then(|v| v.as_array_mut())
-                                {
-                                    ad.retain(|v| {
-                                        v.as_str().map(|s| !resend_ids.contains(s)).unwrap_or(true)
-                                    });
-                                    if ad.is_empty() {
-                                        obj.remove("already_delivered");
-                                        obj.remove("already_delivered_note");
-                                    }
-                                }
+                if let Some(obj) = restored.as_object_mut()
+                    && let Some(held) = obj.remove("held_golden_rules_snapshot")
+                    && let (Some(golden), Some(held_arr)) =
+                        (obj.get_mut("golden_rules"), held.as_array())
+                    && let Some(golden_arr) = golden.as_array_mut()
+                {
+                    let existing: std::collections::HashSet<String> = golden_arr
+                        .iter()
+                        .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
+                        .collect();
+                    let mut resend_ids: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    if let Some(ref mut k) = keys {
+                        for row in held_arr.iter() {
+                            let id = row
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            if existing.contains(&id) {
+                                continue;
                             }
+                            let meta_key = crate::context::delivered::delivery_key(
+                                &id,
+                                &metadata_fingerprint(row),
+                            );
+                            let full_key =
+                                crate::context::delivered::delivery_key(&id, &full_row_text(row));
+                            // The decision is the fingerprint alone: it
+                            // suppresses an unchanged resend, while content
+                            // or metadata changes miss.
+                            let already = reply_scope
+                                .as_ref()
+                                .is_some_and(|rc| delivered.is_delivered(&rc.scope, &meta_key));
+                            if already {
+                                continue;
+                            }
+                            resend_ids.insert(id.clone());
+                            // Record only keys for the form actually sent (full row).
+                            k.push(meta_key);
+                            k.push(full_key);
+                        }
+                    } else {
+                        for row in held_arr.iter() {
+                            if let Some(id) = row.get("id").and_then(|v| v.as_str())
+                                && !existing.contains(id)
+                            {
+                                resend_ids.insert(id.to_string());
+                            }
+                        }
+                    }
+                    let mut merged: Vec<Value> = held_arr
+                        .iter()
+                        .filter(|v| {
+                            v.get("id")
+                                .and_then(|x| x.as_str())
+                                .map(|id| resend_ids.contains(id))
+                                .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect();
+                    merged.append(golden_arr);
+                    *golden_arr = merged;
+                    if !resend_ids.is_empty()
+                        && let Some(ad) = obj
+                            .get_mut("already_delivered")
+                            .and_then(|v| v.as_array_mut())
+                    {
+                        ad.retain(|v| v.as_str().map(|s| !resend_ids.contains(s)).unwrap_or(true));
+                        if ad.is_empty() {
+                            obj.remove("already_delivered");
+                            obj.remove("already_delivered_note");
                         }
                     }
                 }
@@ -11216,85 +11206,75 @@ pub async fn task_claim_with_delivery(
         // full row was not delivered before (short->full mode switch). If the
         // full-row key is already delivered, keep held (full->full).
         let mut restored = hits_json;
-        if let Some(obj) = restored.as_object_mut() {
-            if let Some(held) = obj.remove("held_golden_rules_snapshot") {
-                if let (Some(golden), Some(held_arr)) =
-                    (obj.get_mut("golden_rules"), held.as_array())
-                {
-                    if let Some(golden_arr) = golden.as_array_mut() {
-                        let existing: std::collections::HashSet<String> = golden_arr
-                            .iter()
-                            .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
-                            .collect();
-                        let mut resend_ids: std::collections::HashSet<String> =
-                            std::collections::HashSet::new();
-                        if let Some(ref mut k) = keys {
-                            for row in held_arr.iter() {
-                                let id = row
-                                    .get("id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default()
-                                    .to_string();
-                                if existing.contains(&id) {
-                                    continue;
-                                }
-                                let meta_key = crate::context::delivered::delivery_key(
-                                    &id,
-                                    &metadata_fingerprint(row),
-                                );
-                                let full_key = crate::context::delivered::delivery_key(
-                                    &id,
-                                    &full_row_text(row),
-                                );
-                                // The decision is the fingerprint alone: it
-                                // suppresses an unchanged resend, while content or
-                                // metadata changes miss.
-                                let already = reply_scope
-                                    .as_ref()
-                                    .is_some_and(|rc| delivered.is_delivered(&rc.scope, &meta_key));
-                                if already {
-                                    continue;
-                                }
-                                resend_ids.insert(id.clone());
-                                // Record only keys for the form actually sent (full row).
-                                k.push(meta_key);
-                                k.push(full_key);
-                            }
-                        } else {
-                            for row in held_arr.iter() {
-                                if let Some(id) = row.get("id").and_then(|v| v.as_str())
-                                    && !existing.contains(id)
-                                {
-                                    resend_ids.insert(id.to_string());
-                                }
-                            }
-                        }
-                        let mut merged: Vec<Value> = held_arr
-                            .iter()
-                            .filter(|v| {
-                                v.get("id")
-                                    .and_then(|x| x.as_str())
-                                    .map(|id| resend_ids.contains(id))
-                                    .unwrap_or(false)
-                            })
-                            .cloned()
-                            .collect();
-                        merged.append(golden_arr);
-                        *golden_arr = merged;
-                        if !resend_ids.is_empty()
-                            && let Some(ad) = obj
-                                .get_mut("already_delivered")
-                                .and_then(|v| v.as_array_mut())
-                        {
-                            ad.retain(|v| {
-                                v.as_str().map(|s| !resend_ids.contains(s)).unwrap_or(true)
-                            });
-                            if ad.is_empty() {
-                                obj.remove("already_delivered");
-                                obj.remove("already_delivered_note");
-                            }
-                        }
+        if let Some(obj) = restored.as_object_mut()
+            && let Some(held) = obj.remove("held_golden_rules_snapshot")
+            && let (Some(golden), Some(held_arr)) = (obj.get_mut("golden_rules"), held.as_array())
+            && let Some(golden_arr) = golden.as_array_mut()
+        {
+            let existing: std::collections::HashSet<String> = golden_arr
+                .iter()
+                .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
+                .collect();
+            let mut resend_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            if let Some(ref mut k) = keys {
+                for row in held_arr.iter() {
+                    let id = row
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if existing.contains(&id) {
+                        continue;
                     }
+                    let meta_key =
+                        crate::context::delivered::delivery_key(&id, &metadata_fingerprint(row));
+                    let full_key =
+                        crate::context::delivered::delivery_key(&id, &full_row_text(row));
+                    // The decision is the fingerprint alone: it
+                    // suppresses an unchanged resend, while content or
+                    // metadata changes miss.
+                    let already = reply_scope
+                        .as_ref()
+                        .is_some_and(|rc| delivered.is_delivered(&rc.scope, &meta_key));
+                    if already {
+                        continue;
+                    }
+                    resend_ids.insert(id.clone());
+                    // Record only keys for the form actually sent (full row).
+                    k.push(meta_key);
+                    k.push(full_key);
+                }
+            } else {
+                for row in held_arr.iter() {
+                    if let Some(id) = row.get("id").and_then(|v| v.as_str())
+                        && !existing.contains(id)
+                    {
+                        resend_ids.insert(id.to_string());
+                    }
+                }
+            }
+            let mut merged: Vec<Value> = held_arr
+                .iter()
+                .filter(|v| {
+                    v.get("id")
+                        .and_then(|x| x.as_str())
+                        .map(|id| resend_ids.contains(id))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            merged.append(golden_arr);
+            *golden_arr = merged;
+            if !resend_ids.is_empty()
+                && let Some(ad) = obj
+                    .get_mut("already_delivered")
+                    .and_then(|v| v.as_array_mut())
+            {
+                ad.retain(|v| v.as_str().map(|s| !resend_ids.contains(s)).unwrap_or(true));
+                if ad.is_empty() {
+                    obj.remove("already_delivered");
+                    obj.remove("already_delivered_note");
                 }
             }
         }
@@ -13319,238 +13299,231 @@ pub async fn handle_task_complete(
     let mut follow_up_created_ids: Vec<String> = Vec::new();
 
     // Path 2: link an existing memory.
-    if !edge {
-        if let Some(link_id) = &link_memory_id {
-            crate::domain::validate_id_for_read(link_id).map_err(|e| e.to_string())?;
-            crate::domain::validate_id_for_namespace(link_id, &namespace)
-                .map_err(|e| e.to_string())?;
-            let (effective_link_id, existing_vector, mut payload) =
-                match crate::server::lookup_effective_row(store.as_ref(), &namespace, link_id).await
-                {
-                    Ok(Some((effective, vector, payload))) => {
-                        // Linking is a read-then-modify: a caller who cannot
-                        // read the row gets the same answer a missing row does,
-                        // before any provenance or retirement check can leak it.
-                        // Linking is the read-scoped operation #839 permits a
-                        // viewer, but an access-listed row is only writable by
-                        // a principal the list admits. A viewer link therefore
-                        // writes a fresh row carrying the same content and ACL
-                        // instead of mutating the restricted row in place.
-                        if !crate::rebac::can_read_memory(
-                            &principal,
-                            &payload.user_id,
-                            &payload.metadata,
-                        ) {
-                            return Err(format!(
-                                "ERROR: no memory with id '{}' in namespace '{}' to link.",
-                                link_id, namespace
-                            ));
-                        }
-                        (effective, vector, payload)
-                    }
-                    Ok(None) => {
+    if !edge && let Some(link_id) = &link_memory_id {
+        crate::domain::validate_id_for_read(link_id).map_err(|e| e.to_string())?;
+        crate::domain::validate_id_for_namespace(link_id, &namespace).map_err(|e| e.to_string())?;
+        let (effective_link_id, existing_vector, mut payload) =
+            match crate::server::lookup_effective_row(store.as_ref(), &namespace, link_id).await {
+                Ok(Some((effective, vector, payload))) => {
+                    // Linking is a read-then-modify: a caller who cannot
+                    // read the row gets the same answer a missing row does,
+                    // before any provenance or retirement check can leak it.
+                    // Linking is the read-scoped operation #839 permits a
+                    // viewer, but an access-listed row is only writable by
+                    // a principal the list admits. A viewer link therefore
+                    // writes a fresh row carrying the same content and ACL
+                    // instead of mutating the restricted row in place.
+                    if !crate::rebac::can_read_memory(
+                        &principal,
+                        &payload.user_id,
+                        &payload.metadata,
+                    ) {
                         return Err(format!(
                             "ERROR: no memory with id '{}' in namespace '{}' to link.",
                             link_id, namespace
                         ));
                     }
-                    Err(e) => {
-                        return Err(format!("ERROR: could not read memory '{}': {}", link_id, e));
-                    }
-                };
-            if effective_link_id == id {
-                return Err(format!(
-                    "ERROR: link_memory_id must be a memory, not the task itself ('{}').",
-                    id
-                ));
-            }
-            // Reject linking foreign-provenance rows (mesh origin = foreign/mesh-import).
-            let metadata = payload.metadata.as_object();
-            if let Some(mesh) = metadata
-                .and_then(|m| m.get("mesh"))
-                .and_then(|m| m.as_object())
-                && let Some(origin) = mesh.get("origin").and_then(|o| o.as_str())
-            {
-                if origin.eq_ignore_ascii_case("foreign")
-                    || origin.eq_ignore_ascii_case("mesh-import")
-                {
+                    (effective, vector, payload)
+                }
+                Ok(None) => {
                     return Err(format!(
-                        "ERROR: cannot link memory '{}' with foreign mesh provenance.",
-                        effective_link_id
+                        "ERROR: no memory with id '{}' in namespace '{}' to link.",
+                        link_id, namespace
                     ));
                 }
-            }
-            if !payload.metadata.is_object() {
-                return Err(format!(
-                    "ERROR: memory '{}' has legacy-shaped metadata (not a JSON object) and cannot be linked. Re-add it with object metadata first.",
-                    effective_link_id
-                ));
-            }
-            let now_ts = chrono::Utc::now().timestamp();
-            if gate::is_retired(&payload.metadata, now_ts) {
-                // A non-string superseded_by still retires the row (the
-                // store predicate reads any non-blank value), but there is
-                // no successor id to name - record that shape once in the
-                // log instead of falling through silently.
-                if payload
-                    .metadata
-                    .get("superseded_by")
-                    .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.trim().is_empty()))
-                {
-                    tracing::warn!(
-                        "Lock 2: retired linked memory carries a non-string superseded_by; no successor to name"
-                    );
-                }
-                let successor = payload
-                    .metadata
-                    .get("superseded_by")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                if successor.is_some() {
-                    return Err(format!(
-                        "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction (a successor exists; look up the active replacement memory and link it instead).",
-                        effective_link_id
-                    ));
-                }
-                return Err(format!(
-                    "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction.",
-                    effective_link_id
-                ));
-            }
-            let declared = payload.metadata.get("extracted_from").cloned();
-            let mut arr: Vec<Value> = match declared {
-                None => Vec::new(),
-                Some(Value::Array(a)) => a,
-                Some(_) => {
-                    return Err(format!(
-                        "ERROR: memory '{}' has a malformed 'extracted_from' (it must be an array of task ids).",
-                        effective_link_id
-                    ));
+                Err(e) => {
+                    return Err(format!("ERROR: could not read memory '{}': {}", link_id, e));
                 }
             };
-            // Capture the original payload before mutation so RowFingerprint CAS
-            // can detect any concurrent modification when no timestamp is available.
-            let original_linked_payload = payload.clone();
-            if !arr.iter().any(|v| v.as_str() == Some(id.as_str())) {
-                arr.push(json!(id.as_str()));
+        if effective_link_id == id {
+            return Err(format!(
+                "ERROR: link_memory_id must be a memory, not the task itself ('{}').",
+                id
+            ));
+        }
+        // Reject linking foreign-provenance rows (mesh origin = foreign/mesh-import).
+        let metadata = payload.metadata.as_object();
+        if let Some(mesh) = metadata
+            .and_then(|m| m.get("mesh"))
+            .and_then(|m| m.as_object())
+            && let Some(origin) = mesh.get("origin").and_then(|o| o.as_str())
+            && (origin.eq_ignore_ascii_case("foreign")
+                || origin.eq_ignore_ascii_case("mesh-import"))
+        {
+            return Err(format!(
+                "ERROR: cannot link memory '{}' with foreign mesh provenance.",
+                effective_link_id
+            ));
+        }
+        if !payload.metadata.is_object() {
+            return Err(format!(
+                "ERROR: memory '{}' has legacy-shaped metadata (not a JSON object) and cannot be linked. Re-add it with object metadata first.",
+                effective_link_id
+            ));
+        }
+        let now_ts = chrono::Utc::now().timestamp();
+        if gate::is_retired(&payload.metadata, now_ts) {
+            // A non-string superseded_by still retires the row (the
+            // store predicate reads any non-blank value), but there is
+            // no successor id to name - record that shape once in the
+            // log instead of falling through silently.
+            if payload
+                .metadata
+                .get("superseded_by")
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                tracing::warn!(
+                    "Lock 2: retired linked memory carries a non-string superseded_by; no successor to name"
+                );
             }
-            // Linking is read-scoped (#839), but an access-listed row is only
-            // writable by a principal its list admits. A viewer who may read
-            // but not write the row must not mutate it in place: write a fresh
-            // row instead, carrying the same content and access list plus the
-            // extraction link. Legacy rows without an access list stay in place.
-            let viewer_only = crate::rebac::has_access_list(&payload.metadata)
-                && !crate::rebac::can_write_memory(&principal, &payload.user_id, &payload.metadata);
-            if viewer_only {
-                let fresh_id = uuid::Uuid::new_v4().to_string();
-                let mut fresh = payload;
-                fresh
-                    .metadata
-                    .as_object_mut()
-                    .expect("object checked above")
-                    .insert("extracted_from".to_string(), Value::Array(arr));
-                fresh
-                    .metadata
-                    .as_object_mut()
-                    .expect("object checked above")
-                    .insert(
-                        "linked_memory_id".to_string(),
-                        json!(effective_link_id.as_str()),
-                    );
-                expected_heads.push(crate::rdf::action::ExpectedHead::AbsentOrInactive {
-                    row_id: fresh_id.clone(),
+            let successor = payload
+                .metadata
+                .get("superseded_by")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            if successor.is_some() {
+                return Err(format!(
+                    "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction (a successor exists; look up the active replacement memory and link it instead).",
+                    effective_link_id
+                ));
+            }
+            return Err(format!(
+                "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction.",
+                effective_link_id
+            ));
+        }
+        let declared = payload.metadata.get("extracted_from").cloned();
+        let mut arr: Vec<Value> = match declared {
+            None => Vec::new(),
+            Some(Value::Array(a)) => a,
+            Some(_) => {
+                return Err(format!(
+                    "ERROR: memory '{}' has a malformed 'extracted_from' (it must be an array of task ids).",
+                    effective_link_id
+                ));
+            }
+        };
+        // Capture the original payload before mutation so RowFingerprint CAS
+        // can detect any concurrent modification when no timestamp is available.
+        let original_linked_payload = payload.clone();
+        if !arr.iter().any(|v| v.as_str() == Some(id.as_str())) {
+            arr.push(json!(id.as_str()));
+        }
+        // Linking is read-scoped (#839), but an access-listed row is only
+        // writable by a principal its list admits. A viewer who may read
+        // but not write the row must not mutate it in place: write a fresh
+        // row instead, carrying the same content and access list plus the
+        // extraction link. Legacy rows without an access list stay in place.
+        let viewer_only = crate::rebac::has_access_list(&payload.metadata)
+            && !crate::rebac::can_write_memory(&principal, &payload.user_id, &payload.metadata);
+        if viewer_only {
+            let fresh_id = uuid::Uuid::new_v4().to_string();
+            let mut fresh = payload;
+            fresh
+                .metadata
+                .as_object_mut()
+                .expect("object checked above")
+                .insert("extracted_from".to_string(), Value::Array(arr));
+            fresh
+                .metadata
+                .as_object_mut()
+                .expect("object checked above")
+                .insert(
+                    "linked_memory_id".to_string(),
+                    json!(effective_link_id.as_str()),
+                );
+            expected_heads.push(crate::rdf::action::ExpectedHead::AbsentOrInactive {
+                row_id: fresh_id.clone(),
+            });
+            batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                id: fresh_id.clone(),
+                vector: existing_vector,
+                payload: fresh,
+            });
+            batch_edges.push(crate::rdf::action::EdgeDelta {
+                source: fresh_id,
+                relation: "EXTRACTED_FROM".to_string(),
+                target: id.clone(),
+                existed_before: false,
+                op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+            });
+            edge = true;
+        } else {
+            payload
+                .metadata
+                .as_object_mut()
+                .expect("object checked above")
+                .insert("extracted_from".to_string(), Value::Array(arr));
+            // The store CAS reproduces this same extraction rule (task clock
+            // first, then the root stamp, integer or RFC3339), shared through
+            // `extract_row_updated_at_epoch`: a linked non-task row has no
+            // `metadata.task.updated_at`, so its root RFC3339 `updated_at` is
+            // parsed to epoch seconds rather than dropped to None (which would
+            // silently disable the concurrency check). A malformed stamp stays
+            // None, falling back to the fingerprint below, not garbage.
+            let expected_updated =
+                crate::store::ladybug::extract_row_updated_at_epoch(&payload.metadata);
+            if let Some(expected_updated) = expected_updated {
+                expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                    row_id: effective_link_id.clone(),
+                    twin_id: None,
+                    expected_twin_version: None,
+                    expected_task_status: None,
+                    expected_updated_at: Some(expected_updated),
                 });
-                batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                    id: fresh_id.clone(),
-                    vector: existing_vector,
-                    payload: fresh,
-                });
-                batch_edges.push(crate::rdf::action::EdgeDelta {
-                    source: fresh_id,
-                    relation: "EXTRACTED_FROM".to_string(),
-                    target: id.clone(),
-                    existed_before: false,
-                    op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
-                });
-                edge = true;
             } else {
-                payload
-                    .metadata
-                    .as_object_mut()
-                    .expect("object checked above")
-                    .insert("extracted_from".to_string(), Value::Array(arr));
-                // The store CAS reproduces this same extraction rule (task clock
-                // first, then the root stamp, integer or RFC3339), shared through
-                // `extract_row_updated_at_epoch`: a linked non-task row has no
-                // `metadata.task.updated_at`, so its root RFC3339 `updated_at` is
-                // parsed to epoch seconds rather than dropped to None (which would
-                // silently disable the concurrency check). A malformed stamp stays
-                // None, falling back to the fingerprint below, not garbage.
-                let expected_updated =
-                    crate::store::ladybug::extract_row_updated_at_epoch(&payload.metadata);
-                if let Some(expected_updated) = expected_updated {
-                    expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
-                        row_id: effective_link_id.clone(),
-                        twin_id: None,
-                        expected_twin_version: None,
-                        expected_task_status: None,
-                        expected_updated_at: Some(expected_updated),
-                    });
-                } else {
-                    // No usable timestamp: fall back to content/metadata fingerprint
-                    // so any concurrent modification is caught by CAS.
-                    expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
-                        row_id: effective_link_id.clone(),
-                        expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
-                            Some(&original_linked_payload),
-                            0,
-                        ),
-                    });
-                }
-                batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                    id: effective_link_id.clone(),
-                    vector: existing_vector,
-                    payload,
+                // No usable timestamp: fall back to content/metadata fingerprint
+                // so any concurrent modification is caught by CAS.
+                expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+                    row_id: effective_link_id.clone(),
+                    expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                        Some(&original_linked_payload),
+                        0,
+                    ),
                 });
-                batch_edges.push(crate::rdf::action::EdgeDelta {
-                    source: effective_link_id.clone(),
-                    relation: "EXTRACTED_FROM".to_string(),
-                    target: id.clone(),
-                    existed_before: false,
-                    op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
-                });
-                edge = true;
             }
+            batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                id: effective_link_id.clone(),
+                vector: existing_vector,
+                payload,
+            });
+            batch_edges.push(crate::rdf::action::EdgeDelta {
+                source: effective_link_id.clone(),
+                relation: "EXTRACTED_FROM".to_string(),
+                target: id.clone(),
+                existed_before: false,
+                op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+            });
+            edge = true;
         }
     }
 
     // Path 3: inline memory extraction.
-    if !edge {
-        if let Some(mem) = &memory {
-            if !mem.is_object() {
-                return Err(
-                    "ERROR: 'memory' must be an object with at least a non-empty 'content'."
-                        .to_string(),
-                );
+    if !edge && let Some(mem) = &memory {
+        if !mem.is_object() {
+            return Err(
+                "ERROR: 'memory' must be an object with at least a non-empty 'content'."
+                    .to_string(),
+            );
+        }
+        let content = match mem.get("content").and_then(|c| c.as_str()) {
+            Some(c) if !c.trim().is_empty() => c.to_string(),
+            _ => {
+                return Err(format!(
+                    "The `memory` argument needs a non-empty `content`: {}",
+                    blocked_message(&id)
+                ));
             }
-            let content = match mem.get("content").and_then(|c| c.as_str()) {
-                Some(c) if !c.trim().is_empty() => c.to_string(),
-                _ => {
-                    return Err(format!(
-                        "The `memory` argument needs a non-empty `content`: {}",
-                        blocked_message(&id)
-                    ));
-                }
-            };
-            let memory_type = mem
-                .get("memory_type")
-                .and_then(|m| m.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("fact")
-                .to_string();
-            let user_id = arg_str(&args, "user_id").unwrap_or("unknown").to_string();
-            let agent_name = arg_str(&args, "agent_name").map(|s| s.to_string());
-            let mut meta = match mem.get("metadata") {
+        };
+        let memory_type = mem
+            .get("memory_type")
+            .and_then(|m| m.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("fact")
+            .to_string();
+        let user_id = arg_str(&args, "user_id").unwrap_or("unknown").to_string();
+        let agent_name = arg_str(&args, "agent_name").map(|s| s.to_string());
+        let mut meta = match mem.get("metadata") {
                 None | Some(Value::Null) => json!({}),
                 Some(m) if m.is_object() => m.clone(),
                 Some(_) => {
@@ -13559,26 +13532,26 @@ pub async fn handle_task_complete(
                     )
                 }
             };
-            // Caller-supplied exact_edge_targets/vault_source must not
-            // suppress AC4 precheck or mint vault provenance (the store
-            // boundary strips both again on commit). Only vault-sync sets
-            // these on its own rows.
-            if let Some(obj) = meta.as_object_mut() {
-                obj.remove("exact_edge_targets");
-                obj.remove("vault_source");
-            }
-            let now_ts = chrono::Utc::now().timestamp();
-            if gate::is_retired(&meta, now_ts) {
-                return Err(format!(
-                    "BLOCKED (Lock 2): inline memory for task '{id}' is already retired or expired and cannot satisfy Lock 2 extraction."
-                ));
-            }
-            if !meta
-                .get("extracted_from")
-                .and_then(|v| v.as_array())
-                .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some(id.as_str())))
-            {
-                match meta.get_mut("extracted_from") {
+        // Caller-supplied exact_edge_targets/vault_source must not
+        // suppress AC4 precheck or mint vault provenance (the store
+        // boundary strips both again on commit). Only vault-sync sets
+        // these on its own rows.
+        if let Some(obj) = meta.as_object_mut() {
+            obj.remove("exact_edge_targets");
+            obj.remove("vault_source");
+        }
+        let now_ts = chrono::Utc::now().timestamp();
+        if gate::is_retired(&meta, now_ts) {
+            return Err(format!(
+                "BLOCKED (Lock 2): inline memory for task '{id}' is already retired or expired and cannot satisfy Lock 2 extraction."
+            ));
+        }
+        if !meta
+            .get("extracted_from")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some(id.as_str())))
+        {
+            match meta.get_mut("extracted_from") {
                     None => meta["extracted_from"] = json!([id.as_str()]),
                     Some(Value::Array(arr)) => arr.push(json!(id.as_str())),
                     Some(_) => {
@@ -13587,172 +13560,304 @@ pub async fn handle_task_complete(
                         )
                     }
                 }
-            }
-            let mut location = String::new();
-            let mut location_lines = String::new();
-            if let Some(locations) = mem.get("locations").and_then(|l| l.as_array()) {
-                let (first, lines) = crate::server::first_location(locations);
-                location = first;
-                location_lines = lines;
-                crate::server::stamp_locations(&mut meta, locations);
-            }
-            crate::server::stamp_new_memory(&mut meta);
-            if memory_type == "procedure" {
-                crate::tools::procedure::stamp_local_trust(&mut meta);
-            }
-            let mut scan_meta = meta.clone();
-            if let Some(obj) = scan_meta.as_object_mut() {
-                obj.insert("memory_type".to_string(), json!(memory_type));
-            }
-            if let Some(rejection) =
-                crate::secrets::scan_entry_point(&content, &scan_meta, "task_complete")
-            {
-                return Err(rejection.to_string());
-            }
-            if let Some(slug) = crate::domain::domain_key(&meta)
-                && let Some(meta_obj) = meta.as_object_mut()
-            {
-                meta_obj.insert("domain".to_string(), Value::String(slug));
-            }
-            if let Some(raw) = meta.get("domain").cloned() {
-                let register_domain = args
-                    .get("register_domain")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                match crate::registry::check_domain(&store, &namespace, &raw, register_domain).await
-                {
-                    Ok(check) => {
-                        pending_registry = check.cache;
-                        if let Some(warning) = check.warning {
-                            registry_warnings.push(warning);
-                        }
+        }
+        let mut location = String::new();
+        let mut location_lines = String::new();
+        if let Some(locations) = mem.get("locations").and_then(|l| l.as_array()) {
+            let (first, lines) = crate::server::first_location(locations);
+            location = first;
+            location_lines = lines;
+            crate::server::stamp_locations(&mut meta, locations);
+        }
+        crate::server::stamp_new_memory(&mut meta);
+        if memory_type == "procedure" {
+            crate::tools::procedure::stamp_local_trust(&mut meta);
+        }
+        let mut scan_meta = meta.clone();
+        if let Some(obj) = scan_meta.as_object_mut() {
+            obj.insert("memory_type".to_string(), json!(memory_type));
+        }
+        if let Some(rejection) =
+            crate::secrets::scan_entry_point(&content, &scan_meta, "task_complete")
+        {
+            return Err(rejection.to_string());
+        }
+        if let Some(slug) = crate::domain::domain_key(&meta)
+            && let Some(meta_obj) = meta.as_object_mut()
+        {
+            meta_obj.insert("domain".to_string(), Value::String(slug));
+        }
+        if let Some(raw) = meta.get("domain").cloned() {
+            let register_domain = args
+                .get("register_domain")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match crate::registry::check_domain(&store, &namespace, &raw, register_domain).await {
+                Ok(check) => {
+                    pending_registry = check.cache;
+                    if let Some(warning) = check.warning {
+                        registry_warnings.push(warning);
                     }
-                    Err(rejection) => return Err(rejection),
                 }
+                Err(rejection) => return Err(rejection),
             }
-            let mut payload = MemoryPayload {
-                content: content.clone(),
-                user_id,
-                memory_type,
-                agent_name,
-                location,
-                location_lines,
-                metadata: meta,
-            };
+        }
+        let mut payload = MemoryPayload {
+            content: content.clone(),
+            user_id,
+            memory_type,
+            agent_name,
+            location,
+            location_lines,
+            metadata: meta,
+        };
 
-            // Embed (same as add_memory path).
-            let vector = emb
-                .embed(&payload.content)
-                .await
-                .map_err(|_| "Failed to generate embedding.".to_string())?;
+        // Embed (same as add_memory path).
+        let vector = emb
+            .embed(&payload.content)
+            .await
+            .map_err(|_| "Failed to generate embedding.".to_string())?;
 
-            // Exact-content dedup check (preserves the common case).
-            let incoming_ids: Vec<String> = payload
+        // Exact-content dedup check (preserves the common case).
+        let incoming_ids: Vec<String> = payload
+            .metadata
+            .get("extracted_from")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let incoming_has_extracted = !incoming_ids.is_empty();
+        // The canonical identity of the lesson being written. An exact
+        // content match with a *different* canonical key (type, governs,
+        // location, ...) is a different memory and must not be reused.
+        let incoming_key =
+            crate::judgment::canonical::canonical_duplicate_key(&namespace, &payload).ok();
+        let scope = if payload.memory_type == "procedure" {
+            let trigger = payload
                 .metadata
-                .get("extracted_from")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let incoming_has_extracted = !incoming_ids.is_empty();
-            // The canonical identity of the lesson being written. An exact
-            // content match with a *different* canonical key (type, governs,
-            // location, ...) is a different memory and must not be reused.
-            let incoming_key =
-                crate::judgment::canonical::canonical_duplicate_key(&namespace, &payload).ok();
-            let scope = if payload.memory_type == "procedure" {
-                let trigger = payload
-                    .metadata
-                    .get("trigger")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                crate::traits::DedupCandidateScope::Procedure { trigger }
-            } else {
-                crate::traits::DedupCandidateScope::Domain
-            };
-            let mut blocked_candidate: Option<String> = None;
-            let mut linked_existing: Option<String> = None;
-            // A failed pre-read is not "no duplicates": swallowing it would
-            // write a second copy of a lesson that already exists. Fail the
-            // completion so the caller retries instead of duplicating work.
-            let exact_candidates = store
-                .find_active_exact_content(&namespace, &payload.content, scope.clone())
-                .await
-                .map_err(|e| format!("ERROR: could not check for duplicate content: {}", e))?;
-            if !exact_candidates.is_empty() {
-                for ec in exact_candidates {
-                    let now_ts = chrono::Utc::now().timestamp();
-                    // J-12: content-dedupe intentionally SKIPS retired rows and mints a
-                    // fresh active memory (caller provided new content to complete the
-                    // task now). This differs from explicit link_memory_id (J-8), which
-                    // hard-blocks and names the superseded_by successor so the caller
-                    // can deliberately relink to the active row they asked for.
-                    if gate::is_retired(&ec.payload.metadata, now_ts) {
-                        continue;
-                    }
-                    // A row the caller cannot read must neither be linked nor
-                    // named by the BlockedExact error: skip it exactly as if it
-                    // did not exist, so the caller writes a fresh lesson.
-                    if !crate::rebac::can_read_memory(
+                .get("trigger")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            crate::traits::DedupCandidateScope::Procedure { trigger }
+        } else {
+            crate::traits::DedupCandidateScope::Domain
+        };
+        let mut blocked_candidate: Option<String> = None;
+        let mut linked_existing: Option<String> = None;
+        // A failed pre-read is not "no duplicates": swallowing it would
+        // write a second copy of a lesson that already exists. Fail the
+        // completion so the caller retries instead of duplicating work.
+        let exact_candidates = store
+            .find_active_exact_content(&namespace, &payload.content, scope.clone())
+            .await
+            .map_err(|e| format!("ERROR: could not check for duplicate content: {}", e))?;
+        if !exact_candidates.is_empty() {
+            for ec in exact_candidates {
+                let now_ts = chrono::Utc::now().timestamp();
+                // J-12: content-dedupe intentionally SKIPS retired rows and mints a
+                // fresh active memory (caller provided new content to complete the
+                // task now). This differs from explicit link_memory_id (J-8), which
+                // hard-blocks and names the superseded_by successor so the caller
+                // can deliberately relink to the active row they asked for.
+                if gate::is_retired(&ec.payload.metadata, now_ts) {
+                    continue;
+                }
+                // A row the caller cannot read must neither be linked nor
+                // named by the BlockedExact error: skip it exactly as if it
+                // did not exist, so the caller writes a fresh lesson.
+                if !crate::rebac::can_read_memory(
+                    &principal,
+                    &ec.payload.user_id,
+                    &ec.payload.metadata,
+                ) {
+                    continue;
+                }
+                // Reusing an exact-content row rewrites its lineage. A
+                // caller who may read but not write an access-listed row
+                // must not mutate it: skip it so a fresh lesson is written.
+                if crate::rebac::has_access_list(&ec.payload.metadata)
+                    && !crate::rebac::can_write_memory(
                         &principal,
                         &ec.payload.user_id,
                         &ec.payload.metadata,
-                    ) {
-                        continue;
-                    }
-                    // Reusing an exact-content row rewrites its lineage. A
-                    // caller who may read but not write an access-listed row
-                    // must not mutate it: skip it so a fresh lesson is written.
-                    if crate::rebac::has_access_list(&ec.payload.metadata)
-                        && !crate::rebac::can_write_memory(
-                            &principal,
-                            &ec.payload.user_id,
-                            &ec.payload.metadata,
-                        )
-                    {
-                        continue;
-                    }
-                    // Reuse only a candidate whose canonical identity matches;
-                    // a same-text row of a different type/location is not the
-                    // requested lesson, so it is skipped (the lesson is written
-                    // fresh instead).
-                    let key_matches = incoming_key.as_ref().is_some_and(|incoming| {
-                        crate::judgment::canonical::canonical_duplicate_key(&namespace, &ec.payload)
-                            .ok()
-                            .as_ref()
-                            == Some(incoming)
-                    });
-                    if !key_matches {
-                        continue;
-                    }
-                    let has_extracted = ec
-                        .payload
-                        .metadata
-                        .get("extracted_from")
-                        .and_then(|v| v.as_array())
-                        .map(|a| !a.is_empty())
-                        .unwrap_or(false);
-                    if has_extracted || incoming_has_extracted {
-                        linked_existing = Some(ec.id.clone());
-                    } else {
-                        blocked_candidate = Some(ec.id.clone());
-                    }
-                    break;
+                    )
+                {
+                    continue;
+                }
+                // Reuse only a candidate whose canonical identity matches;
+                // a same-text row of a different type/location is not the
+                // requested lesson, so it is skipped (the lesson is written
+                // fresh instead).
+                let key_matches = incoming_key.as_ref().is_some_and(|incoming| {
+                    crate::judgment::canonical::canonical_duplicate_key(&namespace, &ec.payload)
+                        .ok()
+                        .as_ref()
+                        == Some(incoming)
+                });
+                if !key_matches {
+                    continue;
+                }
+                let has_extracted = ec
+                    .payload
+                    .metadata
+                    .get("extracted_from")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+                if has_extracted || incoming_has_extracted {
+                    linked_existing = Some(ec.id.clone());
+                } else {
+                    blocked_candidate = Some(ec.id.clone());
+                }
+                break;
+            }
+        }
+        if let Some(candidate) = blocked_candidate {
+            return Err(format!(
+                "ERROR: extraction was blocked by dedup ({:?}). The lesson matches an existing memory '{}'. Retry neurostrata_task_complete with link_memory_id: \"{}\" instead of memory.content, or pass a materially different content.",
+                crate::judgment::policy::DedupDecision::BlockedExact,
+                candidate,
+                candidate
+            ));
+        }
+        if let Some(existing_id) = linked_existing {
+            let (existing_vector, mut existing_payload) = store
+                .get(&namespace, &existing_id)
+                .await
+                .map_err(|e| format!("ERROR: could not read memory '{}': {}", existing_id, e))?
+                .ok_or_else(|| {
+                    format!(
+                        "ERROR: no memory with id '{}' in namespace '{}'",
+                        existing_id, namespace
+                    )
+                })?;
+            // Normalize metadata to an object and extracted_from to an array so
+            // extraction lineage is ALWAYS recorded on the reused row (thread 10).
+            if !existing_payload.metadata.is_object() {
+                existing_payload.metadata = json!({});
+            }
+            let meta_obj = existing_payload
+                .metadata
+                .as_object_mut()
+                .expect("metadata normalized to object");
+            let current = meta_obj.remove("extracted_from");
+            let mut arr: Vec<Value> = match current {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(a)) => a,
+                Some(Value::String(s)) => vec![Value::String(s)],
+                Some(other) => vec![other],
+            };
+            for tid in &incoming_ids {
+                if !arr.iter().any(|x| x.as_str() == Some(tid.as_str())) {
+                    arr.push(json!(tid));
                 }
             }
-            if let Some(candidate) = blocked_candidate {
-                return Err(format!(
-                    "ERROR: extraction was blocked by dedup ({:?}). The lesson matches an existing memory '{}'. Retry neurostrata_task_complete with link_memory_id: \"{}\" instead of memory.content, or pass a materially different content.",
-                    crate::judgment::policy::DedupDecision::BlockedExact,
-                    candidate,
-                    candidate
-                ));
+            // Also ensure the completing task id is present even if incoming_ids
+            // was empty/missing for any reason.
+            if !arr.iter().any(|x| x.as_str() == Some(id.as_str())) {
+                arr.push(json!(id.as_str()));
             }
-            if let Some(existing_id) = linked_existing {
+            meta_obj.insert("extracted_from".to_string(), Value::Array(arr));
+            // The store CAS reproduces this same extraction rule (task
+            // clock first, then the root stamp, integer or RFC3339),
+            // shared through `extract_row_updated_at_epoch`: a non-task
+            // row has no `metadata.task.updated_at`, so its root RFC3339
+            // `updated_at` is parsed to epoch seconds rather than
+            // dropped, keeping the concurrency check armed. A malformed
+            // stamp stays None and falls back to the fingerprint.
+            let expected_updated =
+                crate::store::ladybug::extract_row_updated_at_epoch(&existing_payload.metadata);
+            expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                row_id: existing_id.clone(),
+                twin_id: None,
+                expected_twin_version: None,
+                expected_task_status: None,
+                expected_updated_at: expected_updated,
+            });
+            batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                id: existing_id.clone(),
+                vector: existing_vector,
+                payload: existing_payload,
+            });
+            batch_edges.push(crate::rdf::action::EdgeDelta {
+                source: existing_id.clone(),
+                relation: "EXTRACTED_FROM".to_string(),
+                target: id.clone(),
+                existed_before: false,
+                op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+            });
+            inline_lesson = Some(existing_id);
+            edge = true;
+        } else {
+            // Semantic dedup (thread 12): run configured checker before
+            // creating a new row. Preserve completion-specific policy by
+            // linking to the existing match (allowing extracted lessons)
+            // rather than blocking.
+            let mut semantic_existing: Option<String> = None;
+            if let Some(checker) = dedup.as_ref() {
+                let limit = checker.config.max_candidates.max(1);
+                let incoming_is_attempt = crate::attempt::is_failed_attempt(&payload.metadata);
+                // Same rule as the exact pre-read: a failed search must
+                // not be read as "nothing similar exists".
+                let raw_candidates = store
+                    .nearest_by_raw_distance(
+                        &namespace,
+                        vector.clone(),
+                        crate::traits::RawDistanceQuery {
+                            limit,
+                            scope: scope.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(|e| format!("ERROR: could not search for duplicate lessons: {}", e))?;
+                if !raw_candidates.is_empty() {
+                    let filtered: Vec<_> = raw_candidates
+                        .into_iter()
+                        .filter(|c| {
+                            crate::attempt::is_failed_attempt(&c.payload.metadata)
+                                == incoming_is_attempt
+                        })
+                        .collect();
+                    if !filtered.is_empty() {
+                        let search_results: Vec<crate::traits::SearchResult> = filtered
+                            .iter()
+                            .map(|c| crate::traits::SearchResult {
+                                id: c.id.clone(),
+                                score: c.raw_distance,
+                                payload: c.payload.clone(),
+                                evidence: None,
+                            })
+                            .filter(|c| {
+                                crate::rebac::can_read_memory(
+                                    &principal,
+                                    &c.payload.user_id,
+                                    &c.payload.metadata,
+                                ) && (!crate::rebac::has_access_list(&c.payload.metadata)
+                                    || crate::rebac::can_write_memory(
+                                        &principal,
+                                        &c.payload.user_id,
+                                        &c.payload.metadata,
+                                    ))
+                            })
+                            .collect();
+                        if !search_results.is_empty()
+                            && let Some(duplicates) =
+                                checker.check_duplicates(&payload, &search_results).await
+                            && let Some(dup) = duplicates.first()
+                            && search_results
+                                .iter()
+                                .any(|c| c.id == dup.existing_memory_id)
+                        {
+                            semantic_existing = Some(dup.existing_memory_id.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(existing_id) = semantic_existing {
                 let (existing_vector, mut existing_payload) = store
                     .get(&namespace, &existing_id)
                     .await
@@ -13763,8 +13868,7 @@ pub async fn handle_task_complete(
                             existing_id, namespace
                         )
                     })?;
-                // Normalize metadata to an object and extracted_from to an array so
-                // extraction lineage is ALWAYS recorded on the reused row (thread 10).
+                let original_existing_payload = existing_payload.clone();
                 if !existing_payload.metadata.is_object() {
                     existing_payload.metadata = json!({});
                 }
@@ -13784,28 +13888,32 @@ pub async fn handle_task_complete(
                         arr.push(json!(tid));
                     }
                 }
-                // Also ensure the completing task id is present even if incoming_ids
-                // was empty/missing for any reason.
                 if !arr.iter().any(|x| x.as_str() == Some(id.as_str())) {
                     arr.push(json!(id.as_str()));
                 }
                 meta_obj.insert("extracted_from".to_string(), Value::Array(arr));
-                // The store CAS reproduces this same extraction rule (task
-                // clock first, then the root stamp, integer or RFC3339),
-                // shared through `extract_row_updated_at_epoch`: a non-task
-                // row has no `metadata.task.updated_at`, so its root RFC3339
-                // `updated_at` is parsed to epoch seconds rather than
-                // dropped, keeping the concurrency check armed. A malformed
-                // stamp stays None and falls back to the fingerprint.
+                // One extraction rule with the store comparator (shared
+                // through `extract_row_updated_at_epoch`): task clock
+                // first, then the root stamp, integer or RFC3339.
                 let expected_updated =
                     crate::store::ladybug::extract_row_updated_at_epoch(&existing_payload.metadata);
-                expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
-                    row_id: existing_id.clone(),
-                    twin_id: None,
-                    expected_twin_version: None,
-                    expected_task_status: None,
-                    expected_updated_at: expected_updated,
-                });
+                if let Some(expected_updated) = expected_updated {
+                    expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                        row_id: existing_id.clone(),
+                        twin_id: None,
+                        expected_twin_version: None,
+                        expected_task_status: None,
+                        expected_updated_at: Some(expected_updated),
+                    });
+                } else {
+                    expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+                        row_id: existing_id.clone(),
+                        expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                            Some(&original_existing_payload),
+                            0,
+                        ),
+                    });
+                }
                 batch_writes.push(crate::rdf::action::StagedMemoryWrite {
                     id: existing_id.clone(),
                     vector: existing_vector,
@@ -13821,203 +13929,52 @@ pub async fn handle_task_complete(
                 inline_lesson = Some(existing_id);
                 edge = true;
             } else {
-                // Semantic dedup (thread 12): run configured checker before
-                // creating a new row. Preserve completion-specific policy by
-                // linking to the existing match (allowing extracted lessons)
-                // rather than blocking.
-                let mut semantic_existing: Option<String> = None;
-                if let Some(checker) = dedup.as_ref() {
-                    let limit = checker.config.max_candidates.max(1);
-                    let incoming_is_attempt = crate::attempt::is_failed_attempt(&payload.metadata);
-                    // Same rule as the exact pre-read: a failed search must
-                    // not be read as "nothing similar exists".
-                    let raw_candidates = store
-                        .nearest_by_raw_distance(
-                            &namespace,
-                            vector.clone(),
-                            crate::traits::RawDistanceQuery {
-                                limit,
-                                scope: scope.clone(),
-                            },
-                        )
+                let new_id = uuid::Uuid::new_v4().to_string();
+                // Upsert-parity enrichment (issue #532): concept_iri/facets,
+                // then edge-target rewriting with stub file nodes, then
+                // mentions — the same order an upsert enriches a payload.
+                if let Some(lbs) = crate::traits::AsAny::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::ladybug::LadybugStore>()
+                {
+                    lbs.enrich_payload_for_batch(&namespace, &new_id, &mut payload)
+                        .await;
+                    let (stub_writes, stub_edges) = lbs
+                        .rewrite_targets_and_stub_nodes_for_batch(&namespace, &new_id, &mut payload)
                         .await
                         .map_err(|e| {
-                            format!("ERROR: could not search for duplicate lessons: {}", e)
-                        })?;
-                    if !raw_candidates.is_empty() {
-                        let filtered: Vec<_> = raw_candidates
-                            .into_iter()
-                            .filter(|c| {
-                                crate::attempt::is_failed_attempt(&c.payload.metadata)
-                                    == incoming_is_attempt
-                            })
-                            .collect();
-                        if !filtered.is_empty() {
-                            let search_results: Vec<crate::traits::SearchResult> = filtered
-                                .iter()
-                                .map(|c| crate::traits::SearchResult {
-                                    id: c.id.clone(),
-                                    score: c.raw_distance,
-                                    payload: c.payload.clone(),
-                                    evidence: None,
-                                })
-                                .filter(|c| {
-                                    crate::rebac::can_read_memory(
-                                        &principal,
-                                        &c.payload.user_id,
-                                        &c.payload.metadata,
-                                    ) && (!crate::rebac::has_access_list(&c.payload.metadata)
-                                        || crate::rebac::can_write_memory(
-                                            &principal,
-                                            &c.payload.user_id,
-                                            &c.payload.metadata,
-                                        ))
-                                })
-                                .collect();
-                            if !search_results.is_empty() {
-                                if let Some(duplicates) =
-                                    checker.check_duplicates(&payload, &search_results).await
-                                {
-                                    if let Some(dup) = duplicates.first()
-                                        && search_results
-                                            .iter()
-                                            .any(|c| c.id == dup.existing_memory_id)
-                                    {
-                                        semantic_existing = Some(dup.existing_memory_id.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(existing_id) = semantic_existing {
-                    let (existing_vector, mut existing_payload) = store
-                        .get(&namespace, &existing_id)
-                        .await
-                        .map_err(|e| {
-                            format!("ERROR: could not read memory '{}': {}", existing_id, e)
-                        })?
-                        .ok_or_else(|| {
                             format!(
-                                "ERROR: no memory with id '{}' in namespace '{}'",
-                                existing_id, namespace
+                                "ERROR: could not rewrite edge targets and stub nodes: {}",
+                                e
                             )
                         })?;
-                    let original_existing_payload = existing_payload.clone();
-                    if !existing_payload.metadata.is_object() {
-                        existing_payload.metadata = json!({});
+                    for w in stub_writes {
+                        batch_writes.push(w);
                     }
-                    let meta_obj = existing_payload
-                        .metadata
-                        .as_object_mut()
-                        .expect("metadata normalized to object");
-                    let current = meta_obj.remove("extracted_from");
-                    let mut arr: Vec<Value> = match current {
-                        None | Some(Value::Null) => Vec::new(),
-                        Some(Value::Array(a)) => a,
-                        Some(Value::String(s)) => vec![Value::String(s)],
-                        Some(other) => vec![other],
-                    };
-                    for tid in &incoming_ids {
-                        if !arr.iter().any(|x| x.as_str() == Some(tid.as_str())) {
-                            arr.push(json!(tid));
-                        }
+                    for e in stub_edges {
+                        batch_edges.push(e);
                     }
-                    if !arr.iter().any(|x| x.as_str() == Some(id.as_str())) {
-                        arr.push(json!(id.as_str()));
+                    let mention_edges = lbs
+                        .mention_edge_deltas_for_batch(&namespace, &new_id, &mut payload)
+                        .await
+                        .map_err(|e| format!("ERROR: could not compute mention edges: {}", e))?;
+                    for e in mention_edges {
+                        batch_edges.push(e);
                     }
-                    meta_obj.insert("extracted_from".to_string(), Value::Array(arr));
-                    // One extraction rule with the store comparator (shared
-                    // through `extract_row_updated_at_epoch`): task clock
-                    // first, then the root stamp, integer or RFC3339.
-                    let expected_updated = crate::store::ladybug::extract_row_updated_at_epoch(
-                        &existing_payload.metadata,
-                    );
-                    if let Some(expected_updated) = expected_updated {
-                        expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
-                            row_id: existing_id.clone(),
-                            twin_id: None,
-                            expected_twin_version: None,
-                            expected_task_status: None,
-                            expected_updated_at: Some(expected_updated),
-                        });
-                    } else {
-                        expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
-                            row_id: existing_id.clone(),
-                            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
-                                Some(&original_existing_payload),
-                                0,
-                            ),
-                        });
-                    }
-                    batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                        id: existing_id.clone(),
-                        vector: existing_vector,
-                        payload: existing_payload,
-                    });
-                    batch_edges.push(crate::rdf::action::EdgeDelta {
-                        source: existing_id.clone(),
-                        relation: "EXTRACTED_FROM".to_string(),
-                        target: id.clone(),
-                        existed_before: false,
-                        op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
-                    });
-                    inline_lesson = Some(existing_id);
-                    edge = true;
-                } else {
-                    let new_id = uuid::Uuid::new_v4().to_string();
-                    // Upsert-parity enrichment (issue #532): concept_iri/facets,
-                    // then edge-target rewriting with stub file nodes, then
-                    // mentions — the same order an upsert enriches a payload.
-                    if let Some(lbs) = crate::traits::AsAny::as_any(store.as_ref())
-                        .downcast_ref::<crate::store::ladybug::LadybugStore>()
-                    {
-                        lbs.enrich_payload_for_batch(&namespace, &new_id, &mut payload)
-                            .await;
-                        let (stub_writes, stub_edges) = lbs
-                            .rewrite_targets_and_stub_nodes_for_batch(
-                                &namespace,
-                                &new_id,
-                                &mut payload,
-                            )
-                            .await
-                            .map_err(|e| {
-                                format!(
-                                    "ERROR: could not rewrite edge targets and stub nodes: {}",
-                                    e
-                                )
-                            })?;
-                        for w in stub_writes {
-                            batch_writes.push(w);
-                        }
-                        for e in stub_edges {
-                            batch_edges.push(e);
-                        }
-                        let mention_edges = lbs
-                            .mention_edge_deltas_for_batch(&namespace, &new_id, &mut payload)
-                            .await
-                            .map_err(|e| {
-                                format!("ERROR: could not compute mention edges: {}", e)
-                            })?;
-                        for e in mention_edges {
-                            batch_edges.push(e);
-                        }
-                    }
-                    batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                        id: new_id.clone(),
-                        vector,
-                        payload,
-                    });
-                    batch_edges.push(crate::rdf::action::EdgeDelta {
-                        source: new_id.clone(),
-                        relation: "EXTRACTED_FROM".to_string(),
-                        target: id.clone(),
-                        existed_before: false,
-                        op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
-                    });
-                    inline_lesson = Some(new_id.clone());
-                    edge = true;
                 }
+                batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                    id: new_id.clone(),
+                    vector,
+                    payload,
+                });
+                batch_edges.push(crate::rdf::action::EdgeDelta {
+                    source: new_id.clone(),
+                    relation: "EXTRACTED_FROM".to_string(),
+                    target: id.clone(),
+                    existed_before: false,
+                    op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+                });
+                inline_lesson = Some(new_id.clone());
+                edge = true;
             }
         }
     }
@@ -14174,22 +14131,21 @@ pub async fn handle_task_complete(
         // follow-up linkage is carried by metadata.related_to (same as write_task_row path)
     }
 
-    if !follow_up_created_ids.is_empty() {
-        if let Some(obj) = completed.payload.metadata.as_object_mut()
-            && let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut)
-        {
-            let mut committed: Vec<Value> = t
-                .get("committed_follow_ups")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for fid in &follow_up_created_ids {
-                if !committed.iter().any(|v| v.as_str() == Some(fid.as_str())) {
-                    committed.push(json!(fid));
-                }
+    if !follow_up_created_ids.is_empty()
+        && let Some(obj) = completed.payload.metadata.as_object_mut()
+        && let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut)
+    {
+        let mut committed: Vec<Value> = t
+            .get("committed_follow_ups")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for fid in &follow_up_created_ids {
+            if !committed.iter().any(|v| v.as_str() == Some(fid.as_str())) {
+                committed.push(json!(fid));
             }
-            t.insert("committed_follow_ups".to_string(), Value::Array(committed));
         }
+        t.insert("committed_follow_ups".to_string(), Value::Array(committed));
     }
 
     // Registry row (staged in the same atomic batch). Propagate read/build

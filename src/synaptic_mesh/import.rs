@@ -2018,27 +2018,27 @@ async fn apply_effective(
     // no verified stamp in either branch — neither
     // `signature_verified`/`verified_signer_did` nor
     // `rdf_signature_verified`/`rdf_verified_signer_did`.
-    if stored_is_signed_candidate && record.signature.is_some() {
-        if let Some(ref did) = record.signer_did
-            && let Some(obj) = mesh_prov.as_object_mut()
-        {
-            match signature_disposition {
-                SignatureDisposition::Verified => {
-                    obj.insert("verified_signer_did".to_string(), json!(did));
-                    obj.insert("signature_verified".to_string(), json!(true));
-                }
-                SignatureDisposition::VerifiedRdfOnly => {
-                    // 54-A: NOT `verified_signer_did` — rebac derives
-                    // the resource owner from that key and the owner
-                    // is always allowed, so it is owner-grade signer
-                    // attribution. An RDF-only signature attests only
-                    // to the lossy RDF payload, not the full record;
-                    // its signer provenance is RDF-branch only.
-                    obj.insert("rdf_verified_signer_did".to_string(), json!(did));
-                    obj.insert("rdf_signature_verified".to_string(), json!(true));
-                }
-                _ => {}
+    if stored_is_signed_candidate
+        && record.signature.is_some()
+        && let Some(ref did) = record.signer_did
+        && let Some(obj) = mesh_prov.as_object_mut()
+    {
+        match signature_disposition {
+            SignatureDisposition::Verified => {
+                obj.insert("verified_signer_did".to_string(), json!(did));
+                obj.insert("signature_verified".to_string(), json!(true));
             }
+            SignatureDisposition::VerifiedRdfOnly => {
+                // 54-A: NOT `verified_signer_did` — rebac derives
+                // the resource owner from that key and the owner
+                // is always allowed, so it is owner-grade signer
+                // attribution. An RDF-only signature attests only
+                // to the lossy RDF payload, not the full record;
+                // its signer provenance is RDF-branch only.
+                obj.insert("rdf_verified_signer_did".to_string(), json!(did));
+                obj.insert("rdf_signature_verified".to_string(), json!(true));
+            }
+            _ => {}
         }
     }
     metadata.insert("mesh".to_string(), mesh_prov);

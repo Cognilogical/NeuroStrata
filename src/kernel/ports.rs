@@ -34,6 +34,7 @@ pub enum KernelWorkflowTransitionVerdict {
 
 /// §3.2.1 – In‑memory recall, data pointer registry, and private store view.
 #[async_trait]
+#[allow(dead_code)]
 pub trait MemoryPort: Send + Sync {
     /// Retrieve one memory payload under ReBAC.
     async fn get_visible_memory(
@@ -144,6 +145,7 @@ pub trait MemoryPort: Send + Sync {
 
 /// §3.2.2 – Executive interface over tasks and workflow stage transitions.
 #[async_trait]
+#[allow(dead_code)]
 pub trait ExecutivePort: Send + Sync {
     /// List tasks visible to the principal.
     async fn list_tasks(
@@ -176,6 +178,7 @@ pub trait ExecutivePort: Send + Sync {
 
 /// §3.2.3 – Ontology interface over action receipts and static entities.
 #[async_trait]
+#[allow(dead_code)]
 pub trait OntologyPort: Send + Sync {
     /// List ontology entities under ReBAC filtering.
     async fn list_ontology_entities(
@@ -234,6 +237,7 @@ impl LadybugMemoryPort {
     }
 
     /// ReBAC‑checked path – returns `None` when principal lacks visibility.
+    #[allow(dead_code)]
     async fn rebac_get_memory(
         &self,
         namespace: &str,
@@ -248,7 +252,7 @@ impl LadybugMemoryPort {
             None => false, // unauthenticated callers may read nothing
             Some(p) => can_read_memory(p, payload.user_id.as_str(), &payload.metadata),
         };
-        Ok(visible.then(|| payload))
+        Ok(visible.then_some(payload))
     }
 
     fn ladybug_store(&self) -> &crate::store::ladybug::LadybugStore {
@@ -919,6 +923,7 @@ impl MemoryPort for LadybugMemoryPort {
 
 /// Persistent `ExecutivePort` backed by `LadybugStore`.
 pub struct LadybugExecutivePort {
+    #[allow(dead_code)]
     store: Arc<dyn VectorStore>,
 }
 
@@ -972,6 +977,7 @@ impl LadybugExecutivePort {
         }
     }
 
+    #[allow(dead_code)]
     fn ladybug_store(&self) -> &crate::store::ladybug::LadybugStore {
         crate::traits::VectorStore::as_any(self.store.as_ref())
             .downcast_ref::<crate::store::ladybug::LadybugStore>()

@@ -473,12 +473,11 @@ fn quarantined_metadata(raw: Option<&str>, id: &str) -> String {
         });
         // An unparseable legacy value is evidence, not garbage: keep the raw
         // bytes so an operator can still recover what the row used to hold.
-        if parsed.is_none() {
-            if let Some(raw) = raw
-                && !raw.trim().is_empty()
-            {
-                quarantine["raw_metadata"] = Value::String(raw.to_string());
-            }
+        if parsed.is_none()
+            && let Some(raw) = raw
+            && !raw.trim().is_empty()
+        {
+            quarantine["raw_metadata"] = Value::String(raw.to_string());
         }
         object.insert("quarantine".to_string(), quarantine);
     }

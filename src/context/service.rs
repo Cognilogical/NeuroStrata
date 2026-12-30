@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn plan_degrades_partial_when_empty() {
         let service = ContextService::new();
-        let plan = service.plan(&request());
+        let plan = service.plan(request());
         assert_eq!(plan.degradation, Degradation::Partial);
         assert!(plan.items.is_empty());
         assert!(!plan.truncation);
@@ -280,7 +280,7 @@ mod tests {
             item("i3", "c3"),
         ];
         let plan = service.plan_with_items(
-            &request(),
+            request(),
             Vec::new(),
             candidates,
             Budget::from(10_000usize),
@@ -300,13 +300,8 @@ mod tests {
         let service = ContextService::new();
         let candidates = vec![item("a", &"x".repeat(1000)), item("b", "tiny")];
         // item "a" costs 1000/4+8 = 258 tokens > the 30-token budget; "b" fits.
-        let plan = service.plan_with_items(
-            &request(),
-            Vec::new(),
-            candidates,
-            Budget::from(30usize),
-            10,
-        );
+        let plan =
+            service.plan_with_items(request(), Vec::new(), candidates, Budget::from(30usize), 10);
         assert_eq!(plan.items.len(), 1);
         assert_eq!(plan.items[0].id, "b");
     }
@@ -318,7 +313,7 @@ mod tests {
             .map(|i| item(&format!("i{}", i), &format!("content-{}", i)))
             .collect();
         let plan = service.plan_with_items(
-            &request(),
+            request(),
             Vec::new(),
             candidates,
             Budget::from(10_000usize),
@@ -361,7 +356,7 @@ mod tests {
             ],
         ];
         let plan = service.plan_with_items(
-            &request(),
+            request(),
             governing,
             vec![item("hit", "search hit")],
             Budget::from(10_000usize),
@@ -399,7 +394,7 @@ mod tests {
         ]];
         // 50 tokens: room for "short" (9), not for any 400-character rule.
         let plan =
-            service.plan_with_items(&request(), governing, Vec::new(), Budget::from(50usize), 10);
+            service.plan_with_items(request(), governing, Vec::new(), Budget::from(50usize), 10);
         assert_eq!(plan.items.len(), 1);
         let bands: Vec<(&str, QueryMatch)> = plan
             .not_shown
@@ -432,7 +427,7 @@ mod tests {
             vec![rule("b", "b.rs", &text, None)],
         ];
         let plan =
-            service.plan_with_items(&request(), governing, Vec::new(), Budget::from(50usize), 10);
+            service.plan_with_items(request(), governing, Vec::new(), Budget::from(50usize), 10);
         assert!(plan.items.is_empty());
         let ids: Vec<&str> = plan.not_shown.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b"]);
@@ -444,7 +439,7 @@ mod tests {
     fn no_governing_rules_means_no_pointers() {
         let service = ContextService::new();
         let plan = service.plan_with_items(
-            &request(),
+            request(),
             Vec::new(),
             vec![item("c", "candidate")],
             Budget::from(10_000usize),

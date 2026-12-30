@@ -160,6 +160,9 @@ pub async fn normalize_namespace_targets(
     Ok((all.len(), updated))
 }
 
+// The module sits above the public handlers it exercises; moving them above
+// it would churn far more than this lint is worth.
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;

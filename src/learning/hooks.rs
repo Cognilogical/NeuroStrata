@@ -1298,12 +1298,11 @@ mod tests {
 
         // Non-completed task delta: no positive.
         let mut r = receipt_row("r1", "t1", "do-thing", false);
-        if let Some(ar) = r.payload.metadata.get_mut("action_receipt") {
-            if let Some(deltas) = ar.get_mut("task_deltas").and_then(|v| v.as_array_mut())
-                && let Some(d) = deltas.first_mut()
-            {
-                d["after_status"] = j!("in_progress");
-            }
+        if let Some(ar) = r.payload.metadata.get_mut("action_receipt")
+            && let Some(deltas) = ar.get_mut("task_deltas").and_then(|v| v.as_array_mut())
+            && let Some(d) = deltas.first_mut()
+        {
+            d["after_status"] = j!("in_progress");
         }
         let outcome = ActionApplyOutcome::Applied {
             receipt_id: "r1".to_string(),

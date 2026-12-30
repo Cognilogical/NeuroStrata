@@ -6,7 +6,6 @@
 //! flow, not just manual instructions.
 
 use anyhow::{Context, Result};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Result of a successful setup run.
@@ -193,6 +192,7 @@ fn daemon_unit_template(bin: &Path) -> String {
     daemon_unit_template_for(bin, None)
 }
 
+#[allow(dead_code)]
 fn daemon_unit_template_for(bin: &Path, addr_flag: Option<&str>) -> String {
     let addr_arg = addr_flag
         .map(|addr| format!(" --addr {addr}"))
@@ -219,6 +219,7 @@ fn daemon_unit_template_for(bin: &Path, addr_flag: Option<&str>) -> String {
     )
 }
 
+#[allow(dead_code)]
 fn backup_service_template(script: &Path) -> String {
     format!(
         "[Unit]\n\
@@ -234,6 +235,7 @@ fn backup_service_template(script: &Path) -> String {
     )
 }
 
+#[allow(dead_code)]
 fn backup_timer_template() -> String {
     "[Unit]\n\
      Description=Schedule NeuroStrata DB backup at noon and midnight\n\

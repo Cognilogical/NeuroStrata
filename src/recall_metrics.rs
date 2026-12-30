@@ -21,7 +21,7 @@ use std::sync::MutexGuard;
 // deadlock.
 #[cfg(test)]
 thread_local! {
-    static HOLDING: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

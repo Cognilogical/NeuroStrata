@@ -2293,10 +2293,10 @@ fn hierarchy_cycles(triples: &[oxrdf::Triple]) -> Vec<String> {
     let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for t in triples {
         let local = local_name(t.predicate.as_str());
-        if local == "broader" || local == "subClassOf" {
-            if let (Some(s), Some(o)) = (subject_iri(&t.subject), term_iri(&t.object)) {
-                adj.entry(s).or_default().insert(o);
-            }
+        if (local == "broader" || local == "subClassOf")
+            && let (Some(s), Some(o)) = (subject_iri(&t.subject), term_iri(&t.object))
+        {
+            adj.entry(s).or_default().insert(o);
         }
     }
     fn dfs(

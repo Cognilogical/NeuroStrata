@@ -127,6 +127,9 @@ const _: () = {
 };
 
 /// The remaining root paths from 45b91cbd that still exist.
+// The spelled-out signatures are the point of this probe: an alias would
+// hide what it asserts.
+#[allow(clippy::type_complexity)]
 const _: () = {
     let _: fn(&serde_json::Value) -> Option<i64> = extract_row_updated_at_epoch;
     let _: fn(&[f32], &[(String, Vec<f32>)]) -> Vec<(String, f32)> = exact_dot_scores;

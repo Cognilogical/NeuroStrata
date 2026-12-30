@@ -820,25 +820,25 @@ pub fn to_project_relative(
             // spelling. Keep that spelling as an alternate — only when the
             // root resolves the file and is not vetoed by a nested foreign
             // checkout — without changing the primary resolution.
-            if source == RootSource::ProjectRoot {
-                if let Some(reg_root) = registry_root.filter(|r| is_usable_root(r)) {
-                    let marker = find_git_root(&input);
-                    let marker_rel = marker.as_deref().and_then(|m| relative_to(&input, m));
-                    if let Some((reg_resolved_root, reg_rel, _)) = resolve_candidate_root(
+            if source == RootSource::ProjectRoot
+                && let Some(reg_root) = registry_root.filter(|r| is_usable_root(r))
+            {
+                let marker = find_git_root(&input);
+                let marker_rel = marker.as_deref().and_then(|m| relative_to(&input, m));
+                if let Some((reg_resolved_root, reg_rel, _)) = resolve_candidate_root(
+                    &input,
+                    reg_root,
+                    RootSource::RegistryRoot,
+                    &marker,
+                    &marker_rel,
+                ) && depth(&reg_rel) < depth(&rel)
+                {
+                    alternates.push(with_disk_spelling(
                         &input,
-                        reg_root,
-                        RootSource::RegistryRoot,
-                        &marker,
-                        &marker_rel,
-                    ) && depth(&reg_rel) < depth(&rel)
-                    {
-                        alternates.push(with_disk_spelling(
-                            &input,
-                            &reg_resolved_root,
-                            reg_rel.clone(),
-                        ));
-                        alternates.push(reg_rel);
-                    }
+                        &reg_resolved_root,
+                        reg_rel.clone(),
+                    ));
+                    alternates.push(reg_rel);
                 }
             }
             let mut seen = std::collections::HashSet::new();
@@ -1310,42 +1310,38 @@ pub fn resolve_in_scope_forms(
     }
     let known_root = project_root.or(registry_root.filter(|r| is_usable_root(r)));
     let mut forms = lookup_forms_for_scope(raw, &lookup, known_root, scope);
-    if lookup.source == RootSource::Relative {
-        if let (Some(project), Some(reg)) =
+    if lookup.source == RootSource::Relative
+        && let (Some(project), Some(reg)) =
             (project_root, registry_root.filter(|r| is_usable_root(r)))
+        && reg != project
+    {
+        let has_parent_traversal = raw.split(['/', '\\']).any(|c| c == "..");
+        let joined_raw = format!(
+            "{}/{}",
+            reg.trim_end_matches('/'),
+            raw.trim_start_matches('/')
+        );
+        let joined = if has_parent_traversal {
+            follow_parent_components(&joined_raw)
+        } else {
+            joined_raw
+        };
+        if let Some(joined) = parse_absolute(&joined).map(|p| p.to_path_string())
+            && ((scope == PathResolutionScope::Prefix
+                && !has_parent_traversal
+                && same_location(&joined, reg))
+                || relative_to(&joined, reg).is_some())
         {
-            if reg != project {
-                let has_parent_traversal = raw.split(['/', '\\']).any(|c| c == "..");
-                let joined_raw = format!(
-                    "{}/{}",
-                    reg.trim_end_matches('/'),
-                    raw.trim_start_matches('/')
-                );
-                let joined = if has_parent_traversal {
-                    follow_parent_components(&joined_raw)
-                } else {
-                    joined_raw
-                };
-                if let Some(joined) = parse_absolute(&joined).map(|p| p.to_path_string()) {
-                    if (scope == PathResolutionScope::Prefix
-                        && !has_parent_traversal
-                        && same_location(&joined, reg))
-                        || relative_to(&joined, reg).is_some()
-                    {
-                        if has_parent_traversal {
-                            if let Some(rel) = relative_to(&joined, reg)
-                                && rel != raw
-                            {
-                                forms.push(rel);
-                            }
-                        }
-                        forms.push(joined);
-                    }
-                }
-                let mut seen = std::collections::HashSet::new();
-                forms.retain(|f| seen.insert(crate::parser::ingest::normalize_node_path(f)));
+            if has_parent_traversal
+                && let Some(rel) = relative_to(&joined, reg)
+                && rel != raw
+            {
+                forms.push(rel);
             }
+            forms.push(joined);
         }
+        let mut seen = std::collections::HashSet::new();
+        forms.retain(|f| seen.insert(crate::parser::ingest::normalize_node_path(f)));
     }
     let canonical_form = forms
         .first()

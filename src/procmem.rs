@@ -126,6 +126,10 @@ pub fn sample() -> Sample {
 }
 
 #[cfg(target_os = "macos")]
+// libc::mach_task_self is deprecated in favour of the mach2 crate; the
+// replacement would add a dependency to a diagnostic-only module, and the
+// pseudo-port is still what task_info takes.
+#[allow(deprecated)]
 pub fn sample() -> Sample {
     // mach_task_basic_info gives both the current resident size and its
     // high-water mark; getrusage's ru_maxrss is peak-only, which made the

@@ -141,7 +141,10 @@ mod tests {
             payload: mem.clone(),
             evidence: None,
         };
-        let res = p.judge_duplicates(&mem, &[cand.clone()]).await.unwrap();
+        let res = p
+            .judge_duplicates(&mem, std::slice::from_ref(&cand))
+            .await
+            .unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].confidence, 1.0);
         assert!(

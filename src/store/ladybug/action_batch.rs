@@ -431,79 +431,76 @@ impl LadybugStore {
                 now_ts,
             );
         }
-        if payload.metadata.get("concept_iri").is_none() {
-            if let Some(domain_val) = payload.metadata.get("domain").cloned() {
-                let domains: Vec<String> = match &domain_val {
-                    serde_json::Value::String(s) => vec![s.clone()],
-                    serde_json::Value::Array(arr) => arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect(),
-                    _ => vec![],
-                };
-                let mut slugs: Vec<String> = domains
+        if payload.metadata.get("concept_iri").is_none()
+            && let Some(domain_val) = payload.metadata.get("domain").cloned()
+        {
+            let domains: Vec<String> = match &domain_val {
+                serde_json::Value::String(s) => vec![s.clone()],
+                serde_json::Value::Array(arr) => arr
                     .iter()
-                    .filter_map(|d| crate::domain::normalize_domain_slug(d))
-                    .collect();
-                slugs.sort();
-                slugs.dedup();
-                if !slugs.is_empty() {
-                    let reg_payload_opt = match self.stored_registry_row(namespace).await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let reason = if crate::registry::is_ambiguous_registry_error(&e) {
-                                "ambiguous registry rows"
-                            } else {
-                                "store read failed"
-                            };
-                            tracing::warn!(
-                                "enrich_payload_for_batch registry read failed for '{namespace}': {reason}"
-                            );
-                            None
-                        }
-                    };
-                    let mut iris: Vec<String> = Vec::new();
-                    if let Some((_, reg_payload)) = &reg_payload_opt {
-                        let entries =
-                            crate::registry::registry_domain_entries(&reg_payload.metadata);
-                        for slug in &slugs {
-                            for e in &entries {
-                                if e.get("slug").and_then(|s| s.as_str()) == Some(slug.as_str()) {
-                                    if let Some(iri) = e.get("concept_iri").and_then(|v| v.as_str())
-                                        && !iri.trim().is_empty()
-                                        && !iris.contains(&iri.to_string())
-                                    {
-                                        iris.push(iri.to_string());
-                                    }
-                                }
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect(),
+                _ => vec![],
+            };
+            let mut slugs: Vec<String> = domains
+                .iter()
+                .filter_map(|d| crate::domain::normalize_domain_slug(d))
+                .collect();
+            slugs.sort();
+            slugs.dedup();
+            if !slugs.is_empty() {
+                let reg_payload_opt = match self.stored_registry_row(namespace).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let reason = if crate::registry::is_ambiguous_registry_error(&e) {
+                            "ambiguous registry rows"
+                        } else {
+                            "store read failed"
+                        };
+                        tracing::warn!(
+                            "enrich_payload_for_batch registry read failed for '{namespace}': {reason}"
+                        );
+                        None
+                    }
+                };
+                let mut iris: Vec<String> = Vec::new();
+                if let Some((_, reg_payload)) = &reg_payload_opt {
+                    let entries = crate::registry::registry_domain_entries(&reg_payload.metadata);
+                    for slug in &slugs {
+                        for e in &entries {
+                            if e.get("slug").and_then(|s| s.as_str()) == Some(slug.as_str())
+                                && let Some(iri) = e.get("concept_iri").and_then(|v| v.as_str())
+                                && !iri.trim().is_empty()
+                                && !iris.contains(&iri.to_string())
+                            {
+                                iris.push(iri.to_string());
                             }
                         }
                     }
-                    if iris.is_empty() {
-                        let reg_meta = reg_payload_opt
-                            .as_ref()
-                            .map(|(_, p)| p.metadata.clone())
-                            .unwrap_or(serde_json::Value::Null);
-                        if let Some(cfg) = crate::ontology_grounding::resolve_config(&reg_meta)
-                            && let Ok(vocab) = crate::ontology_grounding::load_vocabulary(&cfg.path)
-                        {
-                            iris = crate::ontology_grounding::concept_iris_from_vocabulary(
-                                &vocab, &slugs,
-                            );
-                        }
+                }
+                if iris.is_empty() {
+                    let reg_meta = reg_payload_opt
+                        .as_ref()
+                        .map(|(_, p)| p.metadata.clone())
+                        .unwrap_or(serde_json::Value::Null);
+                    if let Some(cfg) = crate::ontology_grounding::resolve_config(&reg_meta)
+                        && let Ok(vocab) = crate::ontology_grounding::load_vocabulary(&cfg.path)
+                    {
+                        iris =
+                            crate::ontology_grounding::concept_iris_from_vocabulary(&vocab, &slugs);
                     }
-                    if !iris.is_empty() {
-                        let val = if iris.len() == 1 {
-                            serde_json::json!(iris[0])
-                        } else {
-                            let mut s = iris.clone();
-                            s.sort();
-                            s.dedup();
-                            serde_json::json!(s)
-                        };
-                        if let Some(obj) = payload.metadata.as_object_mut() {
-                            obj.insert("concept_iri".to_string(), val);
-                        }
+                }
+                if !iris.is_empty() {
+                    let val = if iris.len() == 1 {
+                        serde_json::json!(iris[0])
+                    } else {
+                        let mut s = iris.clone();
+                        s.sort();
+                        s.dedup();
+                        serde_json::json!(s)
+                    };
+                    if let Some(obj) = payload.metadata.as_object_mut() {
+                        obj.insert("concept_iri".to_string(), val);
                     }
                 }
             }

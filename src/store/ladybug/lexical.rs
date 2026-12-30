@@ -1619,13 +1619,12 @@ impl LadybugStore {
                             let src_str = format!("{}", erow[2]);
                             let vf = format!("{}", erow[3]).parse::<i64>().ok().filter(|v| *v > 0);
                             let vt = format!("{}", erow[4]).parse::<i64>().ok().filter(|v| *v > 0);
-                            if !include_retired {
-                                if let Some(vt_val) = vt
+                            if !include_retired
+                                && let Some(vt_val) = vt
     && vt_val <= now_ts {
 
                                         continue;
                                     }
-                            }
                             if !src_str.is_empty() && src_str != *warn_ns {
                                 tracing::debug!(
                                     "edge in '{}' carries origin source '{}'",

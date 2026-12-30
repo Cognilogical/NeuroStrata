@@ -220,12 +220,11 @@ impl DataConnectorRegistry {
         if let Ok(schemas) = serde_json::from_str::<Vec<DataPoolSchema>>(&raw) {
             return schemas;
         }
-        if let Ok(wrapper) = serde_json::from_str::<Value>(&raw) {
-            if let Some(arr) = wrapper.get("pools")
-                && let Ok(schemas) = serde_json::from_value::<Vec<DataPoolSchema>>(arr.clone())
-            {
-                return schemas;
-            }
+        if let Ok(wrapper) = serde_json::from_str::<Value>(&raw)
+            && let Some(arr) = wrapper.get("pools")
+            && let Ok(schemas) = serde_json::from_value::<Vec<DataPoolSchema>>(arr.clone())
+        {
+            return schemas;
         }
         Vec::new()
     }
@@ -326,6 +325,7 @@ impl InMemoryPoolConnector {
         }
     }
 
+    #[allow(dead_code)]
     pub fn seed_records(&self, pool_id: &str, pointer_uri: &str, records: Vec<Value>) {
         let mut pools = self.pools.write().unwrap();
         let pool = pools
@@ -446,7 +446,7 @@ impl DataConnector for InMemoryPoolConnector {
         pointer_uri: &str,
         offset: u32,
         limit: u32,
-        max_bytes: u32,
+        _max_bytes: u32,
     ) -> Result<DataSlicePayload> {
         let pools = self.pools.read().unwrap();
         let pool = pools
@@ -495,7 +495,7 @@ impl DataConnector for InMemoryPoolConnector {
         let pool = pools
             .get_mut(pool_id)
             .ok_or_else(|| anyhow!("pool '{}' not found", pool_id))?;
-        let idempotency_key = effect_dedup_key(&req, pointer_uri);
+        let idempotency_key = effect_dedup_key(req, pointer_uri);
         if pool.schema.access_mode == DataPoolAccessMode::ReadOnly {
             return Err(anyhow!("pool '{}' is read-only", pool_id));
         }
@@ -559,7 +559,7 @@ impl DataConnector for InMemoryPoolConnector {
             idempotency_key: req.idempotency_key.clone(),
             applied: true,
             prior_source_sha256: current_source_sha,
-            prior_source_sha256_legacy: hash_records_sha256_legacy(&all_records),
+            prior_source_sha256_legacy: hash_records_sha256_legacy(all_records),
             new_source_sha256: new_source_sha,
             details: format!("{} applied", req.operation),
         };
@@ -721,8 +721,8 @@ impl JsonFilePoolConnector {
                 let parent_canonical = parent
                     .canonicalize()
                     .unwrap_or_else(|_| parent.to_path_buf());
-                let canonical = parent_canonical.join(file_name);
-                canonical
+
+                parent_canonical.join(file_name)
             }
         };
         if !canonical.starts_with(&root_canonical) {
@@ -816,7 +816,7 @@ impl DataConnector for JsonFilePoolConnector {
         pointer_uri: &str,
         offset: u32,
         limit: u32,
-        max_bytes: u32,
+        _max_bytes: u32,
     ) -> Result<DataSlicePayload> {
         if !self.pools.read().unwrap().contains_key(pool_id) {
             return Err(anyhow!("pool '{}' not found", pool_id));
@@ -855,7 +855,7 @@ impl DataConnector for JsonFilePoolConnector {
         pointer_uri: &str,
         req: &ExternalEffectRequest,
     ) -> Result<ExternalEffectReceipt> {
-        let idempotency_key = format!("{}::{}", pool_id, effect_dedup_key(&req, pointer_uri));
+        let idempotency_key = format!("{}::{}", pool_id, effect_dedup_key(req, pointer_uri));
         let mut idem = self.idempotency.write().unwrap();
         let schema = {
             let pools = self.pools.read().unwrap();
@@ -947,7 +947,7 @@ impl JsonFilePoolConnector {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::path::PathBuf;
+
     use tokio::runtime::Runtime;
 
     fn rt() -> Runtime {
@@ -1016,7 +1016,7 @@ mod tests {
 
     #[test]
     fn test_duplicate_connector_rejection() {
-        let mut reg = DataConnectorRegistry::new();
+        let reg = DataConnectorRegistry::new();
         let c1: Arc<dyn DataConnector> = Arc::new(InMemoryPoolConnector::new());
         let c2: Arc<dyn DataConnector> = Arc::new(InMemoryPoolConnector::new());
         reg.register(c1).unwrap();

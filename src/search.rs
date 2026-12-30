@@ -250,12 +250,13 @@ pub fn passes_filters(
     if !type_allowed(memory_type, filters) {
         return false;
     }
-    if memory_type == "fact" {
-        if let Some(shape) = &filters.fact_shape {
-            if !shape.is_empty() && shape != "any" && !fact_shape_matches(metadata, shape) {
-                return false;
-            }
-        }
+    if memory_type == "fact"
+        && let Some(shape) = &filters.fact_shape
+        && !shape.is_empty()
+        && shape != "any"
+        && !fact_shape_matches(metadata, shape)
+    {
+        return false;
     }
     if !filters.path_prefix_forms.is_empty() {
         if !row_matches_prefix_forms(location, metadata, &filters.path_prefix_forms) {
@@ -269,10 +270,7 @@ pub fn passes_filters(
     {
         return false;
     }
-    if filters.exclude_stale && is_stale_for_filter(metadata) {
-        return false;
-    }
-    true
+    !(filters.exclude_stale && is_stale_for_filter(metadata))
 }
 
 /// Exact warning emitted when the removed `include_related` alias is used.
@@ -362,9 +360,11 @@ mod tests {
         assert!(!type_allowed("code_ast", &f));
         assert!(type_allowed("rule", &f));
         // memory_types filter
-        let mut f2 = SearchFilters::default();
-        f2.memory_types = vec!["fact".to_string()];
-        f2.include_code_ast = true;
+        let f2 = SearchFilters {
+            memory_types: vec!["fact".to_string()],
+            include_code_ast: true,
+            ..SearchFilters::default()
+        };
         assert!(type_allowed("fact", &f2));
         assert!(!type_allowed("rule", &f2));
     }
@@ -468,11 +468,13 @@ mod tests {
 
     #[test]
     fn passes_filters_combines() {
-        let mut f = SearchFilters::default();
-        f.memory_types = vec!["fact".to_string()];
-        f.path_prefix = Some("src/".to_string());
-        f.exclude_stale = true;
-        f.include_code_ast = true;
+        let f = SearchFilters {
+            memory_types: vec!["fact".to_string()],
+            path_prefix: Some("src/".to_string()),
+            exclude_stale: true,
+            include_code_ast: true,
+            ..SearchFilters::default()
+        };
         let meta = json!({"source_currency":"current"});
         assert!(passes_filters("fact", &meta, "src/x.rs", &f));
         // wrong type
@@ -491,8 +493,10 @@ mod tests {
         let no_decision = json!({"source_currency":"current"});
         assert!(!passes_filters("fact", &no_decision, "src/x.rs", &f2));
         // code_ast type_allowed respects include_code_ast
-        let mut f3 = SearchFilters::default();
-        f3.include_code_ast = false;
+        let f3 = SearchFilters {
+            include_code_ast: false,
+            ..SearchFilters::default()
+        };
         assert!(!passes_filters("code_ast", &json!({}), "src/x.rs", &f3));
     }
 }

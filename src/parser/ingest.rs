@@ -870,12 +870,11 @@ fn process_walked_entry(
     let file_sha256 = sha256_hex(&bytes);
 
     // Incremental skip.
-    if !force_reparse {
-        if let Some(prev_hash) = prev_file_map.get(&entry.node_path)
-            && prev_hash == &file_sha256
-        {
-            return Ok(ProcessedEntry::UnchangedFile { file_sha256 });
-        }
+    if !force_reparse
+        && let Some(prev_hash) = prev_file_map.get(&entry.node_path)
+        && prev_hash == &file_sha256
+    {
+        return Ok(ProcessedEntry::UnchangedFile { file_sha256 });
     }
 
     let lang_name = entry
@@ -8720,21 +8719,21 @@ pub async fn dry_run_directory(
             let secs = parse_markdown_sections(&content);
             doc_sections += secs.len();
             parseable += 1;
-        } else if let Some(ln) = lang_name {
-            if let Some(ts_lang) = get_language(&ln) {
-                parseable += 1;
-                let mut parser = tree_sitter::Parser::new();
-                if parser.set_language(&ts_lang).is_ok()
-                    && let Some(tree) = parser.parse(&content, None)
-                {
-                    let schema_lang = &schema.languages[&ln];
-                    for (_qname, qstr) in &schema_lang.queries {
-                        if let Ok(q) = tree_sitter::Query::new(&ts_lang, qstr) {
-                            let mut cursor = tree_sitter::QueryCursor::new();
-                            let mut iter = cursor.matches(&q, tree.root_node(), content.as_bytes());
-                            while let Some(_) = iter.next() {
-                                symbols += 1;
-                            }
+        } else if let Some(ln) = lang_name
+            && let Some(ts_lang) = get_language(&ln)
+        {
+            parseable += 1;
+            let mut parser = tree_sitter::Parser::new();
+            if parser.set_language(&ts_lang).is_ok()
+                && let Some(tree) = parser.parse(&content, None)
+            {
+                let schema_lang = &schema.languages[&ln];
+                for (_qname, qstr) in &schema_lang.queries {
+                    if let Ok(q) = tree_sitter::Query::new(&ts_lang, qstr) {
+                        let mut cursor = tree_sitter::QueryCursor::new();
+                        let mut iter = cursor.matches(&q, tree.root_node(), content.as_bytes());
+                        while let Some(_) = iter.next() {
+                            symbols += 1;
                         }
                     }
                 }

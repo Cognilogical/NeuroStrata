@@ -129,13 +129,12 @@ impl<'a> KnownIds<'a> {
                     active_generations: generations,
                     settled,
                 } => {
-                    if settled || !generations.is_empty() {
-                        if let Some((_, generation_no, _)) =
+                    if (settled || !generations.is_empty())
+                        && let Some((_, generation_no, _)) =
                             crate::parser::ingest::split_scoped_id(id)
-                            && !generations.contains(&generation_no)
-                        {
-                            continue; // history, not a live target
-                        }
+                        && !generations.contains(&generation_no)
+                    {
+                        continue; // history, not a live target
                     }
                 }
                 GenerationScope::Unpinned => {}

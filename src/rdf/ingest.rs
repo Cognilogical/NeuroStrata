@@ -213,6 +213,7 @@ pub struct IngestOutcome {
     pub id: String,
     pub turtle: String,
     pub triple_count: usize,
+    #[allow(dead_code)]
     pub memory_payload: MemoryPayload,
 }
 
@@ -305,7 +306,7 @@ fn valid_double(s: &str) -> bool {
         return true;
     }
     let body = strip_sign(s);
-    let exp_at = body.find(|c| c == 'e' || c == 'E');
+    let exp_at = body.find(['e', 'E']);
     let (mantissa, exponent) = match exp_at {
         Some(i) => (&body[..i], Some(&body[i + 1..])),
         None => (body, None),
@@ -1068,7 +1069,7 @@ mod tests {
     use super::*;
     use crate::rdf::ontology::DomainEntry;
     use crate::store::ladybug::LadybugStore;
-    use oxrdf::Term;
+
     use oxttl::TurtleParser;
 
     const NS: &str = "urn:neurostrata:ns#";
@@ -1682,7 +1683,7 @@ mod tests {
     #[tokio::test]
     async fn namespace_must_be_non_empty() {
         let index = make_index();
-        let store = LadybugStore::for_testing(&temp_store_dir(), 4).expect("open temp db");
+        let store = LadybugStore::for_testing(temp_store_dir(), 4).expect("open temp db");
         store.init("test-ns").await.expect("init schema");
         let err = ingest_bounded_classification(
             &store,

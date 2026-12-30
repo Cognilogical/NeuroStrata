@@ -637,15 +637,15 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
         if let Some(src_val) = meta.get("source") {
             if let Some(s) = src_val.as_str().filter(|s| !s.trim().is_empty()) {
                 emit_str(&mut triples, "source", s);
-            } else if let Some(obj) = src_val.as_object() {
-                if !obj.is_empty() {
-                    let serialized = serde_json::to_string(src_val).unwrap_or_default();
-                    if !serialized.is_empty() {
-                        emit_str(&mut triples, "source", &serialized);
-                    }
+            } else if let Some(obj) = src_val.as_object()
+                && !obj.is_empty()
+            {
+                let serialized = serde_json::to_string(src_val).unwrap_or_default();
+                if !serialized.is_empty() {
+                    emit_str(&mut triples, "source", &serialized);
                 }
-                // empty object: unusable provenance, omit (fail closed).
             }
+            // empty object: unusable provenance, omit (fail closed).
             // null/blank string/number/bool/array: unusable provenance, omit.
         }
         // missing source key: omit (fail closed). Never fabricate "structured-source".

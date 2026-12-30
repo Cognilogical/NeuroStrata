@@ -42,12 +42,11 @@ pub fn domain_keys(metadata: &serde_json::Value) -> Vec<String> {
         }
         Some(Value::Array(arr)) => {
             for v in arr {
-                if let Some(s) = v.as_str() {
-                    if let Some(k) = normalize_domain_slug(s)
-                        && !out.contains(&k)
-                    {
-                        out.push(k);
-                    }
+                if let Some(s) = v.as_str()
+                    && let Some(k) = normalize_domain_slug(s)
+                    && !out.contains(&k)
+                {
+                    out.push(k);
                 }
             }
         }
@@ -514,6 +513,9 @@ pub fn is_legacy_taxonomy_row_id(id: &str) -> bool {
     false
 }
 
+// The module sits above the public handlers it exercises; moving them above
+// it would churn far more than this lint is worth.
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,7 +1063,7 @@ mod tests {
             entry.get("facet").unwrap().as_str().unwrap(),
             "enforced-rule"
         );
-        assert_eq!(entry.get("inferred").unwrap().as_bool().unwrap(), true);
+        assert!(entry.get("inferred").unwrap().as_bool().unwrap());
         assert!(entry.get("valid_to").unwrap().is_null());
         assert_eq!(entry.get("valid_from").unwrap().as_i64().unwrap(), 100);
 
@@ -1234,6 +1236,7 @@ mod tests {
 
     /// The all-pairs scan detect_conflicts used before it precomputed per-row
     /// data, kept verbatim as the reference the current version must match.
+    #[allow(clippy::needless_range_loop)]
     fn detect_conflicts_reference(
         memories: &[crate::traits::SearchResult],
     ) -> Vec<(String, Vec<String>)> {

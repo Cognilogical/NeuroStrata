@@ -719,16 +719,15 @@ impl VectorIdentityGate {
             Some(CachedStoreState::Recorded(recorded)) => Some(recorded),
             _ => None,
         };
-        if let Some(persisted) = &persisted {
-            if let Some(recorded) = recorded
-                && !persisted.compatible(&recorded.descriptor)
-            {
-                return Err(marker_sidecar_disagreement_refusal(
-                    &self.local_path,
-                    persisted,
-                    &recorded.descriptor,
-                ));
-            }
+        if let Some(persisted) = &persisted
+            && let Some(recorded) = recorded
+            && !persisted.compatible(&recorded.descriptor)
+        {
+            return Err(marker_sidecar_disagreement_refusal(
+                &self.local_path,
+                persisted,
+                &recorded.descriptor,
+            ));
         }
 
         // A current descriptor is trustworthy only when a serving embedder is

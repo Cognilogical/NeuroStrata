@@ -582,14 +582,12 @@ fn order_batch_projection_writes(
                 identities.push(iri.clone());
             }
             for triple in &triples {
-                if triple.predicate.as_str() == ontobug::registry::RDF_TYPE {
-                    if let oxrdf::Term::NamedNode(object) = &triple.object {
-                        if object.as_str() == ontobug::registry::owl::ONTOLOGY
-                            && let oxrdf::NamedOrBlankNode::NamedNode(subject) = &triple.subject
-                        {
-                            identities.push(subject.as_str().to_string());
-                        }
-                    }
+                if triple.predicate.as_str() == ontobug::registry::RDF_TYPE
+                    && let oxrdf::Term::NamedNode(object) = &triple.object
+                    && object.as_str() == ontobug::registry::owl::ONTOLOGY
+                    && let oxrdf::NamedOrBlankNode::NamedNode(subject) = &triple.subject
+                {
+                    identities.push(subject.as_str().to_string());
                 }
             }
         }

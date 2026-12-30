@@ -697,38 +697,35 @@ pub(super) fn reconcile_declared_edges_on(
          RETURN m.metadata"
     );
     let mut rows = conn.query(&meta_query)?;
-    if let Some(row) = rows.next().map(|r| r.row_result()).transpose()? {
-        if let lbug::Value::String(meta_str) = &row[0] {
-            if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(meta_str) {
-                let mut changed = false;
-                if let Some(sources) = meta.get_mut("edge_sources").and_then(|v| v.as_array_mut()) {
-                    let before = sources.len();
-                    sources.retain(|source| {
-                        let owns_edge = source.get("rel_type").and_then(|v| v.as_str())
-                            == Some(rel_type)
-                            && source.get("extractor").and_then(|v| v.as_str()) == Some("upsert")
-                            && source.get("orientation").and_then(|v| v.as_str())
-                                == Some("self_to_target");
-                        if !owns_edge {
-                            return true;
-                        }
-                        source
-                            .get("resolved_target")
-                            .and_then(|v| v.as_str())
-                            .map(|target| keep_set.contains(target))
-                            .unwrap_or(true)
-                    });
-                    changed = sources.len() != before;
+    if let Some(row) = rows.next().map(|r| r.row_result()).transpose()?
+        && let lbug::Value::String(meta_str) = &row[0]
+        && let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(meta_str)
+    {
+        let mut changed = false;
+        if let Some(sources) = meta.get_mut("edge_sources").and_then(|v| v.as_array_mut()) {
+            let before = sources.len();
+            sources.retain(|source| {
+                let owns_edge = source.get("rel_type").and_then(|v| v.as_str()) == Some(rel_type)
+                    && source.get("extractor").and_then(|v| v.as_str()) == Some("upsert")
+                    && source.get("orientation").and_then(|v| v.as_str()) == Some("self_to_target");
+                if !owns_edge {
+                    return true;
                 }
-                if changed && let Ok(new_meta) = serde_json::to_string(&meta) {
-                    let update_query = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' \
+                source
+                    .get("resolved_target")
+                    .and_then(|v| v.as_str())
+                    .map(|target| keep_set.contains(target))
+                    .unwrap_or(true)
+            });
+            changed = sources.len() != before;
+        }
+        if changed && let Ok(new_meta) = serde_json::to_string(&meta) {
+            let update_query = format!(
+                "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' \
                              SET m.metadata = '{}'",
-                        escape_ladybug_string(&new_meta)
-                    );
-                    conn.query(&update_query)?;
-                }
-            }
+                escape_ladybug_string(&new_meta)
+            );
+            conn.query(&update_query)?;
         }
     }
     Ok(stale.len())
@@ -804,38 +801,35 @@ pub(super) fn reconcile_contains_parents_on(
         "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' RETURN m.metadata"
     );
     let mut rows = conn.query(&meta_query)?;
-    if let Some(row) = rows.next().map(|r| r.row_result()).transpose()? {
-        if let lbug::Value::String(meta_str) = &row[0] {
-            if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
-                let mut changed = false;
-                if let Some(sources) = meta.get_mut("edge_sources").and_then(|v| v.as_array_mut()) {
-                    let before = sources.len();
-                    let keep_set: std::collections::HashSet<&str> =
-                        keep.iter().map(String::as_str).collect();
-                    sources.retain(|source| {
-                        let owns_edge = source.get("rel_type").and_then(Value::as_str)
-                            == Some("CONTAINS")
-                            && source.get("extractor").and_then(Value::as_str) == Some("upsert")
-                            && source.get("orientation").and_then(Value::as_str)
-                                == Some("target_to_self");
-                        if !owns_edge {
-                            return true;
-                        }
-                        match source.get("resolved_target").and_then(Value::as_str) {
-                            Some(target) => keep_set.contains(target),
-                            None => true,
-                        }
-                    });
-                    changed = sources.len() != before;
+    if let Some(row) = rows.next().map(|r| r.row_result()).transpose()?
+        && let lbug::Value::String(meta_str) = &row[0]
+        && let Ok(mut meta) = serde_json::from_str::<Value>(meta_str)
+    {
+        let mut changed = false;
+        if let Some(sources) = meta.get_mut("edge_sources").and_then(|v| v.as_array_mut()) {
+            let before = sources.len();
+            let keep_set: std::collections::HashSet<&str> =
+                keep.iter().map(String::as_str).collect();
+            sources.retain(|source| {
+                let owns_edge = source.get("rel_type").and_then(Value::as_str) == Some("CONTAINS")
+                    && source.get("extractor").and_then(Value::as_str) == Some("upsert")
+                    && source.get("orientation").and_then(Value::as_str) == Some("target_to_self");
+                if !owns_edge {
+                    return true;
                 }
-                if changed && let Ok(new_meta) = serde_json::to_string(&meta) {
-                    let update_query = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' SET m.metadata = '{}'",
-                        escape_ladybug_string(&new_meta)
-                    );
-                    conn.query(&update_query)?;
+                match source.get("resolved_target").and_then(Value::as_str) {
+                    Some(target) => keep_set.contains(target),
+                    None => true,
                 }
-            }
+            });
+            changed = sources.len() != before;
+        }
+        if changed && let Ok(new_meta) = serde_json::to_string(&meta) {
+            let update_query = format!(
+                "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' SET m.metadata = '{}'",
+                escape_ladybug_string(&new_meta)
+            );
+            conn.query(&update_query)?;
         }
     }
     Ok(removed)

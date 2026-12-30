@@ -493,12 +493,12 @@ impl GuardValidator {
             if started_target || line.starts_with("+++") {
                 continue;
             }
-            if let Some(added) = line.strip_prefix('+') {
-                if !added_line_seen {
-                    added_line_seen = true;
-                    if !target_doc_like && let Some(rest) = added.trim().strip_prefix("#!") {
-                        shebangs.push(rest.trim().to_lowercase());
-                    }
+            if let Some(added) = line.strip_prefix('+')
+                && !added_line_seen
+            {
+                added_line_seen = true;
+                if !target_doc_like && let Some(rest) = added.trim().strip_prefix("#!") {
+                    shebangs.push(rest.trim().to_lowercase());
                 }
             }
         }

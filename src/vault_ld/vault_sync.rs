@@ -1582,10 +1582,10 @@ pub async fn import_vault_with_limits(
                 // fallback can hide that from the deferred report: retry after
                 // every head exists whenever the preferred binding was not yet
                 // stored.
-                if !report.deferred_edges.is_empty() || keep.pending_preferred {
-                    if let Some((payload, vector)) = retry {
-                        deferred_retry.push((effective_id, vector, payload));
-                    }
+                if (!report.deferred_edges.is_empty() || keep.pending_preferred)
+                    && let Some((payload, vector)) = retry
+                {
+                    deferred_retry.push((effective_id, vector, payload));
                 }
             }
             Err(e) => {
@@ -1706,45 +1706,44 @@ pub async fn handle_vault_sync(
         allowed_external_dirs,
     };
 
-    let result =
-        match action {
-            "export" => match export_vault(config, store).await {
-                Ok(r) => serde_json::to_string(&r)
-                    .unwrap_or_else(|e| format!("Serialization error: {}", e)),
-                Err(e) => serde_json::to_string(&VaultExportResult {
-                    success: false,
-                    message: e,
-                    notes_exported: 0,
-                    topology_exported: false,
-                    canvas_path: None,
-                    errors: Vec::new(),
-                })
-                .unwrap(),
-            },
-            "import" => match import_vault(config, store, embedder).await {
-                Ok(r) => serde_json::to_string(&r)
-                    .unwrap_or_else(|e| format!("Serialization error: {}", e)),
-                Err(e) => serde_json::to_string(&VaultImportResult {
-                    success: false,
-                    message: e,
-                    notes_imported: 0,
-                    topology_imported: false,
-                    errors: Vec::new(),
-                })
-                .unwrap(),
-            },
-            _ => serde_json::to_string(&VaultExportResult {
+    match action {
+        "export" => match export_vault(config, store).await {
+            Ok(r) => {
+                serde_json::to_string(&r).unwrap_or_else(|e| format!("Serialization error: {}", e))
+            }
+            Err(e) => serde_json::to_string(&VaultExportResult {
                 success: false,
-                message: format!("Unknown action: {}", action),
+                message: e,
                 notes_exported: 0,
                 topology_exported: false,
                 canvas_path: None,
                 errors: Vec::new(),
             })
             .unwrap(),
-        };
-
-    result
+        },
+        "import" => match import_vault(config, store, embedder).await {
+            Ok(r) => {
+                serde_json::to_string(&r).unwrap_or_else(|e| format!("Serialization error: {}", e))
+            }
+            Err(e) => serde_json::to_string(&VaultImportResult {
+                success: false,
+                message: e,
+                notes_imported: 0,
+                topology_imported: false,
+                errors: Vec::new(),
+            })
+            .unwrap(),
+        },
+        _ => serde_json::to_string(&VaultExportResult {
+            success: false,
+            message: format!("Unknown action: {}", action),
+            notes_exported: 0,
+            topology_exported: false,
+            canvas_path: None,
+            errors: Vec::new(),
+        })
+        .unwrap(),
+    }
 }
 #[cfg(test)]
 mod tests {

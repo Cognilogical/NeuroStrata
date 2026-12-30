@@ -679,7 +679,7 @@ fn meets_high_entropy(token: &str) -> bool {
     if !(has_digit && has_letter) {
         return false;
     }
-    shannon_entropy_bits_per_char(token).map_or(false, |h| h >= 4.2)
+    shannon_entropy_bits_per_char(token).is_some_and(|h| h >= 4.2)
 }
 
 /// Shannon entropy of `s` in bits per character.
@@ -1082,7 +1082,7 @@ mod tests {
         // sk- + base62, ~51 chars total
         let token = format!(
             "sk-{}",
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".repeat(1)
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
         );
         let r = SecretScanner::scan_str(&token, "content");
         // This is 4+62 = 66 chars, well over min_len=40
@@ -1788,7 +1788,7 @@ mod tests {
     /// Base64url-encode for test JWT headers (JWT uses base64url, not standard base64).
     fn base64_encode(input: &[u8]) -> String {
         const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
         for chunk in input.chunks(3) {
             let b0 = chunk[0] as u32;
             let b1 = chunk.get(1).map_or(0, |&b| b as u32);

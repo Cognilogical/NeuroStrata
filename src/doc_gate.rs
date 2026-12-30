@@ -272,8 +272,6 @@ pub fn evaluate_doc_gate(
     let changed_paths = changed_paths_override.unwrap_or_else(|| connector.changed_paths(root));
 
     let mut violations: Vec<DocViolation> = Vec::new();
-    let checked_tiers: usize;
-    let checked_rules: usize;
 
     // 3. Load docs/manifest.json; missing or invalid JSON fails the gate.
     let manifest = match load_manifest(root) {
@@ -395,7 +393,7 @@ pub fn evaluate_doc_gate(
     }
 
     // 6. Check all 3 tiers.
-    checked_tiers = 3;
+    let checked_tiers: usize = 3;
     for (tier_name, tier_spec) in [
         ("vision", &manifest.tiers.vision),
         ("features_api", &manifest.tiers.features_api),
@@ -430,7 +428,7 @@ pub fn evaluate_doc_gate(
     }
 
     // 7. Evaluate surface rules.
-    checked_rules = manifest.surface_rules.len();
+    let checked_rules: usize = manifest.surface_rules.len();
     for rule in &manifest.surface_rules {
         if !["vision", "features_api", "extend"].contains(&rule.tier.as_str()) {
             violations.push(DocViolation {
@@ -663,7 +661,7 @@ mod tests {
     fn rejects_prohibited_competitor_filename() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let docs_dir = tmp_dir.path().join("docs");
-        std::fs::create_dir_all(&docs_dir.join("vision")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
         let bad_token_a = concat!("cog", "nee");
         let bad_token_b = concat!("oxi", "rs");
         let bad_name = format!("design-{}", bad_token_a);

@@ -24,8 +24,6 @@ use crate::traits::{
 };
 
 mod hygiene;
-#[cfg(test)]
-use self::hygiene::hygiene_meta;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -444,7 +442,7 @@ use self::turn::{
 };
 pub use self::turn::{BusyRetry, is_store_busy};
 #[cfg(test)]
-use self::turn::{HolderMark, StoreTurn, wait_for_turn, warn_if_still_held};
+use self::turn::{HolderMark, StoreTurn, warn_if_still_held};
 use self::turn::{HolderSlot, READ_TURN_BUDGET, bounded};
 pub(crate) use self::turn::{as_current_caller, in_background, with_store_caller};
 use self::wal_probe::{WalSide, try_wal_pair_sizes, wal_pair_sizes};
@@ -636,8 +634,6 @@ use self::graph_read::RELATED_FETCH_LIMIT;
 #[cfg(test)]
 use self::graph_read::fetch_related_subgraph;
 use self::graph_read::is_active_id;
-#[cfg(test)]
-use self::graph_read::related_links_query;
 #[cfg(test)]
 use self::lexical::LEXICAL_ROWS_PER_TURN;
 #[cfg(test)]

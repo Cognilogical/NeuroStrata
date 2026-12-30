@@ -5,6 +5,7 @@
 //! same pattern `tests/ingest/staged_publication_test.rs` uses for the id/hash
 //! helpers.
 
+#[allow(dead_code)]
 #[path = "../../src/graph_read/memories_for_file.rs"]
 mod memories_for_file;
 

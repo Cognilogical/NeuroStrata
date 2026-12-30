@@ -13,6 +13,7 @@
 use serde_json::{Value, json};
 
 /// Version of the wire shape emitted by `agent_routing_contract_json`.
+#[allow(dead_code)]
 pub const CONTRACT_VERSION: &str = "1.0";
 
 /// R4: an AST blast radius at or above this value needs a two-hop expansion.
@@ -102,6 +103,7 @@ pub struct RouteTrigger {
 
 /// Canonical R4 table. `required_args` and `args` are rendered together so a
 /// missing key is a contract error rather than a runtime surprise.
+#[allow(dead_code)]
 pub fn agent_routing_contract_json() -> Value {
     json!({
         "contract_version": CONTRACT_VERSION,
@@ -371,7 +373,7 @@ pub fn next_action(trigger: &RouteTrigger, ids: &[String]) -> Value {
         let missing_id = args
             .get("id")
             .and_then(Value::as_str)
-            .map_or(true, str::is_empty);
+            .is_none_or(str::is_empty);
         if missing_id && let Some(seed) = ids.iter().find(|id| !id.is_empty()) {
             args["id"] = Value::String(seed.clone());
         }

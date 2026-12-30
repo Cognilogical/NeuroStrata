@@ -1268,7 +1268,7 @@ mod tests {
         set(&oldest, 3600);
 
         // keep=1 would drop `middle` and `oldest`; the protected oldest survives.
-        let removed = prune_wal_recovery_artifacts_except(&store, 1, &[oldest.clone()]);
+        let removed = prune_wal_recovery_artifacts_except(&store, 1, std::slice::from_ref(&oldest));
         assert_eq!(
             removed,
             vec![middle.clone()],

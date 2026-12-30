@@ -163,8 +163,8 @@ impl P2pMeshTransport {
                 return Err(MeshTransportError::Closed);
             }
             let payload_len = u32::from_be_bytes(len_buf) as usize;
-            if payload_len < GCM_NONCE_LEN + GCM_TAG_LEN
-                || payload_len > MAX_MESH_FRAME_BYTES + GCM_NONCE_LEN + GCM_TAG_LEN
+            if !(GCM_NONCE_LEN + GCM_TAG_LEN..=MAX_MESH_FRAME_BYTES + GCM_NONCE_LEN + GCM_TAG_LEN)
+                .contains(&payload_len)
             {
                 self.record_rejected_frame();
                 return Err(MeshTransportError::FrameTooLarge(payload_len));
@@ -312,12 +312,12 @@ impl MeshTransport for P2pMeshTransport {
     }
 
     fn register_peer_endpoint(&self, endpoint: &str) {
-        if !endpoint.trim().is_empty() && endpoint != self.local_addr.to_string() {
-            if let Ok(mut peers) = self.peer_addrs.lock()
-                && !peers.iter().any(|p| p == endpoint)
-            {
-                peers.push(endpoint.to_string());
-            }
+        if !endpoint.trim().is_empty()
+            && endpoint != self.local_addr.to_string()
+            && let Ok(mut peers) = self.peer_addrs.lock()
+            && !peers.iter().any(|p| p == endpoint)
+        {
+            peers.push(endpoint.to_string());
         }
     }
 }

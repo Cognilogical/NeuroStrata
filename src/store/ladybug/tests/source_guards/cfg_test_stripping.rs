@@ -395,65 +395,63 @@ pub(in crate::store::ladybug::tests) fn strip_cfg_test_range(
             i = macro_end;
             continue;
         }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            if let Some(ident_end) = rust_ident_end(bytes, i) {
-                let raw_ident = &bytes[i..ident_end];
-                let is_raw = raw_ident.starts_with(b"r#");
-                let is_union =
-                    !is_raw && raw_ident == b"union" && is_union_item_header(bytes, ident_end)?;
-                let top = delim_stack.last_mut().expect("root frame");
-                if !is_raw {
-                    match raw_ident {
-                        b"struct" => {
-                            if top.header_angle_depth == 0 && !top.in_where {
-                                top.pending_decl = CfgPendingDecl::StructOrUnion;
-                                top.in_where = false;
-                            }
-                        }
-                        b"enum" => {
-                            if top.header_angle_depth == 0 && !top.in_where {
-                                top.pending_decl = CfgPendingDecl::Enum;
-                                top.in_where = false;
-                            }
-                        }
-                        b"union" if is_union => {
-                            if top.header_angle_depth == 0 && !top.in_where {
-                                top.pending_decl = CfgPendingDecl::StructOrUnion;
-                                top.in_where = false;
-                            }
-                        }
-                        b"fn" => {
-                            if top.header_angle_depth == 0 && !top.in_where {
-                                top.pending_decl = CfgPendingDecl::FnParams;
-                                top.in_where = false;
-                            }
-                        }
-                        b"impl" | b"trait" | b"type" => {
-                            if top.header_angle_depth == 0 && !top.in_where {
-                                top.pending_decl = CfgPendingDecl::GenericHeader;
-                                top.in_where = false;
-                            }
-                        }
-                        b"where" => {
-                            if top.header_angle_depth == 0
-                                && top.pending_decl != CfgPendingDecl::None
-                            {
-                                top.in_where = true;
-                            }
-                        }
-                        _ => {
-                            if top.kind == CfgDelimKind::EnumBody && !top.enum_in_discriminant {
-                                top.enum_expect_variant_brace = true;
-                            }
+        if (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_')
+            && let Some(ident_end) = rust_ident_end(bytes, i)
+        {
+            let raw_ident = &bytes[i..ident_end];
+            let is_raw = raw_ident.starts_with(b"r#");
+            let is_union =
+                !is_raw && raw_ident == b"union" && is_union_item_header(bytes, ident_end)?;
+            let top = delim_stack.last_mut().expect("root frame");
+            if !is_raw {
+                match raw_ident {
+                    b"struct" => {
+                        if top.header_angle_depth == 0 && !top.in_where {
+                            top.pending_decl = CfgPendingDecl::StructOrUnion;
+                            top.in_where = false;
                         }
                     }
-                } else if top.kind == CfgDelimKind::EnumBody && !top.enum_in_discriminant {
-                    top.enum_expect_variant_brace = true;
+                    b"enum" => {
+                        if top.header_angle_depth == 0 && !top.in_where {
+                            top.pending_decl = CfgPendingDecl::Enum;
+                            top.in_where = false;
+                        }
+                    }
+                    b"union" if is_union => {
+                        if top.header_angle_depth == 0 && !top.in_where {
+                            top.pending_decl = CfgPendingDecl::StructOrUnion;
+                            top.in_where = false;
+                        }
+                    }
+                    b"fn" => {
+                        if top.header_angle_depth == 0 && !top.in_where {
+                            top.pending_decl = CfgPendingDecl::FnParams;
+                            top.in_where = false;
+                        }
+                    }
+                    b"impl" | b"trait" | b"type" => {
+                        if top.header_angle_depth == 0 && !top.in_where {
+                            top.pending_decl = CfgPendingDecl::GenericHeader;
+                            top.in_where = false;
+                        }
+                    }
+                    b"where" => {
+                        if top.header_angle_depth == 0 && top.pending_decl != CfgPendingDecl::None {
+                            top.in_where = true;
+                        }
+                    }
+                    _ => {
+                        if top.kind == CfgDelimKind::EnumBody && !top.enum_in_discriminant {
+                            top.enum_expect_variant_brace = true;
+                        }
+                    }
                 }
-                out.extend_from_slice(raw_ident);
-                i = ident_end;
-                continue;
+            } else if top.kind == CfgDelimKind::EnumBody && !top.enum_in_discriminant {
+                top.enum_expect_variant_brace = true;
             }
+            out.extend_from_slice(raw_ident);
+            i = ident_end;
+            continue;
         }
         let byte = bytes[i];
         out.push(byte);

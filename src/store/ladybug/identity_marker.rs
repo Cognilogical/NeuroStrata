@@ -796,16 +796,12 @@ impl LadybugStore {
                 &reason,
             ));
         }
-        if let CachedStoreState::Recorded(recorded) = self.cached_store_state() {
-            if recorded.has_data {
-                if let Some(serving) = self.serving_descriptor()
-                    && serving != recorded.descriptor
-                {
-                    return Err(
-                        EmbeddingIdentityRefusal::between(&recorded.descriptor, &serving).into(),
-                    );
-                }
-            }
+        if let CachedStoreState::Recorded(recorded) = self.cached_store_state()
+            && recorded.has_data
+            && let Some(serving) = self.serving_descriptor()
+            && serving != recorded.descriptor
+        {
+            return Err(EmbeddingIdentityRefusal::between(&recorded.descriptor, &serving).into());
         }
         Ok(())
     }

@@ -103,7 +103,7 @@ fn context_request_preserves_a_denied_egress_policy_with_its_reason() {
     assert_eq!(encoded["policy"]["allowed"], json!(false));
 
     let decoded: ContextRequest = serde_json::from_value(encoded).expect("request deserializes");
-    assert_eq!(decoded.policy.allowed, false);
+    assert!(!decoded.policy.allowed);
     assert_eq!(
         decoded.policy.reason.as_deref(),
         Some("remote embedder egress denied for namespace 'other'"),

@@ -454,51 +454,50 @@ pub(super) async fn search_inner_with_prefilter(
     }
 
     let mut hybrid_lexical_primaries: Vec<SearchResult> = Vec::new();
-    if search_mode == crate::traits::SearchMode::Hybrid {
-        if let Some(ref q) = query_text {
-            if !q.trim().is_empty() {
-                let domain_vec: Vec<String> = domain_keys.iter().cloned().collect();
-                let lex_fetch = (limit.max(5) * 4).max(20);
-                if let Ok(tantivy_out) = store
-                    .search_tantivy_lexical_with_options(TantivyLexicalRequest {
-                        namespace: &namespace,
-                        query: q,
-                        limit: lex_fetch,
-                        include_tasks,
-                        include_archived,
-                        domains: &domain_vec,
-                        principal: "admin",
-                        include_code_ast,
-                    })
-                    .await
-                {
-                    hybrid_lexical_primaries = tantivy_out.results;
-                }
-                if hybrid_lexical_primaries.is_empty()
-                    && let Ok(fts_out) = store
-                        .search_lexical(crate::traits::LexicalSearchRequest {
-                            namespace: &namespace,
-                            query: q,
-                            limit: lex_fetch,
-                            include_tasks,
-                            include_archived,
-                            domains: &domain_vec,
-                            principal: "admin",
-                            fuzzy_max_distance: 1,
-                        })
-                        .await
-                {
-                    hybrid_lexical_primaries = fts_out
-                        .results
-                        .into_iter()
-                        .filter(|r| {
-                            include_code_ast
-                                || (r.payload.memory_type != "code_ast"
-                                    && r.payload.memory_type != "doc_section")
-                        })
-                        .collect();
-                }
-            }
+    if search_mode == crate::traits::SearchMode::Hybrid
+        && let Some(ref q) = query_text
+        && !q.trim().is_empty()
+    {
+        let domain_vec: Vec<String> = domain_keys.iter().cloned().collect();
+        let lex_fetch = (limit.max(5) * 4).max(20);
+        if let Ok(tantivy_out) = store
+            .search_tantivy_lexical_with_options(TantivyLexicalRequest {
+                namespace: &namespace,
+                query: q,
+                limit: lex_fetch,
+                include_tasks,
+                include_archived,
+                domains: &domain_vec,
+                principal: "admin",
+                include_code_ast,
+            })
+            .await
+        {
+            hybrid_lexical_primaries = tantivy_out.results;
+        }
+        if hybrid_lexical_primaries.is_empty()
+            && let Ok(fts_out) = store
+                .search_lexical(crate::traits::LexicalSearchRequest {
+                    namespace: &namespace,
+                    query: q,
+                    limit: lex_fetch,
+                    include_tasks,
+                    include_archived,
+                    domains: &domain_vec,
+                    principal: "admin",
+                    fuzzy_max_distance: 1,
+                })
+                .await
+        {
+            hybrid_lexical_primaries = fts_out
+                .results
+                .into_iter()
+                .filter(|r| {
+                    include_code_ast
+                        || (r.payload.memory_type != "code_ast"
+                            && r.payload.memory_type != "doc_section")
+                })
+                .collect();
         }
     }
 
@@ -559,8 +558,8 @@ pub(super) async fn search_inner_with_prefilter(
 
             // Step 0: Exact-name pre-pass (F1).
             let mut exact_matches: Vec<SearchResult> = Vec::new();
-            if exact {
-                if let Some(q) = query_text.as_ref() {
+            if exact
+                && let Some(q) = query_text.as_ref() {
                     let q_trim = q.trim();
                     let mut targets: Vec<String> = vec![q_trim.to_string()];
                     let mut rest = q_trim;
@@ -636,7 +635,6 @@ pub(super) async fn search_inner_with_prefilter(
                         Err(e) => { tracing::warn!("query failed: {e}"); }
                     }
                 }
-            }
 
             // Step 1: Base vector search (exact scan).
             //

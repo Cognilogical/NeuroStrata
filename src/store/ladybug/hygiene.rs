@@ -522,14 +522,13 @@ pub(super) fn plan_hygiene_row(
             task_obj.insert("task_type".to_string(), Value::String("task".to_string()));
             task_changed = true;
         }
-        if task_changed
+        if (task_changed
             || meta.get("task").is_none()
-            || !meta.get("task").is_some_and(|v| v.is_object())
+            || !meta.get("task").is_some_and(|v| v.is_object()))
+            && let Some(obj) = meta.as_object_mut()
         {
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert("task".to_string(), Value::Object(task_obj));
-                shape_changed = true;
-            }
+            obj.insert("task".to_string(), Value::Object(task_obj));
+            shape_changed = true;
         }
     }
     // (a4) blank content: backfill from title, then location, then "legacy"

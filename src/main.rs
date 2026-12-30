@@ -3302,18 +3302,17 @@ where
     // namespace already applies here, and that refusal installs nothing (no
     // hooks, no plugins). Decide that before installing hooks so moving the
     // hook install earlier does not leave hooks behind on that refusal.
-    if let Ok(ns) = &namespace {
-        if let Ok(Some(found)) = crate::root_marker::find_root_marker(root)
-            && !found.config.namespace.eq_ignore_ascii_case(ns)
-        {
-            report.err.push(
-                SetupMarker::OtherNamespace(found.config.namespace.clone())
-                    .message(ns, root)
-                    .unwrap_or_default(),
-            );
-            report.code = 1;
-            return report;
-        }
+    if let Ok(ns) = &namespace
+        && let Ok(Some(found)) = crate::root_marker::find_root_marker(root)
+        && !found.config.namespace.eq_ignore_ascii_case(ns)
+    {
+        report.err.push(
+            SetupMarker::OtherNamespace(found.config.namespace.clone())
+                .message(ns, root)
+                .unwrap_or_default(),
+        );
+        report.code = 1;
+        return report;
     }
     // Install the hooks BEFORE publishing a marker. A linked worktree whose
     // hooks cannot be installed must not be left with a marker and a cache
@@ -3631,14 +3630,12 @@ async fn direct_report(
 /// itself stays absolute, so its root node is named the way the GUI names it.
 fn cli_ingest_root(dir: &str) -> String {
     let path = std::path::Path::new(dir);
-    if path.is_absolute() {
-        if let Ok(cwd) = std::env::current_dir() {
-            if let Ok(rest) = path.strip_prefix(&cwd)
-                && !rest.as_os_str().is_empty()
-            {
-                return rest.to_string_lossy().to_string();
-            }
-        }
+    if path.is_absolute()
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(rest) = path.strip_prefix(&cwd)
+        && !rest.as_os_str().is_empty()
+    {
+        return rest.to_string_lossy().to_string();
     }
     dir.to_string()
 }
@@ -10788,15 +10785,14 @@ fn daemon_auth_headers(with_operator: bool) -> reqwest::header::HeaderMap {
     {
         headers.insert(reqwest::header::AUTHORIZATION, val);
     }
-    if with_operator {
-        if let Some(operator) = daemon::read_token_file("operator.token")
-            && let Ok(val) = reqwest::header::HeaderValue::from_str(&operator)
-        {
-            headers.insert(
-                reqwest::header::HeaderName::from_static("x-neurostrata-operator"),
-                val,
-            );
-        }
+    if with_operator
+        && let Some(operator) = daemon::read_token_file("operator.token")
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(&operator)
+    {
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-neurostrata-operator"),
+            val,
+        );
     }
     headers
 }
@@ -13880,12 +13876,11 @@ async fn run() -> anyhow::Result<()> {
                 };
                 let receipt = crate::bench::run_benchmarks(&cfg).await?;
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
-                if fail_on_regression {
-                    if let Some(cmp) = &receipt.comparison
-                        && !cmp.passed
-                    {
-                        std::process::exit(1);
-                    }
+                if fail_on_regression
+                    && let Some(cmp) = &receipt.comparison
+                    && !cmp.passed
+                {
+                    std::process::exit(1);
                 }
             }
             Commands::SemanticEval {

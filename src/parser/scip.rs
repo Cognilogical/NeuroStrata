@@ -33,18 +33,15 @@ pub fn extract_terminal_symbol_name(scip_symbol: &str) -> Option<String> {
     if scip::symbol::is_local_symbol(scip_symbol) {
         return None;
     }
-    if let Ok(parsed) = scip::symbol::parse_symbol(scip_symbol) {
-        if let Some(last) = parsed.descriptors.last()
-            && !last.name.is_empty()
-        {
-            return Some(last.name.clone());
-        }
+    if let Ok(parsed) = scip::symbol::parse_symbol(scip_symbol)
+        && let Some(last) = parsed.descriptors.last()
+        && !last.name.is_empty()
+    {
+        return Some(last.name.clone());
     }
     // Fallback for non-standard symbol strings: strip trailing punctuation and take last segment.
     let trimmed = scip_symbol.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
-    let tail = trimmed
-        .rsplit(|c: char| matches!(c, '/' | '#' | '.' | ':' | ' '))
-        .next()?;
+    let tail = trimmed.rsplit(['/', '#', '.', ':', ' ']).next()?;
     if tail.is_empty() {
         None
     } else {

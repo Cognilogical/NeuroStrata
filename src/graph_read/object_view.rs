@@ -355,28 +355,27 @@ pub async fn hydrate_object_view(
             let norm_query_slug = crate::domain::normalize_domain_slug(query_id);
             for (rid, pl) in &active_rows {
                 if pl.memory_type == "concept" {
-                    if let Some(spec) = crate::rdf::taxonomy::ConceptSpec::from_payload(pl) {
-                        if Some(spec.slug.as_str()) == norm_query_slug.as_deref()
-                            || spec.slug == query_id
+                    if let Some(spec) = crate::rdf::taxonomy::ConceptSpec::from_payload(pl)
+                        && (Some(spec.slug.as_str()) == norm_query_slug.as_deref()
+                            || spec.slug == query_id)
+                    {
+                        let ver = pl
+                            .metadata
+                            .get("concept_version")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1);
+                        let vf = pl
+                            .metadata
+                            .get("valid_from")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        if best_concept_or_thesis
+                            .as_ref()
+                            .is_none_or(|(bv, bvf, brid, _)| {
+                                (ver, vf, rid.as_str()) > (*bv, *bvf, brid.as_str())
+                            })
                         {
-                            let ver = pl
-                                .metadata
-                                .get("concept_version")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(1);
-                            let vf = pl
-                                .metadata
-                                .get("valid_from")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            if best_concept_or_thesis
-                                .as_ref()
-                                .is_none_or(|(bv, bvf, brid, _)| {
-                                    (ver, vf, rid.as_str()) > (*bv, *bvf, brid.as_str())
-                                })
-                            {
-                                best_concept_or_thesis = Some((ver, vf, rid.clone(), pl.clone()));
-                            }
+                            best_concept_or_thesis = Some((ver, vf, rid.clone(), pl.clone()));
                         }
                     }
                 } else if pl.memory_type == "thesis" && query_id == "thesis" {
@@ -501,61 +500,61 @@ pub async fn hydrate_object_view(
         let mut derived_variables = BTreeMap::new();
         let mut units = BTreeMap::new();
 
-        if let Some(ref sid) = schema_id {
-            if let Some(raw_schema) = twin_schemas.get(sid) {
-                let eff = resolve_effective_twin_schema(raw_schema, &twin_schemas);
-                for iface in &eff.implements_interfaces {
-                    implemented_interfaces.insert(iface.clone());
-                }
-                for iface in &eff.resolved_interfaces {
-                    implemented_interfaces.insert(iface.clone());
-                }
-                for (var_name, spec) in &eff.variables {
-                    if !spec.unit.trim().is_empty() {
-                        units.insert(var_name.clone(), spec.unit.clone());
-                    }
-                }
-                for (red_name, red_spec) in &eff.reducers {
-                    if let Some(ref u) = red_spec.unit
-                        && !u.trim().is_empty()
-                    {
-                        units.insert(red_name.clone(), u.clone());
-                    }
-                }
-                derived_variables = compute_twin_reducers(
-                    &resolved_id,
-                    &twin_id,
-                    &root_payload,
-                    &eff,
-                    &visible_rows,
-                    &active_edges,
-                    &twin_schemas,
-                    None,
-                );
-                twin_warnings.extend(validate_state(&variables, Some(&eff)));
-                let typed_attrs: BTreeMap<String, TwinAttrValue> = root_payload
-                    .metadata
-                    .get("twin")
-                    .and_then(|t| t.get("attributes"))
-                    .or_else(|| {
-                        root_payload
-                            .metadata
-                            .get("digital_twin")
-                            .and_then(|t| t.get("attributes"))
-                    })
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-                twin_warnings.extend(validate_attributes(&typed_attrs, Some(&eff)));
-                twin_warnings.extend(validate_link_constraints(
-                    &resolved_id,
-                    &twin_id,
-                    &root_payload,
-                    &eff,
-                    &visible_rows,
-                    &active_edges,
-                    &twin_schemas,
-                ));
+        if let Some(ref sid) = schema_id
+            && let Some(raw_schema) = twin_schemas.get(sid)
+        {
+            let eff = resolve_effective_twin_schema(raw_schema, &twin_schemas);
+            for iface in &eff.implements_interfaces {
+                implemented_interfaces.insert(iface.clone());
             }
+            for iface in &eff.resolved_interfaces {
+                implemented_interfaces.insert(iface.clone());
+            }
+            for (var_name, spec) in &eff.variables {
+                if !spec.unit.trim().is_empty() {
+                    units.insert(var_name.clone(), spec.unit.clone());
+                }
+            }
+            for (red_name, red_spec) in &eff.reducers {
+                if let Some(ref u) = red_spec.unit
+                    && !u.trim().is_empty()
+                {
+                    units.insert(red_name.clone(), u.clone());
+                }
+            }
+            derived_variables = compute_twin_reducers(
+                &resolved_id,
+                &twin_id,
+                &root_payload,
+                &eff,
+                &visible_rows,
+                &active_edges,
+                &twin_schemas,
+                None,
+            );
+            twin_warnings.extend(validate_state(&variables, Some(&eff)));
+            let typed_attrs: BTreeMap<String, TwinAttrValue> = root_payload
+                .metadata
+                .get("twin")
+                .and_then(|t| t.get("attributes"))
+                .or_else(|| {
+                    root_payload
+                        .metadata
+                        .get("digital_twin")
+                        .and_then(|t| t.get("attributes"))
+                })
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            twin_warnings.extend(validate_attributes(&typed_attrs, Some(&eff)));
+            twin_warnings.extend(validate_link_constraints(
+                &resolved_id,
+                &twin_id,
+                &root_payload,
+                &eff,
+                &visible_rows,
+                &active_edges,
+                &twin_schemas,
+            ));
         }
 
         Some(TwinObjectState {
@@ -628,21 +627,21 @@ pub async fn hydrate_object_view(
                     },
                 ));
             }
-        } else if matches_self(dst) && !matches_self(src) {
-            if let Some(neighbor) = active_by_id.get(src)
-                && caller_can_view(&principal, neighbor)
-                && seen_links.insert((rel.clone(), "incoming".to_string(), src.clone()))
-            {
-                raw_links.push((
-                    rel.clone(),
-                    LinkedObjectSummary {
-                        id: src.clone(),
-                        direction: "incoming".to_string(),
-                        memory_type: neighbor.memory_type.clone(),
-                        summary: summarize_content(&neighbor.content, 140),
-                    },
-                ));
-            }
+        } else if matches_self(dst)
+            && !matches_self(src)
+            && let Some(neighbor) = active_by_id.get(src)
+            && caller_can_view(&principal, neighbor)
+            && seen_links.insert((rel.clone(), "incoming".to_string(), src.clone()))
+        {
+            raw_links.push((
+                rel.clone(),
+                LinkedObjectSummary {
+                    id: src.clone(),
+                    direction: "incoming".to_string(),
+                    memory_type: neighbor.memory_type.clone(),
+                    summary: summarize_content(&neighbor.content, 140),
+                },
+            ));
         }
     }
 

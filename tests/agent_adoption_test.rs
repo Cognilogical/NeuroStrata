@@ -4,14 +4,19 @@
 //! crate-free `task::routing` module from its real path -- the same pattern
 //! `tests/graph_read/memories_for_file_test.rs` uses for its ranking helpers.
 
+#[allow(dead_code)]
 #[path = "../src/task/graph_advisories.rs"]
 mod graph_advisories;
+#[allow(dead_code)]
 #[path = "../src/graph_read/memories_for_file.rs"]
 mod memories_for_file;
+#[allow(dead_code)]
 #[path = "../src/task/routing.rs"]
 mod routing;
+#[allow(dead_code)]
 #[path = "../src/task/snapshot_readiness.rs"]
 mod snapshot_readiness;
+#[allow(dead_code)]
 #[path = "../src/task/tool_receipts.rs"]
 mod tool_receipts;
 

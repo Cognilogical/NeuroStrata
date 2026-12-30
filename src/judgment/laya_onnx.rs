@@ -824,14 +824,14 @@ impl LayaOnnxProvider {
         // Tolerance allows JSON decimal round-trips (same semantic value may
         // serialize to a different f32 bit pattern) while still failing closed
         // on genuinely different temperatures.
-        if calibration_temperature_explicit {
-            if let (Some(ct), Some(mt)) = (
+        if calibration_temperature_explicit
+            && let (Some(ct), Some(mt)) = (
                 calibration.as_ref().map(|c| c.temperature),
                 manifest_temperature,
-            ) && !temperatures_match(ct, mt)
-            {
-                return Err(anyhow!("Manifest/calibration temperature mismatch"));
-            }
+            )
+            && !temperatures_match(ct, mt)
+        {
+            return Err(anyhow!("Manifest/calibration temperature mismatch"));
         }
         if let Some(mt) = manifest_temperature
             && !temperatures_match(mt, anchor.temperature)
@@ -840,14 +840,13 @@ impl LayaOnnxProvider {
                 "Manifest temperature does not match external trust anchor"
             ));
         }
-        if calibration_temperature_explicit {
-            if let Some(ct) = calibration.as_ref().map(|c| c.temperature)
-                && !temperatures_match(ct, anchor.temperature)
-            {
-                return Err(anyhow!(
-                    "Calibration temperature does not match external trust anchor"
-                ));
-            }
+        if calibration_temperature_explicit
+            && let Some(ct) = calibration.as_ref().map(|c| c.temperature)
+            && !temperatures_match(ct, anchor.temperature)
+        {
+            return Err(anyhow!(
+                "Calibration temperature does not match external trust anchor"
+            ));
         }
         // Every scoring path uses the external pin, including linear
         // calibration whose file omitted the optional temperature (the parser

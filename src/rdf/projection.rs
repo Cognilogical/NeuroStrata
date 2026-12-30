@@ -222,39 +222,35 @@ pub fn memory_to_quads(
     }
 
     // Digital twin schema RDF projection (interfaces -> owl:Class + rdfs:subClassOf)
-    if payload.memory_type == "digital_twin_schema" || payload.metadata.get("twin_schema").is_some()
+    if (payload.memory_type == "digital_twin_schema"
+        || payload.metadata.get("twin_schema").is_some())
+        && let Some(schema) = crate::digital_twin::TwinSchema::from_metadata(&payload.metadata)
+        && schema.kind == "interface"
     {
-        if let Some(schema) = crate::digital_twin::TwinSchema::from_metadata(&payload.metadata)
-            && schema.kind == "interface"
-        {
-            let slug = schema
-                .interface_slug
-                .or(schema.schema_id)
-                .unwrap_or_else(|| id.to_string());
-            let iface_iri = format!("urn:neurostrata:interface:{}", sanitize_iri_suffix(&slug));
-            let iface_subj = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(iface_iri));
+        let slug = schema
+            .interface_slug
+            .or(schema.schema_id)
+            .unwrap_or_else(|| id.to_string());
+        let iface_iri = format!("urn:neurostrata:interface:{}", sanitize_iri_suffix(&slug));
+        let iface_subj = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(iface_iri));
+        quads.push(Quad {
+            subject: iface_subj.clone(),
+            predicate: NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+            object: Term::NamedNode(NamedNode::new_unchecked(
+                "http://www.w3.org/2002/07/owl#Class",
+            )),
+            graph_name: graph.clone(),
+        });
+        for parent in &schema.implements_interfaces {
+            let parent_iri = format!("urn:neurostrata:interface:{}", sanitize_iri_suffix(parent));
             quads.push(Quad {
                 subject: iface_subj.clone(),
                 predicate: NamedNode::new_unchecked(
-                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                    "http://www.w3.org/2000/01/rdf-schema#subClassOf",
                 ),
-                object: Term::NamedNode(NamedNode::new_unchecked(
-                    "http://www.w3.org/2002/07/owl#Class",
-                )),
+                object: Term::NamedNode(NamedNode::new_unchecked(parent_iri)),
                 graph_name: graph.clone(),
             });
-            for parent in &schema.implements_interfaces {
-                let parent_iri =
-                    format!("urn:neurostrata:interface:{}", sanitize_iri_suffix(parent));
-                quads.push(Quad {
-                    subject: iface_subj.clone(),
-                    predicate: NamedNode::new_unchecked(
-                        "http://www.w3.org/2000/01/rdf-schema#subClassOf",
-                    ),
-                    object: Term::NamedNode(NamedNode::new_unchecked(parent_iri)),
-                    graph_name: graph.clone(),
-                });
-            }
         }
     }
 

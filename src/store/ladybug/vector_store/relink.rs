@@ -694,9 +694,9 @@ impl LadybugStore {
                          RETURN m.metadata"
                     );
                         let mut rows = conn.query(&read_q)?;
-                        if let Some(row) = rows.next().map(|r| r.row_result()).transpose()? {
-                            if let lbug::Value::String(meta_str) = &row[0] {
-                                if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str)
+                        if let Some(row) = rows.next().map(|r| r.row_result()).transpose()?
+                            && let lbug::Value::String(meta_str) = &row[0]
+                                && let Ok(mut meta) = serde_json::from_str::<Value>(meta_str)
     && let Some(obj) = meta.as_object_mut() {
 
                                         let sources = obj
@@ -729,8 +729,6 @@ impl LadybugStore {
                                             conn.query(&update_q)?;
                                         }
                                     }
-                            }
-                        }
                     }
                     reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep_owned)?;
                     Ok(created)

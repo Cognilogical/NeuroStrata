@@ -802,12 +802,11 @@ impl DeliveredLedger {
 
     /// The guard allowed a pending request: its keys now count.
     pub fn settle(&self, scope: &SessionScope, request: &str) {
-        if let Some(state) = self.lock().scopes.get_mut(scope) {
-            if let Some(record) = state.requests.get_mut(request)
-                && let Request::Recorded(_, pending) = &mut record.what
-            {
-                *pending = false;
-            }
+        if let Some(state) = self.lock().scopes.get_mut(scope)
+            && let Some(record) = state.requests.get_mut(request)
+            && let Request::Recorded(_, pending) = &mut record.what
+        {
+            *pending = false;
         }
     }
 

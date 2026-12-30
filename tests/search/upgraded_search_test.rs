@@ -1,5 +1,7 @@
+#[allow(dead_code)]
 #[path = "../../src/task/routing.rs"]
 mod routing;
+#[allow(dead_code)]
 #[path = "../../src/search.rs"]
 mod search;
 
@@ -239,7 +241,7 @@ fn line_has_token(line: &str, token: &str) -> bool {
     line.match_indices(token).any(|(i, _)| {
         let before = line[..i].chars().last();
         let after = line[i + token.len()..].chars().next();
-        let boundary = |c: Option<char>| c.map_or(true, |c| !c.is_alphanumeric() && c != '_');
+        let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_');
         boundary(before) && boundary(after)
     })
 }

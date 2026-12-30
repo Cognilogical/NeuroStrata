@@ -915,15 +915,14 @@ async fn resolve_scenario_or_live_twin_row(
 
     // 2. Check live store (unless staged_retirements masks it)
     use crate::traits::VectorStore;
-    if !scenario.staged_retirements.contains(twin_id) {
-        if let Some((_vec, p)) = store
+    if !scenario.staged_retirements.contains(twin_id)
+        && let Some((_vec, p)) = store
             .get(namespace, twin_id)
             .await
             .map_err(|e| format!("failed to read twin '{twin_id}': {e}"))?
-            && is_active_payload(&p, now_ts)
-        {
-            return Ok(Some((twin_id.to_string(), p, true)));
-        }
+        && is_active_payload(&p, now_ts)
+    {
+        return Ok(Some((twin_id.to_string(), p, true)));
     }
 
     let rows = store

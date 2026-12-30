@@ -1881,12 +1881,12 @@ async fn handle_get_graph(
 
     if let Some(nodes) = data.get("nodes").and_then(|n| n.as_array()) {
         for node in nodes {
-            if let Some(n_ns) = node.get("namespace").and_then(|ns| ns.as_str()) {
-                if n_ns == "global" || n_ns == ns {
-                    filtered_nodes.push(node.clone());
-                    if let Some(id) = node.get("id").and_then(|i| i.as_str()) {
-                        allowed_ids.insert(id.to_string());
-                    }
+            if let Some(n_ns) = node.get("namespace").and_then(|ns| ns.as_str())
+                && (n_ns == "global" || n_ns == ns)
+            {
+                filtered_nodes.push(node.clone());
+                if let Some(id) = node.get("id").and_then(|i| i.as_str()) {
+                    allowed_ids.insert(id.to_string());
                 }
             }
         }
@@ -6274,7 +6274,6 @@ mod tests {
 
         /// A start of session `s1` for `reason`, over POST /mcp.
         async fn report(&self, who: Option<&'static str>, reason: &str) {
-            use axum::response::IntoResponse;
             let event = serde_json::json!({
                 "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "start", "reason": reason, "recall_only": true
@@ -6285,7 +6284,6 @@ mod tests {
 
         /// An end of session `s1`, over POST /mcp.
         async fn end(&self, who: Option<&'static str>) {
-            use axum::response::IntoResponse;
             let event = serde_json::json!({
                 "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "end", "recall_only": true

@@ -172,16 +172,15 @@ pub(crate) fn append_entry(
     // remainder. When the root itself does not exist yet, nothing beneath
     // it exists either — no link can have been planted — and the
     // post-creation check below remains the authority.
-    if let Ok(canonical_root) = std::fs::canonicalize(project_root) {
-        if let Some(judged) = judged_resolution(&sessions_path)
-            && !judged.starts_with(&canonical_root)
-        {
-            return Err(sessions_outside_root(
-                &sessions_path,
-                &judged,
-                &canonical_root,
-            ));
-        }
+    if let Ok(canonical_root) = std::fs::canonicalize(project_root)
+        && let Some(judged) = judged_resolution(&sessions_path)
+        && !judged.starts_with(&canonical_root)
+    {
+        return Err(sessions_outside_root(
+            &sessions_path,
+            &judged,
+            &canonical_root,
+        ));
     }
     std::fs::create_dir_all(&sessions_path)?;
     let canonical_root = std::fs::canonicalize(project_root)?;

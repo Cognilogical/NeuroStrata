@@ -355,7 +355,7 @@ async fn an_end_that_finds_stale_claims_still_keeps_them_from_its_resend() {
         };
         send(&f, "admin", end.clone(), NOW).await;
         for (id, seen_at_before) in &seen_before {
-            let c = claim_of(&f.store, *id).await;
+            let c = claim_of(&f.store, id).await;
             assert!(c.ended.is_none(), "timed={timed} {id}: stale, not ended");
             assert_eq!(
                 c.end_event_ids,

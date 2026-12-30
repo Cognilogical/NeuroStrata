@@ -2585,30 +2585,29 @@ async fn execute_briefing(
     }
 
     let mut rrf_boost_by_slug: BTreeMap<String, u32> = BTreeMap::new();
-    if !query_str.is_empty() {
-        if let Ok(q_vec) = embedder.embed(query_str).await
-            && let Ok(rrf_out) = store
-                .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
-                    namespace,
-                    vector: q_vec,
-                    limit: limit.saturating_mul(2).max(10),
-                    include_tasks: false,
-                    include_archived: false,
-                    include_code_ast: false,
-                    domains: &[],
-                    query_text: Some(query_str),
-                    exact: false,
-                    search_mode: crate::traits::SearchMode::Hybrid,
-                })
-                .await
-        {
-            for (rank_idx, hit) in rrf_out.results.iter().enumerate() {
-                let rrf_pts = (300usize.saturating_sub(rank_idx * 25)).max(25) as u32;
-                for (slug, c) in &view.concepts {
-                    if c.id == hit.id || c.verified_grounding_ids.contains(&hit.id) {
-                        let entry = rrf_boost_by_slug.entry(slug.clone()).or_insert(0);
-                        *entry = (*entry).max(rrf_pts);
-                    }
+    if !query_str.is_empty()
+        && let Ok(q_vec) = embedder.embed(query_str).await
+        && let Ok(rrf_out) = store
+            .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                namespace,
+                vector: q_vec,
+                limit: limit.saturating_mul(2).max(10),
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: false,
+                domains: &[],
+                query_text: Some(query_str),
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+            })
+            .await
+    {
+        for (rank_idx, hit) in rrf_out.results.iter().enumerate() {
+            let rrf_pts = (300usize.saturating_sub(rank_idx * 25)).max(25) as u32;
+            for (slug, c) in &view.concepts {
+                if c.id == hit.id || c.verified_grounding_ids.contains(&hit.id) {
+                    let entry = rrf_boost_by_slug.entry(slug.clone()).or_insert(0);
+                    *entry = (*entry).max(rrf_pts);
                 }
             }
         }
@@ -2626,10 +2625,10 @@ async fn execute_briefing(
         if ontology_matched_slugs.contains(slug) {
             match_score += 250;
         }
-        if let Some(&rrf_pts) = rrf_boost_by_slug.get(slug) {
-            if match_score > 0 || tokens.is_empty() {
-                match_score += rrf_pts;
-            }
+        if let Some(&rrf_pts) = rrf_boost_by_slug.get(slug)
+            && (match_score > 0 || tokens.is_empty())
+        {
+            match_score += rrf_pts;
         }
         if match_score > 0 {
             scored_seeds.push((
@@ -2804,17 +2803,16 @@ async fn execute_briefing(
 
     let mut epistemic_gaps: Vec<Value> = Vec::new();
     for slug in &retained_slugs {
-        if let Some(c) = view.concepts.get(slug) {
-            if matches!(c.epistemic_status.as_str(), "seed" | "defined")
-                || matches!(c.realization_status.as_str(), "unimplemented" | "partial")
-            {
-                epistemic_gaps.push(json!({
-                    "slug": c.slug,
-                    "epistemic_status": c.epistemic_status,
-                    "realization_status": c.realization_status,
-                    "current_limitations": c.current_limitations,
-                }));
-            }
+        if let Some(c) = view.concepts.get(slug)
+            && (matches!(c.epistemic_status.as_str(), "seed" | "defined")
+                || matches!(c.realization_status.as_str(), "unimplemented" | "partial"))
+        {
+            epistemic_gaps.push(json!({
+                "slug": c.slug,
+                "epistemic_status": c.epistemic_status,
+                "realization_status": c.realization_status,
+                "current_limitations": c.current_limitations,
+            }));
         }
     }
 
@@ -7549,14 +7547,14 @@ mod tests {
             }
             let mut rows = VectorStore::list(self.inner, namespace, user_id, memory_type).await?;
             for rule in &self.rules {
-                if let MigrationFaultRule::ListReorder { occurrence: n, ids } = rule {
-                    if *n == occurrence {
-                        rows.sort_by_key(|row| {
-                            ids.iter()
-                                .position(|id| id == &row.id)
-                                .unwrap_or(usize::MAX)
-                        });
-                    }
+                if let MigrationFaultRule::ListReorder { occurrence: n, ids } = rule
+                    && *n == occurrence
+                {
+                    rows.sort_by_key(|row| {
+                        ids.iter()
+                            .position(|id| id == &row.id)
+                            .unwrap_or(usize::MAX)
+                    });
                 }
             }
             Ok(rows)
@@ -7617,10 +7615,9 @@ mod tests {
                     outer,
                     inner,
                 } = rule
+                    && *n == occurrence
                 {
-                    if *n == occurrence {
-                        return Err(fault_chain(outer, inner));
-                    }
+                    return Err(fault_chain(outer, inner));
                 }
             }
             VectorStore::list_edges(self.inner, namespace).await

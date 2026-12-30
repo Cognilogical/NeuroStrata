@@ -157,6 +157,7 @@ pub struct SyncHello {
 /// Tri-Strata + World State payload variants carried inside a [`MeshFrame`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum MeshPayloadKind {
     CognitiveDelta {
         record: MeshRecord,

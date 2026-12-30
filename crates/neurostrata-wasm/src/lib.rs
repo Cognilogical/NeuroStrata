@@ -158,6 +158,12 @@ impl NamespaceData {
     }
 }
 
+impl Default for NamespaceData {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct WasmStore {
     pub namespaces: BTreeMap<String, NamespaceData>,
     pub now_unix: i64,
@@ -209,7 +215,7 @@ impl WasmStore {
                 // skipped (dimension/embedding mismatch) must never materialize
                 // in `namespaces()`.
                 if let Some(existing) = store.namespaces.get(&ns) {
-                    if existing.vector_dims.map_or(false, |dims| dims != vec.len()) {
+                    if existing.vector_dims.is_some_and(|dims| dims != vec.len()) {
                         skipped += 1;
                         warnings.push(LoadWarning {
                             id: id.clone(),
@@ -219,7 +225,7 @@ impl WasmStore {
                     }
                     if let Some(expected) = &existing.embedding_id
                         && !expected.is_empty()
-                        && rec.embedding_id.as_deref().map_or(true, |e| e != expected)
+                        && rec.embedding_id.as_deref().is_none_or(|e| e != expected)
                     {
                         skipped += 1;
                         warnings.push(LoadWarning {
@@ -230,10 +236,7 @@ impl WasmStore {
                     }
                 }
             }
-            let ns_data = store
-                .namespaces
-                .entry(ns.clone())
-                .or_insert_with(NamespaceData::new);
+            let ns_data = store.namespaces.entry(ns.clone()).or_default();
             if let Some(vec) = &rec.vector
                 && ns_data.vector_dims.is_none()
             {
@@ -288,7 +291,7 @@ impl WasmStore {
             }
         }
         for edge in file.edges {
-            for (_, ns_data) in store.namespaces.iter_mut() {
+            for ns_data in store.namespaces.values_mut() {
                 // An edge is only meaningful inside a namespace that contains
                 // BOTH endpoints.
                 if ns_data.records.contains_key(&edge.source)
@@ -393,7 +396,7 @@ impl WasmEngine {
             return "[]".to_string();
         }
         let ns = self.store.namespaces.get(namespace).unwrap();
-        let clamped_limit = limit.max(1).min(100);
+        let clamped_limit = limit.clamp(1, 100);
         let opts = fts::SearchOptions {
             now: self.store.now_unix,
             as_of: None,
@@ -435,12 +438,11 @@ impl WasmEngine {
             include_archived,
             include_structural: false,
         };
-        if let Some(ns) = self.store.namespaces.get(namespace) {
-            if let Some(rec) = ns.records.get(id)
-                && is_visible(rec, self.store.now_unix, &opts)
-            {
-                return serde_json::to_string(rec).unwrap();
-            }
+        if let Some(ns) = self.store.namespaces.get(namespace)
+            && let Some(rec) = ns.records.get(id)
+            && is_visible(rec, self.store.now_unix, &opts)
+        {
+            return serde_json::to_string(rec).unwrap();
         }
         "null".to_string()
     }
@@ -499,7 +501,7 @@ impl WasmEngine {
                             .metadata
                             .get("domain")
                             .and_then(|v| v.as_str())
-                            .map_or(false, |s| s == dom)
+                            .is_some_and(|s| s == dom)
                     } else {
                         true
                     }
@@ -552,7 +554,7 @@ impl WasmEngine {
         };
         let mut nodes: Vec<related::NodeSpec> = Vec::new();
         let mut edges: Vec<related::EdgeSpec> = Vec::new();
-        for (_id, rec) in &ns.records {
+        for rec in ns.records.values() {
             let visible = is_visible(rec, self.store.now_unix, &opts);
             nodes.push(related::NodeSpec {
                 id: rec.id.clone(),
@@ -594,9 +596,9 @@ impl WasmEngine {
             &edges,
             &allowed,
             dir,
-            max_hops.min(related::MAX_HOPS).max(1),
+            max_hops.clamp(1, related::MAX_HOPS),
             &[],
-            limit.min(related::MAX_LIMIT).max(1),
+            limit.clamp(1, related::MAX_LIMIT),
             0,
             None,
         );
@@ -653,14 +655,14 @@ impl WasmEngine {
             })
             .unwrap();
         }
-        let clamped_limit = limit.max(1).min(100);
+        let clamped_limit = limit.clamp(1, 100);
         let opts = ReadOptions {
             include_tasks,
             include_archived,
             include_structural: false,
         };
         let mut hits: Vec<SearchHit> = Vec::new();
-        for (_id, rec) in &ns.records {
+        for rec in ns.records.values() {
             if !is_visible(rec, self.store.now_unix, &opts) {
                 continue;
             }

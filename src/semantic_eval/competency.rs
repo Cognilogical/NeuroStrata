@@ -509,6 +509,7 @@ async fn evaluate_query(
 
 /// Execute a parsed fixture using the production budgets. The fixture digest
 /// is taken over its canonical serialization.
+#[allow(dead_code)]
 pub async fn run_fixture(fixture: &CompetencyFixture) -> Result<CompetencyReceipt> {
     let canonical = serde_json::to_vec(fixture)?;
     run_with_limits(fixture, &Limits::default(), &canonical).await
@@ -722,14 +723,14 @@ mod tests {
         assert_pass(&r, "labels");
 
         let mut wrong = f.clone();
-        if let ExpectedSparqlResult::Select { rows } = &mut wrong.queries[0].expected {
-            if let Some(t) = rows[2].get_mut("l") {
-                *t = ExpectedTerm::Literal {
-                    value: "same".into(),
-                    datatype: RDF_LANG_STRING.into(),
-                    language: Some("fr".into()),
-                };
-            }
+        if let ExpectedSparqlResult::Select { rows } = &mut wrong.queries[0].expected
+            && let Some(t) = rows[2].get_mut("l")
+        {
+            *t = ExpectedTerm::Literal {
+                value: "same".into(),
+                datatype: RDF_LANG_STRING.into(),
+                language: Some("fr".into()),
+            };
         }
         assert_fail(&run(&wrong).await, "labels", "binding");
     }

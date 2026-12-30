@@ -214,26 +214,22 @@ pub async fn project_sparql_dataset_with_meta_async(
         if !passes(m) {
             continue;
         }
-        if !include_retired && m.payload.memory_type == "digital_twin" {
-            if let Some(dt) = m
+        if !include_retired
+            && m.payload.memory_type == "digital_twin"
+            && let Some(dt) = m
                 .payload
                 .metadata
                 .get("digital_twin")
                 .or_else(|| m.payload.metadata.get("twin"))
                 .and_then(|v| v.as_object())
-            {
-                if let Some(tid) = dt
-                    .get("id")
-                    .or_else(|| dt.get("twin_id"))
-                    .and_then(|v| v.as_str())
-                {
-                    if let Some((_, best_id)) = best_twin_row_by_twin_id.get(tid)
-                        && best_id != &m.id
-                    {
-                        continue;
-                    }
-                }
-            }
+            && let Some(tid) = dt
+                .get("id")
+                .or_else(|| dt.get("twin_id"))
+                .and_then(|v| v.as_str())
+            && let Some((_, best_id)) = best_twin_row_by_twin_id.get(tid)
+            && best_id != &m.id
+        {
+            continue;
         }
         match split_scoped_id(&m.id) {
             Some((_, generation_no, bare)) => {

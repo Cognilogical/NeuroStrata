@@ -8,7 +8,6 @@
 pub mod vault_sync;
 
 use crate::traits::SearchResult;
-use hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -16,6 +15,7 @@ use sha2::{Digest, Sha256};
 pub const YAML_LD_CONTEXT: &str = "https://w3id.org/yaml/vocab";
 
 /// JSON Canvas 1.0 schema namespace
+#[allow(dead_code)]
 pub const CANVAS_SCHEMA: &str = "https://jsoncanvas.org";
 
 /// Separates user-authored body content from the parser-generated edge
@@ -136,6 +136,7 @@ impl VaultNote {
     }
 
     /// Render to YAML-LD 1.0 Markdown with frontmatter
+    #[allow(dead_code)]
     pub fn to_markdown(&self) -> String {
         self.render_markdown(None)
     }

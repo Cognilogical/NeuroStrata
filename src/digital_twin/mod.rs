@@ -283,7 +283,7 @@ pub fn collect_twin_schemas_from_rows(
         let not_retired = match valid_to {
             None => true,
             Some(v) if v.is_null() => true,
-            Some(v) => v.as_i64().map_or(false, |ts| ts == 0 || ts > now),
+            Some(v) => v.as_i64().is_some_and(|ts| ts == 0 || ts > now),
         };
         if !not_retired {
             continue;
@@ -413,14 +413,13 @@ pub fn get_state(payload: &crate::traits::MemoryPayload) -> BTreeMap<String, f64
         .metadata
         .get("twin")
         .and_then(|t| t.get("variables"))
+        && let Some(obj) = vars.as_object()
     {
-        if let Some(obj) = vars.as_object() {
-            for (k, v) in obj {
-                if let Some(val) = v.as_f64()
-                    && val.is_finite()
-                {
-                    result.insert(k.clone(), val);
-                }
+        for (k, v) in obj {
+            if let Some(val) = v.as_f64()
+                && val.is_finite()
+            {
+                result.insert(k.clone(), val);
             }
         }
     }
@@ -456,7 +455,7 @@ pub fn set_state(
         .metadata
         .as_object_mut()
         .ok_or_else(|| TwinError::InvalidPayload("metadata is not an object".to_string()))?;
-    if !meta.contains_key("twin") || meta.get("twin").map_or(true, |v| !v.is_object()) {
+    if !meta.contains_key("twin") || meta.get("twin").is_none_or(|v| !v.is_object()) {
         meta.insert("twin".to_string(), serde_json::json!({}));
     }
     let twin = meta
@@ -465,8 +464,7 @@ pub fn set_state(
         .ok_or_else(|| TwinError::InvalidPayload("twin is not an object".to_string()))?;
 
     if merge {
-        if !twin.contains_key("variables") || twin.get("variables").map_or(true, |v| !v.is_object())
-        {
+        if !twin.contains_key("variables") || twin.get("variables").is_none_or(|v| !v.is_object()) {
             twin.insert("variables".to_string(), serde_json::json!({}));
         }
         let vars_obj = twin
@@ -586,7 +584,7 @@ pub fn set_attributes(
         .metadata
         .as_object_mut()
         .ok_or_else(|| TwinError::InvalidPayload("metadata is not an object".to_string()))?;
-    if !meta.contains_key("twin") || meta.get("twin").map_or(true, |v| !v.is_object()) {
+    if !meta.contains_key("twin") || meta.get("twin").is_none_or(|v| !v.is_object()) {
         meta.insert("twin".to_string(), serde_json::json!({}));
     }
     let twin = meta
@@ -601,8 +599,7 @@ pub fn set_attributes(
     };
 
     if merge {
-        if !twin.contains_key("attributes")
-            || twin.get("attributes").map_or(true, |v| !v.is_object())
+        if !twin.contains_key("attributes") || twin.get("attributes").is_none_or(|v| !v.is_object())
         {
             twin.insert("attributes".to_string(), serde_json::json!({}));
         }
@@ -711,9 +708,12 @@ pub fn validate_state(
     warnings
 }
 
+/// Best-row tuple kept per twin id: canonical id, epoch, surviving rows,
+/// last commit time, and the twin's source and projector labels.
+type TwinBestRow = (String, u64, usize, i64, Option<String>, Option<String>);
+
 pub fn list_twins_from_rows(rows: &[(String, crate::traits::MemoryPayload)]) -> Vec<TwinSummary> {
-    let mut best: BTreeMap<String, (String, u64, usize, i64, Option<String>, Option<String>)> =
-        BTreeMap::new();
+    let mut best: BTreeMap<String, TwinBestRow> = BTreeMap::new();
     let now = chrono::Utc::now().timestamp();
     for (id, payload) in rows {
         let is_twin_row = DIGITAL_TWIN_MEMORY_TYPES.contains(&payload.memory_type.as_str())
@@ -725,7 +725,7 @@ pub fn list_twins_from_rows(rows: &[(String, crate::traits::MemoryPayload)]) -> 
         let not_retired = match valid_to {
             None => true,
             Some(v) if v.is_null() => true,
-            Some(v) => v.as_i64().map_or(false, |ts| ts == 0 || ts > now),
+            Some(v) => v.as_i64().is_some_and(|ts| ts == 0 || ts > now),
         };
         if !not_retired {
             continue;
@@ -827,7 +827,7 @@ pub fn get_twin_state_from_rows(
             .and_then(|t| t.get("version"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        if best_version.map_or(true, |bv| version >= bv) {
+        if best_version.is_none_or(|bv| version >= bv) {
             best_version = Some(version);
             best_payload = Some(payload);
         }
@@ -879,7 +879,7 @@ pub fn twin_history_from_rows(
         let state = get_state(payload);
         matched.push((version, valid_from, state));
     }
-    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    matched.sort_by_key(|a| a.0);
     if limit > 0 {
         matched.truncate(limit);
     }
@@ -1030,6 +1030,7 @@ pub async fn list_twins(
     }
 }
 
+#[allow(dead_code)]
 pub async fn get_twin_state(
     store: &dyn crate::traits::VectorStore,
     namespace: &str,
@@ -1318,6 +1319,7 @@ pub fn validate_link_constraints(
     warnings
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_twin_reducers(
     parent_row_id: &str,
     parent_twin_id: &str,

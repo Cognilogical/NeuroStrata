@@ -662,11 +662,11 @@ impl RemoteEmbedder {
                     if attempts >= 2 {
                         return Err(e);
                     }
-                    if let Some(s) = e.downcast_ref::<StatusError>() {
-                        if s.0 == reqwest::StatusCode::TOO_MANY_REQUESTS || s.0.is_server_error() {
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                            continue;
-                        }
+                    if let Some(s) = e.downcast_ref::<StatusError>()
+                        && (s.0 == reqwest::StatusCode::TOO_MANY_REQUESTS || s.0.is_server_error())
+                    {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
                     }
                     return Err(e);
                 }
@@ -684,11 +684,11 @@ impl RemoteEmbedder {
                     if attempts >= 2 {
                         return Err(e);
                     }
-                    if let Some(s) = e.downcast_ref::<StatusError>() {
-                        if s.0 == reqwest::StatusCode::TOO_MANY_REQUESTS || s.0.is_server_error() {
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                            continue;
-                        }
+                    if let Some(s) = e.downcast_ref::<StatusError>()
+                        && (s.0 == reqwest::StatusCode::TOO_MANY_REQUESTS || s.0.is_server_error())
+                    {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
                     }
                     return Err(e);
                 }
