@@ -1,6 +1,7 @@
 //! Calls, reports and give-backs that overlap in time.
 
 use super::*;
+use crate::store::ladybug::as_current_caller;
 
 /// A store over `inner` whose pinned reads wait at the gate while it is on.
 fn gated(inner: &Arc<dyn VectorStore>) -> (Arc<FailStore>, Arc<dyn VectorStore>) {
@@ -27,7 +28,9 @@ fn spawn_call(
     extra: Value,
 ) -> tokio::task::JoinHandle<Value> {
     let (store, ledger) = (store.clone(), ledger.clone());
-    tokio::spawn(async move { call(&store, &ledger, extra).await })
+    tokio::spawn(as_current_caller(async move {
+        call(&store, &ledger, extra).await
+    }))
 }
 
 /// Three 3,000-byte rules: two fit one default reply.
@@ -116,7 +119,7 @@ where
     W: std::future::Future<Output = Value> + Send + 'static,
     R: std::future::Future<Output = Value>,
 {
-    let waiting = tokio::spawn(waiter);
+    let waiting = tokio::spawn(as_current_caller(waiter));
     wait_arrivals(fs, 1).await;
     fs.gate_on.store(false, SeqCst);
     let raced = racer.await;
@@ -434,9 +437,9 @@ async fn golden_rules_inflight_copies_three_orders() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         for _ in 0..2 {
             let (store, ledger, tx) = (store.clone(), ledger.clone(), tx.clone());
-            tokio::spawn(async move {
+            tokio::spawn(as_current_caller(async move {
                 let _ = tx.send(call(&store, &ledger, tracked("r1")).await);
-            });
+            }));
         }
         wait_arrivals(&fs, 2).await;
         let give_back = merged(
