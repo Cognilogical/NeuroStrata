@@ -680,6 +680,22 @@ const HARNESS_CONFIG_FILES: Record<string, { file: string[]; key: string[] }> =
     antigravity: {
       file: ['.NeuroStrata', 'plugins', 'antigravity', 'neurostrata.json'],
       key: ['namespace']
+    },
+    cursor: {
+      file: ['.NeuroStrata', 'plugins', 'cursor', 'neurostrata.json'],
+      key: ['namespace']
+    },
+    kiro: {
+      file: ['.NeuroStrata', 'plugins', 'kiro', 'neurostrata.json'],
+      key: ['namespace']
+    },
+    pi: {
+      file: ['.NeuroStrata', 'plugins', 'pi', 'neurostrata.json'],
+      key: ['namespace']
+    },
+    muse: {
+      file: ['.NeuroStrata', 'plugins', 'muse', 'neurostrata.json'],
+      key: ['namespace']
     }
   }
 

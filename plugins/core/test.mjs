@@ -11969,7 +11969,11 @@ describe('installer CLI hook runner contract', () => {
     'github-cli',
     'opencode',
     'openclaw',
-    'antigravity'
+    'antigravity',
+    'cursor',
+    'kiro',
+    'pi',
+    'muse'
   ]
 
   const runnerMatch = readFileSync(

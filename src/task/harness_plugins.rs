@@ -43,6 +43,19 @@ const GITHUB_CLI_PKG_JSON: &str = include_str!("../../plugins/github-cli/package
 const ANTIGRAVITY_INDEX_JS: &str = include_str!("../../plugins/antigravity/dist/index.js");
 const ANTIGRAVITY_PKG_JSON: &str = include_str!("../../plugins/antigravity/package.json");
 
+const CURSOR_INDEX_JS: &str = include_str!("../../plugins/cursor/dist/index.js");
+const CURSOR_PKG_JSON: &str = include_str!("../../plugins/cursor/package.json");
+
+const KIRO_INDEX_JS: &str = include_str!("../../plugins/kiro/dist/index.js");
+const KIRO_PKG_JSON: &str = include_str!("../../plugins/kiro/package.json");
+
+const MUSE_INDEX_JS: &str = include_str!("../../plugins/muse/dist/index.js");
+const MUSE_PKG_JSON: &str = include_str!("../../plugins/muse/package.json");
+
+const PI_INDEX_JS: &str = include_str!("../../plugins/pi/dist/index.js");
+const PI_PKG_JSON: &str = include_str!("../../plugins/pi/package.json");
+const PI_EXTENSION_MJS: &str = include_str!("../../plugins/pi/pi-extension.mjs");
+
 // Native CLI runners stay harness-specific: each one maps only the events its
 // host actually emits. The installer still owns one canonical path per harness.
 const CLAUDE_CLI_HOOK_RUNNER_MJS: &str = include_str!("../../plugins/claude/cli-hook.mjs");
@@ -50,6 +63,9 @@ const CODEX_CLI_HOOK_RUNNER_MJS: &str = include_str!("../../plugins/codex/cli-ho
 const GITHUB_CLI_CLI_HOOK_RUNNER_MJS: &str = include_str!("../../plugins/github-cli/cli-hook.mjs");
 const ANTIGRAVITY_CLI_HOOK_RUNNER_MJS: &str =
     include_str!("../../plugins/antigravity/cli-hook.mjs");
+const CURSOR_CLI_HOOK_RUNNER_MJS: &str = include_str!("../../plugins/cursor/cli-hook.mjs");
+const KIRO_CLI_HOOK_RUNNER_MJS: &str = include_str!("../../plugins/kiro/cli-hook.mjs");
+const MUSE_CLI_HOOK_RUNNER_MJS: &str = include_str!("../../plugins/muse/cli-hook.mjs");
 
 // @neurostrata/plugin-core, bundled once so the harness adapters' relative
 // `../../core/dist/index.js` imports resolve on disk under
@@ -390,6 +406,11 @@ const KNOWN_HARNESSES: &[&str] = &[
     "codex",
     "github-cli",
     "antigravity",
+    "cursor",
+    "kiro",
+    "pi",
+    "muse",
+    "fx",
 ];
 
 fn bundle_for(harness: &str) -> Option<(&'static str, &'static str)> {
@@ -399,9 +420,15 @@ fn bundle_for(harness: &str) -> Option<(&'static str, &'static str)> {
         "claude" => Some((CLAUDE_INDEX_JS, CLAUDE_PKG_JSON)),
         // Hermes uses the real Nous Python plugin installer (not the JS bundle path).
         "hermes" => None,
+        // fx intentionally has no third-party hook runtime; handled via skills + MCP.
+        "fx" => None,
         "codex" => Some((CODEX_INDEX_JS, CODEX_PKG_JSON)),
         "github-cli" => Some((GITHUB_CLI_INDEX_JS, GITHUB_CLI_PKG_JSON)),
         "antigravity" => Some((ANTIGRAVITY_INDEX_JS, ANTIGRAVITY_PKG_JSON)),
+        "cursor" => Some((CURSOR_INDEX_JS, CURSOR_PKG_JSON)),
+        "kiro" => Some((KIRO_INDEX_JS, KIRO_PKG_JSON)),
+        "pi" => Some((PI_INDEX_JS, PI_PKG_JSON)),
+        "muse" => Some((MUSE_INDEX_JS, MUSE_PKG_JSON)),
         _ => None,
     }
 }
@@ -412,6 +439,9 @@ fn cli_hook_runner_for(harness: &str) -> &'static str {
         "codex" => CODEX_CLI_HOOK_RUNNER_MJS,
         "github-cli" => GITHUB_CLI_CLI_HOOK_RUNNER_MJS,
         "antigravity" => ANTIGRAVITY_CLI_HOOK_RUNNER_MJS,
+        "cursor" => CURSOR_CLI_HOOK_RUNNER_MJS,
+        "kiro" => KIRO_CLI_HOOK_RUNNER_MJS,
+        "muse" => MUSE_CLI_HOOK_RUNNER_MJS,
         _ => CLI_HOOK_RUNNER_MJS,
     }
 }
@@ -427,6 +457,11 @@ fn normalize_harness_name(raw: &str) -> Option<&'static str> {
         "antigravity" | "agy" | "antigravity-acp" | "antigravity-cli" | "antigravity-ide" => {
             Some("antigravity")
         }
+        "cursor" | "cursor-cli" | "grok" | "grok-build" => Some("cursor"),
+        "kiro" | "kiro-cli" => Some("kiro"),
+        "pi" | "pi-coding-agent" => Some("pi"),
+        "muse" | "muse-code" => Some("muse"),
+        "fx" | "fx-cli" => Some("fx"),
         _ => None,
     }
 }
@@ -1843,10 +1878,10 @@ const CLAUDE_SETTINGS: &str = ".claude/settings.local.json";
 
 /// Each harness config in the fixed order used when several name different
 /// namespaces: Claude (handled apart, see [`harness_config_namespace`]), then
-/// opencode, codex, hermes, openclaw, github-cli, antigravity. Each entry is
-/// the harness, the config file relative to the project root, and the JSON
-/// pointer of the namespace inside it.
-const PLUGIN_NAMESPACE_CONFIGS: [(&str, &str, &str); 6] = [
+/// opencode, codex, hermes, openclaw, github-cli, antigravity, cursor, kiro,
+/// pi, muse. Each entry is the harness, the config file relative to the
+/// project root, and the JSON pointer of the namespace inside it.
+const PLUGIN_NAMESPACE_CONFIGS: [(&str, &str, &str); 10] = [
     (
         "opencode",
         ".opencode/neurostrata-plugin.json",
@@ -1871,6 +1906,26 @@ const PLUGIN_NAMESPACE_CONFIGS: [(&str, &str, &str); 6] = [
     (
         "antigravity",
         ".NeuroStrata/plugins/antigravity/neurostrata.json",
+        "/namespace",
+    ),
+    (
+        "cursor",
+        ".NeuroStrata/plugins/cursor/neurostrata.json",
+        "/namespace",
+    ),
+    (
+        "kiro",
+        ".NeuroStrata/plugins/kiro/neurostrata.json",
+        "/namespace",
+    ),
+    (
+        "pi",
+        ".NeuroStrata/plugins/pi/neurostrata.json",
+        "/namespace",
+    ),
+    (
+        "muse",
+        ".NeuroStrata/plugins/muse/neurostrata.json",
         "/namespace",
     ),
 ];
@@ -2541,6 +2596,16 @@ pub fn detect_harnesses(
         "AGY_CLI_DISABLE_AUTO_UPDATE",
     ]) {
         Some("antigravity")
+    } else if has_any_env(&["CURSOR_AGENT", "CURSOR_CLI", "GROK_BUILD"]) {
+        Some("cursor")
+    } else if has_any_env(&["KIRO_CLI", "KIRO_AGENT"]) {
+        Some("kiro")
+    } else if has_any_env(&["PI_CODING_AGENT", "PI_SESSION_ID"]) {
+        Some("pi")
+    } else if has_any_env(&["MUSE_CODE", "MUSE_EXPERIMENTAL_PLUGINS"]) {
+        Some("muse")
+    } else if has_any_env(&["FX_CLI", "FX_HOME"]) {
+        Some("fx")
     } else {
         None
     };
@@ -2630,6 +2695,51 @@ pub fn detect_harnesses(
             .unwrap_or(false)
     {
         push_unique("antigravity");
+    }
+    if project_root.join(".cursor").exists()
+        || project_root.join(".grok").exists()
+        || project_root.join(".NeuroStrata/plugins/cursor").exists()
+        || home
+            .as_ref()
+            .map(|h| h.join(".cursor").exists() || h.join(".grok").exists())
+            .unwrap_or(false)
+    {
+        push_unique("cursor");
+    }
+    if project_root.join(".kiro").exists()
+        || project_root.join(".NeuroStrata/plugins/kiro").exists()
+        || home
+            .as_ref()
+            .map(|h| h.join(".kiro").exists())
+            .unwrap_or(false)
+    {
+        push_unique("kiro");
+    }
+    if project_root.join(".pi").exists()
+        || project_root.join(".NeuroStrata/plugins/pi").exists()
+        || home
+            .as_ref()
+            .map(|h| h.join(".pi").exists())
+            .unwrap_or(false)
+    {
+        push_unique("pi");
+    }
+    if project_root.join(".muse").exists()
+        || project_root.join(".NeuroStrata/plugins/muse").exists()
+        || home
+            .as_ref()
+            .map(|h| h.join(".muse").exists())
+            .unwrap_or(false)
+    {
+        push_unique("muse");
+    }
+    if project_root.join(".fx").exists()
+        || home
+            .as_ref()
+            .map(|h| h.join(".fx").exists())
+            .unwrap_or(false)
+    {
+        push_unique("fx");
     }
 
     if detected.is_empty() {
@@ -2826,6 +2936,17 @@ pub fn auto_install_detected_plugins(
             "write harness runner",
             &mut warnings,
         );
+        let extra_ok = if harness == "pi" {
+            let ext_path = plugin_dir.join("pi-extension.mjs");
+            note_write(
+                &ext_path,
+                PI_EXTENSION_MJS,
+                "write pi extension",
+                &mut warnings,
+            )
+        } else {
+            true
+        };
         // A runner written above, or already holding the current content,
         // gets its mode; a refused or failed one is not ours to change.
         #[cfg(unix)]
@@ -2855,7 +2976,7 @@ pub fn auto_install_detected_plugins(
         // A plugin file refused as a symlink is not ours, and one that could
         // not be written may be stale: wiring it into the harness config would
         // run whatever it holds.
-        if !(core_ok && bundle_ok && package_ok && runner_ok) {
+        if !(core_ok && bundle_ok && package_ok && runner_ok && extra_ok) {
             warnings.push(format!(
                 "skip wiring {harness}: a plugin file in the project is a symlink or could not be written"
             ));
@@ -2906,6 +3027,16 @@ pub fn auto_install_detected_plugins(
             "harness": "hermes",
             "bundle_path": hermes_wired,
             "config_wired": wired_config,
+        }));
+    }
+
+    // fx intentionally omits third-party hook scripts; report honest skills + MCP support.
+    if detected.contains(&"fx") {
+        installed.push(json!({
+            "harness": "fx",
+            "mode": "skills-and-mcp",
+            "bundle_path": null,
+            "config_wired": null,
         }));
     }
 
@@ -3001,6 +3132,12 @@ fn sync_skills_and_agent_rules(
             let global_cl_skill = home.join(".claude/skills/neurostrata/SKILL.md");
             if write_file_if_changed(&global_cl_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
                 skills_installed.push(global_cl_skill.to_string_lossy().to_string());
+            }
+        }
+        if detected.contains(&"fx") && home.join(".fx").exists() {
+            let global_fx_skill = home.join(".fx/skills/neurostrata/SKILL.md");
+            if write_file_if_changed(&global_fx_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
+                skills_installed.push(global_fx_skill.to_string_lossy().to_string());
             }
         }
     }
@@ -3655,6 +3792,285 @@ fn wire_antigravity_hooks(
     Some(hooks_path.to_string_lossy().to_string())
 }
 
+const CURSOR_HOOKS_REL: &str = ".cursor/hooks.json";
+const CURSOR_HOOK_EVENTS: [&str; 6] = [
+    "sessionStart",
+    "preToolUse",
+    "postToolUse",
+    "beforeSubmitPrompt",
+    "stop",
+    "sessionEnd",
+];
+
+fn wire_cursor_hooks(
+    project_root: &Path,
+    abs_runner: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let hooks_path = project_root.join(CURSOR_HOOKS_REL);
+    if let Err(e) = refuse_symlink_components(project_root, &hooks_path) {
+        warnings.push(format!(
+            "{} refused: {e}; no Cursor hook was wired",
+            hooks_path.display()
+        ));
+        return None;
+    }
+    let mut doc: Value = match read_config(&hooks_path) {
+        Ok(Some(d)) if d.is_object() => d,
+        Ok(Some(_)) => {
+            warnings.push(format!(
+                "{} is not a JSON object; no Cursor hook was wired",
+                hooks_path.display()
+            ));
+            return None;
+        }
+        Ok(None) => json!({ "version": 1, "hooks": {} }),
+        Err(e) => {
+            warnings.push(format!("{e}; no Cursor hook was wired"));
+            return None;
+        }
+    };
+    let obj = doc.as_object_mut()?;
+    obj.entry("version").or_insert_with(|| json!(1));
+    let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
+    let Some(h_obj) = hooks.as_object_mut() else {
+        warnings.push(format!(
+            "{} has a non-object hooks value; no Cursor hook was wired",
+            hooks_path.display()
+        ));
+        return None;
+    };
+    if let Some(event) = non_array_hook_list(h_obj) {
+        warnings.push(format!(
+            "{} has a non-array {event} hook list; no Cursor hook was wired",
+            hooks_path.display()
+        ));
+        return None;
+    }
+    let cmd = format!("node {}", shell_literal(abs_runner));
+    for event in CURSOR_HOOK_EVENTS {
+        let Some(arr) = h_obj
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+        else {
+            continue;
+        };
+        let mut present = false;
+        for entry in arr.iter_mut() {
+            if let Some(existing) = entry.get("command").and_then(Value::as_str) {
+                if hook_command_runners(existing)
+                    .iter()
+                    .any(|p| is_installer_runner(p, project_root, abs_runner))
+                {
+                    if existing != cmd {
+                        entry["command"] = json!(cmd);
+                    }
+                    present = true;
+                }
+            }
+        }
+        if !present {
+            arr.push(json!({ "command": cmd }));
+        }
+    }
+    let serialized = serde_json::to_string_pretty(&doc).ok()?;
+    let needs_write = std::fs::read_to_string(&hooks_path)
+        .map(|existing| existing != serialized)
+        .unwrap_or(true);
+    if needs_write {
+        if let Some(parent) = hooks_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        write_atomically(&hooks_path, &serialized).ok()?;
+    }
+    exclude_local_file(project_root, CURSOR_HOOKS_REL);
+    Some(hooks_path.to_string_lossy().to_string())
+}
+
+const KIRO_HOOKS_REL: &str = ".kiro/hooks/neurostrata.json";
+
+fn wire_kiro_hooks(
+    project_root: &Path,
+    abs_runner: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let hooks_path = project_root.join(KIRO_HOOKS_REL);
+    if let Err(e) = refuse_symlink_components(project_root, &hooks_path) {
+        warnings.push(format!(
+            "{} refused: {e}; no Kiro hook was wired",
+            hooks_path.display()
+        ));
+        return None;
+    }
+    let cmd = format!("node {}", shell_literal(abs_runner));
+    let doc = json!({
+        "version": "v1",
+        "hooks": [
+            {
+                "name": "neurostrata-session-start",
+                "trigger": "agentSpawn",
+                "action": {
+                    "type": "command",
+                    "command": format!("NEUROSTRATA_HOOK_EVENT=agentSpawn {cmd}")
+                },
+                "timeout": 10,
+                "enabled": true
+            },
+            {
+                "name": "neurostrata-pre-tool",
+                "trigger": "preToolUse",
+                "matcher": "*",
+                "action": {
+                    "type": "command",
+                    "command": format!("NEUROSTRATA_HOOK_EVENT=preToolUse {cmd}")
+                },
+                "timeout": 10,
+                "enabled": true
+            },
+            {
+                "name": "neurostrata-post-tool",
+                "trigger": "postToolUse",
+                "matcher": "*",
+                "action": {
+                    "type": "command",
+                    "command": format!("NEUROSTRATA_HOOK_EVENT=postToolUse {cmd}")
+                },
+                "timeout": 10,
+                "enabled": true
+            },
+            {
+                "name": "neurostrata-stop",
+                "trigger": "stop",
+                "action": {
+                    "type": "command",
+                    "command": format!("NEUROSTRATA_HOOK_EVENT=stop {cmd}")
+                },
+                "timeout": 10,
+                "enabled": true
+            }
+        ]
+    });
+    let serialized = serde_json::to_string_pretty(&doc).ok()?;
+    let needs_write = std::fs::read_to_string(&hooks_path)
+        .map(|existing| existing != serialized)
+        .unwrap_or(true);
+    if needs_write {
+        if let Some(parent) = hooks_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        write_atomically(&hooks_path, &serialized).ok()?;
+    }
+    exclude_local_file(project_root, KIRO_HOOKS_REL);
+    Some(hooks_path.to_string_lossy().to_string())
+}
+
+const MUSE_HOOKS_REL: &str = ".muse/hooks.json";
+const MUSE_HOOK_EVENTS: [(&str, Option<&str>); 6] = [
+    ("SessionStart", None),
+    ("PreToolUse", Some("*")),
+    ("PostToolUse", Some("*")),
+    ("Stop", None),
+    ("PreCompact", None),
+    ("SubagentStart", None),
+];
+
+fn wire_muse_hooks(
+    project_root: &Path,
+    abs_runner: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let hooks_path = project_root.join(MUSE_HOOKS_REL);
+    if let Err(e) = refuse_symlink_components(project_root, &hooks_path) {
+        warnings.push(format!(
+            "{} refused: {e}; no Muse Code hook was wired",
+            hooks_path.display()
+        ));
+        return None;
+    }
+    let mut doc: Value = match read_config(&hooks_path) {
+        Ok(Some(d)) if d.is_object() => d,
+        Ok(Some(_)) => {
+            warnings.push(format!(
+                "{} is not a JSON object; no Muse Code hook was wired",
+                hooks_path.display()
+            ));
+            return None;
+        }
+        Ok(None) => json!({ "hooks": {} }),
+        Err(e) => {
+            warnings.push(format!("{e}; no Muse Code hook was wired"));
+            return None;
+        }
+    };
+    let obj = doc.as_object_mut()?;
+    let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
+    let Some(h_obj) = hooks.as_object_mut() else {
+        warnings.push(format!(
+            "{} has a non-object hooks value; no Muse Code hook was wired",
+            hooks_path.display()
+        ));
+        return None;
+    };
+    if let Some(event) = non_array_hook_list(h_obj) {
+        warnings.push(format!(
+            "{} has a non-array {event} hook list; no Muse Code hook was wired",
+            hooks_path.display()
+        ));
+        return None;
+    }
+    let cmd = format!("node {}", shell_literal(abs_runner));
+    for (event, matcher) in MUSE_HOOK_EVENTS {
+        let Some(arr) = h_obj
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+        else {
+            continue;
+        };
+        let mut present = false;
+        for entry in arr.iter_mut() {
+            let Some(list) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for hook in list {
+                if let Some(existing) = hook.get("command").and_then(Value::as_str) {
+                    if hook_command_runners(existing)
+                        .iter()
+                        .any(|p| is_installer_runner(p, project_root, abs_runner))
+                    {
+                        if existing != cmd {
+                            hook["command"] = json!(cmd);
+                        }
+                        present = true;
+                    }
+                }
+            }
+        }
+        if !present {
+            let mut entry = json!({
+                "hooks": [{ "type": "command", "command": cmd, "timeout": 10 }]
+            });
+            if let Some(m) = matcher {
+                entry["matcher"] = json!(m);
+            }
+            arr.push(entry);
+        }
+    }
+    let serialized = serde_json::to_string_pretty(&doc).ok()?;
+    let needs_write = std::fs::read_to_string(&hooks_path)
+        .map(|existing| existing != serialized)
+        .unwrap_or(true);
+    if needs_write {
+        if let Some(parent) = hooks_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        write_atomically(&hooks_path, &serialized).ok()?;
+    }
+    exclude_local_file(project_root, MUSE_HOOKS_REL);
+    Some(hooks_path.to_string_lossy().to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wire_harness_config(
     project_root: &Path,
@@ -4123,6 +4539,127 @@ fn wire_harness_config(
                     warnings.push(format!(
                         "no Antigravity hook was wired; check {}",
                         project_root.join(ANTIGRAVITY_HOOKS_REL).display()
+                    ));
+                }
+                return hooks_wired;
+            }
+            None
+        }
+        "cursor" => {
+            let cfg_path = project_root.join(".NeuroStrata/plugins/cursor/neurostrata.json");
+            if is_active
+                || project_root.join(".cursor").exists()
+                || project_root.join(".grok").exists()
+                || cfg_path.exists()
+            {
+                if namespace.is_none() && !wire_without_namespace {
+                    return None;
+                }
+                let doc = with_namespace(
+                    json!({
+                        "id": "neurostrata-cursor",
+                        "entry": abs_dist,
+                        "cliHookRunner": abs_runner
+                    }),
+                    namespace.as_deref(),
+                );
+                warn_unwritten_config(write_json_if_changed(&cfg_path, &doc), &cfg_path, warnings);
+                let hooks_wired = wire_cursor_hooks(project_root, abs_runner, warnings);
+                if hooks_wired.is_none() {
+                    warnings.push(format!(
+                        "no Cursor hook was wired; check {}",
+                        project_root.join(CURSOR_HOOKS_REL).display()
+                    ));
+                }
+                return hooks_wired;
+            }
+            None
+        }
+        "kiro" => {
+            let cfg_path = project_root.join(".NeuroStrata/plugins/kiro/neurostrata.json");
+            if is_active || project_root.join(".kiro").exists() || cfg_path.exists() {
+                if namespace.is_none() && !wire_without_namespace {
+                    return None;
+                }
+                let doc = with_namespace(
+                    json!({
+                        "id": "neurostrata-kiro",
+                        "entry": abs_dist,
+                        "cliHookRunner": abs_runner
+                    }),
+                    namespace.as_deref(),
+                );
+                warn_unwritten_config(write_json_if_changed(&cfg_path, &doc), &cfg_path, warnings);
+                let hooks_wired = wire_kiro_hooks(project_root, abs_runner, warnings);
+                if hooks_wired.is_none() {
+                    warnings.push(format!(
+                        "no Kiro hook was wired; check {}",
+                        project_root.join(KIRO_HOOKS_REL).display()
+                    ));
+                }
+                return hooks_wired;
+            }
+            None
+        }
+        "pi" => {
+            let cfg_path = project_root.join(".NeuroStrata/plugins/pi/neurostrata.json");
+            if is_active || project_root.join(".pi").exists() || cfg_path.exists() {
+                if namespace.is_none() && !wire_without_namespace {
+                    return None;
+                }
+                let doc = with_namespace(
+                    json!({
+                        "id": "neurostrata-pi",
+                        "entry": abs_dist
+                    }),
+                    namespace.as_deref(),
+                );
+                warn_unwritten_config(write_json_if_changed(&cfg_path, &doc), &cfg_path, warnings);
+                let ext_dir = project_root.join(".pi/extensions");
+                let loader_path = ext_dir.join("neurostrata.js");
+                let loader =
+                    "export { default } from \"../../.NeuroStrata/plugins/pi/pi-extension.mjs\";\n";
+                if let Err(e) = refuse_symlink_components(project_root, &loader_path) {
+                    warnings.push(format!(
+                        "skip symlinked Pi extension loader {}: {e}",
+                        loader_path.display()
+                    ));
+                    return None;
+                }
+                if let Err(e) = std::fs::create_dir_all(&ext_dir)
+                    .and_then(|()| write_plugin_code(&loader_path, loader))
+                {
+                    warnings.push(format!(
+                        "write Pi extension loader {}: {e}",
+                        loader_path.display()
+                    ));
+                    return None;
+                }
+                exclude_local_file(project_root, ".pi/extensions/neurostrata.js");
+                return Some(loader_path.to_string_lossy().to_string());
+            }
+            None
+        }
+        "muse" => {
+            let cfg_path = project_root.join(".NeuroStrata/plugins/muse/neurostrata.json");
+            if is_active || project_root.join(".muse").exists() || cfg_path.exists() {
+                if namespace.is_none() && !wire_without_namespace {
+                    return None;
+                }
+                let doc = with_namespace(
+                    json!({
+                        "id": "neurostrata-muse",
+                        "entry": abs_dist,
+                        "cliHookRunner": abs_runner
+                    }),
+                    namespace.as_deref(),
+                );
+                warn_unwritten_config(write_json_if_changed(&cfg_path, &doc), &cfg_path, warnings);
+                let hooks_wired = wire_muse_hooks(project_root, abs_runner, warnings);
+                if hooks_wired.is_none() {
+                    warnings.push(format!(
+                        "no Muse Code hook was wired; check {}",
+                        project_root.join(MUSE_HOOKS_REL).display()
                     ));
                 }
                 return hooks_wired;
@@ -5462,6 +5999,10 @@ mod tests {
                 "antigravity",
                 ".NeuroStrata/plugins/antigravity/neurostrata.json",
             ),
+            ("cursor", ".NeuroStrata/plugins/cursor/neurostrata.json"),
+            ("kiro", ".NeuroStrata/plugins/kiro/neurostrata.json"),
+            ("pi", ".NeuroStrata/plugins/pi/neurostrata.json"),
+            ("muse", ".NeuroStrata/plugins/muse/neurostrata.json"),
         ];
         for (harness, cfg_rel) in cases {
             let tmp = tempfile::tempdir().expect("tempdir");
@@ -6652,6 +7193,10 @@ mod tests {
             ("codex", CODEX_INDEX_JS),
             ("github-cli", GITHUB_CLI_INDEX_JS),
             ("antigravity", ANTIGRAVITY_INDEX_JS),
+            ("cursor", CURSOR_INDEX_JS),
+            ("kiro", KIRO_INDEX_JS),
+            ("pi", PI_INDEX_JS),
+            ("muse", MUSE_INDEX_JS),
             ("nous-hermes", NOUS_HERMES_BRIDGE_MJS),
         ] {
             assert!(
@@ -6669,6 +7214,10 @@ mod tests {
             ("codex", CODEX_CLI_HOOK_RUNNER_MJS),
             ("github-cli", GITHUB_CLI_CLI_HOOK_RUNNER_MJS),
             ("antigravity", ANTIGRAVITY_CLI_HOOK_RUNNER_MJS),
+            ("cursor", CURSOR_CLI_HOOK_RUNNER_MJS),
+            ("kiro", KIRO_CLI_HOOK_RUNNER_MJS),
+            ("muse", MUSE_CLI_HOOK_RUNNER_MJS),
+            ("pi-extension", PI_EXTENSION_MJS),
         ] {
             assert!(
                 !runner.contains("/session/event"),
@@ -9584,6 +10133,125 @@ export default {};
             assert!(wire_antigravity_hooks(&linked, "/runner.mjs", &mut sym_warnings).is_none());
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
             assert!(sym_warnings.iter().any(|w| w.contains("symlink")));
+        }
+    }
+
+    #[test]
+    fn t3_parity_harnesses_cursor_kiro_pi_muse_and_fx_auto_install_cleanly() {
+        let _env = no_namespace_env();
+        assert_eq!(normalize_harness_name("cursor"), Some("cursor"));
+        assert_eq!(normalize_harness_name("grok-build"), Some("cursor"));
+        assert_eq!(normalize_harness_name("kiro"), Some("kiro"));
+        assert_eq!(normalize_harness_name("pi-coding-agent"), Some("pi"));
+        assert_eq!(normalize_harness_name("muse-code"), Some("muse"));
+        assert_eq!(normalize_harness_name("fx"), Some("fx"));
+
+        // Cursor / Grok Build: preserves existing user hooks in .cursor/hooks.json.
+        {
+            let (_tmp, root) = git_project();
+            let hooks_path = root.join(".cursor/hooks.json");
+            write_file(
+                &hooks_path,
+                r#"{"version":1,"hooks":{"preToolUse":[{"command":"./my-guard.sh"}]}}"#,
+            );
+            let report = auto_install_detected_plugins(
+                &root,
+                ConfigNamespace::Set("TestProj"),
+                Some("cursor"),
+            );
+            assert!(report["installed_plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["harness"] == "cursor" && p["config_wired"].is_string()));
+            let doc: Value =
+                serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+            assert_eq!(doc["hooks"]["preToolUse"][0]["command"], "./my-guard.sh");
+            assert_eq!(doc["hooks"]["preToolUse"].as_array().unwrap().len(), 2);
+            assert_eq!(doc["hooks"]["sessionStart"].as_array().unwrap().len(), 1);
+            let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+            assert_eq!(exclude.matches("/.cursor/hooks.json").count(), 1);
+        }
+
+        // Kiro CLI: writes standalone .kiro/hooks/neurostrata.json V3 format.
+        {
+            let (_tmp, root) = git_project();
+            let report = auto_install_detected_plugins(
+                &root,
+                ConfigNamespace::Set("TestProj"),
+                Some("kiro"),
+            );
+            assert!(report["installed_plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["harness"] == "kiro" && p["config_wired"].is_string()));
+            let hooks_path = root.join(".kiro/hooks/neurostrata.json");
+            let doc: Value =
+                serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+            assert_eq!(doc["version"], "v1");
+            assert_eq!(doc["hooks"].as_array().unwrap().len(), 4);
+            let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+            assert_eq!(exclude.matches("/.kiro/hooks/neurostrata.json").count(), 1);
+        }
+
+        // Pi coding agent: writes .NeuroStrata/plugins/pi/pi-extension.mjs + .pi/extensions/neurostrata.js.
+        {
+            let (_tmp, root) = git_project();
+            let report =
+                auto_install_detected_plugins(&root, ConfigNamespace::Set("TestProj"), Some("pi"));
+            assert!(report["installed_plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["harness"] == "pi" && p["config_wired"].is_string()));
+            assert!(root
+                .join(".NeuroStrata/plugins/pi/pi-extension.mjs")
+                .exists());
+            let loader =
+                std::fs::read_to_string(root.join(".pi/extensions/neurostrata.js")).unwrap();
+            assert!(loader.contains("../../.NeuroStrata/plugins/pi/pi-extension.mjs"));
+            let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+            assert_eq!(exclude.matches("/.pi/extensions/neurostrata.js").count(), 1);
+        }
+
+        // Muse Code: writes .muse/hooks.json preserving foreign hooks.
+        {
+            let (_tmp, root) = git_project();
+            let hooks_path = root.join(".muse/hooks.json");
+            write_file(
+                &hooks_path,
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"./done.sh"}]}]}}"#,
+            );
+            let report = auto_install_detected_plugins(
+                &root,
+                ConfigNamespace::Set("TestProj"),
+                Some("muse"),
+            );
+            assert!(report["installed_plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["harness"] == "muse" && p["config_wired"].is_string()));
+            let doc: Value =
+                serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+            assert_eq!(doc["hooks"]["Stop"].as_array().unwrap().len(), 2);
+            assert_eq!(doc["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+            let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+            assert_eq!(exclude.matches("/.muse/hooks.json").count(), 1);
+        }
+
+        // fx: honest skills-and-mcp mode (no fake hook file created).
+        {
+            let (_tmp, root) = git_project();
+            let report =
+                auto_install_detected_plugins(&root, ConfigNamespace::Set("TestProj"), Some("fx"));
+            assert!(report["installed_plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["harness"] == "fx" && p["mode"] == "skills-and-mcp"));
+            assert!(root.join(".agents/skills/neurostrata/SKILL.md").exists());
         }
     }
 }

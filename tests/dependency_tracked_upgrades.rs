@@ -10,7 +10,7 @@ const OXIRI_VERSION: &str = "0.2.11";
 const BASE_IMAGE: &str = "ubuntu:24.04";
 const ICU_PACKAGE: &str = "libicu74";
 const TYPESCRIPT_PIN: &str = "~6.0.3";
-const KNOWN_MANIFESTS: [&str; 8] = [
+const KNOWN_MANIFESTS: [&str; 12] = [
     "plugins/core/package.json",
     "plugins/claude/package.json",
     "plugins/codex/package.json",
@@ -19,6 +19,10 @@ const KNOWN_MANIFESTS: [&str; 8] = [
     "plugins/github-cli/package.json",
     "plugins/openclaw/package.json",
     "plugins/antigravity/package.json",
+    "plugins/cursor/package.json",
+    "plugins/kiro/package.json",
+    "plugins/pi/package.json",
+    "plugins/muse/package.json",
 ];
 
 struct TrackedAction {
@@ -1605,15 +1609,19 @@ fn extra_manifest_breaks_the_recorded_count() {
         "github-cli",
         "openclaw",
         "antigravity",
-        "ninth",
+        "cursor",
+        "kiro",
+        "pi",
+        "muse",
+        "thirteenth",
     ] {
         committed.push(format!("plugins/{name}/package.json"));
     }
     let manifests = discover_manifests(&committed);
-    assert_eq!(manifests.len(), 9);
+    assert_eq!(manifests.len(), 13);
     assert!(
         !manifest_count_matches_record(&manifests),
-        "an extra plugin manifest must fail the 'all 8 manifests' claim in the decision record"
+        "an extra plugin manifest must fail the 'all 12 manifests' claim in the decision record"
     );
 }
 

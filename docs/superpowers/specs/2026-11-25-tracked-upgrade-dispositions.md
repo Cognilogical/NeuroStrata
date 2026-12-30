@@ -18,7 +18,7 @@ decision and a check that fails when the surrounding state moves:
 | ----------------- | --------------------------------------------------------------------- | -------------------------------- | -------------------------- |
 | `oxiri`           | root pin `0.2`, `spareval 0.2.10` edge `0.2.11`                       | **Blocked** by `spareval 0.2.10` | `Cargo.toml`, `Cargo.lock` |
 | `Dockerfile.base` | `ubuntu:24.04` + `libicu74`                                           | **Deferred** to Ubuntu 26.04 LTS | `Dockerfile.base`          |
-| `TypeScript`      | `~6.0.3` in all 8 manifests                                           | **Deferred** to TypeScript 7.1   | `plugins/*/package.json`   |
+| `TypeScript`      | `~6.0.3` in all 12 manifests                                          | **Deferred** to TypeScript 7.1   | `plugins/*/package.json`   |
 | artifact actions  | upload `v7.0.2`, download `v8.0.2`, checkout `v7.0.1`, all SHA-pinned | **Landed** in #340               | `.github/workflows/*.yml`  |
 
 The gate is intentionally offline: it reads committed files only, performs no
@@ -97,7 +97,7 @@ grep -n 'Dockerfile' scripts/build.sh
 
 ## 4. `TypeScript ~6.0.3` — deferred to 7.1
 
-All eight TypeScript manifests pin `~6.0.3`:
+All twelve TypeScript manifests pin `~6.0.3`:
 
 - `plugins/core/package.json`
 - `plugins/claude/package.json`
@@ -107,6 +107,10 @@ All eight TypeScript manifests pin `~6.0.3`:
 - `plugins/github-cli/package.json`
 - `plugins/openclaw/package.json`
 - `plugins/antigravity/package.json`
+- `plugins/cursor/package.json`
+- `plugins/kiro/package.json`
+- `plugins/pi/package.json`
+- `plugins/muse/package.json`
 
 A partial bump is the failure mode this gate prevents: one manifest on
 TypeScript 7 while the others stay on 6 produces inconsistent plugin builds and
