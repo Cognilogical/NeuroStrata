@@ -1253,9 +1253,9 @@ impl LadybugStore {
     /// off the broken list and names no row, and a write makes no edge for it.
     ///
     /// Quarantine rows are never found. Nothing to read takes no turn, so
-    /// when no row of the list links outside quarantine, a busy store cannot
-    /// hold up the warnings. One row that does link makes the read wait for
-    /// the turn. Resolution and the type read share that one turn.
+    /// when no row of the list declares a link, a busy store cannot hold up
+    /// the warnings. One row that does link makes the read wait for the turn.
+    /// Resolution and the type read share that one turn.
     pub(super) async fn link_target_types(
         &self,
         namespace: &str,
@@ -1265,19 +1265,9 @@ impl LadybugStore {
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(HashMap::new());
         }
-        // A list that links only into quarantine takes no turn: such a target
-        // finds nothing, since the keyed lookup skips quarantine rows. The
-        // one row this shortcut misjudges is a legacy row with no namespace
-        // whose id carries the quarantine prefix; once a turn is taken,
-        // these targets resolve like any other, as `dangling_edges` does.
-        let quarantined = format!(
-            "{QUARANTINE_NAMESPACE}{}",
-            crate::parser::ingest::NAMESPACE_SEPARATOR
-        );
-        if targets
-            .iter()
-            .all(|target| target.starts_with(&quarantined))
-        {
+        // Nothing to read takes no turn. Every target, however it is
+        // spelled, resolves as in `dangling_edges`.
+        if targets.is_empty() {
             return Ok(HashMap::new());
         }
         let namespace = namespace.to_string();
@@ -1304,22 +1294,41 @@ impl LadybugStore {
 }
 
 /// The namespace's latest active generation, for the link checks. A store
-/// with no `IngestGeneration` table has published no generation, so it reads
-/// as 0, as on a store that has the table but no row; any other failure is
-/// returned.
+/// with no `IngestGeneration` table, or a namespace with no row in it, has
+/// published no generation, so it reads as 0. A stored pointer that is NULL,
+/// negative or unreadable is corruption and fails, so the targets that need
+/// the generation fail too; any other read failure is returned as well.
 pub(super) fn link_check_generation(
     conn: &Connection,
     namespace: &str,
 ) -> std::result::Result<u64, String> {
-    match active_generations_checked(conn, namespace) {
-        Ok(gens) => Ok(gens.into_iter().max().unwrap_or(0)),
+    // No `active_generation > 0` filter: it would hide a corrupt pointer and
+    // read it as "no generation", as `active_generation_snapshot_of` notes.
+    let query = format!(
+        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' RETURN g.active_generation",
+        escape_ladybug_string(namespace)
+    );
+    let rows = match conn.query(&query) {
+        Ok(rows) => rows,
         // The catalog says whether the table is there, in the same turn; a
         // failed probe keeps the read's own error.
-        Err(error) => match table_exists_checked(conn, "IngestGeneration") {
-            Ok(false) => Ok(0),
-            _ => Err(error.to_string()),
-        },
+        Err(error) => {
+            return match table_exists_checked(conn, "IngestGeneration") {
+                Ok(false) => Ok(0),
+                _ => Err(error.to_string()),
+            }
+        }
+    };
+    let mut latest = 0u64;
+    for row in rows {
+        let row = row.row_result().map_err(|e| e.to_string())?;
+        let generation = snapshot_generation_of(&row[0], namespace).map_err(|e| e.to_string())?;
+        let generation = u64::try_from(generation).map_err(|_| {
+            format!("negative active_generation in namespace '{namespace}': {generation}")
+        })?;
+        latest = latest.max(generation);
     }
+    Ok(latest)
 }
 
 /// The memory type of each target that `resolutions` resolves, keyed by the

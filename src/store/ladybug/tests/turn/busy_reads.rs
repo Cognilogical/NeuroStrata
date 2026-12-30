@@ -131,8 +131,8 @@ async fn shape_warnings_skip_targets_the_broken_link_check_drops() {
     );
 }
 
-/// A list whose rows declare no links, or link only into quarantine, needs no
-/// store turn: its warnings come back while another caller holds it.
+/// A list whose rows declare no links needs no store turn: its warnings come
+/// back while another caller holds it.
 #[tokio::test]
 async fn shape_warnings_without_links_need_no_turn() {
     let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
@@ -147,27 +147,15 @@ async fn shape_warnings_without_links_need_no_turn() {
         payload: serde_json::from_value(row).unwrap(),
         evidence: None,
     };
-    // A link into quarantine resolves to nothing, as in the broken-link
-    // check, so it needs no turn either.
-    let mut linked = row.clone();
-    linked.id = "b".to_string();
-    linked.payload.metadata = serde_json::json!({
-        "related_to": [format!("{QUARANTINE_NAMESPACE}::x")],
-    });
     let held = Arc::clone(&store.write_lock).lock_owned().await;
-    let warnings = store
-        .shape_warnings_for("probe", &[row, linked])
-        .await
-        .unwrap();
+    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
     drop(held);
-    for id in ["a", "b"] {
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w["id"] == id && w["field"] == "content"),
-            "{warnings:?}"
-        );
-    }
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["id"] == "a" && w["field"] == "content"),
+        "{warnings:?}"
+    );
 }
 
 /// The shape check yields to other tasks during a long list, even when no row

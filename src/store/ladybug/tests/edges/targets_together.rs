@@ -815,9 +815,8 @@ async fn a_target_with_a_null_type_fails_the_type_read() {
 }
 
 /// A legacy row with no namespace whose id carries the quarantine prefix is
-/// found by the broken-link check. Once the shape check takes a turn, it
-/// finds that row too; only a list that links into quarantine alone takes
-/// the no-turn shortcut and finds nothing.
+/// found by the broken-link check, and the shape check finds it too, alone
+/// or alongside other targets.
 #[tokio::test]
 async fn a_quarantine_spelled_legacy_row_resolves_as_the_link_check_finds_it() {
     let store = retired_test_store().await;
@@ -853,7 +852,44 @@ async fn a_quarantine_spelled_legacy_row_resolves_as_the_link_check_finds_it() {
         .link_target_types("probe", [legacy.clone()].into())
         .await
         .unwrap();
-    assert!(alone.is_empty(), "{alone:?}");
+    assert_eq!(alone.get(&legacy).map(String::as_str), Some("legacy"));
+}
+
+/// A stored generation pointer that is NULL or negative is corruption, not
+/// "no generation": both checks fail the target that needs it.
+#[tokio::test]
+async fn a_corrupt_generation_pointer_fails_the_targets_that_need_it() {
+    for pointer in ["", ", active_generation: -1"] {
+        let store = retired_test_store().await;
+        store
+            .with_conn(move |conn| {
+                for (id, metadata) in [("x", "{}"), ("source", r#"{"related_to": ["x"]}"#)] {
+                    conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: 'fact', metadata: '{metadata}'}})"))?;
+                }
+                conn.query(&format!("CREATE (:IngestGeneration {{id: 'probe:src', namespace: 'probe', source_key: 'src'{pointer}}})"))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let reply = store.dangling_edges("probe").await.unwrap();
+        let broken: Vec<(&str, &str)> = reply
+            .iter()
+            .map(|e| {
+                (
+                    e["declared_target"].as_str().unwrap(),
+                    e["reason"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(broken, [("x", "unresolvable")], "{pointer:?}: {reply:?}");
+        assert!(
+            store
+                .link_target_types("probe", ["x".to_string()].into())
+                .await
+                .is_err(),
+            "{pointer:?}"
+        );
+    }
 }
 
 /// A generation-scoped row outranks the row stored under the path as
