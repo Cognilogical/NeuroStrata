@@ -53,6 +53,7 @@ plugins/core/node_modules/
 plugins/opencode/node_modules/
 plugins/claude/node_modules/
 plugins/hermes/node_modules/
+plugins/nous-hermes/node_modules/
 plugins/codex/node_modules/
 plugins/github-cli/node_modules/
 plugins/openclaw/node_modules/
