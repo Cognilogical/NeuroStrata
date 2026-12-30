@@ -1396,6 +1396,77 @@ async fn an_admin_repeat_claim_signs_the_worktree_it_names() {
     assert!(evidenced(&other, "ses-a"), "{}", session_file(&other));
 }
 
+/// B's session file after mallory repeats alice's claim of `ses-a` naming
+/// worktree B, on a store whose `global` listing (the Golden Rules read)
+/// fails or not. Returns the file's task fields with the task id masked, and
+/// whether B proves `ses-a`.
+async fn mallory_repeat_into_other_worktree(fail_rules: bool) -> (Value, bool) {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let other = other_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    let flaky: Arc<dyn VectorStore> = Arc::new(FlakyStore {
+        inner: f.store.clone(),
+        fail_writes: AtomicBool::new(false),
+        fail_list: AtomicBool::new(false),
+        fail_write_id: std::sync::Mutex::new(None),
+        fail_list_global: AtomicBool::new(fail_rules),
+    });
+    let folder = other.to_string_lossy().into_owned();
+    let reply = crate::server::with_authenticated_principal(
+        "mallory",
+        super::super::super::handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "session_id": "ses-a",
+                "worktree": folder, "cwd": folder,
+            }),
+            flaky,
+        ),
+    )
+    .await;
+    assert!(!reply.starts_with("ERROR"), "{reply}");
+    let file = std::fs::read_to_string(active_session_path(&other))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or(Value::Null);
+    let mask = |v: &Value| {
+        if v.as_str() == Some(id.as_str()) {
+            json!("<task>")
+        } else {
+            v.clone()
+        }
+    };
+    let fields = json!({
+        "task_id": mask(&file["task_id"]),
+        "session_id": file["session_id"],
+        "session_attestation": file["session_attestation"].is_string(),
+        "ses_a_entry": mask(&file["sessions"]["ses-a"]["task_id"]),
+    });
+    let proved = evidenced(&other, "ses-a");
+    if fail_rules {
+        assert_anonymous_end_refused(&f, "ses-a", &other).await;
+    }
+    (fields, proved)
+}
+
+/// neurostrata-ehnw: a failed Golden Rules read does not let another
+/// principal's repeat claim sign the folder it names. The task fields match
+/// the healthy-store outcome and an anonymous End from there is refused.
+#[tokio::test]
+async fn a_repeat_claim_by_another_principal_signs_nothing_when_the_rules_read_fails() {
+    let (healthy, healthy_proved) = mallory_repeat_into_other_worktree(false).await;
+    let (failed, failed_proved) = mallory_repeat_into_other_worktree(true).await;
+    assert!(!healthy_proved, "healthy store: {healthy}");
+    assert!(
+        !failed_proved,
+        "a failed rules read signed ses-a into the folder mallory named: {failed}"
+    );
+    assert_eq!(
+        failed, healthy,
+        "task fields match the healthy-store outcome"
+    );
+}
+
 /// Plants an unsigned entry naming `task` for `session` in `folder`'s file,
 /// stamped long ago.
 fn plant_unsigned_entry(folder: &Path, session: &str, task: &str) {
@@ -1594,6 +1665,55 @@ async fn a_refresh_never_signs_a_planted_top_level_task() {
     assert_anonymous_end_refused(&f, "ses-a", f.repo.path()).await;
 }
 
+/// Plants an unsigned top level in `folder` naming alice's held `task` under
+/// `ses-a`, stamped far ahead of any real claim.
+fn plant_stamped_top_level(folder: &Path, task: &str) {
+    edit_session_file(folder, |file| {
+        let top = file.as_object_mut().unwrap();
+        top.remove("session_attestation");
+        top.insert("task_id".into(), json!(task));
+        top.insert("session_id".into(), json!("ses-a"));
+        top.insert("task_updated_at".into(), json!(9_000_000_000_000_000_i64));
+    });
+}
+
+/// A planted top level the refresh rejects carries no rank: the folder's
+/// own claim, older than the planted stamp, takes the top level.
+#[tokio::test]
+async fn a_rejected_top_level_stamp_does_not_keep_an_older_claim_off_the_top_level() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let held = alice_claims_in(&f, "ses-a", &wt).await;
+    let own = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
+    plant_stamped_top_level(f.repo.path(), &held);
+    snapshot_in(&f, f.repo.path()).await;
+    let file = session_file(f.repo.path());
+    assert!(
+        file["task_id"] == json!(own) && file["session_id"] == json!("ses-b"),
+        "the folder's own claim takes the top level: {file}"
+    );
+    assert_ne!(file["task_updated_at"], json!(9_000_000_000_000_000_i64));
+}
+
+/// Clearing a rejected top level drops its stamp with its task fields, so a
+/// later claim with an older stamp still takes the top level.
+#[tokio::test]
+async fn clearing_a_rejected_top_level_drops_its_stamp() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let held = alice_claims_in(&f, "ses-a", &wt).await;
+    plant_stamped_top_level(f.repo.path(), &held);
+    memory_write_in(&f, f.repo.path()).await;
+    let file = session_file(f.repo.path());
+    assert!(
+        file.get("task_id").is_none() && file.get("task_updated_at").is_none(),
+        "the cleared top level keeps no stamp: {file}"
+    );
+    let own = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
+    let file = session_file(f.repo.path());
+    assert_eq!(file["task_id"], json!(own), "{file}");
+}
+
 /// Entries the daemon wrote before attestations existed, for claims
 /// recorded in this folder, are signed again by a refresh there: the top
 /// level's and another session's in the map.
@@ -1742,4 +1862,77 @@ async fn an_uncheckable_top_level_is_kept_while_the_rest_of_the_file_is_refreshe
         "ses-b is renewed: {file}"
     );
     assert_dropped(f.repo.path(), "ses-z");
+}
+
+/// Seeds `count` global Golden Rules of about 400 bytes each.
+async fn seed_golden_rules(f: &Fixture, count: usize) {
+    for i in 0..count {
+        let content = format!("RULE: rule {i} {}", "r".repeat(400));
+        let vector = StubEmbedder.embed(&content).await.unwrap();
+        f.store
+            .upsert(
+                "global",
+                &format!("golden-{i}"),
+                vector,
+                MemoryPayload {
+                    content,
+                    user_id: "tester".into(),
+                    memory_type: "rule".into(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// A kept top level's handoff note is charged as written: a note that fits
+/// leaves the rules only the room it leaves, so the sections stay within the
+/// shared budget; a note that alone fills it stays byte for byte and leaves
+/// no whole rule.
+#[cfg(test)]
+#[tokio::test]
+async fn a_kept_handoff_note_is_charged_as_written_when_rules_are_packed() {
+    let max = super::super::super::SESSION_START_SECTION_MAX_BYTES;
+    for len in [3_000usize, 20_000] {
+        let f = fixture().await;
+        seed_golden_rules(&f, 8).await;
+        let wt = side_worktree(&f);
+        let held = alice_claims_in(&f, "ses-a", &wt).await;
+        let here = super::super::super::session_attestation_canonical_root(f.repo.path());
+        let now = chrono::Utc::now().timestamp();
+        let ahead =
+            super::super::super::session_attestation_at(NS, "ses-a", &here, now + 600).unwrap();
+        let handoff = format!("first line\n{}", "x".repeat(len));
+        edit_session_file(f.repo.path(), |file| {
+            file["task_id"] = json!(held);
+            file["session_id"] = json!("ses-a");
+            file["session_attestation"] = json!(ahead);
+            file["handoff_note"] = json!(handoff);
+        });
+        memory_write_in(&f, f.repo.path()).await;
+        let file = session_file(f.repo.path());
+        assert_eq!(file["handoff_note"], json!(handoff), "{len}: byte for byte");
+        let lines: Vec<&str> = file["golden_rules"]
+            .as_array()
+            .expect("golden_rules")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let whole = lines.iter().filter(|l| l.starts_with("[rule]")).count();
+        let rules_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+        if handoff.len() < max {
+            assert!(whole > 0, "{len}: some rules fit: {file}");
+            assert!(
+                handoff.len() + 1 + rules_bytes <= max,
+                "{len}: sections exceed the budget: {} bytes",
+                handoff.len() + 1 + rules_bytes
+            );
+        } else {
+            assert_eq!(whole, 0, "{len}: no whole rule fits: {file}");
+        }
+    }
 }

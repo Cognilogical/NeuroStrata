@@ -944,13 +944,19 @@ pub fn session_start_sections(
         .filter(|note| !note.is_empty());
     let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
     let budget = SESSION_START_SECTION_MAX_BYTES.saturating_sub(used);
+    (handoff, session_start_rules_within(golden_rules, budget))
+}
+
+/// The `golden_rules` section of [`session_start_sections`] packed into
+/// `budget` bytes: the room a handoff note leaves.
+fn session_start_rules_within(golden_rules: &[SearchResult], budget: usize) -> Vec<String> {
     let render =
         |r: &SearchResult, snippet: &str| golden_rule_line(&r.payload.memory_type, &r.id, snippet);
     // The notice is charged only when a rule is left out: when every rule
     // fits the whole budget, none is left out for the notice's sake.
     let (golden, dropped_ids) = pack_golden_rules(golden_rules, budget, render);
     if dropped_ids.is_empty() {
-        return (handoff, golden);
+        return golden;
     }
     // A rule is kept only when it fits beside the notice that names the rules
     // left out (rule 9028ffc9). Which rules are left out depends on the room
@@ -998,7 +1004,7 @@ pub fn session_start_sections(
     if !notice.is_empty() {
         golden.push(notice);
     }
-    (handoff, golden)
+    golden
 }
 
 #[cfg(test)]
@@ -4170,6 +4176,7 @@ fn persist_session_file_classified(
         // file carries -- the top-level's own, or its session entry's. A file
         // with neither stamp predates the hardening and keeps today's
         // behavior: the claim writes the top level.
+        // A top level the refresh rejected carries no rank.
         let existing_ts = active
             .get("task_updated_at")
             .and_then(|v| v.as_i64())
@@ -4180,7 +4187,8 @@ fn persist_session_file_classified(
                     .get(sid)?
                     .get("task_updated_at")?
                     .as_i64()
-            });
+            })
+            .filter(|_| !scan.top_level_rejected);
         let demotes_newer = matches!(
             (incoming_ts, existing_ts),
             (Some(incoming), Some(existing)) if incoming < existing
@@ -4233,20 +4241,19 @@ fn persist_session_file_classified(
         // The top level names a held task whose attestation cannot be checked
         // now: no evidence either way, so its task fields and handoff stay.
         kept_handoff = active.get("handoff_note").cloned();
-        handoff = kept_handoff
-            .as_ref()
-            .and_then(Value::as_str)
-            .map(String::from);
     } else {
         // No task is in progress: drop the fields a finished (completed or
         // released) task left behind, or the session-start hook keeps
         // announcing it as the active task.
+        // Its stamp goes too: left behind, it would keep a later claim with
+        // an older stamp off the top level.
         for key in [
             "task_id",
             "active_task_id",
             "status",
             "session_id",
             "subagent_prompt_injection",
+            "task_updated_at",
         ] {
             active.remove(key);
         }
@@ -4259,8 +4266,25 @@ fn persist_session_file_classified(
         RuleFields::Fresh(golden_rules) => golden_rules.iter().map(|g| g.rule.clone()).collect(),
         RuleFields::Kept { .. } | RuleFields::AsTheFileHas => Vec::new(),
     };
-    let (mut handoff_note, golden_strings) =
-        session_start_sections(handoff.as_deref(), &plain_rules);
+    // A kept handoff note is written byte for byte, so the rules get only
+    // the room it really takes. A kept note that alone fills the budget stays
+    // as it is (it is not the daemon's to cut) and leaves the rules no room:
+    // the one case where the file holds more than the shared budget.
+    let kept_bytes = kept_handoff.as_ref().map(|kept| {
+        kept.as_str()
+            .map_or_else(|| kept.to_string().len(), str::len)
+            + 1
+    });
+    let (mut handoff_note, golden_strings) = match kept_bytes {
+        Some(used) => (
+            None,
+            session_start_rules_within(
+                &plain_rules,
+                SESSION_START_SECTION_MAX_BYTES.saturating_sub(used),
+            ),
+        ),
+        None => session_start_sections(handoff.as_deref(), &plain_rules),
+    };
     if matches!(rule_fields, RuleFields::AsTheFileHas) {
         // Lines the file holds without sources cannot be fitted (no entry
         // says which rule each is), so the note takes only the room they leave.
@@ -4279,7 +4303,8 @@ fn persist_session_file_classified(
             .map(|note| truncate_bytes(&note, room.saturating_sub(1)))
             .filter(|note| !note.is_empty());
     }
-    let handoff_bytes = handoff_note.as_ref().map_or(0, |note| note.len() + 1);
+    let handoff_bytes =
+        kept_bytes.unwrap_or_else(|| handoff_note.as_ref().map_or(0, |note| note.len() + 1));
     match (kept_handoff, handoff_note) {
         (Some(kept), _) => {
             active.insert("handoff_note".to_string(), kept);
@@ -6518,7 +6543,11 @@ async fn refresh_session_file_with_proof(
                 active = Some((task, ownership));
                 break;
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if matches!(ownership, SnapshotOwnership::File(..)) {
+                    scan.top_level_rejected = true;
+                }
+            }
             Err(()) => return,
         }
     }
@@ -6767,6 +6796,10 @@ struct SessionClaimScan {
     /// attestation cannot be checked now: a write with no active task keeps
     /// its task fields and attestation as they are.
     keep_top_level: bool,
+    /// The refresh rejected the task the file's top level names (not a held
+    /// claim the daemon wrote here, or finished): its `task_updated_at` ranks
+    /// nothing, so it cannot keep an older live claim off the top level.
+    top_level_rejected: bool,
     /// `(session, task)` stale entries naming a task the session holds that
     /// the daemon did not write here: a planted entry, never sheltered by the
     /// timestamp guard once its attestation is judged absent under the lock.
@@ -6799,6 +6832,7 @@ async fn scan_session_claims(
             proof: None,
             proof_at_scan: std::collections::HashMap::new(),
             keep_top_level: false,
+            top_level_rejected: false,
             held_planted: Default::default(),
         });
     };
@@ -7002,6 +7036,7 @@ async fn classify_session_claims(
         proof: None,
         proof_at_scan: std::collections::HashMap::new(),
         keep_top_level: false,
+        top_level_rejected: false,
         held_planted,
     }
 }
@@ -11073,18 +11108,11 @@ pub async fn task_claim_with_delivery(
                 )
                 .is_none()
                 {
-                    match try_collect_golden_rules_public(&store, &namespace).await {
-                        Ok(golden) => {
-                            refresh_active_session_file(
-                                &store,
-                                &root,
-                                &namespace,
-                                &golden,
-                                may_sign.then_some((id.as_str(), &task.payload)),
-                                None,
-                            )
-                            .await;
-                        }
+                    // One refresh call for both outcomes of the rule read, so
+                    // a failed read cannot sign what a healthy one would not.
+                    let claimed = may_sign.then_some((id.as_str(), &task.payload));
+                    let golden = match try_collect_golden_rules_public(&store, &namespace).await {
+                        Ok(golden) => Some(golden),
                         Err(err) => {
                             tracing::warn!(
                                 operation = "task_claim",
@@ -11092,17 +11120,18 @@ pub async fn task_claim_with_delivery(
                                 error = %err,
                                 "could not read Golden Rules; the session file keeps its rules"
                             );
-                            refresh_active_session_file_or_keep_rules(
-                                &store,
-                                &root,
-                                &namespace,
-                                None,
-                                Some((&id, &task.payload)),
-                                None,
-                            )
-                            .await;
+                            None
                         }
-                    }
+                    };
+                    refresh_active_session_file_or_keep_rules(
+                        &store,
+                        &root,
+                        &namespace,
+                        golden.as_deref(),
+                        claimed,
+                        None,
+                    )
+                    .await;
                 }
             }
             let mut body = json!({
@@ -36271,6 +36300,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                top_level_rejected: false,
                 held_planted: Default::default(),
             },
             None,
@@ -36309,6 +36339,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                top_level_rejected: false,
                 held_planted: Default::default(),
             },
             None,
@@ -36368,6 +36399,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                top_level_rejected: false,
                 held_planted: Default::default(),
             },
             None,
@@ -36426,6 +36458,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                top_level_rejected: false,
                 held_planted: Default::default(),
             },
             Some(observed_at),
@@ -36509,6 +36542,7 @@ mod tests {
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
                     keep_top_level: false,
+                    top_level_rejected: false,
                     held_planted: Default::default(),
                 },
                 Some(observed_at),
@@ -36590,6 +36624,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                top_level_rejected: false,
                 held_planted: Default::default(),
             },
             None,
@@ -36790,6 +36825,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                top_level_rejected: false,
                 held_planted: Default::default(),
             },
             None,
@@ -36837,6 +36873,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                top_level_rejected: false,
                 held_planted: Default::default(),
             },
             None,
@@ -36900,6 +36937,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                top_level_rejected: false,
                 held_planted: Default::default(),
             },
             Some(2_000),
@@ -36983,6 +37021,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                top_level_rejected: false,
                 held_planted: Default::default(),
             },
             Some(2_000),
@@ -37018,6 +37057,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                top_level_rejected: false,
                 held_planted: Default::default(),
             },
             Some(2_000),
@@ -37140,6 +37180,7 @@ mod tests {
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
                     keep_top_level: false,
+                    top_level_rejected: false,
                     held_planted: Default::default(),
                 },
                 None,
@@ -37215,6 +37256,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
+                top_level_rejected: false,
                 held_planted: Default::default(),
             },
             None,
