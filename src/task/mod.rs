@@ -8754,7 +8754,7 @@ static TEST_HOME_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::
 /// Also treat `home` as a home folder until the guard drops. Hold
 /// `daemon::project_root_env_test_lock()` while the guard lives.
 #[cfg(test)]
-pub(crate) fn override_home_dir_for_test(home: &std::path::Path) -> impl Drop {
+pub(crate) fn override_home_dir_for_test(home: &std::path::Path) -> impl Drop + use<> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {

@@ -819,17 +819,20 @@ impl AuditGraph {
         self.base_nts.contains(nt)
     }
 
-    fn triples_with_pred(&self, pred: &str) -> impl Iterator<Item = &oxrdf::Triple> + '_ {
+    fn triples_with_pred<'s>(
+        &'s self,
+        pred: &str,
+    ) -> impl Iterator<Item = &'s oxrdf::Triple> + use<'s> {
         self.by_pred
             .get(pred)
             .into_iter()
             .flat_map(|idxs| idxs.iter().map(|&i| &self.all[i]))
     }
 
-    fn triples_with_subject(
-        &self,
+    fn triples_with_subject<'s>(
+        &'s self,
         subj: &oxrdf::NamedOrBlankNode,
-    ) -> impl Iterator<Item = &oxrdf::Triple> + '_ {
+    ) -> impl Iterator<Item = &'s oxrdf::Triple> + use<'s> {
         self.by_subject
             .get(subj)
             .into_iter()
