@@ -825,6 +825,69 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  for (const status of [503, 'hang'])
+    it(`a new end goes out at once when the daemon is back after two failures (${status})`, async () => {
+      const d = await daemon(status)
+      const root = folder()
+      try {
+        const client = new LifecycleClient({
+          endpoint: d.endpoint,
+          token: null,
+          timeoutMs: 5000
+        })
+        for (const id of ['ses-a', 'ses-c'])
+          await client.sendSessionEvent(report('compact', id), root)
+        d.state.status = 200
+        d.reports.length = 0
+        const sent = await client.sendSessionEvent(report('end', 'ses-b'), root)
+        assert.equal(sent.ok, true)
+        assert.deepEqual(
+          d.reports.map((r) => r.session_id),
+          ['ses-a', 'ses-c', 'ses-b']
+        )
+        assert.deepEqual(pendingOf(root), [])
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+  it('a reset that another process trimmed during its failed send is queued again', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    try {
+      const [client, other] = [0, 1].map(
+        () =>
+          new LifecycleClient({
+            endpoint: d.endpoint,
+            token: null,
+            timeoutMs: 5000
+          })
+      )
+      const sending = client.sendSessionEvent(
+        report('compact', 'ses-own'),
+        root
+      )
+      const queued = () => pendingOf(root).map((e) => e.body.session_id)
+      assert.deepEqual(queued(), ['ses-own'])
+      await new Promise((r) => setTimeout(r, 200))
+      d.state.status = 503
+      for (let i = 0; i < SESSION_EVENT_PENDING_MAX; i++)
+        await other.sendSessionEvent(report('compact', `ses-${i}`), root)
+      assert.ok(!queued().includes('ses-own'), 'trimmed')
+      assert.equal((await sending).ok, false)
+      assert.equal(queued().filter((id) => id === 'ses-own').length, 1)
+      assert.equal(queued().length, SESSION_EVENT_PENDING_MAX)
+      assert.equal(await client.recallEpochUnsure('ses-own'), true)
+      d.state.status = 200
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.ok(d.reports.some((r) => r.session_id === 'ses-own'))
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it("one other session's hanging report does not hold back a healthy session's own", async () => {
     const d = await daemon(200)
     const root = folder()
@@ -932,7 +995,8 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       assert.equal(own.ok, false, 'waits behind its own earlier reports')
       assert.deepEqual(sent(), ['ses-a'], 'the end that its start replaces')
       await client.recallEpochUnsure('ses-b')
-      assert.deepEqual(sent(), ['ses-b'], 'its own goes past the failing one')
+      // The new report above gave the failing one a fresh try.
+      assert.deepEqual(sent(), ['ses-b', 'ses-a'], 'its own goes first')
       queuePendingSessionEvent(root, report('compact', 'ses-e'))
       await client.recallEpochUnsure('ses-d')
       assert.deepEqual(sent(), [], 'no other one is tried again')

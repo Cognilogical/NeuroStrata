@@ -3446,6 +3446,10 @@ export class NeuroStrataMCPClient {
         const owned = (e) => this.ownsReport(e);
         // Over the limit if need be: a failed send trims the queue.
         let saved = save(Number.POSITIVE_INFINITY);
+        // One fresh try for a new report: no other call may follow an end. A burst
+        // still pays for one failure.
+        if (this.waiting.size === 0)
+            this.retryOtherReports();
         this.waiting.set(id, { body });
         this.queueRoot = projectRoot;
         const current = () => bodyAtAge({ at: now, body }, Date.now());
@@ -3454,10 +3458,18 @@ export class NeuroStrataMCPClient {
         const keep = (result) => {
             // One that still waits here was not tried yet.
             const tried = (e) => owned(e) && !this.waiting.has(e.id);
+            const { POSITIVE_INFINITY: all } = Number;
+            const queued = readPendingSessionEvents(projectRoot, now, all, owned);
+            // Another process can have trimmed it during the send.
+            if (saved && queued?.every((e) => e.id !== id || !owned(e))) {
+                saved = false;
+                if (body.kind !== 'end')
+                    this.unsaved.add(session);
+            }
+            if (!saved && (saved = save(all)))
+                this.unsaved.delete(session);
             if (saved)
                 trimPendingSessionEvents(projectRoot, id, tried);
-            else if ((saved = save(SESSION_EVENT_PENDING_MAX)))
-                this.unsaved.delete(session);
             this.flushDue = true;
             // Compact clears stale pre-compaction handoffs even when it waits.
             rememberStartHandoffs(body, result);
