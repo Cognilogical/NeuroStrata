@@ -715,3 +715,28 @@ async fn a_task_the_caller_cannot_read_never_holds_back() {
         .collect();
     assert!(held.contains(&first_id.as_str()), "{alice}");
 }
+
+/// A held create records nothing as delivered: the next create in the same
+/// session still receives every seeded memory.
+#[tokio::test]
+async fn a_held_reply_records_nothing_as_delivered() {
+    let store = once_store().await;
+    let ledger = started_ledger();
+    let call = |args: Value| {
+        let store = store.clone();
+        let ledger = ledger.clone();
+        async move {
+            let reply = task_create_with_delivery(args, measured(), store, &ledger).await;
+            serde_json::from_str::<Value>(&reply).unwrap_or_else(|_| json!({ "raw": reply }))
+        }
+    };
+    let first =
+        call(json!({"namespace": "OnceNs", "title": "alpha work", "include_context": false})).await;
+    assert_eq!(first["created"], json!(true), "{first}");
+    let held =
+        call(json!({"namespace": "OnceNs", "title": "alpha work again", "session_id": "s1"})).await;
+    assert_eq!(held["created"], json!(false), "{held}");
+    let next = call(json!({"namespace": "OnceNs", "title": "beta work", "session_id": "s1"})).await;
+    assert_eq!(next["created"], json!(true), "{next}");
+    assert_eq!(sent_and_held(&next), (BOTH.to_vec(), vec![]), "{next}");
+}

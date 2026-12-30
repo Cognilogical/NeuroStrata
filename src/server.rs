@@ -3105,7 +3105,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"], "description": "What kind of work this is. Defaults to 'task'." },
                         "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest. Defaults to 2." },
                         "labels": { "type": "array", "items": { "type": "string" }, "description": "Free-form tags carried on the record." },
-                        "parent_id": { "type": "string", "description": "Id of an existing task this one contains (epic/subtask)." },
+                        "parent_id": { "type": "string", "description": "Id of the existing task the new one goes under, as its subtask (epic/subtask)." },
                         "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Ids of tasks this one waits on; a ready task has none unfinished." },
                         "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
                         "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
