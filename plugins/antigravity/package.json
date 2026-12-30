@@ -1,0 +1,35 @@
+{
+  "name": "@neurostrata/antigravity-plugin",
+  "version": "1.14.4",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "index.ts",
+    "dist",
+    "cli-hook.mjs",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --project ../core/tsconfig.json && node ../core/bundle-adapter.mjs",
+    "dev": "tsc --project ../core/tsconfig.json && node ../core/bundle-adapter.mjs --watch",
+    "test": "node --test test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "~6.0.3"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  }
+}
