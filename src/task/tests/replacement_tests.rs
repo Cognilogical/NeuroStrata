@@ -23,7 +23,9 @@ async fn writes_to_a_row_with_an_unreadable_replacement_are_refused() {
         )
         .await;
         assert!(
-            note.contains("names no task id") && !note.contains("instead"),
+            note.contains("names no task id")
+                && note.contains("repair the stored row")
+                && !note.contains("instead"),
             "{marker}: {note}"
         );
         let claim = handle_task_claim(
@@ -495,4 +497,154 @@ async fn a_replaced_staged_follow_up_is_not_activated() {
     let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
     assert!(follow_up_is_staged(&after));
     assert_eq!(after.metadata["task"]["status"], json!("done"));
+}
+
+/// A row with an explicit retirement marker and no `superseded_by` is
+/// history too: a graph lookup passes over it, so the live task gets the
+/// count.
+#[tokio::test]
+async fn a_graph_lookup_is_not_counted_on_a_retired_task() {
+    let store = store_with_namespace("MyProj").await;
+    let root = git_checkout();
+    let root_path = root.path().to_string_lossy().into_owned();
+    let live = create_task(&store, "MyProj", "live work", 2).await;
+    claim(&store, &live).await;
+    let (vector, row) = store.get("MyProj", &live).await.unwrap().unwrap();
+    for (id, key, value) in [
+        ("aaa-retired", "retired", json!(true)),
+        ("aab-tombstoned", "lifecycle_state", json!("tombstoned")),
+    ] {
+        let mut marked = row.clone();
+        marked.metadata[key] = value;
+        store
+            .upsert("MyProj", id, vector.clone(), marked)
+            .await
+            .unwrap();
+    }
+    assert!(live.as_str() > "aab-tombstoned", "{live}");
+    let before = |r: &MemoryPayload| r.metadata["task"]["graph_queries_count"].as_i64();
+    let live_before = before(&row);
+
+    record_graph_query_with_root(
+        &store,
+        "MyProj",
+        "neurostrata_search_memory",
+        "a lookup",
+        Some(&root_path),
+    )
+    .await;
+    let (_, live_row) = store.get("MyProj", &live).await.unwrap().unwrap();
+    assert_eq!(before(&live_row), Some(live_before.unwrap_or(0) + 1));
+    for id in ["aaa-retired", "aab-tombstoned"] {
+        let (_, marked) = store.get("MyProj", id).await.unwrap().unwrap();
+        assert_eq!(before(&marked), live_before, "{id}");
+    }
+}
+
+/// The daemon-start pass leaves a parked follow-up with an explicit
+/// retirement marker staged, as it does a replaced one.
+#[tokio::test]
+async fn a_retired_staged_follow_up_is_not_activated() {
+    let store = store_with_namespace("MyProj").await;
+    let parent = create_task(&store, "MyProj", "parent", 2).await;
+    let mut children = Vec::new();
+    for (content, key, value) in [
+        ("retired child", "retired", json!(true)),
+        ("tombstoned child", "lifecycle_state", json!("tombstoned")),
+    ] {
+        let mut task_meta = Map::new();
+        task_meta.insert("spawned_from".to_string(), json!(parent));
+        task_meta.insert("follow_up_staged".to_string(), json!(true));
+        task_meta.insert("status".to_string(), json!("done"));
+        let (id, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content,
+            user_id: "unknown",
+            agent_name: None,
+            task_meta,
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
+        .await
+        .expect("a parked child");
+        let (vector, mut row) = store.get("MyProj", &id).await.unwrap().unwrap();
+        row.metadata[key] = value;
+        store.upsert("MyProj", &id, vector, row).await.unwrap();
+        children.push(id);
+    }
+    let (pvector, mut prow) = store.get("MyProj", &parent).await.unwrap().unwrap();
+    prow.metadata["task"]["status"] = json!("done");
+    store
+        .upsert("MyProj", &parent, pvector, prow)
+        .await
+        .unwrap();
+
+    let pass = activate_legacy_staged_follow_ups(&store).await;
+    for id in &children {
+        assert!(!pass.activated.contains(id), "{id}: {:?}", pass.activated);
+        let (_, after) = store.get("MyProj", id).await.unwrap().unwrap();
+        assert!(follow_up_is_staged(&after), "{id}");
+    }
+}
+
+/// A write to a task replaced twice names the task that carries the work
+/// now: for A -> B -> C, claim, update and complete on A point at C. A loop
+/// in the chain falls back to naming the next link.
+#[tokio::test]
+async fn a_refusal_names_the_final_live_task_in_the_chain() {
+    let store = store_with_namespace("MyProj").await;
+    let past = chrono::Utc::now().timestamp() - 60;
+    let retire = |id: String, next: String| {
+        let store = store.clone();
+        async move {
+            let (vector, mut row) = store.get("MyProj", &id).await.unwrap().unwrap();
+            row.metadata["valid_to"] = json!(past);
+            row.metadata["superseded_by"] = json!(next);
+            store.upsert("MyProj", &id, vector, row).await.unwrap();
+        }
+    };
+    let a = create_task(&store, "MyProj", "first", 2).await;
+    let b = create_task(&store, "MyProj", "second", 2).await;
+    let c = create_task(&store, "MyProj", "third", 2).await;
+    retire(a.clone(), b.clone()).await;
+    retire(b.clone(), c.clone()).await;
+
+    let update = handle_task_update(
+        json!({ "namespace": "MyProj", "id": a, "note": "a note" }),
+        emb(),
+        store.clone(),
+    )
+    .await;
+    assert!(update.contains(&format!("Update {c} instead")), "{update}");
+    let claim = handle_task_claim(
+        json!({ "namespace": "MyProj", "id": a, "assignee": "x", "session_id": "ses_x" }),
+        store.clone(),
+    )
+    .await;
+    assert!(claim.contains(&format!("Claim {c} instead")), "{claim}");
+    let complete = handle_task_complete(
+        json!({ "namespace": "MyProj", "id": a, "session_id": "ses_x", "memory": { "content": "x" } }),
+        emb(),
+        store.clone(),
+        None,
+        quiet_bus(),
+    )
+    .await;
+    let complete = format!("{complete:?}");
+    assert!(
+        complete.contains(&format!("Complete {c} instead")),
+        "{complete}"
+    );
+
+    // A loop (C -> B) carries nothing: the next link is named.
+    retire(c.clone(), b.clone()).await;
+    let looped = handle_task_update(
+        json!({ "namespace": "MyProj", "id": a, "note": "a note" }),
+        emb(),
+        store.clone(),
+    )
+    .await;
+    assert!(looped.contains(&format!("Update {b} instead")), "{looped}");
 }

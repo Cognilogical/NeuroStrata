@@ -1248,7 +1248,7 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
         for row in rows {
             if !follow_up_is_staged(&row.payload)
                 || row.payload.metadata.get("task").is_none()
-                || replacement::is_replaced(&row.payload.metadata)
+                || replacement::takes_no_work(&row.payload.metadata)
             {
                 continue;
             }
@@ -1289,7 +1289,7 @@ async fn activate_staged_follow_up(
         .ok_or_else(|| format!("follow-up {} no longer exists", id))?;
     // A replaced follow-up is history: its replacement carries the work, so
     // the old row takes no write.
-    if !follow_up_is_staged(&payload) || replacement::is_replaced(&payload.metadata) {
+    if !follow_up_is_staged(&payload) || replacement::takes_no_work(&payload.metadata) {
         return Ok(false);
     }
     if let Some(obj) = payload.metadata.as_object_mut() {
@@ -9213,7 +9213,7 @@ async fn record_graph_query_inner(
             .iter()
             .filter(|r| {
                 gate::is_task(r)
-                    && !replacement::is_replaced(&r.payload.metadata)
+                    && !replacement::takes_no_work(&r.payload.metadata)
                     && gate::task_status(r) == Status::InProgress
             })
             .min_by(|a, b| a.id.cmp(&b.id))
@@ -9223,7 +9223,7 @@ async fn record_graph_query_inner(
             if let Ok(Some((vec, mut payload))) = store.get(&ns, &r.id).await {
                 // Re-check under the lock: the task may have left in_progress,
                 // or been replaced. A replaced row is history and takes no count.
-                let replaced = replacement::is_replaced(&payload.metadata);
+                let replaced = replacement::takes_no_work(&payload.metadata);
                 let obj = task_obj_mut(&mut payload);
                 if !replaced
                     && obj.get("status").and_then(Value::as_str)
@@ -10844,7 +10844,9 @@ pub async fn task_claim_with_delivery(
     let id = task.id.clone();
     // A replaced row names its replacement before any other refusal.
     let read_at = chrono::Utc::now().timestamp();
-    if let Some(refused) = refuse_write_to_replaced(&id, &task.payload, read_at, "Claim") {
+    if let Some(refused) =
+        refuse_write_to_replaced(&store, &namespace, &id, &task.payload, read_at, "Claim").await
+    {
         return refused;
     }
     // A follow-up is uncommitted until its parent's completion saves Done
@@ -11583,7 +11585,9 @@ pub async fn handle_task_update(
         "Update"
     };
     let read_at = chrono::Utc::now().timestamp();
-    if let Some(refused) = refuse_write_to_replaced(&id, &task.payload, read_at, verb) {
+    if let Some(refused) =
+        refuse_write_to_replaced(&store, &namespace, &id, &task.payload, read_at, verb).await
+    {
         return refused;
     }
     // A staged follow-up can still be deleted by its parent's rollback. Refuse
@@ -13150,9 +13154,19 @@ pub async fn handle_task_complete(
     {
         // Only a task row is checked for a replacement here; any other row
         // keeps main's refusal below.
-        let replaced = (early_payload.memory_type == "task")
-            .then(|| refuse_write_to_replaced(&effective_id, &early_payload, early_now, "Complete"))
-            .flatten();
+        let replaced = if early_payload.memory_type == "task" {
+            refuse_write_to_replaced(
+                &store,
+                &namespace,
+                &effective_id,
+                &early_payload,
+                early_now,
+                "Complete",
+            )
+            .await
+        } else {
+            None
+        };
         if let Some(refused) = replaced {
             return Err(refused);
         }
@@ -13190,7 +13204,16 @@ pub async fn handle_task_complete(
     // Checked again under the lock: a supersede may have closed the row since
     // the early read.
     let locked_at = chrono::Utc::now().timestamp();
-    if let Some(refused) = refuse_write_to_replaced(&id, &task.payload, locked_at, "Complete") {
+    if let Some(refused) = refuse_write_to_replaced(
+        &store,
+        &namespace,
+        &id,
+        &task.payload,
+        locked_at,
+        "Complete",
+    )
+    .await
+    {
         return Err(refused);
     }
     if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
