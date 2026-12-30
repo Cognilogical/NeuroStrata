@@ -11,17 +11,22 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .bridge_client import call_bridge
+try:
+    from .bridge_client import call_bridge
+except ImportError:  # pragma: no cover - test/standalone import path
+    from bridge_client import call_bridge
 
-_HOOKS = [
-    "session_start",
-    "session_end",
-    "pre_tool_call",
-    "post_tool_call",
-    "user_prompt_submit",
-    "pre_compact",
-    "subagent_start",
-    "subagent_stop",
+_HOOK_SPECS = [
+    ("pre_tool_call", "before_tool", "pre_tool_call", True),
+    ("post_tool_call", "after_tool", "post_tool_call", False),
+    ("on_tool_start", "before_tool", "pre_tool_call", False),
+    ("transform_tool_result", "after_tool", "post_tool_call", False),
+    ("pre_llm_call", "before_tool", "pre_llm_call", False),
+    ("post_llm_call", "after_tool", "post_llm_call", False),
+    ("on_session_start", "session_start", "session_start", False),
+    ("on_session_end", "session_end", "session_end", False),
+    ("subagent_start", "before_tool", "subagent_start", False),
+    ("subagent_stop", "after_tool", "subagent_stop", False),
 ]
 
 
@@ -66,41 +71,85 @@ def _namespace(project_root: str) -> str | None:
     return ns if isinstance(ns, str) and ns.strip() else None
 
 
+def _register_fn(ctx: Any):
+    for name in ("register_hook", "add_hook", "on", "hook"):
+        fn = getattr(ctx, name, None)
+        if callable(fn):
+            return fn
+    return None
+
+
+def _block(reason: str) -> dict[str, Any]:
+    return {"action": "block", "reason": reason, "block": True}
+
+
+def _allow() -> dict[str, Any]:
+    return {"action": "allow"}
+
+
 def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
+    register_hook = _register_fn(ctx)
+    if register_hook is None:
+        return
+
     strict_mode = _config_strict_mode(ctx, config)
 
-    def make_handler(hook_name: str):
+    def make_handler(hook_name: str, op: str, bridge_hook: str, is_guard: bool):
         def handler(event: dict[str, Any] | None = None, **kwargs: Any):
             payload = dict(event or {})
             payload.update(kwargs)
             payload.setdefault("hook_event_name", hook_name)
             payload.setdefault("hookEventName", hook_name)
             project_root = _project_root(payload)
+            session_id = _session_id(payload)
+            tool_name = payload.get("tool_name") or payload.get("toolName") or payload.get("tool")
+            tool_input = payload.get("tool_input") or payload.get("toolInput") or payload.get("input") or {}
             bridge_payload = {
-                "hook_event_name": hook_name,
-                "session_id": _session_id(payload),
-                "project_root": project_root,
-                "namespace": _namespace(project_root),
-                "strict_mode": strict_mode,
-                "tool_name": payload.get("tool_name") or payload.get("toolName"),
-                "tool_input": payload.get("tool_input")
-                or payload.get("toolInput")
-                or payload.get("input")
-                or {},
-                "event": payload,
+                "v": 1,
+                "op": op,
+                "hook": bridge_hook,
+                "payload": {
+                    "hook_event_name": hook_name,
+                    "tool_name": tool_name,
+                    "toolName": tool_name,
+                    "tool_input": tool_input,
+                    "toolInput": tool_input,
+                    "session_id": session_id,
+                    "sessionId": session_id,
+                    "namespace": _namespace(project_root),
+                    "event": payload,
+                },
+                "config": {"strictMode": strict_mode},
+                "projectRoot": project_root,
+                "sessionId": session_id,
             }
-            result = call_bridge(bridge_payload, project_root=project_root)
-            if hook_name == "pre_tool_call":
-                decision = result.get("hookSpecificOutput", {}).get("permissionDecision")
-                if decision == "deny":
-                    reason = result.get("hookSpecificOutput", {}).get(
-                        "permissionDecisionReason",
-                        "Blocked by NeuroStrata guard.",
-                    )
-                    raise RuntimeError(reason)
-            return result
+            result = call_bridge(
+                bridge_payload,
+                project_root,
+                config={"strictMode": strict_mode, "sessionId": session_id},
+            )
+            if not result.get("ok"):
+                err = result.get("error") or {}
+                code = str(err.get("code") or result.get("code") or "BRIDGE_ERROR")
+                message = str(err.get("message") or result.get("message") or "bridge error")
+                if is_guard and strict_mode:
+                    return _block(f"NeuroStrata bridge error ({code}): {message}")
+                return _allow()
+
+            bridge_result = result.get("result") or {}
+            decision = bridge_result.get("decision")
+            if decision == "block":
+                if is_guard and strict_mode:
+                    reason = str(bridge_result.get("message") or "Blocked by NeuroStrata guard.")
+                    return _block(reason)
+                return _allow()
+            return _allow()
 
         return handler
 
-    for hook_name in _HOOKS:
-        ctx.register_hook(hook_name, make_handler(hook_name))
+    for hook_name, op, bridge_hook, is_guard in _HOOK_SPECS:
+        try:
+            register_hook(hook_name, make_handler(hook_name, op, bridge_hook, is_guard))
+        except Exception:
+            # Fail-soft: a single bad hook registration must not crash plugin load.
+            continue

@@ -99,6 +99,9 @@ def call_bridge(input_data: dict, project_root: str, config: dict = None) -> dic
     payload = dict(input_data)
     payload["projectRoot"] = str(Path(project_root).resolve())
     payload.setdefault("v", BRIDGE_VERSION)
+    session_id = config.get("sessionId") or config.get("session_id")
+    if session_id and "sessionId" not in payload:
+        payload["sessionId"] = session_id
     input_json = json.dumps(payload)
 
     timeout = GUARD_TIMEOUT_SECONDS if payload.get("op") == "before_tool" else NON_GUARD_TIMEOUT_SECONDS

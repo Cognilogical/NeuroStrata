@@ -3,7 +3,8 @@ import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, "/home/kenton/Documents/NeuroStrata/plugins/nous-hermes")
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bridge_client
 import __init__ as nous_hermes_shim
 

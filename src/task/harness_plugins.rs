@@ -3473,7 +3473,13 @@ fn install_nous_hermes_plugin(
 
     let mut installed_path: Option<String> = None;
 
-    if project_target {
+    // Single active location to avoid duplicate hook registration.
+    // Prefer the active Hermes profile (~/.hermes or HERMES_HOME); fall back to
+    // project-local .hermes only when no profile target exists.
+    let install_home = home_target && home.is_some();
+    let install_project = project_target && !install_home;
+
+    if install_project {
         let plugin_dir = project_hermes_dir.join("plugins").join("neurostrata");
         if install_nous_hermes_plugin_files(&plugin_dir, project_root, warnings) {
             let legacy = project_hermes_dir.join("plugins").join("neurostrata.json");
@@ -3489,9 +3495,20 @@ fn install_nous_hermes_plugin(
         } else {
             warnings.push("skip wiring hermes: plugin file could not be written".to_string());
         }
+    } else {
+        // Not installing project-local: remove stale legacy wrong config if present.
+        let legacy = project_hermes_dir.join("plugins").join("neurostrata.json");
+        if legacy.exists() {
+            if let Err(e) = std::fs::remove_file(&legacy) {
+                warnings.push(format!(
+                    "remove legacy hermes config {}: {e}",
+                    legacy.display()
+                ));
+            }
+        }
     }
 
-    if home_target {
+    if install_home {
         if let Some(home_dir) = home.as_ref() {
             let plugin_dir = home_dir.join("plugins").join("neurostrata");
             // Symlink refusal rooted at the home .hermes dir when possible.
@@ -3521,9 +3538,7 @@ fn install_nous_hermes_plugin(
                         ));
                     }
                 }
-                if installed_path.is_none() {
-                    installed_path = Some(plain_abs_path(&plugin_dir.join("plugin.yaml")));
-                }
+                installed_path = Some(plain_abs_path(&plugin_dir.join("plugin.yaml")));
             }
         }
     }
