@@ -10688,6 +10688,12 @@ pub(crate) fn strip_host_session_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// Whether an `assignee` value names no one: blank, or the absent sentinel.
+fn no_name(assignee: &str) -> bool {
+    let a = assignee.trim();
+    a.is_empty() || a == claim::ABSENT_IDENTITY_SENTINEL
+}
+
 /// The token label for an `assignee` that is the caller's own raw session id
 /// (`session`), or `None` when it is a name.
 fn own_session_label(assignee: &str, session: Option<&str>) -> Option<String> {
@@ -11702,17 +11708,16 @@ pub async fn handle_task_update(
             let unclaimed = claim::is_unheld(task.payload.metadata.get("task"));
             let unassigned = claim::is_blank(task.claim_fields().assignee);
             let new_assignee = if claiming && unclaimed && unassigned {
-                // A claimer without a name (none, or blank) is labelled by
-                // its session's token, never its raw id.
+                // A claimer without a name (none, blank or `unknown`) is
+                // labelled by its session's token, never its raw id.
                 assignee
                     .clone()
-                    .filter(|a| !a.trim().is_empty())
+                    .filter(|a| !no_name(a))
                     .or_else(|| claim::history_token(caller_session.as_deref()))
             } else {
                 None
             };
-            blank_labelled =
-                new_assignee.is_some() && assignee.as_deref().is_some_and(|a| a.trim().is_empty());
+            blank_labelled = new_assignee.is_some() && assignee.as_deref().is_some_and(no_name);
             // Claiming through task_update must not hollow the machine: an
             // InProgress task with no holder fails the Open/InProgress
             // invariant, and task_update may be the only claim action a
@@ -49862,26 +49867,29 @@ mod tests {
     /// stored label is the caller's token, not the blanks.
     #[tokio::test]
     async fn a_blank_assignee_on_an_update_claim_stores_the_token() {
-        let store = store_with_namespace("MyProj").await;
-        let id = create_task(&store, "MyProj", "blank assignee", 2).await;
-        let reply = update_with(
-            &store,
-            &id,
-            json!({ "session_id": "ses_a", "status": "in_progress", "assignee": "  " }),
-        )
-        .await;
-        assert!(!reply.starts_with("ERROR"), "{reply}");
-        let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
-        let task = &p.metadata["task"];
-        assert_eq!(
-            claim::legacy_view_of(Some(task)).assignee,
-            Some(claim::opaque_session_token("ses_a").as_str()),
-            "{task}"
-        );
-        assert_eq!(
-            last_history(&p.metadata)["by"],
-            json!(claim::opaque_session_token("ses_a"))
-        );
+        // `unknown` is the absent sentinel and names no one either.
+        for no_name in ["  ", "unknown"] {
+            let store = store_with_namespace("MyProj").await;
+            let id = create_task(&store, "MyProj", "blank assignee", 2).await;
+            let reply = update_with(
+                &store,
+                &id,
+                json!({ "session_id": "ses_a", "status": "in_progress", "assignee": no_name }),
+            )
+            .await;
+            assert!(!reply.starts_with("ERROR"), "{no_name:?}: {reply}");
+            let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+            let task = &p.metadata["task"];
+            assert_eq!(
+                claim::legacy_view_of(Some(task)).assignee,
+                Some(claim::opaque_session_token("ses_a").as_str()),
+                "{no_name:?}: {task}"
+            );
+            assert_eq!(
+                last_history(&p.metadata)["by"],
+                json!(claim::opaque_session_token("ses_a"))
+            );
+        }
     }
 
     /// Outside a claim, a blank assignee still clears the stored one, alone

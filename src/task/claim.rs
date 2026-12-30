@@ -1436,6 +1436,9 @@ mod tests {
             stored_name(Some(&row("sid:ABCDEF0123456789"))),
             Some("sid:ABCDEF0123456789".into())
         );
+        // A raw id of a session that never held the claim cannot be told
+        // from a name (older rows): it is kept as one.
+        assert_eq!(stored_name(Some(&row("ses-z"))), Some("ses-z".into()));
         // A claim object that no longer parses still marks its sessions.
         let mut damaged = row("ses-a");
         damaged["claim"]["history"][0]["ended"]["reason"] = json!("from_the_future");
