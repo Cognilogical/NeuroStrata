@@ -1386,8 +1386,7 @@ mod tests {
                 if (same_topo_anchor || same_loc)
                     && sim >= 0.35
                     && neg_opposition
-                    && a.payload.memory_type == "rule"
-                    || b.payload.memory_type == "rule"
+                    && (a.payload.memory_type == "rule" || b.payload.memory_type == "rule")
                 {
                     flag = true;
                 }
@@ -1711,6 +1710,36 @@ mod tests {
         assert_eq!(canonical_entity_slug("ladybug_db"), "ladybugdb");
         assert_eq!(canonical_entity_slug("lbug"), "lbug");
     }
+
+    /// The flat `rule_kind` signal is a second way to satisfy the rule check,
+    /// not an alternative to it: `rule && (enforcement || rule_kind)` infers
+    /// enforced-rule, and a non-rule row carrying a flat `rule_kind` does not.
+    /// The let-chain collapse had flattened the grouping to
+    /// `rule && enforcement || rule_kind`, which infers it on every row with a
+    /// `rule_kind`, whatever its memory type. The other facet tests only feed
+    /// `rule_kind` to memory_type "rule", so nothing else catches this.
+    #[test]
+    fn inferred_only_facets_keeps_the_rule_kind_disjunction_inside_the_rule_check() {
+        let flat_kind = serde_json::json!({ "rule_kind": "required" });
+        assert_eq!(
+            inferred_only_facets("rule", &flat_kind),
+            vec!["enforced-rule".to_string()]
+        );
+        assert!(
+            inferred_only_facets("fact", &flat_kind).is_empty(),
+            "a flat rule_kind alone must not infer enforced-rule on a non-rule row"
+        );
+
+        let enforced = serde_json::json!({ "enforcement": "ENFORCED" });
+        assert_eq!(
+            inferred_only_facets("rule", &enforced),
+            vec!["enforced-rule".to_string()]
+        );
+        assert!(
+            inferred_only_facets("fact", &enforced).is_empty(),
+            "enforcement on a non-rule row must not infer enforced-rule"
+        );
+    }
 }
 
 /// Compute epistemic facets from a memory's metadata (F16).
@@ -1777,12 +1806,13 @@ pub struct InferredFacetEntry {
 /// Computes ONLY the rule/fact inferred facets (without copying metadata.facets).
 pub fn inferred_only_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
-    if memory_type == "rule" && metadata.get("enforcement").is_some()
-        || metadata
-            .get("rule_kind")
-            .and_then(|v| v.as_str())
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
+    if memory_type == "rule"
+        && (metadata.get("enforcement").is_some()
+            || metadata
+                .get("rule_kind")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false))
     {
         out.push("enforced-rule".to_string());
     }
