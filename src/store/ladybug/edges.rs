@@ -1078,8 +1078,10 @@ pub(super) fn linked_nodes_with(
 
 /// What each declared target of a namespace resolves to, for a check that reads
 /// every declaration at once. The rules are those of the single lookups: a
-/// qualified target counts as written, else as its path in this namespace; any
-/// other follows `resolve_target_on_write`. A qualified target found as written
+/// qualified target counts as written; one qualified with this namespace that
+/// is not found counts as its path here, and one qualified with another
+/// namespace that is not found is missing; any other follows
+/// `resolve_target_on_write`. A qualified target found as written
 /// was already a key lookup; resolving a path scanned the table once per
 /// target. This looks every id up by key, the qualified targets first, so only
 /// the ones not found have their paths expanded. Paths are expanded and read
