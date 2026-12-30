@@ -201,6 +201,7 @@ async fn a_write_wires_post_tool_use_for_an_old_copilot_installation() {
 #[test]
 fn a_refresh_makes_no_copilot_hooks_file() {
     use crate::task::harness_plugins::refresh_installed_plugin_files;
+    let _env_guard = crate::daemon::project_root_env_test_lock();
     let _home = crate::rebac::tests::HomeGuard::empty();
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = dunce::canonicalize(tmp.path()).unwrap();
@@ -212,4 +213,53 @@ fn a_refresh_makes_no_copilot_hooks_file() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_ne!(std::fs::read_to_string(&bundle).unwrap(), "old");
     assert!(!root.join(".github/hooks/neurostrata.json").exists());
+}
+
+/// A hooks file the refresh cannot wire is named in the log: the plugin is
+/// current afterwards, so no later write comes back to it.
+#[test]
+fn a_hooks_file_that_cannot_be_wired_is_logged() {
+    use crate::task::harness_plugins::refresh_old_plugins;
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    let _home = crate::rebac::tests::HomeGuard::empty();
+    let logs = crate::util::CapturedLogs::default();
+    let _logs = tracing::dispatcher::set_default(&logs.warn_dispatch());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    let bundle = root.join(".NeuroStrata/plugins/github-cli/dist/index.js");
+    let hooks_file = root.join(".github/hooks/neurostrata.json");
+    for (path, text) in [(&bundle, "old"), (&hooks_file, "{ not json")] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let done = refresh_old_plugins(&root, std::time::Instant::now());
+    assert_eq!(done, Ok(true));
+    assert_eq!(std::fs::read_to_string(&hooks_file).unwrap(), "{ not json");
+    let logged = logs.text();
+    assert!(logged.contains("neurostrata.json"), "{logged}");
+    assert!(
+        logged.contains("no Copilot hook was wired; check"),
+        "{logged}"
+    );
+}
+
+/// As in a snapshot, Copilot is not wired while the shared core could not be
+/// written (here its folder is a file).
+#[test]
+fn a_refresh_without_the_core_wires_no_copilot_hook() {
+    use crate::task::harness_plugins::refresh_installed_plugin_files;
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    let _home = crate::rebac::tests::HomeGuard::empty();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    let bundle = root.join(".NeuroStrata/plugins/github-cli/dist/index.js");
+    let hooks_file = root.join(".github/hooks/neurostrata.json");
+    let core = root.join(".NeuroStrata/plugins/core");
+    for (path, text) in [(&bundle, "old"), (&hooks_file, "{}"), (&core, "a file")] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let warnings = refresh_installed_plugin_files(&root);
+    assert!(!warnings.is_empty());
+    assert_eq!(std::fs::read_to_string(&hooks_file).unwrap(), "{}");
 }

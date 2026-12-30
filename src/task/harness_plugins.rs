@@ -1704,6 +1704,14 @@ pub(crate) fn refresh_old_plugins(root: &Path, now: std::time::Instant) -> Resul
         if installed_plugins_ask_daemon(root) == Some(false) {
             return Err(format!("warnings: {}", json!(warnings)));
         }
+        // No later write refreshes a current plugin, so this is their only log.
+        if !warnings.is_empty() {
+            tracing::warn!(
+                root = %root.display(),
+                warnings = %json!(warnings),
+                "refreshed the old harness plugins, with warnings"
+            );
+        }
     }
     forget(&UNREFRESHED_PLUGINS, root);
     if let Some(main) = main_checkout_for(root, now) {
@@ -1759,7 +1767,7 @@ pub(crate) fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
     if root == Path::new("/tmp") {
         return warnings;
     }
-    write_core_files(root, &mut warnings);
+    let core_ok = write_core_files(root, &mut warnings);
     for harness in KNOWN_HARNESSES {
         let bundle = root
             .join(".NeuroStrata/plugins")
@@ -1771,10 +1779,13 @@ pub(crate) fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
             // hook to bring a corrected rule. Its own hooks file is repaired
             // only once the files that handle the event are in place.
             if let Some(files) = files.filter(|f| {
-                *harness == "github-cli" && f.all_written && root.join(COPILOT_HOOKS_REL).exists()
+                *harness == "github-cli"
+                    && core_ok
+                    && f.all_written
+                    && std::fs::symlink_metadata(root.join(COPILOT_HOOKS_REL)).is_ok()
             }) {
                 let runner = plain_abs_path(&files.runner);
-                wire_copilot_hooks(root, &runner, GITHUB_CLI_INDEX_JS, &mut warnings);
+                wire_copilot_hooks_or_warn(root, &runner, &mut warnings);
             }
         }
     }
@@ -1784,6 +1795,23 @@ pub(crate) fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
 /// The environment variable that tells the runner which Copilot event it
 /// handles: Copilot's hook input does not name the event.
 const COPILOT_HOOK_EVENT_ENV: &str = "NEUROSTRATA_HOOK_EVENT";
+
+/// [`wire_copilot_hooks`] for this build's bundle, with a warning that names
+/// the hooks file when nothing was wired: a failed write gives none itself.
+fn wire_copilot_hooks_or_warn(
+    project_root: &Path,
+    abs_runner: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let wired = wire_copilot_hooks(project_root, abs_runner, GITHUB_CLI_INDEX_JS, warnings);
+    if wired.is_none() {
+        warnings.push(format!(
+            "no Copilot hook was wired; check {}",
+            project_root.join(COPILOT_HOOKS_REL).display()
+        ));
+    }
+    wired
+}
 
 /// Add the NeuroStrata hooks ([`copilot_hook_events`] for `bundle`, the
 /// plugin bundle the runner loads) to [`COPILOT_HOOKS_REL`]: per event one
@@ -3906,15 +3934,7 @@ fn wire_harness_config(
                 // Copilot CLI never reads the extension file: it runs hooks
                 // from `.github/hooks/*.json`. Report only a hook that was
                 // actually wired, as for Codex.
-                let hooks_wired =
-                    wire_copilot_hooks(project_root, abs_runner, GITHUB_CLI_INDEX_JS, warnings);
-                if hooks_wired.is_none() {
-                    warnings.push(format!(
-                        "no Copilot hook was wired; check {}",
-                        project_root.join(COPILOT_HOOKS_REL).display()
-                    ));
-                }
-                return hooks_wired;
+                return wire_copilot_hooks_or_warn(project_root, abs_runner, warnings);
             }
             None
         }
