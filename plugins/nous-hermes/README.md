@@ -47,13 +47,20 @@ python3 -m unittest discover -s tests -v
 
 ## Hook Mapping
 
-- `pre_tool_call` / `on_tool_start` — delegates to `@neurostrata/plugin-core` `handleHookEvent(PreToolUse)` against the live daemon (`neurostrata_guard_validate`, read-only shell exemption, `neurostrata_*` session/worktree stamping; blocks in `strictMode=true`, warns in `strictMode=false`)
-- `post_tool_call` / `transform_tool_result` — runs `runWorkingSetToolCycle` + `workingSetInjection`
-- `on_session_start` / `on_session_end` — runs `lifecycleHookStep` (`neurostrata_session_report`) + session-start Golden Rules/handoffs
-- `subagent_start` — delegates to `handleHookEvent(SubagentStart)` to deliver Golden Rules / task context
+- `pre_tool_call` — delegates to `@neurostrata/plugin-core` `handleHookEvent(PreToolUse)` against the live daemon (`neurostrata_guard_validate`, read-only shell exemption, `neurostrata_*` session/worktree stamping; blocks in `strictMode=true`, warns in `strictMode=false`). When the bridge returns `modifiedArgs`, the shim emits `{"action":"modify","args":...}`.
+- `post_tool_call` — runs `runWorkingSetToolCycle` + `workingSetInjection`
+- `pre_llm_call` — verified context-consumer hook (`{"context": ...}`) for prompt-time context injection
+- `post_llm_call` — post-LLM observer hook
+- `on_session_start` / `on_session_end` — run `lifecycleHookStep` (`neurostrata_session_report`) + session-start Golden Rules/handoffs
+- `subagent_start` / `subagent_stop` — observer hooks for subagent lifecycle; context delivery is verified via `pre_llm_call` (and session-start injection), not by assuming `subagent_start` consumes returned `context`
 
 No in-memory authoritative state; durable state is daemon/file-backed.
 
 ## Install / Wiring
 
 Installed automatically by NeuroStrata MCP auto-install (`hooks install` / `get_snapshot` / `bootstrap`) to a single active location — preferring the active Hermes profile (`HERMES_HOME` or `~/.hermes/plugins/neurostrata/`, enabling `neurostrata` in `config.yaml` via validated YAML parsing), falling back to project-local `.hermes/plugins/neurostrata/` when no profile exists. Node.js >= 22.13 is required; missing/too-old Node is reported explicitly and install is skipped.
+
+Caveats:
+
+- Gateway-backed Hermes sessions load project-local plugins only when `HERMES_ENABLE_PROJECT_PLUGINS=1` is set (or when using the active `~/.hermes` / `HERMES_HOME` profile install).
+- `enable_hermes_plugin_in_config` round-trips `config.yaml` via `serde_yaml` (preserving semantics, not comments/formatting).

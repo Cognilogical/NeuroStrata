@@ -134,11 +134,7 @@ def call_bridge(input_data: dict, project_root: str, config: dict = None) -> dic
     nested_payload = payload.get("payload")
     if isinstance(nested_payload, dict):
         hook_event_name = nested_payload.get("hook_event_name")
-    timeout = (
-        GUARD_TIMEOUT_SECONDS
-        if hook == "pre_tool_call" or hook_event_name == "on_tool_start"
-        else NON_GUARD_TIMEOUT_SECONDS
-    )
+    timeout = GUARD_TIMEOUT_SECONDS if hook == "pre_tool_call" else NON_GUARD_TIMEOUT_SECONDS
 
     try:
         proc = subprocess.Popen(

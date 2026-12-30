@@ -65,6 +65,7 @@ case "${OS:-}:$(uname -s 2>/dev/null || echo unknown)" in
   Windows_NT:*|*:MINGW*|*:MSYS*|*:CYGWIN*)
     # Exclude adapter sourcemaps only; core map stays checked when present.
     for d in "${adapters[@]}"; do map_exclude+=(":!$d/dist/*.map"); done
+    map_exclude+=(":!plugins/nous-hermes/dist/*.map")
     mode="windows-adapter-maps-excluded"
     ;;
 esac

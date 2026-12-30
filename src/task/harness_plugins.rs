@@ -3640,6 +3640,9 @@ fn install_nous_hermes_plugin(
 
     if install_project {
         let plugin_dir = project_hermes_dir.join("plugins").join("neurostrata");
+        warnings.push(
+            "Nous Hermes plugin installed to project-local .hermes/plugins/neurostrata/. Gateway-backed Hermes sessions only load project-local plugins when HERMES_ENABLE_PROJECT_PLUGINS=1 is set (or use an active ~/.hermes profile / HERMES_HOME).".to_string(),
+        );
         if install_nous_hermes_plugin_files(&plugin_dir, project_root, warnings) {
             let legacy = project_hermes_dir.join("plugins").join("neurostrata.json");
             if legacy.exists() {

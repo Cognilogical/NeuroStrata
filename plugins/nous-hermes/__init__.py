@@ -20,8 +20,6 @@ except ImportError:  # pragma: no cover - test/standalone import path
 _HOOK_SPECS = [
     ("pre_tool_call", "before_tool", "pre_tool_call", True),
     ("post_tool_call", "after_tool", "post_tool_call", False),
-    ("on_tool_start", "before_tool", "pre_tool_call", True),
-    ("transform_tool_result", "after_tool", "post_tool_call", False),
     ("pre_llm_call", "before_tool", "pre_llm_call", False),
     ("post_llm_call", "after_tool", "post_llm_call", False),
     ("on_session_start", "session_start", "session_start", False),
@@ -193,7 +191,10 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                 extra["additionalContext"] = bridge_result["context"]
                 extra["context"] = bridge_result["context"]
             if isinstance(bridge_result.get("modifiedArgs"), dict):
-                extra["modifiedArgs"] = bridge_result["modifiedArgs"]
+                modified = bridge_result["modifiedArgs"]
+                out: dict[str, Any] = {"action": "modify", "args": modified}
+                out.update(extra)
+                return out
             return _allow(extra)
 
         return handler

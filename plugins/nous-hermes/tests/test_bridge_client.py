@@ -86,7 +86,7 @@ class TestNodeGuard(unittest.TestCase):
                 input_json = mock_proc.communicate.call_args[1]["input"]
                 import json
                 payload = json.loads(input_json)
-                self.assertEqual(payload["projectRoot"], "/tmp/project")
+                self.assertEqual(payload["projectRoot"], str(Path("/tmp/project").resolve()))
                 self.assertEqual(payload.get("sessionId"), "test-session-123")
 
     def test_call_bridge_guard_timeout_for_pre_tool_call(self):
@@ -103,7 +103,7 @@ class TestNodeGuard(unittest.TestCase):
                         )
                     self.assertEqual(mock_proc.communicate.call_args.kwargs["timeout"], 5.0)
 
-    def test_call_bridge_guard_timeout_for_on_tool_start(self):
+    def test_call_bridge_non_guard_timeout_for_on_tool_start_event_name(self):
         with patch("shutil.which", return_value="/usr/bin/node"):
             with patch.object(bridge_client, "_probe_version", return_value=(22, 13, "22.13.0")):
                 with patch("subprocess.Popen") as mock_popen:
@@ -115,7 +115,7 @@ class TestNodeGuard(unittest.TestCase):
                             {"v": 1, "op": "before_tool", "hook": "something_else", "payload": {"hook_event_name": "on_tool_start"}},
                             "/tmp/project",
                         )
-                    self.assertEqual(mock_proc.communicate.call_args.kwargs["timeout"], 5.0)
+                    self.assertEqual(mock_proc.communicate.call_args.kwargs["timeout"], 3.0)
 
     def test_call_bridge_non_guard_timeout_for_subagent_start(self):
         with patch("shutil.which", return_value="/usr/bin/node"):
@@ -178,8 +178,6 @@ class TestShimHookRegistration(unittest.TestCase):
         expected = {
             "pre_tool_call",
             "post_tool_call",
-            "on_tool_start",
-            "transform_tool_result",
             "pre_llm_call",
             "post_llm_call",
             "on_session_start",
@@ -215,8 +213,6 @@ class TestShimHookRegistration(unittest.TestCase):
         self.assertEqual(set(registered.keys()), {
             "pre_tool_call",
             "post_tool_call",
-            "on_tool_start",
-            "transform_tool_result",
             "pre_llm_call",
             "post_llm_call",
             "on_session_start",
@@ -266,23 +262,6 @@ class TestShimNodeMissingBehavior(unittest.TestCase):
         """pre_tool_call in non-strict mode should fail-soft and allow."""
         nous_hermes_shim.register(self.fake_ctx, config={"strictMode": False})
         hook = self.registered_hooks["pre_tool_call"]
-        result = hook(payload={"tool": "write"})
-        self.assertEqual(result.get("action"), "allow")
-
-    @patch("shutil.which", return_value=None)
-    def test_on_tool_start_blocks_when_strict_and_node_missing(self, mock_which):
-        """on_tool_start is now a guard; strict mode blocks when node is missing."""
-        nous_hermes_shim.register(self.fake_ctx, config={"strictMode": True})
-        hook = self.registered_hooks["on_tool_start"]
-        result = hook(payload={"tool": "write"})
-        self.assertEqual(result.get("action"), "block")
-        self.assertIn("Install Node.js", result.get("reason", ""))
-
-    @patch("shutil.which", return_value=None)
-    def test_on_tool_start_allows_when_not_strict(self, mock_which):
-        """on_tool_start in non-strict mode should fail-soft and allow."""
-        nous_hermes_shim.register(self.fake_ctx, config={"strictMode": False})
-        hook = self.registered_hooks["on_tool_start"]
         result = hook(payload={"tool": "write"})
         self.assertEqual(result.get("action"), "allow")
 
@@ -357,6 +336,57 @@ class TestShimBridgeErrorBehavior(unittest.TestCase):
                 self.assertEqual(result.get("action"), "allow")
 
 
+
+class TestShimModifyAction(unittest.TestCase):
+    """Test pre_tool_call modify passthrough and block precedence."""
+
+    def setUp(self):
+        bridge_client._reset_node_cache()
+        self.fake_ctx = MagicMock()
+        self.registered_hooks = {}
+
+        def register_hook(name, callback):
+            self.registered_hooks[name] = callback
+
+        self.fake_ctx.register_hook = register_hook
+
+    def tearDown(self):
+        bridge_client._reset_node_cache()
+
+    @patch("shutil.which", return_value="/usr/bin/node")
+    @patch("subprocess.Popen")
+    def test_pre_tool_call_returns_modify_when_bridge_returns_modified_args(self, mock_popen, mock_which):
+        with patch.object(bridge_client, "_probe_version", return_value=(22, 13, "22.13.0")):
+            mock_proc = MagicMock()
+            mock_proc.communicate.return_value = (
+                '{"ok": true, "result": {"decision": "allow", "modifiedArgs": {"command": "echo safe"}}}',
+                "",
+            )
+            mock_popen.return_value = mock_proc
+            with patch("pathlib.Path.exists", return_value=True):
+                nous_hermes_shim.register(self.fake_ctx, config={"strictMode": True})
+                hook = self.registered_hooks["pre_tool_call"]
+                result = hook(payload={"tool": "bash", "args": {"command": "echo hi"}})
+                self.assertEqual(result.get("action"), "modify")
+                self.assertEqual(result.get("args"), {"command": "echo safe"})
+                self.assertNotIn("modifiedArgs", result)
+
+    @patch("shutil.which", return_value="/usr/bin/node")
+    @patch("subprocess.Popen")
+    def test_pre_tool_call_blocks_even_when_modified_args_present(self, mock_popen, mock_which):
+        with patch.object(bridge_client, "_probe_version", return_value=(22, 13, "22.13.0")):
+            mock_proc = MagicMock()
+            mock_proc.communicate.return_value = (
+                '{"ok": true, "result": {"decision": "block", "message": "nope", "modifiedArgs": {"command": "echo safe"}}}',
+                "",
+            )
+            mock_popen.return_value = mock_proc
+            with patch("pathlib.Path.exists", return_value=True):
+                nous_hermes_shim.register(self.fake_ctx, config={"strictMode": True})
+                hook = self.registered_hooks["pre_tool_call"]
+                result = hook(payload={"tool": "bash"})
+                self.assertEqual(result.get("action"), "block")
+                self.assertEqual(result.get("reason"), "nope")
 class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
     def setUp(self):
         bridge_client._reset_node_cache()

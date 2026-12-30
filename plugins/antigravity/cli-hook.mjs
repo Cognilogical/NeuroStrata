@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import plugin, {
   initialize,
   isSubagentEvent,
@@ -197,7 +197,7 @@ function normalizeAntigravityToolCall(event) {
   }
 }
 
-function buildOverwrite(nativeArgs, updatedInput, promptSourceKey) {
+export function buildOverwrite(nativeArgs, updatedInput, promptSourceKey) {
   if (!updatedInput || typeof updatedInput !== 'object') return undefined
   const overwrite = {}
   if (
@@ -206,6 +206,13 @@ function buildOverwrite(nativeArgs, updatedInput, promptSourceKey) {
     updatedInput.prompt !== nativeArgs[promptSourceKey]
   ) {
     overwrite[promptSourceKey] = updatedInput.prompt
+  }
+  if (
+    nativeArgs.CommandLine !== undefined &&
+    typeof updatedInput.command === 'string' &&
+    updatedInput.command !== nativeArgs.CommandLine
+  ) {
+    overwrite.CommandLine = updatedInput.command
   }
   // Forward only keys that actually changed relative to the native args
   // (excluding synthetic normalization keys added by this runner).
@@ -451,18 +458,21 @@ async function main() {
   await mod.hookReplyWritten?.()
 }
 
-main().catch(async (err) => {
-  const reason = String(err)
-  process.stderr.write(reason + '\n')
-  const failed = (failedEventName ?? 'PreToolUse').toLowerCase()
-  if (failed === 'pretooluse') {
-    await writeStdout(
-      JSON.stringify({
-        decision: 'deny',
-        reason: `NeuroStrata hook runner failed: ${reason}`
-      })
-    )
-    return
-  }
-  await writeStdout('{}')
-})
+const isMain =
+  !!process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href
+if (isMain)
+  main().catch(async (err) => {
+    const reason = String(err)
+    process.stderr.write(reason + '\n')
+    const failed = (failedEventName ?? 'PreToolUse').toLowerCase()
+    if (failed === 'pretooluse') {
+      await writeStdout(
+        JSON.stringify({
+          decision: 'deny',
+          reason: `NeuroStrata hook runner failed: ${reason}`
+        })
+      )
+      return
+    }
+    await writeStdout('{}')
+  })

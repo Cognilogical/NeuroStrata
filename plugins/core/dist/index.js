@@ -8315,8 +8315,7 @@ async function resolveActiveTaskFromDaemonInner(namespace, preferredTaskId, with
     const projectRoot = worktree
         ? mutationWorktreeRoot(worktree)
         : effectiveProjectRoot(config);
-    const scopedTaskId = preferredTaskId ??
-        (session ? readActiveTaskId(projectRoot, session) : null);
+    const scopedTaskId = preferredTaskId ?? (session ? readActiveTaskId(projectRoot, session) : null);
     try {
         const listArgs = {
             namespace,

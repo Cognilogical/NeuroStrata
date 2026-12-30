@@ -12,6 +12,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { buildOverwrite } from './cli-hook.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -379,5 +380,14 @@ describe('@neurostrata/antigravity-plugin cli-hook contract', () => {
       await daemon.close()
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test('buildOverwrite maps updated command to Antigravity CommandLine', () => {
+    const out = buildOverwrite(
+      { CommandLine: 'echo hi', Cwd: '/tmp' },
+      { command: 'echo safe', Cwd: '/tmp' },
+      undefined
+    )
+    assert.deepEqual(out, { CommandLine: 'echo safe' })
   })
 })
