@@ -155,16 +155,31 @@ mod tests {
         }
     }
 
-    /// Once kept, the shapes are not compiled again.
+    /// Once kept, the shapes are not compiled again, on this thread or any
+    /// other: the cache is shared by the process, not kept per thread.
     #[test]
     fn the_shapes_are_compiled_once() {
         use ontobug::validate::shapes_compiled_on_this_thread as compiled;
-        let data = "@prefix ex: <http://example.org/> .\nex:a a ex:Thing .\n";
-        let _ = check_embedded_shapes(data);
+        const DATA: &str = "@prefix ex: <http://example.org/> .\nex:a a ex:Thing .\n";
+        let _ = check_embedded_shapes(DATA);
         let before = compiled();
-        let _ = check_embedded_shapes(data);
-        let _ = check_embedded_shapes(data);
+        let _ = check_embedded_shapes(DATA);
+        let _ = check_embedded_shapes(DATA);
         assert_eq!(compiled(), before);
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let before = compiled();
+                    let _ = check_embedded_shapes(DATA);
+                    compiled() - before
+                })
+            })
+            .collect();
+        let deltas: Vec<usize> = threads
+            .into_iter()
+            .map(|thread| thread.join().expect("thread runs"))
+            .collect();
+        assert_eq!(deltas, [0; 4]);
     }
 
     const NT_SHAPES: &str = "\

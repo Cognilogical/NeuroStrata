@@ -1,5 +1,7 @@
-//! Tests of the embedded SHACL shapes as `validate_memory` runs them: kept
-//! compiled shapes answer as a fresh parse does.
+//! Tests of the embedded SHACL shapes as `validate_memory` runs them: for
+//! fixtures whose answer is fixed, kept compiled shapes answer as a fresh
+//! parse does. The exception is a procedure's trigger message, which the
+//! parser picks in no set order; its test accepts either pick.
 
 use serde_json::{json, Value};
 
