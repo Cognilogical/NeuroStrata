@@ -395,3 +395,15 @@ async fn a_test_store_built_under_a_temporary_home_still_searches_after_it_is_go
         .expect("a vector search still runs after the temporary home is gone");
     assert_eq!(result_ids(&hits), vec!["row".to_string()]);
 }
+
+/// Two test databases in one folder never share an embedder config folder.
+#[test]
+fn two_test_stores_in_one_folder_keep_separate_embedder_configs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = LadybugStore::for_testing(dir.path().join("a"), 4).expect("open first");
+    let second = LadybugStore::for_testing(dir.path().join("b"), 4).expect("open second");
+    assert_ne!(first.embed_config_dir, second.embed_config_dir);
+    for store in [&first, &second] {
+        assert!(store.embed_config_dir.starts_with(dir.path()));
+    }
+}
