@@ -11706,9 +11706,16 @@ pub async fn handle_task_update(
             // in_progress under the claim of whoever blocked it.
             let from_blocked = from == Status::Blocked;
             let unclaimed = claim::is_unheld(task.payload.metadata.get("task"));
-            // A stored `unknown` (the absent sentinel) names no one either.
-            let unassigned = task.claim_fields().assignee.is_none_or(no_name);
-            let new_assignee = if claiming && unclaimed && unassigned {
+            // A stored `unknown` (the absent sentinel) or an earlier session's
+            // generated token names no one either.
+            let unassigned = task
+                .claim_fields()
+                .assignee
+                .is_none_or(|a| no_name(a) || claim::is_session_token(a.trim()));
+            // A blocked row an older version left held is released below,
+            // and the release clears its assignee: label that claim too.
+            let releasing = from_blocked && !unclaimed;
+            let new_assignee = if claiming && ((unclaimed && unassigned) || releasing) {
                 // A claimer without a name (none, blank or `unknown`) is
                 // labelled by its session's token, never its raw id.
                 assignee
@@ -49869,8 +49876,10 @@ mod tests {
     #[tokio::test]
     async fn a_blank_assignee_on_an_update_claim_stores_the_token() {
         // `unknown` is the absent sentinel and names no one either, passed
-        // or already stored on the row.
+        // or already stored on the row; so does an earlier session's token.
+        let earlier = claim::opaque_session_token("ses_old");
         for (stored, no_name) in [
+            (Some(earlier.as_str()), ""),
             (None, "  "),
             (None, "unknown"),
             (Some("unknown"), "unknown"),
@@ -51293,6 +51302,12 @@ mod tests {
         assert_eq!(
             archived["ended"]["by"]["session_id"], "ses_b",
             "the forced release records who forced it: {task}"
+        );
+        // The release cleared the old name; the new claimer gets its token.
+        assert_eq!(
+            task["assignee"],
+            json!(claim::opaque_session_token("ses_b")),
+            "{task}"
         );
     }
 

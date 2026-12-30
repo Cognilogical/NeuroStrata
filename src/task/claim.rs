@@ -1274,7 +1274,7 @@ fn recorded_holder_sessions(task: Option<&Value>) -> impl Iterator<Item = &str> 
 }
 
 /// Whether `value` has the exact shape [`opaque_session_token`] writes.
-fn is_session_token(value: &str) -> bool {
+pub fn is_session_token(value: &str) -> bool {
     value.strip_prefix("sid:").is_some_and(|hex| {
         hex.len() == 16
             && hex
