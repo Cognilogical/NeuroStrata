@@ -981,6 +981,11 @@ fn session_start_rules_within(golden_rules: &[SearchResult], budget: usize) -> V
                 let (kept, left_out) =
                     pack_golden_rules_within(golden_rules, budget - short, budget, render);
                 let fits = golden_rules_short_notice(left_out.len()).len() + 1;
+                // A count whose notice no longer fits the budget (a tenth
+                // rule left out lengthens it) keeps the earlier packing.
+                if fits > budget {
+                    break;
+                }
                 (golden, dropped_ids) = (kept, left_out);
                 if fits <= short {
                     break;
