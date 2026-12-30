@@ -1893,3 +1893,38 @@ for (const newFirst of [false, true])
         )
       })
   )
+
+test("claude: another session's failing report leaves the rules of the others tracked", () =>
+  withHooks(async ({ state, hook }) => {
+    state.rules = ['r1', 'r2'].map((id) => ({ id, text: id.repeat(3000) }))
+    const shows = async (name, extra) => {
+      const reply = await hook(name, extra)
+      const text = reply.hookSpecificOutput?.additionalContext ?? ''
+      return state.rules
+        .filter((rule) => text.includes(rule.text))
+        .map(({ id }) => id)
+        .join()
+    }
+    state.failingSession = 'ses-a'
+    await shows('SessionStart', { source: 'compact', session_id: 'ses-a' })
+    // Running before the failure, and starting during it.
+    for (const start of [false, true]) {
+      const own = { session_id: `ses-${start}` }
+      const first = start
+        ? await shows('SessionStart', { source: 'startup', ...own })
+        : await shows('PostToolUse', own)
+      assert.equal(first, 'r1')
+      assert.equal(await shows('PostToolUse', own), 'r2')
+      assert.equal(await shows('PostToolUse', own), '')
+    }
+    assert.ok(
+      state.reports.some((r) => r.session_id === 'ses-true'),
+      'the new session is reported'
+    )
+    const failing = { session_id: 'ses-a' }
+    assert.equal(await shows('PostToolUse', failing), 'r1')
+    assert.equal(await shows('PostToolUse', failing), 'r1')
+    state.failingSession = null
+    assert.equal(await shows('PostToolUse', failing), 'r1')
+    assert.equal(await shows('PostToolUse', failing), 'r2')
+  }))

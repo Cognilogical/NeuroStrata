@@ -42,7 +42,14 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         }
         if (state.status === 'hang') return
         reports.push(call.report)
-        const reply = { ok: state.status === 200, did: [], skipped: null }
+        const reply = {
+          ok: state.status === 200,
+          did: [],
+          skipped: null,
+          ...(state.failing === call.report.session_id
+            ? { ok: false, error: 'busy' }
+            : {})
+        }
         res.writeHead(state.status, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify(
@@ -700,6 +707,78 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       assert.ok(ids.includes('ses-first'), ids.join())
       assert.ok(!ids.includes('ses-0'), ids.join())
     } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a report the daemon answers with an error holds up only its own session and its pair', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      d.state.failing = 'ses-a'
+      queuePendingSessionEvent(root, report('end', 'ses-a'))
+      queuePendingSessionEvent(root, report('compact', 'ses-b'))
+      queuePendingSessionEvent(root, {
+        ...report('start', 'ses-c'),
+        replaces: 'ses-a'
+      })
+      queuePendingSessionEvent(root, report('compact', 'ses-c'))
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const sent = () => d.reports.splice(0).map((r) => r.session_id)
+      assert.equal(await client.flushSessionEvents(root), false)
+      assert.deepEqual(sent(), ['ses-a', 'ses-b'])
+      const own = await client.sendSessionEvent(report('end', 'ses-c'), root)
+      assert.equal(own.ok, false, 'waits behind its own earlier reports')
+      assert.deepEqual(sent(), ['ses-a'])
+      const other = await client.sendSessionEvent(report('end', 'ses-d'), root)
+      assert.equal(other.ok, true)
+      assert.deepEqual(sent(), ['ses-a', 'ses-d'])
+      assert.deepEqual(
+        [
+          await client.recallEpochUnsure('ses-b'),
+          await client.recallEpochUnsure('ses-a'),
+          await client.recallEpochUnsure('ses-c'),
+          await client.recallEpochUnsure('ses-parent', 'ses-c')
+        ],
+        // An end empties no context.
+        [false, false, true, true]
+      )
+      d.state.failing = null
+      d.reports.length = 0
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports.map((r) => `${r.kind}:${r.session_id}`),
+        ['end:ses-a', 'start:ses-c', 'compact:ses-c', 'end:ses-c']
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a report queue that cannot be read leaves every session unsure', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      client.watchPendingSessionEvents(root)
+      const file = join(root, '.NeuroStrata', 'active_session.json')
+      writeFileSync(file, '{ "pending_events": [')
+      assert.equal(await client.recallEpochUnsure('ses-a'), true)
+      const sent = await client.sendSessionEvent(report('end', 'ses-b'), root)
+      assert.equal(sent.ok, true, 'a new report still goes out')
+      writeFileSync(file, '{}')
+      assert.equal(await client.recallEpochUnsure('ses-a'), false)
+    } finally {
+      d.close()
       rmSync(root, { recursive: true, force: true })
     }
   })

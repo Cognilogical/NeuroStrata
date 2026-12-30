@@ -2672,6 +2672,8 @@ export interface SessionEventResult {
   ok: boolean
   status: number
   handoffs?: SessionHandoff[]
+  /** The daemon answered with an error about this report alone. */
+  answered?: boolean
 }
 
 function escapeHandoffText(value: string): string {
@@ -3053,6 +3055,10 @@ function eventTimeMs(raw: unknown): number {
   return Date.parse(s.replace(' ', 'T'))
 }
 
+/** The sessions whose other reports must keep their order with this one. */
+const reportSessions = (body: SessionEventBody): string[] =>
+  [body.session_id, body.replaces].filter((id) => id !== undefined)
+
 /** Whether the report says that the session's context was emptied. */
 function reportsReset({ kind, reason }: SessionEventBody): boolean {
   return (
@@ -3230,14 +3236,15 @@ export function queuePendingSessionEvent(
   )
 }
 
+/** The queued reports; null when the file could not be read. */
 function readPendingSessionEvents(
   projectRoot: string,
   now: number,
   cap: number = SESSION_EVENT_PENDING_MAX,
   owned?: (e: PendingSessionEvent) => boolean
-): PendingSessionEvent[] {
+): PendingSessionEvent[] | null {
   let pending: PendingSessionEvent[] = []
-  mutateSessionFileLocked(
+  const read = mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
@@ -3251,7 +3258,7 @@ function readPendingSessionEvents(
       return undefined
     }
   )
-  return pending
+  return read || !existsSync(sessionStatePath(projectRoot)) ? pending : null
 }
 
 function dropPendingSessionEvent(
@@ -3325,7 +3332,7 @@ function decodeSessionReportReply(
   if (fields.skipped === 'folder not authorized')
     return { ok: false, status: 403 }
   if (fields.error !== undefined && fields.error !== null)
-    return { ok: false, status: 503 }
+    return { ok: false, status: 503, answered: true }
   if (fields.ok !== true) return { ok: false, status: 200 }
   if (!Array.isArray(fields.handoffs)) return { ok: true, status: 200 }
   const handoffs = fields.handoffs.filter(
@@ -3406,7 +3413,7 @@ export class NeuroStrataMCPClient {
   /** Project folder with pending lifecycle reports to flush before next call. */
   private pendingRoot: string | null = null
   /** Lifecycle reports that empty context, sent but not answered yet. */
-  private reportsInFlight = 0
+  private readonly reportsInFlight = new Set<SessionEventBody>()
   /** Daemon context epoch last seen per bounded session key.
    *  a clear or compaction in another process advances it, so a touch
    *  sends the stale known_epoch and the daemon re-sends what the caller
@@ -3543,20 +3550,36 @@ export class NeuroStrataMCPClient {
 
   /** Send one lifecycle report as MCP tool call; never throws. */
   async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
-    this.reportsInFlight++
+    this.reportsInFlight.add(body)
     try {
       return await this.postSessionEventOnce(body)
     } finally {
-      this.reportsInFlight--
+      this.reportsInFlight.delete(body)
     }
   }
 
-  /** True when a context-emptying report is queued/in flight, so epoch is
-   *  unsure, or when `timeoutMs` ran out before that was known. */
-  async recallEpochUnsure(timeoutMs?: number): Promise<boolean> {
+  /** True when a report other than an end is queued or in flight for this
+   *  session or agent, so the daemon may not have its reset yet, or when that
+   *  is not known: the queue can't be read, or `timeoutMs` ran out. */
+  async recallEpochUnsure(
+    sessionId?: string | null,
+    agentId?: string | null,
+    timeoutMs?: number
+  ): Promise<boolean> {
     if (!(await finishedWithin(this.flushWatchedSessionEvents(), timeoutMs)))
       return true
-    return this.pendingRoot !== null || this.reportsInFlight > 0
+    const names = ({ kind, session_id: id }: SessionEventBody): boolean =>
+      kind !== 'end' && (id === sessionId || id === agentId)
+    if ([...this.reportsInFlight].some(names)) return true
+    if (this.pendingRoot === null) return false
+    const owned = (e: PendingSessionEvent): boolean => this.ownsReport(e)
+    const queued = readPendingSessionEvents(
+      this.pendingRoot,
+      Date.now(),
+      Number.POSITIVE_INFINITY,
+      owned
+    )
+    return queued?.some((e) => owned(e) && names(e.body)) ?? true
   }
 
   /** The daemon's context epoch this process last saw for a session, if
@@ -3634,11 +3657,15 @@ export class NeuroStrataMCPClient {
     const auth = sessionEventAuthBinding(this.endpoint, this.token)
     // At cap, flush older reports first; if still full of foreign-bound reports, keep over cap.
     let entry: PendingSessionEvent | null = null
-    const pendingAtCap =
-      readPendingSessionEvents(projectRoot, now).length >=
+    const atCap = () =>
+      (readPendingSessionEvents(projectRoot, now)?.length ?? 0) >=
       SESSION_EVENT_PENDING_MAX
+    /** Whether this report must wait behind what a flush left. */
+    const waits = (held: Set<string> | null) =>
+      held === null || reportSessions(body).some((id) => held.has(id))
+    const pendingAtCap = atCap()
     if (pendingAtCap) {
-      if (!(await this.flushSessionEvents(projectRoot))) {
+      if (waits(await this.sendQueuedReports(projectRoot))) {
         const queued = enqueuePendingSessionEvent(
           projectRoot,
           body,
@@ -3652,10 +3679,7 @@ export class NeuroStrataMCPClient {
         return { ok: false, status: 0 }
       }
     }
-    const stillAtCap =
-      pendingAtCap &&
-      readPendingSessionEvents(projectRoot, now).length >=
-        SESSION_EVENT_PENDING_MAX
+    const stillAtCap = pendingAtCap && atCap()
     // Persist before posting: a runner killed mid-request must not lose
     // the report (issue #767 / neurostrata-a6q2).
     entry = enqueuePendingSessionEvent(
@@ -3667,7 +3691,7 @@ export class NeuroStrataMCPClient {
       stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX,
       !this.token
     )
-    if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
+    if (waits(await this.sendQueuedReports(projectRoot, entry?.id))) {
       if (entry) this.pendingRoot = projectRoot
       return { ok: false, status: 0 }
     }
@@ -3721,22 +3745,29 @@ export class NeuroStrataMCPClient {
   /**
    * Sends the reports pending for `projectRoot`, oldest first, removing each
    * from the file once the daemon answers it. Returns false when a report
-   * is still retriable (see sessionEventRetriable); that report and the
-   * later ones stay. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
+   * is still retriable (see sessionEventRetriable). That report stays, and
+   * so do all later ones; after an answer that names an error only those of
+   * its session and of the session it replaces or is replaced by. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
    * a flush of several reports can take longer. A report is not resent
    * once the daemon answered it 2xx, except for a reply `error` or an older
    * daemon, because the daemon may have applied it; but two runners can
    * still send the same report, and a replay is not always a no-op (a
    * repeated start, compact or clear starts the recall epoch over again).
-   *
-   * `excludeId` skips one entry that the caller is already sending, so the
-   * same report is not posted twice in one call while still letting earlier
-   * pending reports go first.
    */
-  async flushSessionEvents(
+  async flushSessionEvents(projectRoot: string): Promise<boolean> {
+    return (await this.sendQueuedReports(projectRoot))?.size === 0
+  }
+
+  /**
+   * As `flushSessionEvents`. Returns the sessions whose reports must still
+   * wait, or null when every report must. `excludeId` skips one entry that the
+   * caller is already sending, so the same report is not posted twice in one
+   * call while still letting earlier pending reports go first.
+   */
+  private async sendQueuedReports(
     projectRoot: string,
     excludeId?: string
-  ): Promise<boolean> {
+  ): Promise<Set<string> | null> {
     const now = Date.now()
     const owned = (e: PendingSessionEvent): boolean => this.ownsReport(e)
     const pending = readPendingSessionEvents(
@@ -3745,14 +3776,21 @@ export class NeuroStrataMCPClient {
       Number.POSITIVE_INFINITY,
       owned
     )
-    this.pendingRoot = null
+    const held = new Set<string>()
+    // An unread queue may still hold a reset.
+    this.pendingRoot = pending === null ? projectRoot : null
     // Only reports queued under this client's authority go out with its
     // token (P2-11): a planted or missing-auth entry is never delivered by a
     // tokened client. Legacy no-auth entries are accepted only for no-token
     // clients (cannot bypass a real token binding).
-    for (const e of pending) {
+    for (const e of pending ?? []) {
       if (excludeId && e.id === excludeId) continue
       if (!owned(e)) continue
+      const sessions = reportSessions(e.body)
+      if (sessions.some((id) => held.has(id))) {
+        for (const id of sessions) held.add(id)
+        continue
+      }
       // The body is built first (its excerpt is read from the transcript,
       // which can stall), then the age is checked right before the send:
       // slow answers or a slow read may have carried the report past the
@@ -3778,12 +3816,14 @@ export class NeuroStrataMCPClient {
       if (e.body.kind === 'compact') rememberStartHandoffs(e.body, result)
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
-        return false
+        if (!result.answered) return null
+        for (const id of sessions) held.add(id)
+        continue
       }
       dropPendingSessionEvent(projectRoot, e.id, now, owned)
       if (e.body.kind !== 'compact') rememberStartHandoffs(e.body, result)
     }
-    return true
+    return held
   }
 
   /** Bind the folder whose pending reports go out before the next call. */
@@ -8782,7 +8822,9 @@ async function preparePlanCall(
   // does not wait to find out.
   const stateless =
     opts.stateless ||
-    (await client.recallEpochUnsure?.(opts.timeoutMs).catch(() => true))
+    (await client
+      .recallEpochUnsure?.(opts.sessionId, opts.agentId, opts.timeoutMs)
+      .catch(() => true))
   const sessionId = stateless ? undefined : opts.sessionId || undefined
   const session: TouchSession = sessionId
     ? touchSession(sessionId, opts.agentId)

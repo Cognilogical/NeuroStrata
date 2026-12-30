@@ -685,6 +685,8 @@ export interface SessionEventResult {
     ok: boolean;
     status: number;
     handoffs?: SessionHandoff[];
+    /** The daemon answered with an error about this report alone. */
+    answered?: boolean;
 }
 /**
  * The handoffs a starting session should read first, one line each; empty
@@ -712,7 +714,7 @@ export declare class NeuroStrataMCPClient {
     /** Project folder with pending lifecycle reports to flush before next call. */
     private pendingRoot;
     /** Lifecycle reports that empty context, sent but not answered yet. */
-    private reportsInFlight;
+    private readonly reportsInFlight;
     /** Daemon context epoch last seen per bounded session key.
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
@@ -749,9 +751,10 @@ export declare class NeuroStrataMCPClient {
     callTool(name: string, args: unknown, timeoutMs?: number, skipReports?: boolean): Promise<string>;
     /** Send one lifecycle report as MCP tool call; never throws. */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
-    /** True when a context-emptying report is queued/in flight, so epoch is
-     *  unsure, or when `timeoutMs` ran out before that was known. */
-    recallEpochUnsure(timeoutMs?: number): Promise<boolean>;
+    /** True when a report other than an end is queued or in flight for this
+     *  session or agent, so the daemon may not have its reset yet, or when that
+     *  is not known: the queue can't be read, or `timeoutMs` ran out. */
+    recallEpochUnsure(sessionId?: string | null, agentId?: string | null, timeoutMs?: number): Promise<boolean>;
     /** The daemon's context epoch this process last saw for a session, if
      *  any. Unknown after a restart: the touch then sends no known_epoch and
      *  its reply gives the value (F0373). */
@@ -768,19 +771,23 @@ export declare class NeuroStrataMCPClient {
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
      * from the file once the daemon answers it. Returns false when a report
-     * is still retriable (see sessionEventRetriable); that report and the
-     * later ones stay. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
+     * is still retriable (see sessionEventRetriable). That report stays, and
+     * so do all later ones; after an answer that names an error only those of
+     * its session and of the session it replaces or is replaced by. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
      * a flush of several reports can take longer. A report is not resent
      * once the daemon answered it 2xx, except for a reply `error` or an older
      * daemon, because the daemon may have applied it; but two runners can
      * still send the same report, and a replay is not always a no-op (a
      * repeated start, compact or clear starts the recall epoch over again).
-     *
-     * `excludeId` skips one entry that the caller is already sending, so the
-     * same report is not posted twice in one call while still letting earlier
-     * pending reports go first.
      */
-    flushSessionEvents(projectRoot: string, excludeId?: string): Promise<boolean>;
+    flushSessionEvents(projectRoot: string): Promise<boolean>;
+    /**
+     * As `flushSessionEvents`. Returns the sessions whose reports must still
+     * wait, or null when every report must. `excludeId` skips one entry that the
+     * caller is already sending, so the same report is not posted twice in one
+     * call while still letting earlier pending reports go first.
+     */
+    private sendQueuedReports;
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;

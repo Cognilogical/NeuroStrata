@@ -588,7 +588,8 @@ const NO_CLAIM = 'session not evidenced in reporting folder'
 /** The daemon's reply to a session report, and what the report does to the
  *  record. Without `state.holdsClaim` the session holds no claim. A daemon
  *  with `state.oldCompact` starts nothing over for a compaction it skips.
- *  `state.reportReply` answers in place of all that. */
+ *  Every report of `state.failingSession` fails; `state.reportReply` answers
+ *  in place of all that. */
 function answerReport(state, report) {
   const { kind, reason, session_id: sessionId, recall_only: only } = report
   const resets =
@@ -598,6 +599,9 @@ function answerReport(state, report) {
     !only && !state.holdsClaim && (kind === 'compact' || kind === 'end')
   const reply =
     state.reportReply ??
+    (sessionId === state.failingSession
+      ? { ok: false, error: 'busy' }
+      : null) ??
     (only
       ? { ok: true, recall_only: true }
       : claimless

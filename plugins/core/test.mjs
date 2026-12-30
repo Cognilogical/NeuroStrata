@@ -19564,7 +19564,7 @@ describe('session reports go to the daemon as an MCP tool call', () => {
     [
       'error set',
       replying({ ok: false, did: [], skipped: null, error: 'store busy' }),
-      { ok: false, status: 503, kept: true }
+      { ok: false, status: 503, answered: true, kept: true }
     ],
     [
       'error set with ok true and handoffs (a partial start)',
@@ -19575,7 +19575,7 @@ describe('session reports go to the daemon as an MCP tool call', () => {
         error: 'second task failed',
         handoffs: HANDOFFS
       }),
-      { ok: false, status: 503, kept: true }
+      { ok: false, status: 503, answered: true, kept: true }
     ],
     [
       'ok false with handoffs and no error',
@@ -19656,6 +19656,7 @@ describe('session reports go to the daemon as an MCP tool call', () => {
       try {
         const want = { ok: expect.ok, status: expect.status }
         if (expect.handoffs) want.handoffs = expect.handoffs
+        if (expect.answered) want.answered = true
         const c = client(d.endpoint)
         const result = await c.sendSessionEvent(
           report('start', 'ses-x'),
