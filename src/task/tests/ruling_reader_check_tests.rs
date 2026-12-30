@@ -478,11 +478,11 @@ fn task_setup_keeps_first_round_rows_when_a_wider_round_fails() {
     assert!(error.contains("injected search failure"), "{bob}");
 }
 
-/// A full page of unreadable rows at the search bound is not a clean empty
-/// comparison: a readable overlapping rule past the bound was never read, so
-/// the suggestion says the comparison is incomplete and why.
+/// Rows the caller may not read take no place in the search, so a readable
+/// rule behind a bound's worth of unreadable ones is still found and the
+/// comparison is complete.
 #[test]
-fn task_setup_marks_a_search_that_hit_its_bound_unchecked() {
+fn task_setup_finds_a_readable_rule_behind_unreadable_ones() {
     let _env_guard = crate::daemon::project_root_env_test_lock_blocking();
     let root = suggested_rule_root();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -521,16 +521,16 @@ fn task_setup_marks_a_search_that_hit_its_bound_unchecked() {
     std::fs::remove_dir_all(&root).ok();
 
     let (similar, _) = suggested_rule_page(&bob);
-    assert_eq!(similar, Vec::<Value>::new(), "{bob}");
+    let ids: Vec<&str> = similar.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert!(ids.contains(&"readable-past-bound"), "{bob}");
+    assert!(!ids.iter().any(|id| id.starts_with("restricted-")), "{bob}");
     let suggestion = bob["suggested_rules"]
         .as_array()
         .expect("suggested rules")
         .iter()
         .find(|r| r["content"].as_str() == Some(JS_SUGGESTED_RULE))
         .expect("the suggestion");
-    assert_eq!(suggestion["similarity_checked"], json!(false), "{bob}");
-    let error = suggestion["similarity_error"].as_str().unwrap_or_default();
-    assert!(error.contains("hit its bound"), "{bob}");
+    assert!(suggestion["similarity_error"].is_null(), "{bob}");
 }
 
 /// Visibility can be restricted while the update runs, so the re-read judges
