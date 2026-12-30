@@ -307,6 +307,33 @@ pub async fn project_sparql_dataset_for_principal_async(
         None
     };
 
+    // A readable concept's own links (broader, related, contrasts_with and
+    // their inverses) name their targets by slug; drop the ones that point at a
+    // concept this caller may not read, as the taxonomy view does.
+    let restricted_concept_iris: std::collections::HashSet<String> = tax_view
+        .as_ref()
+        .map(|view| {
+            view.restricted_concept_slugs
+                .iter()
+                .flat_map(|slug| {
+                    [
+                        crate::rdf::projection::canonical_concept_node(namespace, slug, None)
+                            .as_str()
+                            .to_string(),
+                        slug.clone(),
+                    ]
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let names_restricted_concept = |q: &oxrdf::Quad| -> bool {
+        let subject_hit = matches!(&q.subject, oxrdf::NamedOrBlankNode::NamedNode(n)
+            if restricted_concept_iris.contains(n.as_str()));
+        let object_hit = matches!(&q.object, oxrdf::Term::NamedNode(n)
+            if restricted_concept_iris.contains(n.as_str()));
+        subject_hit || object_hit
+    };
+
     for m in kept_memories {
         let payload = m.payload.clone();
         meta_map.insert(
@@ -353,6 +380,9 @@ pub async fn project_sparql_dataset_for_principal_async(
                     &mut qs,
                 );
             }
+        }
+        if !restricted_concept_iris.is_empty() {
+            qs.retain(|q| !names_restricted_concept(q));
         }
         for q in qs {
             dataset.insert(&q);

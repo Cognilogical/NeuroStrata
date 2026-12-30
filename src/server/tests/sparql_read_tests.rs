@@ -52,6 +52,22 @@ async fn query_as(
     with_authenticated_principal(principal, handle_sparql_query(&args, store.clone())).await
 }
 
+/// Every IRI in a SELECT result. A readable row's own metadata JSON may
+/// mention a slug as text; only IRIs count as links.
+fn result_iris(reply: &str) -> Vec<String> {
+    let reply: Value = serde_json::from_str(reply).expect("reply json");
+    let results: Value =
+        serde_json::from_str(reply["results"].as_str().expect("results")).expect("results json");
+    results["results"]["bindings"]
+        .as_array()
+        .expect("bindings")
+        .iter()
+        .flat_map(|b| b.as_object().into_iter().flat_map(|o| o.values()))
+        .filter(|t| t["type"] == "uri")
+        .filter_map(|t| t["value"].as_str().map(str::to_string))
+        .collect()
+}
+
 async fn subjects_as(principal: &str, store: &Arc<dyn VectorStore>) -> String {
     query_as(
         principal,
@@ -164,24 +180,55 @@ async fn local_sparql_does_not_fall_back_to_an_older_readable_version() {
         "{reader}"
     );
     assert!(!reader.contains("twin-v1"), "{reader}");
+
+    // include_retired asks for every version: each is shown if readable.
+    let history = |principal: &'static str| {
+        let store = store.clone();
+        async move {
+            with_authenticated_principal(
+                principal,
+                handle_sparql_query(
+                    &json!({
+                        "query": "SELECT DISTINCT ?s WHERE { ?s ?p ?o }",
+                        "namespace": "sparql-read",
+                        "include_retired": true,
+                    }),
+                    store,
+                ),
+            )
+            .await
+        }
+    };
+    let stranger_history = history("stranger").await;
+    assert!(
+        stranger_history.contains("urn:neurostrata:memory:twin-v1"),
+        "{stranger_history}"
+    );
+    assert!(!stranger_history.contains("twin-v2"), "{stranger_history}");
+    let reader_history = history("owner-user").await;
+    assert!(reader_history.contains("twin-v1"), "{reader_history}");
+    assert!(reader_history.contains("twin-v2"), "{reader_history}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// The SKOS taxonomy is built as the caller: a readable concept does not
-/// list a restricted child concept as narrower.
+/// The SKOS taxonomy is built as the caller: no readable concept links to a
+/// restricted one, as narrower, broader, related or contrasting.
 #[tokio::test]
 async fn local_sparql_taxonomy_hides_restricted_concepts() {
     use crate::traits::MemoryPayload;
     let (tmp, store) = store_with_open_and_restricted("taxonomy").await;
-    let concept = |slug: &str, broader: Vec<&str>, extra: Value| {
-        let mut metadata = json!({
-            "concept": {
-                "slug": slug,
-                "pref_label": format!("{slug} label"),
-                "definition": format!("{slug} definition"),
-                "broader": broader,
-            }
+    let concept = |slug: &str, links: Value, extra: Value| {
+        let mut spec = json!({
+            "slug": slug,
+            "pref_label": format!("{slug} label"),
+            "definition": format!("{slug} definition"),
         });
+        if let (Some(spec), Some(links)) = (spec.as_object_mut(), links.as_object()) {
+            for (k, v) in links {
+                spec.insert(k.clone(), v.clone());
+            }
+        }
+        let mut metadata = json!({ "concept": spec });
         if let (Some(m), Some(extra)) = (metadata.as_object_mut(), extra.as_object()) {
             for (k, v) in extra {
                 m.insert(k.clone(), v.clone());
@@ -202,7 +249,7 @@ async fn local_sparql_taxonomy_hides_restricted_concepts() {
             "sparql-read",
             "open-parent",
             vec![0.1, 0.2, 0.3, 0.4],
-            concept("open-parent", vec![], json!({})),
+            concept("open-parent", json!({}), json!({})),
         )
         .await
         .expect("parent concept");
@@ -213,19 +260,62 @@ async fn local_sparql_taxonomy_hides_restricted_concepts() {
             vec![0.1, 0.2, 0.3, 0.4],
             concept(
                 "secret-child",
-                vec!["open-parent"],
+                json!({ "broader": ["open-parent"] }),
                 json!({ "visible_to": ["owner-user"] }),
             ),
         )
         .await
         .expect("child concept");
+    store
+        .upsert(
+            "sparql-read",
+            "secret-root",
+            vec![0.1, 0.2, 0.3, 0.4],
+            concept(
+                "secret-root",
+                json!({}),
+                json!({ "visible_to": ["owner-user"] }),
+            ),
+        )
+        .await
+        .expect("restricted root concept");
+    store
+        .upsert(
+            "sparql-read",
+            "open-leaf",
+            vec![0.1, 0.2, 0.3, 0.4],
+            concept(
+                "open-leaf",
+                json!({
+                    "broader": ["secret-root"],
+                    "related": ["secret-child"],
+                    "contrasts_with": ["secret-child"],
+                }),
+                json!({}),
+            ),
+        )
+        .await
+        .expect("open leaf concept");
     let all = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
 
     let stranger = query_as("stranger", None, all, &store).await;
     assert!(stranger.contains("open-parent"), "{stranger}");
-    assert!(!stranger.contains("secret-child"), "{stranger}");
+    assert!(stranger.contains("open-leaf"), "{stranger}");
+    let stranger_iris = result_iris(&stranger);
+    assert!(
+        !stranger_iris.iter().any(|iri| iri.contains("secret-")),
+        "{stranger_iris:?}"
+    );
 
     let reader = query_as("owner-user", None, all, &store).await;
-    assert!(reader.contains("secret-child"), "{reader}");
+    let reader_iris = result_iris(&reader);
+    assert!(
+        reader_iris.iter().any(|iri| iri.ends_with(":secret-child")),
+        "{reader_iris:?}"
+    );
+    assert!(
+        reader_iris.iter().any(|iri| iri.ends_with(":secret-root")),
+        "{reader_iris:?}"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

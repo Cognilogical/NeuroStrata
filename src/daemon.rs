@@ -5975,14 +5975,21 @@ mod tests {
     /// HTTP `/sparql` runs a local query as the request principal: an admin
     /// base sees a restricted row, and a principal named by the
     /// `x-neurostrata-principal` header sees only what that principal may read.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
-    async fn http_sparql_runs_as_the_request_principal() {
+    #[test]
+    fn http_sparql_runs_as_the_request_principal() {
+        // The env lock is held around the runtime, never across an await.
         let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = crate::rebac::tests::HomeGuard::with_default_principal("admin");
         let _principal = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(http_sparql_runs_as_the_request_principal_body());
+    }
 
+    async fn http_sparql_runs_as_the_request_principal_body() {
         let root = scratch_root("http-sparql-principal");
         std::fs::create_dir_all(&root).unwrap();
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
