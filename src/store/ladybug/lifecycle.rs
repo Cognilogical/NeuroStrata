@@ -373,6 +373,14 @@ impl LadybugStore {
     /// from. Production processes use `crate::embed::config_dir()`; tests
     /// point the store at a fixture config dir to control which model
     /// `embedders.json` selects.
+    /// Test-only: remove `dir` (the folder holding this store's database and
+    /// its `.embed-config` folder) when the store is dropped.
+    #[cfg(test)]
+    pub(crate) fn removing_dir_on_drop(mut self, dir: PathBuf) -> Self {
+        self.test_cleanup_dir = Some(super::test_support::TestCleanupDir(dir));
+        self
+    }
+
     #[cfg(test)]
     pub fn with_embed_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.embed_config_dir = dir.into();
