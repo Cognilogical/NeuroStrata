@@ -453,3 +453,19 @@ fn two_test_stores_in_one_folder_keep_separate_embedder_configs() {
         assert!(store.embed_config_dir.starts_with(dir.path()));
     }
 }
+
+/// A test database path that ends in `.embed-config` would be another test
+/// store's config folder, so the test constructor refuses it before opening.
+#[test]
+fn a_test_store_refuses_a_database_path_that_is_a_config_folder_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("a.embed-config");
+    let err = LadybugStore::for_testing(&path, 4)
+        .err()
+        .expect("a path ending in .embed-config must be refused");
+    assert!(
+        format!("{err:#}").contains(".embed-config"),
+        "the refusal names the suffix: {err:#}"
+    );
+    assert!(!path.exists(), "nothing is created at the refused path");
+}

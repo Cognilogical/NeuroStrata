@@ -66,9 +66,23 @@ impl LadybugStore {
     /// constructors keep reading HOME, also in unit tests, because tests of
     /// production paths set an isolated HOME's `embedders.json` on purpose;
     /// `LadybugStore::new` reaches this constructor only when
-    /// `NEUROSTRATA_TEST_DB_CONFIG` is set.
+    /// `NEUROSTRATA_TEST_DB_CONFIG` is set. A database path that itself ends
+    /// in `.embed-config` is refused, since it would be another test store's
+    /// config folder.
     pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {
         let local_path = local_path.into();
+        #[cfg(test)]
+        if local_path
+            .as_os_str()
+            .to_string_lossy()
+            .ends_with(".embed-config")
+        {
+            anyhow::bail!(
+                "test database path {} ends in .embed-config, the name of a test store's \
+                 embedder config folder; pick another name",
+                local_path.display()
+            );
+        }
         #[cfg(test)]
         let embed_config_dir = {
             let mut dir = local_path.clone().into_os_string();
