@@ -241,6 +241,50 @@ async fn a_secret_split_by_a_control_character_is_named_in_the_reply() {
     assert!(!saved.contains("Q7vR2mL9xK4pZ8nW3tY6bH1cJ5"), "{saved}");
 }
 
+/// The saved override note for a `create_anyway` reason, and the reply.
+async fn saved_override(reason: &str) -> (String, Value) {
+    let store = store_with_namespace("MyProj").await;
+    create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work"}),
+    )
+    .await;
+    let reply = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work again", "create_anyway": reason}),
+    )
+    .await;
+    assert_eq!(reply["created"], json!(true), "{reply}");
+    let (_, row) = store
+        .get("MyProj", reply["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    (row.metadata["task"]["history"].to_string(), reply)
+}
+
+#[tokio::test]
+async fn a_control_character_inside_a_secret_leaves_no_tail() {
+    let (saved, reply) =
+        saved_override("differs; password=Q7vR2mL9\u{1b}[0mxK4pZ8nW3tY6bH1cJ5").await;
+    assert!(!saved.contains("xK4pZ8nW3tY6bH1cJ5"), "{saved}");
+    assert!(!saved.contains("Q7vR2mL9"), "{saved}");
+    assert!(
+        !reply["redactions"].as_array().unwrap().is_empty(),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn a_secret_after_a_joined_line_is_named_in_the_reply() {
+    let (saved, reply) = saved_override("for the CLI only\npassword=correct.horse").await;
+    assert!(!saved.contains("correct.horse"), "{saved}");
+    assert!(
+        !reply["redactions"].as_array().unwrap().is_empty(),
+        "{reply}"
+    );
+}
+
 #[tokio::test]
 async fn override_attribution_normalizes_the_session() {
     let store = store_with_namespace("MyProj").await;

@@ -9499,10 +9499,10 @@ fn without_top_level_key(args: &Value, key: &str) -> Value {
     copy
 }
 
-/// The `create_anyway` reason: a string, put on one line (control characters
-/// and line separators become spaces, as in [`flatten_one_line`]), then
-/// redacted like the title, trimmed, 1 to 300 bytes. Absent or null is no
-/// override.
+/// The `create_anyway` reason: a string, redacted like the title both before
+/// and after it is put on one line (control characters and line separators
+/// become spaces, as in [`flatten_one_line`]), trimmed, 1 to 300 bytes.
+/// Absent or null is no override.
 fn parse_create_anyway(
     args: &Value,
     redactions: &mut Vec<&'static str>,
@@ -9510,9 +9510,11 @@ fn parse_create_anyway(
     match args.get("create_anyway") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => {
-            // Flatten first, so a control character cannot hide a secret
-            // from the scan that names the categories in the reply.
-            let flattened = flatten_one_line(raw, usize::MAX);
+            // Redact, flatten, redact again: the first pass sees a value a
+            // control character runs through, the second an assignment that
+            // flattening joins up; both name their categories in the reply.
+            let first = redact_into(raw, redactions);
+            let flattened = flatten_one_line(&first, usize::MAX);
             let redacted = redact_into(&flattened, redactions);
             let reason = redacted.trim();
             if reason.is_empty() || reason.len() > CREATE_ANYWAY_MAX_BYTES {
