@@ -673,6 +673,8 @@ export function hookRunnerRulesTests({
         if (listing && state.stallListing) return
         if (listing && state.listingTakesMs)
           await new Promise((done) => setTimeout(done, state.listingTakesMs))
+        if (args.trigger === 'golden_rules' && state.rulesTakeMs)
+          await new Promise((done) => setTimeout(done, state.rulesTakeMs))
         if (state.stallUntracked && args.stateless && args.whole_list) return
         if (report && state.dropReports > 0) {
           state.dropReports--
@@ -1238,14 +1240,27 @@ export function hookRunnerRulesTests({
       assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
     }))
 
-  test(`${label}: a start waits no longer than before when nothing answers`, () =>
+  test(`${label}: a start waits no longer than its report when nothing answers`, () =>
     withHooks(async ({ state, hook }) => {
       state.stalled = true
       const { shown, took } = await timed(hook, 'SessionStart')
       assert.ok(shown.includes(RULES_FAILED_LINE), shown)
-      // Copilot CLI's start asks all the same: some rules fit no other hook.
-      assert.ok(took < (oneDeadline ? startMs : 3900), `took ${took} ms`)
+      assert.ok(took < startMs, `took ${took} ms`)
+      state.stalled = false
+      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+      assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
     }))
+
+  // A Codex start has 0.5 s left then; its prompt hook brings the rules.
+  if (label !== 'codex')
+    test(`${label}: a start whose report hangs brings the rules from a slow daemon too`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.stallReports = true
+        state.rulesTakeMs = 700
+        const { shown } = await timed(hook, 'SessionStart')
+        assert.ok(shown.includes(RULE.text), shown)
+        assert.ok(!shown.includes(RULES_FAILED_LINE), shown)
+      }))
 
   if (preTool)
     test(`${label}: the agent's own call brings the rules although a report hangs`, () =>

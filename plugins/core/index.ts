@@ -9316,7 +9316,7 @@ const HOOK_AFTER_REPLY_WAIT_MS = 500
  * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
  * when no ask took it: no room, no time left or an exception. Once a call of
  * this hook has run into its time limit, nothing here is asked or given back,
- * except at a `start` with `noHardLimit`, the only hook some rules fit.
+ * unless a call beside it was answered (`besideSlowCall`).
  */
 export async function rulesForHook(opts: {
   namespace: string
@@ -9391,10 +9391,7 @@ export async function rulesForHook(opts: {
   const skip = new Set<string>()
   const ask = async (maxBytes?: number): Promise<GoldenRulesReply> => {
     const left = timeLeft()
-    if (
-      (left !== undefined && left <= 0) ||
-      (mcpClient?.hangs && !(opts.start && noHardLimit))
-    )
+    if ((left !== undefined && left <= 0) || mcpClient?.hangs)
       return { status: 'failed', reason: 'no_answer' }
     const reply = await fetchGoldenRules({
       namespace,
@@ -9418,6 +9415,7 @@ export async function rulesForHook(opts: {
     mode: 'tracked' | 'whole',
     without?: Set<string>
   ): Promise<GoldenRulesReply> => {
+    if (mcpClient?.hangs) return { status: 'failed', reason: 'no_answer' }
     const reply = await fetchGoldenRules({
       namespace,
       sessionId,
@@ -13264,7 +13262,10 @@ async function negotiateCapabilities(): Promise<void> {
  *  an untracked rules call beside it finds out whether the daemon hangs or only
  *  this call does, so the rules can still be asked for after it timed out. A
  *  daemon that answers nothing costs no more time than the call alone. */
-async function besideSlowCall<T>(call: Promise<T>): Promise<T> {
+async function besideSlowCall<T>(
+  call: Promise<T>,
+  slowAfterMs = 1000
+): Promise<T> {
   const client = mcpClient
   const { namespace, requestTimeoutMs } = config
   const controller = new AbortController()
@@ -13281,7 +13282,7 @@ async function besideSlowCall<T>(call: Promise<T>): Promise<T> {
         answered = reply.status === 'ok' || reply.reason !== 'no_answer'
       })
     },
-    Math.min(1000, requestTimeoutMs / 4)
+    Math.min(slowAfterMs, requestTimeoutMs / 4)
   )
   try {
     return await call
@@ -14304,7 +14305,9 @@ export async function lifecycleHookStep(
       return ''
     }
     if (lower === 'sessionstart') {
-      const started = await besideSlowCall(reportSessionStart(event, env))
+      // Early, so that a slow daemon has time to answer before the report's
+      // time is up: some rules fit no later hook.
+      const started = await besideSlowCall(reportSessionStart(event, env), 250)
       const text = renderHandoffs(started?.handoffs)
       // Shown with this frame, so not again after the rules.
       if (text) takeStartHandoffs(lifecycleSession(event))
