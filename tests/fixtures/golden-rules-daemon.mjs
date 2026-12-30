@@ -65,7 +65,16 @@ const NOTHING_SAVED = [
     'a copy without a readable rule',
     (namespace) => savedRulesFile(namespace, { golden_rules: ['cut', 7] })
   ],
-  ["another namespace's copy", () => savedRulesFile('another-one')]
+  ["another namespace's copy", () => savedRulesFile('another-one')],
+  [
+    'a copy that only names rules',
+    (namespace) =>
+      savedRulesFile(namespace, {
+        golden_rules: [
+          '(+1 more Golden Rules: ids mem-9; call neurostrata_get_snapshot)'
+        ]
+      })
+  ]
 ]
 
 /** With `state.token` set, any other token is refused. */
@@ -140,6 +149,7 @@ export async function startRulesDaemon(rules) {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(reply)
       }
+      if (report && state.reportTakesMs === Infinity) return
       if (report && state.reportTakesMs) setTimeout(send, state.reportTakesMs)
       else send()
     })
@@ -495,6 +505,33 @@ export function wholeListHostTests(
         assert.equal(h.state.reports.length, 1)
       })
     })
+
+    for (const ms of [2000, Infinity])
+      test(`Golden Rules: a start report ${ms === Infinity ? 'never answered' : 'answered after 2 s'} holds up the first call once and no later one`, async () => {
+        await withHost(savedRulesFile(namespace), async ({ call, state }) => {
+          state.reportReply = {
+            ok: true,
+            handoffs: [{ task_id: 't-1', note: 'stopped at the parser' }]
+          }
+          state.reportTakesMs = ms
+          const first = await timed(call)
+          assert.ok(first.text.includes(RULE.text), first.text)
+          assert.ok(first.took < 2400, `took ${first.took} ms`)
+          for (let i = 0; i < 4; i++) {
+            const { text, took } = await timed(call)
+            assert.equal(text, first.text)
+            assert.ok(took < 700, `call ${i + 2} took ${took} ms`)
+          }
+          state.reportTakesMs = 0
+          let last = ''
+          for (let i = 0; i < 20 && !last.includes('stopped at'); i++) {
+            await new Promise((done) => setTimeout(done, 200))
+            last = await call()
+          }
+          assert.equal(occurrences(last, 'stopped at the parser'), 1, last)
+          assert.equal(await call(), last)
+        })
+      })
 
     for (const saved of [true, false])
       test(`Golden Rules: a daemon that needs more than the 5 s wait still brings the handoff note with its first answer, ${saved ? 'with' : 'without'} saved rules`, async () => {
@@ -1838,6 +1875,20 @@ export function hookRunnerRulesTests({
         assert.ok(line[2].endsWith('...'), shown)
         assert.equal(line[2].split('...').length, 2, shown)
       }))
+
+  test(`${label}: a saved line that only names rules is shown when the wait ends without the daemon`, () =>
+    withHooks(async ({ daemon, hook, sessionFile }) => {
+      await daemon.stop()
+      save(sessionFile, {
+        golden_rules: [
+          '(+1 more Golden Rules: ids mem-9; call neurostrata_get_snapshot)'
+        ]
+      })
+      const { shown, took } = await timed(hook, 'SessionStart')
+      assert.ok(isStale(shown), shown)
+      assert.ok(shown.includes('ids:mem-9'), shown)
+      if (waitsForStart) assert.ok(took > 4500, `took ${took} ms`)
+    }))
 
   test(`${label}: a daemon that answers the first ask only gets no saved rules shown`, () =>
     withHooks(async ({ state, hook, sessionFile }) => {

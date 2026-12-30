@@ -2856,6 +2856,8 @@ export class NeuroStrataMCPClient {
     /** The last call to end ran into its time limit. In memory only: the next
      *  hook is a new process and asks again. */
     hangs = false;
+    /** The same for the last lifecycle report. */
+    reportHung = false;
     /** An untracked rules call was answered beside a call that was slow. */
     answeredBeside = false;
     /** Project folder whose queue of lifecycle reports this client sends. That
@@ -2908,8 +2910,9 @@ export class NeuroStrataMCPClient {
     }
     /** Waits while nothing listens at the endpoint, for at most
      *  `DAEMON_START_WAIT_MS`. True when it had to wait and something listens
-     *  now. */
-    async waitForStart() {
+     *  now. A wait that nobody awaits (`background`) does not keep an ending
+     *  process alive. */
+    async waitForStart(background = false) {
         const until = performance.now() + DAEMON_START_WAIT_MS;
         for (let waited = false;; waited = true) {
             if (await takesConnections(this.endpoint, until - performance.now())) {
@@ -2920,7 +2923,11 @@ export class NeuroStrataMCPClient {
             }
             if (performance.now() + DAEMON_START_POLL_MS > until)
                 return false;
-            await new Promise((resolve) => setTimeout(resolve, DAEMON_START_POLL_MS));
+            await new Promise((resolve) => {
+                const poll = setTimeout(resolve, DAEMON_START_POLL_MS);
+                if (background)
+                    poll.unref();
+            });
         }
     }
     /** Drain the advisory captured by the last errored callTool, if any. */
@@ -2941,10 +2948,18 @@ export class NeuroStrataMCPClient {
         this.lastFlush = flush;
         return (await flush) === 'sent';
     }
-    /** Sends what waits in the queue for this session, and nothing else. */
+    /** Sends what waits in the queue for this session, and nothing else. Does
+     *  not wait for it when the last report got no answer in time: every model
+     *  call would wait that long again. */
     async flushOwnSessionEvents(sessionId) {
-        if (this.queueRoot !== null && this.flushDue)
-            await finishedWithin(this.sendQueuedReports(this.queueRoot, [sessionId], undefined, true), SESSION_EVENT_TIMEOUT_MS);
+        if (this.queueRoot === null || !this.flushDue)
+            return;
+        const own = [sessionId];
+        const flush = this.sendQueuedReports(this.queueRoot, own, undefined, true);
+        if (this.reportHung)
+            flush.catch(() => { });
+        else
+            await finishedWithin(flush, SESSION_EVENT_TIMEOUT_MS);
     }
     /** Waits at most `timeoutMs` for a flush that still has a start of this
      *  session to send: its answer can name a handoff note. */
@@ -3021,7 +3036,10 @@ export class NeuroStrataMCPClient {
     sendOnce(id, body) {
         let sending = this.sending.get(id);
         if (!sending) {
-            sending = this.postSessionEvent(body).finally(() => this.sending.delete(id));
+            sending = this.postSessionEvent(body).finally(() => {
+                this.sending.delete(id);
+                this.reportHung = this.hangs;
+            });
             this.sending.set(id, sending);
         }
         return sending;
@@ -9620,10 +9638,10 @@ export function resetAllSessionEpochs() {
 const startWaits = new Map();
 /** `waitForStart`, then the token again: on its first start ever the daemon
  *  makes the token file during the wait. */
-async function waitForDaemon(client) {
+async function waitForDaemon(client, background = false) {
     // Another project can be set up during the wait.
     const own = config;
-    const waited = await client.waitForStart();
+    const waited = await client.waitForStart(background);
     rereadToken(client, own);
     return waited;
 }
@@ -9632,8 +9650,9 @@ function rereadToken(client, { bearerToken, tokenFile } = config) {
     if (token)
         client.replaceToken(token);
 }
-/** Whether a start can show rules without the daemon, and so needs no wait. */
-const hasSavedRules = () => savedRulesBlock(effectiveProjectRoot(config), config.namespace) !== null;
+/** Whether a start can show a whole rule without the daemon, and so needs no
+ *  wait. A block that only names rules has no rule line. */
+const hasSavedRules = () => !!savedRulesBlock(effectiveProjectRoot(config), config.namespace)?.includes('\n  - ');
 /** Sends the queued reports in the order of the others, or two calls could
  *  send the same one. A start reported before the daemon was up is among them;
  *  its answer names the handoffs. */
@@ -9651,7 +9670,7 @@ function waitForProjectDaemon(projectRoot) {
     const running = wait !== undefined;
     if (wait === undefined) {
         wait = (async () => {
-            if (await waitForDaemon(client))
+            if (await waitForDaemon(client, hasSavedRules()))
                 await sendQueuedStarts(client);
         })()
             .catch(() => { })

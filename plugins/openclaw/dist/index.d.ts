@@ -711,6 +711,8 @@ export declare class NeuroStrataMCPClient {
     /** The last call to end ran into its time limit. In memory only: the next
      *  hook is a new process and asks again. */
     hangs: boolean;
+    /** The same for the last lifecycle report. */
+    private reportHung;
     /** An untracked rules call was answered beside a call that was slow. */
     answeredBeside: boolean;
     /** Project folder whose queue of lifecycle reports this client sends. That
@@ -755,15 +757,18 @@ export declare class NeuroStrataMCPClient {
     private ownsReport;
     /** Waits while nothing listens at the endpoint, for at most
      *  `DAEMON_START_WAIT_MS`. True when it had to wait and something listens
-     *  now. */
-    waitForStart(): Promise<boolean>;
+     *  now. A wait that nobody awaits (`background`) does not keep an ending
+     *  process alive. */
+    waitForStart(background?: boolean): Promise<boolean>;
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
     /** Flush queued reports for watched folder, those of the sessions or agents
      *  in `callers` first; false if any remain. Does not wait for a flush that
      *  runs already. */
     flushWatchedSessionEvents(...callers: (string | null | undefined)[]): Promise<boolean>;
-    /** Sends what waits in the queue for this session, and nothing else. */
+    /** Sends what waits in the queue for this session, and nothing else. Does
+     *  not wait for it when the last report got no answer in time: every model
+     *  call would wait that long again. */
     flushOwnSessionEvents(sessionId: string): Promise<void>;
     /** Waits at most `timeoutMs` for a flush that still has a start of this
      *  session to send: its answer can name a handoff note. */

@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import http from 'node:http'
 import {
   RULES_CLOSE,
@@ -1168,6 +1170,63 @@ wholeListHostTests(
   },
   { waitsForStart: true }
 )
+
+test('the wait beside the calls does not keep a process that ends alive', async () => {
+  const root = canonicalTempDir('ns-opencode-exit-')
+  const daemon = await startRulesDaemon([])
+  try {
+    writeMarker(root, 'exit-early')
+    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    writeFileSync(
+      join(root, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({
+        namespace: 'exit-early',
+        golden_rules: ['[rule] r1: the saved rule']
+      })
+    )
+    await daemon.stop()
+    const oneCall = `
+      const [bundle, root, endpoint] = process.argv.slice(1)
+      const { default: plugin } = await import(bundle)
+      const hooks = new Map()
+      await plugin.initialize({
+        location: { directory: root, project: { root, canonical: root } },
+        session: { hook: (name, fn) => hooks.set(name, fn) },
+        tool: { hook() {} },
+        config: { namespace: 'exit-early', endpoint, bearerToken: 'tok' }
+      })
+      const messages = [{ role: 'user', content: 'x' }]
+      const event = { sessionID: 'S', system: [], messages }
+      await hooks.get('context')(event)
+      process.stdout.write(JSON.stringify(event) + 'CALL ENDED')`
+    const child = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        oneCall,
+        new URL('./dist/index.js', import.meta.url).href,
+        root,
+        daemon.url
+      ],
+      { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] }
+    )
+    let out = ''
+    let endedAt = 0
+    child.stdout.on('data', (chunk) => {
+      out += chunk
+      if (out.includes('CALL ENDED')) endedAt ||= performance.now()
+    })
+    const [code] = await once(child, 'close')
+    assert.equal(code, 0)
+    assert.ok(out.includes('the saved rule'), out)
+    const took = performance.now() - endedAt
+    assert.ok(took < 2000, `the process ended ${took} ms after its call`)
+  } finally {
+    daemon.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 test('a first call that waits reads a token file made meanwhile, for the handoff note too', async () => {
   const root = canonicalTempDir('ns-opencode-token-')
