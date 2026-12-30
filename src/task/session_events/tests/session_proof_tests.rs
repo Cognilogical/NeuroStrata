@@ -1823,7 +1823,7 @@ async fn an_uncheckable_top_level_is_kept_while_the_rest_of_the_file_is_refreshe
     let expired =
         super::super::super::session_attestation_at(NS, "ses-b", &here, now - 30 * 86_400).unwrap();
     // Line breaks and length that session-start normalizing would rewrite.
-    let handoff = format!("first line\r\n\n  second line\n{}", "x".repeat(20_000));
+    let handoff = format!("first line\r\n\n  second line\n{}", "x".repeat(900));
     edit_session_file(f.repo.path(), |file| {
         file["task_id"] = json!(held);
         file["session_id"] = json!("ses-a");
@@ -1878,15 +1878,16 @@ async fn seed_golden_rules(f: &Fixture, count: usize) {
     }
 }
 
-/// A kept top level's handoff note is charged as written: a note that fits
-/// leaves the rules only the room it leaves, so the sections stay within the
-/// shared budget; a note that alone fills it stays byte for byte and leaves
-/// no whole rule.
+/// A kept top level's handoff note stays byte for byte while it is no
+/// longer than the daemon writes one, and is charged as written. A longer
+/// one (a hand-edited file) is cut like a new note, so the Golden Rules,
+/// which arrive only whole, keep their room within the shared budget.
 #[cfg(test)]
 #[tokio::test]
-async fn a_kept_handoff_note_is_charged_as_written_when_rules_are_packed() {
+async fn a_kept_handoff_note_never_takes_the_golden_rules_room() {
     let max = super::super::super::SESSION_START_SECTION_MAX_BYTES;
-    for len in [3_000usize, 20_000] {
+    let cap = super::super::super::SESSION_START_HANDOFF_MAX_BYTES;
+    for len in [900usize, 4_090, 20_000] {
         let f = fixture().await;
         seed_golden_rules(&f, 8).await;
         let wt = side_worktree(&f);
@@ -1895,7 +1896,8 @@ async fn a_kept_handoff_note_is_charged_as_written_when_rules_are_packed() {
         let now = chrono::Utc::now().timestamp();
         let ahead =
             super::super::super::session_attestation_at(NS, "ses-a", &here, now + 600).unwrap();
-        let handoff = format!("first line\n{}", "x".repeat(len));
+        let handoff = format!("first line\n{}", "x".repeat(len - 11));
+        assert_eq!(handoff.len(), len);
         edit_session_file(f.repo.path(), |file| {
             file["task_id"] = json!(held);
             file["session_id"] = json!("ses-a");
@@ -1904,7 +1906,16 @@ async fn a_kept_handoff_note_is_charged_as_written_when_rules_are_packed() {
         });
         memory_write_in(&f, f.repo.path()).await;
         let file = session_file(f.repo.path());
-        assert_eq!(file["handoff_note"], json!(handoff), "{len}: byte for byte");
+        let note = file["handoff_note"].as_str().expect("handoff_note");
+        if len <= cap {
+            assert_eq!(note, handoff, "{len}: byte for byte");
+        } else {
+            assert!(
+                note.len() <= cap && note.starts_with("first line x"),
+                "{len}: cut like a new note: {} bytes",
+                note.len()
+            );
+        }
         let lines: Vec<&str> = file["golden_rules"]
             .as_array()
             .expect("golden_rules")
@@ -1913,16 +1924,12 @@ async fn a_kept_handoff_note_is_charged_as_written_when_rules_are_packed() {
             .collect();
         let whole = lines.iter().filter(|l| l.starts_with("[rule]")).count();
         let rules_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
-        if handoff.len() < max {
-            assert!(whole > 0, "{len}: some rules fit: {file}");
-            assert!(
-                handoff.len() + 1 + rules_bytes <= max,
-                "{len}: sections exceed the budget: {} bytes",
-                handoff.len() + 1 + rules_bytes
-            );
-        } else {
-            assert_eq!(whole, 0, "{len}: no whole rule fits: {file}");
-        }
+        assert!(whole > 0, "{len}: whole rules keep their room: {file}");
+        assert!(
+            note.len() + 1 + rules_bytes <= max,
+            "{len}: sections exceed the budget: {} bytes",
+            note.len() + 1 + rules_bytes
+        );
     }
 }
 
@@ -1987,12 +1994,13 @@ async fn a_finished_top_level_task_leaves_no_stamp_over_the_older_claim() {
     }
 }
 
-/// A failed rule collection beside a kept note that leaves no room for the
-/// count-only notice writes no notice and leaves the source list out, so
-/// the file names no rule it does not show.
+/// A failed rule collection beside an oversized kept note: the note is cut
+/// like a new note, so the file's whole rule lines and their source list
+/// stay within the shared budget.
 #[cfg(test)]
 #[tokio::test]
-async fn a_failed_rule_read_beside_a_kept_note_writes_no_notice_that_does_not_fit() {
+async fn a_failed_rule_read_beside_an_oversized_kept_note_keeps_whole_rules() {
+    let max = super::super::super::SESSION_START_SECTION_MAX_BYTES;
     for len in [4_090usize, 20_000] {
         let f = fixture().await;
         seed_golden_rules(&f, 8).await;
@@ -2004,17 +2012,11 @@ async fn a_failed_rule_read_beside_a_kept_note_writes_no_notice_that_does_not_fi
             .expect("rules");
         super::super::super::refresh_active_session_file(&f.store, &root, NS, &golden, None, None)
             .await;
-        let before = session_file(f.repo.path());
-        assert!(
-            before[super::super::super::rule_reread::GOLDEN_RULE_SOURCES_KEY].is_array(),
-            "{before}"
-        );
         let here = super::super::super::session_attestation_canonical_root(f.repo.path());
         let now = chrono::Utc::now().timestamp();
         let ahead =
             super::super::super::session_attestation_at(NS, "ses-a", &here, now + 600).unwrap();
         let handoff = format!("first line\n{}", "x".repeat(len - 11));
-        assert_eq!(handoff.len(), len);
         edit_session_file(f.repo.path(), |file| {
             file["task_id"] = json!(held);
             file["session_id"] = json!("ses-a");
@@ -2026,45 +2028,26 @@ async fn a_failed_rule_read_beside_a_kept_note_writes_no_notice_that_does_not_fi
         )
         .await;
         let file = session_file(f.repo.path());
-        assert_eq!(file["handoff_note"], json!(handoff), "{len}: byte for byte");
-        assert_eq!(file["golden_rules"], json!([]), "{len}: no notice: {file}");
+        let note = file["handoff_note"].as_str().expect("handoff_note");
+        let lines: Vec<&str> = file["golden_rules"]
+            .as_array()
+            .expect("golden_rules")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let whole = lines.iter().filter(|l| l.starts_with("[rule]")).count();
+        let rules_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+        assert!(whole > 0, "{len}: whole rules stay: {file}");
         assert!(
-            file.get(super::super::super::rule_reread::GOLDEN_RULE_SOURCES_KEY)
-                .is_none(),
-            "{len}: the source list is left out: {file}"
+            file[super::super::super::rule_reread::GOLDEN_RULE_SOURCES_KEY].is_array(),
+            "{len}: the source list stays: {file}"
+        );
+        assert!(
+            note.len() + 1 + rules_bytes <= max,
+            "{len}: sections exceed the budget: {} bytes",
+            note.len() + 1 + rules_bytes
         );
     }
-}
-
-/// Fresh rules beside a kept 4,090-byte note leave no room for a rule or
-/// the notice naming the ones left out: the source list is left out too, so
-/// the file names no rule it does not show.
-#[cfg(test)]
-#[tokio::test]
-async fn fresh_rules_beside_a_kept_note_with_no_room_leave_the_sources_out() {
-    let f = fixture().await;
-    seed_golden_rules(&f, 8).await;
-    let wt = side_worktree(&f);
-    let held = alice_claims_in(&f, "ses-a", &wt).await;
-    let here = super::super::super::session_attestation_canonical_root(f.repo.path());
-    let now = chrono::Utc::now().timestamp();
-    let ahead = super::super::super::session_attestation_at(NS, "ses-a", &here, now + 600).unwrap();
-    let handoff = format!("first line\n{}", "x".repeat(4_090 - 11));
-    edit_session_file(f.repo.path(), |file| {
-        file["task_id"] = json!(held);
-        file["session_id"] = json!("ses-a");
-        file["session_attestation"] = json!(ahead);
-        file["handoff_note"] = json!(handoff);
-    });
-    memory_write_in(&f, f.repo.path()).await;
-    let file = session_file(f.repo.path());
-    assert_eq!(file["handoff_note"], json!(handoff), "byte for byte");
-    assert_eq!(file["golden_rules"], json!([]), "{file}");
-    assert!(
-        file.get(super::super::super::rule_reread::GOLDEN_RULE_SOURCES_KEY)
-            .is_none(),
-        "the source list is left out: {file}"
-    );
 }
 
 /// A claim with an older stamp than the folder's top level leaves that top
@@ -2075,7 +2058,7 @@ async fn fresh_rules_beside_a_kept_note_with_no_room_leave_the_sources_out() {
 async fn an_older_claim_leaves_the_top_levels_handoff_byte_for_byte() {
     let f = fixture().await;
     let top = claim_from(&f, "ses-a", &f.root(), &f.root()).await;
-    let handoff = format!("first line\r\n\n  second line\n{}", "x".repeat(3_000));
+    let handoff = format!("first line\r\n\n  second line\n{}", "x".repeat(900));
     edit_session_file(f.repo.path(), |file| {
         file["task_updated_at"] = json!(9_000_000_000_000_000_i64);
         file["handoff_note"] = json!(handoff);
@@ -2084,4 +2067,54 @@ async fn an_older_claim_leaves_the_top_levels_handoff_byte_for_byte() {
     let file = session_file(f.repo.path());
     assert_eq!(file["task_id"], json!(top), "the top level stays: {file}");
     assert_eq!(file["handoff_note"], json!(handoff), "byte for byte");
+}
+
+/// Completing or releasing the folder's only task removes its handoff note
+/// with its other top-level fields: the file then has no `sessions` map, so
+/// a plugin shows its top level as it is, and a note left there would reach
+/// the next session.
+#[cfg(test)]
+#[tokio::test]
+async fn a_finished_task_leaves_no_handoff_note_for_the_next_session() {
+    for complete in [true, false] {
+        let f = fixture().await;
+        let id = claim_from(&f, "ses-a", &f.root(), &f.root()).await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let noted = super::super::super::handle_task_update(
+            json!({ "namespace": NS, "id": id, "note": "HANDOFF: next step", "session_id": "ses-a" }),
+            emb.clone(),
+            f.store.clone(),
+        )
+        .await;
+        assert!(!noted.starts_with("ERROR"), "{noted}");
+        let before = session_file(f.repo.path());
+        assert!(before["handoff_note"].is_string(), "{before}");
+        if complete {
+            super::super::super::handle_task_complete(
+                json!({
+                    "namespace": NS, "id": id, "session_id": "ses-a",
+                    "reason": "done", "memory": { "content": "the work is done" },
+                }),
+                emb,
+                f.store.clone(),
+                None,
+                Arc::new(crate::events::ThalamicBus::new(32)),
+            )
+            .await
+            .expect("complete");
+        } else {
+            let released = super::super::super::handle_task_update(
+                json!({ "namespace": NS, "id": id, "status": "open", "session_id": "ses-a" }),
+                emb,
+                f.store.clone(),
+            )
+            .await;
+            assert!(!released.starts_with("ERROR"), "{released}");
+        }
+        let file = session_file(f.repo.path());
+        assert!(
+            file.get("task_id").is_none() && file.get("handoff_note").is_none(),
+            "complete={complete}: no handoff note is left: {file}"
+        );
+    }
 }

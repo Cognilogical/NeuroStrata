@@ -965,7 +965,9 @@ fn session_start_rules_within(golden_rules: &[SearchResult], budget: usize) -> V
     // ends. Once the whole id list can no longer fit the budget, rules come
     // first: the room drops to the notice's count-and-pointer form, the rules
     // are packed once more against it, and the notice then lists the ids
-    // that fit the bytes left.
+    // that fit the bytes left. When not even the count-only notice for the
+    // rules left out fits the budget, no packing can name them all: the
+    // earlier packing stays, its whole rules kept and the rest unnamed.
     let (mut golden, mut dropped_ids) = (golden, dropped_ids);
     let mut reserve = 0usize;
     for _ in 0..=golden_rules.len() {
@@ -4259,13 +4261,22 @@ fn persist_session_file_classified(
         RuleFields::Fresh(golden_rules) => golden_rules.iter().map(|g| g.rule.clone()).collect(),
         RuleFields::Kept { .. } | RuleFields::AsTheFileHas => Vec::new(),
     };
-    // A kept handoff note is written byte for byte, so the rules get only
-    // the room it really takes. The file can then hold more than the shared
-    // budget in two cases, both kept as they are because neither is the
-    // daemon's to cut: a kept note that alone fills the budget (it leaves the
-    // rules no room), and a failed rule read on a file that lists no rule
-    // sources (its rule lines, which no entry attributes, stay as written
-    // beside the kept note).
+    // A kept handoff note is written byte for byte, and charged as written,
+    // while it is no longer than the daemon writes one. A longer one (only a
+    // hand-edited file has one) is cut like a new note, so the Golden Rules,
+    // which arrive only whole, always keep their room. The file can still
+    // hold more than the shared budget after a failed rule read on a file
+    // that lists no rule sources: its rule lines, which no entry attributes,
+    // stay as written beside the note.
+    if let Some(kept) = kept_handoff.take() {
+        match kept.as_str() {
+            Some(note) if note.len() <= SESSION_START_HANDOFF_MAX_BYTES => {
+                kept_handoff = Some(kept);
+            }
+            Some(note) => handoff = Some(note.to_string()),
+            None => {}
+        }
+    }
     let kept_bytes = kept_handoff.as_ref().map(|kept| {
         kept.as_str()
             .map_or_else(|| kept.to_string().len(), str::len)
@@ -6789,16 +6800,18 @@ struct SessionClaimScan {
 }
 
 /// The top-level fields of one task in the session file. Every route that
-/// drops a task from the top level drops all of them, its stamp included:
-/// a stamp left behind would keep a later claim with an older stamp off the
-/// top level.
-const TOP_LEVEL_TASK_KEYS: [&str; 6] = [
+/// drops a task from the top level drops all of them, its stamp and handoff
+/// note included: a stamp left behind would keep a later claim with an older
+/// stamp off the top level, and a note left behind would reach the next
+/// session (a file with no `sessions` map shows its top level as it is).
+const TOP_LEVEL_TASK_KEYS: [&str; 7] = [
     "task_id",
     "active_task_id",
     "status",
     "session_id",
     "subagent_prompt_injection",
     "task_updated_at",
+    "handoff_note",
 ];
 
 /// A session the caller verified as a live holder of a claim in another
