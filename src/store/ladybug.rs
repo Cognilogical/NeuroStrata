@@ -806,6 +806,7 @@ pub(crate) use self::ontology::OntobugCatalogOnConn;
 use self::ontology::OntologyLoad;
 use self::records::active_registry_row_in_conn;
 pub(crate) use self::records::effective_valid_to;
+pub(crate) use self::records::explicit_retirement_marker;
 pub(crate) use self::records::has_foreign_mesh_origin;
 use self::records::is_retired;
 pub(crate) use self::records::is_retired_at;

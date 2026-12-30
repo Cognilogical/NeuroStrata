@@ -22,17 +22,13 @@ pub(crate) fn is_replaced(metadata: &Value) -> bool {
 
 /// Whether a row is out of work for the passes that write to a task on
 /// their own (the graph-query count, parked follow-up activation): it was
-/// replaced, or it carries an explicit retirement marker (`retired: true`,
-/// or `lifecycle_state: "tombstoned"`). Nothing in the task tools writes
-/// those markers today; a row that carries one from a hand edit or an
-/// import is still history. An expiry alone is not.
+/// replaced, or it carries an explicit retirement marker as the store reads
+/// one ([`crate::store::ladybug::explicit_retirement_marker`]: `retired`
+/// true or "true", `lifecycle_state` "superseded" or "tombstoned"). Nothing
+/// in the task tools writes those markers; a row that carries one from a
+/// hand edit or an import is still history. An expiry alone is not.
 pub(crate) fn takes_no_work(metadata: &Value) -> bool {
-    is_replaced(metadata)
-        || metadata.get("retired").and_then(Value::as_bool) == Some(true)
-        || metadata
-            .get("lifecycle_state")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("tombstoned"))
+    is_replaced(metadata) || crate::store::ladybug::explicit_retirement_marker(metadata)
 }
 
 /// Why a write to a replaced row is refused, ending with what to do next:
@@ -52,13 +48,18 @@ pub(super) async fn refuse_write_to_replaced(
         // Name the task that carries the work now, not only the next link:
         // for A -> B -> C a write to A goes to C. When the chain cannot be
         // followed (a missing row, a loop, past the cap), the next link is
-        // named, as its own refusal then names the one after.
+        // named, as its own refusal then names the one after. A failed read
+        // is said, not taken for the end of the chain.
         return Some(match final_live_task(store, namespace, new, now).await {
-            Some(live) if live != new => format!(
+            Ok(Some(live)) if live != new => format!(
                 "ERROR: task {id} was replaced by {new}, which was replaced in turn; \
                  {live} carries the work now. {verb} {live} instead."
             ),
-            _ => format!("ERROR: task {id} was replaced by {new}. {verb} {new} instead."),
+            Ok(_) => format!("ERROR: task {id} was replaced by {new}. {verb} {new} instead."),
+            Err(e) => format!(
+                "ERROR: task {id} was replaced by {new}. {verb} {new} instead \
+                 (the rest of its replacement chain could not be read: {e:#})."
+            ),
         });
     }
     let marker = payload.metadata.get("superseded_by")?;
@@ -161,30 +162,38 @@ pub(crate) async fn lock_task_supersede(
 }
 
 /// The first live task in the replacement chain that starts at `first`, read
-/// one row at a time. Bounded by [`gate::MAX_CHAIN`] and loop-safe; `None`
-/// when a row is missing or unreadable, the chain loops, or the cap is hit.
+/// one row at a time (the refusal has no listing to hand to
+/// [`gate::live_successor`], which walks a slice). Bounded by
+/// [`gate::MAX_CHAIN`] and loop-safe. `Ok(None)` when no live task ends the
+/// chain: a missing row, a live row that is not a task, a link with no
+/// task-id successor, a loop, or the cap. A failed read is an `Err`.
 async fn final_live_task(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     first: &str,
     now: i64,
-) -> Option<String> {
+) -> anyhow::Result<Option<String>> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut current = first.to_string();
     for _ in 0..gate::MAX_CHAIN {
         if !seen.insert(current.clone()) {
-            return None;
+            return Ok(None);
         }
-        let (_, row) = store.get(namespace, &current).await.ok()??;
+        let Some((_, row)) = store.get(namespace, &current).await? else {
+            return Ok(None);
+        };
         if !gate::is_retired(&row.metadata, now) {
-            return Some(current);
+            return Ok((row.memory_type == "task").then_some(current));
         }
-        current = row
+        let Some(next) = row
             .metadata
             .get("superseded_by")
             .and_then(Value::as_str)
-            .filter(|next| !next.trim().is_empty())?
-            .to_string();
+            .filter(|next| !next.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        current = next.to_string();
     }
-    None
+    Ok(None)
 }

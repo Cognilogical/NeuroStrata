@@ -513,6 +513,8 @@ async fn a_graph_lookup_is_not_counted_on_a_retired_task() {
     for (id, key, value) in [
         ("aaa-retired", "retired", json!(true)),
         ("aab-tombstoned", "lifecycle_state", json!("tombstoned")),
+        ("aac-retired-text", "retired", json!("true")),
+        ("aad-superseded", "lifecycle_state", json!("superseded")),
     ] {
         let mut marked = row.clone();
         marked.metadata[key] = value;
@@ -521,7 +523,7 @@ async fn a_graph_lookup_is_not_counted_on_a_retired_task() {
             .await
             .unwrap();
     }
-    assert!(live.as_str() > "aab-tombstoned", "{live}");
+    assert!(live.as_str() > "aad-superseded", "{live}");
     let before = |r: &MemoryPayload| r.metadata["task"]["graph_queries_count"].as_i64();
     let live_before = before(&row);
 
@@ -535,7 +537,12 @@ async fn a_graph_lookup_is_not_counted_on_a_retired_task() {
     .await;
     let (_, live_row) = store.get("MyProj", &live).await.unwrap().unwrap();
     assert_eq!(before(&live_row), Some(live_before.unwrap_or(0) + 1));
-    for id in ["aaa-retired", "aab-tombstoned"] {
+    for id in [
+        "aaa-retired",
+        "aab-tombstoned",
+        "aac-retired-text",
+        "aad-superseded",
+    ] {
         let (_, marked) = store.get("MyProj", id).await.unwrap().unwrap();
         assert_eq!(before(&marked), live_before, "{id}");
     }
@@ -551,6 +558,8 @@ async fn a_retired_staged_follow_up_is_not_activated() {
     for (content, key, value) in [
         ("retired child", "retired", json!(true)),
         ("tombstoned child", "lifecycle_state", json!("tombstoned")),
+        ("retired-text child", "retired", json!("true")),
+        ("superseded child", "lifecycle_state", json!("superseded")),
     ] {
         let mut task_meta = Map::new();
         task_meta.insert("spawned_from".to_string(), json!(parent));
@@ -647,4 +656,24 @@ async fn a_refusal_names_the_final_live_task_in_the_chain() {
     )
     .await;
     assert!(looped.contains(&format!("Update {b} instead")), "{looped}");
+
+    // A live row that is not a task ends no chain: the next link is named.
+    retire(c.clone(), "rule-live".to_string()).await;
+    let (vector, mut rule) = store.get("MyProj", &c).await.unwrap().unwrap();
+    rule.memory_type = "rule".to_string();
+    rule.metadata = json!({});
+    store
+        .upsert("MyProj", "rule-live", vector, rule)
+        .await
+        .unwrap();
+    let to_rule = handle_task_update(
+        json!({ "namespace": "MyProj", "id": a, "note": "a note" }),
+        emb(),
+        store.clone(),
+    )
+    .await;
+    assert!(
+        to_rule.contains(&format!("Update {b} instead")),
+        "{to_rule}"
+    );
 }
