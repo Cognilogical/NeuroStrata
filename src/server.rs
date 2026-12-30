@@ -2773,7 +2773,7 @@ pub fn mcp_tools_list_result() -> Value {
         "tools": [
             {
                 "name": "neurostrata_add_memory",
-                "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
+                "description": format!("Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. {} NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.", crate::task::LASTING_INSTRUCTIONS_SHORT),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -30425,6 +30425,19 @@ mod tests {
         assert!(
             add.starts_with("Store a domain fact, knowledge-base entry"),
             "scope unchanged: {add}"
+        );
+        let first = "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight.";
+        assert!(
+            add.starts_with(&format!(
+                "{first} {}",
+                crate::task::LASTING_INSTRUCTIONS_SHORT
+            )),
+            "short form right after the first sentence: {add}"
+        );
+        assert_eq!(
+            add.matches(crate::task::LASTING_INSTRUCTIONS_SHORT).count(),
+            1,
+            "{add}"
         );
         assert!(
             add.contains("Task recognition:"),

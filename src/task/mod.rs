@@ -15113,6 +15113,14 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
 /// The header `get_snapshot` prepends: the Zero-Action Start line plus the
 /// claimed and ready work. Every session starts inside the task system
 /// because the mandatory pre-flight tool carries it.
+/// The long form of [`LASTING_INSTRUCTIONS_SHORT`], for AGENTS.md, the
+/// installed template and the skill (one line, without a leading `- `).
+pub const LASTING_INSTRUCTIONS_PARAGRAPH: &str = "**The user's lasting instructions.** When the user tells you directly a preference, rule, workflow or constraint meant to hold beyond the current task (\"always…\", \"never…\", \"from now on…\", or a correction of how you work), save it in the same turn as a `rule` with `neurostrata_add_memory`, keeping its meaning and the user's reason, or supersede the stored rule it changes with `neurostrata_supersede_memory`. Don't save one-off requests, choices, approvals or questions as rules.";
+
+/// One wording for saving the user's lasting instructions, on the compact
+/// surfaces (the add_memory tool description and the snapshot digest).
+pub const LASTING_INSTRUCTIONS_SHORT: &str = "Save lasting instructions the user gives you directly (always, never, from now on, a correction of how you work) as a rule in the same turn, with their meaning and reason, or supersede the rule they change; don't save one-off requests, choices, approvals or questions as rules.";
+
 pub fn snapshot_prefix(memories: &[SearchResult]) -> String {
     let statuses = task_statuses(memories);
     let committed = committed_follow_ups(memories);
@@ -15147,6 +15155,8 @@ pub fn snapshot_prefix(memories: &[SearchResult]) -> String {
 
     let mut out = String::from("Zero-Action Start: claim or create a task before editing.\n");
     out.push_str("General-Purpose Project Memory: NeuroStrata is a general-purpose, project-oriented memory, knowledge-base, and ontology system — projects do not need to be coding or document-oriented. Store user-provided facts, domain knowledge, entities, digital twins, and rules directly via neurostrata_add_memory (`locations` are optional and only needed when anchoring to files/symbols).\n");
+    out.push_str(LASTING_INSTRUCTIONS_SHORT);
+    out.push('\n');
     out.push_str("Task recognition: a statement of future/deferred work ('TODO:', 'we should also', 'later we need to', 'remaining work:', ...) is a task, not a note — capture it with neurostrata_task_create.\n");
     out.push_str("Graph-First & Subagent Propagation: before blind grep/glob or editing files, query neurostrata_memories_for_file, neurostrata_related, neurostrata_search_memory (mode hybrid default, include_references true), or neurostrata_sparql_query for GOVERNS/DEPENDS_ON/calls/imports edges. Write this into your session plan and paste the `subagent_prompt_injection` block from neurostrata_task_claim into EVERY subagent prompt you spawn.\n");
     out.push_str("Formal Verification Reflex: when adding or modifying a state machine, gate, sovereignty/ACL rule, CRDT/merge rule, lease/claim rule, or conservation invariant, evaluate whether to factor the pure decision into src/formal_kernel.rs, prove its invariants in proofs/NeuroStrata/*.lean (zero sorry/axiom), and add parity rows in tests/lean_parity_test.rs.\n");
@@ -15228,6 +15238,7 @@ Domain facts, user-told knowledge, entities, digital twins, architectural rules,
 decisions, and fixes -> `neurostrata_add_memory` (`locations` are optional and
 used only when anchoring to specific files or code symbols; correct outdated
 records via `neurostrata_supersede_memory`; never bulk-delete).
+- {lasting}
 - **Graph-First Lookup:** Before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_trace_call_chain`, `neurostrata_impact_analysis`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` for `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window. Write the Graph-First rule into your session plan on init, and paste the `subagent_prompt_injection` block returned by `neurostrata_task_claim` into EVERY subagent prompt you spawn.
 - **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `query: "<task id>"` and `include_prompt_injection: true`; without `query` you get every active task's brief.
@@ -15268,7 +15279,8 @@ evaporate. The lexical detector surfaces these as `task_intent_signals` in
 - **Daemon Caller-Path Authority (`J6`):** Caller-supplied filesystem paths on `/ingest`, `/backup`, `/export-graph`, and `/tasks/import` must reside within the project root or `allowed_external_dirs` in `~/.config/neurostrata/config.json`.
 - **Tooling & Safety:** Never delete the shared LadybugDB directory or tables. Always use `podman` (never `docker`), strict JSON/JSON Schema, and non-interactive CLI flags.
 "#,
-        ns = namespace
+        ns = namespace,
+        lasting = LASTING_INSTRUCTIONS_PARAGRAPH
     )
 }
 
@@ -43398,6 +43410,68 @@ mod tests {
             "a retired row is not work in flight: {}",
             prefix
         );
+    }
+
+    #[test]
+    fn the_agents_template_carries_the_lasting_instructions_paragraph_in_section_four() {
+        let text = agents_template("probe");
+        let bullet = format!("- {LASTING_INSTRUCTIONS_PARAGRAPH}");
+        assert_eq!(
+            text.matches(LASTING_INSTRUCTIONS_PARAGRAPH).count(),
+            1,
+            "{text}"
+        );
+        let four = text.find("## 4. Memory, Knowledge Base").unwrap();
+        let five = text.find("## 5.").unwrap();
+        let at = text.find(&bullet).unwrap();
+        assert!(four < at && at < five, "{text}");
+    }
+
+    #[test]
+    fn authored_files_carry_the_lasting_instructions_paragraph_after_their_anchor() {
+        let bullet = format!("- {LASTING_INSTRUCTIONS_PARAGRAPH}");
+        for (name, text, anchor) in [
+            (
+                "AGENTS.md",
+                include_str!("../../AGENTS.md"),
+                "When a user tells the agent",
+            ),
+            (
+                "SKILL.md",
+                include_str!("../../.agents/skills/neurostrata/SKILL.md"),
+                "- **Pointer-Wiki Engrams & Anchors:**",
+            ),
+        ] {
+            assert_eq!(
+                text.matches(LASTING_INSTRUCTIONS_PARAGRAPH).count(),
+                1,
+                "{name}"
+            );
+            let lines: Vec<&str> = text.lines().collect();
+            let at = lines.iter().position(|l| l.contains(anchor)).unwrap();
+            let next = lines[at + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .unwrap();
+            assert_eq!(*next, bullet, "{name}");
+        }
+    }
+
+    #[test]
+    fn snapshot_prefix_carries_the_lasting_instructions_line_once() {
+        let prefix = snapshot_prefix(&[]);
+        assert!(prefix.starts_with("Zero-Action Start: claim or create a task before editing."));
+        assert_eq!(
+            prefix.matches(LASTING_INSTRUCTIONS_SHORT).count(),
+            1,
+            "{prefix}"
+        );
+        let lines: Vec<&str> = prefix.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("General-Purpose Project Memory:"))
+            .unwrap();
+        assert_eq!(lines[at + 1], LASTING_INSTRUCTIONS_SHORT, "{prefix}");
     }
 
     #[test]
