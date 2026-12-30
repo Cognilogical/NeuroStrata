@@ -777,6 +777,42 @@ fn a_first_note_beside_a_full_section_of_kept_lines_gets_its_room() {
     });
 }
 
+/// The notice after the kept lines names at most 20 left-out rules, however
+/// many there are, and counts them all.
+#[test]
+fn the_notice_of_many_left_out_rules_stays_short() {
+    with_store(|store, root| async move {
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let root = root.path();
+        put_bundle(root, "opencode", CURRENT_BUNDLE);
+        let id = create_task(&store, NS, "the work", 2).await;
+        claim_from(&store, &id, "s1", root).await;
+        let mut file = stored_session(root);
+        file["golden_rules"] = json!([]);
+        let path = session_events::active_session_path(root);
+        std::fs::write(&path, file.to_string()).unwrap();
+        for n in 0..60 {
+            let rule = format!("many-{n:02}");
+            let text = format!("{rule} {}", "r".repeat(400));
+            put_rule(&store, NS, &rule, &text, json!({ "pinned": true })).await;
+        }
+        let all = try_collect_golden_rules_shown(&store, NS, GoldenReader::Public);
+        let all = all.await.unwrap().len();
+        note_on(&store, &id, "s1", "Next: write the parser").await;
+        let after = stored_session(root);
+        let lines = after["golden_rules"].as_array().unwrap();
+        let notice = lines.last().unwrap().as_str().unwrap();
+        let left_out = all - (lines.len() - 1);
+        let rest = notice
+            .strip_prefix(&format!("(+{left_out} more Golden Rules: ids "))
+            .unwrap_or_else(|| panic!("{left_out}: {notice}"));
+        let ids = rest
+            .strip_suffix(", ...; call neurostrata_get_snapshot)")
+            .unwrap_or_else(|| panic!("{notice}"));
+        assert_eq!(ids.split(", ").count(), 20, "{notice}");
+    });
+}
+
 /// A clock that is a little off still counts as recent; a time far ahead
 /// would never pass, so it does not.
 #[test]

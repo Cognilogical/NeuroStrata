@@ -3568,9 +3568,12 @@ enum RuleLines {
     Current(Vec<Value>),
 }
 
+/// Most left-out rules the notice in an old plugin's rule lines names.
+const OLD_PLUGIN_NOTICE_MAX_IDS: usize = 20;
+
 /// The project's Golden Rules as an old plugin reads them from the session
 /// file: whole lines within [`SESSION_START_SECTION_MAX_BYTES`], then one line
-/// naming the rules left out. The file is shared, so a restricted rule is
+/// counting the rules left out and naming the first of them. The file is shared, so a restricted rule is
 /// never among them.
 async fn old_plugin_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) -> RuleLines {
     let rules = match try_collect_golden_rules_shown(store, namespace, GoldenReader::Public).await {
@@ -3600,16 +3603,20 @@ async fn old_plugin_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) ->
         false,
     );
     let mut lines: Vec<Value> = chosen.shown.iter().map(|&i| whole[i].clone()).collect();
-    if !chosen.deferred.is_empty() {
-        let ids: Vec<&str> = chosen
+    let left_out = chosen.deferred.len();
+    if left_out > 0 {
+        let mut ids: Vec<&str> = chosen
             .deferred
             .iter()
+            .take(OLD_PLUGIN_NOTICE_MAX_IDS)
             .map(|&i| rules[i].id.as_str())
             .collect();
+        if left_out > ids.len() {
+            ids.push("...");
+        }
         // The form the old plugins read as a notice, not as a rule.
         lines.push(json!(format!(
-            "(+{} more Golden Rules: ids {}; call neurostrata_get_snapshot)",
-            ids.len(),
+            "(+{left_out} more Golden Rules: ids {}; call neurostrata_get_snapshot)",
             ids.join(", ")
         )));
     }
