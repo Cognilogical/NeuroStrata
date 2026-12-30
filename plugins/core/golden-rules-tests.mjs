@@ -1280,6 +1280,24 @@ describe('Golden Rules asked from the daemon', () => {
         assertAllAnswered(daemon)
       }))
 
+    it('the stub daemon counts as the daemon does at 6,500 bytes', () => {
+      const rules = [rule('r1', 3000), rule('r2', 3500)]
+      const ask = (extra) => {
+        const reply = trackedRules(rules).answer({
+          trigger: 'golden_rules',
+          session_id: 's1',
+          request_id: 'q1',
+          pending: true,
+          ...extra
+        })
+        return reply.ok && reply.golden_rules.map(({ id }) => id)
+      }
+      // Without a limit the text alone counts; with one the id and 8 bytes too.
+      assert.deepEqual(ask({}), ['r1', 'r2'])
+      assert.deepEqual(ask({ max_bytes: 6500 }), ['r1'])
+      assert.equal(ask({ max_bytes: 6501 }), false)
+    })
+
     for (const [harness, big, mid] of [
       ['claude', 11000, 8000],
       ['codex', 9000, 6700]

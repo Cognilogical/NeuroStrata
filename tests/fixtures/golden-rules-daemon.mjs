@@ -462,8 +462,10 @@ export function wholeListHostTests(
   })
 }
 
-const ruleBytes = (rule) =>
-  Buffer.byteLength(rule.id) + Buffer.byteLength(rule.text) + 8
+/** What the daemon counts for a rule: its text, and with `max_bytes` also the
+ *  id and 8 bytes for the line around them. */
+const ruleBytes = (rule, limited) =>
+  Buffer.byteLength(rule.text) + (limited ? Buffer.byteLength(rule.id) + 8 : 0)
 
 /** The daemon's record of which context holds which rule: `answer(args)` is
  *  its reply to a context_plan call. A pending rule is not owed until it is
@@ -505,12 +507,14 @@ export function trackedRules(rules) {
       return request !== undefined && state.settled.includes(request)
     }
     const max = args.max_bytes
+    if (max !== undefined && !(max >= 1 && max <= 6500))
+      return { ok: false, trigger: 'golden_rules', give_backs_applied: false }
     const chosen = []
     const notShown = []
     let used = 0
     for (const rule of state.rules) {
       if (!args.stateless && isHeld(rule)) continue
-      const size = ruleBytes(rule)
+      const size = ruleBytes(rule, max !== undefined)
       const first = max === undefined && chosen.length === 0
       if (first || used + size <= (max ?? 6500)) {
         chosen.push(rule)
