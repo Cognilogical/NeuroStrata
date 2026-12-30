@@ -666,7 +666,7 @@ const HARNESS_CONFIG_FILES: Record<string, { file: string[]; key: string[] }> =
       key: ['namespace']
     },
     hermes: {
-      file: ['.hermes', 'plugins', 'neurostrata.json'],
+      file: ['.hermes', 'plugins', 'neurostrata', 'neurostrata.json'],
       key: ['namespace']
     },
     openclaw: {
@@ -675,6 +675,26 @@ const HARNESS_CONFIG_FILES: Record<string, { file: string[]; key: string[] }> =
     },
     'github-cli': {
       file: ['.NeuroStrata', 'plugins', 'github-cli', 'copilot-extension.json'],
+      key: ['namespace']
+    },
+    antigravity: {
+      file: ['.NeuroStrata', 'plugins', 'antigravity', 'neurostrata.json'],
+      key: ['namespace']
+    },
+    cursor: {
+      file: ['.NeuroStrata', 'plugins', 'cursor', 'neurostrata.json'],
+      key: ['namespace']
+    },
+    kiro: {
+      file: ['.NeuroStrata', 'plugins', 'kiro', 'neurostrata.json'],
+      key: ['namespace']
+    },
+    pi: {
+      file: ['.NeuroStrata', 'plugins', 'pi', 'neurostrata.json'],
+      key: ['namespace']
+    },
+    muse: {
+      file: ['.NeuroStrata', 'plugins', 'muse', 'neurostrata.json'],
       key: ['namespace']
     }
   }
@@ -5771,6 +5791,7 @@ export const READ_FILE_TOOLS = new Set([
   'read',
   'Read',
   'read_file',
+  'view_file',
   'grep',
   'Grep',
   'glob',
@@ -5784,12 +5805,15 @@ export const MUTATING_FILE_TOOLS = new Set([
   'write',
   'Write',
   'write_file',
+  'write_to_file',
   'create_file',
   'create',
   'edit',
   'Edit',
   'MultiEdit',
   'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
   'str_replace_editor',
   'patch',
   'patch_file',
@@ -5822,7 +5846,8 @@ export const SUBAGENT_TOOLS = new Set([
   'dispatch_agent',
   'spawn_agent',
   'agent',
-  'delegate_task'
+  'delegate_task',
+  'invoke_subagent'
 ])
 
 export const CODE_EXEC_TOOLS = new Set(['execute', 'mcp_execute'])
@@ -10213,6 +10238,31 @@ export async function resolveActiveTaskFromDaemon(
   promptInjection: string | null
   promptInjectionState: PromptInjectionState
 }> {
+  return resolveActiveTaskFromDaemonInner(
+    namespace,
+    preferredTaskId,
+    withPromptInjection,
+    sessionId,
+    worktree,
+    fallbackToActiveTask,
+    true
+  )
+}
+
+async function resolveActiveTaskFromDaemonInner(
+  namespace: string,
+  preferredTaskId: string | null,
+  withPromptInjection: boolean,
+  sessionId: string | null | undefined,
+  worktree: string | null | undefined,
+  fallbackToActiveTask: boolean,
+  allowStaleRetry: boolean
+): Promise<{
+  taskId: string | null
+  sessionId: string | null
+  promptInjection: string | null
+  promptInjectionState: PromptInjectionState
+}> {
   // Only an explicit false is the lean listing. A caller that omits the flag
   // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
   // keeps the old default: the block is required, so a daemon that cannot
@@ -10234,13 +10284,24 @@ export async function resolveActiveTaskFromDaemon(
   const cacheInjection = (id: string, block: string | null) => {
     if (requiresBlock) cachedTaskInjection.set(id, block)
   }
+  const projectRoot = worktree
+    ? mutationWorktreeRoot(worktree)
+    : effectiveProjectRoot(config)
+  const scopedTaskId =
+    preferredTaskId ?? (session ? readActiveTaskId(projectRoot, session) : null)
   try {
-    const text = await mcpClient.callTool('neurostrata_task_list', {
+    const listArgs: Record<string, unknown> = {
       namespace,
       status: 'in_progress',
       // The daemon builds the block only when asked.
       include_prompt_injection: requiresBlock
-    })
+    }
+    // Scope prompt-block generation to this session's known task so the
+    // daemon runs one search instead of N across every in-progress task.
+    if (requiresBlock && scopedTaskId) {
+      listArgs.query = scopedTaskId
+    }
+    const text = await mcpClient.callTool('neurostrata_task_list', listArgs)
     let body: Record<string, unknown>
     try {
       body = asRecord(JSON.parse(text))
@@ -10269,9 +10330,6 @@ export async function resolveActiveTaskFromDaemon(
     // The daemon returns them beside the task rows so a session with no task
     // of its own still starts its subagent with the rules.
     const goldenRules = asString(body.golden_rules_prompt) ?? null
-    const projectRoot = worktree
-      ? mutationWorktreeRoot(worktree)
-      : effectiveProjectRoot(config)
     let target: Record<string, unknown> | null = null
     let targetRank = 0
     let firstInProgress: Record<string, unknown> | null = null
@@ -10369,6 +10427,31 @@ export async function resolveActiveTaskFromDaemon(
             ? 'available'
             : 'missing'
           : 'not_requested'
+      }
+    }
+    if (requiresBlock && scopedTaskId && allowStaleRetry) {
+      // The preferred/persisted task id may be stale (completed or reassigned
+      // while this session holds a different live task). Do a fast lean lookup
+      // to discover the live task id, then fetch only that task's block (O(1)).
+      const live = await resolveActiveTaskFromDaemonInner(
+        namespace,
+        null,
+        false,
+        session,
+        worktree,
+        false,
+        false
+      )
+      if (live.taskId && live.taskId !== scopedTaskId) {
+        return resolveActiveTaskFromDaemonInner(
+          namespace,
+          live.taskId,
+          true,
+          session,
+          worktree,
+          fallbackToActiveTask,
+          false
+        )
       }
     }
     if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
@@ -11811,7 +11894,10 @@ export function extractFilePaths(
       asString(a.file_path) ??
       asString(a.filePath) ??
       asString(a.path) ??
-      asString(a.notebook_path)
+      asString(a.notebook_path) ??
+      asString(a.Path) ??
+      asString(a.TargetFile) ??
+      asString(a.AbsolutePath)
     if (one) return [one]
     for (const raw of [
       a.patchText ?? a.patch ?? a.diff ?? a.input,

@@ -155,97 +155,6 @@ const RULING_MARKERS: &[&str] = &[
 /// ("no need to rerun", not "no need to worry").
 const RULING_MARKERS_NEEDING_ACTION: &[&str] = &["no need to"];
 
-/// Markers that attribute a ruling to an owner, as opposed to markers that
-/// record a decision without saying who made it ("decided", "out of scope",
-/// "won't fix") or only the absence of work ("skip the", "don't bother"). The
-/// ruling nudge cites an owner only when one is actually named (#712 P2-1).
-const RULING_OWNER_MARKERS: &[&str] = &[
-    "owner ok",
-    "owner:",
-    "owner said",
-    "owner ruled",
-    "owner wants",
-];
-
-/// Whether `marker` occurs in `text` as a standalone phrase: the character
-/// before it is not a word character (so "homeowner:" does not name an owner)
-/// and neither is the character after it (so "owner:less" does not either,
-/// P3-1).
-fn contains_marker_phrase(text: &str, marker: &str) -> bool {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut from = 0;
-    while let Some(idx) = find_ascii_ci(&text[from..], marker) {
-        let start = from + idx;
-        let end = start + marker.len();
-        let before_ok = !text[..start].chars().next_back().is_some_and(is_word);
-        let after_ok = !text[end..].chars().next().is_some_and(is_word);
-        if before_ok && after_ok {
-            return true;
-        }
-        from = end;
-    }
-    false
-}
-
-/// Whether the text attributes its ruling to an owner. Only phrases naming an
-/// owner are recognized: a ruling attributed to a person by name ("Alice
-/// ruled...") is a known false negative, not an owner citation (P3-15).
-pub fn names_an_owner(text: &str) -> bool {
-    let text = plain_apostrophes(text);
-    RULING_OWNER_MARKERS
-        .iter()
-        .any(|marker| contains_marker_phrase(&text, marker))
-}
-
-/// Whether the ruling clause (the clause carrying a ruling marker) attributes
-/// the ruling to an owner (F0443). Scans only marker-bearing clauses so an
-/// owner named elsewhere in the note does not attribute an unrelated ruling.
-pub fn names_an_owner_for_ruling(text: &str) -> bool {
-    let text = &plain_apostrophes(text);
-    for &marker in RULING_MARKERS {
-        let mut from = 0;
-        while let Some(rel) = find_ascii_ci(&text[from..], marker) {
-            let idx = from + rel;
-            from = idx + 1;
-            let end = idx + marker.len();
-            let mid_word = text[..idx]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric)
-                || (marker.ends_with(|c: char| c.is_ascii_alphanumeric())
-                    && text[end..]
-                        .chars()
-                        .next()
-                        .is_some_and(char::is_alphanumeric));
-            if mid_word {
-                continue;
-            }
-            if RULING_MARKERS_NEEDING_ACTION.contains(&marker)
-                && !starts_with_action_verb(&text[end..])
-            {
-                continue;
-            }
-            let clause_start = ruling_clause_start(text, idx);
-            let clause = text[clause_start..idx].to_lowercase();
-            let negated = clause.split_whitespace().any(|w| {
-                RULING_NEGATIONS
-                    .contains(&w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
-            });
-            if negated {
-                continue;
-            }
-            let clause_end = text[end..]
-                .find(['.', '!', '?', '\n'])
-                .map(|i| end + i + 1)
-                .unwrap_or(text.len());
-            if names_an_owner(&text[clause_start..clause_end]) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// The verbs that make a [`RULING_MARKERS_NEEDING_ACTION`] marker a ruling.
 const RULING_ACTION_VERBS: &[&str] = &[
     "wait", "rerun", "run", "re-run", "fix", "update", "check", "build", "test", "push", "rebuild",
@@ -331,10 +240,6 @@ fn plain_apostrophe(c: char) -> char {
         '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{02BC}' | '\u{FF07}' => '\'',
         c => c,
     }
-}
-
-fn plain_apostrophes(text: &str) -> String {
-    text.chars().map(plain_apostrophe).collect()
 }
 
 /// Normalized text plus, for each normalized byte offset at a char boundary,
@@ -423,74 +328,6 @@ mod tests {
                 "gated marker {marker:?} missing from RULING_MARKERS"
             );
         }
-    }
-
-    #[test]
-    fn owner_markers_are_attributed_but_skip_markers_are_not() {
-        assert!(names_an_owner("Owner: skip the rerun"));
-        assert!(!names_an_owner("skip the rerun"));
-        assert!(!names_an_owner("don't bother"));
-    }
-
-    /// P3-1/P3-6: every owner marker is itself a ruling marker, each one
-    /// attributes a ruling, and a marker embedded in a longer word does not.
-    #[test]
-    fn owner_markers_match_whole_phrases_only() {
-        for marker in RULING_OWNER_MARKERS {
-            assert!(
-                RULING_MARKERS.contains(marker),
-                "owner marker {marker:?} missing from RULING_MARKERS"
-            );
-            assert!(names_an_owner(&format!("{marker} it")), "{marker}");
-        }
-        assert!(names_an_owner("Owner: skip the rerun"));
-        assert!(!names_an_owner("homeowner: skip the rerun"));
-        assert!(!names_an_owner("the owner:less build"));
-        // P3-15: a person named without the word "owner" is a documented
-        // false negative, not an owner citation.
-        assert!(!names_an_owner("Alice ruled: skip the rerun"));
-    }
-
-    /// #712 P2-1: a decision marker that names no owner must not attribute the
-    /// ruling to one -- the nudge would invent an owner to supersede.
-    #[test]
-    fn decision_markers_without_an_owner_do_not_attribute_one() {
-        for note in [
-            "we decided to drop it",
-            "out of scope for now",
-            "reply only",
-            "won't fix",
-            "filed #123",
-            "deferred until Friday",
-        ] {
-            assert!(!names_an_owner(note), "{note:?} names no owner");
-        }
-    }
-
-    /// #712 P2-5: the positive branch is the half the negative cases cannot pin.
-    #[test]
-    fn owner_markers_attribute_the_ruling_to_the_owner() {
-        for note in [
-            "the owner ruled: drop it",
-            "owner ok with the change",
-            "owner wants it gone",
-            "owner said to skip",
-        ] {
-            assert!(names_an_owner(note), "{note:?} names the owner");
-        }
-    }
-
-    /// F0443: owner attribution follows the ruling clause, not the whole note.
-    #[test]
-    fn names_an_owner_for_ruling_is_scoped_to_the_ruling_clause() {
-        assert!(
-            !names_an_owner_for_ruling("the owner mentioned it, but decided to rerun"),
-            "owner in a different clause must not attribute the ruling"
-        );
-        assert!(names_an_owner_for_ruling(
-            "owner: decided to skip the rerun"
-        ));
-        assert!(!names_an_owner_for_ruling("decided to rerun"));
     }
 
     #[test]

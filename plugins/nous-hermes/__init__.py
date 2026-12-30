@@ -1,0 +1,207 @@
+"""Nous Hermes (hermesagent.com) plugin shim for NeuroStrata.
+
+Thin adapter only: hook events are normalized and delegated to the canonical
+Node bridge (`dist/bridge.mjs`). No NeuroStrata business logic lives here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+try:
+    from .bridge_client import call_bridge
+except ImportError:  # pragma: no cover - test/standalone import path
+    from bridge_client import call_bridge
+
+_HOOK_SPECS = [
+    ("pre_tool_call", "before_tool", "pre_tool_call", True),
+    ("post_tool_call", "after_tool", "post_tool_call", False),
+    ("pre_llm_call", "before_tool", "pre_llm_call", False),
+    ("post_llm_call", "after_tool", "post_llm_call", False),
+    ("on_session_start", "session_start", "session_start", False),
+    ("on_session_end", "session_end", "session_end", False),
+    ("subagent_start", "before_tool", "subagent_start", False),
+    ("subagent_stop", "after_tool", "subagent_stop", False),
+]
+
+
+def _project_root(event: dict[str, Any]) -> str:
+    for key in ("project_root", "projectRoot", "cwd", "working_dir", "workingDir"):
+        value = event.get(key)
+        if isinstance(value, str) and value.strip():
+            return os.path.realpath(os.path.abspath(value))
+    return os.path.realpath(os.getcwd())
+
+
+def _session_id(event: dict[str, Any]) -> str | None:
+    for key in ("session_id", "sessionId"):
+        value = event.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _agent_id(event: dict[str, Any]) -> str | None:
+    for key in ("agent_id", "agentId"):
+        value = event.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _config_strict_mode(ctx: Any, config: dict[str, Any] | None) -> bool:
+    if isinstance(config, dict) and "strictMode" in config:
+        return bool(config.get("strictMode"))
+    getter = getattr(ctx, "get_config", None)
+    if callable(getter):
+        try:
+            return bool(getter("strictMode", False))
+        except Exception:
+            return False
+    cfg = getattr(ctx, "config", None)
+    if isinstance(cfg, dict):
+        return bool(cfg.get("strictMode", False))
+    return False
+
+
+def _namespace(project_root: str) -> str | None:
+    candidates = [
+        Path(project_root) / ".hermes" / "plugins" / "neurostrata" / "neurostrata.json",
+        Path(project_root) / ".NeuroStrata" / "config.json",
+        Path(__file__).parent / "neurostrata.json",
+    ]
+    for cfg in candidates:
+        try:
+            data = json.loads(cfg.read_text("utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        ns = data.get("namespace")
+        if isinstance(ns, str) and ns.strip():
+            return ns
+    return None
+
+
+def _register_fn(ctx: Any):
+    for name in ("register_hook", "add_hook", "on", "hook"):
+        fn = getattr(ctx, name, None)
+        if callable(fn):
+            return fn
+    return None
+
+
+def _block(reason: str) -> dict[str, Any]:
+    return {"action": "block", "message": reason, "reason": reason, "block": True}
+
+
+def _allow(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"action": "allow"}
+    if extra:
+        out.update(extra)
+    return out
+
+
+def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
+    register_hook = _register_fn(ctx)
+    if register_hook is None:
+        return
+
+    strict_mode = _config_strict_mode(ctx, config)
+
+    def make_handler(hook_name: str, op: str, bridge_hook: str, is_guard: bool):
+        def handler(event: dict[str, Any] | None = None, **kwargs: Any):
+            payload = dict(event or {})
+            nested = kwargs.pop("payload", None)
+            if isinstance(nested, dict):
+                payload.update(nested)
+            payload.update(kwargs)
+            payload.setdefault("hook_event_name", hook_name)
+            payload.setdefault("hookEventName", hook_name)
+            project_root = _project_root(payload)
+            session_id = _session_id(payload)
+            agent_id = _agent_id(payload)
+            tool_name = (
+                payload.get("tool_name")
+                or payload.get("toolName")
+                or payload.get("tool")
+                or payload.get("name")
+            )
+            tool_input = (
+                payload.get("tool_input")
+                or payload.get("toolInput")
+                or payload.get("args")
+                or payload.get("input")
+                or {}
+            )
+            bridge_payload = {
+                "v": 1,
+                "op": op,
+                "hook": bridge_hook,
+                "payload": {
+                    "hook_event_name": hook_name,
+                    "tool_name": tool_name,
+                    "toolName": tool_name,
+                    "tool_input": tool_input,
+                    "toolInput": tool_input,
+                    "tool_response": payload.get("tool_response") or payload.get("result"),
+                    "is_error": bool(payload.get("is_error") or payload.get("isError")),
+                    "session_id": session_id,
+                    "sessionId": session_id,
+                    "agent_id": agent_id,
+                    "agentId": agent_id,
+                    "namespace": _namespace(project_root),
+                    "event": payload,
+                },
+                "config": {"strictMode": strict_mode},
+                "projectRoot": project_root,
+                "sessionId": session_id,
+            }
+            result = call_bridge(
+                bridge_payload,
+                project_root,
+                config={"strictMode": strict_mode, "sessionId": session_id},
+            )
+            if not result.get("ok"):
+                err = result.get("error") or {}
+                code = str(err.get("code") or result.get("code") or "BRIDGE_ERROR")
+                message = str(err.get("message") or result.get("message") or "bridge error")
+                msg = f"NeuroStrata bridge error ({code}): {message}"
+                if is_guard and strict_mode:
+                    return _block(msg)
+                print(f"[neurostrata] {msg}", file=sys.stderr)
+                return _allow({"warning": msg, "message": msg})
+
+            bridge_result = result.get("result") or {}
+            decision = bridge_result.get("decision")
+            if decision == "block":
+                reason = str(bridge_result.get("message") or "Blocked by NeuroStrata guard.")
+                if is_guard and strict_mode:
+                    return _block(reason)
+                msg = reason
+                print(f"[neurostrata] {msg}", file=sys.stderr)
+                return _allow({"warning": msg, "message": msg})
+
+            extra: dict[str, Any] = {}
+            if isinstance(bridge_result.get("context"), str) and bridge_result["context"]:
+                extra["additionalContext"] = bridge_result["context"]
+                extra["context"] = bridge_result["context"]
+            if isinstance(bridge_result.get("modifiedArgs"), dict):
+                modified = bridge_result["modifiedArgs"]
+                out: dict[str, Any] = {"action": "modify", "args": modified}
+                out.update(extra)
+                return out
+            return _allow(extra)
+
+        return handler
+
+    for hook_name, op, bridge_hook, is_guard in _HOOK_SPECS:
+        try:
+            register_hook(hook_name, make_handler(hook_name, op, bridge_hook, is_guard))
+        except Exception:
+            # Fail-soft: a single bad hook registration must not crash plugin load.
+            continue
