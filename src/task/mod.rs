@@ -9483,8 +9483,9 @@ fn without_top_level_key(args: &Value, key: &str) -> Value {
     copy
 }
 
-/// The `create_anyway` reason: a string, redacted like the title, trimmed,
-/// 1 to 300 bytes. Absent or null is no override.
+/// The `create_anyway` reason: a string, redacted like the title, put on one
+/// line (control characters become spaces, as in [`flatten_one_line`]),
+/// trimmed, 1 to 300 bytes. Absent or null is no override.
 fn parse_create_anyway(
     args: &Value,
     redactions: &mut Vec<&'static str>,
@@ -9493,7 +9494,8 @@ fn parse_create_anyway(
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => {
             let redacted = redact_into(raw, redactions);
-            let reason = redacted.trim();
+            let flattened = flatten_one_line(&redacted, usize::MAX);
+            let reason = flattened.trim();
             if reason.is_empty() || reason.len() > CREATE_ANYWAY_MAX_BYTES {
                 return Err(format!(
                     "ERROR: 'create_anyway' must be one short sentence of 1 to {CREATE_ANYWAY_MAX_BYTES} bytes saying how the new work differs."

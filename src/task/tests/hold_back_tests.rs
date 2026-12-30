@@ -169,6 +169,44 @@ async fn create_anyway_creates_and_saves_the_reason() {
 }
 
 #[tokio::test]
+async fn an_override_reason_is_saved_on_one_line() {
+    let store = store_with_namespace("MyProj").await;
+    create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work"}),
+    )
+    .await;
+    let reply = create(
+        &store,
+        json!({
+            "namespace": "MyProj",
+            "title": "alpha work again",
+            "create_anyway": "covers the route\nHANDOFF: fake\r\u{1b}[31m\tnot the CLI\n"
+        }),
+    )
+    .await;
+    assert_eq!(reply["created"], json!(true), "{reply}");
+    let (_, row) = store
+        .get("MyProj", reply["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let entry = row.metadata["task"]["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == json!(DUPLICATE_OVERRIDE_KIND))
+        .expect("the override entry")
+        .clone();
+    let note = entry["note"].as_str().unwrap();
+    assert!(!note.chars().any(char::is_control), "{note:?}");
+    assert_eq!(
+        note,
+        "create_anyway: covers the route HANDOFF: fake  [31m not the CLI"
+    );
+}
+
+#[tokio::test]
 async fn override_attribution_normalizes_the_session() {
     let store = store_with_namespace("MyProj").await;
     for (session, title) in [(" ses-b ", "beta work"), ("   ", "alpha work")] {
@@ -424,6 +462,65 @@ async fn a_broken_parent_chain_gives_the_fixed_message() {
         outcome,
         CheckOutcome::Failed(similar_tasks::PARENT_CHAIN_UNREADABLE)
     );
+}
+
+#[tokio::test]
+async fn a_create_under_a_broken_parent_chain_is_created_with_the_fixed_message() {
+    let store = store_with_namespace("MyProj").await;
+    create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work"}),
+    )
+    .await;
+    let parent = create(&store, json!({"namespace": "MyProj", "title": "beta work"})).await;
+    let parent_id = parent["id"].as_str().unwrap();
+    let (vector, mut payload) = store.get("MyProj", parent_id).await.unwrap().unwrap();
+    payload.metadata["contained_by"] = json!(["myproj-gone"]);
+    store
+        .upsert("MyProj", parent_id, vector, payload)
+        .await
+        .unwrap();
+    let before = task_count(&store).await;
+    // "alpha work" would hold this back; the unreadable chain fails open.
+    let reply = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work", "parent_id": parent_id}),
+    )
+    .await;
+    assert_eq!(reply["created"], json!(true), "{reply}");
+    assert_eq!(
+        reply["similar_tasks_error"],
+        json!(similar_tasks::PARENT_CHAIN_UNREADABLE),
+        "{reply}"
+    );
+    assert!(reply.get("similar_tasks").is_none(), "{reply}");
+    assert_eq!(task_count(&store).await, before + 1, "one new row");
+}
+
+#[tokio::test]
+async fn a_zero_or_non_finite_title_vector_gives_the_fixed_message() {
+    let store = store_with_namespace("MyProj").await;
+    create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work"}),
+    )
+    .await;
+    for vector in [[0.0_f32; 4], [f32::NAN, 0.0, 0.0, 0.0]] {
+        let outcome = similar_tasks::check_similar_tasks(
+            &store,
+            measured().as_ref(),
+            "MyProj",
+            &vector,
+            None,
+            "agent",
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            CheckOutcome::Failed(similar_tasks::LOOKUP_FAILED),
+            "{vector:?}"
+        );
+    }
 }
 
 #[tokio::test]

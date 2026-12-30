@@ -120,6 +120,13 @@ pub(crate) async fn check_similar_tasks(
     if !cutoff_applies_to(&embedder.embedding_descriptor()) {
         return CheckOutcome::Failed(MODEL_UNSUPPORTED);
     }
+    // A zero or non-finite title vector scores nothing, so it would pass as
+    // Clear; report it as a failed check instead.
+    let query_norm = vector_norm(vector);
+    if !query_norm.is_finite() || query_norm <= 0.0 {
+        tracing::warn!("task_create: the title vector is zero or not finite");
+        return CheckOutcome::Failed(LOOKUP_FAILED);
+    }
     let exclude_ids = match effective_parent {
         Some(parent) => match super::ancestor_ids_for_check(store, namespace, parent).await {
             Ok(ids) => ids,
@@ -145,7 +152,7 @@ pub(crate) async fn check_similar_tasks(
             return CheckOutcome::Failed(LOOKUP_FAILED);
         }
     };
-    let picked = pick_similar(vector_norm(vector), rows);
+    let picked = pick_similar(query_norm, rows);
     if picked.is_empty() {
         return CheckOutcome::Clear;
     }
