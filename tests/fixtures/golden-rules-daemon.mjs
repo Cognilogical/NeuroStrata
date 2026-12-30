@@ -489,6 +489,14 @@ export function trackedRules(rules) {
     }
     state.settled.push(...(args.settled ?? []))
     if (!rulesCall) return { files: [] }
+    if (args.give_back_only)
+      return {
+        ok: true,
+        trigger: 'golden_rules',
+        golden_rules: [],
+        not_shown: [],
+        give_backs_applied: true
+      }
     state.calls.push(args)
     if (args.whole_list) return wholeListReply(state.rules)
     // As in the daemon, a pending request holds nothing until it is settled.
@@ -551,9 +559,8 @@ export function hookRunnerRulesTests({
   waitsForStart = false,
   // A resumed session has the text of its start hook back.
   resumeKeepsText = true,
-  // The start report and the rules share one short deadline: what a slow
-  // report leaves out comes with the prompt hook, still before the first
-  // request.
+  // After a start report that timed out the rules are not asked for: they
+  // come with the prompt hook, still before the first request.
   oneDeadline = false
 }) {
   const RULE = { id: 'rule-1', text: 'claim a task first' }
@@ -574,18 +581,19 @@ export function hookRunnerRulesTests({
         if (report) state.log.push('report')
         if (state.stalled && args.trigger === 'golden_rules')
           state.log.push('rules')
-        if (state.stalled || (report && state.stallReports)) return
         if (args.trigger === 'golden_rules' && state.stallRules) {
           state.answer(args)
           state.stalled = true
           return
         }
+        if (state.stalled || (report && state.stallReports)) return
         if (report && state.dropReports > 0) {
           state.dropReports--
           return
         }
         if (state.awayUntilRules) {
-          if (args.trigger === 'golden_rules') state.awayUntilRules = false
+          if (args.trigger === 'golden_rules' && !args.give_back_only)
+            state.awayUntilRules = false
           res.writeHead(503)
           res.end()
           return
@@ -705,16 +713,13 @@ export function hookRunnerRulesTests({
       for (const source of ['startup', 'clear', 'compact']) {
         const shown = text(await hook('SessionStart', { source }))
         assert.ok(shown.includes(RULE.text), `${source}: ${shown}`)
-        assert.deepEqual(state.calls.at(-1).forget_request, ['*'], source)
+        assert.equal(state.givenBack.splice(0).join(), '*', source)
       }
       const order = state.log.slice(0, state.log.indexOf('settled') + 1)
       assert.deepEqual([...new Set(order)], ['report', 'rules', 'settled'])
       const resumed = text(await hook('SessionStart', { source: 'resume' }))
       assert.equal(resumed.includes(RULE.text), !resumeKeepsText)
-      assert.deepEqual(
-        state.calls.at(-1).forget_request,
-        resumeKeepsText ? undefined : ['*']
-      )
+      assert.deepEqual(state.givenBack, resumeKeepsText ? [] : ['*'])
       assert.equal(
         state.reports.at(-1).reason,
         resumeKeepsText ? 'resume' : 'startup'
@@ -801,10 +806,10 @@ export function hookRunnerRulesTests({
       state.reportReply = {
         ok: true,
         skipped: 'the session file could not be read',
-        handoffs: [{ task_id: 't-1', note: 'h'.repeat(26000) }]
+        handoffs: [{ task_id: 't-1', note: 'h'.repeat(41000) }]
       }
       const start = text(await hook('SessionStart', { source: 'clear' }))
-      assert.ok(start.includes('h'.repeat(26000)))
+      assert.ok(start.includes('h'.repeat(41000)))
       assert.ok(!start.includes(RULE.text))
       assert.equal(state.calls.length, 1)
       assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
@@ -836,6 +841,23 @@ export function hookRunnerRulesTests({
             assert.equal(shown.split(part).length, 2, `${source}: ${shown}`)
           assert.equal(text(await hook('PostToolUse')), '')
         }
+      }))
+
+    test(`${label}: a resume whose report was skipped and whose ask gets no answer still resets the record`, () =>
+      withHooks(async ({ state, hook }) => {
+        assert.ok(text(await hook('SessionStart')).includes(RULE.text))
+        assert.equal(text(await hook('PostToolUse')), '')
+        state.reportReply = {
+          ok: true,
+          skipped: 'the session file could not be read'
+        }
+        state.stallRules = true
+        const started = performance.now()
+        await hook('SessionStart', { source: 'resume' })
+        const took = performance.now() - started
+        assert.ok(took < 3700, `took ${took} ms`)
+        state.stalled = state.stallRules = false
+        assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
       }))
 
     test(`${label}: a resume while the daemon hangs is made up for by the next hook`, () =>
@@ -915,7 +937,7 @@ export function hookRunnerRulesTests({
 
     test(`${label}: such a note without room is named, and the rules stay whole`, () =>
       withHooks(async (h) => {
-        const note = 'n'.repeat(30_000)
+        const note = 'n'.repeat(41_000)
         h.state.reportReply = { ok: true, handoffs: [{ task_id: 't-1', note }] }
         const shown = await lateStart(h)
         assert.equal(shown.split(RULE.text).length, 2, shown)
@@ -990,6 +1012,17 @@ export function hookRunnerRulesTests({
       assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
     }))
 
+  if (label === 'claude' || label === 'codex')
+    test(`${label}: a start whose report timed out does not wait for the rules too`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.stalled = true
+        const start = text(await hook('SessionStart', { source: 'compact' }))
+        assert.match(start, /Golden Rules could not be loaded/)
+        assert.deepEqual(state.log, ['report'])
+        state.stalled = false
+        assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+      }))
+
   if (label === 'claude') {
     // Copilot CLI runs Claude Code's hooks too, after its own, and calls a
     // start `new`.
@@ -1062,6 +1095,23 @@ export function hookRunnerRulesTests({
         assert.deepEqual(Object.keys(own), ['hookSpecificOutput'])
         assert.ok(text(own).includes('never force-push'))
       }))
+
+    for (const source of ['resume', 'startup', 'new'])
+      for (const both of [false, true])
+        test(`${label}: a Copilot ${source} shows and records a long rule${both ? ' beside our Copilot hook' : ''}`, () =>
+          withHooks(async ({ state, hook, root }) => {
+            if (both) copilotHooks(root)
+            const long = 'x'.repeat(12000)
+            state.rules = [RULE, { id: 'big', text: long }]
+            const event = { ...COPILOT_INPUT, source }
+            const start = text(await hook('SessionStart', event))
+            assert.equal(start.split(RULE.text).length, 2)
+            assert.equal(start.split(long).length, 2)
+            assert.equal(text(await hook('PostToolUse', COPILOT_INPUT)), '')
+            // Claude Code itself keeps its limit.
+            const own = text(await hook('SessionStart', { source: 'clear' }))
+            assert.ok(!own.includes('xxx') && own.length <= 10000)
+          }))
 
     // Inputs as captured from Copilot CLI 1.0.129. Its Stop input has a
     // transcript_path; a later version may add one to the others.

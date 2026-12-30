@@ -1393,7 +1393,7 @@ export declare function hookRoom(harness: string, event: string): number;
  * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
  * when no ask took it: no room, no time left or an exception. Once a call of
  * this hook has run into its time limit, nothing here is asked or given back,
- * except at a `start`, the only hook some rules fit.
+ * except at a `start` with `noHardLimit`, the only hook some rules fit.
  */
 export declare function rulesForHook(opts: {
     namespace: string;

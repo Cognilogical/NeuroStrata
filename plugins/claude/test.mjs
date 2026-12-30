@@ -1800,6 +1800,7 @@ const withHooks = hookRunnerRulesTests({
   label: 'claude',
   launch: true,
   waitsForStart: true,
+  oneDeadline: true,
   runner: () => RUNNER,
   event: (hook_event_name) => ({
     hook_event_name,

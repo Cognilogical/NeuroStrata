@@ -9011,7 +9011,7 @@ function goldenRulesBlock(lines: string): string {
  *  without a word: 10,240 characters, measured on 1.0.129. Ours goes first. */
 const COPILOT_TOOL_HOOK_LIMIT = 10_240
 /** The longest text of one Copilot CLI session start tried; it arrived whole. */
-const COPILOT_START_ROOM = 25_000
+const COPILOT_START_ROOM = 40_000
 
 /** Where a host is known to cut a longer hook text: Claude Code takes 10,000
  *  characters, Codex about 2,500 tokens (3 bytes each here). */
@@ -9045,6 +9045,16 @@ export function hookRoom(harness: string, event: string): number {
       : PREFETCH_MAX_CHARS)
   )
 }
+/** Whose limits hold for `event`: Copilot CLI's for a session start of Claude
+ *  Code's hook there, or a rule our Copilot hook showed would stay owed. */
+const limitsOf = (
+  harness: string,
+  name: string,
+  event: Record<string, unknown>
+): string =>
+  /^sessionstart$/i.test(name) && isClaudeHookInCopilot(event)
+    ? 'github-cli'
+    : harness
 const HOOKS_WITH_TEXT =
   /^(sessionstart|userpromptsubmit|pretooluse|posttooluse|subagentstart)$/i
 
@@ -9069,7 +9079,7 @@ const HOOK_AFTER_REPLY_WAIT_MS = 500
  * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
  * when no ask took it: no room, no time left or an exception. Once a call of
  * this hook has run into its time limit, nothing here is asked or given back,
- * except at a `start`, the only hook some rules fit.
+ * except at a `start` with `noHardLimit`, the only hook some rules fit.
  */
 export async function rulesForHook(opts: {
   namespace: string
@@ -9104,50 +9114,56 @@ export async function rulesForHook(opts: {
   }
   let contextEmptied = opts.contextEmptied
   /** Every rule in one reply: a pending request holds nothing back, so asking
-   *  again would bring the same rules. Recorded once the reply is written. */
+   *  again would bring the same rules. Recorded once the reply is written.
+   *  That call is stateless, so the reset goes out beside it: the start report
+   *  may have been refused, and this hook may not live to its reply. */
   const chooseAll = async (): Promise<string> => {
-    const reply = await fetchGoldenRules({
-      namespace,
-      sessionId,
-      agentId,
-      mode: 'whole',
-      deadlineMs:
-        deadlineMs === undefined
-          ? undefined
-          : Math.max(0, deadlineMs - (performance.now() - started))
-    })
+    const left =
+      deadlineMs === undefined
+        ? undefined
+        : Math.max(0, deadlineMs - (performance.now() - started))
+    const [reply, isReset] = await Promise.all([
+      fetchGoldenRules({
+        namespace,
+        sessionId,
+        agentId,
+        mode: 'whole',
+        deadlineMs: left
+      }),
+      contextEmptied && sessionId
+        ? resetRecord(namespace, session, left)
+        : false
+    ])
+    if (isReset) contextEmptied = false
     if (reply.status === 'failed') return render(reply, hardRoom) ?? ''
     if (reply.rules.length === 0) {
       opts.onNone?.()
       return ''
     }
-    const shown = new Set<GoldenRule>()
-    const show = (max: number) => {
-      const isShown = (rule: GoldenRule) => shown.has(rule)
-      const rest = reply.rules.filter((rule) => !isShown(rule))
+    // The rules shown, with the others named.
+    const show = (rules: GoldenRule[], max: number) => {
+      const rest = reply.rules.filter((rule) => !rules.includes(rule))
       return render(
-        {
-          ...reply,
-          rules: reply.rules.filter(isShown),
-          notShown: rest.map((rule) => rule.id)
-        },
+        { ...reply, rules, notShown: rest.map(({ id }) => id) },
         max
       )
     }
-    let text = ''
-    // Those that fit, then one longer rule in the room still left.
-    for (const max of [room, Infinity])
-      for (const rule of reply.rules) {
-        if (shown.has(rule) || size(text) >= room) continue
-        shown.add(rule)
-        const longer = show(max)
-        if (longer === null) shown.delete(rule)
-        else text = longer
-      }
+    let shown: GoldenRule[] = []
+    for (const rule of reply.rules)
+      if (show([...shown, rule], room) !== null) shown.push(rule)
+    // A rule that this room can't take even by itself would never come.
+    const tooLong = reply.rules.find(
+      (rule) => !shown.includes(rule) && show([rule], room) === null
+    )
+    if (tooLong)
+      shown = reply.rules.filter(
+        (rule) => shown.includes(rule) || rule === tooLong
+      )
+    const text = show(shown, Infinity) ?? ''
     const emptied = contextEmptied
     contextEmptied = false
     await confirmAfterWrite({}, () =>
-      recordShown(namespace, sessionId, agentId, [...shown], emptied)
+      recordShown(namespace, sessionId, agentId, shown, emptied)
     )
     return text
   }
@@ -9156,7 +9172,10 @@ export async function rulesForHook(opts: {
       deadlineMs === undefined
         ? undefined
         : deadlineMs - (performance.now() - started)
-    if ((left !== undefined && left <= 0) || (!opts.start && mcpClient?.hangs))
+    if (
+      (left !== undefined && left <= 0) ||
+      (mcpClient?.hangs && !(opts.start && noHardLimit))
+    )
       return { status: 'failed', reason: 'no_answer' }
     const reply = await fetchGoldenRules({
       namespace,
@@ -9176,6 +9195,17 @@ export async function rulesForHook(opts: {
   }
   const choose = async (): Promise<string> => {
     let reply = await ask(free)
+    // More room than one reply fills: what is left out may fit no later hook.
+    if (
+      opts.start &&
+      room > GOLDEN_RULES_MAX_BYTES &&
+      noHardLimit &&
+      reply.status === 'ok' &&
+      reply.notShown.length > 0
+    ) {
+      giveBack(reply)
+      return chooseAll()
+    }
     let text = render(reply, room)
     if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
       giveBack(reply)
@@ -9241,6 +9271,33 @@ export async function rulesForHook(opts: {
   return text
 }
 
+/** Makes the daemon forget what the context held; false when it did not say
+ *  so. A queued start report is left to the call beside this one. */
+async function resetRecord(
+  namespace: string,
+  session: TouchSession,
+  timeoutMs: number | undefined
+): Promise<boolean> {
+  try {
+    const text = await mcpClient?.callTool(
+      'neurostrata_context_plan',
+      {
+        namespace,
+        trigger: 'golden_rules',
+        ...session,
+        give_back_only: true,
+        forget_request: [FORGET_ALL_MARKER],
+        reports_resets: true
+      },
+      timeoutMs,
+      true
+    )
+    return asRecord(JSON.parse(text ?? '{}')).give_backs_applied === true
+  } catch {
+    return false
+  }
+}
+
 /** Records the rules of a start that showed the whole list. The daemon names
  *  them again, a part per call; a part with a rule that was not shown is given
  *  back, and what stays unrecorded only comes twice. */
@@ -9298,6 +9355,7 @@ export async function addHookRules<T extends object>(
   reply: T,
   startedAt = performance.now()
 ): Promise<T> {
+  harness = limitsOf(harness, name, event)
   await addOwedRules(harness, name, event, reply, startedAt)
   const limit = hookRoom(harness, name)
   const note =

@@ -1135,7 +1135,7 @@ describe('Golden Rules asked from the daemon', () => {
       assert.equal(hookRoom('claude', 'SessionStart'), 10000)
       assert.equal(hookRoom('codex', 'PostToolUse'), 7500)
       assert.equal(hookRoom('github-cli', 'postToolUse'), 10240)
-      assert.equal(hookRoom('github-cli', 'sessionStart'), 25000)
+      assert.equal(hookRoom('github-cli', 'sessionStart'), 40000)
       assert.equal(hookRoom('opencode', 'SessionStart'), 6500)
       assert.equal(hookRoom('github-cli', 'preToolUse'), 0)
       for (const name of ['Stop', 'SubagentStop', 'SessionEnd', 'PreCompact'])
@@ -1403,6 +1403,14 @@ describe('Golden Rules asked from the daemon', () => {
             })
           })
 
+      it('only a rule too long by itself takes a start past the proven size', () =>
+        withHook([RULE, rule('huge', 41000)], async ({ core }) => {
+          const start = await run(core, 'sessionStart')
+          assert.match(start, /Claim a task first/)
+          assert.ok(start.includes('x'.repeat(41000)))
+          assert.equal(await run(core, 'postToolUse'), '')
+        }))
+
       it('a start whose write fails leaves every rule owed', () =>
         withHook([RULE, rule('big', 12000)], async ({ core, daemon }) => {
           const event = { sessionId: 's1', source: 'new' }
@@ -1419,6 +1427,7 @@ describe('Golden Rules asked from the daemon', () => {
             assert.ok(start.includes('b'.repeat(12000)))
             assert.ok(start.includes('c'.repeat(12000)))
             assert.ok(!start.includes('ddd'))
+            assert.ok(start.length <= 40000)
             assert.match(start, /count=1 \| ids:d\b/)
             assert.match(await run(core, 'postToolUse'), /count=1 \| ids:d \|/)
             assert.equal(daemon.settled.length, 3)
@@ -1439,7 +1448,7 @@ describe('Golden Rules asked from the daemon', () => {
         assert.equal(await run('claude', 'SessionStart', 9990), '')
         assert.equal(await run('claude', 'PostToolUse', 9950), '')
         // No known hard limit: the line always fits.
-        assert.equal(await run('github-cli', 'sessionStart', 25000), LATER)
+        assert.equal(await run('github-cli', 'sessionStart', 40000), LATER)
         assert.deepEqual(daemon.calls, [])
       }))
 
