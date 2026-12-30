@@ -713,9 +713,14 @@ export declare class NeuroStrataMCPClient {
     hangs: boolean;
     /** Project folder with pending lifecycle reports to flush before next call. */
     private pendingRoot;
+    /** Project folder of the last flush. While one runs, `pendingRoot` is null,
+     *  but this folder's queue still holds what is not answered. */
+    private flushedRoot;
+    /** The last flush before a call; it can outlast that call's time limit. */
+    private lastFlush;
     /** How another session's report failed since the last `retryOtherReports`. */
     private othersFailed;
-    /** Lifecycle reports sent but not answered yet. */
+    /** Lifecycle reports sent but not answered yet, or not in the queue yet. */
     private readonly reportsInFlight;
     /** Daemon context epoch last seen per bounded session key.
      *  a clear or compaction in another process advances it, so a touch
@@ -746,8 +751,12 @@ export declare class NeuroStrataMCPClient {
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
     /** Flush queued reports for watched folder, those of the sessions or agents
-     *  in `callers` first; false if any remain. */
+     *  in `callers` first; false if any remain. Does not wait for a flush that
+     *  runs already. */
     flushWatchedSessionEvents(...callers: (string | null | undefined)[]): Promise<boolean>;
+    /** Waits at most `timeoutMs` for the answer to a queued start of this session
+     *  that is in flight: it can name a handoff note. */
+    startAnswered(sessionId: string, timeoutMs: number): Promise<void>;
     /** `timeoutMs` bounds the whole call, queued reports included; without it
      *  the request alone has the client's own timeout. `skipReports` leaves
      *  queued reports to the next call, for one whose answer they can't change.

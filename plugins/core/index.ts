@@ -3417,9 +3417,14 @@ export class NeuroStrataMCPClient {
   hangs = false
   /** Project folder with pending lifecycle reports to flush before next call. */
   private pendingRoot: string | null = null
+  /** Project folder of the last flush. While one runs, `pendingRoot` is null,
+   *  but this folder's queue still holds what is not answered. */
+  private flushedRoot: string | null = null
+  /** The last flush before a call; it can outlast that call's time limit. */
+  private lastFlush: Promise<unknown> = Promise.resolve()
   /** How another session's report failed since the last `retryOtherReports`. */
   private othersFailed: 'others' | 'no_answer' | null = null
-  /** Lifecycle reports sent but not answered yet. */
+  /** Lifecycle reports sent but not answered yet, or not in the queue yet. */
   private readonly reportsInFlight = new Set<SessionEventBody>()
   /** Daemon context epoch last seen per bounded session key.
    *  a clear or compaction in another process advances it, so a touch
@@ -3486,13 +3491,25 @@ export class NeuroStrataMCPClient {
   }
 
   /** Flush queued reports for watched folder, those of the sessions or agents
-   *  in `callers` first; false if any remain. */
+   *  in `callers` first; false if any remain. Does not wait for a flush that
+   *  runs already. */
   async flushWatchedSessionEvents(
     ...callers: (string | null | undefined)[]
   ): Promise<boolean> {
     if (this.pendingRoot === null) return true
     if (hookReplyIsOut) return false
-    return (await this.sendQueuedReports(this.pendingRoot, callers)) === 'sent'
+    const flush = this.sendQueuedReports(this.pendingRoot, callers)
+    this.lastFlush = flush
+    return (await flush) === 'sent'
+  }
+
+  /** Waits at most `timeoutMs` for the answer to a queued start of this session
+   *  that is in flight: it can name a handoff note. */
+  async startAnswered(sessionId: string, timeoutMs: number): Promise<void> {
+    const inFlight = [...this.reportsInFlight].some(
+      (body) => body.kind === 'start' && body.session_id === sessionId
+    )
+    if (inFlight) await finishedWithin(this.lastFlush, timeoutMs)
   }
 
   /** `timeoutMs` bounds the whole call, queued reports included; without it
@@ -3598,10 +3615,12 @@ export class NeuroStrataMCPClient {
     const names = ({ kind, session_id: id }: SessionEventBody): boolean =>
       kind !== 'end' && (!sessionId || id === sessionId || id === agentId)
     if ([...this.reportsInFlight].some(names)) return true
-    if (this.pendingRoot === null) return false
+    const root =
+      this.pendingRoot ?? (this.reportsInFlight.size ? this.flushedRoot : null)
+    if (root === null) return false
     const owned = (e: PendingSessionEvent): boolean => this.ownsReport(e)
     const queued = readPendingSessionEvents(
-      this.pendingRoot,
+      root,
       Date.now(),
       Number.POSITIVE_INFINITY,
       owned
@@ -3690,7 +3709,12 @@ export class NeuroStrataMCPClient {
     const sessions = reportSessions(body)
     const pendingAtCap = atCap()
     if (pendingAtCap) {
-      if (await this.mustWait(projectRoot, sessions)) {
+      // Not in the queue yet, so a rules call must see it here.
+      this.reportsInFlight.add(body)
+      const wait = await this.mustWait(projectRoot, sessions).finally(() =>
+        this.reportsInFlight.delete(body)
+      )
+      if (wait) {
         const queued = enqueuePendingSessionEvent(
           projectRoot,
           body,
@@ -3843,6 +3867,7 @@ export class NeuroStrataMCPClient {
     const others = queued.filter((e) => !isOwn(e))
     // An unread queue may still hold a reset.
     this.pendingRoot = pending === null ? projectRoot : null
+    this.flushedRoot = projectRoot
     // Only reports queued under this client's authority go out with its
     // token (P2-11): a planted or missing-auth entry is never delivered by a
     // tokened client. Legacy no-auth entries are accepted only for no-token
@@ -9522,10 +9547,15 @@ export async function addHookRules<T extends object>(
   startedAt = performance.now()
 ): Promise<T> {
   harness = limitsOf(harness, name, event)
+  const until = performance.now() + HOOK_RULES_WAIT_MS
   await addOwedRules(harness, name, event, reply, startedAt)
   const limit = hookRoom(harness, name)
-  const note =
-    limit > 0 ? takeStartHandoffs(lifecycleSession(event)) : undefined
+  const session = lifecycleSession(event)
+  if (limit > 0 && session)
+    await mcpClient
+      ?.startAnswered?.(session, Math.max(0, until - performance.now()))
+      .catch(() => {})
+  const note = limit > 0 ? takeStartHandoffs(session) : undefined
   if (!note) return reply
   const out = reply as Record<string, any>
   const target = out.hookSpecificOutput ?? out

@@ -711,6 +711,29 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  for (const waiting of [1, SESSION_EVENT_PENDING_MAX])
+    it(`the epoch is unsure while a new reset waits behind ${waiting} queued report(s)`, async () => {
+      const d = await daemon('hang')
+      const root = folder()
+      try {
+        for (let i = 0; i < waiting; i++)
+          queuePendingSessionEvent(root, report('compact', `ses-${i}`))
+        const client = new LifecycleClient({
+          endpoint: d.endpoint,
+          token: null,
+          timeoutMs: 5000
+        })
+        const sent = client.sendSessionEvent(report('compact', 'ses-own'), root)
+        assert.equal(await client.recallEpochUnsure('ses-own'), true)
+        assert.equal(await client.recallEpochUnsure('ses-free'), false)
+        await sent
+        assert.ok(pendingOf(root).some((e) => e.body.session_id === 'ses-own'))
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
   it('a flush sends the own session and its pair first, then others up to the first failure, once', async () => {
     const d = await daemon(200)
     const root = folder()

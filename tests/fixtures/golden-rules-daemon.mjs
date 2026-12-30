@@ -686,6 +686,9 @@ export function hookRunnerRulesTests({
           res.end()
           return
         }
+        const takes = report && state.reportMs?.[report.report.kind]
+        if (takes === Infinity) return
+        if (takes) await new Promise((done) => setTimeout(done, takes))
         if (report) state.reports.push(report.report)
         const reportReply = report && answerReport(state, report.report)
         const name = rpc.params?.name
@@ -1087,6 +1090,24 @@ export function hookRunnerRulesTests({
         h.state.reportReply = { ok: true, handoffs }
         const shown = await lateStart(h)
         assert.equal(notes(shown), 1, shown)
+      }))
+
+    test(`${label}: a queued start that is answered slowly still shows its note, once`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.stalled = true
+        await hook('SessionStart')
+        Object.assign(state, {
+          stalled: false,
+          reportReply: { ok: true, handoffs },
+          reportMs: { start: 1000 }
+        })
+        const started = performance.now()
+        const shown = text(await hook('PostToolUse'))
+        const took = performance.now() - started
+        assert.equal(notes(shown), 1, shown)
+        assert.ok(shown.includes(RULE.text), shown)
+        assert.ok(took < 2300, `took ${took} ms`)
+        assert.equal(notes(text(await hook('PostToolUse'))), 0)
       }))
 
     // Copilot CLI's start (resumeKeepsText false) has no limit.
@@ -1565,6 +1586,53 @@ export function hookRunnerRulesTests({
           await hook('PostToolUse', agent)
           assert.equal(state.reports[0]?.kind, 'compact')
         }))
+
+    // The hook asks twice while the `end` ahead of the reset is unanswered.
+    for (const [name, launched] of [
+      ['PostToolUse', false],
+      ['SubagentStart', true]
+    ])
+      for (const endMs of [Infinity, 1000])
+        test(`${label}: ${name} records no rule while a reset waits behind an end that ${endMs === 1000 ? 'takes 1 s' : 'hangs'}`, () =>
+          withHooks(async ({ state, hook, sessionFile }) => {
+            const context = launched ? agent : {}
+            const rule = { id: 'long-1', text: 'x'.repeat(7000) }
+            state.rules = launched ? [RULE, rule] : [rule]
+            const shows = async () =>
+              text(await hook(name, context)).includes(rule.text)
+            // A launch brief that holds one of the two rules.
+            if (launched)
+              state.listing = {
+                tasks: [],
+                golden_rules_prompt: `### Golden Rules:\n  - [rule] \`${RULE.id}\`: ${RULE.text}\n\ngo`
+              }
+            for (let i = 0; i < 3; i++) await shows()
+            assert.equal(await shows(), false, 'the context holds the rule')
+            state.stalled = true
+            await hook('SessionEnd')
+            await hook('PreCompact')
+            state.stalled = false
+            const { pending_events: queue } = JSON.parse(
+              readFileSync(sessionFile, 'utf8')
+            )
+            assert.deepEqual(
+              queue.map(({ body }) => body.kind),
+              ['end', 'compact']
+            )
+            state.reportMs = { end: endMs }
+            const early = []
+            const answer = state.answer
+            state.answer = (args) => {
+              const reset = state.reports.some(({ kind }) => kind === 'compact')
+              if (args.session_id && !reset) early.push(args)
+              return answer(args)
+            }
+            assert.equal(await shows(), true)
+            assert.deepEqual(early, [])
+            if (endMs === Infinity) return
+            for (let i = 0; i < 3; i++) await shows()
+            assert.equal(await shows(), false, 'the repeats end')
+          }))
 
     test(`${label}: a subagent start ends with its lookup, not with the call beside it`, () =>
       withHooks(async ({ state, hook }) => {
