@@ -6278,8 +6278,8 @@ fn claim_principal(payload: &MemoryPayload) -> Option<&str> {
 /// Whether `principal` may act for the claim's holder: an admin/owner, the
 /// principal the claim was taken under, or the anonymous caller on a claim
 /// that recorded no principal for its current cycle (installs without auth
-/// are one identity). A record of another claim cycle counts as no record,
-/// as at the `/clear` handover. A session id is no credential.
+/// are one identity). A record of another claim cycle counts as no record.
+/// A session id is no credential.
 pub(super) fn may_act_for_claim(principal: &str, payload: &MemoryPayload) -> bool {
     is_admin_or_owner(principal)
         || match claim_principal(payload) {
