@@ -8106,6 +8106,8 @@ function rulesInBrief(brief) {
 }
 const HOOK_RULES_LATER_LINE = 'Golden Rules will be sent on the next hook.\n';
 const RULES_FAILED_BLOCK = goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`);
+/** For a prompt: whether the start showed rules is not known here. */
+const PROMPT_RULES_FAILED_BLOCK = goldenRulesBlock("NeuroStrata can't load the current Golden Rules yet; any already shown still apply, and the current ones come when it answers.\n");
 /** Heads the brief of a launch whose rules read failed. That brief can still
  *  hold the rules of a part that was read. */
 const LAUNCH_RULES_FAILED_BLOCK = goldenRulesBlock(`Some or all ${GOLDEN_RULES_FAILED_LINE}\n`);
@@ -8239,7 +8241,10 @@ async function addOwedRules(harness, name, event, reply, startedAt) {
             delete out.systemMessage;
         memory.confirm = memory.memory.giveBack;
     }
-    target.additionalContext = text + rest;
+    const later = text === RULES_FAILED_BLOCK &&
+        kind === 'userpromptsubmit' &&
+        size(PROMPT_RULES_FAILED_BLOCK + rest) <= limit;
+    target.additionalContext = (later ? PROMPT_RULES_FAILED_BLOCK : text) + rest;
 }
 /** How long a model call waits for its rules. A daemon that takes the
  *  connection and never answers costs every call this much. */

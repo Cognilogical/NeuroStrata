@@ -12,6 +12,9 @@ export const RULES_OPEN = '[NeuroStrata Golden Rules — IMMORTAL PREFIX]'
 export const RULES_CLOSE = '[NeuroStrata End Immortal Prefix]'
 export const RULES_FAILED_LINE =
   'Golden Rules could not be loaded; they will be sent when NeuroStrata answers.'
+/** What a prompt says: the start may have shown rules already. */
+const PROMPT_FAILED_LINE =
+  "NeuroStrata can't load the current Golden Rules yet; any already shown still apply, and the current ones come when it answers."
 export const RULES_FAILED_BLOCK = `${RULES_OPEN}\n${RULES_FAILED_LINE}\n${RULES_CLOSE}\n`
 // A launch's brief can hold some of the rules after a failed read.
 const LAUNCH_FAILED_BLOCK = `${RULES_OPEN}\nSome or all ${RULES_FAILED_LINE}\n${RULES_CLOSE}\n`
@@ -1627,11 +1630,12 @@ export function hookRunnerRulesTests({
           for (const extra of [{}, { agent_id: 'agent-1' }]) {
             const shown = text(await hook(name, extra))
             assert.ok(!shown.includes('could not be loaded'), shown)
+            assert.ok(!shown.includes(PROMPT_FAILED_LINE), shown)
           }
-        if (prompt)
-          assert.ok(
-            text(await hook('UserPromptSubmit')).includes(RULES_FAILED_LINE)
-          )
+        if (!prompt) return
+        const shown = text(await hook('UserPromptSubmit'))
+        assert.ok(shown.includes(`\n${PROMPT_FAILED_LINE}\n`), shown)
+        assert.ok(!shown.includes(RULES_FAILED_LINE), shown)
       }
       const answer = state.answer
       state.answer = () => ({ ok: false, trigger: 'golden_rules' })

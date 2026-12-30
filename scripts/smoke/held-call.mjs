@@ -102,7 +102,8 @@ export const heldCallChecks = {
     const text = ruleText(p.rule)
     judge(
       s,
-      start.output.includes(text) && !start.output.includes(FAILED_WORDS),
+      start.output.includes(text) &&
+        !FAILED_WORDS.some((words) => start.output.includes(words)),
       `the start hook did not show the whole rule: ${start.output.slice(0, 300)}`
     )
     judge(s, s.model.work[0], 'the model was not asked')
@@ -113,8 +114,8 @@ export const heldCallChecks = {
     )
     judge(
       s,
-      s.model.added(0, FAILED_WORDS) === 0,
-      `the first request said "${FAILED_WORDS}"`
+      FAILED_WORDS.every((words) => s.model.added(0, words) === 0),
+      `the first request said "${FAILED_WORDS.join('" or "')}"`
     )
   }
 }

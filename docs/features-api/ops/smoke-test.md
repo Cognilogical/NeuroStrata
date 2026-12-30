@@ -97,7 +97,7 @@ from the store, never for NeuroStrata's wording. The exceptions:
 - `claim` reads the refusal's error flag or leading `ERROR`, and its code, or
   its wording in programs older than the codes.
 - `daemon-down` and `daemon-frozen` look for the line quoted above and for the
-  one that says the rules could not be loaded.
+  ones that say the rules could not be loaded, or can't be loaded yet.
 - `compact`, `after-compact`, `end`, `next`, `cold-start-note` and `resume-note` find handoff
   notes by their `handoff (<reason>, <time>): ` header, the same way
   NeuroStrata reads them back.

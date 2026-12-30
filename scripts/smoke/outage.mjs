@@ -15,9 +15,14 @@ import { clean, correctRule } from './first.mjs'
 import { ownProject } from './program.mjs'
 import { caseProject } from './shared.mjs'
 
+/** What a failed rules read says, the second at a prompt
+ *  (plugins/core/index.ts). */
+export const FAILED_WORDS = [
+  'Golden Rules could not be loaded',
+  "can't load the current Golden Rules yet"
+]
 /** The line a plugin that shows the whole list puts above rules it holds
  *  from before the daemon went away (plugins/core/index.ts). */
-export const FAILED_WORDS = 'Golden Rules could not be loaded'
 const STALE_LINE =
   'NeuroStrata is not answering; these rules may be out of date.'
 
@@ -84,8 +89,8 @@ export const outageChecks = {
       )
       judge(
         s,
-        s.model.added(i, FAILED_WORDS) === 0,
-        `request ${i} said "${FAILED_WORDS}"`
+        FAILED_WORDS.every((words) => s.model.added(i, words) === 0),
+        `request ${i} said "${FAILED_WORDS.join('" or "')}"`
       )
     }
   },
@@ -184,8 +189,8 @@ export const frozenChecks = {
       )
       judge(
         s,
-        s.model.added(i, FAILED_WORDS) === 0,
-        `request ${i} said "${FAILED_WORDS}"`
+        FAILED_WORDS.every((words) => s.model.added(i, words) === 0),
+        `request ${i} said "${FAILED_WORDS.join('" or "')}"`
       )
     }
   },
