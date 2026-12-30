@@ -1,6 +1,6 @@
 # Capture: save the user's lasting instructions, by wording alone
 
-Status: design, revision 12 (wording fixes from the revision 11 review). On 30 Dec 2026 the user approved the wording-only
+Status: design, revision 13 (the similar-row sentence removed; the existing save reply governs). On 30 Dec 2026 the user approved the wording-only
 design (revision 8) and then chose to split it: this design ships the wording
 change; measuring its effect on live sessions is its own design and task,
 built after this change merges. Revisions 1-6 (pending rows, a daemon
@@ -47,9 +47,7 @@ Paragraph, for the long surfaces, as one line:
 > task ("always…", "never…", "from now on…", or a correction of how you work),
 > save it in the same turn as a `rule` with `neurostrata_add_memory`, keeping
 > their words and their reason, or supersede the stored rule it changes with
-> `neurostrata_supersede_memory`. If the save's reply names a similar stored
-> row, the instruction still ends up as a rule: supersede a matching rule,
-> and leave a matching fact as it is. Don't save one-off requests, choices,
+> `neurostrata_supersede_memory`. Don't save one-off requests, choices,
 > approvals or questions as rules.
 
 Short form, word for word on the compact surfaces:
@@ -67,7 +65,7 @@ Short form, word for word on the compact surfaces:
 | Snapshot digest (`snapshot_prefix`, `src/task/mod.rs`) | sessions that call `neurostrata_get_snapshot` | The short form, as its own line after "General-Purpose Project Memory". |
 | Installed AGENTS.md template (`agents_template`, `src/task/mod.rs`) | new installs only (bootstrap does not overwrite AGENTS.md) | The paragraph, as a bullet in section 4. |
 | `AGENTS.md`, section 3 | agents in this repository | The paragraph, as a new bullet after the paragraph with "When a user tells the agent", which stays. |
-| `.agents/skills/neurostrata/SKILL.md`, section 4 | agents that load the skill (copied into each harness install) | The paragraph, as a bullet after "Pointer-Wiki Engrams & Anchors". |
+| `.agents/skills/neurostrata/SKILL.md`, section 4 | agents that load the skill (copied into the project's `.agents/skills` on install, and into Claude Code's and OpenCode's skill folders when those harnesses are found) | The paragraph, as a bullet after "Pointer-Wiki Engrams & Anchors". |
 
 The two texts live in two Rust constants. The tool description, digest and
 template are built from them; the two hand-written files are checked against
@@ -80,7 +78,7 @@ them by a test.
 | Round trip | No new value is written or read; memories use the existing add_memory and supersede shapes. | Nothing new to round-trip |
 | An install with an older AGENTS.md | Bootstrap leaves it; the tool description and digest still carry the short form. | Guard: short form on the surfaces every agent gets |
 | A subagent sees the digest | The wording limits saving to instructions the user gives directly; a subagent gets them from another agent. | Guard: wording |
-| An instruction matches a stored rule or fact | The wording keeps it a rule: supersede a matching rule; leave a matching fact and save the rule beside it. | Guard: wording |
+| An instruction matches a stored rule or fact | Unchanged: the existing `add_memory` reply (saved, refused, nearest similar rows and its advice) governs; this change adds nothing about it. | No change |
 | A store or OS error on the save | The existing tool reply reports it; nothing new. | No change |
 | Awaits | None added. | Cause removed |
 | Wording drifts between surfaces | A test fails unless each surface holds its text exactly once. | Guard: drift test |
@@ -97,8 +95,8 @@ them by a test.
   section 4 heading and the section 5 heading.
 - One test reads the repository's `AGENTS.md` and the embedded `SKILL.md`
   and asserts each holds the paragraph exactly once, as one line.
-- Harness smoke test in Claude Code and OpenCode (the skill is copied into
-  both installs).
+- Harness smoke test in Claude Code and OpenCode, the two harnesses that get
+  their own copy of the skill.
 
 ## Constraints
 
