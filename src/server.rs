@@ -3176,13 +3176,13 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_get",
-                "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note and the claim's earlier holders. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
                         "namespace": { "type": "string", "description": "The exact project name." },
-                        "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." },
+                        "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five, and the claim's earlier holders as claim.history instead of claim.history_count." },
                         "session_id": { "type": "string", "description": "Optional caller session id: related rulings this session's context already holds are left out. Without it, everything is sent." },
                         "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
                         "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
@@ -3291,7 +3291,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_setup",
-                "description": "Existing project setup: reads the repo (git remote, languages, CI, .beads, hooks, AGENTS.md) and returns suggested rules, migration tasks, conflicts, and instructions. Writes nothing itself -- execute the returned instructions.",
+                "description": "Existing project setup: reads the repo (git remote, languages, CI, .beads, hooks, AGENTS.md) and returns suggested rules, migration tasks, conflicts and instructions. Suggested rules are not stored: execute the returned instructions to add them. A suggestion with `similarity_checked: false` had an incomplete comparison with existing rows (`similarity_error` says why), so an empty `similar_existing` there does not mean no overlap. Setup writes: (1) the root marker .NeuroStrata/config.json and the namespace's cached root (`root_marker`, `root_hint`); (2) plugin bundles and harness config, skill and agent files in the project and, for a detected harness, under the home folder, where the subagent Graph-First rule added to agent .md files affects every project, plus a .git/info/exclude line for the Codex and Copilot CLI hooks files (`harness_plugins`); (3) setup state on the namespace's registry row (`setup_state.recorded`, false with an `error` when not recorded); (4) setup tasks for a legacy pre-push hook, a beads migration or a non-git project's gate point (`tasks_created`); a task that could not be created is named in `setup_errors` and setup carries on. (1) and (2) are skipped when another namespace's marker is found to own the folder. docs/features-api/mcp-and-http-api.md lists every path and when each write is skipped.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -8577,8 +8577,9 @@ async fn get_snapshot_reading_with_delivery(
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
         // Session file is shared: store public-only Golden Rules, never the
-        // caller's restricted view. A failed read leaves the file as it is
-        // rather than replacing its rules with an empty list.
+        // caller's restricted view. A failed read keeps the file's rules
+        // rather than replacing them with an empty list; the rest of the
+        // file is refreshed as usual.
         match crate::task::try_collect_golden_rules_public_with_local(
             &store,
             namespace,
@@ -8601,8 +8602,17 @@ async fn get_snapshot_reading_with_delivery(
                 tracing::warn!(
                     operation = "get_snapshot",
                     error = %err,
-                    "could not read public Golden Rules; leaving the session file as it is"
+                    "could not read public Golden Rules; the session file keeps its rules"
                 );
+                crate::task::refresh_active_session_file_or_keep_rules(
+                    &store,
+                    std::path::Path::new(root_str),
+                    namespace,
+                    None,
+                    None,
+                    active_task.as_deref(),
+                )
+                .await;
             }
         }
     }
@@ -40657,9 +40667,9 @@ mod snapshot_narrow_read_tests {
         assert_ne!(state["last_run_ts"], json!(last_run_ts), "the doctor ran");
     }
 
-    /// A snapshot whose public Golden Rules read fails leaves the shared
-    /// session file untouched instead of overwriting its rules with an empty
-    /// list.
+    /// A snapshot whose public Golden Rules read fails keeps the shared
+    /// session file's rules instead of overwriting them with an empty list,
+    /// and still refreshes the rest: a task no longer in progress is dropped.
     #[tokio::test]
     async fn a_failed_public_golden_rules_read_keeps_the_session_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -40693,7 +40703,14 @@ mod snapshot_narrow_read_tests {
         );
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
-        assert_eq!(after, before, "a failed read must not clear the rules");
+        assert_eq!(
+            after["golden_rules"], before["golden_rules"],
+            "a failed read must not clear the rules: {after}"
+        );
+        assert!(
+            after.get("task_id").is_none(),
+            "the rest of the file is refreshed: {after}"
+        );
     }
 
     /// When the generation bracket never settles, only the target section is

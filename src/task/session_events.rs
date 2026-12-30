@@ -61,6 +61,12 @@ const REASON_MAX_CHARS: usize = 64;
 /// the plugin reads it as a report to drop, not to retry.
 pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
 
+/// Why a report was skipped when the folder's session file could not be
+/// read, or its path could not be checked: whose it is cannot be shown, so nothing is applied, the
+/// folder is not reported as unauthorized, and the reply's `error` makes
+/// the plugin send the report again.
+pub const SESSION_FILE_UNREADABLE: &str = "active_session.json could not be read";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEventKind {
     Start,
@@ -218,9 +224,15 @@ pub(crate) async fn report_namespace_checked(
         }
     };
     let homes = super::session_home_dirs();
-    if super::session_root_denied(&root, &namespace, registry_root.as_deref(), &homes).is_some()
-        || !super::session_root_authorized(&root, &namespace, registry_root.as_deref(), true)
-    {
+    match super::session_root_denial(&root, &namespace, registry_root.as_deref(), &homes) {
+        Some(super::RootDenial::UnreadableSessionFile(reason)) => {
+            tracing::warn!(namespace = %namespace, reason = %reason, "session event skipped: the session file could not be read");
+            return Err(SESSION_FILE_UNREADABLE);
+        }
+        Some(super::RootDenial::Foreign(_)) => return Err(FOLDER_NOT_AUTHORIZED),
+        None => {}
+    }
+    if !super::session_root_authorized(&root, &namespace, registry_root.as_deref(), true) {
         return Err(FOLDER_NOT_AUTHORIZED);
     }
     Ok(namespace)
@@ -291,12 +303,11 @@ pub(crate) async fn handle_report(
                 });
                 json!({"ok": true, "recall_only": true})
             }
-            Err(reason) => json!({
-                "ok": reason != FOLDER_NOT_AUTHORIZED,
-                "did": [],
-                "skipped": reason,
-                "recall_only": true,
-            }),
+            Err(reason) => {
+                let mut out = reply(vec![], Some(reason));
+                out["recall_only"] = json!(true);
+                out
+            }
         };
     }
     let reply = handle_session_event(event.clone(), store.clone(), principal).await;
@@ -320,11 +331,17 @@ pub(crate) async fn handle_report(
 }
 
 fn reply(did: Vec<Value>, skipped: Option<&str>) -> Value {
-    json!({
+    let mut out = json!({
         "ok": skipped != Some(FOLDER_NOT_AUTHORIZED),
         "did": did,
         "skipped": skipped,
-    })
+    });
+    // A passing read failure: the `error` makes the plugin keep the report
+    // and send it again.
+    if skipped == Some(SESSION_FILE_UNREADABLE) {
+        out["error"] = json!(SESSION_FILE_UNREADABLE);
+    }
+    out
 }
 
 /// What a report did, and the store failures that kept it from finishing.
@@ -359,7 +376,10 @@ fn utc(now: i64) -> String {
 enum SessionFileEvidence {
     /// No session file present (cross-worktree case may fall back to held-claim).
     Absent,
-    /// File exists but cannot be read/parsed as a JSON object (fail closed, #746 CF1).
+    /// File exists but its read failed: the report is answered with the
+    /// retriable `SESSION_FILE_UNREADABLE`, as the folder check's read is.
+    Unreadable,
+    /// File exists but cannot be parsed as a JSON object (fail closed, #746 CF1).
     Unusable,
     /// File parsed but does not name this session.
     NotNamed,
@@ -378,12 +398,12 @@ fn session_file_evidence(
     session: &str,
 ) -> SessionFileEvidence {
     let path = active_session_path(root);
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SessionFileEvidence::Absent,
-        Err(_) => return SessionFileEvidence::Unusable,
+    let raw = match super::read_session_bytes(&path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return SessionFileEvidence::Absent,
+        Err(_) => return SessionFileEvidence::Unreadable,
     };
-    let Some(obj) = serde_json::from_str::<Value>(&raw)
+    let Some(obj) = serde_json::from_slice::<Value>(&raw)
         .ok()
         .and_then(|v| v.as_object().cloned())
     else {
@@ -481,7 +501,9 @@ async fn session_authorized_for_mutation(
     // Admin/owner/session may act through the held-claim path for any state.
     if matches!(
         evidence,
-        SessionFileEvidence::Unusable | SessionFileEvidence::InvalidAttestation
+        SessionFileEvidence::Unreadable
+            | SessionFileEvidence::Unusable
+            | SessionFileEvidence::InvalidAttestation
     ) && !privileged
     {
         return Ok(false);
@@ -565,6 +587,12 @@ pub(crate) async fn handle_session_event_at(
     // caller-identity gate below (#746 P2-8/F0115): the two can never disagree
     // about what the file said.
     let evidence = session_file_evidence(&root, &namespace, session);
+    // Every kind: a start that replaces a session moves claims, and nothing
+    // may change on a file that could not be read.
+    if matches!(evidence, SessionFileEvidence::Unreadable) {
+        tracing::warn!(namespace = %namespace, "session event skipped: the session file could not be read");
+        return reply(vec![], Some(SESSION_FILE_UNREADABLE));
+    }
     if matches!(kind, SessionEventKind::End | SessionEventKind::Compact) {
         match session_authorized_for_mutation(&store, &namespace, evidence, session, principal, now)
             .await
@@ -741,14 +769,14 @@ async fn replace_session(
         super::write_session_proof(store, root, namespace, &ids, new).await;
     }
     let golden = match super::try_collect_golden_rules_public(store, namespace).await {
-        Ok(g) => g,
+        Ok(g) => Some(g),
         Err(err) => {
             tracing::warn!(
                 operation = "handover_sweep",
                 error = %err,
-                "could not read Golden Rules; leaving session files unchanged"
+                "could not read Golden Rules; the session files keep their rules"
             );
-            return;
+            None
         }
     };
     // Another folder's session file may still map `old` to a claim that
@@ -786,7 +814,15 @@ async fn replace_session(
             );
             continue;
         }
-        super::refresh_active_session_file(store, &other, namespace, &golden, None, None).await;
+        super::refresh_active_session_file_or_keep_rules(
+            store,
+            &other,
+            namespace,
+            golden.as_deref(),
+            None,
+            None,
+        )
+        .await;
     }
     if moved.is_empty() {
         return;
@@ -804,11 +840,11 @@ async fn replace_session(
     let (first, last): (Vec<_>, Vec<_>) =
         moved.iter().partition(|r| Some(&r.id) != primary.as_ref());
     for row in first.into_iter().chain(last) {
-        super::refresh_active_session_file(
+        super::refresh_active_session_file_or_keep_rules(
             store,
             root,
             namespace,
-            &golden,
+            golden.as_deref(),
             Some((&row.id, &row.payload)),
             None,
         )

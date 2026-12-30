@@ -1084,10 +1084,13 @@ function main() {
   const compiledAdapter = args.includes('--compiled-adapter')
   const cwd = resolve(process.cwd())
   if (compiledAdapter) {
-    const validCwds = [resolve(rootDir, 'openclaw'), resolve(rootDir, 'hermes')]
+    const validCwds = [
+      resolve(rootDir, 'openclaw'),
+      resolve(rootDir, 'nous-hermes')
+    ]
     if (!validCwds.includes(cwd)) {
       throw new Error(
-        '--compiled-adapter requires cwd plugins/openclaw or plugins/hermes'
+        '--compiled-adapter requires cwd plugins/openclaw or plugins/nous-hermes'
       )
     }
     if (watchMode)
