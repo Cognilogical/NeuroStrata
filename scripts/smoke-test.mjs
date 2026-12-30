@@ -54,6 +54,7 @@ import {
   outageSession,
   resumedSession
 } from './smoke/outage.mjs'
+import { blockedRuleSession } from './smoke/long-rules.mjs'
 import { kept, restart, start } from './smoke/program.mjs'
 import {
   autoCompactSession,
@@ -226,6 +227,8 @@ const planned = [
   ['resume', [claude, codex, copilot]],
   ['resumed', [claude, codex, copilot]],
   ['both', [copilot]],
+  ['blocked', [claude, codex, copilot]],
+  ['blocked-both', [copilot]],
   ...['long-many', 'long-two', 'long-many-both', 'long-two-both'].map(
     (name) => [name, [copilot]]
   ),
@@ -383,6 +386,12 @@ await agentChecks(
     ['both-session', ['kept']]
   ]
 )
+for (const a of [claude, codex, copilot])
+  await agentChecks(
+    a,
+    once(() => blockedRuleSession(a)),
+    [['long-rule-ahead', ['kept']]]
+  )
 for (const beside of [false, true]) {
   const end = beside ? '-both' : ''
   for (const [name, sizes] of [
@@ -393,6 +402,12 @@ for (const beside of [false, true]) {
       copilot,
       once(() => manyLongRules(copilot, `long-${name}${end}`, sizes, beside)),
       [[`long-rules-${name}${end}`, ['kept']]]
+    )
+  if (beside)
+    await agentChecks(
+      copilot,
+      once(() => blockedRuleSession(copilot, true)),
+      [['long-rule-ahead-both', ['kept']]]
     )
   await agentChecks(
     copilot,

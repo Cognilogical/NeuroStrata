@@ -57,7 +57,7 @@ export const bothChecks = {
 
 /** A rule of about 12,000 bytes, longer than the 10,240 characters that
  *  Copilot CLI passes on from the hooks of one tool call. */
-const longRule = (word, size = 12_000) => {
+export const longRule = (word, size = 12_000) => {
   const pieces = Array.from({ length: size / 8 }, (_, i) =>
     String(i).padStart(7, '0')
   )

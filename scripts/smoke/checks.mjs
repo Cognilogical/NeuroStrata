@@ -1,5 +1,6 @@
 // Runs the checks of one agent session.
 import { MINUTE, check } from './context.mjs'
+import { blockedChecks } from './long-rules.mjs'
 import { againChecks, bothChecks, longChecks, manyChecks } from './copilot.mjs'
 import { firstChecks, liveChecks, nextChecks } from './first.mjs'
 import { frozenChecks, outageChecks, resumeChecks } from './outage.mjs'
@@ -23,6 +24,7 @@ export async function agentChecks(a, session, checks) {
         manyChecks[name.replace(/-both$/, '')] ??
         longChecks[name.replace(/-both$/, '')] ??
         againChecks[name] ??
+        blockedChecks[name.replace(/-both$/, '')] ??
         sharedChecks[name]
       )(s, a, s.project ?? a.project)
     })

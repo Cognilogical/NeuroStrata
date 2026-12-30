@@ -250,7 +250,7 @@ export class Mcp {
   }
 }
 
-const UUID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g
+export const UUID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g
 
 export async function saveMemory(mcp, p, type, content, extra) {
   const reply = await mcp.call('neurostrata_add_memory', {
