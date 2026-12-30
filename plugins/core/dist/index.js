@@ -7473,7 +7473,8 @@ function savedRulesBlock(projectRoot, namespace, room = Infinity, size) {
     const more = [];
     let moreCount = 0;
     for (const line of file.golden_rules) {
-        const [, id, text] = /^\[[^\]]+\] (\S+): ([^]+)$/.exec(String(line)) ?? [];
+        // Up to the first ": " after an id that has spaces.
+        const [, id, text] = /^\[[^\]]+\] (\S+|[^]+?): ([^]+)$/.exec(String(line)) ?? [];
         if (id && text)
             rules.push({ id, text });
         // The daemon's line for the rules it left out: it names some or, in 1.20.0,
@@ -7946,10 +7947,11 @@ const GOLDEN_RULES_PROMPT_WAIT_MS = 1500;
 const heldRules = new Map();
 let rulesCallSeq = 0;
 /** The Golden Rules block for a host that rebuilds its prompt on every model
- *  call: the newest whole list held once this call's own read ends. Calls
- *  count in the order they started, so a late reply never replaces a newer
- *  one. Empty when the project has no rules. */
-export async function currentRulesBlock(namespace, projectRoot, onAnswer) {
+ *  call: the newest whole list held once this call's own read, `onAnswer` and
+ *  `work` (which must not reject) have ended. Calls count in the order they
+ *  started, so a late reply never replaces a newer one. Empty when the project
+ *  has no rules. */
+export async function currentRulesBlock(namespace, projectRoot, onAnswer, work) {
     const seq = ++rulesCallSeq;
     const client = mcpClient;
     // Hosts that rebuild their prompt ask here once per model call.
@@ -7990,8 +7992,9 @@ export async function currentRulesBlock(namespace, projectRoot, onAnswer) {
         held = { seq, rules: refused ? null : reply };
         heldRules.set(key, held);
     }
-    if (reply.status === 'ok')
-        await onAnswer?.();
+    await Promise.all([reply.status === 'ok' && onAnswer?.(), work]);
+    // Another call can have replaced or dropped the list, or changed the token.
+    held = heldRules.get(heldKey()) ?? heldRules.get(key);
     const failure = renderGoldenRules({ status: 'failed', reason: 'no_answer' }, Infinity) ?? '';
     if (!held && reply.status === 'failed' && reply.reason === 'no_answer')
         return savedRulesBlock(projectRoot, namespace) ?? failure;
@@ -8004,11 +8007,8 @@ export async function currentRulesBlock(namespace, projectRoot, onAnswer) {
 /** `currentRulesBlock`, asked now, once `work` has ended, well or not: the
  *  rules go above what `work` puts into the host's text. */
 export async function rulesBlockAfter(namespace, projectRoot, work, onAnswer) {
-    const [block] = await Promise.all([
-        currentRulesBlock(namespace, projectRoot, onAnswer),
-        work.catch(() => { })
-    ]);
-    return block;
+    const ended = work.catch(() => { });
+    return currentRulesBlock(namespace, projectRoot, onAnswer, ended);
 }
 /**
  * Files the before-handler looked up for a call it let run, by

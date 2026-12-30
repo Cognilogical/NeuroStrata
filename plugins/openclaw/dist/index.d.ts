@@ -1519,10 +1519,11 @@ export declare function rulesForHook(opts: {
  */
 export declare function addHookRules<T extends object>(harness: string, name: string, event: Record<string, unknown>, reply: T, startedAt?: number): Promise<T>;
 /** The Golden Rules block for a host that rebuilds its prompt on every model
- *  call: the newest whole list held once this call's own read ends. Calls
- *  count in the order they started, so a late reply never replaces a newer
- *  one. Empty when the project has no rules. */
-export declare function currentRulesBlock(namespace: string, projectRoot: string, onAnswer?: () => Promise<unknown>): Promise<string>;
+ *  call: the newest whole list held once this call's own read, `onAnswer` and
+ *  `work` (which must not reject) have ended. Calls count in the order they
+ *  started, so a late reply never replaces a newer one. Empty when the project
+ *  has no rules. */
+export declare function currentRulesBlock(namespace: string, projectRoot: string, onAnswer?: () => Promise<unknown>, work?: Promise<unknown>): Promise<string>;
 /** `currentRulesBlock`, asked now, once `work` has ended, well or not: the
  *  rules go above what `work` puts into the host's text. */
 export declare function rulesBlockAfter(namespace: string, projectRoot: string, work: Promise<unknown>, onAnswer?: () => Promise<unknown>): Promise<string>;

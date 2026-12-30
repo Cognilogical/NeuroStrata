@@ -411,6 +411,165 @@ describe('Golden Rules asked from the daemon', () => {
     })
   })
 
+  /** What an earlier call shows that has its reply (`own`) but still waits,
+   *  for `flush` or for `work`, while later calls get `replies`. */
+  const shownAfterWait = async (waitsFor, own, ...replies) => {
+    let shown
+    const queue = [whole([RULE, OTHER]), own, ...replies]
+    await withDaemon(
+      () => queue.shift(),
+      async ({ core }) => {
+        await ask(core)
+        let release
+        const gate = new Promise((done) => (release = done))
+        const earlier = core.rulesBlockAfter(
+          NS,
+          '/project',
+          waitsFor === 'work' ? gate : Promise.resolve(),
+          waitsFor === 'flush' ? () => gate : undefined
+        )
+        while (queue.length > replies.length)
+          await new Promise((done) => setTimeout(done, 5))
+        // Its reply is on the way back.
+        await new Promise((done) => setTimeout(done, 100))
+        while (queue.length > 0) await ask(core)
+        release()
+        shown = await earlier
+      }
+    )
+    return shown
+  }
+  const OTHER = { id: 'rule-2', text: 'Never force-push.' }
+
+  for (const waitsFor of ['flush', 'work']) {
+    const both = whole([RULE, OTHER])
+    it(`a call that waits for its ${waitsFor} shows a list replaced meanwhile`, async () => {
+      assert.equal(
+        await shownAfterWait(waitsFor, both, whole([FIXED, OTHER])),
+        blockOf(lineOf(FIXED), lineOf(OTHER))
+      )
+    })
+
+    it(`a call that waits for its ${waitsFor} does not show a rule deleted meanwhile`, async () => {
+      assert.equal(
+        await shownAfterWait(waitsFor, both, whole([RULE])),
+        blockOf(lineOf(RULE))
+      )
+      assert.equal(await shownAfterWait(waitsFor, both, whole([])), '')
+    })
+
+    it(`a call that waits for its ${waitsFor} shows no rules after the token was refused`, async () => {
+      assert.equal(
+        await shownAfterWait(waitsFor, both, { http: 401 }),
+        blockOf(LINE)
+      )
+    })
+
+    it(`a call that waits for its ${waitsFor} is not out of date when a later read fails`, async () => {
+      assert.equal(
+        await shownAfterWait(waitsFor, both, { http: 503 }),
+        blockOf(lineOf(RULE), lineOf(OTHER))
+      )
+    })
+
+    it(`a call that waits for its ${waitsFor} shows the list of a new token`, async () => {
+      const root = canonicalTempDir('ns-gr-new-token-')
+      const tokenFile = join(root, 'daemon.token')
+      let accepted = 'old'
+      let rules = [RULE]
+      try {
+        await withDaemon(
+          (_args, token) => (token === accepted ? whole(rules) : { http: 401 }),
+          async ({ core, server, calls }) => {
+            writeFileSync(tokenFile, accepted)
+            await core.initialize({
+              config: {
+                namespace: NS,
+                endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+                tokenFile,
+                strictMode: false
+              },
+              tool: { hook: async () => {} },
+              hooks: {}
+            })
+            let release
+            const gate = new Promise((done) => (release = done))
+            const earlier = core.rulesBlockAfter(
+              NS,
+              '/project',
+              waitsFor === 'work' ? gate : Promise.resolve(),
+              waitsFor === 'flush' ? () => gate : undefined
+            )
+            while (calls.length === 0)
+              await new Promise((done) => setTimeout(done, 5))
+            await new Promise((done) => setTimeout(done, 100))
+            accepted = 'new'
+            rules = [FIXED]
+            writeFileSync(tokenFile, accepted)
+            assert.equal(await ask(core), blockOf(lineOf(FIXED)))
+            release()
+            assert.equal(await earlier, blockOf(lineOf(FIXED)))
+          }
+        )
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it('a call whose read failed shows a list that came while it waits as current', async () => {
+    const down = { http: 503 }
+    assert.equal(
+      await shownAfterWait('work', down, whole([FIXED])),
+      blockOf(lineOf(FIXED))
+    )
+    assert.equal(
+      await shownAfterWait('work', down, down),
+      blockOf(STALE, lineOf(RULE), lineOf(OTHER))
+    )
+  })
+
+  for (const [name, line, id, text] of [
+    ['an id with spaces', '[rule] my own rule: Ask.', 'my own rule', 'Ask.'],
+    [
+      'an id with spaces and ": " in the text',
+      '[rule] my own rule: Ask: always.',
+      'my own rule',
+      'Ask: always.'
+    ],
+    [
+      '": " in the text',
+      '[rule] r1: Note: ask: first.',
+      'r1',
+      'Note: ask: first.'
+    ],
+    ['an id with colons', '[rule] ns::r1: Note: ask.', 'ns::r1', 'Note: ask.'],
+    ['several lines', '[rule] r1: One\ntwo: three', 'r1', 'One\ntwo: three']
+  ])
+    it(`a saved rule with ${name} is shown whole`, async () => {
+      const root = canonicalTempDir('ns-gr-saved-id-')
+      try {
+        mkdirSync(join(root, '.NeuroStrata'))
+        writeFileSync(
+          join(root, '.NeuroStrata', 'active_session.json'),
+          JSON.stringify({ namespace: NS, golden_rules: [line] })
+        )
+        await withDaemon(
+          () => ({ http: 503 }),
+          async ({ core }) => {
+            const { renderGoldenRules } = core
+            const reply = { status: 'ok', rules: [{ id, text }], notShown: [] }
+            assert.equal(
+              await core.currentRulesBlock(NS, root),
+              renderGoldenRules(reply, Infinity, true)
+            )
+          }
+        )
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
   it('a changed token does not see it, nor another namespace or project', async () => {
     const replies = [whole([RULE])]
     await withDaemon(

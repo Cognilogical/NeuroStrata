@@ -9356,7 +9356,9 @@ function savedRulesBlock(
   const more: string[] = []
   let moreCount = 0
   for (const line of file.golden_rules) {
-    const [, id, text] = /^\[[^\]]+\] (\S+): ([^]+)$/.exec(String(line)) ?? []
+    // Up to the first ": " after an id that has spaces.
+    const [, id, text] =
+      /^\[[^\]]+\] (\S+|[^]+?): ([^]+)$/.exec(String(line)) ?? []
     if (id && text) rules.push({ id, text })
     // The daemon's line for the rules it left out: it names some or, in 1.20.0,
     // none.
@@ -9920,13 +9922,15 @@ const heldRules = new Map<
 let rulesCallSeq = 0
 
 /** The Golden Rules block for a host that rebuilds its prompt on every model
- *  call: the newest whole list held once this call's own read ends. Calls
- *  count in the order they started, so a late reply never replaces a newer
- *  one. Empty when the project has no rules. */
+ *  call: the newest whole list held once this call's own read, `onAnswer` and
+ *  `work` (which must not reject) have ended. Calls count in the order they
+ *  started, so a late reply never replaces a newer one. Empty when the project
+ *  has no rules. */
 export async function currentRulesBlock(
   namespace: string,
   projectRoot: string,
-  onAnswer?: () => Promise<unknown>
+  onAnswer?: () => Promise<unknown>,
+  work?: Promise<unknown>
 ): Promise<string> {
   const seq = ++rulesCallSeq
   const client = mcpClient
@@ -9975,7 +9979,9 @@ export async function currentRulesBlock(
     held = { seq, rules: refused ? null : reply }
     heldRules.set(key, held)
   }
-  if (reply.status === 'ok') await onAnswer?.()
+  await Promise.all([reply.status === 'ok' && onAnswer?.(), work])
+  // Another call can have replaced or dropped the list, or changed the token.
+  held = heldRules.get(heldKey()) ?? heldRules.get(key)
   const failure =
     renderGoldenRules({ status: 'failed', reason: 'no_answer' }, Infinity) ?? ''
   if (!held && reply.status === 'failed' && reply.reason === 'no_answer')
@@ -9996,11 +10002,8 @@ export async function rulesBlockAfter(
   work: Promise<unknown>,
   onAnswer?: () => Promise<unknown>
 ): Promise<string> {
-  const [block] = await Promise.all([
-    currentRulesBlock(namespace, projectRoot, onAnswer),
-    work.catch(() => {})
-  ])
-  return block
+  const ended = work.catch(() => {})
+  return currentRulesBlock(namespace, projectRoot, onAnswer, ended)
 }
 
 /** One before-handler lookup record, keyed by memory id and revision. */
