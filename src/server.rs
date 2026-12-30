@@ -15771,8 +15771,9 @@ pub(crate) async fn lookup_effective_row(
 }
 
 pub(crate) async fn resolve_namespace(store: &Arc<dyn VectorStore>, requested: &str) -> String {
-    // A namespace that cannot be verified is used as given: refusing the
-    // write would be worse than writing it where the caller asked.
+    // A catalog that cannot be read leaves the namespace as given: refusing
+    // the write would be worse than writing it where the caller asked. A
+    // case-variant candidate whose rows cannot be read counts as empty.
     resolve_namespace_reads(store, requested, false)
         .await
         .unwrap_or_else(|_| requested.to_string())
