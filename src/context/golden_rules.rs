@@ -1244,8 +1244,7 @@ mod plan_tests {
     }
 
     /// `not_shown` carries ids only, for a project rule and a global rule
-    /// alike: the caller reads one with neurostrata_get_memory in the
-    /// request's namespace, or in "global" for a global rule.
+    /// alike.
     #[tokio::test]
     async fn golden_rules_not_shown_ids_only() {
         let (_tmp, store) = temp_store().await;

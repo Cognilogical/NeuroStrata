@@ -449,7 +449,11 @@ impl Inner {
     fn forget_all(&mut self, scope: &SessionScope) {
         if let Some(state) = self.scopes.get_mut(scope) {
             state.delivered.clear();
-            state.requests.clear();
+            // A given-up request has delivered nothing; its mark stays, so
+            // that request still records nothing if it arrives late.
+            state
+                .requests
+                .retain(|_, record| matches!(record.what, Request::GivenUp));
             state.forget_generation = state.forget_generation.wrapping_add(1);
         }
     }
@@ -674,14 +678,12 @@ impl DeliveredLedger {
             inner.settle(scope, request);
         }
         let epoch = open.then(|| inner.begin(scope, EpochStart::Resume));
-        // The wildcard goes first, whatever its place in the list: applied
-        // after a named give-back it would clear that request's given-up
-        // mark, and the late request could then record a reply never shown.
-        if given_back.contains(&"*") {
-            inner.forget_all(scope);
-        }
-        for request in given_back.iter().filter(|r| **r != "*") {
-            inner.forget_request(scope, request);
+        for request in given_back {
+            if *request == "*" {
+                inner.forget_all(scope);
+            } else {
+                inner.forget_request(scope, request);
+            }
         }
         epoch.map(|epoch| {
             let generation = inner.scopes.get(scope).map_or(0, |s| s.forget_generation);
@@ -827,16 +829,12 @@ impl DeliveredLedger {
                 return Ok(None);
             }
             let epoch = inner.begin(&scope, EpochStart::Resume);
-            let given_back = strings("forget_request");
-            let given_back: Vec<&String> = given_back.iter().filter(|r| !r.is_empty()).collect();
-            // The wildcard goes first, as in `open_touch`, so it cannot
-            // clear a named give-back's given-up mark.
-            let is_wildcard = |r: &&String| wildcard && r.as_str() == "*";
-            if given_back.iter().any(is_wildcard) {
-                inner.forget_all(&scope);
-            }
-            for r in given_back.iter().filter(|r| !is_wildcard(r)) {
-                inner.forget_request(&scope, r);
+            for r in strings("forget_request").iter().filter(|r| !r.is_empty()) {
+                if wildcard && r == "*" {
+                    inner.forget_all(&scope);
+                } else {
+                    inner.forget_request(&scope, r);
+                }
             }
             // Same forms as forget_request: a bare string or an array. A
             // string settled silently doing nothing would leave a pending
@@ -2260,12 +2258,29 @@ mod tests {
         assert_eq!(generation, late_generation);
     }
 
-    /// A wildcard and a named give-back in one list: the named request stays
-    /// given up whichever comes first, so its late record is refused, on
-    /// file touch's open and on the golden_rules trigger's.
+    /// A wildcard keeps a named give-back, in one list in either order or in
+    /// separate calls: the named request stays given up, so its late record
+    /// is refused, on file touch's open and on the golden_rules trigger's.
     #[test]
     fn a_wildcard_keeps_a_named_give_back_in_either_order() {
         for order in [["r1", "*"], ["*", "r1"]] {
+            let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+            l.open_touch(&s, &["r1"], &[], true).expect("opened");
+            l.open_touch(&s, &["*"], &[], true).expect("opened");
+            let (epoch, generation) = l.open_touch(&s, &[], &[], true).expect("opened");
+            assert_eq!(
+                l.record_with_generation(
+                    &s,
+                    Some(epoch),
+                    Some(generation),
+                    Some("r1"),
+                    false,
+                    &keys("m#a")
+                ),
+                RecordOutcome::GivenUp,
+                "separate calls"
+            );
+
             let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
             let (epoch, generation) = l.open_touch(&s, &order, &[], true).expect("opened");
             assert_eq!(
