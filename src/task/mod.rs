@@ -47486,6 +47486,77 @@ mod tests {
         );
     }
 
+    /// A link the shape check cannot resolve gets its own shape warning, and
+    /// task_validate keeps the rest of its shape warnings.
+    #[tokio::test]
+    async fn task_validate_keeps_shape_warnings_when_a_link_fails() {
+        let store = store_with_namespace("LinkProj").await;
+        let row = |content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let vector = StubEmbedder.embed("link check").await.unwrap();
+        store
+            .upsert(
+                "LinkProj",
+                "LinkProj::plain-fact",
+                vector.clone(),
+                row("a fact", json!({})),
+            )
+            .await
+            .expect("seed the target");
+        store
+            .upsert(
+                "LinkProj",
+                "linker",
+                vector,
+                row(
+                    "a fact with links",
+                    json!({
+                        "related_to": ["needs-the-generation"],
+                        "extracted_from": ["LinkProj::plain-fact"],
+                    }),
+                ),
+            )
+            .await
+            .expect("seed the linking row");
+        // A negative generation pointer: the generation cannot be read for
+        // the link checks, while the list still reads.
+        crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("a ladybug store")
+            .with_conn(|conn| {
+                conn.query("CREATE (:IngestGeneration {id: 'LinkProj:src', namespace: 'LinkProj', source_key: 'src', active_generation: -1})")?;
+                Ok(())
+            })
+            .await
+            .expect("seed a corrupt generation pointer");
+
+        let reply = handle_task_validate(json!({ "namespace": "LinkProj" }), store).await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let shapes = parsed["shape_warnings"].as_array().expect("shape_warnings");
+        assert!(
+            shapes.iter().any(|w| w["id"] == "linker"
+                && w["field"] == "metadata.related_to"
+                && w["why"].as_str().is_some_and(|why| why
+                    .starts_with("link target could not be resolved: needs-the-generation: "))),
+            "{reply}"
+        );
+        assert!(
+            shapes.iter().any(|w| w["id"] == "linker"
+                && w["field"] == "metadata.extracted_from"
+                && w["why"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("endpoint role mismatch"))),
+            "{reply}"
+        );
+    }
+
     #[tokio::test]
     async fn task_view_governing_memories_emit_deprecation_presentation() {
         let store = store_with_namespace("MyProj").await;

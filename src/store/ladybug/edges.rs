@@ -1,5 +1,6 @@
 use super::escape_ladybug_string;
 use super::exact_target_exists;
+use super::explain_engine_error;
 use super::is_valid_relation_name;
 use super::non_quarantine_predicate;
 use super::resolve_target_on_write;
@@ -1063,21 +1064,24 @@ pub(super) fn read_in_batches<T>(
     (found, unread, batch_error)
 }
 
-/// The memory type of each of `ids` that exists outside quarantine. An id
-/// that cannot be read is an error, so reading stops there.
-pub(super) fn linked_nodes(
-    conn: &Connection,
-    ids: &BTreeSet<String>,
-) -> Result<HashMap<String, LinkedNode>> {
+/// The memory type of each of `ids` that exists outside quarantine, and the
+/// error for the id that could not be read. Reading stops at that id, so a
+/// failing store costs one batch read and one single read; the ids after it
+/// are in neither map.
+pub(super) fn linked_nodes(conn: &Connection, ids: &BTreeSet<String>) -> LinkedNodes {
     linked_nodes_with(conn, ids, &linked_nodes_batch)
 }
+
+/// What the type read found: the rows read, and the error for each id not
+/// read.
+pub(super) type LinkedNodes = (HashMap<String, LinkedNode>, HashMap<String, String>);
 
 /// `linked_nodes` with the batch read as a seam.
 pub(super) fn linked_nodes_with(
     conn: &Connection,
     ids: &BTreeSet<String>,
     read_batch: &impl Fn(&Connection, &[&str]) -> Result<HashMap<String, LinkedNode>>,
-) -> Result<HashMap<String, LinkedNode>> {
+) -> LinkedNodes {
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let (nodes, unread, batch_error) = read_in_batches(conn, &ids, read_batch, false);
     if let Some(error) = batch_error {
@@ -1085,14 +1089,13 @@ pub(super) fn linked_nodes_with(
             "a batch of link target types failed, so it was read one id at a time: {error:#}"
         );
     }
-    match unread.into_iter().next() {
-        // The cause stays in the message, so `explain_engine_error` and the
-        // caller's log still see it.
-        Some((id, error)) => Err(anyhow::anyhow!(
-            "could not read link target {id}: {error:#}"
-        )),
-        None => Ok(nodes),
-    }
+    // The engine's message stays, with the advice `explain_engine_error`
+    // adds, so a full buffer pool is still explained where it is reported.
+    let unread = unread
+        .into_iter()
+        .map(|(id, error)| (id, format!("{:#}", explain_engine_error(error))))
+        .collect();
+    (nodes, unread)
 }
 
 /// What each declared target of a namespace resolves to, for a check that reads

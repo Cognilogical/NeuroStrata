@@ -130,7 +130,12 @@ async fn the_link_check_reads_no_type_column() {
     let reply = store.dangling_edges("probe").await.unwrap();
     assert!(reply.is_empty(), "{reply:?}");
     let wanted = ["target".to_string()].into();
-    assert!(store.link_target_types("probe", wanted).await.is_err());
+    let got = store.link_target_types("probe", wanted).await.unwrap();
+    assert!(got.types.is_empty(), "{got:?}");
+    assert!(
+        got.unread["target"].contains("link target type could not be read: target"),
+        "{got:?}"
+    );
 }
 
 fn found_in_probe(ids: &[&str]) -> HashMap<String, Option<String>> {
@@ -351,7 +356,8 @@ async fn the_type_read_recovers_a_failed_batch_one_id_at_a_time() {
                 };
                 Ok([(batch[0].to_string(), node)].into())
             };
-            let nodes = linked_nodes_with(conn, &ids, &reader).expect("the singles read fine");
+            let (nodes, unread) = linked_nodes_with(conn, &ids, &reader);
+            assert!(unread.is_empty(), "the singles read fine: {unread:?}");
             assert_eq!(nodes.len(), 2);
             Ok(())
         })
@@ -374,7 +380,9 @@ async fn the_type_read_stops_at_the_first_unread_id() {
                 reads.set(reads.get() + 1);
                 anyhow::bail!("the store is broken")
             };
-            assert!(linked_nodes_with(conn, &ids, &failing).is_err());
+            let (nodes, unread) = linked_nodes_with(conn, &ids, &failing);
+            assert!(nodes.is_empty());
+            assert_eq!(unread.len(), 1, "{unread:?}");
             assert_eq!(reads.get(), 2);
             Ok(())
         })
@@ -646,7 +654,8 @@ async fn the_shape_check_reads_the_row_the_link_check_resolves() {
     let types = store
         .link_target_types("probe", targets.iter().map(|t| t.to_string()).collect())
         .await
-        .unwrap();
+        .unwrap()
+        .types;
     for (target, row, reason) in cases {
         assert_eq!(
             broken.get(target).map(String::as_str),
@@ -688,16 +697,17 @@ async fn a_row_with_no_namespace_is_judged_as_get_reads_it() {
     let types = store
         .link_target_types("probe", ["x".to_string()].into())
         .await
-        .unwrap();
+        .unwrap()
+        .types;
     assert_eq!(types.get("x"), Some(&alone.memory_type));
 }
 
 /// A failed type read keeps the engine's message, so a full buffer pool
-/// still gets its advice on the way out of the store turn, as `get` does.
+/// still gets its advice where the failure is reported, as `get` does.
 #[tokio::test]
 async fn a_failed_type_read_keeps_its_cause() {
     let store = retired_test_store().await;
-    let err = store
+    let (nodes, unread) = store
         .with_conn(|conn| {
             let ids: std::collections::BTreeSet<String> = ["target".to_string()].into();
             let full = |_: &Connection, _: &[&str]| -> Result<HashMap<String, LinkedNode>> {
@@ -705,13 +715,12 @@ async fn a_failed_type_read_keeps_its_cause() {
                     "Buffer manager exception: Unable to allocate memory! The buffer pool is full and no memory could be freed!"
                 )
             };
-            linked_nodes_with(conn, &ids, &full)
+            Ok(linked_nodes_with(conn, &ids, &full))
         })
         .await
-        .err()
-        .expect("the read fails");
-    let text = err.to_string();
-    assert!(text.contains("could not read link target target"), "{text}");
+        .unwrap();
+    assert!(nodes.is_empty());
+    let text = &unread["target"];
     assert!(text.contains("The buffer pool is full"), "{text}");
     assert!(text.contains("store.buffer_pool_bytes"), "{text}");
 }
@@ -719,7 +728,7 @@ async fn a_failed_type_read_keeps_its_cause() {
 /// On a store whose generation read fails, the broken-link check reports
 /// every unqualified link as `unresolvable`, even one whose row exists as
 /// written, and still finds a qualified link that exists as written. The
-/// shape check fails rather than read a failed target as clean.
+/// shape check reports the failed target instead of reading it as clean.
 #[tokio::test]
 async fn a_failed_generation_read_reaches_the_link_check() {
     let store = retired_test_store().await;
@@ -758,13 +767,18 @@ async fn a_failed_generation_read_reaches_the_link_check() {
     let kept = store
         .link_target_types("probe", ["probe::kept".to_string()].into())
         .await
-        .unwrap();
+        .unwrap()
+        .types;
     assert_eq!(kept.get("probe::kept").map(String::as_str), Some("fact"));
-    let err = store
+    let got = store
         .link_target_types("probe", ["target".to_string()].into())
         .await
-        .expect_err("a failed target fails the shape check");
-    assert!(err.to_string().contains("target"), "{err:#}");
+        .unwrap();
+    assert!(got.types.is_empty(), "{got:?}");
+    assert!(
+        got.unread["target"].contains("link target could not be resolved: target"),
+        "{got:?}"
+    );
 }
 
 /// A store with no `IngestGeneration` table has published no generation: a
@@ -787,14 +801,15 @@ async fn a_store_without_the_generation_table_reads_as_generation_zero() {
     let types = store
         .link_target_types("probe", ["target".to_string()].into())
         .await
-        .unwrap();
+        .unwrap()
+        .types;
     assert_eq!(types.get("target").map(String::as_str), Some("fact"));
 }
 
-/// A resolved target whose memory type is NULL has no role to judge, so the
-/// type read fails the call rather than judge the text of a NULL.
+/// A resolved target whose memory type is NULL has no role to judge, so it
+/// is reported as unread rather than judged by the text of a NULL.
 #[tokio::test]
-async fn a_target_with_a_null_type_fails_the_type_read() {
+async fn a_target_with_a_null_type_is_reported_unread() {
     let store = retired_test_store().await;
     store
         .with_conn(|conn| {
@@ -805,12 +820,16 @@ async fn a_target_with_a_null_type_fails_the_type_read() {
         })
         .await
         .unwrap();
-    let err = store
+    let got = store
         .link_target_types("probe", ["probe::untyped".to_string()].into())
         .await
-        .expect_err("a NULL type fails the call");
-    let text = format!("{err:#}");
-    assert!(text.contains("probe::untyped"), "{text}");
+        .unwrap();
+    assert!(got.types.is_empty(), "{got:?}");
+    let text = &got.unread["probe::untyped"];
+    assert!(
+        text.contains("link target type could not be read: probe::untyped"),
+        "{text}"
+    );
     assert!(text.contains("no string memory type"), "{text}");
 }
 
@@ -845,18 +864,21 @@ async fn a_quarantine_spelled_legacy_row_resolves_as_the_link_check_finds_it() {
     let types = store
         .link_target_types("probe", [legacy.clone(), "target".to_string()].into())
         .await
-        .unwrap();
+        .unwrap()
+        .types;
     assert_eq!(types.get(&legacy).map(String::as_str), Some("legacy"));
     assert_eq!(types.get("target").map(String::as_str), Some("fact"));
     let alone = store
         .link_target_types("probe", [legacy.clone()].into())
         .await
-        .unwrap();
+        .unwrap()
+        .types;
     assert_eq!(alone.get(&legacy).map(String::as_str), Some("legacy"));
 }
 
 /// A stored generation pointer that is NULL or negative is corruption, not
-/// "no generation": both checks fail the target that needs it.
+/// "no generation": the broken-link check calls the target that needs it
+/// `unresolvable`, and the shape check reports it as unresolved.
 #[tokio::test]
 async fn a_corrupt_generation_pointer_fails_the_targets_that_need_it() {
     for pointer in ["", ", active_generation: -1"] {
@@ -882,12 +904,13 @@ async fn a_corrupt_generation_pointer_fails_the_targets_that_need_it() {
             })
             .collect();
         assert_eq!(broken, [("x", "unresolvable")], "{pointer:?}: {reply:?}");
+        let got = store
+            .link_target_types("probe", ["x".to_string()].into())
+            .await
+            .unwrap();
         assert!(
-            store
-                .link_target_types("probe", ["x".to_string()].into())
-                .await
-                .is_err(),
-            "{pointer:?}"
+            got.unread["x"].contains("link target could not be resolved: x"),
+            "{pointer:?}: {got:?}"
         );
     }
 }
@@ -910,7 +933,8 @@ async fn a_scoped_row_outranks_the_bare_row_and_needs_the_generation() {
     let types = store
         .link_target_types("probe", ["x".to_string()].into())
         .await
-        .unwrap();
+        .unwrap()
+        .types;
     assert_eq!(types.get("x").map(String::as_str), Some("scoped"));
     store
         .with_conn(|conn| {
@@ -919,18 +943,20 @@ async fn a_scoped_row_outranks_the_bare_row_and_needs_the_generation() {
         })
         .await
         .unwrap();
-    assert!(store
+    let got = store
         .link_target_types("probe", ["x".to_string()].into())
         .await
-        .is_err());
+        .unwrap();
+    assert!(got.types.is_empty(), "{got:?}");
+    assert!(got.unread.contains_key("x"), "{got:?}");
 }
 
-/// A target whose read fails in the shape check's own turn fails the call
-/// with an error that names it; the other targets do not hide it.
+/// A target whose read fails in the shape check's own turn is reported with
+/// its cause, and the other targets are still judged.
 #[tokio::test]
-async fn a_failed_target_read_fails_the_shape_check() {
+async fn a_failed_target_read_is_reported_per_target() {
     let store = retired_test_store().await;
-    let err = store
+    let got = store
         .with_conn(|conn| {
             conn.query("CREATE (:Memory {id: 'probe::target', namespace: 'probe', memory_type: 'fact', metadata: '{}'})")?;
             let resolutions = resolve_declared_targets_with(
@@ -948,13 +974,71 @@ async fn a_failed_target_read_fails_the_shape_check() {
                         .collect())
                 },
             );
-            resolved_link_types(conn, resolutions)
+            Ok(resolved_link_types(conn, resolutions))
         })
         .await
-        .expect_err("a failed target read fails the call");
-    let text = format!("{err:#}");
-    assert!(text.contains("probe::broken"), "{text}");
+        .unwrap();
+    assert_eq!(
+        got.types.get("probe::target").map(String::as_str),
+        Some("fact")
+    );
+    let text = &got.unread["probe::broken"];
+    assert!(
+        text.contains("link target could not be resolved: probe::broken"),
+        "{text}"
+    );
     assert!(text.contains("injected read failure"), "{text}");
+}
+
+/// A failed generation read costs only the links that need it: each gets its
+/// own warning, a link that needs no generation is still judged, and the
+/// other warnings stay, a SHACL warning on an unrelated row included.
+#[tokio::test]
+async fn a_failed_link_keeps_the_other_shape_warnings() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            for (id, memory_type) in [("x", "fact"), ("probe::kept", "fact")] {
+                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: '{memory_type}', metadata: '{{}}'}})"))?;
+            }
+            conn.query("CREATE (:IngestGeneration {id: 'probe:src', namespace: 'probe', source_key: 'src', active_generation: -1})")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let declarer = declaring_row(json!({
+        "related_to": ["x"],
+        "extracted_from": ["probe::kept"],
+    }));
+    let mut unrelated = declaring_row(json!({}));
+    unrelated.id = "unrelated".to_string();
+    unrelated.payload.content = String::new();
+    let warnings = store
+        .shape_warnings_for("probe", &[declarer, unrelated])
+        .await
+        .unwrap();
+    assert!(
+        warnings.iter().any(|w| w["id"] == "declarer"
+            && w["field"] == "metadata.related_to"
+            && w["why"]
+                .as_str()
+                .is_some_and(|why| why.starts_with("link target could not be resolved: x: "))),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w["id"] == "declarer"
+            && w["field"] == "metadata.extracted_from"
+            && w["why"]
+                .as_str()
+                .is_some_and(|why| why.contains("endpoint role mismatch"))),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["id"] == "unrelated" && w["field"] == "content"),
+        "{warnings:?}"
+    );
 }
 
 /// The keyed lookup reads the table on its primary key, not with a scan.
@@ -1102,7 +1186,11 @@ async fn link_target_types_are_read_past_one_batch() {
         .unwrap();
     let wanted: std::collections::BTreeSet<String> =
         (0..count).map(|i| format!("probe::m{i:04}")).collect();
-    let types = store.link_target_types("probe", wanted).await.unwrap();
+    let types = store
+        .link_target_types("probe", wanted)
+        .await
+        .unwrap()
+        .types;
     let expected: HashMap<String, String> = (0..count)
         .map(|i| {
             let kind = if i % 2 == 0 { "fact" } else { "rule" };

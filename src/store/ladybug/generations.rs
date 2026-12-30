@@ -1204,7 +1204,7 @@ impl LadybugStore {
             .flat_map(&links)
             .map(|(_, _, target)| target)
             .collect();
-        let types = self.link_target_types(namespace, targets).await?;
+        let LinkTargets { types, unread } = self.link_target_types(namespace, targets).await?;
         let mut out = Vec::new();
         for r in rows {
             // Nothing below awaits, so give other tasks on this worker a turn
@@ -1221,12 +1221,22 @@ impl LadybugStore {
             // edge endpoint roles
             let source_type = &r.payload.memory_type;
             for (key, rel_type, target) in links(r) {
-                // A missing or ambiguous target contributes no warning (a
-                // failed one failed the call above). The broken-link check
-                // reports it, except a missing short id (at least 7 bytes,
-                // the start of exactly one known id) and a link of a row it
-                // does not read: archived, retired or registry rows. This
-                // check judges every row it is given.
+                // A target that could not be resolved, or whose type could
+                // not be read, gets its own warning; the rest of the report
+                // stands.
+                if let Some(why) = unread.get(&target) {
+                    out.push(serde_json::json!({
+                        "id": r.id,
+                        "field": format!("metadata.{}", key),
+                        "why": why,
+                    }));
+                    continue;
+                }
+                // A missing or ambiguous target contributes no warning. The
+                // broken-link check reports it, except a missing short id (at
+                // least 7 bytes, the start of exactly one known id) and a
+                // link of a row it does not read: archived, retired or
+                // registry rows. This check judges every row it is given.
                 let Some(target_type) = types.get(&target) else {
                     continue;
                 };
@@ -1248,9 +1258,11 @@ impl LadybugStore {
     /// judge the same row. Each check reads in its own store turn, so a
     /// generation published between two calls can change what they read. A
     /// target that is missing or ambiguous has no type here. A target whose
-    /// resolution failed, or a resolved target whose type cannot be read,
-    /// fails the call. The short-id rule is not applied: it only keeps a link
-    /// off the broken list and names no row, and a write makes no edge for it.
+    /// resolution failed (a failed generation read included), or a resolved
+    /// target whose type cannot be read, is in `unread` with the reason. Only
+    /// the store turn itself failing fails the call. The short-id rule is not
+    /// applied: it only keeps a link off the broken list and names no row,
+    /// and a write makes no edge for it.
     ///
     /// Quarantine rows are never found. Nothing to read takes no turn, so
     /// when no row of the list declares a link, a busy store cannot hold up
@@ -1260,15 +1272,15 @@ impl LadybugStore {
         &self,
         namespace: &str,
         targets: std::collections::BTreeSet<String>,
-    ) -> Result<HashMap<String, String>> {
+    ) -> Result<LinkTargets> {
         // `#8`: quarantine has no graph to judge, as in `dangling_edges`.
         if namespace == QUARANTINE_NAMESPACE {
-            return Ok(HashMap::new());
+            return Ok(LinkTargets::default());
         }
         // Nothing to read takes no turn. Every target, however it is
         // spelled, resolves as in `dangling_edges`.
         if targets.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(LinkTargets::default());
         }
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
@@ -1279,7 +1291,7 @@ impl LadybugStore {
                 active_gen,
                 targets.iter().map(String::as_str),
             );
-            resolved_link_types(conn, resolutions)
+            Ok(resolved_link_types(conn, resolutions))
         })
         .await
     }
@@ -1331,43 +1343,61 @@ pub(super) fn link_check_generation(
     Ok(latest)
 }
 
-/// The memory type of each target that `resolutions` resolves, keyed by the
-/// target as written. A missing or ambiguous target has no type. A failed
-/// resolution fails the call, as does a resolved row whose type cannot be
-/// read: a read error must not pass for a clean report.
+/// What the shape check knows about its link targets, keyed by the target
+/// as written: the memory type of each one that resolved, and the reason for
+/// each one it could not judge.
+#[derive(Debug, Default)]
+pub(super) struct LinkTargets {
+    pub(super) types: HashMap<String, String>,
+    pub(super) unread: HashMap<String, String>,
+}
+
+/// The memory type of each target that `resolutions` resolves. A missing or
+/// ambiguous target has neither a type nor a reason. A failed resolution, or
+/// a resolved row whose type cannot be read, is reported per target, so one
+/// failure does not hide the rest of the report.
 pub(super) fn resolved_link_types(
     conn: &Connection,
     resolutions: HashMap<&str, crate::traits::TargetResolution>,
-) -> Result<HashMap<String, String>> {
+) -> LinkTargets {
+    let mut out = LinkTargets::default();
     let mut resolved: Vec<(&str, String)> = Vec::new();
-    let mut failed: Option<(&str, String)> = None;
     for (target, resolution) in resolutions {
         match resolution {
             crate::traits::TargetResolution::Resolved(stored) => resolved.push((target, stored)),
-            // The first failed target by name, so the error does not depend on
-            // the map's order.
-            crate::traits::TargetResolution::Failed(error)
-                if failed.as_ref().is_none_or(|(first, _)| target < *first) =>
-            {
-                failed = Some((target, error));
+            crate::traits::TargetResolution::Failed(error) => {
+                out.unread.insert(
+                    target.to_string(),
+                    format!("link target could not be resolved: {target}: {error}"),
+                );
             }
             _ => {}
         }
     }
-    if let Some((target, error)) = failed {
-        anyhow::bail!("could not resolve link target {target}: {error}");
-    }
     let stored: std::collections::BTreeSet<String> =
         resolved.iter().map(|(_, stored)| stored.clone()).collect();
-    let nodes = linked_nodes(conn, &stored)?;
-    Ok(resolved
-        .into_iter()
-        .filter_map(|(target, stored)| {
-            nodes
-                .get(&stored)
-                .map(|node| (target.to_string(), node.memory_type.clone()))
-        })
-        .collect())
+    let (nodes, unread) = linked_nodes(conn, &stored);
+    // The type read stops at its first failure, so a row it did not return
+    // after that may never have been read.
+    let stopped = unread.iter().min().map(|(_, error)| error);
+    for (target, stored) in resolved {
+        if let Some(node) = nodes.get(&stored) {
+            out.types
+                .insert(target.to_string(), node.memory_type.clone());
+            continue;
+        }
+        let why = if let Some(error) = unread.get(&stored) {
+            format!("link target type could not be read: {target}: {error}")
+        } else if let Some(error) = stopped {
+            format!(
+                "link target type could not be read: {target}: not read after an earlier failure: {error}"
+            )
+        } else {
+            continue;
+        };
+        out.unread.insert(target.to_string(), why);
+    }
+    out
 }
 
 /// Relevance floor (similarity) below which a normative candidate is eligible
