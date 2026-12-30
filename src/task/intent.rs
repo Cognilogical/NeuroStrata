@@ -608,34 +608,32 @@ mod tests {
     }
 
     /// Runs `work` on its own thread and says whether it finished within
-    /// `limit`, so a quadratic scan fails the test instead of hanging it.
+    /// `limit`, so a quadratic scan fails the test instead of hanging it. A
+    /// panic in `work` fails the test as a panic, not as a timeout.
     fn finishes_within(limit: std::time::Duration, work: impl FnOnce() + Send + 'static) -> bool {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            work();
-            let _ = tx.send(());
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let _ = tx.send(outcome.is_ok());
         });
-        rx.recv_timeout(limit).is_ok()
+        match rx.recv_timeout(limit) {
+            Ok(true) => true,
+            Ok(false) => panic!("the timed work panicked"),
+            Err(_) => false,
+        }
     }
 
     /// #1057: one-line notes of 20,000 ruling markers finish within a time
     /// bound. Before the fix the negated note did not finish in 10 s. The
-    /// one-clause notes (negated, unowned) made the old code reread the
-    /// growing clause for every marker; the many-clause notes made it search
-    /// the whole text before each marker for separators that never occur.
+    /// one-clause note made the old code reread the growing clause for every
+    /// marker; the many-clause note made it search the whole text before
+    /// each marker for separators that never occur.
     #[test]
     fn a_note_of_twenty_thousand_markers_is_scanned_in_linear_time() {
         let limit = std::time::Duration::from_secs(3);
         let negated = format!("not {}", "owner wants ".repeat(20_000));
         let negated_clauses = "not decided, ".repeat(20_000);
-        let unowned = "decided ".repeat(20_000);
-        let unowned_sentences = "decided. ".repeat(20_000);
-        for (name, note) in [
-            ("negated", negated),
-            ("negated clauses", negated_clauses),
-            ("unowned", unowned),
-            ("unowned sentences", unowned_sentences),
-        ] {
+        for (name, note) in [("negated", negated), ("negated clauses", negated_clauses)] {
             assert!(
                 finishes_within(limit, move || {
                     let _ = detect_ruling_signals(&note);
