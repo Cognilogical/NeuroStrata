@@ -39,22 +39,31 @@ async fn store_with_open_and_restricted(tag: &str) -> (std::path::PathBuf, Arc<d
     (tmp, Arc::new(store))
 }
 
+async fn query_as(
+    principal: &str,
+    requested: Option<&str>,
+    query: &str,
+    store: &Arc<dyn VectorStore>,
+) -> String {
+    let mut args = json!({ "query": query, "namespace": "sparql-read" });
+    if let Some(r) = requested {
+        args["principal"] = json!(r);
+    }
+    with_authenticated_principal(principal, handle_sparql_query(&args, store.clone())).await
+}
+
 async fn subjects_as(principal: &str, store: &Arc<dyn VectorStore>) -> String {
-    with_authenticated_principal(
+    query_as(
         principal,
-        handle_sparql_query(
-            &json!({
-                "query": "SELECT DISTINCT ?s WHERE { ?s ?p ?o }",
-                "namespace": "sparql-read",
-            }),
-            store.clone(),
-        ),
+        None,
+        "SELECT DISTINCT ?s WHERE { ?s ?p ?o }",
+        store,
     )
     .await
 }
 
-/// A caller outside a row's `visible_to` never sees that row; its reader and
-/// admin still do.
+/// A caller `can_read_memory` denies never sees that row; its owner, a
+/// principal it names in `visible_to`, and admin still do.
 #[tokio::test]
 async fn local_sparql_hides_rows_the_caller_may_not_read() {
     let (tmp, store) = store_with_open_and_restricted("hide").await;
@@ -66,17 +75,156 @@ async fn local_sparql_hides_rows_the_caller_may_not_read() {
     );
     assert!(!stranger.contains("restricted-row"), "{stranger}");
 
+    for reader in ["u1", "owner-user", "admin"] {
+        let seen = subjects_as(reader, &store).await;
+        assert!(
+            seen.contains("urn:neurostrata:memory:restricted-row"),
+            "{reader}: {seen}"
+        );
+        assert!(
+            seen.contains("urn:neurostrata:memory:open-row"),
+            "{reader}: {seen}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The `principal` argument is honored only for an admin caller: a stranger
+/// asking to read as admin still gets its own view, and an admin reading as a
+/// stranger gets the stranger's view.
+#[tokio::test]
+async fn local_sparql_principal_argument_needs_an_admin_caller() {
+    let (tmp, store) = store_with_open_and_restricted("delegate").await;
+    let query = "SELECT DISTINCT ?s WHERE { ?s ?p ?o }";
+
+    let climb = query_as("stranger", Some("admin"), query, &store).await;
+    assert!(climb.contains("open-row"), "{climb}");
+    assert!(!climb.contains("restricted-row"), "{climb}");
+
+    let delegated = query_as("admin", Some("stranger"), query, &store).await;
+    assert!(delegated.contains("open-row"), "{delegated}");
+    assert!(!delegated.contains("restricted-row"), "{delegated}");
+
+    let to_reader = query_as("admin", Some("owner-user"), query, &store).await;
+    assert!(to_reader.contains("restricted-row"), "{to_reader}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// When the newest version of a digital twin is restricted, a caller who may
+/// not read it sees no version of that twin, not the older readable one.
+#[tokio::test]
+async fn local_sparql_does_not_fall_back_to_an_older_readable_version() {
+    use crate::traits::MemoryPayload;
+    let (tmp, store) = store_with_open_and_restricted("version").await;
+    let twin = |version: u64, metadata_extra: Value| {
+        let mut metadata = json!({ "digital_twin": { "id": "pump-1", "version": version } });
+        if let (Some(m), Some(extra)) = (metadata.as_object_mut(), metadata_extra.as_object()) {
+            for (k, v) in extra {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        MemoryPayload {
+            content: format!("pump twin v{version}"),
+            user_id: "u1".to_string(),
+            memory_type: "digital_twin".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    };
+    store
+        .upsert(
+            "sparql-read",
+            "twin-v1",
+            vec![0.1, 0.2, 0.3, 0.4],
+            twin(1, json!({})),
+        )
+        .await
+        .expect("twin v1");
+    store
+        .upsert(
+            "sparql-read",
+            "twin-v2",
+            vec![0.1, 0.2, 0.3, 0.4],
+            twin(2, json!({ "visible_to": ["owner-user"] })),
+        )
+        .await
+        .expect("twin v2");
+
+    let stranger = subjects_as("stranger", &store).await;
+    assert!(stranger.contains("open-row"), "{stranger}");
+    assert!(!stranger.contains("twin-v1"), "{stranger}");
+    assert!(!stranger.contains("twin-v2"), "{stranger}");
+
     let reader = subjects_as("owner-user", &store).await;
     assert!(
-        reader.contains("urn:neurostrata:memory:restricted-row"),
+        reader.contains("urn:neurostrata:memory:twin-v2"),
         "{reader}"
     );
+    assert!(!reader.contains("twin-v1"), "{reader}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
 
-    let admin = subjects_as("admin", &store).await;
-    assert!(
-        admin.contains("urn:neurostrata:memory:restricted-row"),
-        "{admin}"
-    );
-    assert!(admin.contains("urn:neurostrata:memory:open-row"), "{admin}");
+/// The SKOS taxonomy is built as the caller: a readable concept does not
+/// list a restricted child concept as narrower.
+#[tokio::test]
+async fn local_sparql_taxonomy_hides_restricted_concepts() {
+    use crate::traits::MemoryPayload;
+    let (tmp, store) = store_with_open_and_restricted("taxonomy").await;
+    let concept = |slug: &str, broader: Vec<&str>, extra: Value| {
+        let mut metadata = json!({
+            "concept": {
+                "slug": slug,
+                "pref_label": format!("{slug} label"),
+                "definition": format!("{slug} definition"),
+                "broader": broader,
+            }
+        });
+        if let (Some(m), Some(extra)) = (metadata.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        MemoryPayload {
+            content: format!("{slug} concept"),
+            user_id: "u1".to_string(),
+            memory_type: "concept".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    };
+    store
+        .upsert(
+            "sparql-read",
+            "open-parent",
+            vec![0.1, 0.2, 0.3, 0.4],
+            concept("open-parent", vec![], json!({})),
+        )
+        .await
+        .expect("parent concept");
+    store
+        .upsert(
+            "sparql-read",
+            "secret-child",
+            vec![0.1, 0.2, 0.3, 0.4],
+            concept(
+                "secret-child",
+                vec!["open-parent"],
+                json!({ "visible_to": ["owner-user"] }),
+            ),
+        )
+        .await
+        .expect("child concept");
+    let all = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+
+    let stranger = query_as("stranger", None, all, &store).await;
+    assert!(stranger.contains("open-parent"), "{stranger}");
+    assert!(!stranger.contains("secret-child"), "{stranger}");
+
+    let reader = query_as("owner-user", None, all, &store).await;
+    assert!(reader.contains("secret-child"), "{reader}");
     let _ = std::fs::remove_dir_all(&tmp);
 }

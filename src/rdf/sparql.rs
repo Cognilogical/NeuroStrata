@@ -163,9 +163,11 @@ pub async fn project_sparql_dataset_for_principal_async(
         .unwrap_or_default()
         .as_secs() as i64;
 
-    // A memory reaches the projection only when it clears every row-level
-    // filter: active generation, not retired/archived/mesh-conflicting, not a
-    // registry row, and readable by `principal`.
+    // A memory is active here when it clears every row-level filter: active
+    // generation, not mesh-conflicting, not a registry row, and not retired or
+    // archived unless the caller asked for those. The read check comes after
+    // the newest version of each row is picked, so a restricted newest version
+    // never lets an older one through.
     let passes = |m: &crate::traits::SearchResult| -> bool {
         crate::store::ladybug::is_active_scoped_row(
             &m.id,
@@ -181,7 +183,6 @@ pub async fn project_sparql_dataset_for_principal_async(
             && (include_archived || !is_archived(&m.payload.metadata))
             && !is_mesh_conflicting(&m.payload.metadata)
             && !crate::registry::is_registry_row(&m.payload.metadata)
-            && crate::rebac::can_read_memory(principal, &m.payload.user_id, &m.payload.metadata)
     };
 
     // Best active generation per bare_id among passing rows (dedup key: keep
@@ -274,6 +275,15 @@ pub async fn project_sparql_dataset_for_principal_async(
         }
     }
 
+    // The taxonomy view applies the read check itself and needs every active
+    // concept to know which ones are restricted.
+    let active_rows: Vec<(String, crate::traits::MemoryPayload)> = kept_memories
+        .iter()
+        .map(|m| (m.id.clone(), m.payload.clone()))
+        .collect();
+    kept_memories.retain(|m| {
+        crate::rebac::can_read_memory(principal, &m.payload.user_id, &m.payload.metadata)
+    });
     let kept_rows: Vec<(String, crate::traits::MemoryPayload)> = kept_memories
         .iter()
         .map(|m| (m.id.clone(), m.payload.clone()))
@@ -287,7 +297,9 @@ pub async fn project_sparql_dataset_for_principal_async(
     };
     let tax_view = if has_concepts {
         Some(crate::rdf::taxonomy::build_principal_taxonomy_view(
-            &kept_rows, &edges, principal,
+            &active_rows,
+            &edges,
+            principal,
         ))
     } else {
         None
