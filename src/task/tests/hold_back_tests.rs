@@ -110,10 +110,12 @@ async fn near_copy_is_held_and_nothing_written() {
     assert_eq!(held["similar_tasks"][0]["id"], first["id"]);
     assert_eq!(held["similar_tasks"][0]["status"], json!("open"));
     assert!(held["similar_tasks"][0]["similarity"].as_f64().unwrap() >= 0.75);
-    assert!(held["similar_tasks_note"]
-        .as_str()
-        .unwrap()
-        .contains("create_anyway"));
+    let note = held["similar_tasks_note"].as_str().unwrap();
+    assert!(note.contains("create_anyway"), "{note}");
+    // A blocked match and the caller's own task each get a step, so neither
+    // falls through to create_anyway.
+    assert!(note.contains("blocked, do not create a copy"), "{note}");
+    assert!(note.contains("parent_id set to it"), "{note}");
     assert_eq!(task_count(&store).await, before, "nothing is written");
 }
 

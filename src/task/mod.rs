@@ -9465,7 +9465,7 @@ pub async fn handle_task_create(
 }
 
 /// The note a held `task_create` reply carries.
-const SIMILAR_TASKS_NOTE: &str = "Not created: these unfinished tasks look like the same work. Read them all with neurostrata_task_get first. If one is the same work and task_list with ready: true lists it with no other session holding it, claim it. If one is the same work but another session holds it, leave it. If none is still unfinished work you can act on (done, gone, or never claimable), or the work is different, call neurostrata_task_create again with create_anyway set to one short sentence saying why; describe only the new work and do not quote the matched tasks. If you are not sure, ask your user.";
+const SIMILAR_TASKS_NOTE: &str = "Not created: these unfinished tasks look like the same work. Read them all with neurostrata_task_get first. If one is the same work and task_list with ready: true lists it with no other session holding it, claim it. If one is the same work but another session holds it, leave it. If one is the same work and blocked, do not create a copy: add a note to it, or work on what it waits for. If one is the same work and you hold it, keep working on it; if the new task is part of it, call again with parent_id set to it. If none is still unfinished work you can act on (done, gone, or never claimable), or the work is different, call neurostrata_task_create again with create_anyway set to one short sentence saying why; describe only the new work and do not quote the matched tasks. If you are not sure, ask your user.";
 
 /// The history kind of a `create_anyway` reason: automatic, never a handoff
 /// and never a ruling.
