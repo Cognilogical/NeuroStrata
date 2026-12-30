@@ -2773,7 +2773,7 @@ pub fn mcp_tools_list_result() -> Value {
         "tools": [
             {
                 "name": "neurostrata_add_memory",
-                "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Before saving a rule or fact, search with its key words (neurostrata_search_memory); if a stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving a new one. A ruling recorded in a task note is the exception: save it first, as task_update's ruling_nudge asks. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
+                "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Before saving a rule or fact, search with its key words (neurostrata_search_memory); if a stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving a new one, unless it came from another instance through the mesh, records a failed attempt or is the domain registry: leave those as they are. A superseded row gets no task link, so for a task's lesson pass its id to neurostrata_task_complete as link_memory_id. For a ruling recorded in a task note, follow task_update's ruling_nudge instead, and keep the saved ruling even when a reply suggests archiving it. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -30426,8 +30426,11 @@ mod tests {
             add.contains(
                 "Before saving a rule or fact, search with its key words (neurostrata_search_memory); if a \
                  stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving \
-                 a new one. A ruling recorded in a task note is the exception: save it first, as task_update's \
-                 ruling_nudge asks."
+                 a new one, unless it came from another instance through the mesh, records a failed attempt or \
+                 is the domain registry: leave those as they are. A superseded row gets no task link, so for a \
+                 task's lesson pass its id to neurostrata_task_complete as link_memory_id. For a ruling recorded \
+                 in a task note, follow task_update's ruling_nudge instead, and keep the saved ruling even when a \
+                 reply suggests archiving it."
             ),
             "search first: {add}"
         );
