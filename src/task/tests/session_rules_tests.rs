@@ -172,11 +172,28 @@ fn put_old_fields(root: &std::path::Path) -> Value {
     file
 }
 
-fn assert_no_rules(root: &std::path::Path, step: &str) {
+/// The write left the current rules, and nothing of an older daemon's fields.
+fn assert_rules_saved(root: &std::path::Path, step: &str) {
     let file = stored_session(root);
-    for key in RULE_KEYS {
-        assert!(file.get(key).is_none(), "{step}: '{key}' stayed: {file}");
-    }
+    assert_current_lines(&file, step);
+    assert_ne!(
+        file["subagent_prompt_injection"], "### an old brief",
+        "{step}"
+    );
+    assert_other_fields(&file, step);
+}
+
+/// The write cleared a finished task and left the lines as they were.
+fn assert_lines_untouched(root: &std::path::Path, before: &Value, step: &str) {
+    let file = stored_session(root);
+    assert_eq!(
+        file["golden_rules"], before["golden_rules"],
+        "{step}: {file}"
+    );
+    assert!(
+        file.get("subagent_prompt_injection").is_none(),
+        "{step}: {file}"
+    );
     assert_other_fields(&file, step);
 }
 
@@ -202,7 +219,7 @@ fn assert_current_lines(file: &Value, step: &str) {
 /// Claim, note, memory change, release, an update that claims, and completion each take the rule
 /// fields out and leave every other field, and the other session's record.
 #[test]
-fn a_write_removes_rules_and_the_brief_copy() {
+fn a_write_saves_the_current_rules() {
     with_store(|store, root| async move {
         let root = root.path();
         put_bundle(root, "claude", CURRENT_BUNDLE);
@@ -219,26 +236,26 @@ fn a_write_removes_rules_and_the_brief_copy() {
 
         put_old_fields(root);
         claim_from(&store, &id, "s1", root).await;
-        assert_no_rules(root, "claim");
+        assert_rules_saved(root, "claim");
         assert_eq!(stored_session(root)["task_id"], json!(id));
 
         put_old_fields(root);
         note_on(&store, &id, "s1", "Next: write the parser").await;
-        assert_no_rules(root, "note");
+        assert_rules_saved(root, "note");
         let file = stored_session(root);
         assert_eq!(file["handoff_note"], json!("Next: write the parser"));
 
         put_old_fields(root);
         let args = json!({ "project_root": root.to_string_lossy() });
         refresh_session_file_after_memory_mutation(&store, NS, &args).await;
-        assert_no_rules(root, "memory change");
+        assert_rules_saved(root, "memory change");
 
-        put_old_fields(root);
+        let before = put_old_fields(root);
         let args = json!({
             "namespace": NS, "id": id, "session_id": SID, "status": "open", "note": "released"
         });
         handle_task_update(args, emb(), store.clone()).await;
-        assert_no_rules(root, "release");
+        assert_lines_untouched(root, &before, "release");
         assert!(stored_session(root)["sessions"].get("s1").is_none());
 
         put_old_fields(root);
@@ -247,14 +264,14 @@ fn a_write_removes_rules_and_the_brief_copy() {
             "status": "in_progress", "worktree": root.to_string_lossy()
         });
         handle_task_update(args, emb(), store.clone()).await;
-        assert_no_rules(root, "an update that claims");
+        assert_rules_saved(root, "an update that claims");
         assert_eq!(stored_session(root)["sessions"]["s1"]["task_id"], json!(id));
 
-        put_old_fields(root);
+        let before = put_old_fields(root);
         complete_with(&store, &id, json!({ "session_id": SID }))
             .await
             .unwrap();
-        assert_no_rules(root, "completion");
+        assert_lines_untouched(root, &before, "completion");
         let file = stored_session(root);
         assert!(file["sessions"].get("s1").is_none(), "{file}");
         assert_eq!(other(&file), other_before, "{file}");
@@ -262,9 +279,9 @@ fn a_write_removes_rules_and_the_brief_copy() {
 }
 
 /// A session start that takes over another session's claim, and a proof
-/// written for a claim in another folder, take the rules out too.
+/// written for a claim in another folder, save the current rules too.
 #[test]
-fn a_session_start_and_a_proof_write_remove_the_rules() {
+fn a_session_start_and_a_proof_write_save_the_rules() {
     with_store(|store, root| async move {
         ensure_test_credential_tokens();
         let root = root.path();
@@ -285,7 +302,7 @@ fn a_session_start_and_a_proof_write_remove_the_rules() {
             )
             .await;
         }
-        assert_no_rules(root, "session start");
+        assert_rules_saved(root, "session start");
         assert_eq!(
             stored_session(root)["sessions"]["s-new"]["task_id"],
             json!(id)
@@ -294,29 +311,39 @@ fn a_session_start_and_a_proof_write_remove_the_rules() {
         let start = git_checkout();
         put_old_fields(start.path());
         assert!(write_session_proof(&store, start.path(), NS, &[id.as_str()], "s-new").await);
-        assert_no_rules(start.path(), "proof");
+        assert_rules_saved(start.path(), "proof");
     });
 }
 
-/// Rules are never written, so a refresh after a memory change cannot put
-/// older rules over newer ones.
+/// A project without plugins or a session file gets the lines with the first
+/// write, here a memory change; a restricted rule is never among them.
 #[test]
-fn a_memory_change_writes_no_rule() {
+fn a_memory_change_saves_the_rules_everyone_may_read() {
     with_store(|store, root| async move {
         put_rule(&store, NS, "p-1", "pinned rule", json!({ "pinned": true })).await;
+        let secret = json!({ "pinned": true, "visible_to": ["someone-else"] });
+        put_rule(&store, NS, "p-2", "secret rule", secret).await;
         let args = json!({ "project_root": root.path().to_string_lossy() });
         refresh_session_file_after_memory_mutation(&store, NS, &args).await;
         let file = stored_session(root.path());
         assert_eq!(file["namespace"], json!(NS), "{file}");
-        assert!(!file.to_string().contains("pinned rule"), "{file}");
-        assert!(file.get("golden_rules").is_none(), "{file}");
+        let mut lines: Vec<&str> = file["golden_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        lines.sort_unstable();
+        let all = [&CURRENT_LINES[..], &["[rule] p-1: ALWAYS: pinned rule"]].concat();
+        assert_eq!(lines, all, "{file}");
+        assert!(!file.to_string().contains("secret rule"), "{file}");
     });
 }
 
-/// An older plugin is refreshed before the write, which then takes the rule
-/// fields out: no second write is needed.
+/// An older plugin is refreshed before the write, which saves the rules in the
+/// same step.
 #[test]
-fn an_old_bundle_is_refreshed_and_the_lines_go_in_the_same_write() {
+fn an_old_bundle_is_refreshed_in_the_same_write() {
     with_store(|store, root| async move {
         let _home = crate::rebac::tests::HomeGuard::empty();
         let root = root.path();
@@ -328,7 +355,7 @@ fn an_old_bundle_is_refreshed_and_the_lines_go_in_the_same_write() {
             }
             put_bundle(root, "claude", OLD_BUNDLE);
             put_bundle(root, "codex", OLD_BUNDLE);
-            put_old_fields(root);
+            let before = put_old_fields(root);
             assert!(!current(root));
             if step == "claim" {
                 claim_from(&store, &id, "s1", root).await;
@@ -338,7 +365,11 @@ fn an_old_bundle_is_refreshed_and_the_lines_go_in_the_same_write() {
                     .unwrap();
             }
             assert!(current(root), "{step}");
-            assert_no_rules(root, step);
+            if step == "claim" {
+                assert_rules_saved(root, step);
+            } else {
+                assert_lines_untouched(root, &before, step);
+            }
         }
     });
 }
@@ -405,7 +436,7 @@ fn a_failed_refresh_keeps_the_lines() {
         put_bundle(root, "claude", CURRENT_BUNDLE);
         let args = json!({ "project_root": root.to_string_lossy() });
         refresh_session_file_after_memory_mutation(&store, NS, &args).await;
-        assert_no_rules(root, "after a later refresh");
+        assert_rules_saved(root, "after a later refresh");
     });
 }
 
@@ -506,7 +537,7 @@ fn a_runner_that_cannot_be_written_keeps_the_lines() {
         let id = create_task(&store, NS, "the work", 2).await;
         claim_from(&store, &id, "s1", root).await;
         assert!(current(root));
-        assert_no_rules(root, "claim");
+        assert_rules_saved(root, "claim");
 
         // A folder in the runner's place cannot be replaced. The bundle is
         // left old beside it, by this refresh and by a snapshot's.
@@ -548,7 +579,7 @@ fn a_worktree_without_a_bundle_keeps_lines_for_the_main_checkouts_old_plugin() {
 
         put_bundle(&main, "claude", CURRENT_BUNDLE);
         note_on(&store, &id, "s1", "Next: write the parser").await;
-        assert_no_rules(&linked, "once the main checkout's plugin is current");
+        assert_rules_saved(&linked, "once the main checkout's plugin is current");
         assert!(!linked.join(".NeuroStrata/plugins").exists());
     });
 }
@@ -594,9 +625,9 @@ fn a_worktree_with_its_own_plugin_keeps_lines_for_the_main_checkouts_old_plugin(
 }
 
 /// These harnesses load the plugin once: a running one reads the file until
-/// it is restarted, so the lines outlive the refresh by a week.
+/// it is restarted, however long after the refresh that is.
 #[test]
-fn a_plugin_that_may_still_run_keeps_the_lines_for_a_week() {
+fn a_plugin_that_may_still_run_keeps_the_lines() {
     with_store(|store, root| async move {
         let _home = crate::rebac::tests::HomeGuard::empty();
         let logs = crate::util::CapturedLogs::default();
@@ -622,9 +653,9 @@ fn a_plugin_that_may_still_run_keeps_the_lines_for_a_week() {
             assert_current_lines(&stored_session(&main), harness);
             age_bundle(&main, harness, 8);
             note_on(&store, &id, "s1", "Next: write the lexer").await;
-            assert_no_rules(&main, harness);
+            assert_rules_saved(&main, harness);
             refresh_session_file_after_memory_mutation(&store, NS, &args).await;
-            assert_no_rules(&linked, harness);
+            assert_rules_saved(&linked, harness);
         }
         // A completion decides it the same way, and leaves the lines as they are.
         put_bundle(&main, "opencode", CURRENT_BUNDLE);
@@ -643,10 +674,9 @@ fn a_plugin_that_may_still_run_keeps_the_lines_for_a_week() {
     });
 }
 
-/// Without rule lines there is nothing to keep: no rule field is written and
-/// the note has the whole section.
+/// A file without lines gets them, and the note still has the whole section.
 #[test]
-fn a_recent_bundle_adds_no_rules_to_a_file_without_lines() {
+fn a_file_without_lines_gets_them_beside_a_whole_note() {
     with_store(|store, root| async move {
         let _home = crate::rebac::tests::HomeGuard::empty();
         let root = root.path();
@@ -656,9 +686,10 @@ fn a_recent_bundle_adds_no_rules_to_a_file_without_lines() {
         claim_from(&store, &id, "s1", root).await;
         note_on(&store, &id, "s1", &"n".repeat(6000)).await;
         let file = stored_session(root);
-        for key in RULE_KEYS {
-            assert!(file.get(key).is_none(), "{key}: {file}");
-        }
+        assert!(
+            file["golden_rules"].to_string().contains("pinned rule"),
+            "{file}"
+        );
         let note = file["handoff_note"].as_str().unwrap();
         assert_eq!(note.len(), SESSION_START_SECTION_MAX_BYTES);
     });
@@ -740,7 +771,7 @@ fn the_handoff_note_gets_the_whole_section_budget() {
             note_on(&store, &id, "s1", &"m".repeat(6000)).await;
             let after = stored_session(root);
             assert!(after["golden_rules"].to_string().contains(&rule), "{after}");
-            assert_eq!(note_len(), SESSION_START_HANDOFF_MAX_BYTES);
+            assert_eq!(note_len(), SESSION_START_SECTION_MAX_BYTES);
         }
     });
 }
@@ -773,7 +804,7 @@ fn a_first_note_beside_a_full_section_of_kept_lines_gets_its_room() {
             json!("(+1 more Golden Rules: ids g-b; call neurostrata_get_snapshot)")
         );
         let note = after["handoff_note"].as_str().unwrap_or_default();
-        assert_eq!(note.len(), SESSION_START_HANDOFF_MAX_BYTES);
+        assert_eq!(note.len(), SESSION_START_SECTION_MAX_BYTES);
     });
 }
 
@@ -811,22 +842,6 @@ fn the_notice_of_many_left_out_rules_stays_short() {
             .unwrap_or_else(|| panic!("{notice}"));
         assert_eq!(ids.split(", ").count(), 20, "{notice}");
     });
-}
-
-/// A clock that is a little off still counts as recent; a time far ahead
-/// would never pass, so it does not.
-#[test]
-fn a_bundle_dated_far_ahead_is_not_recent() {
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path();
-    put_bundle(root, "opencode", CURRENT_BUNDLE);
-    let recent = |days: u64| {
-        let ahead = std::time::Duration::from_secs(days * 24 * 3600);
-        set_bundle_time(root, "opencode", std::time::SystemTime::now() + ahead);
-        harness_plugins::old_plugin_may_still_run(root, std::time::Instant::now())
-    };
-    assert!(recent(1));
-    assert!(!recent(30));
 }
 
 /// An OS permission error while checking the session path is a check that

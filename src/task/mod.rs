@@ -678,12 +678,9 @@ fn waiting_memories(
         .collect()
 }
 
-/// Byte budget for the session file's handoff note when no rule lines are kept
-/// beside it. Kept lines were written within the same budget.
+/// Byte budget for the session file's handoff note, and a second one of the
+/// same size for its whole Golden Rule lines.
 pub const SESSION_START_SECTION_MAX_BYTES: usize = 4096;
-
-/// The most a handoff note takes beside kept rule lines, on top of them.
-pub const SESSION_START_HANDOFF_MAX_BYTES: usize = SESSION_START_SECTION_MAX_BYTES / 4;
 
 /// Cut `text` to at most `max_bytes`, on a character boundary ("..." marks a
 /// cut). The budget is bytes because the frame it feeds is measured in bytes,
@@ -3538,7 +3535,7 @@ fn persist_session_file_dropping_stale(
     persist_session_file_classified(
         project_root,
         namespace,
-        RuleLines::Drop,
+        RuleLines::AsTheFileHas,
         active_task,
         &scan,
         stale_observed_at,
@@ -3546,36 +3543,23 @@ fn persist_session_file_dropping_stale(
     );
 }
 
-/// Drop the session-file fields that carry Golden Rules or a brief quoting
-/// them. Only an old plugin reads them there ([`session_file_rule_fields`]).
-fn drop_session_rules(active: &mut Map<String, Value>) {
-    for key in [
-        "golden_rules",
-        "golden_rule_sources",
-        "subagent_prompt_injection",
-    ] {
-        active.remove(key);
-    }
-}
-
-/// The Golden Rule lines a session-file write leaves for an old plugin.
+/// The Golden Rule lines a session-file write leaves, for a plugin that gets
+/// no answer from the daemon and for one from before the plugins asked it.
 enum RuleLines {
-    /// Every plugin asks the daemon: the rule fields go.
-    Drop,
     /// The rules could not be read: the lines stay as the file has them.
     AsTheFileHas,
     /// The project's current rules.
     Current(Vec<Value>),
 }
 
-/// Most left-out rules the notice in an old plugin's rule lines names.
-const OLD_PLUGIN_NOTICE_MAX_IDS: usize = 20;
+/// Most left-out rules the notice after the saved rule lines names.
+const SAVED_RULES_NOTICE_MAX_IDS: usize = 20;
 
-/// The project's Golden Rules as an old plugin reads them from the session
-/// file: whole lines within [`SESSION_START_SECTION_MAX_BYTES`], then one line
+/// The project's Golden Rules as the session file holds them, ready to show in
+/// this order: whole lines within [`SESSION_START_SECTION_MAX_BYTES`], then one line
 /// counting the rules left out and naming the first of them. The file is
 /// shared, so a restricted rule is never among them.
-async fn old_plugin_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) -> RuleLines {
+async fn saved_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) -> RuleLines {
     let rules = match try_collect_golden_rules_shown(store, namespace, GoldenReader::Public).await {
         Ok(rules) => rules,
         Err(err) => {
@@ -3608,7 +3592,7 @@ async fn old_plugin_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) ->
         let mut ids: Vec<&str> = chosen
             .deferred
             .iter()
-            .take(OLD_PLUGIN_NOTICE_MAX_IDS)
+            .take(SAVED_RULES_NOTICE_MAX_IDS)
             .map(|&i| rules[i].id.as_str())
             .collect();
         if left_out > ids.len() {
@@ -4063,24 +4047,13 @@ fn persist_session_file_classified(
         active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
     }
 
-    // Beside kept rule lines the note always has its own room: an older daemon
-    // may have filled the section with rules, and neither may push out the
-    // other. Without them it has the whole section.
-    let note_room = match rule_lines {
-        RuleLines::Drop => {
-            drop_session_rules(&mut active);
-            SESSION_START_SECTION_MAX_BYTES
-        }
-        RuleLines::AsTheFileHas => SESSION_START_HANDOFF_MAX_BYTES,
-        RuleLines::Current(lines) => {
-            active.insert("golden_rules".to_string(), Value::Array(lines));
-            // An older daemon's list of which rule each line was.
-            active.remove("golden_rule_sources");
-            SESSION_START_HANDOFF_MAX_BYTES
-        }
-    };
+    if let RuleLines::Current(lines) = rule_lines {
+        active.insert("golden_rules".to_string(), Value::Array(lines));
+        // An older daemon's list of which rule each line was.
+        active.remove("golden_rule_sources");
+    }
     match handoff
-        .map(|note| truncate_bytes(&note.replace('\n', " "), note_room))
+        .map(|note| truncate_bytes(&note.replace('\n', " "), SESSION_START_SECTION_MAX_BYTES))
         .filter(|note| !note.is_empty())
     {
         Some(note) => {
@@ -5748,7 +5721,6 @@ async fn revalidated_refresh_write(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
-    keep_rules: bool,
     active_is_current: impl Fn(&Task) -> bool,
     inactive: RefreshWrite,
 ) -> RefreshWrite {
@@ -5759,10 +5731,6 @@ async fn revalidated_refresh_write(
         Ok(_) => return inactive,
         Err(()) => return RefreshWrite::Leave,
     };
-    // Only a file that keeps its rule fields carries the block.
-    if !keep_rules {
-        return RefreshWrite::Payload(observed.payload);
-    }
     for attempt in 0..2 {
         let base_injection = task_injection(&observed.payload);
         let filtered =
@@ -5849,55 +5817,19 @@ pub(crate) async fn refresh_active_session_file(
 }
 
 /// The longest a session-file write waits for an old plugin's refresh. One
-/// that takes longer goes on by itself; this write keeps the rule lines.
+/// that takes longer goes on by itself.
 const PLUGIN_REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// What a session-file write does with the Golden Rule fields.
-#[derive(Clone, Copy, PartialEq)]
-enum RuleFields {
-    /// Every plugin asks the daemon: they go.
-    Drop,
-    /// A harness may still run the old plugin it loaded before the refresh:
-    /// they stay in a file that has a rule list, even an empty one, and a file
-    /// without that list gets none.
-    KeepExisting,
-    /// An old plugin is installed: they stay.
-    Keep,
-}
-
-impl RuleFields {
-    /// Whether the write keeps the fields of `file`, as read under the lock.
-    fn kept_in(self, file: Option<&Map<String, Value>>) -> bool {
-        match self {
-            Self::Drop => false,
-            Self::Keep => true,
-            Self::KeepExisting => file
-                .and_then(|file| file.get("golden_rules"))
-                .is_some_and(Value::is_array),
-        }
-    }
-}
-
-/// What a write of the session file at `root` does with its rule fields, by
-/// the plugins that serve this folder. Called before any session-file lock,
-/// since it may refresh the plugin files, and only for a folder that
-/// [`session_root_denied`] lets this namespace write.
-async fn session_file_rule_fields(root: &std::path::Path) -> RuleFields {
+/// Refreshes the old plugins that serve the folder `root`. Called before any
+/// session-file lock, and only for a folder that [`session_root_denied`] lets
+/// this namespace write.
+async fn refresh_plugins_serving(root: &std::path::Path) {
     let folder = root.to_path_buf();
     let refresh = tokio::task::spawn_blocking(move || {
-        let now = std::time::Instant::now();
-        harness_plugins::refresh_old_plugins(&folder, now).map(|current| {
-            if !current {
-                RuleFields::Keep
-            } else if harness_plugins::old_plugin_may_still_run(&folder, now) {
-                RuleFields::KeepExisting
-            } else {
-                RuleFields::Drop
-            }
-        })
+        harness_plugins::refresh_old_plugins(&folder, std::time::Instant::now())
     });
     let reason = match tokio::time::timeout(PLUGIN_REFRESH_WAIT, refresh).await {
-        Ok(Ok(Ok(fields))) => return fields,
+        Ok(Ok(Ok(_))) => return,
         Ok(Ok(Err(reason))) => reason,
         Ok(Err(err)) => err.to_string(),
         Err(_) => "the refresh is still running".to_string(),
@@ -5907,7 +5839,6 @@ async fn session_file_rule_fields(root: &std::path::Path) -> RuleFields {
         reason = %reason,
         "an old NeuroStrata plugin was not refreshed; the session file keeps its Golden Rule lines"
     );
-    RuleFields::Keep
 }
 
 /// A claim for another worktree writes its signed session entry only into
@@ -6051,9 +5982,8 @@ async fn refresh_session_file_with_proof(
 ) {
     // Read the registry root before taking the file lock: a slow store should
     // not extend the lock's hold, and the root is needed for the cross-checkout
-    // guard below. One exception: while an old plugin's rule lines are kept, the
-    // Golden Rules are read under the lock, so that older rules can't overwrite
-    // newer ones.
+    // guard below. One exception: the Golden Rules are read under the lock, so
+    // that older rules can't overwrite newer ones.
     let registry_root = match registry_project_root(store, namespace).await {
         Ok(r) => r,
         Err(e) => {
@@ -6085,10 +6015,10 @@ async fn refresh_session_file_with_proof(
     if refused() {
         return;
     }
-    let rule_fields = session_file_rule_fields(project_root).await;
+    refresh_plugins_serving(project_root).await;
     // The per-session entries are checked before the lock for the same
     // reason: one row read per entry, none of them under it (#517; the Golden
-    // Rules read for an old plugin is the exception named above). An entry whose
+    // Rules read is the exception named above). An entry whose
     // task is re-claimed between the scan and the write is re-added by the
     // claim's own persist, which splices onto this write's result.
     // The wall-millis moment the scan starts: a claim that re-stamps an
@@ -6153,14 +6083,9 @@ async fn refresh_session_file_with_proof(
             return;
         }
     };
-    let keep_rules = rule_fields.kept_in(under_lock.as_ref());
     // Read under the lock, so a refresh that started earlier never writes
     // older rules over newer ones.
-    let rule_lines = if keep_rules {
-        old_plugin_rule_lines(store, namespace).await
-    } else {
-        RuleLines::Drop
-    };
+    let rule_lines = saved_rule_lines(store, namespace).await;
     if let Some(mut file) = under_lock {
         let canonical_root = session_attestation_canonical_root(project_root);
         for (session, entry) in take_session_claims(&mut file) {
@@ -6188,7 +6113,6 @@ async fn refresh_session_file_with_proof(
             store,
             namespace,
             claimed_id,
-            keep_rules,
             |task| file_names_current_claim(claimed_session, task),
             RefreshWrite::Leave,
         )
@@ -6293,7 +6217,6 @@ async fn refresh_session_file_with_proof(
                     store,
                     namespace,
                     &task.id,
-                    keep_rules,
                     still_owned,
                     RefreshWrite::Clear,
                 )
@@ -6804,7 +6727,6 @@ pub(crate) async fn clear_finished_task_from_session_file(
         drop_plans: Vec<(String, Vec<String>, bool, Option<String>)>,
         observed_at: i64,
         attest_root: String,
-        rule_fields: RuleFields,
     }
     let mut plans: Vec<CleanupPlan> = Vec::new();
 
@@ -6945,6 +6867,10 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     .unwrap_or(true);
             drop_plans.push((session, kept, proof, at_read));
         }
+        let homes = session_home_dirs();
+        if session_root_denied(root, namespace, registry_root.as_deref(), &homes).is_none() {
+            refresh_plugins_serving(root).await;
+        }
         plans.push(CleanupPlan {
             session_path,
             ns_dir,
@@ -6952,15 +6878,6 @@ pub(crate) async fn clear_finished_task_from_session_file(
             drop_plans,
             observed_at,
             attest_root: session_attestation_canonical_root(root),
-            rule_fields: match session_root_denied(
-                root,
-                namespace,
-                registry_root.as_deref(),
-                &session_home_dirs(),
-            ) {
-                Some(_) => RuleFields::Keep,
-                None => session_file_rule_fields(root).await,
-            },
         });
     }
     // Phase 2, under the lock: only file re-reads and writes. The guards
@@ -6974,7 +6891,6 @@ pub(crate) async fn clear_finished_task_from_session_file(
         drop_plans,
         observed_at,
         attest_root,
-        rule_fields,
     } in plans
     {
         // Tests swap the state between the two phases here; production builds
@@ -7095,9 +7011,6 @@ pub(crate) async fn clear_finished_task_from_session_file(
             put_session_claims(&mut active, claims);
             if !changed {
                 return Ok(());
-            }
-            if !rule_fields.kept_in(Some(&active)) {
-                drop_session_rules(&mut active);
             }
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
             if let Ok(serialized) = serde_json::to_string_pretty(&active) {
@@ -32175,8 +32088,8 @@ mod tests {
         );
         assert_eq!(file["task_id"], json!(id), "{file}");
         assert!(
-            file["namespace"] == json!("MyProj") && file.get("golden_rules").is_none(),
-            "the rest of the file stays, without rules: {file}"
+            file["namespace"] == json!("MyProj") && file["golden_rules"] == json!([]),
+            "the rest of the file stays, and the project has no rules: {file}"
         );
 
         note_on(&store, &id, "s9", "Parser spec moved to docs").await;
@@ -32357,7 +32270,8 @@ mod tests {
         .await;
         let file = stored_session(root.path());
         assert_eq!(file["namespace"], json!("MyProj"), "{file}");
-        assert!(file.get("golden_rules").is_none(), "{file}");
+        let saved = json!(["[rule] golden-rule: ALWAYS: golden"]);
+        assert_eq!(file["golden_rules"], saved, "{file}");
 
         // A foreign root (marker for another namespace) must not be written.
         let foreign = git_checkout();
@@ -32382,7 +32296,7 @@ mod tests {
         );
     }
 
-    /// A failing row read while refreshing an old plugin's session file drops every
+    /// A failing row read while refreshing the session file drops every
     /// unverifiable memory line, so a restricted pinned row saved as a hit
     /// line never reaches `.NeuroStrata/active_session.json`; a working read
     /// keeps the public golden rule and drops the restricted hit (#960).
@@ -32394,8 +32308,6 @@ mod tests {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let base = store_with_namespace("MyProj").await;
         let root = git_checkout();
-        // Only a file kept for an old plugin carries the block.
-        harness_plugins::put_unrefreshable_plugin(root.path());
         for (id, content, metadata) in [
             (
                 "public-hit-rule",
@@ -33775,8 +33687,6 @@ mod tests {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let base = store_with_namespace("MyProj").await;
         let root = git_checkout();
-        // Only a file kept for an old plugin gets the filtered block.
-        harness_plugins::put_unrefreshable_plugin(root.path());
         let id = create_task(&base, "MyProj", "race the claim", 2).await;
         handle_task_claim(
             json!({
@@ -33853,8 +33763,6 @@ mod tests {
 
         for finish in ["done", "archived"] {
             let root = git_checkout();
-            // Only a file kept for an old plugin gets the filtered block.
-            harness_plugins::put_unrefreshable_plugin(root.path());
             let id = create_task(&base, "MyProj", "race the snapshot", 2).await;
             handle_task_claim(
                 json!({
@@ -33921,8 +33829,6 @@ mod tests {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let base = store_with_namespace("MyProj").await;
         let root = git_checkout();
-        // Only a file kept for an old plugin gets the filtered block.
-        harness_plugins::put_unrefreshable_plugin(root.path());
         let id = create_task(&base, "MyProj", "churn the injection", 2).await;
         handle_task_claim(
             json!({
@@ -36105,7 +36011,7 @@ mod tests {
         super::persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            RuleLines::Drop,
+            RuleLines::AsTheFileHas,
             None,
             &super::SessionClaimScan {
                 stale: Vec::new(),
@@ -36259,7 +36165,7 @@ mod tests {
         persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            RuleLines::Drop,
+            RuleLines::AsTheFileHas,
             Some(("t-sub", &taken)),
             &SessionClaimScan {
                 stale: Vec::new(),
@@ -36867,7 +36773,7 @@ mod tests {
         let file: Value =
             serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
         assert_eq!(file["session_id"], json!("ses_new"));
-        assert!(file.get("subagent_prompt_injection").is_none(), "{file}");
+        assert_eq!(file["subagent_prompt_injection"], json!("fresh injection"));
         assert!(file.get("active_task_id").is_none(), "{file}");
     }
 

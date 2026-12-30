@@ -1729,35 +1729,6 @@ pub(crate) fn refresh_old_plugins(root: &Path, now: std::time::Instant) -> Resul
     Ok(true)
 }
 
-/// Harnesses that load the plugin once, when they start.
-const LONG_RUNNING_HARNESSES: &[&str] = &["opencode", "hermes", "openclaw"];
-
-/// How long after its bundle was written a harness may still run the code it
-/// loaded before.
-const OLD_CODE_MAY_RUN: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
-
-/// Whether a harness serving `root` may still run an older plugin than the
-/// one on disk: its bundle, here or in the main checkout, was written within
-/// [`OLD_CODE_MAY_RUN`].
-pub(crate) fn old_plugin_may_still_run(root: &Path, now: std::time::Instant) -> bool {
-    let recent = |folder: &Path| {
-        LONG_RUNNING_HARNESSES.iter().any(|harness| {
-            let bundle = folder
-                .join(".NeuroStrata/plugins")
-                .join(harness)
-                .join("dist/index.js");
-            std::fs::metadata(bundle)
-                .and_then(|meta| meta.modified())
-                // Ahead of the clock counts by its distance too, or a far
-                // future time would never pass.
-                .is_ok_and(|at| {
-                    at.elapsed().unwrap_or_else(|ahead| ahead.duration()) < OLD_CODE_MAY_RUN
-                })
-        })
-    };
-    recent(root) || main_checkout_for(root, now).is_some_and(|main| recent(&main))
-}
-
 /// Writes the current files of every harness plugin that has a bundle in
 /// `root`, and of the shared core, whether or not the harness is in use.
 /// Outside the plugins folder it only repairs an existing Copilot hooks file

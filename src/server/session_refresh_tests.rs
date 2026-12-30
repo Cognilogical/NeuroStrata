@@ -117,7 +117,8 @@ fn assert_refreshed(root: &std::path::Path) {
     let text = std::fs::read_to_string(session_path(root)).unwrap();
     let file: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(file["updated_at"].is_string(), "not refreshed: {text}");
-    assert!(file.get("golden_rules").is_none(), "{text}");
+    assert!(file["golden_rules"].is_array(), "{text}");
+    assert!(!text.contains("OLD RULE LINE"), "{text}");
     assert_eq!(file["a_later_field"], 7, "{text}");
 }
 

@@ -33406,7 +33406,8 @@ mod tests {
             );
         }
         assert_eq!(after["namespace"], serde_json::json!("probe"), "{after}");
-        assert!(after.get("golden_rules").is_none(), "{after}");
+        let saved = ["[rule] pinned-session-rule: Always run the tests before pushing."];
+        assert_eq!(after["golden_rules"], serde_json::json!(saved), "{after}");
         let _ = std::fs::remove_dir_all(&proj_root);
     }
 
@@ -37738,9 +37739,11 @@ mod context_plan_tests {
         let session_json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
         assert_eq!(session_json["namespace"], "probe", "{session_json}");
-        assert!(
-            session_json.get("golden_rules").is_none(),
-            "the rules are in the reply, not in the file: {session_json}"
+        let saved = &session_json["golden_rules"];
+        assert_eq!(saved.as_array().map(Vec::len), Some(2), "{session_json}");
+        assert_eq!(
+            saved[0],
+            "[rule] pinned-local-rule: Always use podman instead of docker."
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -38093,8 +38096,6 @@ mod context_plan_tests {
                 "precondition: the claim-time block quotes {id}: {cached}"
             );
         }
-        // Only a file kept for an old plugin carries the block.
-        crate::task::harness_plugins::put_unrefreshable_plugin(&proj_root);
         task.metadata["task"]["subagent_prompt_injection"] = serde_json::json!(cached);
         store
             .upsert("probe", "probe-t1", vec![0.1f32; 4], task)
@@ -41278,7 +41279,7 @@ mod snapshot_narrow_read_tests {
         );
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
-        assert!(after.get("golden_rules").is_none(), "{after}");
+        assert_eq!(after["golden_rules"], before["golden_rules"], "{after}");
         assert!(
             after.get("task_id").is_none(),
             "the rest of the file is refreshed: {after}"

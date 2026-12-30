@@ -263,3 +263,43 @@ fn a_refresh_without_the_core_wires_no_copilot_hook() {
     assert!(!warnings.is_empty());
     assert_eq!(std::fs::read_to_string(&hooks_file).unwrap(), "{}");
 }
+
+/// A new project gets its saved rules with the first snapshot: each whole on
+/// a line, in the order to show them, and never a restricted one.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_first_snapshot_saves_the_rules() {
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    let _home = crate::rebac::tests::HomeGuard::empty();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&root)
+        .status();
+    assert!(init.unwrap().success());
+    let store: Arc<dyn VectorStore> = Arc::new(
+        crate::store::LadybugStore::for_testing(tmp.path().join("db"), StubEmbedder.dimensions())
+            .expect("open"),
+    );
+    store.init("global").await.expect("init global");
+    store.init(PROBE).await.expect("init probe");
+    put_rule(
+        &store,
+        "tabs",
+        "Use tabs.\nAlways.",
+        json!({ "pinned": true }),
+    )
+    .await;
+    let secret = json!({ "pinned": true, "visible_to": ["someone-else"] });
+    put_rule(&store, "secret", "The vault is in room 5.", secret).await;
+    let args = json!({ "namespace": PROBE, "project_root": root.to_string_lossy() });
+    handle_get_snapshot(args, store).await.expect("snapshot");
+    let file = std::fs::read_to_string(root.join(".NeuroStrata/active_session.json")).unwrap();
+    let file: Value = serde_json::from_str(&file).unwrap();
+    assert_eq!(
+        file["golden_rules"],
+        json!(["[rule] tabs: Use tabs. Always."]),
+        "{file}"
+    );
+}
