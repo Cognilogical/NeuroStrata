@@ -47,7 +47,7 @@ NeuroStrata (`neurostrata-mcp`, `neurostrata-lf3p`) is a single compiled Rust bi
 
 ## 3. Automatic Graph-First Exploration & Subagent Context Propagation
 
-- **Auto-Retrieved Task Context:** `neurostrata_task_create` (when it creates, unless `include_context: false`; a held reply carries none) and `neurostrata_task_claim` automatically execute a hybrid vector + 1-hop graph search on the task's title/description and return `auto_retrieved_context` plus a ready-to-paste `subagent_prompt_injection` markdown block.
+- **Auto-Retrieved Task Context:** `neurostrata_task_create` (when it creates, unless `include_context: false`; a held reply carries none) and `neurostrata_task_claim` (when it takes the task; a repeat claim by its holder returns neither field) automatically execute a hybrid vector + 1-hop graph search on the task's title/description and return `auto_retrieved_context` plus a ready-to-paste `subagent_prompt_injection` markdown block.
 - **Graph-First Lookup Reflex:** Before using blind `grep`/`glob` or editing a file, inspect governing rules (`GOVERNS`) and AST call/import edges (`DEPENDS_ON`, `calls`, `imports`) using:
   - `neurostrata_memories_for_file` (`namespace`, `path`, optional `symbol`, optional `include_ast_edges`) — deterministic, zero-embedding file governance lookup; with `include_ast_edges` (default `true`) it also returns `related_memories` and an `ast_summary` (`symbols`, `callers`, `callees`, `imports`, `importers`, `blast_radius_count`) — this is the call-chain and blast-radius lookup.
   - `neurostrata_related` (`namespace`, `id`, `depth`) — 1–2 hop graph neighborhood.

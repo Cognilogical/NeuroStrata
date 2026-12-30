@@ -100,6 +100,11 @@ async fn near_copy_is_held_and_nothing_written() {
         held.get("id").is_none() && held.get("task").is_none(),
         "{held}"
     );
+    assert!(
+        held.get("auto_retrieved_context").is_none()
+            && held.get("subagent_prompt_injection").is_none(),
+        "a held reply carries no context: {held}"
+    );
     assert_eq!(held["similar_tasks"][0]["id"], first["id"]);
     assert_eq!(held["similar_tasks"][0]["status"], json!("open"));
     assert!(held["similar_tasks"][0]["similarity"].as_f64().unwrap() >= 0.75);
@@ -298,6 +303,18 @@ async fn the_parent_and_grandparent_never_hold_back() {
     )
     .await;
     assert_eq!(child["created"], json!(true), "{child}");
+    assert!(
+        child.get("similar_tasks_error").is_none(),
+        "the check ran, it did not fail open: {child}"
+    );
+    // A matching task outside the chain still holds the next child back.
+    let sibling = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work child", "parent_id": parent_id}),
+    )
+    .await;
+    assert_eq!(sibling["created"], json!(false), "{sibling}");
+    assert_eq!(sibling["similar_tasks"][0]["id"], child["id"], "{sibling}");
 }
 
 #[tokio::test]
@@ -655,4 +672,46 @@ async fn a_failed_lookup_still_creates_once_with_the_fixed_message() {
     );
     assert!(reply.get("similar_tasks").is_none(), "{reply}");
     assert_eq!(task_count(&inner).await, 2, "exactly one new row");
+}
+
+#[tokio::test]
+async fn a_task_the_caller_cannot_read_never_holds_back() {
+    let store = store_with_namespace("MyProj").await;
+    let first = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work"}),
+    )
+    .await;
+    let first_id = first["id"].as_str().unwrap().to_string();
+    let (vector, mut payload) = store.get("MyProj", &first_id).await.unwrap().unwrap();
+    payload.metadata["visible_to"] = json!(["alice"]);
+    store
+        .upsert("MyProj", &first_id, vector, payload)
+        .await
+        .unwrap();
+    let (bob, alice) = crate::server::with_authenticated_principal_for_test("admin", async {
+        let bob = create(
+            &store,
+            json!({"namespace": "MyProj", "title": "alpha work again", "principal": "bob"}),
+        )
+        .await;
+        let alice = create(
+            &store,
+            json!({"namespace": "MyProj", "title": "alpha work again", "principal": "alice"}),
+        )
+        .await;
+        (bob, alice)
+    })
+    .await;
+    assert_eq!(bob["created"], json!(true), "{bob}");
+    assert!(!bob.to_string().contains(&first_id), "{bob}");
+    // alice reads the first task; bob's new copy is near it too.
+    assert_eq!(alice["created"], json!(false), "{alice}");
+    let held: Vec<&str> = alice["similar_tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(held.contains(&first_id.as_str()), "{alice}");
 }
