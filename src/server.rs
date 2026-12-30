@@ -8170,7 +8170,7 @@ async fn snapshot_full_rows(
     let mut rows = store
         .list(namespace, None, None)
         .await
-        .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+        .map_err(|e| format!("Failed to list memories: {e}"))?;
     rows.retain(|r| {
         crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
     });
@@ -8363,7 +8363,7 @@ async fn get_snapshot_reading_with_delivery(
             .list_excluding_types(namespace, SNAPSHOT_BULK_TYPES, SNAPSHOT_BULK_KEYS)
             .await
     }
-    .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    .map_err(|e| format!("Failed to list memories: {e}"))?;
     // Visibility gate before any caller-facing derivation (root/hooks/domains/
     // lists/communities). Admin/owner unchanged by can_read_memory.
     all_memories.retain(|r| {
@@ -21722,6 +21722,28 @@ mod tests {
             0,
             "get_snapshot consulted catalog"
         );
+    }
+
+    /// A failed store listing in get_snapshot reports the store's error, not
+    /// a guess that the namespace may not exist (#1072).
+    #[tokio::test]
+    async fn get_snapshot_reports_the_store_error_when_listing_fails() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.fail_list(
+            "probe",
+            "",
+            crate::guard::testkit::ListFailure::Other,
+            usize::MAX,
+        );
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let err = handle_get_snapshot(json!({ "namespace": "probe" }), store)
+            .await
+            .expect_err("a failed listing fails the snapshot");
+        assert!(
+            err.starts_with("Failed to list memories: mock list failure"),
+            "{err}"
+        );
+        assert!(!err.contains("namespace does not exist"), "{err}");
     }
 
     #[tokio::test]
@@ -40869,6 +40891,26 @@ mod snapshot_narrow_read_tests {
         }
         seed_mixed(&inner, accessed).await;
         wrap_counting(inner)
+    }
+
+    /// When the narrow read cannot decide the snapshot and the whole-namespace
+    /// read it falls back to fails, the reply carries the store's error (#1072).
+    #[tokio::test]
+    async fn a_failed_full_read_fallback_reports_the_store_error() {
+        let store = counting_store_with(0, true).await;
+        store.fail_full_lists.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let err = get_snapshot_reading(json!({ "namespace": NS }), dyn_store, SnapshotRead::Narrow)
+            .await
+            .expect_err("a failed fallback read fails the snapshot");
+        assert!(
+            store.full_lists.load(Ordering::SeqCst) >= 1,
+            "the fallback read ran"
+        );
+        assert!(
+            err.starts_with("Failed to list memories: injected whole-namespace list failure"),
+            "{err}"
+        );
     }
 
     /// When the doctor's whole-namespace read keeps failing, the snapshot
