@@ -760,6 +760,29 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('the wait for a starting daemon ends after 5 s, also when it listens late and hangs', async () => {
+    const server = http.createServer(() => {})
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const { port } = server.address()
+    await new Promise((done) => server.close(done))
+    const timer = setTimeout(() => server.listen(port, '127.0.0.1'), 4750)
+    try {
+      const client = new LifecycleClient({
+        endpoint: `http://127.0.0.1:${port}/mcp`,
+        token: null,
+        timeoutMs: 5000
+      })
+      const started = performance.now()
+      await client.waitForStart()
+      const took = performance.now() - started
+      assert.ok(took < 5150, `took ${took} ms`)
+    } finally {
+      clearTimeout(timer)
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
   it('a report queue that cannot be read leaves every session unsure', async () => {
     const d = await daemon(200)
     const root = folder()

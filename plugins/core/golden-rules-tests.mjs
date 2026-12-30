@@ -1723,6 +1723,23 @@ describe('Golden Rules asked from the daemon', () => {
         assert.deepEqual(daemon.calls, [])
       }))
 
+    it('a short rule is shown where the failure line would not fit', () =>
+      withHook([{ id: 'r1', text: 'Test.' }], async ({ core, daemon }) => {
+        const run = async (name) => {
+          const reply = { additionalContext: 'h'.repeat(9880) }
+          await core.addHookRules('claude', name, { session_id: 's1' }, reply)
+          assert.ok(reply.additionalContext.length <= 10_000)
+          return reply.additionalContext.slice(0, -9880)
+        }
+        assert.match(await run('PostToolUse'), / r1 \| Test\.\n/)
+        // A rule without an id fails the whole read.
+        daemon.rules = [{ id: '', text: 'Test.' }]
+        assert.equal(
+          await run('SessionStart'),
+          'Golden Rules will be sent on the next hook.\n'
+        )
+      }))
+
     it('a session start without room to name a rule over the limit says when the rules come', () =>
       withHook(
         [rule('long-rule-id', 12000)],

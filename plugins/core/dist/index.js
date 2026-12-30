@@ -2792,10 +2792,10 @@ function mcpErrorKind(err) {
 const DAEMON_START_WAIT_MS = 5000;
 const DAEMON_START_POLL_MS = 100;
 /** False when the connection to `endpoint` is refused: nothing listens there.
- *  Any answer counts, and so does none in half a second. */
-async function takesConnections(endpoint) {
+ *  Any answer counts, and so does none in half a second or in `leftMs`. */
+async function takesConnections(endpoint, leftMs) {
     try {
-        const signal = AbortSignal.timeout(DAEMON_START_POLL_MS * 5);
+        const signal = AbortSignal.timeout(Math.max(1, Math.min(DAEMON_START_POLL_MS * 5, Math.floor(leftMs))));
         await (await fetch(endpoint, { signal })).body?.cancel();
         return true;
     }
@@ -2874,7 +2874,7 @@ export class NeuroStrataMCPClient {
     async waitForStart() {
         const until = performance.now() + DAEMON_START_WAIT_MS;
         for (let waited = false;; waited = true) {
-            if (await takesConnections(this.endpoint))
+            if (await takesConnections(this.endpoint, until - performance.now()))
                 return waited;
             if (performance.now() + DAEMON_START_POLL_MS > until)
                 return false;
@@ -7364,6 +7364,9 @@ export async function rulesForHook(opts) {
             ? renderGoldenRules({ ...reply, rules, notShown: [] }, max, false, size)
             : text;
     };
+    const later = opts.start && hardRoom >= HOOK_RULES_LATER_LINE.length
+        ? HOOK_RULES_LATER_LINE
+        : '';
     const free = Math.min(room, GOLDEN_RULES_MAX_BYTES);
     const started = performance.now();
     const session = sessionId
@@ -7433,7 +7436,7 @@ export async function rulesForHook(opts) {
         if (reply.status === 'failed' && reply.reason === 'read_failed')
             reply = await askAll('whole');
         if (reply.status === 'failed')
-            return render(reply, hardRoom) ?? '';
+            return render(reply, hardRoom) ?? later;
         if (reply.rules.length === 0)
             opts.onNone?.();
         await settleLater(reply);
@@ -7523,13 +7526,11 @@ export async function rulesForHook(opts) {
                     if (size(text) <= hardRoom)
                         return text;
                 }
-                return opts.start && hardRoom >= HOOK_RULES_LATER_LINE.length
-                    ? HOOK_RULES_LATER_LINE
-                    : '';
+                return later;
             }
         }
         if (reply.status === 'failed')
-            return render(reply, hardRoom) ?? '';
+            return render(reply, hardRoom) ?? later;
         if (text === '')
             opts.onNone?.();
         await settleLater(reply);
@@ -7539,7 +7540,7 @@ export async function rulesForHook(opts) {
     const all = room === Infinity && (contextEmptied || !sessionId);
     const text = !(room >= 1 || opts.brief)
         ? ''
-        : await (all ? chooseAll() : choose()).catch(() => render(failed, hardRoom) ?? '');
+        : await (all ? chooseAll() : choose()).catch(() => render(failed, hardRoom) ?? later);
     if (contextEmptied)
         queueGiveBacks(key, [FORGET_ALL_MARKER]);
     await confirmAfterWrite({}, async () => {
@@ -7559,7 +7560,6 @@ function rulesInBrief(brief) {
 }
 const HOOK_RULES_LATER_LINE = 'Golden Rules will be sent on the next hook.\n';
 const RULES_FAILED_BLOCK = goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`);
-const HOOK_SMALLEST_BLOCK = Buffer.byteLength(RULES_FAILED_BLOCK);
 /** Heads the brief of a launch whose rules read failed. That brief can still
  *  hold the rules of a part that was read. */
 const LAUNCH_RULES_FAILED_BLOCK = goldenRulesBlock(`Some or all ${GOLDEN_RULES_FAILED_LINE}\n`);
@@ -7632,8 +7632,8 @@ async function addOwedRules(harness, name, event, reply, startedAt) {
     const hardRoom = room + (memory?.memory ? size(memory.memory.text) : 0);
     const start = kind === 'sessionstart';
     const noHardLimit = hookHardLimit(harness, name) === undefined;
-    // Too little for any rules block, the could-not-be-loaded one included.
-    const noRoom = hardRoom < HOOK_SMALLEST_BLOCK;
+    // Too little for any rules block.
+    const noRoom = hardRoom < size(goldenRulesBlock(''));
     const caller = sessionId ? callerSession(sessionId, agentId) : undefined;
     const budget = start && harness !== 'codex' ? 2 * HOOK_RULES_WAIT_MS : HOOK_RULES_WAIT_MS;
     let none = false;

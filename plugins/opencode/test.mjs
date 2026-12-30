@@ -1729,8 +1729,10 @@ test('opencode: a start queued while the daemon was away is reported once when a
     await new Promise((done) => setTimeout(done, 300))
     daemon.startIn(0)
     // The queued start is on its way, its answer still to come.
-    while (daemon.state.reports.length === 0)
+    const until = performance.now() + 5000
+    while (daemon.state.reports.length === 0 && performance.now() < until)
       await new Promise((done) => setTimeout(done, 10))
+    assert.ok(daemon.state.reports.length > 0, 'the queued start never came')
     create(1, 'ses_next')
     await call
     await new Promise((done) => setTimeout(done, 1000))
