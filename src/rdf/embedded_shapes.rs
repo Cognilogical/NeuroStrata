@@ -184,12 +184,13 @@ mod tests {
     fn shacl_on_n_triples_answers_as_on_turtle() {
         use ontobug::validate::{shacl, shacl_turtle, RDFFormat};
         let conforming = format!("{NT_PERSON}{NT_NAME}");
-        for (data, conforms) in [(conforming.as_str(), true), (NT_PERSON, false)] {
+        for (data, conforms, results) in [(conforming.as_str(), true, 0), (NT_PERSON, false, 1)] {
             let answer =
                 shacl(data, NT_SHAPES, &RDFFormat::NTriples, &Mode::Native).expect("validates");
+            assert_eq!(answer.conforms, conforms, "{data}");
+            assert_eq!(answer.results.len(), results, "{answer:?}");
             let turtle = shacl_turtle(data, NT_SHAPES, &Mode::Native).expect("validates");
             assert_eq!(answer, turtle, "{data}");
-            assert_eq!(answer.conforms, conforms, "{data}");
         }
     }
 }

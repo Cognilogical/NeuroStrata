@@ -774,28 +774,27 @@ mod tests {
     #[test]
     fn shacl_on_n_triples_answers_as_the_reference_does() {
         let conforming = format!("{NT_PERSON}{NT_NAME}");
+        // Expected: Some((conforms, results)) for a report, None for an error.
         let cases = [
-            (conforming.as_str(), NT_SHAPES, true),
-            (NT_PERSON, NT_SHAPES, false),
-            ("not n-triples", NT_SHAPES, false),
-            (NT_PERSON, "not n-triples", false),
+            (conforming.as_str(), NT_SHAPES, Some((true, 0))),
+            (NT_PERSON, NT_SHAPES, Some((false, 1))),
+            ("not n-triples", NT_SHAPES, None),
+            (NT_PERSON, "not n-triples", None),
         ];
-        for (data, shapes, conforms) in cases {
+        for (data, shapes, expected) in cases {
             let answer = shacl(data, shapes, &RDFFormat::NTriples, &Mode::Native);
             let reference = shacl_reference(data, shapes, &RDFFormat::NTriples);
-            match (&answer, &reference) {
-                (Ok(answer), Ok(reference)) => {
-                    assert_eq!(answer, reference, "{data}");
+            match (&answer, &reference, expected) {
+                (Ok(answer), Ok(reference), Some((conforms, results))) => {
                     assert_eq!(answer.conforms, conforms, "{data}");
+                    assert_eq!(answer.results.len(), results, "{answer:?}");
+                    assert_eq!(answer, reference, "{data}");
                 }
-                (Err(answer), Err(reference)) => {
+                (Err(answer), Err(reference), None) => {
                     assert_eq!(answer.to_string(), reference.to_string(), "{data}");
                 }
-                _ => panic!("{data}\n{answer:?}\n{reference:?}"),
+                _ => panic!("{data}\n{shapes}\n{answer:?}\n{reference:?}"),
             }
         }
-        let violating =
-            shacl(NT_PERSON, NT_SHAPES, &RDFFormat::NTriples, &Mode::Native).expect("validates");
-        assert_eq!(violating.results.len(), 1, "{violating:?}");
     }
 }
