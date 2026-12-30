@@ -14555,11 +14555,12 @@ mod tests {
 
     /// The briefing's hybrid search runs as the caller, so rows the caller may
     /// not read take no rank from a readable concept. With limit 1, "orbit-a"
-    /// beats "orbit-b" (40 points ahead on text) only through the search boost
-    /// its grounding fact earns (both concept rows sit behind the readable
-    /// facts, so neither earns more than the floor boost directly); if the search ran as admin, fifty rows only
-    /// alice may read would push that fact out of the hits and "orbit-b" would
-    /// take the slot.
+    /// beats "orbit-b" (40 points ahead on text) only through the boost its
+    /// grounding fact "b-ground-a" earns at the top of the hits; twenty
+    /// readable facts that match the query keep both concept rows out of the
+    /// hits, so neither earns a boost directly. If the search ran as admin,
+    /// fifty rows only alice may read, tied with "b-ground-a" and ahead of it
+    /// by id, would push it out of the hits and "orbit-b" would take the slot.
     #[tokio::test]
     async fn briefing_search_ranks_only_rows_the_caller_may_read() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -14570,7 +14571,7 @@ mod tests {
         // An ordinary write first records the store's embedding identity.
         let fact = |metadata: Value| test_payload_with_type("fact", metadata);
         for i in 0..50 {
-            // Same distance as "orbit-a", ranked ahead of it by id.
+            // Same distance as "b-ground-a", ranked ahead of it by id.
             store
                 .upsert(
                     ns,

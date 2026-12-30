@@ -1060,30 +1060,11 @@ impl OntologyIndex {
                 if crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata) {
                     return None;
                 }
-                // Privacy-safe OntologyIndex hydration: exclude any concept row with a non-public access_policy.
-                if let Some(ap) = payload.metadata.get("access_policy") {
-                    if !ap.is_null() {
-                        let is_public = match ap.as_object() {
-                            Some(obj) if obj.is_empty() => true,
-                            Some(obj) => {
-                                obj.get("public").and_then(|v| v.as_bool()) == Some(true)
-                                    && obj
-                                        .get("allowed_users")
-                                        .and_then(|v| v.as_array())
-                                        .map(|a| a.is_empty())
-                                        .unwrap_or(true)
-                                    && obj
-                                        .get("allowed_roles")
-                                        .and_then(|v| v.as_array())
-                                        .map(|a| a.is_empty())
-                                        .unwrap_or(true)
-                            }
-                            None => false,
-                        };
-                        if !is_public {
-                            return None;
-                        }
-                    }
+                // Privacy-safe OntologyIndex hydration: the index serves every
+                // caller, so it holds only concept rows anyone may read (no
+                // restricting `visible_to` and a public `access_policy`).
+                if !crate::rdf::taxonomy::is_public_access_policy(&payload.metadata) {
+                    return None;
                 }
                 let vf = payload
                     .metadata
@@ -3107,6 +3088,43 @@ mod tests {
         idx.load_concept_rows(&rows, 1730000000);
 
         assert!(idx.concepts.is_empty());
+    }
+
+    /// A concept only some callers may read (`visible_to`, no access policy)
+    /// stays out of the shared index: its aliases and links would otherwise
+    /// steer every caller's briefing.
+    #[test]
+    fn load_concept_rows_filters_visible_to_restricted_concepts() {
+        let concept = |slug: &str, metadata: serde_json::Value| {
+            (
+                format!("mem-{slug}"),
+                MemoryPayload {
+                    content: "test".to_string(),
+                    user_id: "user-1".to_string(),
+                    memory_type: "concept".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+        };
+        let rows = vec![
+            concept(
+                "secret-x",
+                json!({
+                    "visible_to": ["alice"],
+                    "concept": {"slug": "secret-x", "alt_labels": ["falcon"], "related": ["orbit-a"]}
+                }),
+            ),
+            concept("orbit-a", json!({ "concept": {"slug": "orbit-a"} })),
+        ];
+
+        let mut idx = OntologyIndex::from_entries(Vec::new());
+        idx.load_concept_rows(&rows, 1730000000);
+
+        let slugs: Vec<&String> = idx.concepts.keys().collect();
+        assert_eq!(slugs, vec!["orbit-a"], "{slugs:?}");
     }
 
     #[test]

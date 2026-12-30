@@ -17444,9 +17444,10 @@ pub async fn handle_task_setup(
     // overlapping rule from `similar_existing` and `conflicts`. The stored
     // list still caps at the limit, but only after a row is known readable.
     const TASK_SETUP_SIMILAR_LIMIT: usize = 3;
-    // Widen past a page of unreadable rows rather than give up at it: the
-    // request asks for a page of readable rules, so the fetch grows while the
-    // rows the caller may read are still short of it. Bounded, because a
+    // The store leaves out rows the caller may not read, but its scan window
+    // can still fill with rows it drops (retired, archived), so the fetch
+    // grows while the readable rows are short of a page and the store says
+    // its window came back full or was cut short. Bounded, because a
     // namespace cannot be scanned in full on one setup call: 12 -> 48 -> 192
     // -> 768.
     const TASK_SETUP_SIMILAR_FETCH_INITIAL: usize = TASK_SETUP_SIMILAR_LIMIT * 4;
@@ -17553,7 +17554,7 @@ pub async fn handle_task_setup(
                             break;
                         }
                     }
-                    // A full page, or one the store cut short, at the bound
+                    // At the bound, a full page or a scan the store cut short
                     // may hide readable rows past it: not a clean comparison.
                     if similar.len() < TASK_SETUP_SIMILAR_LIMIT
                         && fetch >= max_fetch
@@ -48509,7 +48510,18 @@ mod tests {
                     request.include_tasks,
                     request.include_archived,
                 )
-                .await?;
+                .await?
+                .into_iter()
+                // The contract: rows the principal may not read never reach
+                // the page.
+                .filter(|r| {
+                    crate::rebac::can_read_memory(
+                        request.principal,
+                        &r.payload.user_id,
+                        &r.payload.metadata,
+                    )
+                })
+                .collect();
             Ok(crate::traits::DomainSearchOutcome {
                 results,
                 mode: crate::traits::DomainMatchMode::Vector,
