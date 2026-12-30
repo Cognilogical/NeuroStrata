@@ -30611,6 +30611,116 @@ mod tests {
         );
     }
 
+    /// tools/list declares remove_labels on task_update and labels on
+    /// task_list, both as arrays of strings.
+    #[tokio::test]
+    async fn task_label_schemas_declare_remove_labels_and_labels() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        for (name, key) in [
+            ("neurostrata_task_update", "remove_labels"),
+            ("neurostrata_task_list", "labels"),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            let property = &tool["inputSchema"]["properties"][key];
+            assert_eq!(property["type"], "array", "{name}.{key}: {tool}");
+            assert_eq!(property["items"]["type"], "string", "{name}.{key}: {tool}");
+        }
+    }
+
+    /// remove_labels and the labels filter reach the task handlers through
+    /// the MCP tools/call dispatch.
+    #[tokio::test]
+    async fn task_labels_work_through_mcp_tools_call() {
+        let ns = "label-mcp-ns";
+        let (store, _) = store_with_one_rule(ns).await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let call = |name: &str, arguments: serde_json::Value| {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({ "name": name, "arguments": arguments })),
+            };
+            let (bus, _seen) = recording_bus();
+            process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                store.clone(),
+                ingests.clone(),
+                None,
+                bus,
+            )
+        };
+        let text = |response: serde_json::Value| -> String {
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("text reply: {response}"))
+                .to_string()
+        };
+        let mut ids = Vec::new();
+        for (title, labels) in [
+            ("tagged", serde_json::json!(["upstream", "temp"])),
+            ("other", serde_json::json!(["local"])),
+        ] {
+            let reply = text(
+                call(
+                    "neurostrata_task_create",
+                    serde_json::json!({ "namespace": ns, "title": title, "labels": labels }),
+                )
+                .await,
+            );
+            let parsed: serde_json::Value =
+                serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply}: {e}"));
+            ids.push(parsed["id"].as_str().expect("id").to_string());
+        }
+        let reply = text(
+            call(
+                "neurostrata_task_update",
+                serde_json::json!({ "namespace": ns, "id": ids[0], "remove_labels": ["temp"] }),
+            )
+            .await,
+        );
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, payload) = store.get(ns, &ids[0]).await.unwrap().unwrap();
+        assert_eq!(
+            payload.metadata["task"]["labels"],
+            serde_json::json!(["upstream"])
+        );
+        let reply = text(
+            call(
+                "neurostrata_task_list",
+                serde_json::json!({ "namespace": ns, "labels": ["upstream"],
+                    "include_prompt_injection": false }),
+            )
+            .await,
+        );
+        let listed: serde_json::Value =
+            serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply}: {e}"));
+        let listed: Vec<&str> = listed["tasks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(listed, vec![ids[0].as_str()], "{reply}");
+    }
+
     #[tokio::test]
     async fn search_memory_schema_does_not_claim_hnsw() {
         let (store, _) = store_with_one_rule("probe").await;

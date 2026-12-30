@@ -22664,6 +22664,90 @@ mod tests {
         assert_eq!(all.len(), 4, "{all:?}");
     }
 
+    /// A remove leaves a stored labels value that is not a list exactly as
+    /// it was: there is nothing to remove from, and nothing to rewrite.
+    #[tokio::test]
+    async fn task_update_remove_leaves_unreadable_labels_alone() {
+        let store = store_with_namespace("MyProj").await;
+        let id = "MyProj-lbl1";
+        let task = json!({ "status": "open", "priority": 2, "labels": "keep" });
+        upsert_task_row(&store, "MyProj", id, "legacy labels", task, json!({})).await;
+        let reply = update_with(&store, id, json!({ "remove_labels": ["missing"] })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, id).await, json!("keep"));
+    }
+
+    /// Removing labels is a field change: a session that does not hold the
+    /// task is refused and the labels stay; the holder may remove them.
+    #[tokio::test]
+    async fn a_non_holder_cannot_remove_labels() {
+        let store = store_with_namespace("MyProj").await;
+        let id = labeled_task(&store, "the work", json!(["keep"])).await;
+        claim_as(&store, &id, "ses_a").await;
+        let refused = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "remove_labels": ["keep"] }),
+        )
+        .await;
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{refused}"
+        );
+        assert_eq!(labels_of(&store, &id).await, json!(["keep"]));
+        let ok = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "remove_labels": ["keep"] }),
+        )
+        .await;
+        assert!(!ok.starts_with("ERROR"), "{ok}");
+        assert_eq!(labels_of(&store, &id).await, json!([]));
+    }
+
+    /// A secret in remove_labels is refused before anything is written.
+    #[tokio::test]
+    async fn secret_in_task_update_remove_labels_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let id = labeled_task(&store, "the work", json!(["keep"])).await;
+        let (_, before) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let rows = store.list("MyProj", None, None).await.unwrap().len();
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "note": "clean note", "remove_labels": [scanner_fixture()] }),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+        assert_eq!(store.list("MyProj", None, None).await.unwrap().len(), rows);
+    }
+
+    /// labels: null is no filter, like the other optional arguments.
+    #[tokio::test]
+    async fn task_list_treats_null_labels_as_unset() {
+        let store = store_with_namespace("MyProj").await;
+        labeled_task(&store, "upstream work", json!(["upstream"])).await;
+        create_task(&store, "MyProj", "no labels", 2).await;
+        let args = |labels: Option<Value>| {
+            let mut a = json!({ "namespace": "MyProj", "include_prompt_injection": false });
+            if let Some(l) = labels {
+                a["labels"] = l;
+            }
+            a
+        };
+        assert_eq!(
+            handle_task_list(args(Some(Value::Null)), store.clone()).await,
+            handle_task_list(args(None), store.clone()).await
+        );
+        assert_eq!(
+            handle_task_list(args(Some(json!("upstream"))), store.clone()).await,
+            "ERROR: 'labels' must be an array of strings."
+        );
+    }
+
     #[tokio::test]
     async fn task_update_refuses_done_and_points_at_task_complete() {
         let store = store_with_namespace("MyProj").await;
