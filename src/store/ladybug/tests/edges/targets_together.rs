@@ -334,7 +334,6 @@ async fn the_type_read_recovers_a_failed_batch_one_id_at_a_time() {
                     anyhow::bail!("this batch failed");
                 }
                 let node = LinkedNode {
-                    namespace: Some("probe".to_string()),
                     memory_type: "fact".to_string(),
                 };
                 Ok([(batch[0].to_string(), node)].into())

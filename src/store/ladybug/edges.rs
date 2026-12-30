@@ -934,7 +934,6 @@ pub(super) const TARGET_LOOKUP_BATCH: usize = 500;
 
 /// A row as far as the shape check judges a link to it.
 pub(super) struct LinkedNode {
-    pub(super) namespace: Option<String>,
     pub(super) memory_type: String,
 }
 
@@ -979,14 +978,13 @@ fn existing_ids_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String,
         .collect())
 }
 
-/// Which of `ids` exist, with their namespace and memory type.
+/// Which of `ids` exist, with their memory type.
 fn linked_nodes_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, LinkedNode>> {
-    Ok(keyed_lookup(conn, ids, "b.namespace, b.memory_type")?
+    Ok(keyed_lookup(conn, ids, "b.memory_type")?
         .into_iter()
         .map(|row| {
             let node = LinkedNode {
-                namespace: namespace_cell(&row[1]),
-                memory_type: format!("{}", row[2]),
+                memory_type: format!("{}", row[1]),
             };
             (format!("{}", row[0]), node)
         })
