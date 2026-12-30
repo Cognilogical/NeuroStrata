@@ -370,7 +370,8 @@ fn a_failed_refresh_keeps_the_lines() {
         assert_current_lines(&file, "kept");
         assert_other_fields(&file, "claim");
         // The brief stays the claimed task's own, never another task's.
-        assert_ne!(file["subagent_prompt_injection"], json!("### an old brief"));
+        let brief = file["subagent_prompt_injection"].as_str();
+        assert!(brief.is_some_and(|b| b.contains(&id)), "{file}");
         // The refresh ran: it made the other old bundle current.
         let codex = || std::fs::read_to_string(bundle_path(root, "codex")).unwrap();
         assert_ne!(codex(), OLD_BUNDLE);
