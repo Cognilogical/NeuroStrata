@@ -29,6 +29,7 @@ use super::HygieneRow;
 use super::HygieneTarget;
 use super::HygieneWrite;
 use super::LadybugStore;
+use super::LinkedNodes;
 use super::MemoryPayload;
 use super::PrefetchedView;
 use super::Result;
@@ -1337,10 +1338,21 @@ pub(super) struct LinkTargets {
 /// The memory type of each target that `resolutions` resolves. A missing or
 /// ambiguous target has neither a type nor a reason. A failed resolution, or
 /// a resolved row whose type cannot be read, is reported per target, so one
-/// failure does not hide the rest of the report.
+/// failure does not hide the rest of the report. The type read stops at the
+/// first id that fails: that id carries its error, and the ids after it are
+/// reported as not read after that failure.
 pub(super) fn resolved_link_types(
     conn: &Connection,
     resolutions: HashMap<&str, crate::traits::TargetResolution>,
+) -> LinkTargets {
+    resolved_link_types_with(conn, resolutions, linked_nodes)
+}
+
+/// `resolved_link_types` with the type read as a seam.
+pub(super) fn resolved_link_types_with(
+    conn: &Connection,
+    resolutions: HashMap<&str, crate::traits::TargetResolution>,
+    read_types: impl FnOnce(&Connection, &std::collections::BTreeSet<String>) -> LinkedNodes,
 ) -> LinkTargets {
     let mut out = LinkTargets::default();
     let mut resolved: Vec<(&str, String)> = Vec::new();
@@ -1358,7 +1370,7 @@ pub(super) fn resolved_link_types(
     }
     let stored: std::collections::BTreeSet<String> =
         resolved.iter().map(|(_, stored)| stored.clone()).collect();
-    let (nodes, unread) = linked_nodes(conn, &stored);
+    let (nodes, unread) = read_types(conn, &stored);
     // The type read stops at its first failure, so a row it did not return
     // after that may never have been read.
     let stopped = unread.iter().min().map(|(_, error)| error);

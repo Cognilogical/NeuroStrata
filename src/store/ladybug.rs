@@ -745,6 +745,7 @@ use self::edges::EdgeReplay;
 pub use self::edges::EdgeSpec;
 #[cfg(test)]
 use self::edges::LinkedNode;
+use self::edges::LinkedNodes;
 use self::edges::ProvenancedEdge;
 use self::edges::WriteShapeWarning;
 #[cfg(test)]
@@ -774,6 +775,8 @@ pub(crate) use self::generations::is_active_scoped_row;
 use self::generations::publication_phase_barrier;
 #[cfg(test)]
 use self::generations::resolved_link_types;
+#[cfg(test)]
+use self::generations::resolved_link_types_with;
 pub(crate) use self::generations::row_source_key;
 #[cfg(test)]
 use self::generations::snapshot_generation_of;

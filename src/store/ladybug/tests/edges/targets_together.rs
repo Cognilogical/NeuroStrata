@@ -1055,6 +1055,56 @@ async fn a_failed_target_read_is_reported_per_target() {
     assert!(text.contains("injected read failure"), "{text}");
 }
 
+/// When the type read stops at a real read failure, every target still gets
+/// its own warning: the failing id carries its error, and each id after it is
+/// reported as not read after that failure.
+#[tokio::test]
+async fn a_stopped_type_read_warns_for_every_target() {
+    let store = retired_test_store().await;
+    let got = store
+        .with_conn(|conn| {
+            let resolutions = ["probe::a", "probe::b", "probe::c"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id,
+                        crate::traits::TargetResolution::Resolved(id.to_string()),
+                    )
+                })
+                .collect();
+            let failing = |_: &Connection, batch: &[&str]| -> Result<HashMap<String, LinkedNode>> {
+                if batch.contains(&"probe::a") {
+                    anyhow::bail!("injected type read failure");
+                }
+                Ok(HashMap::new())
+            };
+            Ok(resolved_link_types_with(conn, resolutions, |conn, ids| {
+                linked_nodes_with(conn, ids, &failing)
+            }))
+        })
+        .await
+        .unwrap();
+    assert!(got.types.is_empty(), "{got:?}");
+    assert_eq!(got.unread.len(), 3, "{got:?}");
+    let failed = &got.unread["probe::a"];
+    assert!(
+        failed.contains("link target type could not be read: probe::a:"),
+        "{failed}"
+    );
+    assert!(failed.contains("injected type read failure"), "{failed}");
+    assert!(!failed.contains("not read after"), "{failed}");
+    for skipped in ["probe::b", "probe::c"] {
+        let text = &got.unread[skipped];
+        assert!(
+            text.contains(&format!(
+                "link target type could not be read: {skipped}: not read after an earlier failure:"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("injected type read failure"), "{text}");
+    }
+}
+
 /// A failed generation read costs only the links that need it: each gets its
 /// own warning, a link that needs no generation is still judged, and the
 /// other warnings stay, a SHACL warning on an unrelated row included.

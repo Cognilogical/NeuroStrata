@@ -1060,15 +1060,16 @@ pub(super) fn read_in_batches<T>(
 }
 
 /// The memory type of each of `ids` that exists outside quarantine, and the
-/// error for the id that could not be read. Reading stops at that id, so a
-/// failing store costs one batch read and one single read; the ids after it
-/// are in neither map.
+/// error for the first id that could not be read. Reading stops at that id,
+/// so a failing store costs one batch read and one single read; the ids after
+/// it are in neither map, and the caller reports them as not read after that
+/// failure.
 pub(super) fn linked_nodes(conn: &Connection, ids: &BTreeSet<String>) -> LinkedNodes {
     linked_nodes_with(conn, ids, &linked_nodes_batch)
 }
 
-/// What the type read found: the rows read, and the error for each id not
-/// read.
+/// What the type read found: the rows read, and the error for the id where
+/// reading stopped. The ids after it are not read and appear in neither map.
 pub(super) type LinkedNodes = (HashMap<String, LinkedNode>, HashMap<String, String>);
 
 /// `linked_nodes` with the batch read as a seam.
