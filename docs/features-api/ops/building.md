@@ -257,7 +257,7 @@ across 7 jobs: `build`, `build-tests`, `capability-ledger`,
 `capability-ledger-mutate`, `remediation-evals`, `macos-watcher`, and
 `test-report`. The jobs share `release` (`${{ matrix.os }}-release` /
 `macos-15-release`) and `linux-test` keys and save caches on `main` only
-(`build` and `build-tests`; the remaining 5 set `save-if: false`). CI pins
+(`build` and `build-tests`; the other 5 set `save-if: false`). CI pins
 `actions/cache` across 3 jobs (6 steps): `~/.elan` and `proofs/.lake` in
 `lean-parity` (2) and `formal` (2), Kani install artifacts in `formal` (1), and
 the PR-only staged-quality Clippy target (`~/.cache/neurostrata/staged-quality`)
