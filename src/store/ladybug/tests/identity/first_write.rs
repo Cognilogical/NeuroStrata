@@ -442,7 +442,9 @@ fn a_test_store_built_under_a_temporary_home_still_searches_after_it_is_gone() {
     );
 }
 
-/// Two test databases in one folder never share an embedder config folder.
+/// Two test databases in one folder get different default embedder config
+/// folders (a test may still pass one folder to both with
+/// `with_embed_config_dir`).
 #[test]
 fn two_test_stores_in_one_folder_keep_separate_embedder_configs() {
     let dir = tempfile::tempdir().expect("tempdir");
