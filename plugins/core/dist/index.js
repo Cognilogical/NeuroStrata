@@ -10634,6 +10634,29 @@ async function negotiateCapabilities() {
         });
     }
 }
+/** Waits for a launch's task lookup. When that is slow, an untracked rules call
+ *  beside it finds out whether the daemon hangs or only the lookup does, so the
+ *  rules can still be asked for after a lookup that timed out. A daemon that
+ *  answers nothing costs no more time than the lookup alone. */
+async function besideSlowLookup(lookup) {
+    const client = mcpClient;
+    const { namespace, requestTimeoutMs } = config;
+    let answered = false;
+    const timer = setTimeout(() => {
+        const deadlineMs = Math.min(HOOK_RULES_WAIT_MS, requestTimeoutMs / 2);
+        void fetchGoldenRules({ namespace, mode: 'whole', deadlineMs }).then((reply) => {
+            answered = reply.status === 'ok' || reply.reason !== 'no_answer';
+        });
+    }, Math.min(1000, requestTimeoutMs / 4));
+    try {
+        return await lookup;
+    }
+    finally {
+        clearTimeout(timer);
+        if (client && answered)
+            client.hangs = false;
+    }
+}
 // ──────────────────────────────────────────────────────────────────────
 // Bug 4: handleHookEvent (and alias handleClaudeHookEvent)
 // ──────────────────────────────────────────────────────────────────────
@@ -10680,13 +10703,14 @@ export async function handleHookEvent(event) {
         // Persisted session state covers the stateless runner too: the daemon's
         // per-session map names this session's task without a prior hook process.
         const persistedTaskId = readActiveTaskId(effectiveProjectRoot(config), eventSessionId ?? activeSessionId);
-        const resolved = await resolveSubagentPromptInjection(config.namespace, persistedTaskId ?? activeTaskId, eventSessionId ?? activeSessionId);
+        const resolved = await besideSlowLookup(resolveSubagentPromptInjection(config.namespace, persistedTaskId ?? activeTaskId, eventSessionId ?? activeSessionId));
         // A failed rules read still brings the brief, headed by the line that says
         // so: this hook cannot refuse the launch.
         const agentContext = resolved.ok
             ? resolved.injection
             : (resolved.injection ??
-                `NeuroStrata: task context unavailable for subagent (${resolved.reason ?? 'unknown reason'}). Refresh task context before relying on this subagent.`);
+                // What follows the first part is advice for a launch that is refused.
+                `NeuroStrata: task context unavailable for subagent (${resolved.reason.split('; ')[0]}). Refresh task context before relying on this subagent.`);
         return {
             hookSpecificOutput: {
                 hookEventName: 'SubagentStart',

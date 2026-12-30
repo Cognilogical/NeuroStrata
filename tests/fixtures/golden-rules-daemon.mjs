@@ -670,6 +670,8 @@ export function hookRunnerRulesTests({
           return
         }
         if (state.stalled || (report && state.stallReports)) return
+        if (state.stallListing && rpc.params?.name === 'neurostrata_task_list')
+          return
         if (report && state.dropReports > 0) {
           state.dropReports--
           return
@@ -1492,6 +1494,47 @@ export function hookRunnerRulesTests({
         const last = text(await hook('PostToolUse', next))
         assert.ok(!last.includes(RULES_OPEN), last)
       }))
+
+  if (launch) {
+    const agent = { agent_id: 'agent-1' }
+    const NO_TASK = /^NeuroStrata: task context unavailable for subagent/m
+
+    test(`${label}: a subagent start brings the rules when only the task lookup hangs`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.stallListing = true
+        const shown = text(await hook('SubagentStart', agent))
+        assert.ok(shown.includes(`| ${RULE.text}\n`), shown)
+        assert.match(shown, NO_TASK)
+        assert.ok(!shown.includes(RULES_FAILED_LINE), shown)
+        assert.ok(!shown.includes('refusing to launch'), shown)
+        assert.ok(!text(await hook('PostToolUse', agent)).includes(RULE.text))
+        assert.deepEqual(state.settled, state.recorded)
+      }))
+
+    test(`${label}: a subagent start names a rule that is too long when the task lookup hangs`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.rules = [{ id: 'long-1', text: 'x'.repeat(12000) }, RULE]
+        state.stallListing = true
+        const shown = text(await hook('SubagentStart', agent))
+        assert.ok(shown.includes(`| ${RULE.text}\n`), shown)
+        assert.match(shown, /count=1 \| ids:long-1 \|/)
+        assert.match(shown, NO_TASK)
+        assert.ok(!shown.includes('xxx'))
+      }))
+
+    test(`${label}: a subagent start waits no longer than its lookup when nothing answers`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.stalled = true
+        await hook('PreCompact')
+        const started = performance.now()
+        const shown = text(await hook('SubagentStart', agent))
+        const took = performance.now() - started
+        // A queued report has 1.5 s and the lookup 5 s.
+        assert.ok(took < 7300, `took ${took} ms`)
+        assert.ok(shown.includes(RULES_FAILED_LINE), shown)
+        assert.match(shown, NO_TASK)
+      }))
+  }
 
   if (launch)
     test(`${label}: a subagent start whose own rules arrive drops the brief's failed-read line`, () =>
