@@ -6200,9 +6200,8 @@ pub(super) fn claim_principal_record(principal: &str, task: &Value) -> Value {
     })
 }
 
-/// The principal the task's current claim was taken under, when recorded for
-/// this claim cycle.
-fn claim_principal(payload: &MemoryPayload) -> Option<&str> {
+/// The principal record of the task's current claim cycle, if one is stored.
+fn current_claim_principal_record(payload: &MemoryPayload) -> Option<&Value> {
     let task = payload.metadata.get("task")?;
     let record = task.get(CLAIM_PRINCIPAL_KEY)?;
     let current = claim::read_claim(task)?;
@@ -6210,9 +6209,23 @@ fn claim_principal(payload: &MemoryPayload) -> Option<&str> {
         && record.get("claimed_at").and_then(Value::as_str) == current.claimed_at.as_deref()
         && record.get("session").and_then(Value::as_str)
             == Some(current.holder.session_id.as_str());
-    same_cycle
-        .then(|| record.get("principal")?.as_str())
-        .flatten()
+    same_cycle.then_some(record)
+}
+
+/// The principal the task's current claim was taken under, when recorded for
+/// this claim cycle.
+fn claim_principal(payload: &MemoryPayload) -> Option<&str> {
+    current_claim_principal_record(payload)?
+        .get("principal")?
+        .as_str()
+}
+
+/// Whether the current cycle has a principal record that names no principal
+/// (a malformed record). It is not read as "none recorded", so it gets no
+/// anonymous fallback.
+fn claim_principal_unreadable(payload: &MemoryPayload) -> bool {
+    current_claim_principal_record(payload)
+        .is_some_and(|record| record.get("principal").and_then(Value::as_str).is_none())
 }
 
 /// The folder the claim came from (its `cwd`, which the stdio proxy stamps
