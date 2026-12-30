@@ -4191,15 +4191,13 @@ fn persist_session_file_classified(
             (incoming_ts, existing_ts),
             (Some(incoming), Some(existing)) if incoming < existing
         );
-        // The handoff belongs to the task the top level names.
-        handoff = if demotes_newer {
-            active
-                .get("handoff_note")
-                .and_then(Value::as_str)
-                .map(String::from)
+        // The handoff belongs to the task the top level names: a top level
+        // that stays keeps its note byte for byte.
+        if demotes_newer {
+            kept_handoff = active.get("handoff_note").cloned();
         } else {
-            latest_session_handoff_note(payload)
-        };
+            handoff = latest_session_handoff_note(payload);
+        }
         if !demotes_newer {
             active.insert("task_id".to_string(), json!(tid));
             let status = task_obj

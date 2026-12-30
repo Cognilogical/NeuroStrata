@@ -1931,8 +1931,26 @@ async fn a_finished_top_level_task_leaves_no_stamp_over_the_older_claim() {
     for complete in [true, false] {
         let f = fixture().await;
         let older = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
+        // Row stamps have whole seconds: date the older claim's row a minute
+        // back, so the order below does not rest on two claims' timing.
+        let (mut task, vector) = load_task(&f.store, NS, &older).await.unwrap();
+        let back = (chrono::Utc::now() - chrono::Duration::seconds(60))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        task_obj_mut(&mut task.payload).insert("updated_at".into(), json!(back));
+        save_task(&f.store, NS, &older, vector, task.payload)
+            .await
+            .unwrap();
         let newer = claim_from(&f, "ses-a", &f.root(), &f.root()).await;
-        assert_eq!(session_file(f.repo.path())["task_id"], json!(newer));
+        let stamp =
+            |task: Value| super::super::super::session_updated_at(Some(&task["updated_at"]));
+        let (older_ts, newer_ts) = (
+            stamp(task_of(&f.store, &older).await).expect("older stamp"),
+            stamp(task_of(&f.store, &newer).await).expect("newer stamp"),
+        );
+        assert!(older_ts < newer_ts, "{older_ts} < {newer_ts}");
+        let file = session_file(f.repo.path());
+        assert_eq!(file["task_id"], json!(newer));
+        assert_eq!(file["task_updated_at"], json!(newer_ts), "{file}");
         let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
         if complete {
             super::super::super::handle_task_complete(
@@ -2043,4 +2061,23 @@ async fn fresh_rules_beside_a_kept_note_with_no_room_leave_the_sources_out() {
             .is_none(),
         "the source list is left out: {file}"
     );
+}
+
+/// A claim with an older stamp than the folder's top level leaves that top
+/// level in place, and its handoff note stays byte for byte: no line break
+/// folded, no cut.
+#[cfg(test)]
+#[tokio::test]
+async fn an_older_claim_leaves_the_top_levels_handoff_byte_for_byte() {
+    let f = fixture().await;
+    let top = claim_from(&f, "ses-a", &f.root(), &f.root()).await;
+    let handoff = format!("first line\r\n\n  second line\n{}", "x".repeat(3_000));
+    edit_session_file(f.repo.path(), |file| {
+        file["task_updated_at"] = json!(9_000_000_000_000_000_i64);
+        file["handoff_note"] = json!(handoff);
+    });
+    claim_from(&f, "ses-b", &f.root(), &f.root()).await;
+    let file = session_file(f.repo.path());
+    assert_eq!(file["task_id"], json!(top), "the top level stays: {file}");
+    assert_eq!(file["handoff_note"], json!(handoff), "byte for byte");
 }
