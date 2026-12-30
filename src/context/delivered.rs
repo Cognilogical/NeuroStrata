@@ -1004,12 +1004,17 @@ impl DeliveredLedger {
     /// version in another form, such as a text shown without its banner; a
     /// removed key can only cause a second copy. Requests keep their own key
     /// lists: a late give-back, settlement or expiry skips a removed key.
+    /// Does nothing once the scope left `epoch`, the one `current` was read
+    /// in: the new context may hold a newer text.
     pub fn drop_older_versions(
         &self,
         scope: &SessionScope,
+        epoch: u64,
         current: &HashMap<String, [String; 2]>,
     ) {
-        if let Some(state) = self.lock().scopes.get_mut(scope) {
+        let mut inner = self.lock();
+        let state = inner.scopes.get_mut(scope);
+        if let Some(state) = state.filter(|s| s.epoch == epoch) {
             // An id may itself hold a '#'; the hash after the last one never does.
             state.delivered.retain(|key, _| {
                 key.rsplit_once('#')
@@ -2528,12 +2533,16 @@ mod tests {
             l.mark_delivered(&s, held);
         }
         let current = HashMap::from([("m1".to_string(), new.clone())]);
-        l.drop_older_versions(&s, &current);
+        // A reader from before a reset must not touch the new context's keys.
+        let epoch = l.epoch(&s);
+        l.drop_older_versions(&s, epoch + 1, &current);
+        assert!(old.iter().all(|k| l.is_delivered(&s, k)));
+        l.drop_older_versions(&s, epoch, &current);
         assert!(old.iter().all(|k| !l.is_delivered(&s, k)));
         assert!(new.iter().chain(&others).all(|k| l.is_delivered(&s, k)));
         // A scope the ledger does not hold is not created.
         let unknown = scope("s2", None);
-        l.drop_older_versions(&unknown, &current);
+        l.drop_older_versions(&unknown, 0, &current);
         assert_eq!(l.epoch(&unknown), 0);
     }
 
@@ -2558,7 +2567,7 @@ mod tests {
             record("r2", false, &b);
             let current =
                 HashMap::from([("m1".to_string(), [b.clone(), delivery_key("m1", "B meta")])]);
-            l.drop_older_versions(&s, &current);
+            l.drop_older_versions(&s, epoch, &current);
             if late_give_back {
                 l.forget_request(&s, "r1");
             } else {

@@ -375,9 +375,10 @@ pub async fn golden_rules_plan(
             if reporting {
                 // Deferred rules too: file touch or a claim can have sent a
                 // version this reply has no room for. Safe before the record,
-                // whatever its outcome: it can only send a rule again.
+                // whatever its outcome: in this epoch it can only send a rule
+                // again, and in a later one it does nothing.
                 let current = entries.iter().map(|e| (id_of(e), keys_of(e))).collect();
-                delivered.drop_older_versions(&rc.scope, &current);
+                delivered.drop_older_versions(&rc.scope, rc.epoch, &current);
             }
             if delivered.epoch(&rc.scope) != rc.epoch {
                 // A new context holds nothing: send as untracked, record nothing.
