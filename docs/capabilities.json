@@ -266,7 +266,7 @@
     },
     {
       "id": "task-create-hold-back",
-      "claim": "task_create creates nothing when one of the 10 nearest unfinished tasks, readable by the caller and stored under a plain id, looks like the same work, names it in a created: false reply, and creates the task with its reason in history when called again with create_anyway.",
+      "claim": "With the built-in embedding model, task_create creates nothing when one of the 10 nearest unfinished tasks outside the new task's parent chain, readable by the caller and stored under a plain id, looks like the same work, names it in a created: false reply, and creates the task with its reason in history when called again with create_anyway.",
       "entrypoints": [
         {
           "kind": "mcp_tool",

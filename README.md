@@ -70,7 +70,7 @@ Prompts get rationalized away; binary locks do not. NeuroStrata's **Central Exec
 
 When an orchestrator delegates to a subagent (`worker`, `checker`, `craftsman`, `Task`), context normally evaporates. NeuroStrata makes context propagation automatic:
 
-- **Auto-Retrieved Subagent Injection (`subagent_prompt_injection`):** Creating a task (unless `include_context: false`, or the create is held back as a likely duplicate) or taking one with a claim automatically runs a hybrid vector + 1-hop graph search and returns a ready-to-paste `subagent_prompt_injection` block containing the active Goal, governing `[rule]` constraints, and AST neighbors.
+- **Auto-Retrieved Subagent Injection (`subagent_prompt_injection`):** Creating a task (unless `include_context: false`, or the create is held back as a likely duplicate) or taking one with a claim automatically runs a hybrid vector + 1-hop graph search (vector only on a store without hybrid search) and returns a ready-to-paste `subagent_prompt_injection` block containing the active Goal, governing `[rule]` constraints, and AST neighbors.
 - **Zero-Dependency Harness Interception:** Embedded plugins for **OpenCode**, **Claude Code**, **Hermes Agent**, **OpenAI Codex CLI**, **GitHub Copilot CLI**, and **OpenClaw** automatically prepend that context block into every spawned subagent call.
 - **Brokerless Team Sync (`SynapticMesh`):** Share approved rules and procedures across machines and teammates over standard `git push` and `git pull --ff-only` while keeping private memories sovereign on your disk.
 

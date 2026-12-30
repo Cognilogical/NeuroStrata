@@ -47556,7 +47556,16 @@ mod tests {
                     clear_on_namespaces_call: call,
                     ..FaultStore::new(store.clone())
                 });
-                once_call(&clearing, &ledger, claim, main.clone()).await;
+                if let Some(id) = claim {
+                    // A real claim, not the holder's repeat: only a claim
+                    // that takes the task builds and records context.
+                    release_for_real_claim(&store, id).await;
+                }
+                let first = once_call(&clearing, &ledger, claim, main.clone()).await;
+                assert!(
+                    first.get("auto_retrieved_context").is_some(),
+                    "the call took or made the task: {first}"
+                );
                 let reply = once_call(&store, &ledger, None, main.clone()).await;
                 assert_eq!(
                     sent_and_held(&reply),
