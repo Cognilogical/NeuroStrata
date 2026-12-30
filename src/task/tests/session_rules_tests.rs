@@ -665,7 +665,7 @@ fn a_recent_bundle_adds_no_rules_to_a_file_without_lines() {
 }
 
 /// A new runner may not load an old bundle, so the runner is left alone when
-/// the bundle beside it cannot be replaced.
+/// the bundle's path is refused (here it is a folder).
 #[test]
 fn a_bundle_that_cannot_be_replaced_keeps_its_runner() {
     let root = tempfile::tempdir().unwrap();

@@ -1761,7 +1761,8 @@ pub(crate) fn old_plugin_may_still_run(root: &Path, now: std::time::Instant) -> 
 /// Writes the current files of every harness plugin that has a bundle in
 /// `root`, and of the shared core, whether or not the harness is in use.
 /// Outside the plugins folder it only repairs an existing Copilot hooks file
-/// ([`COPILOT_HOOKS_REL`]); it makes no harness config and changes no other.
+/// ([`COPILOT_HOOKS_REL`]) and lists that file in the checkout's
+/// `.git/info/exclude`; it makes no harness config and changes no other.
 pub(crate) fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
     if root == Path::new("/tmp") {
@@ -3028,8 +3029,9 @@ fn write_harness_files(
     }
     let bundle = dist_dir.join("index.js");
     let runner_path = plugin_dir.join("cli-hook.mjs");
-    // A new runner may not load an old bundle, so it is written only beside a
-    // bundle that can be replaced.
+    // A new runner may not load an old bundle, so it is not written when the
+    // bundle's path is refused. A bundle write that fails after this check
+    // still leaves the new runner beside the old bundle.
     let replaceable = may_replace_plugin_file(project_root, &bundle, warnings);
     let mut write = |path: &Path, content: &str, label: &str| {
         write_plugin_file(project_root, path, content, label, warnings)
