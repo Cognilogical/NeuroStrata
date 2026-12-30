@@ -111,7 +111,8 @@ async fn local_sparql_principal_argument_needs_an_admin_caller() {
 }
 
 /// When the newest version of a digital twin is restricted, a caller who may
-/// not read it sees no version of that twin, not the older readable one.
+/// not read it sees no version of that twin, not the older readable one
+/// (without include_retired, which asks for every version).
 #[tokio::test]
 async fn local_sparql_does_not_fall_back_to_an_older_readable_version() {
     use crate::traits::MemoryPayload;

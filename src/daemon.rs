@@ -5986,8 +5986,7 @@ mod tests {
         let root = scratch_root("http-sparql-principal");
         std::fs::create_dir_all(&root).unwrap();
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(&root.join("db"), 4)
-                .expect("open LadybugStore"),
+            crate::store::LadybugStore::for_testing(root.join("db"), 4).expect("open LadybugStore"),
         );
         let namespace = "http-sparql-ns";
         store.init(namespace).await.unwrap();

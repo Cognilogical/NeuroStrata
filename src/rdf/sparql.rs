@@ -166,8 +166,9 @@ pub async fn project_sparql_dataset_for_principal_async(
     // A memory is active here when it clears every row-level filter: active
     // generation, not mesh-conflicting, not a registry row, and not retired or
     // archived unless the caller asked for those. The read check comes after
-    // the newest version of each row is picked, so a restricted newest version
-    // never lets an older one through.
+    // the newest version of each row is picked (older twin versions stay when
+    // include_retired asks for them), so a restricted newest version never
+    // lets an older one through.
     let passes = |m: &crate::traits::SearchResult| -> bool {
         crate::store::ladybug::is_active_scoped_row(
             &m.id,
@@ -277,10 +278,7 @@ pub async fn project_sparql_dataset_for_principal_async(
 
     // The taxonomy view applies the read check itself and needs every active
     // concept to know which ones are restricted.
-    let active_rows: Vec<(String, crate::traits::MemoryPayload)> = kept_memories
-        .iter()
-        .map(|m| (m.id.clone(), m.payload.clone()))
-        .collect();
+    let active_memories = kept_memories.clone();
     kept_memories.retain(|m| {
         crate::rebac::can_read_memory(principal, &m.payload.user_id, &m.payload.metadata)
     });
@@ -296,6 +294,10 @@ pub async fn project_sparql_dataset_for_principal_async(
         Vec::new()
     };
     let tax_view = if has_concepts {
+        let active_rows: Vec<(String, crate::traits::MemoryPayload)> = active_memories
+            .iter()
+            .map(|m| (m.id.clone(), m.payload.clone()))
+            .collect();
         Some(crate::rdf::taxonomy::build_principal_taxonomy_view(
             &active_rows,
             &edges,
