@@ -283,25 +283,13 @@ pub fn meaning_rank(evidence: &Option<Vec<SearchEvidence>>) -> Option<usize> {
     })
 }
 
-/// Moves the `MEANING_KEPT` results with the best meaning rank among those
-/// `eligible` accepts to the front, best first, keeping the order of the rest.
-/// For callers that pick a few rows of their own kind from a search page.
-pub fn put_meaning_kept_first(
-    results: &mut Vec<SearchResult>,
-    eligible: impl Fn(&SearchResult) -> bool,
-) {
-    put_best_ranked_first(results, |r| {
-        eligible(r).then(|| meaning_rank(&r.evidence)).flatten()
-    });
-}
-
-/// Moves the `MEANING_KEPT` items with the best `rank` to the front, best
-/// first, keeping the order of the rest; items without a rank stay put.
-pub fn put_best_ranked_first<T>(items: &mut Vec<T>, rank: impl Fn(&T) -> Option<usize>) {
+/// Moves the `MEANING_KEPT` results with the best meaning rank to the front,
+/// best first; the other results keep their relative order behind them.
+pub fn put_meaning_kept_first(items: &mut Vec<SearchResult>) {
     let mut ranked: Vec<(usize, usize)> = items
         .iter()
         .enumerate()
-        .filter_map(|(i, r)| rank(r).map(|rank| (rank, i)))
+        .filter_map(|(i, r)| meaning_rank(&r.evidence).map(|rank| (rank, i)))
         .collect();
     ranked.sort();
     let front: Vec<usize> = ranked
@@ -312,8 +300,9 @@ pub fn put_best_ranked_first<T>(items: &mut Vec<T>, rank: impl Fn(&T) -> Option<
     if front.is_empty() {
         return;
     }
-    let mut slots: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
-    let mut out: Vec<T> = front.iter().filter_map(|&i| slots[i].take()).collect();
+    let mut slots: Vec<Option<SearchResult>> =
+        std::mem::take(items).into_iter().map(Some).collect();
+    let mut out: Vec<SearchResult> = front.iter().filter_map(|&i| slots[i].take()).collect();
     out.extend(slots.into_iter().flatten());
     *items = out;
 }
@@ -581,8 +570,41 @@ pub struct UpsertReport {
 #[derive(Debug, Clone)]
 pub struct RawDistanceCandidate {
     pub id: String,
+    /// Euclidean (L2, not squared) distance between the query and the stored
+    /// vector, as `array_distance` returns it.
     pub raw_distance: f32,
     pub payload: MemoryPayload,
+    /// The stored vector's length. A row stored with an all-zero vector (a
+    /// metadata-only write) comes back with 0, so a caller that divides by it
+    /// must skip such rows. Filled for `Task` scope only; `None` for
+    /// `Domain` and `Procedure`.
+    // Read only by tests until a caller uses the Task scope.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub stored_norm: Option<f32>,
+}
+
+/// One page of the raw-distance lookup. `exhausted` is true only when the
+/// store has nothing further to give for the query: the SQL fetch came back
+/// short of its cap and the row limit did not cut the page.
+#[derive(Debug, Clone)]
+pub struct RawDistancePage {
+    pub rows: Vec<RawDistanceCandidate>,
+    // Read only by tests until a caller pages the Task scope.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub exhausted: bool,
+}
+
+/// The error text of a store without the `Task` scope lookup (the trait
+/// defaults). A caller tells it from other lookup failures by this text.
+pub const TASK_LOOKUP_UNSUPPORTED: &str = "task similarity lookup is not supported by this store";
+
+/// The trait defaults' answer to the `Task` scope: a store that has not
+/// implemented the task lookup says so instead of returning no rows.
+pub(crate) fn refuse_task_scope(scope: &DedupCandidateScope) -> Result<()> {
+    if matches!(scope, DedupCandidateScope::Task) {
+        return Err(anyhow::anyhow!(TASK_LOOKUP_UNSUPPORTED));
+    }
+    Ok(())
 }
 
 /// A candidate returned by the exact-content dedup lookup.
@@ -596,7 +618,13 @@ pub struct ExactContentCandidate {
 #[derive(Debug, Clone)]
 pub enum DedupCandidateScope {
     Domain,
-    Procedure { trigger: String },
+    Procedure {
+        trigger: String,
+    },
+    /// Live task rows (`memory_type = 'task'`).
+    // Built only by tests until a caller uses the Task scope.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Task,
 }
 
 /// Query parameters for `nearest_by_raw_distance`.
@@ -736,24 +764,63 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// Unboosted raw-distance dedup candidate query. Returns up to `query.limit`
     /// active domain-memory candidates ordered by the unboosted distance metric.
-    /// Default: empty (stores that cannot filter stay honest).
+    /// Default: empty (stores that cannot filter stay honest); the `Task`
+    /// scope errors with `TASK_LOOKUP_UNSUPPORTED`.
     async fn nearest_by_raw_distance(
         &self,
         _namespace: &str,
         _vector: Vec<f32>,
-        _query: RawDistanceQuery,
+        query: RawDistanceQuery,
     ) -> Result<Vec<RawDistanceCandidate>> {
+        refuse_task_scope(&query.scope)?;
         Ok(Vec::new())
     }
 
+    /// The raw-distance lookup with a statement of whether the store ran out
+    /// of rows. Default: `Task` scope is unsupported; other scopes answer
+    /// through `nearest_by_raw_distance` as a non-exhausted page, so a store
+    /// that overrides only that method keeps its candidates. A store that
+    /// overrides this method must not delegate back to a
+    /// `nearest_by_raw_distance` that calls it.
+    async fn nearest_page_by_raw_distance(
+        &self,
+        namespace: &str,
+        vector: Vec<f32>,
+        query: RawDistanceQuery,
+    ) -> Result<RawDistancePage> {
+        refuse_task_scope(&query.scope)?;
+        let rows = self
+            .nearest_by_raw_distance(namespace, vector, query)
+            .await?;
+        Ok(RawDistancePage {
+            rows,
+            exhausted: false,
+        })
+    }
+
+    /// Re-read one task row by exact id, in one store turn, under the same
+    /// store filters as the `Task` scope lookup. `None` when the row is
+    /// missing or filtered out.
+    // Called only by tests until a caller re-reads task rows.
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn task_row_still_eligible(
+        &self,
+        _namespace: &str,
+        _id: &str,
+    ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+        Err(anyhow::anyhow!(TASK_LOOKUP_UNSUPPORTED))
+    }
+
     /// Exact UTF-8 content lookup over eligible active rows, independent of
-    /// vector rank. Default: empty.
+    /// vector rank. Default: empty; the `Task` scope errors with
+    /// `TASK_LOOKUP_UNSUPPORTED`.
     async fn find_active_exact_content(
         &self,
         _namespace: &str,
         _exact_content: &str,
-        _scope: DedupCandidateScope,
+        scope: DedupCandidateScope,
     ) -> Result<Vec<ExactContentCandidate>> {
+        refuse_task_scope(&scope)?;
         Ok(Vec::new())
     }
 

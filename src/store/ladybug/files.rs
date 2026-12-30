@@ -14,7 +14,7 @@ use super::is_store_busy;
 use super::parse_metadata_or_warn;
 use super::row_source_key;
 use super::split_scoped_id;
-use super::stop_checkpoints_after_pool_failure;
+use super::stop_checkpoints_after_failure;
 use super::ActiveGenerations;
 #[cfg(test)]
 use super::FormScanCounts;
@@ -1240,7 +1240,7 @@ impl LadybugStore {
             .with_conn(move |conn| {
                 let safe_ns = escape_ladybug_string(&ns);
                 let explain_form_error = |error| {
-                    stop_checkpoints_after_pool_failure(conn, &checkpoints, &error, false);
+                    stop_checkpoints_after_failure(conn, &checkpoints, &error, false);
                     explain_engine_error(error)
                 };
 
