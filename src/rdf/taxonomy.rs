@@ -14556,7 +14556,7 @@ mod tests {
     /// The briefing's hybrid search runs as the caller, so rows the caller may
     /// not read take no rank from a readable concept. With limit 1, "orbit-a"
     /// beats "orbit-b" (40 points ahead on text) only through the search boost
-    /// its grounding fact earns; if the search ran as admin, twelve rows only
+    /// its grounding fact earns; if the search ran as admin, fifty rows only
     /// alice may read would push that fact out of the hits and "orbit-b" would
     /// take the slot.
     #[tokio::test]
@@ -14568,7 +14568,7 @@ mod tests {
         let query_vec = [0.1_f32; 4];
         // An ordinary write first records the store's embedding identity.
         let fact = |metadata: Value| test_payload_with_type("fact", metadata);
-        for i in 0..12 {
+        for i in 0..50 {
             // Same distance as "orbit-a", ranked ahead of it by id.
             store
                 .upsert(
