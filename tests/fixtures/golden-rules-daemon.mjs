@@ -564,6 +564,12 @@ export function hookRunnerRulesTests({
           state.dropReports--
           return
         }
+        if (state.awayUntilRules) {
+          if (args.trigger === 'golden_rules') state.awayUntilRules = false
+          res.writeHead(503)
+          res.end()
+          return
+        }
         if (report) state.reports.push(report.report)
         // The daemon starts the session's record over, its subagents' too.
         const skipped = state.reportReply?.skipped
@@ -820,13 +826,12 @@ export function hookRunnerRulesTests({
         assert.match(shown, /neurostrata_task_get: t-1$/)
       }))
 
-    test(`${label}: a start report the hook could not send leaves its note to the next hook`, () =>
-      withHooks(async ({ state, daemon, hook }) => {
+    test(`${label}: a daemon that answers only after the reply leaves the note to the next hook`, () =>
+      withHooks(async ({ state, hook }) => {
         state.reportReply = { ok: true, handoffs }
-        // Both the report and the rules call time out; the daemon answers
-        // again while the hook gives its request back.
-        state.dropReports = 2
+        state.awayUntilRules = true
         const start = text(await hook('SessionStart'))
+        assert.ok(start.includes(RULES_FAILED_LINE), start)
         const next = text(await hook('PostToolUse'))
         assert.equal(notes(start) + notes(next), 1, `${start}\n---\n${next}`)
         assert.ok(next.includes(RULE.text), next)
