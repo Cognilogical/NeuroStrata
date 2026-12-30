@@ -1,6 +1,6 @@
 # Nous Hermes Bridge Plugin
 
-NeuroStrata's bridge plugin for the Nous Hermes system. Provides a canonical TypeScript bridge and Python shim implementing the bridge contract:
+NeuroStrata's official Nous Hermes (`hermesagent.com`) plugin. Provides a thin Python stdlib shim (`__init__.py` + `bridge_client.py`) delegating to a self-contained Node bridge (`dist/bridge.mjs`) that inlines canonical `@neurostrata/plugin-core`.
 
 ```json
 { v, op, hook, payload, config, projectRoot, sessionId } -> { ok, result | error }
@@ -8,12 +8,14 @@ NeuroStrata's bridge plugin for the Nous Hermes system. Provides a canonical Typ
 
 ## Files
 
-- `bridge.ts` — Canonical TypeScript bridge (compiled to `dist/bridge.mjs`)
-- `bridge_client.py` — Python stdlib-only shim providing `call_bridge()` and `ensure_node()`
-- `tests/bridge_contract.test.mjs` — Node:test contract tests
-- `tests/test_bridge_client.py` — Python unittest for node guard behavior
-- `plugin.yaml` — Plugin manifest
-- `dist/bridge.mjs` — Compiled ESM module (build output)
+- `index.ts` — Canonical TypeScript bridge delegating to `@neurostrata/plugin-core` (bundled to `dist/index.js` and `dist/bridge.mjs`)
+- `bridge.ts` — Re-export entry point for `./index.js`
+- `__init__.py` — Thin Nous Hermes `register(ctx)` Python shim (stdlib only)
+- `bridge_client.py` — Python stdlib subprocess client (`call_bridge()` + `ensure_node()`)
+- `plugin.yaml` — Nous Hermes manifest (`provides_hooks` + `config_schema`)
+- `tests/bridge_contract.test.mjs` — `node:test` daemon-backed bridge contract tests
+- `tests/test_bridge_client.py` — Python `unittest` shim and Node-guard tests
+- `dist/bridge.mjs` — Self-contained compiled ESM bundle (identical to `dist/index.js`)
 
 ## Build
 
@@ -21,50 +23,16 @@ NeuroStrata's bridge plugin for the Nous Hermes system. Provides a canonical Typ
 npm run build
 ```
 
-Compiles `bridge.ts` → `dist/bridge.mjs` (ESM).
+Compiles `@neurostrata/plugin-core` + `index.ts` via `bundle-adapter.mjs --compiled-adapter` and emits `dist/index.js` + `dist/bridge.mjs`.
 
 ## Test
 
 ```bash
-# TypeScript contract test
+# TypeScript bridge contract tests
 node --test tests/bridge_contract.test.mjs
 
-# Python node-guard test
-python3 -m unittest tests/test_bridge_client.py
-```
-
-## Contract
-
-Input (stdin JSON):
-
-```json
-{
-  "v": 1,
-  "op": "before_tool",
-  "hook": "pre_tool_call",
-  "payload": { "tool": "write" },
-  "config": { "strictMode": true },
-  "projectRoot": "/absolute/path",
-  "sessionId": "optional"
-}
-```
-
-Output (stdout JSON):
-
-```json
-{ "ok": true, "result": { "decision": "block" } }
-```
-
-or
-
-```json
-{
-  "ok": false,
-  "error": {
-    "code": "NODE_UNAVAILABLE",
-    "message": "NeuroStrata Hermes plugin requires Node.js runtime (node not found in PATH). Install Node.js and restart Hermes."
-  }
-}
+# Python shim and node-guard tests
+python3 -m unittest discover -s tests -v
 ```
 
 ## Node Guard
@@ -72,20 +40,20 @@ or
 - Strict guard timeout: 5000ms
 - Non-guard timeout: 3000ms
 - Validates Node.js >= 22.13
-- Fails closed with "Install Node.js" message
-- Stderr redacted (no secrets/PHI logged)
-- No shell (argv only), bounded timeout, kill on timeout
+- Fails closed in `strictMode` with actionable "Install Node.js" message
+- Stderr bounded (no secret/PHI flooding)
+- Argv-only subprocess (no shell), bounded timeout, kill on timeout
 - `projectRoot` canonicalized to absolute path
 
-## Hook Mapping (v1)
+## Hook Mapping
 
-- `pre_tool_call` — primary mapping to bridge guard (coarse mutating-tool block when `strictMode=true`; default is warn/fail-soft until claim-state guard is wired)
-- `post_tool_call` / `transform_tool_result` — no-op pass-through (future settle/intent nudge)
-- `on_session_start` / `on_session_end` — no-op (future session lifecycle report)
-- `subagent_start` / `subagent_stop` — no-op (future subagent injection)
+- `pre_tool_call` / `on_tool_start` — delegates to `@neurostrata/plugin-core` `handleHookEvent(PreToolUse)` against the live daemon (`neurostrata_guard_validate`, read-only shell exemption, `neurostrata_*` session/worktree stamping; blocks in `strictMode=true`, warns in `strictMode=false`)
+- `post_tool_call` / `transform_tool_result` — runs `runWorkingSetToolCycle` + `workingSetInjection`
+- `on_session_start` / `on_session_end` — runs `lifecycleHookStep` (`neurostrata_session_report`) + session-start Golden Rules/handoffs
+- `subagent_start` — delegates to `handleHookEvent(SubagentStart)` to deliver Golden Rules / task context
 
 No in-memory authoritative state; durable state is daemon/file-backed.
 
-## Install / wiring
+## Install / Wiring
 
-Installed automatically by NeuroStrata MCP auto-install (`hooks install` / `get_snapshot` / bootstrap) when a `.hermes/` project is detected. No traditional installer. Node.js >= 22.13 is required; missing/too-old Node is reported explicitly and the plugin is not installed as guard-active.
+Installed automatically by NeuroStrata MCP auto-install (`hooks install` / `get_snapshot` / `bootstrap`) to a single active location — preferring the active Hermes profile (`HERMES_HOME` or `~/.hermes/plugins/neurostrata/`, enabling `neurostrata` in `config.yaml` via validated YAML parsing), falling back to project-local `.hermes/plugins/neurostrata/` when no profile exists. Node.js >= 22.13 is required; missing/too-old Node is reported explicitly and install is skipped.

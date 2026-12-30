@@ -3,21 +3,29 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "paths": {
+      "@neurostrata/plugin-core": ["../core/dist/index.d.ts"]
+    },
     "lib": ["ES2022"],
     "types": ["node"],
+    "typeRoots": [
+      "./node_modules/@types",
+      "../core/node_modules/@types",
+      "../opencode/node_modules/@types"
+    ],
     "rootDir": ".",
     "outDir": "./dist",
-    "declaration": true,
-    "declarationMap": true,
-    "sourceMap": true,
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "noEmit": false
+    "noEmit": false,
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true
   },
-  "include": ["bridge.ts"],
+  "include": ["index.ts"],
   "exclude": ["node_modules", "dist", "tests"]
 }

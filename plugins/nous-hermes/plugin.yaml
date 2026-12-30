@@ -12,8 +12,8 @@ provides_hooks:
   - on_session_end
   - subagent_start
   - subagent_stop
-config:
+config_schema:
   strictMode:
     type: boolean
     default: false
-    description: Fail closed on mutating tools when NeuroStrata claim is missing (coarse v1 guard).
+    description: Fail closed on mutating tools when NeuroStrata daemon guard denies the call.

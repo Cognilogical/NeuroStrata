@@ -676,6 +676,10 @@ const HARNESS_CONFIG_FILES: Record<string, { file: string[]; key: string[] }> =
     'github-cli': {
       file: ['.NeuroStrata', 'plugins', 'github-cli', 'copilot-extension.json'],
       key: ['namespace']
+    },
+    antigravity: {
+      file: ['.NeuroStrata', 'plugins', 'antigravity', 'neurostrata.json'],
+      key: ['namespace']
     }
   }
 
@@ -5771,6 +5775,7 @@ export const READ_FILE_TOOLS = new Set([
   'read',
   'Read',
   'read_file',
+  'view_file',
   'grep',
   'Grep',
   'glob',
@@ -5784,12 +5789,15 @@ export const MUTATING_FILE_TOOLS = new Set([
   'write',
   'Write',
   'write_file',
+  'write_to_file',
   'create_file',
   'create',
   'edit',
   'Edit',
   'MultiEdit',
   'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
   'str_replace_editor',
   'patch',
   'patch_file',
@@ -5822,7 +5830,8 @@ export const SUBAGENT_TOOLS = new Set([
   'dispatch_agent',
   'spawn_agent',
   'agent',
-  'delegate_task'
+  'delegate_task',
+  'invoke_subagent'
 ])
 
 export const CODE_EXEC_TOOLS = new Set(['execute', 'mcp_execute'])
@@ -11811,7 +11820,10 @@ export function extractFilePaths(
       asString(a.file_path) ??
       asString(a.filePath) ??
       asString(a.path) ??
-      asString(a.notebook_path)
+      asString(a.notebook_path) ??
+      asString(a.Path) ??
+      asString(a.TargetFile) ??
+      asString(a.AbsolutePath)
     if (one) return [one]
     for (const raw of [
       a.patchText ?? a.patch ?? a.diff ?? a.input,

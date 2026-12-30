@@ -1,7 +1,7 @@
 """NeuroStrata Nous Hermes bridge client (Python stdlib only).
 
 Calls the canonical TS bridge through a Node subprocess (argv only, no shell),
-enforces bounded timeouts, kills on timeout, bounds redacts stderr.
+enforces bounded timeouts, kills on timeout, bounds/redacts stderr.
 Thin harness-plugin shim: delegates all behavior to canonical TS core/bridge.
 """
 
@@ -19,13 +19,19 @@ NON_GUARD_TIMEOUT_SECONDS = 3.0
 
 def node_unavailable_error(reason: str) -> dict:
     """Explicit, actionable runtime-unavailable error (never fail-open silently)."""
+    message = (
+        "NeuroStrata Hermes plugin requires Node.js runtime "
+        f"({reason}). Install Node.js and restart Hermes."
+    )
     return {
         "ok": False,
         "code": "NODE_UNAVAILABLE",
-        "message": (
-            "NeuroStrata Hermes plugin requires Node.js runtime "
-            f"({reason}). Install Node.js and restart Hermes."
-        ),
+        "message": message,
+        "error": {
+            "code": "NODE_UNAVAILABLE",
+            "message": message,
+            "details": {},
+        },
         "details": {},
     }
 
@@ -85,7 +91,7 @@ def call_bridge(input_data: dict, project_root: str, config: dict = None) -> dic
 
     bridge_path = Path(__file__).parent / "dist" / "bridge.mjs"
     if not bridge_path.exists():
-        bridge_path = Path(__file__).parent / "dist" / "bridge.js"
+        bridge_path = Path(__file__).parent / "dist" / "index.js"
         if not bridge_path.exists():
             return {
                 "ok": False,
@@ -104,15 +110,23 @@ def call_bridge(input_data: dict, project_root: str, config: dict = None) -> dic
         payload["sessionId"] = session_id
     input_json = json.dumps(payload)
 
-    timeout = GUARD_TIMEOUT_SECONDS if payload.get("op") == "before_tool" else NON_GUARD_TIMEOUT_SECONDS
-
-    proc = subprocess.Popen(
-        [node_path, str(bridge_path)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    timeout = (
+        GUARD_TIMEOUT_SECONDS
+        if payload.get("op") == "before_tool"
+        else NON_GUARD_TIMEOUT_SECONDS
     )
+
+    try:
+        proc = subprocess.Popen(
+            [node_path, str(bridge_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except FileNotFoundError:
+        return node_unavailable_error("node binary disappeared before spawn")
+
     try:
         stdout, stderr = proc.communicate(input=input_json, timeout=timeout)
     except subprocess.TimeoutExpired:

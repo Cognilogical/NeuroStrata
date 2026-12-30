@@ -46,6 +46,14 @@ def _session_id(event: dict[str, Any]) -> str | None:
     return None
 
 
+def _agent_id(event: dict[str, Any]) -> str | None:
+    for key in ("agent_id", "agentId"):
+        value = event.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
 def _config_strict_mode(ctx: Any, config: dict[str, Any] | None) -> bool:
     if isinstance(config, dict) and "strictMode" in config:
         return bool(config.get("strictMode"))
@@ -80,11 +88,14 @@ def _register_fn(ctx: Any):
 
 
 def _block(reason: str) -> dict[str, Any]:
-    return {"action": "block", "reason": reason, "block": True}
+    return {"action": "block", "message": reason, "reason": reason, "block": True}
 
 
-def _allow() -> dict[str, Any]:
-    return {"action": "allow"}
+def _allow(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"action": "allow"}
+    if extra:
+        out.update(extra)
+    return out
 
 
 def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
@@ -97,13 +108,28 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
     def make_handler(hook_name: str, op: str, bridge_hook: str, is_guard: bool):
         def handler(event: dict[str, Any] | None = None, **kwargs: Any):
             payload = dict(event or {})
+            nested = kwargs.pop("payload", None)
+            if isinstance(nested, dict):
+                payload.update(nested)
             payload.update(kwargs)
             payload.setdefault("hook_event_name", hook_name)
             payload.setdefault("hookEventName", hook_name)
             project_root = _project_root(payload)
             session_id = _session_id(payload)
-            tool_name = payload.get("tool_name") or payload.get("toolName") or payload.get("tool")
-            tool_input = payload.get("tool_input") or payload.get("toolInput") or payload.get("input") or {}
+            agent_id = _agent_id(payload)
+            tool_name = (
+                payload.get("tool_name")
+                or payload.get("toolName")
+                or payload.get("tool")
+                or payload.get("name")
+            )
+            tool_input = (
+                payload.get("tool_input")
+                or payload.get("toolInput")
+                or payload.get("args")
+                or payload.get("input")
+                or {}
+            )
             bridge_payload = {
                 "v": 1,
                 "op": op,
@@ -114,8 +140,12 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                     "toolName": tool_name,
                     "tool_input": tool_input,
                     "toolInput": tool_input,
+                    "tool_response": payload.get("tool_response") or payload.get("result"),
+                    "is_error": bool(payload.get("is_error") or payload.get("isError")),
                     "session_id": session_id,
                     "sessionId": session_id,
+                    "agent_id": agent_id,
+                    "agentId": agent_id,
                     "namespace": _namespace(project_root),
                     "event": payload,
                 },
@@ -143,7 +173,14 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                     reason = str(bridge_result.get("message") or "Blocked by NeuroStrata guard.")
                     return _block(reason)
                 return _allow()
-            return _allow()
+
+            extra: dict[str, Any] = {}
+            if isinstance(bridge_result.get("context"), str) and bridge_result["context"]:
+                extra["additionalContext"] = bridge_result["context"]
+                extra["context"] = bridge_result["context"]
+            if isinstance(bridge_result.get("modifiedArgs"), dict):
+                extra["modifiedArgs"] = bridge_result["modifiedArgs"]
+            return _allow(extra)
 
         return handler
 
