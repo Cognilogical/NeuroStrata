@@ -40,6 +40,34 @@ use super::ALIAS_MIGRATION_STATE_TABLE;
 use super::LATCHED_CLOSE_OPEN_HINT;
 use super::STAGING_TTL_SECS;
 
+/// The embedder config folder of a `for_testing` store: `<name>.embed-config`
+/// beside the database. Built from the database's own name, so a path with a
+/// trailing separator still gets a sibling folder, not one inside the
+/// database. Refuses a database whose name would itself be such a folder.
+#[cfg(test)]
+pub(in crate::store::ladybug) fn test_embed_config_dir(
+    local_path: &std::path::Path,
+) -> Result<PathBuf> {
+    const SUFFIX: &str = ".embed-config";
+    let Some(name) = local_path.file_name() else {
+        anyhow::bail!(
+            "test database path {} has no file name",
+            local_path.display()
+        );
+    };
+    let lowered = name.to_string_lossy().to_ascii_lowercase();
+    if lowered.trim_end_matches(['.', ' ']).ends_with(SUFFIX) {
+        anyhow::bail!(
+            "test database path {} ends in {SUFFIX}, the name of a test store's \
+             embedder config folder; pick another name",
+            local_path.display()
+        );
+    }
+    let mut dir_name = name.to_os_string();
+    dir_name.push(SUFFIX);
+    Ok(local_path.with_file_name(dir_name))
+}
+
 impl LadybugStore {
     /// The configured embedding dimension for this store.
     pub fn configured_dimensions(&self) -> usize {
@@ -66,29 +94,14 @@ impl LadybugStore {
     /// constructors keep reading HOME, also in unit tests, because tests of
     /// production paths set an isolated HOME's `embedders.json` on purpose;
     /// `LadybugStore::new` reaches this constructor only when
-    /// `NEUROSTRATA_TEST_DB_CONFIG` is set. A database path that itself ends
-    /// in `.embed-config` is refused, since it would be another test store's
-    /// config folder.
+    /// `NEUROSTRATA_TEST_DB_CONFIG` is set. A database whose name ends in
+    /// `.embed-config` (any letter case, trailing dots or spaces ignored, as
+    /// Windows ignores them) is refused, since it would be another test
+    /// store's config folder.
     pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {
         let local_path = local_path.into();
         #[cfg(test)]
-        if local_path
-            .as_os_str()
-            .to_string_lossy()
-            .ends_with(".embed-config")
-        {
-            anyhow::bail!(
-                "test database path {} ends in .embed-config, the name of a test store's \
-                 embedder config folder; pick another name",
-                local_path.display()
-            );
-        }
-        #[cfg(test)]
-        let embed_config_dir = {
-            let mut dir = local_path.clone().into_os_string();
-            dir.push(".embed-config");
-            PathBuf::from(dir)
-        };
+        let embed_config_dir = test_embed_config_dir(&local_path)?;
         let max_db_size: u64 = std::env::var("NEUROSTRATA_TEST_MAX_DB_SIZE")
             .ok()
             .and_then(|v| v.parse().ok())

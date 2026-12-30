@@ -459,13 +459,33 @@ fn two_test_stores_in_one_folder_keep_separate_embedder_configs() {
 #[test]
 fn a_test_store_refuses_a_database_path_that_is_a_config_folder_name() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("a.embed-config");
-    let err = LadybugStore::for_testing(&path, 4)
-        .err()
-        .expect("a path ending in .embed-config must be refused");
-    assert!(
-        format!("{err:#}").contains(".embed-config"),
-        "the refusal names the suffix: {err:#}"
-    );
-    assert!(!path.exists(), "nothing is created at the refused path");
+    // A trailing separator, another letter case and a trailing dot (Windows
+    // drops it) all still name a config folder.
+    for name in [
+        "a.embed-config",
+        "b.embed-config/",
+        "c.EMBED-Config",
+        "d.embed-config.",
+    ] {
+        let path = dir.path().join(name);
+        let err = LadybugStore::for_testing(&path, 4)
+            .err()
+            .unwrap_or_else(|| panic!("{name} must be refused"));
+        assert!(
+            format!("{err:#}").contains(".embed-config"),
+            "the refusal names the suffix: {err:#}"
+        );
+        assert!(!path.exists(), "nothing is created at the refused {name}");
+    }
+}
+
+/// A database path with a trailing separator gets its config folder beside
+/// the database, not inside it. (The engine itself refuses such a path, so
+/// this checks the folder rule directly.)
+#[test]
+fn a_trailing_separator_keeps_the_config_folder_beside_the_database() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = crate::store::ladybug::lifecycle::test_embed_config_dir(&dir.path().join("db/"))
+        .expect("a plain name is accepted");
+    assert_eq!(config, dir.path().join("db.embed-config"));
 }
