@@ -7065,8 +7065,9 @@ mod tests {
 
     /// A child process that another test forks shares this process's open
     /// files until it runs `exec`, and a `flock` lives on the open file, so a
-    /// dropped lock can look held for that moment (#1037). Production callers
-    /// poll; a test that checks "free" right after a drop waits the same way.
+    /// dropped lock can look held for that moment (#1037). `take_daemon_lock`
+    /// and the shutdown wait loop retry; one-shot probes such as `status` do
+    /// not. A test that checks "free" right after a drop waits up to 5 s.
     fn becomes_false_soon(mut still_held: impl FnMut() -> bool) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while still_held() {
@@ -7080,21 +7081,41 @@ mod tests {
 
     #[test]
     fn a_dropped_lock_reads_free_while_other_tests_spawn_children() {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        /// Stops the spawners even if the test panics part way.
+        struct StopOnDrop(std::sync::Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let spawned = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop_guard = StopOnDrop(stop.clone());
         let spawners: Vec<_> = (0..4)
             .map(|_| {
                 let stop = stop.clone();
+                let spawned = spawned.clone();
                 std::thread::spawn(move || {
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = std::process::Command::new(std::env::current_exe().unwrap())
+                    while !stop.load(Ordering::Relaxed) {
+                        let ran = std::process::Command::new(std::env::current_exe().unwrap())
                             .arg("--list")
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
                             .status();
+                        if ran.is_ok() {
+                            spawned.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 })
             })
             .collect();
+        // Probe only once children are being spawned.
+        let warmup = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while spawned.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < warmup {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(spawned.load(Ordering::Relaxed) > 0, "no child was spawned");
         let mut stuck = 0;
         for _ in 0..200 {
             let root = std::env::temp_dir().join(format!("ns-spawn-lock-{}", uuid::Uuid::new_v4()));
@@ -7105,7 +7126,7 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&root);
         }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(stop_guard);
         for spawner in spawners {
             spawner.join().unwrap();
         }
@@ -7319,7 +7340,7 @@ mod tests {
             "the file outlives its holder"
         );
         assert!(
-            !proxy_should_wait_for_daemon(Some(db_str)),
+            becomes_false_soon(|| proxy_should_wait_for_daemon(Some(db_str))),
             "a stale file must not be mistaken for a live daemon"
         );
 
@@ -10804,9 +10825,9 @@ mod tests {
             "the fixture's database bytes are not an openable store"
         );
         assert!(
-            try_take_store_lock(&target)
+            becomes_false_soon(|| try_take_store_lock(&target)
                 .expect("the lock file can be probed")
-                .is_some(),
+                .is_none()),
             "the target lock is released once the restore finishes, even on failure"
         );
 
