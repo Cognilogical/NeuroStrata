@@ -5967,11 +5967,19 @@ mod tests {
 
     /// remove_labels and the labels filter reach the task handlers through
     /// the daemon's /mcp route.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
-    async fn task_labels_work_through_daemon_mcp_route() {
+    #[test]
+    fn task_labels_work_through_daemon_mcp_route() {
+        // The env lock is held around the runtime, not across an await.
         let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-user");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(task_labels_work_through_daemon_mcp_route_body());
+    }
+
+    async fn task_labels_work_through_daemon_mcp_route_body() {
         let root = scratch_root("p1g4-task-labels");
         std::fs::create_dir_all(&root).unwrap();
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
