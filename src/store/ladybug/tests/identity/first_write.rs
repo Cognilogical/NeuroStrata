@@ -528,9 +528,9 @@ fn a_symlink_to_a_config_folder_name_is_refused() {
     );
 }
 
-/// A config folder that is a symlink (say to another store's folder) is
-/// refused, so two test stores never share one config folder. (Links placed
-/// inside a real folder are not checked.)
+/// A config folder that already exists as a symlink (say to another store's
+/// folder) is refused. (Links inside a real folder, and a folder a test sets
+/// with `with_embed_config_dir`, are not checked.)
 #[cfg(unix)]
 #[test]
 fn a_symlinked_config_folder_is_refused() {
@@ -553,4 +553,15 @@ fn a_config_folder_that_cannot_be_checked_is_refused() {
         crate::store::ladybug::lifecycle::test_embed_config_dir(&dir.path().join("n".repeat(250)))
             .expect_err("an unusable config folder name must be refused");
     assert!(format!("{err:#}").contains("cannot be checked"), "{err:#}");
+}
+
+/// A config path that already exists as a regular file is refused: the store
+/// could not keep its embedder config there.
+#[test]
+fn a_config_path_that_is_a_file_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("db.embed-config"), b"").expect("file");
+    let err = crate::store::ladybug::lifecycle::test_embed_config_dir(&dir.path().join("db"))
+        .expect_err("a file at the config path must be refused");
+    assert!(format!("{err:#}").contains("is not a folder"), "{err:#}");
 }

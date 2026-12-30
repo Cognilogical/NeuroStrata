@@ -89,6 +89,10 @@ pub(in crate::store::ladybug) fn test_embed_config_dir(
             "test embedder config folder {} is a symlink; a test store keeps its own folder",
             config.display()
         ),
+        Ok(m) if !m.is_dir() => anyhow::bail!(
+            "test embedder config folder {} exists and is not a folder",
+            config.display()
+        ),
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => anyhow::bail!(
