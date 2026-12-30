@@ -1188,8 +1188,7 @@ impl LadybugStore {
         rows: &[SearchResult],
     ) -> Result<Vec<serde_json::Value>> {
         // The links each row declares: the metadata key, the relation, and the
-        // namespace and id of the target.
-        let separator = crate::parser::ingest::NAMESPACE_SEPARATOR;
+        // target as written.
         let links = |row: &SearchResult| {
             let mut links = Vec::new();
             for (key, rel_type) in [
@@ -1201,8 +1200,7 @@ impl LadybugStore {
             ] {
                 let targets = row.payload.metadata.get(key).and_then(|v| v.as_array());
                 for target in targets.into_iter().flatten().filter_map(|v| v.as_str()) {
-                    let (ns, id) = target.split_once(separator).unwrap_or((namespace, target));
-                    links.push((key, rel_type, (ns.to_string(), id.to_string())));
+                    links.push((key, rel_type, target.to_string()));
                 }
             }
             links
@@ -1212,7 +1210,7 @@ impl LadybugStore {
             .flat_map(&links)
             .map(|(_, _, target)| target)
             .collect();
-        let types = self.memory_types(targets).await?;
+        let types = self.link_target_types(namespace, targets).await?;
         let mut out = Vec::new();
         for r in rows {
             // Nothing below awaits, so give other tasks on this worker a turn
@@ -1229,7 +1227,8 @@ impl LadybugStore {
             // edge endpoint roles
             let source_type = &r.payload.memory_type;
             for (key, rel_type, target) in links(r) {
-                // A target that does not exist contributes no warning.
+                // A target that does not resolve contributes no warning; the
+                // broken-link check reports it.
                 let Some(target_type) = types.get(&target) else {
                     continue;
                 };
@@ -1245,79 +1244,67 @@ impl LadybugStore {
         Ok(out)
     }
 
-    /// The memory type of each (namespace, id) that `get` would find, read
-    /// together by key. While aliases and generations do not change during
-    /// the call, it matches `get` on namespace, id, alias and type; it reads
-    /// no embeddings, so a corrupt embedding that fails `get` does not
-    /// fail this. An id that still can't be read on its own is an error; a
-    /// failed staging check counts as no alias, as in `get`. Every id the
-    /// first read missed is read again after the alias lookup, because loading
-    /// the aliases can recover a row with no namespace, as `get` would find.
-    pub(super) async fn memory_types(
+    /// The memory type of each declared target that resolves, keyed by the
+    /// target as written. Targets resolve as in the broken-link check
+    /// (`dangling_edges`), so both checks judge the same row; a target that
+    /// is missing, ambiguous or cannot be read has no type here. The short-id
+    /// rule is not applied: it only keeps a link off the broken list and names
+    /// no row, and a write makes no edge for it.
+    ///
+    /// Quarantine rows are never found. Nothing to read takes no turn, so
+    /// when no row of the list links outside quarantine, a busy store cannot
+    /// hold up the warnings. One row that does link makes the read wait for
+    /// the turn. Resolution and the type read share that one turn.
+    pub(super) async fn link_target_types(
         &self,
-        wanted: std::collections::BTreeSet<(String, String)>,
-    ) -> Result<HashMap<(String, String), String>> {
-        let mut types = self
-            .memory_types_by_id(wanted.iter().cloned().collect())
-            .await?;
-        // As in `get`: a row an older binary wrote is found through its alias.
-        let mut missing = Vec::new();
-        for (namespace, id) in wanted {
-            if namespace == QUARANTINE_NAMESPACE
-                || types.contains_key(&(namespace.clone(), id.clone()))
-            {
-                continue;
-            }
-            let stored = self.resolve_legacy_alias(&namespace, &id).await?;
-            missing.push((
-                (namespace.clone(), id),
-                stored.map(|stored| (namespace, stored)),
-            ));
-        }
-        if !missing.is_empty() {
-            // As `get_row` does, read the asked id and its alias in one turn
-            // and prefer the asked one, which a writer or the alias load may
-            // have added since.
-            let ids = missing
-                .iter()
-                .flat_map(|(asked, stored)| std::iter::once(asked.clone()).chain(stored.clone()))
-                .collect();
-            let found = self.memory_types_by_id(ids).await?;
-            for (asked, stored) in missing {
-                let memory_type = match &stored {
-                    Some(stored) => asked_else_alias(&found, &asked, stored),
-                    None => found.get(&asked),
-                };
-                if let Some(memory_type) = memory_type {
-                    types.insert(asked, memory_type.clone());
-                }
-            }
-        }
-        Ok(types)
-    }
-
-    async fn memory_types_by_id(
-        &self,
-        wanted: HashSet<(String, String)>,
-    ) -> Result<HashMap<(String, String), String>> {
-        // Quarantine rows are never found, as in `get`. Nothing to read takes
-        // no turn, so when no row of the list links outside quarantine, a
-        // busy store cannot hold up the warnings. One row that does link
-        // makes the whole read wait for the turn.
-        let wanted: HashSet<(String, String)> = wanted
-            .into_iter()
-            .filter(|(namespace, _)| namespace != QUARANTINE_NAMESPACE)
-            .collect();
-        if wanted.is_empty() {
+        namespace: &str,
+        targets: std::collections::BTreeSet<String>,
+    ) -> Result<HashMap<String, String>> {
+        // `#8`: quarantine has no graph to judge, as in `dangling_edges`.
+        if namespace == QUARANTINE_NAMESPACE {
             return Ok(HashMap::new());
         }
+        // A target qualified with the quarantine namespace resolves to
+        // nothing: the keyed lookup skips quarantine rows.
+        let quarantined = format!(
+            "{QUARANTINE_NAMESPACE}{}",
+            crate::parser::ingest::NAMESPACE_SEPARATOR
+        );
+        let targets: Vec<String> = targets
+            .into_iter()
+            .filter(|target| !target.starts_with(&quarantined))
+            .collect();
+        if targets.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let namespace = namespace.to_string();
         self.with_conn(move |conn| {
-            let ids: std::collections::BTreeSet<String> =
-                wanted.iter().map(|(_, id)| id.clone()).collect();
-            Ok(linked_nodes(conn, &ids)?
+            let active_gen = active_generations_checked(conn, &namespace)
+                .map(|gens| gens.into_iter().max().unwrap_or(0))
+                .map_err(|e| e.to_string());
+            let resolutions = resolve_declared_targets(
+                conn,
+                &namespace,
+                active_gen,
+                targets.iter().map(String::as_str),
+            );
+            let resolved: Vec<(&str, String)> = resolutions
                 .into_iter()
-                .filter_map(|(id, node)| Some(((node.namespace?, id), node.memory_type)))
-                .filter(|(key, _)| wanted.contains(key))
+                .filter_map(|(target, resolution)| match resolution {
+                    crate::traits::TargetResolution::Resolved(stored) => Some((target, stored)),
+                    _ => None,
+                })
+                .collect();
+            let stored: std::collections::BTreeSet<String> =
+                resolved.iter().map(|(_, stored)| stored.clone()).collect();
+            let nodes = linked_nodes(conn, &stored)?;
+            Ok(resolved
+                .into_iter()
+                .filter_map(|(target, stored)| {
+                    nodes
+                        .get(&stored)
+                        .map(|node| (target.to_string(), node.memory_type.clone()))
+                })
                 .collect())
         })
         .await
@@ -1337,16 +1324,6 @@ impl LadybugStore {
 /// normalized in hybrid / cosine-L2 in default mode), so the similarity floor
 /// maps to a maximum distance of `MAX_NORMATIVE_DISTANCE`.
 pub(super) const NORMATIVE_RELEVANCE_FLOOR: f32 = 0.20;
-
-/// The type found for an asked id, else for the id its alias names. As in
-/// `get_row`, the asked id wins when both rows exist.
-pub(super) fn asked_else_alias<'a, K: Eq + std::hash::Hash>(
-    found: &'a HashMap<K, String>,
-    asked: &K,
-    stored: &K,
-) -> Option<&'a String> {
-    found.get(asked).or_else(|| found.get(stored))
-}
 
 /// The most recently published generation for a namespace across all sources.
 /// Used to resolve a declared edge target on write, where the source is not

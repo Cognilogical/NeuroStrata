@@ -114,7 +114,8 @@ async fn shape_warnings_without_links_need_no_turn() {
         payload: serde_json::from_value(row).unwrap(),
         evidence: None,
     };
-    // A link into quarantine finds nothing, as with `get`, so it needs no
+    // A link into quarantine resolves to nothing, as in the broken-link
+    // check, so it needs no
     // turn either.
     let mut linked = row.clone();
     linked.id = "b".to_string();

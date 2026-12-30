@@ -129,8 +129,8 @@ async fn the_link_check_reads_no_type_column() {
         .unwrap();
     let reply = store.dangling_edges("probe").await.unwrap();
     assert!(reply.is_empty(), "{reply:?}");
-    let wanted = [("probe".to_string(), "target".to_string())].into();
-    assert!(store.memory_types(wanted).await.is_err());
+    let wanted = ["target".to_string()].into();
+    assert!(store.link_target_types("probe", wanted).await.is_err());
 }
 
 fn found_in_probe(ids: &[&str]) -> HashMap<String, Option<String>> {
@@ -489,43 +489,172 @@ async fn a_failed_candidate_fails_the_target_even_when_a_better_one_was_found() 
         .unwrap();
 }
 
-/// A link into another project is judged by the type of its target there:
-/// a fact extracted from a fact is a role mismatch.
+/// A link into another project is judged by the type of the row it names
+/// there, the row the broken-link check finds: a fact extracted from a fact is
+/// a role mismatch. A row of that project stored under a bare id is not what
+/// `other::bare` names, so that link is broken and gets no role warning.
 #[tokio::test]
 async fn a_link_into_another_project_is_judged_by_its_target_type() {
     let store = retired_test_store().await;
     store
         .with_conn(|conn| {
-            conn.query("CREATE (:Memory {id: 'plain', namespace: 'other', memory_type: 'fact', content: 'x', metadata: '{}', embedding: CAST([0.1, 0.1, 0.1, 0.1] AS FLOAT[4])})")?;
-            conn.query("CREATE NODE TABLE IF NOT EXISTS LegacyIdAlias (id STRING, namespace STRING, canonical_id STRING, PRIMARY KEY (canonical_id))")?;
+            for id in ["other::plain", "bare"] {
+                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'other', memory_type: 'fact', content: 'x', metadata: '{{}}'}})"))?;
+            }
+            conn.query(r#"CREATE (:Memory {id: 'declarer', namespace: 'probe', memory_type: 'fact', content: 'a fact', metadata: '{"extracted_from": ["other::plain", "other::bare"]}'})"#)?;
             Ok(())
         })
         .await
         .unwrap();
-    let row = serde_json::json!({
+    let row = declaring_row(json!({ "extracted_from": ["other::plain", "other::bare"] }));
+    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
+    let mismatches = warnings
+        .iter()
+        .filter(|w| w["field"] == "metadata.extracted_from")
+        .count();
+    assert_eq!(mismatches, 1, "{warnings:?}");
+    let broken: Vec<String> = store
+        .dangling_edges("probe")
+        .await
+        .unwrap()
+        .iter()
+        .map(|d| d["declared_target"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(broken, ["other::bare"]);
+}
+
+/// A row named `declarer` of type fact that declares `metadata`.
+fn declaring_row(metadata: serde_json::Value) -> SearchResult {
+    let row = json!({
         "content": "a fact", "user_id": "u", "location": "", "location_lines": "",
-        "memory_type": "fact", "metadata": { "extracted_from": ["other::plain"] },
+        "memory_type": "fact", "metadata": metadata,
     });
-    let row = SearchResult {
+    SearchResult {
         id: "declarer".to_string(),
         score: 0.0,
         payload: serde_json::from_value(row).unwrap(),
         evidence: None,
-    };
-    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w["id"] == "declarer" && w["field"] == "metadata.extracted_from"),
-        "{warnings:?}"
-    );
+    }
 }
 
-/// On a cold alias cache, loading the aliases can recover a row with no
-/// namespace that the first type read missed. The type read finds it, as
-/// `get` does, and the shape check judges a link to it.
+/// A generation-scoped link is judged by its own row, not by a row stored
+/// under the id left after stripping the first namespace (`3::src/...`).
+/// A fact extracted from a fact is a mismatch; from a task it is not.
 #[tokio::test]
-async fn a_row_recovered_by_the_alias_load_is_read_again() {
+async fn a_generation_scoped_link_is_judged_by_its_own_row() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            for (id, kind) in [
+                ("probe::3::src/a.rs", "fact"),
+                ("3::src/a.rs", "task"),
+                ("probe::3::src/t.rs", "task"),
+                ("3::src/t.rs", "fact"),
+            ] {
+                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: '{kind}', content: 'x', metadata: '{{}}'}})"))?;
+            }
+            conn.query("CREATE (:IngestGeneration {id: 'probe:src', namespace: 'probe', source_key: 'src', active_generation: 3})")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for (target, warned) in [("probe::3::src/a.rs", true), ("probe::3::src/t.rs", false)] {
+        let row = declaring_row(json!({ "extracted_from": [target] }));
+        let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
+        let mismatch = warnings
+            .iter()
+            .any(|w| w["field"] == "metadata.extracted_from");
+        assert_eq!(mismatch, warned, "{target}: {warnings:?}");
+    }
+}
+
+/// The shape check reads the type of exactly the row the broken-link check
+/// resolves, for every spelling of a target: a plain id, a path, a target
+/// qualified with this or another namespace, a generation-scoped one, a short
+/// id, a missing and an ambiguous one. Every row has its own type, so a type
+/// names the row it came from.
+#[tokio::test]
+async fn the_shape_check_reads_the_row_the_link_check_resolves() {
+    let store = retired_test_store().await;
+    // (target, row whose type the shape check reads, broken-link reason)
+    let cases: [(&str, Option<&str>, Option<&str>); 10] = [
+        ("plain", Some("plain"), None),
+        ("src/path.rs", Some("probe::3::src/path.rs"), None),
+        ("probe::src/q.rs", Some("probe::src/q.rs"), None),
+        ("probe::src/own.rs", Some("src/own.rs"), None),
+        ("other::3::src/b.rs", Some("other::3::src/b.rs"), None),
+        ("probe::3::src/a.rs", Some("probe::3::src/a.rs"), None),
+        ("other::bare-other", None, Some("missing")),
+        ("abcdefgh", None, None),
+        ("nowhere.rs", None, Some("missing")),
+        ("x/lib/dup.rs", None, Some("ambiguous")),
+    ];
+    let targets: Vec<&str> = cases.iter().map(|(target, _, _)| *target).collect();
+    let declared = json!({ "related_to": targets }).to_string();
+    store
+        .with_conn(move |conn| {
+            for (id, namespace) in [
+                ("probe::3::src/a.rs", "probe"),
+                ("3::src/a.rs", "probe"),
+                ("plain", "probe"),
+                ("probe::3::src/path.rs", "probe"),
+                ("src/own.rs", "probe"),
+                ("probe::src/q.rs", "probe"),
+                ("abcdefgh-1", "probe"),
+                ("probe::3::lib/dup.rs", "probe"),
+                ("dup.rs", "probe"),
+                ("other::3::src/b.rs", "other"),
+                ("bare-other", "other"),
+            ] {
+                conn.query(&format!(
+                    "CREATE (:Memory {{id: '{id}', namespace: '{namespace}', memory_type: 't:{id}', content: 'x', metadata: '{{}}'}})"
+                ))?;
+            }
+            conn.query("CREATE (:IngestGeneration {id: 'probe:src', namespace: 'probe', source_key: 'src', active_generation: 3})")?;
+            conn.query(&format!(
+                "CREATE (:Memory {{id: 'declarer', namespace: 'probe', memory_type: 'fact', content: 'x', metadata: '{}'}})",
+                escape_ladybug_string(&declared)
+            ))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let broken: HashMap<String, String> = store
+        .dangling_edges("probe")
+        .await
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["declared_target"].as_str().unwrap().to_string(),
+                d["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let types = store
+        .link_target_types("probe", targets.iter().map(|t| t.to_string()).collect())
+        .await
+        .unwrap();
+    for (target, row, reason) in cases {
+        assert_eq!(
+            broken.get(target).map(String::as_str),
+            reason,
+            "broken-link check on {target}"
+        );
+        assert_eq!(
+            types.get(target).cloned(),
+            row.map(|id| format!("t:{id}")),
+            "shape check on {target}"
+        );
+    }
+    assert_eq!(types.len(), 6, "{types:?}");
+}
+
+/// A row with no namespace, as an older binary left it, is found as the
+/// broken-link check finds it, and the shape check judges a link to it with
+/// the type `get` reads.
+#[tokio::test]
+async fn a_row_with_no_namespace_is_judged_as_get_reads_it() {
     use crate::store::ladybug::tests::common::{insert_row, memory_ddl, open, seed};
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
@@ -535,16 +664,7 @@ async fn a_row_recovered_by_the_alias_load_is_read_again() {
         &[&insert_row("x", None, r#"{"namespace":"probe"}"#)],
     );
     let store = open(&db);
-    let row = serde_json::json!({
-        "content": "a fact", "user_id": "u", "location": "", "location_lines": "",
-        "memory_type": "fact", "metadata": { "extracted_from": ["x"] },
-    });
-    let row = SearchResult {
-        id: "declarer".to_string(),
-        score: 0.0,
-        payload: serde_json::from_value(row).unwrap(),
-        evidence: None,
-    };
+    let row = declaring_row(json!({ "extracted_from": ["x"] }));
     let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
     assert!(
         warnings
@@ -554,35 +674,10 @@ async fn a_row_recovered_by_the_alias_load_is_read_again() {
     );
     let (_, alone) = store.get("probe", "x").await.unwrap().expect("get finds x");
     let types = store
-        .memory_types([("probe".to_string(), "x".to_string())].into())
+        .link_target_types("probe", ["x".to_string()].into())
         .await
         .unwrap();
-    assert_eq!(
-        types.get(&("probe".to_string(), "x".to_string())),
-        Some(&alone.memory_type)
-    );
-}
-
-/// The alias fallback prefers the asked id when both rows exist.
-#[test]
-fn the_asked_id_beats_its_alias() {
-    let asked = ("probe".to_string(), "probe::src/x.rs".to_string());
-    let stored = ("probe".to_string(), "src/x.rs".to_string());
-    let both: HashMap<(String, String), String> = [
-        (asked.clone(), "rule".to_string()),
-        (stored.clone(), "file".to_string()),
-    ]
-    .into();
-    assert_eq!(
-        asked_else_alias(&both, &asked, &stored).map(String::as_str),
-        Some("rule")
-    );
-    let alias_only: HashMap<(String, String), String> =
-        [(stored.clone(), "file".to_string())].into();
-    assert_eq!(
-        asked_else_alias(&alias_only, &asked, &stored).map(String::as_str),
-        Some("file")
-    );
+    assert_eq!(types.get("x"), Some(&alone.memory_type));
 }
 
 /// A failed type read keeps the engine's message, so a full buffer pool
@@ -666,65 +761,6 @@ async fn link_targets_are_looked_up_on_the_primary_key() {
         .unwrap();
 }
 
-/// Reading the types together finds the namespace and type `get` finds one by
-/// one, a row known by an older id included, and nothing else. A row with no
-/// namespace is not found under the empty one. Embeddings are not compared.
-#[tokio::test]
-async fn memory_types_are_read_together_as_get_reads_them() {
-    let store = retired_test_store().await;
-    store
-        .with_conn(|conn| {
-            for (id, namespace, kind) in [
-                ("plain", "probe", "fact"),
-                ("src/bare.rs", "probe", "file"),
-                ("probe::src/new.rs", "probe", "file"),
-                ("foreign", "other", "task"),
-                ("held", QUARANTINE_NAMESPACE, "fact"),
-                ("blank", "", "fact"),
-            ] {
-                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: '{namespace}', memory_type: '{kind}', content: '', metadata: '{{}}', embedding: CAST([0.1, 0.1, 0.1, 0.1] AS FLOAT[4])}})"))?;
-            }
-            conn.query("CREATE (:Memory {id: 'lost', memory_type: 'fact', content: '', metadata: '{}', embedding: CAST([0.1, 0.1, 0.1, 0.1] AS FLOAT[4])})")?;
-            conn.query("CREATE NODE TABLE IF NOT EXISTS LegacyIdAlias (id STRING, namespace STRING, canonical_id STRING, PRIMARY KEY (canonical_id))")?;
-            conn.query("CREATE (:LegacyIdAlias {id: 'src/bare.rs', canonical_id: 'probe::src/bare.rs', namespace: 'probe'})")?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    store.load_legacy_aliases().await.unwrap();
-    let mut wanted = std::collections::BTreeSet::new();
-    for namespace in ["probe", "other", QUARANTINE_NAMESPACE, ""] {
-        for id in [
-            "plain",
-            "src/bare.rs",
-            "probe::src/bare.rs",
-            "src/new.rs",
-            "probe::src/new.rs",
-            "foreign",
-            "held",
-            "blank",
-            "lost",
-            "gone",
-        ] {
-            wanted.insert((namespace.to_string(), id.to_string()));
-        }
-    }
-    let types = store.memory_types(wanted.clone()).await.unwrap();
-    for key in &wanted {
-        let alone = store
-            .get(&key.0, &key.1)
-            .await
-            .unwrap()
-            .map(|(_, row)| row.memory_type);
-        assert_eq!(types.get(key).cloned(), alone, "{key:?}");
-    }
-    let aliased = ("probe".to_string(), "probe::src/bare.rs".to_string());
-    assert_eq!(types.get(&aliased).map(String::as_str), Some("file"));
-    assert!(types.contains_key(&(String::new(), "blank".to_string())));
-    assert!(!types.contains_key(&(String::new(), "lost".to_string())));
-    assert!(types.len() > 3 && types.len() < wanted.len());
-}
-
 /// When ordinary resolution finds nothing (`Missing`), a short id of at least
 /// 7 bytes counts as a link if exactly one memory of the namespace that is
 /// neither archived nor retired starts with it. Only rows with a string id and
@@ -732,14 +768,21 @@ async fn memory_types_are_read_together_as_get_reads_them() {
 #[tokio::test]
 async fn a_short_id_is_no_broken_link_when_one_memory_starts_with_it() {
     let store = retired_test_store().await;
-    for id in ["abcdefgh-1", "twinned-1", "twinned-2"] {
-        let row = retired_test_payload("fact", "agent", json!({}));
+    for (id, metadata) in [
+        ("abcdefgh-1", json!({})),
+        ("twinned-1", json!({})),
+        ("twinned-2", json!({})),
+        // The only match of its short id, but archived or retired.
+        ("archived-1", json!({"archived": true})),
+        ("retiredx-1", json!({"retired": true})),
+    ] {
+        let row = retired_test_payload("fact", "agent", metadata);
         store.upsert("probe", id, vec![0.1; 4], row).await.unwrap();
     }
     let row = retired_test_payload(
         "rule",
         "agent",
-        json!({"related_to": ["abcdefgh", "twinned", "abcdef"]}),
+        json!({"related_to": ["abcdefgh", "twinned", "abcdef", "archived", "retiredx"]}),
     );
     store
         .upsert("probe", "declarer", vec![0.1; 4], row)
@@ -752,7 +795,7 @@ async fn a_short_id_is_no_broken_link_when_one_memory_starts_with_it() {
         .iter()
         .map(|d| d["declared_target"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(broken, ["twinned", "abcdef"]);
+    assert_eq!(broken, ["twinned", "abcdef", "archived", "retiredx"]);
 }
 
 /// The short-id rule looks at two ids after the short one; it must answer as
@@ -801,33 +844,26 @@ fn a_short_id_names_one_id_as_counting_them_all_does() {
 
 /// Types are read past one batch: rows in the first and the last are found.
 #[tokio::test]
-async fn memory_types_are_read_past_one_batch() {
+async fn link_target_types_are_read_past_one_batch() {
     let store = retired_test_store().await;
     store
         .with_conn(|conn| {
             for (id, kind) in [("aaa-first", "fact"), ("zzz-last", "rule")] {
-                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: '{kind}', content: '', metadata: '{{}}', embedding: CAST([0.1, 0.1, 0.1, 0.1] AS FLOAT[4])}})"))?;
+                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: '{kind}', content: '', metadata: '{{}}'}})"))?;
             }
-            conn.query("CREATE NODE TABLE IF NOT EXISTS LegacyIdAlias (id STRING, namespace STRING, canonical_id STRING, PRIMARY KEY (canonical_id))")?;
             Ok(())
         })
         .await
         .unwrap();
-    let mut wanted: std::collections::BTreeSet<(String, String)> = (0..TARGET_LOOKUP_BATCH + 100)
-        .map(|i| ("probe".to_string(), format!("m{i:04}")))
+    let mut wanted: std::collections::BTreeSet<String> = (0..TARGET_LOOKUP_BATCH + 100)
+        .map(|i| format!("probe::m{i:04}"))
         .collect();
-    wanted.insert(("probe".to_string(), "aaa-first".to_string()));
-    wanted.insert(("probe".to_string(), "zzz-last".to_string()));
-    let types = store.memory_types(wanted).await.unwrap();
-    let expected: HashMap<(String, String), String> = [
-        (
-            ("probe".to_string(), "aaa-first".to_string()),
-            "fact".to_string(),
-        ),
-        (
-            ("probe".to_string(), "zzz-last".to_string()),
-            "rule".to_string(),
-        ),
+    wanted.insert("probe::aaa-first".to_string());
+    wanted.insert("zzz-last".to_string());
+    let types = store.link_target_types("probe", wanted).await.unwrap();
+    let expected: HashMap<String, String> = [
+        ("probe::aaa-first".to_string(), "fact".to_string()),
+        ("zzz-last".to_string(), "rule".to_string()),
     ]
     .into();
     assert_eq!(types, expected);
