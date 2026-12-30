@@ -78,9 +78,11 @@ empty `RUSTC_WRAPPER`, unset it, because the empty value disables the wrapper an
 drops the cap. `scripts/build.sh` still clears the wrapper on macOS, so builds
 through that script are bounded only by `jobs = 2`.
 
-Windows cannot run the Bash wrapper. The CI jobs clear `RUSTC_WRAPPER` to an empty
-value on both Windows and macOS, which overrides the config wrapper and disables
-it; `jobs = 2` still applies. `scripts/build.ps1` passes
+Windows cannot run the Bash wrapper. PR/push CI (`ci.yml`) builds Linux and
+Windows, while `release.yml` builds all 4 targets including macOS arm64. The
+CI jobs clear `RUSTC_WRAPPER` to an empty value on Windows and macOS, which
+overrides the config wrapper and disables it; `jobs = 2` still applies.
+`scripts/build.ps1` passes
 `--config "build.rustc-wrapper=''"` to Cargo instead, because assigning `''` to
 `$env:RUSTC_WRAPPER` deletes the variable in Windows PowerShell 5.1 and Cargo
 then runs the config wrapper. Direct Cargo users on Windows must disable the
