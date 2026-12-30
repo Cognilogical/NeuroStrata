@@ -21,8 +21,9 @@ export const FAILED_WORDS = [
   'Golden Rules could not be loaded',
   "can't load the current Golden Rules yet"
 ]
-/** The line a plugin that shows the whole list puts above rules it holds
- *  from before the daemon went away (plugins/core/index.ts). */
+/** The line above rules that no daemon answered for: those a plugin that shows
+ *  the whole list holds from before the daemon went away, and the saved ones a
+ *  session start shows (plugins/core/index.ts). */
 export const STALE_LINE =
   'NeuroStrata is not answering; these rules may be out of date.'
 

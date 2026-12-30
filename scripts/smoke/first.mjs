@@ -528,6 +528,8 @@ export const answered = (s, at, what, p, ok = /./) => {
 }
 
 export const liveChecks = {
+  /** The first request can come from the saved session file, so an old rule
+   *  there would show. */
   'cold-start'(s, a, p) {
     for (const text of [ruleText(p.rule), steadyText(s.steady)])
       judge(
@@ -535,12 +537,25 @@ export const liveChecks = {
         s.model.added(0, text) === 1,
         `the first request held "${text}" ${s.model.added(0, text)} times`
       )
+    if (p.oldRule) noOldText(s, 0, p.oldRule)
     answered(s, s.at.first, 'its first NeuroStrata call', p, LISTED)
     judge(
       s,
       s.daemons === 1,
       `${s.daemons} daemons ran after the agent started one`
     )
+    // The daemon answered the first call, so it can answer every later model
+    // call. In the hook agents the line stays in the conversation.
+    if (a.wholeList) {
+      const still = s.model.work.findIndex(
+        (_, i) => i > 0 && s.model.added(i, STALE_LINE) > 0
+      )
+      judge(
+        s,
+        still < 0,
+        `request ${still} still said that NeuroStrata is not answering`
+      )
+    }
   },
   /** A start with saved rules does not wait for the daemon, so the handoff
    *  note comes with the first hook or model call the daemon answers, once. A
