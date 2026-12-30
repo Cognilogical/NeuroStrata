@@ -26,7 +26,7 @@ A proxy that starts while another process holds the store lock (`StartingElsewhe
 
 The store lock is an operating-system lock on the open lock file. A child process forked at the moment the lock is released shares that open file until it starts its own program, so a just-released lock can read as held for that moment. A proxy that reads the lock as held then does not start a daemon; if no other process starts one, start the proxy again.
 
-The test that probes a just-released lock while other threads start child processes probes at least 200 times and until 8 more children have started, and fails if a child cannot be killed and reaped. It shows the probe copes with that load, not that each retry is needed.
+The test that probes a just-released lock while other threads start child processes probes at least 200 times, then until 8 more children have started or 30 seconds have passed. It fails if no child starts while the probes run, or if a child cannot be killed and reaped. It shows the probe copes with that load, not that each retry is needed.
 
 #### Running two instances on one host
 

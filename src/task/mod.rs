@@ -4852,7 +4852,8 @@ fn run_ac4_commit_test_hook(_namespace: &str, _task_id: &str) {}
 #[cfg(test)]
 type RuntimeSeamHooks = std::sync::Mutex<Vec<(tokio::runtime::Id, u64, Ac4CommitTestHookShared)>>;
 
-/// Removes its runtime's hook when it drops, also when the test panics.
+/// Removes the hook it installed when it drops, also when the test panics;
+/// a newer hook of the same runtime stays.
 /// It holds the runtime id, so dropping it needs no runtime.
 #[cfg(test)]
 #[must_use = "the hook is removed when this guard drops"]
