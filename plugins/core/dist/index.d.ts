@@ -816,8 +816,8 @@ export declare function projectWorkingSetMessages(messages: unknown[], state: Wo
     foldedCount: number;
 };
 /** Append a system part of the plugin's own, or replace the one added before.
- *  `marker` starts its text. */
-export declare function upsertWorkingSetSystemPrefix(system: unknown[], text: string, marker: string): boolean;
+ *  `marker` starts its text; without it the text is a Golden Rules block. */
+export declare function upsertWorkingSetSystemPrefix(system: unknown[], text: string, marker?: string): boolean;
 /** Put the one volatile delta last, without touching the host's messages. */
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
 /** Upsert one mutable frame using context[], content, then additionalContext. */
@@ -915,7 +915,7 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: Worki
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export declare function persistInjectionMarks(scope: WorkingSetScope, last: string | null, delivered?: string): Promise<void>;
+export declare function persistFrameMarks(scope: WorkingSetScope, last: string | null, delivered?: string): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 /**
@@ -1466,6 +1466,44 @@ export declare function waitForStartingDaemon(harness: string, name: string, eve
  * show.
  */
 export declare function lifecycleHookStep(name: string, event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<string>;
+/** @deprecated Nothing in the plugin uses this limit. */
+export declare const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES: number;
+/** @deprecated Nothing in the plugin uses this limit. */
+export declare const WORKING_SET_TIER0_MAX_BYTES = 3072;
+/** @deprecated The plugin no longer searches for a rule window. */
+export declare const wsShaCallsForTesting: () => number;
+/** @deprecated The plugin no longer chooses rules. */
+export interface WsRuleWindow {
+    body: string;
+    fingerprint: string;
+    branch: 'none' | 'full' | 'partial';
+    start: number;
+    shown: number;
+}
+/** @deprecated Always empty: `golden_rules` calls choose the rules. */
+export declare function wsDecideRuleWindow(_input?: unknown): WsRuleWindow;
+/** @deprecated Always empty, as `wsDecideRuleWindow`. */
+export declare function renderRuleWindowForTesting(..._args: unknown[]): WsRuleWindow;
+/** @deprecated Use `currentRulesBlock`. Says that the rules could not be
+ *  loaded, because the session state no longer holds them. */
+export declare function renderWorkingSetTier0Prefix(..._args: unknown[]): {
+    text: string;
+    usedBytes: number;
+    fingerprint: string;
+    goldenFingerprint: string;
+    rulesLeftOut: boolean;
+};
+/** @deprecated The daemon records what was sent. */
+export declare function recordWorkingSetFrameDelivered(..._args: unknown[]): Promise<void>;
+/** @deprecated `golden` and `fallback` are not used. */
+export declare function persistInjectionMarks(scope: WorkingSetScope, _golden: string, last: string | null, _fallback?: unknown, delivered?: string): Promise<void>;
+/** @deprecated Always empty: every launch asks the daemon. */
+export declare const cachedTaskInjection: Map<string, string | null>;
+/** @deprecated The same empty map as `cachedTaskInjection`. */
+export declare const cachedSubagentPromptByTask: Map<string, string | null>;
+/** @deprecated Use `guardSubagentPromptInjection`, which also says why a
+ *  launch must be refused. */
+export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
 export declare function createHarnessPlugin(pluginId?: string, harnessName?: string): {
     id: string;
     name: string;

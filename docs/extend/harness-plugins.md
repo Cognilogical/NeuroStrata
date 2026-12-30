@@ -172,18 +172,20 @@ Anyone changing how Golden Rules reach an agent keeps these points:
 7. **A failed read is not an empty set.** When the daemon cannot read the rules, it says so, records nothing as delivered, and the rules stay owed.
 8. **The session file is not delivery.** `.NeuroStrata/active_session.json` is shared by every session in a folder and may hold old or partial text. Its rules never count as delivered; the daemon's record does.
 
-**Removed from `@neurostrata/plugin-core`.** The plugins used to choose the rules a frame showed and to keep a signed mark of them. An adapter built against an older core drops its use of:
+**Changed in `@neurostrata/plugin-core`.** The plugins used to choose the rules a frame showed and to keep a signed mark of them. An adapter built against 1.20.0 still loads: these names stay for one release, marked `@deprecated`, and no longer choose or record rules.
 
-- `wsDecideRuleWindow`, `WsRuleWindow`, `renderRuleWindowForTesting`, `wsShaCallsForTesting` and `WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES`;
-- the options of `renderWorkingSetFrame` (`omitGoldenRules`, `rulesSent`) and its `goldenFingerprint` and `goldenBranch`: a frame never holds rules;
+- `wsDecideRuleWindow`, `WsRuleWindow`, `renderRuleWindowForTesting`, `wsShaCallsForTesting` and `WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES`: the window is always empty;
+- `renderWorkingSetTier0Prefix` and `WORKING_SET_TIER0_MAX_BYTES`: the prefix only says that the rules could not be loaded; the rules block comes from `currentRulesBlock`;
+- `recordWorkingSetFrameDelivered` does nothing: the daemon records what was sent;
+- `persistInjectionMarks` ignores its arguments `golden` and `fallback`; use `persistFrameMarks(scope, last, delivered?)`;
+- `cachedTaskInjection` and `cachedSubagentPromptByTask` are one empty map: every launch asks the daemon;
+- `enrichAndInjectSubagentPrompt` still adds the context and the rules, but its `false` does not say why; use `guardSubagentPromptInjection`, which refuses a launch when the rules cannot be had.
+
+These parts are gone:
+
+- the options of `renderWorkingSetFrame` (`omitGoldenRules`, `rulesSent`) and its `goldenFingerprint` and `goldenBranch`, and the option `omitImmortalRules` of `renderWorkingSetDeltaFrame`: a frame never holds rules;
 - the fifth argument of `runWorkingSetTurnBoundary`, and `goldenFingerprint` in the result of every cycle;
-- the `golden` and `fallback` arguments of `persistInjectionMarks`, now `persistInjectionMarks(scope, last, delivered?)`;
-- `renderWorkingSetTier0Prefix`, `WORKING_SET_TIER0_MAX_BYTES` and the option `omitImmortalRules` of `renderWorkingSetDeltaFrame`: the rules block comes from `currentRulesBlock`;
-- `recordWorkingSetFrameDelivered`: the daemon records what was sent;
-- the field `memoryMutated` of `CodeModeInspection`;
-- the default of the third argument of `upsertWorkingSetSystemPrefix`: `marker` is required;
-- `cachedTaskInjection` and `cachedSubagentPromptByTask`: every launch asks the daemon;
-- `enrichAndInjectSubagentPrompt`, and `preferredInjection` in the result of `resolveActiveTaskFromDaemon`: a launch uses `guardSubagentPromptInjection`, which refuses it when the rules cannot be had;
+- the field `memoryMutated` of `CodeModeInspection`, and `preferredInjection` in the result of `resolveActiveTaskFromDaemon`;
 - the node kind `golden_rule` and the state fields `golden_injected_fingerprint` and `golden_injected_mac`. A `.NeuroStrata/injection.key` file is no longer read and can be deleted.
 
 For the rules themselves use `addHookRules` (hooks that append text) or `currentRulesBlock`, `rulesBlockAfter` and `upsertRulesBlock` (hosts that rebuild their prompt).

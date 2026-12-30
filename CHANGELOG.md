@@ -4,6 +4,24 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Golden Rules straight from the daemon (`plugins/core/index.ts`, `src/context/golden_rules.rs`).** All six plugins ask the daemon for the Golden Rules (`trigger: "golden_rules"` of `neurostrata_context_plan`) and no longer read them from the session file. They arrive without an active task too, and a corrected rule arrives in the running session.
+- **Golden Rules in Copilot CLI tool hooks (`src/task/harness_plugins.rs`, `plugins/github-cli/cli-hook.mjs`).** A new `postToolUse` hook brings the rules that the session does not hold yet. The installer adds it to `.github/hooks/neurostrata.json`.
+
+### Changed
+
+- **Each rule is shown whole, once per context (`plugins/core/index.ts`).** Claude Code, Codex and Copilot CLI get a rule once per session or subagent, again after a start, `/clear` or compaction, and again when its text changes. OpenCode, Hermes and OpenClaw show the whole list on every call. A rule too long for a hook is named by its id.
+- **A failed read is said (`plugins/core/index.ts`).** When the daemon does not answer, the agent is told that the Golden Rules could not be loaded, or that the ones shown may be out of date.
+- **A reset survives an outage (`plugins/core/index.ts`, `src/task/session_events.rs`).** A compaction in a session without a claim makes its rules and file memory owed again. A start or compaction report that could not be sent is kept for up to 24 hours for that purpose, and one session's failing report no longer holds up the others.
+
+### Deprecated
+
+- **Exports of `@neurostrata/plugin-core` (`plugins/core/index.ts`).** Eleven names stay for one release and no longer choose or record rules: `WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES`, `WORKING_SET_TIER0_MAX_BYTES`, `WsRuleWindow`, `cachedSubagentPromptByTask`, `cachedTaskInjection`, `enrichAndInjectSubagentPrompt`, `recordWorkingSetFrameDelivered`, `renderRuleWindowForTesting`, `renderWorkingSetTier0Prefix`, `wsDecideRuleWindow` and `wsShaCallsForTesting`. `persistInjectionMarks` keeps its five arguments and ignores `golden` and `fallback`; `persistFrameMarks(scope, last, delivered?)` replaces it.
+- **Changed signatures (`plugins/core/index.ts`).** `renderWorkingSetFrame` loses its third argument and the fields `goldenFingerprint` and `goldenBranch`, `renderWorkingSetDeltaFrame` the option `omitImmortalRules`, and the `runWorkingSet*` cycles the field `goldenFingerprint`: a frame holds no rules. `WorkingSetState`, `ActiveSessionState`, `WorkingSetNodeKind` and `CodeModeInspection` lose their Golden Rules members, and `PromptInjectionState` gains `rules_unread`.
+
 ## [1.20.0] - 2026-12-27
 
 ## Upgrade Notes

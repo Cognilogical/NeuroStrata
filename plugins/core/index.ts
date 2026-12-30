@@ -7093,13 +7093,14 @@ function wsOwnPart(text: string): object {
 }
 
 /** Append a system part of the plugin's own, or replace the one added before.
- *  `marker` starts its text. */
+ *  `marker` starts its text; without it the text is a Golden Rules block. */
 export function upsertWorkingSetSystemPrefix(
   system: unknown[],
   text: string,
-  marker: string
+  marker: string = WORKING_SET_TIER0_OPEN
 ): boolean {
   if (!Array.isArray(system)) return false
+  if (marker === WORKING_SET_TIER0_OPEN) return upsertRulesPart(system, text)
   const own = system.findIndex(
     (value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker)
   )
@@ -8052,7 +8053,7 @@ export async function workingSetInjection(
       wsActiveParent(active)
     )
     if (!options?.subagent && !wsLeavesSlotAlone(active, text))
-      await persistInjectionMarks(
+      await persistFrameMarks(
         active,
         sessionStart ? fingerprint : null,
         fingerprint
@@ -8076,7 +8077,7 @@ export async function workingSetInjection(
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export async function persistInjectionMarks(
+export async function persistFrameMarks(
   scope: WorkingSetScope,
   last: string | null,
   delivered?: string
@@ -14134,6 +14135,90 @@ export async function lifecycleHookStep(
     // A lifecycle report never changes the hook's reply.
   }
   return ''
+}
+
+// Kept for one release, so that an adapter built against 1.20.0 still loads.
+// The daemon chooses the rules and records them now.
+
+/** @deprecated Nothing in the plugin uses this limit. */
+export const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES = 64 * 1024
+
+/** @deprecated Nothing in the plugin uses this limit. */
+export const WORKING_SET_TIER0_MAX_BYTES = 3072
+
+/** @deprecated The plugin no longer searches for a rule window. */
+export const wsShaCallsForTesting = (): number => 0
+
+/** @deprecated The plugin no longer chooses rules. */
+export interface WsRuleWindow {
+  body: string
+  fingerprint: string
+  branch: 'none' | 'full' | 'partial'
+  start: number
+  shown: number
+}
+
+/** @deprecated Always empty: `golden_rules` calls choose the rules. */
+export function wsDecideRuleWindow(_input?: unknown): WsRuleWindow {
+  return {
+    body: '',
+    fingerprint: wsSha(''),
+    branch: 'none',
+    start: 0,
+    shown: 0
+  }
+}
+
+/** @deprecated Always empty, as `wsDecideRuleWindow`. */
+export function renderRuleWindowForTesting(..._args: unknown[]): WsRuleWindow {
+  return wsDecideRuleWindow()
+}
+
+/** @deprecated Use `currentRulesBlock`. Says that the rules could not be
+ *  loaded, because the session state no longer holds them. */
+export function renderWorkingSetTier0Prefix(..._args: unknown[]) {
+  return {
+    text: RULES_FAILED_BLOCK,
+    usedBytes: Buffer.byteLength(RULES_FAILED_BLOCK),
+    fingerprint: wsSha(RULES_FAILED_BLOCK),
+    goldenFingerprint: wsSha(''),
+    rulesLeftOut: true
+  }
+}
+
+/** @deprecated The daemon records what was sent. */
+export async function recordWorkingSetFrameDelivered(
+  ..._args: unknown[]
+): Promise<void> {}
+
+/** @deprecated `golden` and `fallback` are not used. */
+export async function persistInjectionMarks(
+  scope: WorkingSetScope,
+  _golden: string,
+  last: string | null,
+  _fallback?: unknown,
+  delivered?: string
+): Promise<void> {
+  await persistFrameMarks(scope, last, delivered)
+}
+
+/** @deprecated Always empty: every launch asks the daemon. */
+export const cachedTaskInjection = new Map<string, string | null>()
+
+/** @deprecated The same empty map as `cachedTaskInjection`. */
+export const cachedSubagentPromptByTask = cachedTaskInjection
+
+/** @deprecated Use `guardSubagentPromptInjection`, which also says why a
+ *  launch must be refused. */
+export async function enrichAndInjectSubagentPrompt(
+  target: Record<string, unknown>,
+  namespace: string,
+  taskId?: string | null
+): Promise<boolean> {
+  const { prompt } = target
+  if (typeof prompt !== 'string' || prompt.includes(SUBAGENT_CONTEXT_MARKER))
+    return false
+  return (await guardSubagentPromptInjection([target], namespace, taskId)).ok
 }
 
 export function createHarnessPlugin(

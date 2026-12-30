@@ -6020,10 +6020,12 @@ function wsOwnPart(text) {
     return { type: 'text', text, metadata: { [WS_OWN_PART_KEY]: true } };
 }
 /** Append a system part of the plugin's own, or replace the one added before.
- *  `marker` starts its text. */
-export function upsertWorkingSetSystemPrefix(system, text, marker) {
+ *  `marker` starts its text; without it the text is a Golden Rules block. */
+export function upsertWorkingSetSystemPrefix(system, text, marker = WORKING_SET_TIER0_OPEN) {
     if (!Array.isArray(system))
         return false;
+    if (marker === WORKING_SET_TIER0_OPEN)
+        return upsertRulesPart(system, text);
     const own = system.findIndex((value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker));
     if (own === -1)
         system.push(wsOwnPart(text));
@@ -6785,7 +6787,7 @@ export async function workingSetInjection(scope, cycle, options) {
         const state = await loadWorkingSet(active);
         const { text, fingerprint } = renderWorkingSetFrame(state, wsActiveParent(active));
         if (!options?.subagent && !wsLeavesSlotAlone(active, text))
-            await persistInjectionMarks(active, sessionStart ? fingerprint : null, fingerprint);
+            await persistFrameMarks(active, sessionStart ? fingerprint : null, fingerprint);
         return text;
     }
     catch (error) {
@@ -6801,7 +6803,7 @@ export async function workingSetInjection(scope, cycle, options) {
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export async function persistInjectionMarks(scope, last, delivered) {
+export async function persistFrameMarks(scope, last, delivered) {
     const active = wsScope(scope);
     if (active === null)
         return;
@@ -11759,6 +11761,57 @@ export async function lifecycleHookStep(name, event, env = process.env) {
         // A lifecycle report never changes the hook's reply.
     }
     return '';
+}
+// Kept for one release, so that an adapter built against 1.20.0 still loads.
+// The daemon chooses the rules and records them now.
+/** @deprecated Nothing in the plugin uses this limit. */
+export const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES = 64 * 1024;
+/** @deprecated Nothing in the plugin uses this limit. */
+export const WORKING_SET_TIER0_MAX_BYTES = 3072;
+/** @deprecated The plugin no longer searches for a rule window. */
+export const wsShaCallsForTesting = () => 0;
+/** @deprecated Always empty: `golden_rules` calls choose the rules. */
+export function wsDecideRuleWindow(_input) {
+    return {
+        body: '',
+        fingerprint: wsSha(''),
+        branch: 'none',
+        start: 0,
+        shown: 0
+    };
+}
+/** @deprecated Always empty, as `wsDecideRuleWindow`. */
+export function renderRuleWindowForTesting(..._args) {
+    return wsDecideRuleWindow();
+}
+/** @deprecated Use `currentRulesBlock`. Says that the rules could not be
+ *  loaded, because the session state no longer holds them. */
+export function renderWorkingSetTier0Prefix(..._args) {
+    return {
+        text: RULES_FAILED_BLOCK,
+        usedBytes: Buffer.byteLength(RULES_FAILED_BLOCK),
+        fingerprint: wsSha(RULES_FAILED_BLOCK),
+        goldenFingerprint: wsSha(''),
+        rulesLeftOut: true
+    };
+}
+/** @deprecated The daemon records what was sent. */
+export async function recordWorkingSetFrameDelivered(..._args) { }
+/** @deprecated `golden` and `fallback` are not used. */
+export async function persistInjectionMarks(scope, _golden, last, _fallback, delivered) {
+    await persistFrameMarks(scope, last, delivered);
+}
+/** @deprecated Always empty: every launch asks the daemon. */
+export const cachedTaskInjection = new Map();
+/** @deprecated The same empty map as `cachedTaskInjection`. */
+export const cachedSubagentPromptByTask = cachedTaskInjection;
+/** @deprecated Use `guardSubagentPromptInjection`, which also says why a
+ *  launch must be refused. */
+export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
+    const { prompt } = target;
+    if (typeof prompt !== 'string' || prompt.includes(SUBAGENT_CONTEXT_MARKER))
+        return false;
+    return (await guardSubagentPromptInjection([target], namespace, taskId)).ok;
 }
 export function createHarnessPlugin(pluginId = 'neurostrata', harnessName = 'OpenCode') {
     activeHarnessName = harnessName;

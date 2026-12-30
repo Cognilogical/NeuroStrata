@@ -186,7 +186,7 @@ import {
   extractFilePaths,
   PREFETCH_MAX_CHARS,
   sessionContextHandler,
-  persistInjectionMarks,
+  persistFrameMarks,
   recordSessionParent,
   sessionOwnParent,
   readActiveTaskId,
@@ -260,6 +260,7 @@ import {
   wsState,
   wsParent
 } from './test-support.mjs'
+import './deprecated_exports_tests.mjs'
 import './golden-rules-tests.mjs'
 import {
   RULES_FAILED_BLOCK,
@@ -3024,6 +3025,18 @@ describe('a subagent launch knows a failed Golden Rules read', () => {
         assert.match(out.permissionDecisionReason, REFUSED)
       }
     ))
+
+  it('the deprecated enrichAndInjectSubagentPrompt still brings the rules', () =>
+    withLaunches({ returnTask: [] }, async () => {
+      const target = { prompt: 'do the work' }
+      const { enrichAndInjectSubagentPrompt } = await import('./dist/index.js')
+      assert.equal(
+        await enrichAndInjectSubagentPrompt(target, 'launch-ns'),
+        true
+      )
+      assert.match(target.prompt, /\nRULES_ALONE\n/)
+      assert.ok(target.prompt.endsWith('do the work'), target.prompt)
+    }))
 
   it("a preferred task's brief keeps its own task context", () =>
     withLaunches(
@@ -12553,7 +12566,7 @@ describe('working-set GC decision and strict state', () => {
       )
       const saved = () => JSON.parse(readFileSync(path, 'utf8')).working_set
       const sent = 'a'.repeat(64)
-      await persistInjectionMarks(scope, sent)
+      await persistFrameMarks(scope, sent)
       assert.equal(saved().session_id, scope.sessionId)
       assert.equal(saved().last_injected_fingerprint, sent)
 
@@ -12573,7 +12586,7 @@ describe('working-set GC decision and strict state', () => {
         [other, 'b'],
         [scope, 'c']
       ]) {
-        await persistInjectionMarks(turn, mark.repeat(64))
+        await persistFrameMarks(turn, mark.repeat(64))
         assert.equal(saved().session_id, turn.sessionId)
         assert.equal(saved().last_injected_fingerprint, mark.repeat(64))
         assert.deepEqual(saved().tool_output_digests, [])
@@ -12589,7 +12602,7 @@ describe('working-set GC decision and strict state', () => {
       console.error = (...args) => childWarnings.push(args.join(' '))
       try {
         await persistWorkingSet(child, wsState(child, { turn_seq: 7 }))
-        await persistInjectionMarks(child, sent)
+        await persistFrameMarks(child, sent)
         await recordReadOutput(child, 'read text', 'read', 'src/a.ts', [])
       } finally {
         console.error = originalError
@@ -12611,7 +12624,7 @@ describe('working-set GC decision and strict state', () => {
       for (const sessionId of ['', '  ']) {
         const blank = { ...scope, sessionId }
         await persistWorkingSet(blank, wsState(blank))
-        await persistInjectionMarks(blank, sent)
+        await persistFrameMarks(blank, sent)
         await recordReadOutput(blank, 'read text', 'read', 'src/a.ts', [])
         assert.equal(readFileSync(path, 'utf8'), otherRecord)
       }
@@ -12629,7 +12642,7 @@ describe('working-set GC decision and strict state', () => {
           const file = join(dir, '.NeuroStrata', 'active_session.json')
           const before = readFileSync(file, 'utf8')
           await persistWorkingSet(own, wsState(own))
-          await persistInjectionMarks(own, sent)
+          await persistFrameMarks(own, sent)
           await recordReadOutput(own, 'read text', 'read', 'src/a.ts', [])
           assert.equal(readFileSync(file, 'utf8'), before)
           assert.ok(
@@ -12763,7 +12776,7 @@ describe('working-set GC decision and strict state', () => {
       const parentRecord = JSON.parse(readFileSync(path, 'utf8'))
       const sent = 'a'.repeat(64)
       await persistWorkingSet(childScope, wsState(childScope, { turn_seq: 1 }))
-      await persistInjectionMarks(childScope, sent)
+      await persistFrameMarks(childScope, sent)
       await recordReadOutput(childScope, 'read text', 'read', 'src/a.ts', [])
       const saved = JSON.parse(readFileSync(path, 'utf8'))
       assert.deepEqual(saved.working_set, parentRecord.working_set)
@@ -12863,7 +12876,7 @@ describe('working-set GC decision and strict state', () => {
 
       // A later session at epoch 0 still replaces an ended one's epoch-3 record.
       wsParent(root, wsState(ended, { session_id: 'gone', epoch: 3 }))
-      await persistInjectionMarks(scope, 'b'.repeat(64))
+      await persistFrameMarks(scope, 'b'.repeat(64))
       const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
       assert.equal(saved.session_id, scope.sessionId)
       assert.equal(saved.last_injected_fingerprint, 'b'.repeat(64))
@@ -13391,7 +13404,7 @@ describe('working-set GC decision and strict state', () => {
     ],
     [
       'persistInjectionMarks',
-      async (scope) => persistInjectionMarks(scope, 'a'.repeat(64))
+      async (scope) => persistFrameMarks(scope, 'a'.repeat(64))
     ]
   ]
   for (const [label, makeState] of [
@@ -13467,7 +13480,7 @@ describe('working-set GC decision and strict state', () => {
     ],
     [
       'persistInjectionMarks',
-      async (scope) => persistInjectionMarks(scope, 'a'.repeat(64)),
+      async (scope) => persistFrameMarks(scope, 'a'.repeat(64)),
       (saved) => assert.equal(saved.last_injected_fingerprint, 'a'.repeat(64))
     ]
   ]) {
@@ -15234,19 +15247,19 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       // A hook loads the record before any mark exists...
       const stale = await loadWorkingSet(scope)
       // ...a parallel hook delivers and marks a frame...
-      await persistInjectionMarks(scope, 'b'.repeat(64))
+      await persistFrameMarks(scope, 'b'.repeat(64))
       // ...and the first hook persists its stale whole-state snapshot.
       await persistWorkingSet(scope, stale)
       const saved = await loadWorkingSet(scope)
       assert.equal(saved.last_injected_fingerprint, 'b'.repeat(64))
       // The never-injected sentinel from a stale snapshot never wins, while a
       // real new mark always does.
-      await persistInjectionMarks(scope, '0'.repeat(64))
+      await persistFrameMarks(scope, '0'.repeat(64))
       assert.equal(
         (await loadWorkingSet(scope)).last_injected_fingerprint,
         'b'.repeat(64)
       )
-      await persistInjectionMarks(scope, 'c'.repeat(64))
+      await persistFrameMarks(scope, 'c'.repeat(64))
       assert.equal(
         (await loadWorkingSet(scope)).last_injected_fingerprint,
         'c'.repeat(64)
@@ -15263,7 +15276,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       const scope = wsScope(root)
       wsParent(root, wsState(scope))
       const stale = await loadWorkingSet(scope)
-      await persistInjectionMarks(scope, 'b'.repeat(64), 'd'.repeat(64))
+      await persistFrameMarks(scope, 'b'.repeat(64), 'd'.repeat(64))
       // A stale snapshot has '' as its never-delivered sentinel: the held
       // delivered fingerprint must survive the whole-state merge.
       await persistWorkingSet(scope, stale)
@@ -15290,7 +15303,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       const origError = console.error
       console.error = (...args) => warnings.push(args.join(' '))
       try {
-        await persistInjectionMarks(scope, 'f'.repeat(64))
+        await persistFrameMarks(scope, 'f'.repeat(64))
       } finally {
         console.error = origError
       }
@@ -15328,7 +15341,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       const origError = console.error
       console.error = (...args) => warnings.push(args.join(' '))
       try {
-        await persistInjectionMarks(scope, 'a'.repeat(64))
+        await persistFrameMarks(scope, 'a'.repeat(64))
       } finally {
         console.error = origError
       }
@@ -15367,7 +15380,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       const origError = console.error
       console.error = (...args) => warnings.push(args.join(' '))
       try {
-        await persistInjectionMarks(scope, 'c'.repeat(64))
+        await persistFrameMarks(scope, 'c'.repeat(64))
       } finally {
         console.error = origError
       }
@@ -15401,7 +15414,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       const origError = console.error
       console.error = (...args) => warnings.push(args.join(' '))
       try {
-        await persistInjectionMarks(scope, 'a'.repeat(64))
+        await persistFrameMarks(scope, 'a'.repeat(64))
       } finally {
         console.error = origError
       }
@@ -15435,14 +15448,14 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       }
       const [first, second] = roots.map((root) => wsScope(root))
       // Same warning key twice: one line.
-      await persistInjectionMarks(first, 'a'.repeat(64))
-      await persistInjectionMarks(first, 'a'.repeat(64))
+      await persistFrameMarks(first, 'a'.repeat(64))
+      await persistFrameMarks(first, 'a'.repeat(64))
       assert.equal(
         warnings.filter((line) => line.includes('newer epoch')).length,
         1
       )
       // A different key is a different warning.
-      await persistInjectionMarks(second, 'a'.repeat(64))
+      await persistFrameMarks(second, 'a'.repeat(64))
       assert.equal(
         warnings.filter((line) => line.includes('newer epoch')).length,
         2
@@ -15463,7 +15476,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       const origError = console.error
       console.error = (...args) => warnings.push(args.join(' '))
       try {
-        await persistInjectionMarks(scope, 'a'.repeat(64))
+        await persistFrameMarks(scope, 'a'.repeat(64))
       } finally {
         console.error = origError
       }
@@ -15506,7 +15519,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         roots: [wsNode('file:stale.ts', 'file', { path: 'stale.ts' })]
       })
       const sent = 'a'.repeat(64)
-      await persistInjectionMarks(scope, sent)
+      await persistFrameMarks(scope, sent)
       const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
       assert.equal(saved.last_injected_fingerprint, sent)
       assert.deepEqual(saved.roots, [])
@@ -17479,7 +17492,7 @@ describe('workingSetInjection', () => {
       try {
         // A non-HEX64 mark is the remaining reachable validation rejection:
         // resolved states restart blank instead of rejecting.
-        await persistInjectionMarks(scope, 'not-a-hash')
+        await persistFrameMarks(scope, 'not-a-hash')
       } finally {
         console.error = original
       }

@@ -87,7 +87,7 @@ import {
   extractFilePaths,
   PREFETCH_MAX_CHARS,
   sessionContextHandler,
-  persistInjectionMarks,
+  persistFrameMarks,
   recordSessionParent,
   sessionOwnParent,
   readActiveTaskId,
