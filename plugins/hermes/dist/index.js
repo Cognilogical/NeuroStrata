@@ -7550,8 +7550,6 @@ function goldenRulesBlock(lines) {
 /** Copilot CLI joins the texts of all hooks of a tool call and cuts the end
  *  without a word: 10,240 characters, measured on 1.0.129. Ours goes first. */
 const COPILOT_TOOL_HOOK_LIMIT = 10_240;
-/** The longest text of one Copilot CLI session start tried; it arrived whole. */
-const COPILOT_START_ROOM = 40_000;
 /** Where a host is known to cut a longer hook text: Claude Code takes 10,000
  *  characters, Codex about 2,500 tokens (3 bytes each here). */
 function hookHardLimit(harness, event) {
@@ -7575,8 +7573,9 @@ export function hookRoom(harness, event) {
         (harness === 'github-cli' && event === 'preToolUse'))
         return 0;
     return (hookHardLimit(harness, event) ??
+        // 200,000 characters arrived whole there on 1.0.129.
         (harness === 'github-cli' && /^sessionstart$/i.test(event)
-            ? COPILOT_START_ROOM
+            ? Infinity
             : PREFETCH_MAX_CHARS));
 }
 /** Whose limits hold for `event`: Copilot CLI's for a session start of Claude
@@ -7652,24 +7651,10 @@ export async function rulesForHook(opts) {
             opts.onNone?.();
             return '';
         }
-        // The rules shown, with the others named.
-        const show = (rules, max) => {
-            const rest = reply.rules.filter((rule) => !rules.includes(rule));
-            return render({ ...reply, rules, notShown: rest.map(({ id }) => id) }, max);
-        };
-        let shown = [];
-        for (const rule of reply.rules)
-            if (show([...shown, rule], room) !== null)
-                shown.push(rule);
-        // A rule that this room can't take even by itself would never come.
-        const tooLong = reply.rules.find((rule) => !shown.includes(rule) && show([rule], room) === null);
-        if (tooLong)
-            shown = reply.rules.filter((rule) => shown.includes(rule) || rule === tooLong);
-        const text = show(shown, Infinity) ?? '';
         const emptied = contextEmptied;
         contextEmptied = false;
-        await confirmAfterWrite({}, () => recordShown(namespace, sessionId, agentId, shown, emptied));
-        return text;
+        await confirmAfterWrite({}, () => recordShown(namespace, sessionId, agentId, reply.rules, emptied));
+        return render(reply, Infinity) ?? '';
     };
     const ask = async (maxBytes) => {
         const left = deadlineMs === undefined

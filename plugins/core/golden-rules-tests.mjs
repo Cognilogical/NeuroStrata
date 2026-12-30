@@ -1135,7 +1135,7 @@ describe('Golden Rules asked from the daemon', () => {
       assert.equal(hookRoom('claude', 'SessionStart'), 10000)
       assert.equal(hookRoom('codex', 'PostToolUse'), 7500)
       assert.equal(hookRoom('github-cli', 'postToolUse'), 10240)
-      assert.equal(hookRoom('github-cli', 'sessionStart'), 40000)
+      assert.equal(hookRoom('github-cli', 'sessionStart'), Infinity)
       assert.equal(hookRoom('opencode', 'SessionStart'), 6500)
       assert.equal(hookRoom('github-cli', 'preToolUse'), 0)
       for (const name of ['Stop', 'SubagentStop', 'SessionEnd', 'PreCompact'])
@@ -1403,13 +1403,31 @@ describe('Golden Rules asked from the daemon', () => {
             })
           })
 
-      it('only a rule too long by itself takes a start past the proven size', () =>
-        withHook([RULE, rule('huge', 41000)], async ({ core }) => {
-          const start = await run(core, 'sessionStart')
-          assert.match(start, /Claim a task first/)
-          assert.ok(start.includes('x'.repeat(41000)))
-          assert.equal(await run(core, 'postToolUse'), '')
-        }))
+      for (const sizes of [
+        [39900, 9000, 9000, 9000, 9000],
+        [30000, 15000],
+        [12000, 12000, 12000, 12000]
+      ])
+        for (const source of ['new', 'resume'])
+          it(`a start brings every rule whole, once, in order: ${sizes.join(' + ')}, ${source}`, () => {
+            const rules = sizes.map((size, i) =>
+              rule(`long-${i}`, size, 'abcde'[i])
+            )
+            return withHook(rules, async ({ core, daemon }) => {
+              const start = await run(core, 'sessionStart', 4000, { source })
+              const at = rules.map(({ text }) => start.indexOf(text))
+              assert.ok(!at.includes(-1), String(at))
+              assert.deepEqual(
+                at,
+                [...at].sort((x, y) => x - y)
+              )
+              for (const { text } of rules)
+                assert.equal(start.split(text).length, 2)
+              assert.ok(!start.includes('Not Shown'))
+              assert.equal(daemon.settled.length, daemon.recorded.length)
+              assert.equal(await run(core, 'postToolUse'), '')
+            })
+          })
 
       it('a start whose write fails leaves every rule owed', () =>
         withHook([RULE, rule('big', 12000)], async ({ core, daemon }) => {
@@ -1417,22 +1435,6 @@ describe('Golden Rules asked from the daemon', () => {
           await core.addHookRules('github-cli', 'sessionStart', event, {})
           assert.deepEqual(daemon.settled, [])
         }))
-
-      it('a session start brings three long rules; a fourth is named', () =>
-        withHook(
-          ['a', 'b', 'c', 'd'].map((id) => rule(id, 12000, id)),
-          async ({ core, daemon }) => {
-            const start = await run(core, 'sessionStart')
-            assert.ok(start.includes('a'.repeat(12000)))
-            assert.ok(start.includes('b'.repeat(12000)))
-            assert.ok(start.includes('c'.repeat(12000)))
-            assert.ok(!start.includes('ddd'))
-            assert.ok(start.length <= 40000)
-            assert.match(start, /count=1 \| ids:d\b/)
-            assert.match(await run(core, 'postToolUse'), /count=1 \| ids:d \|/)
-            assert.equal(daemon.settled.length, 3)
-          }
-        ))
     })
 
     it('a session start without room for rules says when they come, if that fits', () =>
@@ -1448,7 +1450,7 @@ describe('Golden Rules asked from the daemon', () => {
         assert.equal(await run('claude', 'SessionStart', 9990), '')
         assert.equal(await run('claude', 'PostToolUse', 9950), '')
         // No known hard limit: the line always fits.
-        assert.equal(await run('github-cli', 'sessionStart', 40000), LATER)
+        assert.equal(await run('opencode', 'SessionStart', 6500), LATER)
         assert.deepEqual(daemon.calls, [])
       }))
 

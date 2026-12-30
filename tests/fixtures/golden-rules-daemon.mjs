@@ -800,21 +800,23 @@ export function hookRunnerRulesTests({
             assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
           }))
 
-  test(`${label}: a clear without room for rules, its report skipped, still resets the record`, () =>
-    withHooks(async ({ state, hook }) => {
-      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
-      state.reportReply = {
-        ok: true,
-        skipped: 'the session file could not be read',
-        handoffs: [{ task_id: 't-1', note: 'h'.repeat(41000) }]
-      }
-      const start = text(await hook('SessionStart', { source: 'clear' }))
-      assert.ok(start.includes('h'.repeat(41000)))
-      assert.ok(!start.includes(RULE.text))
-      assert.equal(state.calls.length, 1)
-      assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
-      assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
-    }))
+  // Copilot CLI's start (resumeKeepsText false) has no limit.
+  if (resumeKeepsText)
+    test(`${label}: a clear without room for rules, its report skipped, still resets the record`, () =>
+      withHooks(async ({ state, hook }) => {
+        assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+        state.reportReply = {
+          ok: true,
+          skipped: 'the session file could not be read',
+          handoffs: [{ task_id: 't-1', note: 'h'.repeat(20000) }]
+        }
+        const start = text(await hook('SessionStart', { source: 'clear' }))
+        assert.ok(start.includes('h'.repeat(20000)))
+        assert.ok(!start.includes(RULE.text))
+        assert.equal(state.calls.length, 1)
+        assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
+        assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
+      }))
 
   if (!resumeKeepsText) {
     test(`${label}: a resume brings the rule, the frame and the handoff note again, each once`, () =>
@@ -935,15 +937,20 @@ export function hookRunnerRulesTests({
         assert.equal(notes(shown), 1, shown)
       }))
 
-    test(`${label}: such a note without room is named, and the rules stay whole`, () =>
-      withHooks(async (h) => {
-        const note = 'n'.repeat(41_000)
-        h.state.reportReply = { ok: true, handoffs: [{ task_id: 't-1', note }] }
-        const shown = await lateStart(h)
-        assert.equal(shown.split(RULE.text).length, 2, shown)
-        assert.ok(!shown.includes('nnn'), shown)
-        assert.match(shown, /neurostrata_task_get: t-1$/)
-      }))
+    // Copilot CLI's start (resumeKeepsText false) has no limit.
+    if (resumeKeepsText)
+      test(`${label}: such a note without room is named, and the rules stay whole`, () =>
+        withHooks(async (h) => {
+          const note = 'n'.repeat(20_000)
+          h.state.reportReply = {
+            ok: true,
+            handoffs: [{ task_id: 't-1', note }]
+          }
+          const shown = await lateStart(h)
+          assert.equal(shown.split(RULE.text).length, 2, shown)
+          assert.ok(!shown.includes('nnn'), shown)
+          assert.match(shown, /neurostrata_task_get: t-1$/)
+        }))
 
     test(`${label}: a daemon that answers only after the reply leaves the note to the next hook`, () =>
       withHooks(async ({ state, hook }) => {
