@@ -29,6 +29,26 @@ pub(super) const TOPOLOGY_KEYS: [&str; 5] = [
     "reason",
 ];
 
+/// The metadata keys that declare edges, in declaration order: the key, the
+/// relation it makes, and whether the edge points from the row at the target.
+pub(super) const RELATION_KEYS: [(&str, &str, bool); 5] = [
+    ("related_to", "RELATES_TO", true),
+    ("contained_by", "CONTAINS", false),
+    ("governs", "GOVERNS", true),
+    // Vocabulary v10: a memory extracted from a completed task declares it,
+    // and the edge points memory -> task (self_to_target).
+    ("extracted_from", "EXTRACTED_FROM", true),
+    ("depends_on", "DEPENDS_ON", true),
+];
+
+/// The metadata key that declares `rel_type`.
+pub(super) fn relation_key(rel_type: &str) -> Option<&'static str> {
+    RELATION_KEYS
+        .iter()
+        .find(|(_, rel, _)| *rel == rel_type)
+        .map(|(key, _, _)| *key)
+}
+
 /// Validates a memory payload's metadata shape and extracts edge specs.
 /// Returns the valid edge specs and any shape warnings (never rejects the write).
 pub(super) fn parse_edge_specs(
@@ -62,15 +82,7 @@ pub(super) fn parse_edge_specs(
     }
 
     // (C) relation keys in existing order
-    for (key, rel_type, points_at_target) in [
-        ("related_to", "RELATES_TO", true),
-        ("contained_by", "CONTAINS", false),
-        ("governs", "GOVERNS", true),
-        // Vocabulary v10: a memory extracted from a completed task declares it,
-        // and the edge points memory -> task (self_to_target).
-        ("extracted_from", "EXTRACTED_FROM", true),
-        ("depends_on", "DEPENDS_ON", true),
-    ] {
+    for (key, rel_type, points_at_target) in RELATION_KEYS {
         match payload.metadata.get(key) {
             None => { /* absent: ok */ }
             Some(Value::Array(arr)) if arr.is_empty() => { /* empty: ok */ }
@@ -1042,8 +1054,8 @@ pub(super) fn read_in_batches<T>(
     (found, unread, batch_error)
 }
 
-/// The namespace and memory type of each of `ids` that exists outside
-/// quarantine. An id that cannot be read is an error, so reading stops there.
+/// The memory type of each of `ids` that exists outside quarantine. An id
+/// that cannot be read is an error, so reading stops there.
 pub(super) fn linked_nodes(
     conn: &Connection,
     ids: &BTreeSet<String>,
@@ -1255,15 +1267,28 @@ fn resolve_inferred(
     pick_declared_target(namespace, active_gen, path, &found_ids)
 }
 
-/// Whether a short id names exactly one of `known_ids`: it must be at least 7
-/// bytes long, and exactly one id may start with it. The ids that start with
-/// it sort together right after it, so two looks are enough.
+/// The fewest bytes a short id needs to name a row.
+pub(super) const SHORT_ID_MIN_BYTES: usize = 7;
+
+/// The short-id rule: a short id names a row when it is at least
+/// `SHORT_ID_MIN_BYTES` long and exactly one known id starts with it.
+/// `count_starting_with` counts the known ids that start with it; a count
+/// stopped at 2 is enough. It is not called for a short id that is too short.
+pub(super) fn short_id_names_one_by(
+    short_id: &str,
+    count_starting_with: impl FnOnce(&str) -> usize,
+) -> bool {
+    short_id.len() >= SHORT_ID_MIN_BYTES && count_starting_with(short_id) == 1
+}
+
+/// `short_id_names_one_by` over a set of known ids. The ids that start with
+/// the short id sort together right after it, so two looks are enough.
 pub(super) fn short_id_names_one(known_ids: &BTreeSet<String>, short_id: &str) -> bool {
-    short_id.len() >= 7
-        && known_ids
+    short_id_names_one_by(short_id, |short_id| {
+        known_ids
             .range(short_id.to_string()..)
+            .take_while(|id| id.starts_with(short_id))
             .take(2)
-            .filter(|id| id.starts_with(short_id))
             .count()
-            == 1
+    })
 }

@@ -15,6 +15,7 @@ use super::parse_metadata_or_warn;
 use super::plan_hygiene_row;
 use super::reject_embedded_namespace;
 use super::reject_quarantine_namespace;
+use super::relation_key;
 use super::resolve_declared_targets;
 use super::short_id_names_one;
 use super::split_scoped_id;
@@ -1187,23 +1188,17 @@ impl LadybugStore {
         namespace: &str,
         rows: &[SearchResult],
     ) -> Result<Vec<serde_json::Value>> {
-        // The links each row declares: the metadata key, the relation, and the
-        // target as written.
+        // The links each row declares, read by `edge_specs` as the broken-link
+        // check reads them: the metadata key, the relation, and the target as
+        // written. A blank target, or a qualified one with an empty half, is
+        // no link to either check.
         let links = |row: &SearchResult| {
-            let mut links = Vec::new();
-            for (key, rel_type) in [
-                ("related_to", "RELATES_TO"),
-                ("contained_by", "CONTAINS"),
-                ("governs", "GOVERNS"),
-                ("extracted_from", "EXTRACTED_FROM"),
-                ("depends_on", "DEPENDS_ON"),
-            ] {
-                let targets = row.payload.metadata.get(key).and_then(|v| v.as_array());
-                for target in targets.into_iter().flatten().filter_map(|v| v.as_str()) {
-                    links.push((key, rel_type, target.to_string()));
-                }
-            }
-            links
+            edge_specs(&row.payload.metadata)
+                .into_iter()
+                .filter_map(|spec| {
+                    relation_key(spec.rel_type).map(|key| (key, spec.rel_type, spec.target_id))
+                })
+                .collect::<Vec<_>>()
         };
         let targets = rows
             .iter()
@@ -1227,8 +1222,10 @@ impl LadybugStore {
             // edge endpoint roles
             let source_type = &r.payload.memory_type;
             for (key, rel_type, target) in links(r) {
-                // A target that does not resolve contributes no warning; the
-                // broken-link check reports it.
+                // A target that does not resolve contributes no warning. The
+                // broken-link check reports it, unless it is a short id (at
+                // least 7 bytes, the start of exactly one known id): neither
+                // check reports that one.
                 let Some(target_type) = types.get(&target) else {
                     continue;
                 };
@@ -1245,13 +1242,14 @@ impl LadybugStore {
     }
 
     /// The memory type of each declared target that resolves, keyed by the
-    /// target as written. Targets resolve as in the broken-link check
-    /// (`dangling_edges`), so both checks judge the same row; a target that
-    /// is missing, ambiguous or whose resolution read failed has no type
-    /// here, and a resolved target whose type cannot be read fails the call.
-    /// The short-id
-    /// rule is not applied: it only keeps a link off the broken list and names
-    /// no row, and a write makes no edge for it.
+    /// target as written. Targets resolve by the same rules as the broken-link
+    /// check (`dangling_edges`), so against the same stored rows both checks
+    /// judge the same row. Each check reads in its own store turn, so a
+    /// generation published between two calls can change what they read. A
+    /// target that is missing, ambiguous or whose resolution read failed has
+    /// no type here, and a resolved target whose type cannot be read fails
+    /// the call. The short-id rule is not applied: it only keeps a link off
+    /// the broken list and names no row, and a write makes no edge for it.
     ///
     /// Quarantine rows are never found. Nothing to read takes no turn, so
     /// when no row of the list links outside quarantine, a busy store cannot

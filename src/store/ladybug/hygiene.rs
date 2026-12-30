@@ -26,6 +26,8 @@ use super::escape_ladybug_string;
 use super::exact_target_exists;
 use super::hygiene_meta_archived;
 use super::resolve_target_on_write;
+use super::short_id_names_one;
+use super::short_id_names_one_by;
 use super::Connection;
 use super::HashMap;
 use super::HashSet;
@@ -90,7 +92,8 @@ pub(super) trait HygieneView {
     fn is_known(&self, id: &str) -> bool;
     /// What the database says about a target that is not a live row here.
     fn target(&self, t: &str) -> HygieneTarget;
-    /// A long target that exactly one live row id of this namespace starts with.
+    /// A short id that names exactly one live row of this namespace, by the
+    /// short-id rule (`short_id_names_one_by`).
     fn unique_prefix(&self, t: &str) -> bool;
     /// The relationship `from -[rel]-> to` is already stored.
     fn edge_exists(&self, from: &str, to: &str, rel: &'static str) -> bool;
@@ -155,40 +158,40 @@ impl HygieneView for LiveView<'_, '_> {
     }
 
     fn unique_prefix(&self, t: &str) -> bool {
-        if t.len() < 7 {
-            return false;
-        }
-        let q = format!(
-            "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id STARTS WITH '{}' RETURN m.metadata",
-            escape_ladybug_string(self.namespace),
-            escape_ladybug_string(t)
-        );
-        match self.conn.query(&q) {
-            Ok(res) => {
-                let mut live = 0usize;
-                for row in res {
-                    let row = match row.row_result() {
-                        Ok(row) => row,
-                        Err(e) => {
-                            // Disposition: mirror this query's failure handling (record the failure).
-                            self.fail("looking up ids by prefix", e);
-                            return false;
-                        }
-                    };
-                    if !hygiene_meta_archived(&format!("{}", row[0])) {
-                        live += 1;
-                        if live > 1 {
-                            break;
+        short_id_names_one_by(t, |t| {
+            let q = format!(
+                "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id STARTS WITH '{}' RETURN m.metadata",
+                escape_ladybug_string(self.namespace),
+                escape_ladybug_string(t)
+            );
+            // A failed read counts no id, so the short id names nothing.
+            match self.conn.query(&q) {
+                Ok(res) => {
+                    let mut live = 0usize;
+                    for row in res {
+                        let row = match row.row_result() {
+                            Ok(row) => row,
+                            Err(e) => {
+                                // Disposition: mirror this query's failure handling (record the failure).
+                                self.fail("looking up ids by prefix", e);
+                                return 0;
+                            }
+                        };
+                        if !hygiene_meta_archived(&format!("{}", row[0])) {
+                            live += 1;
+                            if live > 1 {
+                                break;
+                            }
                         }
                     }
+                    live
                 }
-                live == 1
+                Err(e) => {
+                    self.fail("looking up ids by prefix", e);
+                    0
+                }
             }
-            Err(e) => {
-                self.fail("looking up ids by prefix", e);
-                false
-            }
-        }
+        })
     }
 
     fn edge_exists(&self, from: &str, to: &str, rel: &'static str) -> bool {
@@ -223,14 +226,7 @@ impl HygieneView for PrefetchedView {
         self.targets.get(t).copied().unwrap_or_default()
     }
     fn unique_prefix(&self, t: &str) -> bool {
-        t.len() >= 7
-            && self
-                .known_ids
-                .range(t.to_string()..)
-                .take_while(|x| x.starts_with(t))
-                .take(2)
-                .count()
-                == 1
+        short_id_names_one(&self.known_ids, t)
     }
     fn edge_exists(&self, from: &str, to: &str, rel: &'static str) -> bool {
         self.existing

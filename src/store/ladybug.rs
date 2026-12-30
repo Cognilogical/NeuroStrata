@@ -731,10 +731,12 @@ use self::edges::parse_edge_specs;
 use self::edges::pick_declared_target;
 use self::edges::reconcile_contains_parents_on;
 use self::edges::reconcile_declared_edges_on;
+use self::edges::relation_key;
 use self::edges::resolve_declared_targets;
 #[cfg(test)]
 use self::edges::resolve_declared_targets_with;
 use self::edges::short_id_names_one;
+use self::edges::short_id_names_one_by;
 use self::edges::strip_vault_provenance;
 use self::edges::write_shape_warnings;
 use self::edges::EdgeCitations;

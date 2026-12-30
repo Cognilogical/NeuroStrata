@@ -98,6 +98,39 @@ async fn shape_warnings_behind_a_held_turn_report_busy() {
     drop(held);
 }
 
+/// A blank target, or a qualified one with an empty half, is no link to the
+/// broken-link check, so the shape check neither looks it up nor judges its
+/// role: its warnings come back while another caller holds the turn.
+#[tokio::test]
+async fn shape_warnings_skip_targets_the_broken_link_check_drops() {
+    let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+    let (_dir, store) = fresh_store().await;
+    let row = serde_json::json!({
+        "content": "a", "user_id": "u", "location": "", "location_lines": "",
+        "memory_type": "context",
+        "metadata": {
+            "governs": ["probe::", "::x", "", "  "],
+            "related_to": ["probe::", "::x", ""],
+        },
+    });
+    let row = SearchResult {
+        id: "a".to_string(),
+        score: 0.0,
+        payload: serde_json::from_value(row).unwrap(),
+        evidence: None,
+    };
+    assert!(edge_specs(&row.payload.metadata).is_empty());
+    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
+    drop(held);
+    assert!(
+        !warnings.iter().any(|w| w["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("endpoint role mismatch"))),
+        "{warnings:?}"
+    );
+}
+
 /// A list whose rows declare no links, or link only into quarantine, needs no
 /// store turn: its warnings come back while another caller holds it.
 #[tokio::test]
@@ -115,8 +148,7 @@ async fn shape_warnings_without_links_need_no_turn() {
         evidence: None,
     };
     // A link into quarantine resolves to nothing, as in the broken-link
-    // check, so it needs no
-    // turn either.
+    // check, so it needs no turn either.
     let mut linked = row.clone();
     linked.id = "b".to_string();
     linked.payload.metadata = serde_json::json!({

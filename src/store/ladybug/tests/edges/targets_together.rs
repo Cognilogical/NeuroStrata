@@ -841,6 +841,26 @@ fn a_short_id_names_one_id_as_counting_them_all_does() {
     assert_eq!(answers.len(), 2, "both answers occur");
 }
 
+/// The one short-id rule every caller uses: at least 7 bytes, and exactly one
+/// known id starts with it. A short id that is too short is never counted.
+#[test]
+fn the_short_id_rule_needs_seven_bytes_and_one_match() {
+    let known: std::collections::BTreeSet<String> = ["uvwxyz-1", "shared-1", "shared-2"]
+        .map(str::to_string)
+        .into();
+    // Length 6 vs 7: the same unique match counts only from 7 bytes.
+    assert!(!short_id_names_one(&known, "uvwxyz"));
+    assert!(short_id_names_one(&known, "uvwxyz-"));
+    assert!(!short_id_names_one_by("uvwxyz", |_| panic!("not counted")));
+    assert!(short_id_names_one_by("uvwxyz-", |_| 1));
+    // Ambiguous: two ids start with it.
+    assert!(!short_id_names_one(&known, "shared-"));
+    assert!(!short_id_names_one_by("shared-", |_| 2));
+    // None: no id starts with it.
+    assert!(!short_id_names_one(&known, "missing"));
+    assert!(!short_id_names_one_by("missing", |_| 0));
+}
+
 /// Types are read past one batch: more resolvable rows than one batch holds
 /// all get their type.
 #[tokio::test]
