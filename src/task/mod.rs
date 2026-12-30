@@ -48323,10 +48323,7 @@ mod tests {
         /// in two namespaces would.
         get_many_twin: Option<(String, String, MemoryPayload)>,
         fail_namespaces: bool,
-        /// Fail every memory search asking for at least this many rows, as a
-        /// busy store refuses one (`Some(0)` fails them all).
-        fail_search_from: Option<usize>,
-        /// How many searches `fail_search_from` refused.
+        /// How many searches `fail_search` or `fail_search_over_limit` refused.
         search_failures: std::sync::atomic::AtomicUsize,
         /// Fail every vector search.
         fail_search: bool,
@@ -48368,7 +48365,6 @@ mod tests {
                 fail_get_many_namespace: None,
                 get_many_twin: None,
                 fail_namespaces: false,
-                fail_search_from: None,
                 search_failures: std::sync::atomic::AtomicUsize::new(0),
                 fail_search: false,
                 fail_search_over_limit: None,
@@ -48429,12 +48425,9 @@ mod tests {
             include_tasks: bool,
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
-            if self.fail_search_from.is_some_and(|from| limit >= from) {
+            if self.fail_search || self.fail_search_over_limit.is_some_and(|max| limit > max) {
                 self.search_failures
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                anyhow::bail!("injected search failure");
-            }
-            if self.fail_search || self.fail_search_over_limit.is_some_and(|max| limit > max) {
                 anyhow::bail!("injected search failure");
             }
             self.inner

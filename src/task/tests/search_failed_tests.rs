@@ -46,10 +46,12 @@ async fn store_with_fact() -> Arc<dyn VectorStore> {
     store
 }
 
-/// A store over `inner` whose searches for at least `from` rows fail.
+/// A store over `inner` whose searches for at least `from` rows fail, as a
+/// busy store refuses one (`0` fails them all).
 fn failing_from(inner: &Arc<dyn VectorStore>, from: usize) -> Arc<dyn VectorStore> {
     Arc::new(FaultStore {
-        fail_search_from: Some(from),
+        fail_search: from == 0,
+        fail_search_over_limit: from.checked_sub(1),
         ..FaultStore::new(inner.clone())
     })
 }
