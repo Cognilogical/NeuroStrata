@@ -40,6 +40,107 @@ async fn session_event_authorizes_the_folder_like_the_session_file() {
     assert!(!foreign.path().join(".NeuroStrata").exists());
 }
 
+/// A session file that is there but cannot be read skips the report with its
+/// own reason and an `error`, so the plugin sends it again: nothing is
+/// applied, and the folder is not called unauthorized.
+#[tokio::test]
+async fn an_unreadable_session_file_skips_the_report_without_refusing_the_folder() {
+    let f = fixture().await;
+    let wt = f.repo.path().to_string_lossy().into_owned();
+    seed(&f.store, "t-unreadable", ("ses-u", None), &wt, NOW).await;
+    let path = active_session_path(&super::super::super::resolve_session_root_dir(
+        f.repo.path(),
+    ));
+    crate::task::FAILING_SESSION_READS
+        .lock()
+        .unwrap()
+        .push(path.clone());
+    let skipped = send(&f, "admin", event("end", "ses-u", &wt), NOW + 5).await;
+    crate::task::FAILING_SESSION_READS
+        .lock()
+        .unwrap()
+        .retain(|p| p != &path);
+    assert_eq!(
+        skipped["skipped"],
+        json!(SESSION_FILE_UNREADABLE),
+        "{skipped}"
+    );
+    // The `error` makes the plugin keep the report and send it again.
+    assert!(skipped["error"].is_string(), "{skipped}");
+    assert!(claim_of(&f.store, "t-unreadable").await.ended.is_none());
+
+    // Sent again once the file reads, the report is applied.
+    let applied = send(&f, "admin", event("end", "ses-u", &wt), NOW + 6).await;
+    assert!(applied["error"].is_null(), "{applied}");
+    assert!(applied["skipped"].is_null(), "{applied}");
+    assert!(claim_of(&f.store, "t-unreadable").await.ended.is_some());
+}
+
+/// The folder check's read works and the evidence read after it fails: the
+/// report still gets the retriable `error`, for an anonymous caller and for
+/// admin alike, and nothing is applied.
+#[tokio::test]
+async fn a_failed_evidence_read_is_retried_like_the_folder_check_read() {
+    let f = fixture().await;
+    let wt = f.repo.path().to_string_lossy().into_owned();
+    let path = active_session_path(&super::super::super::resolve_session_root_dir(
+        f.repo.path(),
+    ));
+    for (i, principal) in ["local-user", "admin"].into_iter().enumerate() {
+        let task = format!("t-evidence-{i}");
+        let session = format!("ses-e{i}");
+        seed(&f.store, &task, (session.as_str(), None), &wt, NOW).await;
+        // The first read (folder check) works; the second (evidence) fails.
+        crate::task::fail_session_read_at(&path, 1);
+        let skipped = send(&f, principal, event("end", &session, &wt), NOW + 5).await;
+        crate::task::session_read_failure_fired(&path);
+        assert_eq!(
+            skipped["skipped"],
+            json!(SESSION_FILE_UNREADABLE),
+            "{principal}: {skipped}"
+        );
+        assert!(skipped["error"].is_string(), "{principal}: {skipped}");
+        assert!(
+            claim_of(&f.store, &task).await.ended.is_none(),
+            "{principal}"
+        );
+    }
+
+    // A start that replaces an ended session moves nothing on a failed
+    // second read, and moves the claim once the read works.
+    seed(&f.store, "t-evidence-start", ("ses-old", None), &wt, NOW).await;
+    send(&f, "admin", event("end", "ses-old", &wt), NOW + 1).await;
+    assert!(claim_of(&f.store, "t-evidence-start").await.ended.is_some());
+    let mut start = event("start", "ses-new", &wt);
+    start["replaces"] = json!("ses-old");
+    crate::task::fail_session_read_at(&path, 1);
+    let skipped = send(&f, "admin", start.clone(), NOW + 5).await;
+    crate::task::session_read_failure_fired(&path);
+    assert_eq!(
+        skipped["skipped"],
+        json!(SESSION_FILE_UNREADABLE),
+        "{skipped}"
+    );
+    assert!(skipped["error"].is_string(), "{skipped}");
+    assert_eq!(
+        claim_of(&f.store, "t-evidence-start")
+            .await
+            .holder
+            .session_id,
+        "ses-old"
+    );
+    let moved = send(&f, "admin", start, NOW + 6).await;
+    assert!(moved["error"].is_null(), "{moved}");
+    assert_eq!(
+        claim_of(&f.store, "t-evidence-start")
+            .await
+            .holder
+            .session_id,
+        "ses-new",
+        "{moved}"
+    );
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn missing_fields_are_skipped_not_errors() {
