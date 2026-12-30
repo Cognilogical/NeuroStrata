@@ -1997,13 +1997,11 @@ test('a key shape right after an underscore is refused', () => {
 
 test('a public URL is not a path; a home folder after a URL host is', () => {
   const run = fakeRun({ scenarios: [] })
-  assert.deepEqual(
-    privacyProblems(
-      'See https://github.com/Cognilogical/NeuroStrata for it',
-      run
-    ),
-    []
-  )
+  for (const text of [
+    'See https://github.com/Cognilogical/NeuroStrata for it',
+    'see https://api.github.com/users/octocat'
+  ])
+    assert.deepEqual(privacyProblems(text, run), [], text)
   for (const text of [
     'see https://h/Users/shared/x',
     'see https://h/home/someone/x',
