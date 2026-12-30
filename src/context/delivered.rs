@@ -1006,11 +1006,11 @@ impl DeliveredLedger {
     /// lists: a late give-back, settlement or expiry skips a removed key.
     /// Does nothing once the scope left `epoch`, the one `current` was read
     /// in: the new context may hold a newer text.
-    pub fn drop_older_versions(
+    pub fn drop_older_versions<K: AsRef<[String]>>(
         &self,
         scope: &SessionScope,
         epoch: u64,
-        current: &HashMap<String, [String; 2]>,
+        current: &HashMap<String, K>,
     ) {
         let mut inner = self.lock();
         let state = inner.scopes.get_mut(scope);
@@ -1019,7 +1019,7 @@ impl DeliveredLedger {
             state.delivered.retain(|key, _| {
                 key.rsplit_once('#')
                     .and_then(|(id, _)| current.get(id))
-                    .is_none_or(|keep| keep.contains(key))
+                    .is_none_or(|keep| keep.as_ref().contains(key))
             });
         }
     }

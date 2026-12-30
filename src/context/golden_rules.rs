@@ -240,7 +240,9 @@ pub async fn golden_rules_plan(
     has_request_id: bool,
 ) -> String {
     use crate::context::delivered::delivery_key;
-    use crate::task::{golden_rule_entry, golden_rule_meta_key, select_golden_rules};
+    use crate::task::{
+        golden_rule_entry, golden_rule_keys, golden_rule_meta_key, select_golden_rules,
+    };
 
     if !has_request_id {
         return plan_reply(Vec::new(), Vec::new(), false, &[]);
@@ -378,8 +380,8 @@ pub async fn golden_rules_plan(
                 // version this reply has no room for. Safe before the record,
                 // whatever its outcome: in this epoch it can only send a rule
                 // again, and in a later one it does nothing.
-                let current = entries.iter().map(|e| (id_of(e), keys_of(e))).collect();
-                delivered.drop_older_versions(&rc.scope, rc.epoch, &current);
+                let current = entries.iter().map(|e| (id_of(e), golden_rule_keys(e)));
+                delivered.drop_older_versions(&rc.scope, rc.epoch, &current.collect());
             }
             if delivered.epoch(&rc.scope) != rc.epoch {
                 // A new context holds nothing: send as untracked, record nothing.

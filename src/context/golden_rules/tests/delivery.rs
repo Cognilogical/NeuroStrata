@@ -214,7 +214,7 @@ async fn golden_rules_and_create_share_delivery() {
 }
 
 #[cfg(test)]
-async fn snapshot(store: &Arc<dyn VectorStore>, ledger: &DeliveredLedger) -> String {
+pub(super) async fn snapshot(store: &Arc<dyn VectorStore>, ledger: &DeliveredLedger) -> String {
     crate::server::get_snapshot_with_delivery(
         json!({"namespace": NS, "session_id": "s1"}),
         store.clone(),

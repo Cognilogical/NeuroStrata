@@ -7101,6 +7101,24 @@ pub(crate) fn golden_rule_meta_key(entry: &Value) -> String {
     crate::context::delivered::delivery_key(id, &metadata_fingerprint(entry))
 }
 
+/// Every key a whole delivery of this version of a rule is held by: its
+/// metadata key, its text as this trigger and file touch show it, and its text
+/// as a claim shows it, the banner twice ([`golden_rule_entry`]).
+pub(crate) fn golden_rule_keys(entry: &Value) -> [String; 3] {
+    use crate::context::delivered::delivery_key;
+    let id = entry["id"].as_str().unwrap_or_default();
+    let banner = crate::rdf::provenance::presentation_prefix(&entry["metadata"]);
+    let mut text = entry["snippet"].as_str().unwrap_or_default();
+    while let Some(rest) = text.strip_prefix(&banner).filter(|_| !banner.is_empty()) {
+        text = rest;
+    }
+    [
+        golden_rule_meta_key(entry),
+        delivery_key(id, &format!("{banner}{text}")),
+        delivery_key(id, &format!("{banner}{banner}{text}")),
+    ]
+}
+
 /// Bytes of an entry's shown text: claim's Golden Rule cost.
 fn golden_snippet_bytes(entry: &Value) -> usize {
     entry
@@ -8152,6 +8170,12 @@ fn leave_out_delivered(
     for list in CONTEXT_MEMORY_LISTS {
         if let Some(rows) = context[list].as_array_mut() {
             rows.retain(|row| !held.contains(&field(row, "id").as_str()));
+            if list == "golden_rules" {
+                // Sent whole here, so an older version no longer counts, also
+                // when the rule changes back before the next hook asks.
+                let current = rows.iter().map(|r| (field(r, "id"), golden_rule_keys(r)));
+                ledger.drop_older_versions(scope, ledger.epoch(scope), &current.collect());
+            }
             for row in rows.iter() {
                 let id = field(row, "id");
                 // Mode-independent identity: a short delivery holds the same

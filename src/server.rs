@@ -2215,6 +2215,8 @@ pub(crate) async fn file_touch_plan(
     // Keys the decision above suppressed: kept out of the reply only while the
     // ledger still holds them (see the render/record step below).
     let mut suppressed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The keys of each Golden Rule among them that no claim has sent as it is now.
+    let mut rule_keys = std::collections::HashMap::new();
     for path in paths {
         let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
         let mut rows = Vec::new();
@@ -2276,6 +2278,19 @@ pub(crate) async fn file_touch_plan(
                         }
                         suppressed_keys.insert(key.clone());
                     }
+                    if crate::task::is_pinned_memory(&hit.metadata)
+                        || namespace == "global"
+                            && (matches!(hit.memory_type.as_str(), "rule" | "guard_rule")
+                                || crate::task::is_rule_prefixed_content(&hit.content))
+                    {
+                        let keys = crate::task::golden_rule_keys(&serde_json::json!({
+                            "id": hit.id, "metadata": hit.metadata, "snippet": row["content"],
+                        }));
+                        let claimed = |s| delivered.is_delivered(s, &keys[2]);
+                        if !scope.as_ref().is_some_and(claimed) {
+                            rule_keys.insert(hit.id.clone(), keys);
+                        }
+                    }
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
                 }
@@ -2323,6 +2338,9 @@ pub(crate) async fn file_touch_plan(
             .is_recorded()
         {
             reply["already_delivered"] = serde_json::json!(already_delivered);
+            // An older version of a rule sent whole here no longer counts.
+            rule_keys.retain(|_, keys| sent.contains(&keys[1]));
+            delivered.drop_older_versions(scope, epoch, &rule_keys);
         } else {
             // The context was cleared or compacted after the lookup, or a
             // wildcard recovery landed while it was in flight: nothing in it
@@ -9258,6 +9276,13 @@ async fn get_snapshot_reading_with_delivery(
     // rows the new context never got.
     if !stale_epoch {
         if let Some(lease) = &reply_lease {
+            // The Golden Rules section shows each rule whole, so an older
+            // version of one no longer counts.
+            let current = golden_rules.iter().map(|r| {
+                let entry = crate::task::golden_rule_entry(r, false);
+                (r.id.clone(), crate::task::golden_rule_keys(&entry))
+            });
+            delivered.drop_older_versions(&lease.scope, lease.epoch, &current.collect());
             let recorded = delivered.record_with_generation(
                 &lease.scope,
                 Some(lease.epoch),

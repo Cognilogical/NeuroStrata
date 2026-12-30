@@ -169,6 +169,98 @@ async fn a_rule_changed_back_after_a_claim_is_sent_again() {
     assert_eq!(texts(&back), strings(&["text A"]), "{back}");
 }
 
+/// As above, but no call here comes between B, which `shown_by` sends, and
+/// the change back: whatever showed B already dropped A.
+#[cfg(test)]
+async fn changed_back_before_the_next_call(shown_by: &str) {
+    let (_tmp, store, task) = store_with_task().await;
+    let ledger = started();
+    let write = |text: &'static str| put(&store, NS, "gr-back", "rule", text, governed_meta());
+    write("text A").await;
+    call(&store, &ledger, reporting("r1", &[])).await;
+    let held = call(&store, &ledger, reporting("r2", &["r1"])).await;
+    assert!(shown(&held).is_empty(), "{held}");
+    write("text B").await;
+    let got_b = show(&store, &ledger, &task, shown_by).await;
+    assert!(got_b.contains("text B"), "{got_b}");
+    write("text A").await;
+    let back = call(&store, &ledger, reporting("r3", &[])).await;
+    assert_eq!(shown(&back), strings(&["gr-back"]), "{back}");
+    assert!(texts(&back)[0].contains("text A"), "{back}");
+}
+
+/// The reply of a claim, task creation, snapshot or file touch on session `s1`.
+#[cfg(test)]
+async fn show(
+    store: &Arc<dyn VectorStore>,
+    ledger: &DeliveredLedger,
+    task: &str,
+    by: &str,
+) -> String {
+    let session = json!({"session_id": "s1"});
+    match by {
+        "claim" => claim_task(store, ledger, task, json!({})).await.to_string(),
+        "create" => create_task(store, ledger, session).await.to_string(),
+        "snapshot" => super::delivery::snapshot(store, ledger).await,
+        _ => touch(store, ledger, session).await.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn a_rule_changed_back_right_after_a_claim_is_sent_again() {
+    changed_back_before_the_next_call("claim").await;
+}
+
+#[tokio::test]
+async fn a_rule_changed_back_right_after_a_task_creation_is_sent_again() {
+    changed_back_before_the_next_call("create").await;
+}
+
+#[tokio::test]
+async fn a_rule_changed_back_right_after_a_snapshot_is_sent_again() {
+    changed_back_before_the_next_call("snapshot").await;
+}
+
+#[tokio::test]
+async fn a_rule_changed_back_right_after_a_file_touch_is_sent_again() {
+    changed_back_before_the_next_call("touch").await;
+}
+
+/// Dropping older versions costs no second copy of an unchanged rule, banner
+/// and all: what a claim or this trigger sent stays held, whatever follows.
+#[cfg(test)]
+#[tokio::test]
+async fn an_unchanged_rule_stays_held_whatever_shows_it_next() {
+    for first in ["claim", "create", "trigger"] {
+        for next in [
+            &["touch"][..],
+            &["snapshot", "touch"],
+            &["trigger", "touch"],
+            &["touch", "snapshot", "touch"],
+        ] {
+            let (_tmp, store, task) = store_with_task().await;
+            let ledger = started();
+            put(&store, NS, "gr-1", "rule", "text A", governed_meta()).await;
+            for step in [&[first][..], next].concat() {
+                if step == "trigger" {
+                    call(
+                        &store,
+                        &ledger,
+                        merged(reporting("t", &[]), json!({"pending": false})),
+                    )
+                    .await;
+                } else {
+                    show(&store, &ledger, &task, step).await;
+                }
+            }
+            let last = call(&store, &ledger, reporting("r9", &[])).await;
+            assert!(shown(&last).is_empty(), "{first}, {next:?}: {last}");
+            let touched = show(&store, &ledger, &task, "touch").await;
+            assert!(!touched.contains("text A"), "{first}, {next:?}: {touched}");
+        }
+    }
+}
+
 /// File touch records text B's text key only, on the main session.
 #[cfg(test)]
 #[tokio::test]
