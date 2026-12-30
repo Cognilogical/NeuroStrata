@@ -2917,6 +2917,15 @@ async fn add_related_rulings(
     }
 }
 
+/// The `claim` field of a task_claim reply: the past holders are left out
+/// ([`claim::leave_out_history`]); task_get with `include_history: true`
+/// returns them.
+fn claim_reply_view(task: Option<&Value>, now: i64) -> Value {
+    let mut view = claim::view_of(task, now);
+    claim::leave_out_history(&mut view);
+    view
+}
+
 /// Sent beside `related_rulings_already_delivered`: a context can be emptied,
 /// or a reply lost, without the daemon hearing of it.
 const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_task_get on its task_id and include_history: true.";
@@ -10974,7 +10983,7 @@ pub async fn task_claim_with_delivery(
                 "claimed": true,
                 "note": "already claimed by this session",
                 "task": task_summary(&id, &task.payload, false),
-                "claim": claim::view_of(task.payload.metadata.get("task"), now),
+                "claim": claim_reply_view(task.payload.metadata.get("task"), now),
             });
             // Unlike the notes, the holder may not have these yet: a
             // ruling can be tied to the task after the first claim, and a
@@ -11163,7 +11172,7 @@ pub async fn task_claim_with_delivery(
         "claimed": true,
         "transition": { "from": from.as_str(), "to": "in_progress" },
         "task": task_summary(&id, &task.payload, true),
-        "claim": claim::view_of(task.payload.metadata.get("task"), now),
+        "claim": claim_reply_view(task.payload.metadata.get("task"), now),
         "subagent_prompt_injection": subagent_prompt,
     });
     drop(_claim_guard);
@@ -12283,7 +12292,10 @@ pub async fn task_get_with_delivery(
     }
     let retired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
     label_history_row(&mut summary, &payload, retired);
-    let lease = claim::view_of(payload.metadata.get("task"), chrono::Utc::now().timestamp());
+    let mut lease = claim::view_of(payload.metadata.get("task"), chrono::Utc::now().timestamp());
+    if !include_history {
+        claim::leave_out_history(&mut lease);
+    }
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id, reply_principal).await;
     add_related_rulings(&mut reply, &store, &namespace, &id, reply_principal).await;
@@ -31554,7 +31566,7 @@ mod tests {
         assert_eq!(lease["live"], true, "{read}");
         assert_eq!(lease["claimed_at"], lease["seen_at"], "{read}");
         assert!(lease["ended"].is_null(), "{read}");
-        assert_eq!(lease["history"], json!([]), "{read}");
+        assert_eq!(lease["history_count"], json!(0), "{read}");
         // The task summary is unchanged beside it.
         assert_eq!(read["task"]["status"], "in_progress", "{read}");
 
@@ -31747,11 +31759,70 @@ mod tests {
             "the reply must not disclose the holder's session id: {repeat}"
         );
         assert_eq!(repeat["claim"]["assignee"], "agent-c", "{repeat}");
+        // The past holders are left out of a claim reply, only counted.
+        assert!(repeat["claim"].get("history").is_none(), "{repeat}");
+        assert_eq!(repeat["claim"]["history_count"], json!(1), "{repeat}");
+        let all: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": id, "namespace": "MyProj", "include_history": true }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let past = all["claim"]["history"].as_array().expect("history");
+        assert_eq!(past.len(), 1, "{all}");
+        assert!(past[0]["holder"].is_object(), "{all}");
         assert!(
-            repeat["claim"]["history"][0]["holder"]
-                .get("session_id")
-                .is_none(),
-            "the reply must not disclose a history holder's session id: {repeat}"
+            past[0]["holder"].get("session_id").is_none(),
+            "the reply must not disclose a history holder's session id: {all}"
+        );
+    }
+
+    /// task_get and task_claim leave the claim's past holders out by default
+    /// and count them; task_get with include_history returns them
+    /// (neurostrata-bmdc).
+    #[tokio::test]
+    async fn claim_history_is_sent_only_on_request() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        handle_task_update(
+            json!({ "id": id, "namespace": "MyProj", "status": "open",
+                    "note": "handing back", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let fresh: Value = serde_json::from_str(&claim_as(&store, &id, "ses_b").await).unwrap();
+        assert_eq!(fresh["claimed"], json!(true), "{fresh}");
+        assert!(fresh["claim"].get("history").is_none(), "{fresh}");
+        assert_eq!(fresh["claim"]["history_count"], json!(1), "{fresh}");
+
+        let get = |include_history: bool| {
+            let store = store.clone();
+            let id = id.clone();
+            async move {
+                let reply = handle_task_get(
+                    json!({ "id": id, "namespace": "MyProj", "include_history": include_history }),
+                    store,
+                )
+                .await;
+                serde_json::from_str::<Value>(&reply).unwrap()
+            }
+        };
+        let default = get(false).await;
+        assert!(default["claim"].get("history").is_none(), "{default}");
+        assert_eq!(default["claim"]["history_count"], json!(1), "{default}");
+        let all = get(true).await;
+        assert!(all["claim"].get("history_count").is_none(), "{all}");
+        let past = all["claim"]["history"].as_array().expect("history");
+        assert_eq!(past.len(), 1, "{all}");
+        assert_eq!(past[0]["ended"]["reason"], json!("released"), "{all}");
+        assert!(past[0]["holder"].is_object(), "{all}");
+        assert!(
+            past[0]["holder"].get("session_id").is_none(),
+            "past holders stay redacted: {all}"
         );
     }
 
@@ -31897,7 +31968,14 @@ mod tests {
         let takeover = claim_as(&store, &id, "unknown").await;
         let task = stored_task(&store, &id).await;
         assert_eq!(task["session_id"], "unknown", "{takeover} {task}");
-        let read = read_task(&store, &id).await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": id, "namespace": "MyProj", "include_history": true }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
         let lease = &read["claim"];
         assert!(
             lease["holder"].get("session_id").is_none(),
