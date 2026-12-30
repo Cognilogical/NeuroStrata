@@ -44,7 +44,9 @@ type CompiledShape = Result<CompiledShapes, String>;
 
 /// The embedded shapes, compiled once per process. They never change, and
 /// compiling them for every memory made a check of a whole namespace take
-/// minutes.
+/// minutes. One choice is now made once per process, not once per memory:
+/// the trigger property of a procedure has two untagged `sh:message` values,
+/// and the parser keeps one of them in no set order.
 fn compiled_embedded_shapes() -> &'static [(&'static str, CompiledShape)] {
     static COMPILED: OnceLock<Vec<(&'static str, CompiledShape)>> = OnceLock::new();
     COMPILED.get_or_init(|| {
@@ -111,7 +113,9 @@ mod tests {
     // Through `super::super`, not `crate::rdf::shacl`: the SHACL test crate
     // compiles this module at another path.
     use super::super::tests::payload_with_metadata;
-    use super::super::{project_memory_payload_to_turtle, validate_rdf_with_ontobug};
+    use super::super::{
+        project_memory_payload_to_turtle, validate_memory, validate_rdf_with_ontobug,
+    };
     use serde_json::json;
 
     #[test]
@@ -163,6 +167,8 @@ mod tests {
 
     /// The kept compiled shapes must answer as a fresh parse of the same
     /// files does, also when they are used again and for data no shape accepts.
+    /// A procedure with no trigger is left to its own test: its message is
+    /// picked anew on each parse.
     #[test]
     fn compiled_embedded_shapes_answer_as_freshly_parsed_ones_do() {
         let mut blank = payload_with_metadata(json!({}));
@@ -252,5 +258,59 @@ mod tests {
             .filter(|(_, checked)| matches!(checked, Ok(None)))
             .count();
         assert_eq!(skipped, embedded_ttl_shapes().len() - ran.len());
+    }
+
+    const TRIGGER_MESSAGES: [&str; 2] = [
+        "trigger is required for a procedure",
+        "trigger must be a valid enum or every-n-sessions:N / every-n-days:N",
+    ];
+
+    /// A procedure with no trigger breaks a property shape that has two
+    /// untagged messages, and the parser keeps one of them, in no set order, on
+    /// each parse. So the text is only checked to be one of the two; the shapes
+    /// that answer and the fields they name must match a fresh parse.
+    #[test]
+    fn a_procedure_without_a_trigger_answers_as_a_fresh_parse_but_for_the_message() {
+        let mut procedure = payload_with_metadata(json!({}));
+        procedure.memory_type = "procedure".to_string();
+        let data = project_memory_payload_to_turtle(&procedure);
+        let kept = validate_against_embedded_shapes(&data);
+        let trigger: Vec<&str> = kept
+            .iter()
+            .flat_map(|(_, checked)| checked.iter().flatten())
+            .map(|v| v.why.as_str())
+            .filter(|why| TRIGGER_MESSAGES.contains(why))
+            .collect();
+        assert_eq!(trigger.len(), 1, "{kept:?}");
+        let fields = |checks: Vec<(&'static str, Result<Vec<ShaclViolation>, String>)>| {
+            checks
+                .into_iter()
+                .map(|(name, checked)| {
+                    let fields = checked.map(|v| v.into_iter().map(|x| x.field).collect());
+                    (name, fields)
+                })
+                .collect::<Vec<(&str, Result<Vec<String>, String>)>>()
+        };
+        assert_eq!(fields(kept), fields(freshly_checked(&data)));
+    }
+
+    /// `validate_memory` must use the kept compiled shapes and compile none
+    /// again once they are kept.
+    #[test]
+    fn validate_memory_compiles_no_shapes_once_they_are_kept() {
+        let mut fact = payload_with_metadata(json!({"domain": "a"}));
+        fact.memory_type = "fact".to_string();
+        let _ = validate_memory(&fact);
+        let before = ontobug::validate::shapes_compiled_on_this_thread();
+        let _ = validate_memory(&fact);
+        let _ = validate_memory(&fact);
+        assert_eq!(ontobug::validate::shapes_compiled_on_this_thread(), before);
+        // The counter does see a fresh compile.
+        let data = project_memory_payload_to_turtle(&fact);
+        let _ = validate_rdf_with_ontobug(&data, embedded_ttl_shapes()[0].1);
+        assert_eq!(
+            ontobug::validate::shapes_compiled_on_this_thread(),
+            before + 1
+        );
     }
 }

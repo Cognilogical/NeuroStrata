@@ -8,6 +8,9 @@ rust-version = "1.85"
 [features]
 default = []
 cli = ["dep:clap"]
+# Test-only: counts shapes graphs compiled on each thread, so a caller can
+# check that it keeps its compiled shapes.
+compile-counter = []
 
 [dependencies]
 oxigraph = { version = "0.5.11", default-features = false }

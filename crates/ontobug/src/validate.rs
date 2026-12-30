@@ -128,8 +128,22 @@ fn graph(data: &str, format: &RDFFormat) -> Result<OxigraphInMemory> {
         .map_err(|e| Error::Validation(format!("data graph: {e}")))
 }
 
+#[cfg(feature = "compile-counter")]
+thread_local! {
+    static SHAPES_COMPILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Shapes graphs this thread has compiled so far. Per thread, so tests that
+/// run at the same time do not count each other's work.
+#[cfg(feature = "compile-counter")]
+pub fn shapes_compiled_on_this_thread() -> usize {
+    SHAPES_COMPILED.with(std::cell::Cell::get)
+}
+
 /// Parses a SHACL shapes graph and compiles it.
 pub fn shacl_schema(shapes: &str, format: &RDFFormat) -> Result<IRSchema> {
+    #[cfg(feature = "compile-counter")]
+    SHAPES_COMPILED.with(|count| count.set(count.get() + 1));
     let graph = OxigraphInMemory::from_str(shapes, format, None, &ReaderMode::Strict)
         .map_err(|e| Error::Shapes(e.to_string()))?;
     let ast = ShaclParser::new(graph)
@@ -673,6 +687,10 @@ mod tests {
             format!("{prefixes}ex:S a sh:NodeShape ; sh:targetNode ex:a ; {name}"),
             format!("{prefixes}ex:S a sh:NodeShape ; sh:targetSubjectsOf ex:age ; {name}"),
             format!("{prefixes}ex:S a sh:PropertyShape ; sh:path ex:name ; sh:minCount 1 ."),
+            format!(
+                "{prefixes}ex:S a sh:NodeShape ; sh:targetClass ex:Person ; \
+                 sh:targetNode ex:a ; {name}"
+            ),
         ];
         let data = [
             "ex:a a ex:Person .",
@@ -701,15 +719,18 @@ mod tests {
             [false, false, false],
             [true, false, true],
             [true, true, true],
+            [false, false, false],
         ];
         assert_eq!(conforming, expected.concat());
         // Skipped: a class target with no node of that class, and shapes with
-        // no target at all. Never when the data declares a subclass.
+        // no target at all. Never when the data declares a subclass, and never
+        // when a class target sits beside a target of another kind.
         let expected_skips = [
             [false, true, false],
             [false, false, false],
             [false, false, false],
             [true, true, false],
+            [false, false, false],
         ];
         assert_eq!(skipped, expected_skips.concat());
     }
