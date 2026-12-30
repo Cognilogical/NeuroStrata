@@ -47425,6 +47425,66 @@ mod tests {
         assert!(parsed.get("stale").is_some(), "legacy `stale` key retained");
     }
 
+    /// task_validate reports the broken-link check and the shape check from
+    /// the rows it listed: one link to nothing, one link of the wrong role.
+    #[tokio::test]
+    async fn task_validate_reports_broken_links_and_role_mismatches() {
+        let store = store_with_namespace("LinkProj").await;
+        let row = |content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let vector = StubEmbedder.embed("link check").await.unwrap();
+        store
+            .upsert(
+                "LinkProj",
+                "plain-fact",
+                vector.clone(),
+                row("a fact", json!({})),
+            )
+            .await
+            .expect("seed the target");
+        store
+            .upsert(
+                "LinkProj",
+                "linker",
+                vector,
+                row(
+                    "a fact with links",
+                    json!({
+                        "related_to": ["no-such-memory-xyz"],
+                        "extracted_from": ["plain-fact"],
+                    }),
+                ),
+            )
+            .await
+            .expect("seed the linking row");
+
+        let reply = handle_task_validate(json!({ "namespace": "LinkProj" }), store).await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let broken = parsed["dangling_edges"]["samples"]
+            .as_array()
+            .expect("dangling_edges");
+        assert!(
+            broken.iter().any(|e| e["declaring_id"] == "linker"
+                && e["declared_target"] == "no-such-memory-xyz"
+                && e["reason"] == "missing"),
+            "{reply}"
+        );
+        let shapes = parsed["shape_warnings"].as_array().expect("shape_warnings");
+        assert!(
+            shapes
+                .iter()
+                .any(|w| w["id"] == "linker" && w["field"] == "metadata.extracted_from"),
+            "{reply}"
+        );
+    }
+
     #[tokio::test]
     async fn task_view_governing_memories_emit_deprecation_presentation() {
         let store = store_with_namespace("MyProj").await;

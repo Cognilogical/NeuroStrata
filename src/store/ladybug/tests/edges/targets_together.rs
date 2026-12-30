@@ -76,8 +76,12 @@ async fn declared_targets_resolve_together_as_they_do_one_by_one() {
             };
             let mut kinds = std::collections::BTreeSet::new();
             for namespace in ["probe", ""] {
-                let together =
-                    resolve_declared_targets(conn, namespace, targets.iter().map(String::as_str));
+                let together = resolve_declared_targets(
+                    conn,
+                    namespace,
+                    Ok(active_generation_of(conn, namespace)),
+                    targets.iter().map(String::as_str),
+                );
                 let own_prefix = format!("{namespace}::");
                 for target in &targets {
                     let alone = if target.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
@@ -317,26 +321,68 @@ async fn an_id_read_once_serves_every_target_that_needs_it() {
         .unwrap();
 }
 
-/// A reader that must stop at the first id it cannot read does: a failing
-/// store costs one batch read and one single read, not one per id.
+/// The type read stops at the first id it cannot read: a failing store costs
+/// one batch read and one single read, not one per id.
 #[tokio::test]
-async fn a_read_that_must_stop_does_at_the_first_unread_id() {
+async fn the_type_read_stops_at_the_first_unread_id() {
     let store = retired_test_store().await;
     store
         .with_conn(|conn| {
-            let ids: Vec<String> = (0..TARGET_LOOKUP_BATCH * 2)
+            let ids: std::collections::BTreeSet<String> = (0..TARGET_LOOKUP_BATCH * 2)
                 .map(|i| format!("m{i:04}"))
                 .collect();
-            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
             let reads = std::cell::Cell::new(0);
-            let failing = |_: &Connection, _: &[&str]| -> Result<HashMap<String, ()>> {
+            let failing = |_: &Connection, _: &[&str]| -> Result<HashMap<String, LinkedNode>> {
                 reads.set(reads.get() + 1);
                 anyhow::bail!("the store is broken")
             };
-            let (found, unread) = read_in_batches(conn, &ids, &failing, false);
-            assert!(found.is_empty());
-            assert_eq!(unread.len(), 1);
+            assert!(linked_nodes_with(conn, &ids, &failing).is_err());
             assert_eq!(reads.get(), 2);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Each target is judged by the reads of its own chunk: an id that failed in
+/// one chunk does not fail a target of a later chunk that read it fine.
+#[tokio::test]
+async fn a_failed_read_in_one_chunk_does_not_fail_the_next() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            use crate::traits::TargetResolution;
+            let targets: Vec<String> = (0..200).map(|i| format!("dir{i:03}/shared.rs")).collect();
+            let asked = std::cell::Cell::new(0);
+            let resolutions = resolve_declared_targets_with(
+                conn,
+                "probe",
+                Ok(3),
+                targets.iter().map(String::as_str),
+                |_, batch| {
+                    if batch.contains(&"shared.rs") {
+                        asked.set(asked.get() + 1);
+                        // The batch read and the single read of the first chunk.
+                        if asked.get() <= 2 {
+                            anyhow::bail!("this read failed");
+                        }
+                        return Ok(found_in_probe(&["shared.rs"]));
+                    }
+                    Ok(HashMap::new())
+                },
+            );
+            let failed = targets
+                .iter()
+                .filter(|t| matches!(resolutions[t.as_str()], TargetResolution::Failed(_)))
+                .count();
+            assert!(failed > 0 && failed < targets.len(), "{failed}");
+            assert!(asked.get() > 2, "a later chunk read the id again");
+            let last = targets.last().unwrap();
+            assert!(
+                matches!(&resolutions[last.as_str()], TargetResolution::Resolved(id) if id == "shared.rs"),
+                "{:?}",
+                resolutions[last.as_str()]
+            );
             Ok(())
         })
         .await
@@ -428,8 +474,9 @@ async fn memory_types_are_read_together_as_get_reads_them() {
     assert!(types.len() > 3 && types.len() < wanted.len());
 }
 
-/// A short id of at least 7 bytes counts as a link when exactly one memory of
-/// the namespace that is neither archived nor retired starts with it.
+/// When ordinary resolution finds nothing (`Missing`), a short id of at least
+/// 7 bytes counts as a link if exactly one memory of the namespace that is
+/// neither archived nor retired starts with it.
 #[tokio::test]
 async fn a_short_id_is_no_broken_link_when_one_memory_starts_with_it() {
     let store = retired_test_store().await;

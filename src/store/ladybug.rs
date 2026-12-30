@@ -720,20 +720,35 @@ pub use self::edges::has_exact_edge_targets;
 #[cfg(test)]
 pub use self::edges::is_legacy_exact_only_vault_row;
 use self::edges::is_trusted_vault_import;
+#[cfg(test)]
+use self::edges::keyed_lookup_query;
+use self::edges::linked_nodes;
+#[cfg(test)]
+use self::edges::linked_nodes_with;
 use self::edges::metadata_claims_vault_provenance;
 #[cfg(test)]
 use self::edges::parse_edge_specs;
 use self::edges::pick_declared_target;
+#[cfg(test)]
+use self::edges::read_in_batches;
 use self::edges::reconcile_contains_parents_on;
 use self::edges::reconcile_declared_edges_on;
+use self::edges::resolve_declared_targets;
+#[cfg(test)]
+use self::edges::resolve_declared_targets_with;
+use self::edges::short_id_names_one;
 use self::edges::strip_vault_provenance;
 use self::edges::write_shape_warnings;
 use self::edges::EdgeCitations;
 use self::edges::EdgeProvenanceSource;
 use self::edges::EdgeReplay;
 pub use self::edges::EdgeSpec;
+#[cfg(test)]
+use self::edges::LinkedNode;
 use self::edges::ProvenancedEdge;
 use self::edges::WriteShapeWarning;
+#[cfg(test)]
+use self::edges::TARGET_LOOKUP_BATCH;
 #[cfg(test)]
 use self::edges::TOPOLOGY_KEYS;
 pub(crate) use self::edges::TRUSTED_VAULT_IMPORT_MARKER;
@@ -910,287 +925,6 @@ fn resolve_target_on_write(
         found.push(format!("{}", row[0]));
     }
     pick_declared_target(namespace, active_gen, declared, &found)
-}
-
-/// The most ids one keyed lookup names.
-const TARGET_LOOKUP_BATCH: usize = 500;
-
-/// A row as far as the shape check judges a link to it.
-struct LinkedNode {
-    namespace: Option<String>,
-    memory_type: String,
-}
-
-/// A row's namespace. `None` for a row with no namespace: it matches no
-/// namespace, not even the empty one, as `b.namespace = ''` would not.
-fn namespace_cell(value: &lbug::Value) -> Option<String> {
-    match value {
-        lbug::Value::String(namespace) => Some(namespace.clone()),
-        _ => None,
-    }
-}
-
-/// The query that reads `returns` for each of `ids` that exists outside
-/// quarantine. UNWIND names the ids, and each is matched on `b.id`, the
-/// primary key.
-fn keyed_lookup_query(ids: &[&str], returns: &str) -> String {
-    let quoted: Vec<String> = ids
-        .iter()
-        .map(|id| format!("'{}'", escape_ladybug_string(id)))
-        .collect();
-    format!(
-        "UNWIND [{}] AS wanted MATCH (b:Memory) WHERE b.id = wanted AND {} RETURN b.id, {returns}",
-        quoted.join(", "),
-        non_quarantine_predicate("b")
-    )
-}
-
-fn keyed_lookup(conn: &Connection, ids: &[&str], returns: &str) -> Result<Vec<Vec<lbug::Value>>> {
-    let mut rows = Vec::new();
-    for row in conn.query(&keyed_lookup_query(ids, returns))? {
-        rows.push(row.row_result()?);
-    }
-    Ok(rows)
-}
-
-/// Which of `ids` exist, with their namespace. A link check reads no other
-/// column.
-fn existing_ids_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, Option<String>>> {
-    Ok(keyed_lookup(conn, ids, "b.namespace")?
-        .into_iter()
-        .map(|row| (format!("{}", row[0]), namespace_cell(&row[1])))
-        .collect())
-}
-
-/// Which of `ids` exist, with their namespace and memory type.
-fn linked_nodes_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, LinkedNode>> {
-    Ok(keyed_lookup(conn, ids, "b.namespace, b.memory_type")?
-        .into_iter()
-        .map(|row| {
-            let node = LinkedNode {
-                namespace: namespace_cell(&row[1]),
-                memory_type: format!("{}", row[2]),
-            };
-            (format!("{}", row[0]), node)
-        })
-        .collect())
-}
-
-/// Reads `ids` in batches of `TARGET_LOOKUP_BATCH`. A failed batch of more
-/// than one id is read again one id at a time; a failed read of one id is
-/// final. Returns the rows found, and the error for each id not read. With
-/// `keep_going` false it stops at the first id not read.
-fn read_in_batches<T>(
-    conn: &Connection,
-    ids: &[&str],
-    read_batch: &impl Fn(&Connection, &[&str]) -> Result<HashMap<String, T>>,
-    keep_going: bool,
-) -> (HashMap<String, T>, HashMap<String, anyhow::Error>) {
-    let mut found = HashMap::new();
-    let mut unread = HashMap::new();
-    for batch in ids.chunks(TARGET_LOOKUP_BATCH) {
-        let error = match read_batch(conn, batch) {
-            Ok(rows) => {
-                found.extend(rows);
-                continue;
-            }
-            Err(error) => error,
-        };
-        if batch.len() == 1 {
-            unread.insert(batch[0].to_string(), error);
-        } else {
-            for id in batch {
-                match read_batch(conn, std::slice::from_ref(id)) {
-                    Ok(rows) => found.extend(rows),
-                    Err(error) => {
-                        unread.insert(id.to_string(), error);
-                        if !keep_going {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if !keep_going && !unread.is_empty() {
-            break;
-        }
-    }
-    (found, unread)
-}
-
-/// The namespace and memory type of each of `ids` that exists outside
-/// quarantine. An id that cannot be read is an error, so reading stops there.
-fn linked_nodes(conn: &Connection, ids: &BTreeSet<String>) -> Result<HashMap<String, LinkedNode>> {
-    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let (nodes, unread) = read_in_batches(conn, &ids, &linked_nodes_batch, false);
-    match unread.into_iter().next() {
-        Some((id, error)) => Err(error.context(format!("could not read link target {id}"))),
-        None => Ok(nodes),
-    }
-}
-
-/// What each declared target of a namespace resolves to, for a check that reads
-/// every declaration at once. The rules are those of the single lookups: a
-/// qualified target counts as written, else as its path in this namespace; any
-/// other follows `resolve_target_on_write`. Those scan the table once per
-/// target; this looks every id up by key, the qualified targets first, so only
-/// the ones not found have their paths expanded. The paths are expanded and
-/// read about one batch at a time, so only that many candidates are held.
-///
-/// A target fails when one of its ids cannot be read, or when it needs the
-/// active generation and that cannot be read. Without the generation, a target
-/// that exists as written still resolves. A single lookup would have read
-/// generation 0 instead and could report a wrong answer.
-fn resolve_declared_targets<'a>(
-    conn: &Connection,
-    namespace: &str,
-    targets: impl Iterator<Item = &'a str>,
-) -> HashMap<&'a str, crate::traits::TargetResolution> {
-    let active_gen = active_generations_checked(conn, namespace)
-        .map(|gens| gens.into_iter().max().unwrap_or(0))
-        .map_err(|e| e.to_string());
-    resolve_declared_targets_with(conn, namespace, active_gen, targets, existing_ids_batch)
-}
-
-/// `resolve_declared_targets` with the active generation and the batch read
-/// as seams, so a test can make either fail.
-fn resolve_declared_targets_with<'a>(
-    conn: &Connection,
-    namespace: &str,
-    active_gen: std::result::Result<u64, String>,
-    targets: impl Iterator<Item = &'a str>,
-    read_batch: impl Fn(&Connection, &[&str]) -> Result<HashMap<String, Option<String>>>,
-) -> HashMap<&'a str, crate::traits::TargetResolution> {
-    use crate::traits::TargetResolution;
-    let separator = crate::parser::ingest::NAMESPACE_SEPARATOR;
-    let own_prefix = format!("{namespace}{separator}");
-    let targets: BTreeSet<&str> = targets.collect();
-    let mut out = HashMap::new();
-
-    // Qualified targets, looked up as written. Their answers, found or not,
-    // serve the paths below too.
-    let qualified: HashSet<&str> = targets
-        .iter()
-        .copied()
-        .filter(|target| target.contains(separator))
-        .collect();
-    let (mut found, mut unread) = read_in_batches(
-        conn,
-        &qualified.iter().copied().collect::<Vec<_>>(),
-        &read_batch,
-        true,
-    );
-    // The rest, with the path each resolves as.
-    let mut inferred: Vec<(&str, &str)> = Vec::new();
-    for target in targets {
-        if !target.contains(separator) {
-            inferred.push((target, target));
-        } else if let Some(error) = unread.get(target) {
-            out.insert(target, TargetResolution::Failed(error.to_string()));
-        } else if found.contains_key(target) {
-            out.insert(target, TargetResolution::Resolved(target.to_string()));
-        } else if let Some(path) = target.strip_prefix(&own_prefix) {
-            inferred.push((target, path));
-        } else {
-            out.insert(target, TargetResolution::Missing);
-        }
-    }
-    if let (Err(error), false) = (&active_gen, inferred.is_empty()) {
-        tracing::warn!("link check could not read the active generation of {namespace}: {error}");
-    }
-
-    let mut chunk: Vec<(&str, &str, Vec<String>)> = Vec::new();
-    let mut chunk_ids = 0;
-    let mut inferred = inferred.into_iter().peekable();
-    while let Some((target, path)) = inferred.next() {
-        let candidates = match active_gen {
-            Ok(active_gen) => declared_target_candidates(namespace, active_gen, path),
-            Err(_) => Vec::new(),
-        };
-        chunk_ids += 1 + candidates.len();
-        chunk.push((target, path, candidates));
-        if chunk_ids < TARGET_LOOKUP_BATCH && inferred.peek().is_some() {
-            continue;
-        }
-        let wanted: BTreeSet<&str> = chunk
-            .iter()
-            .flat_map(|(_, path, candidates)| {
-                std::iter::once(*path).chain(candidates.iter().map(String::as_str))
-            })
-            .filter(|id| !qualified.contains(id))
-            .collect();
-        let (more_found, more_unread) = read_in_batches(
-            conn,
-            &wanted.into_iter().collect::<Vec<_>>(),
-            &read_batch,
-            true,
-        );
-        found.extend(more_found);
-        unread.extend(more_unread);
-        for (target, path, candidates) in chunk.drain(..) {
-            let resolution =
-                resolve_inferred(namespace, &active_gen, path, candidates, &found, &unread);
-            out.insert(target, resolution);
-        }
-        chunk_ids = 0;
-    }
-    if !unread.is_empty() {
-        tracing::warn!(
-            "link check of {namespace} could not read {} link target ids",
-            unread.len()
-        );
-    }
-    out
-}
-
-/// What one unqualified path resolves to, from the ids already read.
-fn resolve_inferred(
-    namespace: &str,
-    active_gen: &std::result::Result<u64, String>,
-    path: &str,
-    candidates: Vec<String>,
-    found: &HashMap<String, Option<String>>,
-    unread: &HashMap<String, anyhow::Error>,
-) -> crate::traits::TargetResolution {
-    use crate::traits::TargetResolution;
-    let mut asked = std::iter::once(path).chain(candidates.iter().map(String::as_str));
-    if let Some(error) = asked.find_map(|id| unread.get(id)) {
-        return TargetResolution::Failed(error.to_string());
-    }
-    let active_gen = match active_gen {
-        Ok(active_gen) => *active_gen,
-        // Without the generation, only the id as written settles it.
-        Err(_) if found.contains_key(path) => return TargetResolution::Resolved(path.to_string()),
-        Err(error) => return TargetResolution::Failed(error.clone()),
-    };
-    // The exact id counts in any namespace, an inferred one only in this one.
-    let mut found_ids: Vec<String> = candidates
-        .into_iter()
-        .filter(|id| {
-            found
-                .get(id.as_str())
-                .is_some_and(|node_namespace| node_namespace.as_deref() == Some(namespace))
-        })
-        .collect();
-    if found.contains_key(path) {
-        found_ids.push(path.to_string());
-    }
-    found_ids.sort();
-    found_ids.dedup();
-    pick_declared_target(namespace, active_gen, path, &found_ids)
-}
-
-/// Whether a short id names exactly one of `known_ids`: it must be at least 7
-/// bytes long, and exactly one id may start with it. The ids that start with
-/// it sort together right after it, so two looks are enough.
-fn short_id_names_one(known_ids: &BTreeSet<String>, short_id: &str) -> bool {
-    short_id.len() >= 7
-        && known_ids
-            .range(short_id.to_string()..)
-            .take(2)
-            .filter(|id| id.starts_with(short_id))
-            .count()
-            == 1
 }
 
 #[cfg(test)]

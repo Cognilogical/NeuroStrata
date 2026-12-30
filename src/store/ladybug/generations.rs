@@ -674,9 +674,13 @@ impl LadybugStore {
                 }
             }
 
+            let active_gen = active_generations_checked(conn, &namespace)
+                .map(|gens| gens.into_iter().max().unwrap_or(0))
+                .map_err(|e| e.to_string());
             let resolutions = resolve_declared_targets(
                 conn,
                 &namespace,
+                active_gen,
                 declared.iter().map(|(_, spec)| spec.target_id.as_str()),
             );
             let mut out: Vec<serde_json::Value> = Vec::new();
@@ -684,7 +688,8 @@ impl LadybugStore {
                 let target = spec.target_id.as_str();
                 let reason = match &resolutions[target] {
                     crate::traits::TargetResolution::Resolved(_) => continue,
-                    // Unambiguous prefix resolution for short IDs.
+                    // When ordinary resolution found nothing, a short id still counts if
+                    // it is the start of exactly one known id.
                     crate::traits::TargetResolution::Missing
                         if short_id_names_one(&known_ids, target) =>
                     {
