@@ -201,7 +201,8 @@ const namings = (s, i, { id }) =>
     .slice(1)
     .filter((rest) => rest.split('\\n')[0].includes(id)).length
 
-/** Fails when request `i` holds a piece of a long rule but not all of it. */
+/** Fails when request `i` holds a long rule's opening sentence but not all of
+ *  the rule. A cut inside that sentence is not seen. */
 function neverCut(s, i, { word }) {
   const [starts, whole] = [`Long rule ${word} starts.`, longRule(word)]
   const [n, all] = [s.model.added(i, starts), s.model.added(i, whole)]
