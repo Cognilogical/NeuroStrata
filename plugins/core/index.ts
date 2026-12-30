@@ -8832,6 +8832,8 @@ export type GoldenRulesReply =
       /** Settles or gives back every rule of this reply; absent when the
        *  daemon recorded nothing. */
       request?: string
+      /** The whole list was asked for, and this may not be all of it. */
+      partial?: true
     }
   | {
       status: 'failed'
@@ -8956,6 +8958,13 @@ export async function fetchGoldenRules(opts: {
       )
     )
     reply = parseGoldenRules(body)
+    // A daemon that does not know `whole_list` answers with a first batch.
+    if (
+      whole &&
+      reply.status === 'ok' &&
+      (body.whole_list !== true || reply.notShown.length > 0)
+    )
+      reply.partial = true
   } catch (err) {
     const kind = mcpErrorKind(err) ?? 'malformed'
     reply = {
@@ -9531,14 +9540,16 @@ export async function currentRulesBlock(
   }
   const refused = reply.status === 'failed' && reply.reason === 'refused'
   let held = heldRules.get(key)
-  if ((reply.status === 'ok' || refused) && (!held || held.seq < seq)) {
+  const heldWhole = held?.rules?.status === 'ok' && !held.rules.partial
+  const read = reply.status === 'ok' && !(reply.partial && heldWhole)
+  if ((read || refused) && (!held || held.seq < seq)) {
     held = { seq, rules: refused ? null : reply }
     heldRules.set(key, held)
   }
   const failure =
     renderGoldenRules({ status: 'failed', reason: 'no_answer' }, Infinity) ?? ''
   if (!held?.rules) return failure
-  const stale = reply.status === 'failed' && held.seq < seq
+  const stale = !read && held.seq < seq
   // An empty list from before a failed read is no answer to that read.
   return (
     renderGoldenRules(held.rules, Infinity, stale) || (stale ? failure : '')

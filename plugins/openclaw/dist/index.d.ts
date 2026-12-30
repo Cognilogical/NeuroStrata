@@ -1342,6 +1342,8 @@ export type GoldenRulesReply = {
     /** Settles or gives back every rule of this reply; absent when the
      *  daemon recorded nothing. */
     request?: string;
+    /** The whole list was asked for, and this may not be all of it. */
+    partial?: true;
 } | {
     status: 'failed';
     reason: 'no_answer' | 'refused' | 'read_failed' | 'malformed' | 'unsupported';

@@ -926,7 +926,8 @@ describe('Golden Rules asked from the daemon', () => {
         assert.deepEqual(whole, {
           status: 'ok',
           rules: [RULE],
-          notShown: ['r2']
+          notShown: ['r2'],
+          partial: true
         })
         const got = await core.fetchGoldenRules(tracked)
         assert.equal(got.request, calls[1].request_id)
@@ -2566,6 +2567,23 @@ describe('Golden Rules asked from the daemon', () => {
           '[NeuroStrata Golden Rules Not Shown] count=1 | ids:r2 | expand:neurostrata_get_snapshot'
         assert.equal(await ask(core), blockOf(lineOf(RULE), leftOut))
         assert.equal(await ask(core), blockOf(STALE, lineOf(RULE), leftOut))
+      }
+    )
+  })
+
+  it('a partial answer to a whole-list ask does not replace a held whole list', async () => {
+    const other = { id: 'rule-2', text: 'Never force-push.' }
+    const { whole_list: _none, ...unknown } = whole([RULE])
+    const partial = whole([RULE], { not_shown: [{ id: 'rule-2' }] })
+    const replies = [whole([RULE, other]), unknown, partial, whole([other])]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core }) => {
+        const all = [lineOf(RULE), lineOf(other)]
+        assert.equal(await ask(core), blockOf(...all))
+        assert.equal(await ask(core), blockOf(STALE, ...all))
+        assert.equal(await ask(core), blockOf(STALE, ...all))
+        assert.equal(await ask(core), blockOf(lineOf(other)))
       }
     )
   })
