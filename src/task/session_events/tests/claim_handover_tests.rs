@@ -179,8 +179,11 @@ async fn a_start_that_replaces_moves_only_that_sessions_claims() {
     assert!(moved.ended.is_none());
     assert_eq!(moved.history[0].holder.session_id, "ses-a");
     assert_eq!(moved.history[0].ended.reason, EndReason::HandedOver);
-    assert!(notes(&task_of(&f.store, "t-a").await)
-        .contains(&"session ses-a replaced by ses-c (clear)".to_string()));
+    assert!(notes(&task_of(&f.store, "t-a").await).contains(&format!(
+        "session {} replaced by {} (clear)",
+        claim::opaque_session_token("ses-a"),
+        claim::opaque_session_token("ses-c")
+    )));
     assert_eq!(claim_of(&f.store, "t-b").await.holder.session_id, "ses-b");
     // The replaced session's claim in another folder moves too.
     assert_eq!(
@@ -325,7 +328,10 @@ async fn replaced_ended_does_not_manufacture_an_end_or_move_a_live_claim() {
     );
     assert!(c.ended.is_none(), "no manufactured end record");
     assert!(
-        !notes(&task).iter().any(|n| n.contains("replaced by ses-c")),
+        !notes(&task).iter().any(|n| n.contains(&format!(
+            "replaced by {}",
+            claim::opaque_session_token("ses-c")
+        ))),
         "no handover note"
     );
 }
@@ -384,4 +390,75 @@ async fn a_live_predecessor_claim_in_another_folder_does_not_wedge_start() {
     let moved = claim_of(&f.store, "t-elsewhere").await;
     assert_eq!(moved.holder.session_id, "ses-c");
     assert!(moved.ended.is_none());
+}
+
+/// The replacement note and its entry name sessions by token, never by raw id.
+#[tokio::test]
+async fn the_replacement_note_names_tokens() {
+    let f = fixture().await;
+    seed(&f.store, "t-a", ("ses-a", None), &f.root(), NOW).await;
+    send(&f, "admin", event("end", "ses-a", &f.root()), NOW).await;
+    let mut ev = event("start", "ses-c", &f.root());
+    ev["replaces"] = json!("ses-a");
+    ev["reason"] = json!("clear");
+    send(&f, "admin", ev, NOW + 5).await;
+    let task = task_of(&f.store, "t-a").await;
+    let want = format!(
+        "session {} replaced by {} (clear)",
+        claim::opaque_session_token("ses-a"),
+        claim::opaque_session_token("ses-c")
+    );
+    assert!(notes(&task).contains(&want), "{:?}", notes(&task));
+    assert!(is_lifecycle_note(&want));
+    let last = task["history"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        last["session_token"],
+        json!(claim::opaque_session_token("ses-c")),
+        "{last}"
+    );
+    assert!(last.get("session").is_none(), "{last}");
+    assert!(!last.to_string().contains("ses-a"), "{last}");
+}
+
+/// A takeover after a session end names the old holder and both sessions by
+/// token in its notes.
+#[tokio::test]
+async fn takeover_notes_name_sessions_by_token() {
+    let f = fixture().await;
+    seed(&f.store, "t-1", ("ses-A", None), &f.root(), NOW).await;
+    let reply = send(&f, "admin", event("end", "ses-A", &f.root()), NOW + 5).await;
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    let (session, name) = ("ses-B", "agent-b");
+    let reply = crate::task::handle_task_claim(
+        json!({ "namespace": NS, "id": "t-1", "session_id": session,
+                "assignee": name }),
+        f.store.clone(),
+    )
+    .await;
+    assert!(!reply.starts_with("ERROR"), "{reply}");
+    let task = task_of(&f.store, "t-1").await;
+    let written: Vec<String> = task["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| {
+            h["note"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("release:") || n.contains("took over"))
+        })
+        .map(|h| h.to_string())
+        .collect();
+    assert!(!written.is_empty(), "no takeover notes: {task}");
+    for entry in &written {
+        assert!(
+            !entry.contains("ses-A") && !entry.contains("ses-B"),
+            "{entry}"
+        );
+    }
+    assert!(
+        written
+            .iter()
+            .any(|e| e.contains(&claim::opaque_session_token("ses-A"))),
+        "{written:?}"
+    );
 }

@@ -1294,7 +1294,8 @@ async fn activate_staged_follow_up(
             reason: FOLLOW_UP_ACTIVATED_NOTE.to_string(),
             extraction_edge_exists: false,
             actor: "system".to_string(),
-            session: String::new(),
+            caller_session: None,
+            via: None,
         };
         payload = apply(&task, Status::Open, &ctx)
             .map_err(|e| format!("could not open follow-up {}: {}", id, e))?
@@ -1509,13 +1510,14 @@ async fn save_task(
         .map_err(|e| format!("Failed to store task '{}': {}", id, e))
 }
 
-/// Who makes a staged transition: `actor` and `session` are what the history
-/// entry records, `caller_session` the session the call came from, which the
-/// holder check compares with the claim.
+/// Who makes a staged transition: `actor` is the entry's `by`, `via` names
+/// what wrote it (e.g. `action:<slug>`), and `caller_session` is the session
+/// the call came from: the holder check compares it with the claim, and the
+/// entry records its token.
 #[derive(Clone, Copy, Debug)]
 pub struct TransitionBy<'a> {
     pub actor: &'a str,
-    pub session: &'a str,
+    pub via: &'a str,
     pub caller_session: Option<&'a str>,
 }
 
@@ -1523,7 +1525,7 @@ pub struct TransitionBy<'a> {
 /// Never writes to storage and unconditionally forbids transitioning to `done` (Lock 2).
 /// A status change runs the same holder check as `neurostrata_task_update`
 /// against `caller_session`, the session the call came from; a note on the
-/// same status is open to every session, as there. `session` is only the tag
+/// same status is open to every session, as there. `via` is only the tag
 /// the history entry records.
 pub fn stage_task_transition_at(
     id: &str,
@@ -1535,7 +1537,7 @@ pub fn stage_task_transition_at(
 ) -> Result<(String, String, MemoryPayload), String> {
     let TransitionBy {
         actor,
-        session,
+        via,
         caller_session,
     } = *by;
     let target_status = machine::Status::parse(new_status)
@@ -1571,7 +1573,8 @@ pub fn stage_task_transition_at(
         reason: crate::secrets::redact(note).0,
         extraction_edge_exists: false,
         actor: actor.to_string(),
-        session: session.to_string(),
+        caller_session: caller_session.map(str::to_string),
+        via: Some(via.to_string()),
     };
     let mut next_task = if from_status == target_status {
         if note.trim().is_empty() {
@@ -10393,6 +10396,11 @@ pub(crate) async fn claim_into(
                 (Some(c), true) => c.holder.session_id.clone(),
                 (None, true) => String::new(),
             };
+            // Generated notes name sessions by token, never by raw id.
+            let stale_label = claim::history_actor(None, Some(&stale));
+            let session_label = claim::history_actor(None, Some(&session));
+            // The old holder: its stored name, else its session's token.
+            let holder_name = claim::history_actor(Some(&holder_assignee), Some(&stale));
             // An ended claim did not go stale; the caller's own claim can be
             // one, ended by something other than its session (mixed daemons).
             let ended = matches!(
@@ -10402,16 +10410,16 @@ pub(crate) async fn claim_into(
             let release_reason = if explicit {
                 format!(
                     "release: session '{}' was taken over by session '{}': {}",
-                    stale, session, why
+                    stale_label, session_label, why
                 )
             } else if stale.is_empty() {
                 "release: the holder never recorded a session".to_string()
             } else if ended {
-                format!("release: the claim by session '{}' had ended", stale)
+                format!("release: the claim by session '{}' had ended", stale_label)
             } else {
                 format!(
                     "release: session '{}' went stale after {} minutes",
-                    stale,
+                    stale_label,
                     gate::STALE_AFTER_SECS / 60
                 )
             };
@@ -10443,12 +10451,12 @@ pub(crate) async fn claim_into(
             ctx.reason = if explicit {
                 format!(
                     "{} (took over a live claim by {}: {})",
-                    ctx.reason, holder_assignee, why
+                    ctx.reason, holder_name, why
                 )
             } else {
                 format!(
                     "{} (took over a stale claim by {})",
-                    ctx.reason, holder_assignee
+                    ctx.reason, holder_name
                 )
             };
         }
@@ -10831,13 +10839,9 @@ pub async fn task_claim_with_delivery(
     let ctx = Ctx {
         reason: CLAIM_NOTE.to_string(),
         extraction_edge_exists: false,
-        // A claim that names no one is by the claiming session's token.
-        actor: if assignee == claim::ABSENT_IDENTITY_SENTINEL && !session.is_empty() {
-            claim::opaque_session_token(&session)
-        } else {
-            assignee.clone()
-        },
-        session: session.clone(),
+        actor: claim::history_actor(Some(&assignee), Some(&session)),
+        caller_session: Some(session.clone()),
+        via: None,
     };
     // A subagent names itself beside its session; it is the holder only of a
     // task it claims that no one holds.
@@ -11645,16 +11649,14 @@ pub async fn handle_task_update(
     let ctx = Ctx {
         reason: note.clone().unwrap_or_default(),
         extraction_edge_exists: false,
-        actor: assignee
-            .clone()
-            .or_else(|| arg_str(&args, "agent_id").map(str::to_string))
-            // Owner rule B: the caller, never the stored claim's name, and
-            // never the raw session id.
-            .or_else(|| {
-                (!caller_session.is_empty()).then(|| claim::opaque_session_token(&caller_session))
-            })
-            .unwrap_or_else(|| "unknown".to_string()),
-        session: caller_session,
+        // Owner rule B: the name passed in this call, never the stored
+        // claim's, and never the raw session id.
+        actor: claim::history_actor(
+            assignee.as_deref().or_else(|| arg_str(&args, "agent_id")),
+            Some(&caller_session),
+        ),
+        caller_session: Some(caller_session),
+        via: None,
     };
 
     let mut transition: Option<Value> = None;
@@ -11670,7 +11672,11 @@ pub async fn handle_task_update(
             let unclaimed = claim::is_unheld(task.payload.metadata.get("task"));
             let unassigned = claim::is_blank(task.claim_fields().assignee);
             let new_assignee = if claiming && unclaimed && unassigned {
-                assignee.clone().or_else(|| caller_session.clone())
+                // A claimer without a name is labelled by its session's
+                // token, never its raw id.
+                assignee
+                    .clone()
+                    .or_else(|| claim::history_token(caller_session.as_deref()))
             } else {
                 None
             };
@@ -14074,24 +14080,26 @@ pub async fn handle_task_complete(
     // itself sits below, after the parent save: a follow-up failure or a
     // failed save must not announce a supersede that never landed.
 
-    // The completing session travels into the "done" history entry: without
-    // it the claim/exclusivity trail stops at the finish line.
+    // The "done" entry names the caller (owner rule B): the name passed in
+    // this call, else its own session's token. The receipt below still
+    // falls back to the holder's session, so the claim trail reaches the
+    // finish line.
+    let own_session = caller_session.clone();
     let caller_session = caller_session
         .clone()
         .or_else(|| task.claim_fields().session_id.map(String::from));
 
     // With the edge in place the ExtractionRequired guard is satisfied.
     let from_status = task.status();
-    let actor = task
-        .claim_fields()
-        .assignee
-        .unwrap_or("unknown")
-        .to_string();
     let ctx = Ctx {
         reason: reason.clone(),
         extraction_edge_exists: true,
-        actor,
-        session: caller_session.clone().unwrap_or_default(),
+        actor: claim::history_actor(
+            arg_str(&args, "agent_name").or_else(|| arg_str(&args, "agent_id")),
+            own_session.as_deref(),
+        ),
+        caller_session: own_session,
+        via: None,
     };
     let mut completed = match apply(&task, Status::Done, &ctx) {
         Ok(done) => done,
@@ -25522,7 +25530,7 @@ mod tests {
 
         let by = TransitionBy {
             actor: "a",
-            session: "s",
+            via: "s",
             caller_session: None,
         };
         let (_, _, staged) =
@@ -29122,6 +29130,11 @@ mod tests {
             1,
             "TransitionBy: the kinetic task step's holder check",
         ),
+        (
+            "src/task/machine.rs",
+            1,
+            "Ctx: the session a history entry records by token; none for system entries and anonymous callers",
+        ),
     ];
 
     /// F0126 (#746): the census above is every optional caller session in
@@ -29198,7 +29211,7 @@ mod tests {
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
         let by = TransitionBy {
             actor: "op",
-            session: "",
+            via: "",
             caller_session: None,
         };
         let transition = stage_task_transition_at(
@@ -31164,7 +31177,7 @@ mod tests {
         for session in [Some("ses_b"), None] {
             let by = TransitionBy {
                 actor: "op",
-                session: "",
+                via: "",
                 caller_session: session,
             };
             let err = stage_task_transition_at(&id, &payload, "open", "go", &by, now).unwrap_err();
@@ -31177,7 +31190,7 @@ mod tests {
         // A note without a status change stays open to every session.
         let by = TransitionBy {
             actor: "op",
-            session: "",
+            via: "",
             caller_session: None,
         };
         stage_task_transition_at(&id, &payload, "in_progress", "a note", &by, now).expect("note");
@@ -31224,7 +31237,7 @@ mod tests {
 
         let by = TransitionBy {
             actor: "op",
-            session: "ses_a",
+            via: "ses_a",
             caller_session: None,
         };
         let (_, _, staged) =
@@ -31278,7 +31291,7 @@ mod tests {
         };
         let by = TransitionBy {
             actor: "op",
-            session: "ses_a",
+            via: "ses_a",
             caller_session: None,
         };
         let (_, _, staged) = stage_task_transition_at(
@@ -31342,7 +31355,7 @@ mod tests {
         );
         let by = TransitionBy {
             actor: "op",
-            session: "",
+            via: "",
             caller_session: Some("ses_a"),
         };
         let (_, _, staged) =
@@ -49597,10 +49610,11 @@ mod tests {
             .find(|e| e.get("from").and_then(Value::as_str) == Some("in_progress"))
             .expect("transition entry");
         assert_eq!(
-            last["session"].as_str(),
-            Some("ses_new"),
-            "history must record caller session: {last}"
+            last["session_token"],
+            json!(claim::opaque_session_token("ses_new")),
+            "history must record caller session token: {last}"
         );
+        assert!(last.get("session").is_none(), "no raw session: {last}");
         assert_eq!(
             last["by"].as_str(),
             Some("agent-new"),
@@ -49639,7 +49653,12 @@ mod tests {
                 json!(claim::opaque_session_token(session)),
                 "{last}"
             );
-            assert_eq!(last["session"], json!(session), "{last}");
+            assert_eq!(
+                last["session_token"],
+                json!(claim::opaque_session_token(session)),
+                "{last}"
+            );
+            assert!(last.get("session").is_none(), "no raw session: {last}");
         }
     }
 
@@ -49687,7 +49706,50 @@ mod tests {
         let reply = update_with(&store, &id, json!({ "note": "anon" })).await;
         assert!(!reply.starts_with("ERROR"), "{reply}");
         let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
-        assert_eq!(last_history(&p.metadata)["by"], "unknown");
+        let last = last_history(&p.metadata);
+        assert_eq!(last["by"], "unknown");
+        assert!(last.get("session_token").is_none(), "{last}");
+        assert!(last.get("session").is_none(), "{last}");
+    }
+
+    /// The "done" entry names the completing caller: its agent_name, else its
+    /// session's token; never the stored claim's name.
+    #[tokio::test]
+    async fn the_done_entry_names_the_completing_caller() {
+        for (extra, want) in [
+            (json!({ "agent_name": "agent-z" }), json!("agent-z")),
+            (json!({}), json!(claim::opaque_session_token("ses_a"))),
+        ] {
+            let store = store_with_namespace("MyProj").await;
+            let id = create_task(&store, "MyProj", "done attribution", 2).await;
+            let _ = claim_as(&store, &id, "ses_a").await;
+            let mut args = json!({
+                "namespace": "MyProj", "id": id, "session_id": "ses_a", "reason": "done",
+                "memory": { "content": "a lesson from the done attribution test" }
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            handle_task_complete(args, emb(), store.clone(), None, quiet_bus())
+                .await
+                .expect("complete");
+            let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+            let done = p.metadata["task"]["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|e| e["to"] == "done")
+                .cloned()
+                .expect("done entry");
+            assert_eq!(done["by"], want, "{done}");
+            assert_eq!(
+                done["session_token"],
+                json!(claim::opaque_session_token("ses_a")),
+                "{done}"
+            );
+            assert!(done.get("session").is_none(), "{done}");
+        }
     }
 
     /// A claim that passes no assignee is by the claiming session's token,

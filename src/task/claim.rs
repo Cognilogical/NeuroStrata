@@ -1208,6 +1208,43 @@ pub fn touch(task: &mut Map<String, Value>, session: &str, now: i64, at: &str) -
     true
 }
 
+/// The token a history entry records for `session`: `None` unless it
+/// names a real session (see [`is_session`]).
+pub fn history_token(session: Option<&str>) -> Option<String> {
+    let s = session?.trim();
+    is_session(Some(s)).then(|| opaque_session_token(s))
+}
+
+/// The `by` of a new history entry: the name passed in the same call, else
+/// the token of the caller's real session, else `"unknown"`. Never the raw
+/// session id, and never a name read from the stored claim (owner rule B).
+pub fn history_actor(name: Option<&str>, session: Option<&str>) -> String {
+    let raw = session;
+    let session = session.map(str::trim);
+    name.map(str::trim)
+        .filter(|n| !n.is_empty() && *n != ABSENT_IDENTITY_SENTINEL && Some(*n) != session)
+        .map(String::from)
+        .or_else(|| history_token(raw))
+        .unwrap_or_else(|| ABSENT_IDENTITY_SENTINEL.to_string())
+}
+
+/// Whether a history `entry` was written by `caller_session`: by its token,
+/// or, for an entry written before tokens, by its raw `session`. An entry
+/// with a token is never matched by a raw `session` beside it, and a caller
+/// that is not a real session matches nothing.
+pub fn entry_is_from(entry: &Value, caller_session: &str) -> bool {
+    let Some(token) = history_token(Some(caller_session)) else {
+        return false;
+    };
+    match entry.get("session_token") {
+        Some(stored) => stored.as_str() == Some(token.as_str()),
+        None => entry
+            .get("session")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim() == caller_session.trim()),
+    }
+}
+
 /// Deterministic opaque token for a session id. Lets callers compare session
 /// identity without exposing the raw id in task responses.
 pub fn opaque_session_token(session_id: &str) -> String {
@@ -1270,6 +1307,43 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_is_from_matches_token_or_old_raw_session_and_never_blank() {
+        let tok = opaque_session_token("ses-1");
+        assert!(entry_is_from(&json!({"session_token": tok}), "ses-1"));
+        assert!(entry_is_from(&json!({"session": "ses-1"}), " ses-1"));
+        assert!(!entry_is_from(&json!({"session_token": tok}), "ses-2"));
+        // A token decides alone, whatever raw session sits beside it.
+        let both = json!({"session_token": tok, "session": "ses-2"});
+        assert!(entry_is_from(&both, "ses-1"));
+        assert!(!entry_is_from(&both, "ses-2"));
+        for anon in ["", "  ", "unknown"] {
+            let t = opaque_session_token(anon);
+            assert!(
+                !entry_is_from(&json!({"session_token": t}), anon),
+                "{anon:?}"
+            );
+            assert!(!entry_is_from(&json!({"session": anon}), anon), "{anon:?}");
+        }
+    }
+
+    #[test]
+    fn history_actor_is_the_name_else_the_token_else_unknown() {
+        let tok = opaque_session_token("ses-1");
+        assert_eq!(history_actor(Some("agent-a"), Some("ses-1")), "agent-a");
+        assert_eq!(history_actor(None, Some("ses-1")), tok);
+        for not_a_name in ["", "  ", "unknown", "ses-1"] {
+            assert_eq!(
+                history_actor(Some(not_a_name), Some("ses-1")),
+                tok,
+                "{not_a_name:?}"
+            );
+        }
+        assert_eq!(history_actor(None, None), "unknown");
+        assert_eq!(history_actor(None, Some("unknown")), "unknown");
+        assert_eq!(history_actor(Some("agent-a"), None), "agent-a");
+    }
 
     const NOW: i64 = 1_800_000_000;
 
@@ -2597,8 +2671,8 @@ mod tests {
         (
             "src/task/mod.rs",
             "\"agent_id\"",
-            7,
-            "three tool schemas declare it and four paths read it (claim, update's claim, update's takeover, update's caller-context actor)",
+            8,
+            "three tool schemas declare it and five paths read it (claim, update's claim, update's takeover, update's caller-context actor, completion's caller-context actor)",
         ),
         (
             "src/task/receipt_renewal.rs",

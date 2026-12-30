@@ -2670,7 +2670,7 @@ pub async fn stage_action(
                         &note,
                         &crate::task::TransitionBy {
                             actor: &eval.effective_principal,
-                            session: &session_tag,
+                            via: &session_tag,
                             caller_session: eval.caller_session.as_deref(),
                         },
                         now_ts,
@@ -3993,7 +3993,7 @@ pub async fn revert_action(
                     &note,
                     &crate::task::TransitionBy {
                         actor: &effective_principal,
-                        session: &format!("action:{}", active_receipt.action_slug),
+                        via: &format!("action:{}", active_receipt.action_slug),
                         caller_session: invocation.security.session_id.as_deref(),
                     },
                     now_ts,

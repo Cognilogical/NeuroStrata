@@ -445,3 +445,31 @@ async fn a_partial_end_retry_keeps_the_handoff_on_the_original_target() {
         "the retry does not write the handoff on another claim"
     );
 }
+
+/// Replay dedupe matches a new entry by its session token, and an entry
+/// written before tokens by its raw session.
+#[test]
+fn replay_dedupe_matches_by_token_or_old_raw_session() {
+    let note = |h: i64| format!("handoff (end, {}): status in_progress.", utc(h));
+    for entry in [
+        json!({ "session_token": claim::opaque_session_token("ses-a"), "at": utc(NOW - 9), "note": note(NOW - 9) }),
+        json!({ "session": "ses-a", "at": utc(NOW - 9), "note": note(NOW - 9) }),
+    ] {
+        let task = json!({ "history": [entry] });
+        assert!(repeats_handoff(&task, "ses-a", &note(NOW)), "{task}");
+        assert!(!repeats_handoff(&task, "ses-b", &note(NOW)), "{task}");
+    }
+}
+
+/// Callers that are not a real session never match each other's entries.
+#[test]
+fn anonymous_entries_are_never_deduped() {
+    let note = |h: i64| format!("handoff (end, {}): status in_progress.", utc(h));
+    for anon in ["", "  ", "unknown"] {
+        let task = json!({ "history": [
+            { "session": anon, "at": utc(NOW - 9), "note": note(NOW - 9) },
+            { "session_token": claim::opaque_session_token(anon), "at": utc(NOW - 8), "note": note(NOW - 8) },
+        ]});
+        assert!(!repeats_handoff(&task, anon, &note(NOW)), "{anon:?}");
+    }
+}
