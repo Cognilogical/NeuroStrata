@@ -6042,9 +6042,11 @@ async fn refresh_session_file_with_proof(
     candidate: Option<&str>,
     proof: Option<(&str, &ProofWrite)>,
 ) {
-    // Read the registry root before taking the file lock: a slow store must
+    // Read the registry root before taking the file lock: a slow store should
     // not extend the lock's hold, and the root is needed for the cross-checkout
-    // guard below.
+    // guard below. One exception: while an old plugin's rule lines are kept, the
+    // Golden Rules are read under the lock, so that older rules can't overwrite
+    // newer ones.
     let registry_root = match registry_project_root(store, namespace).await {
         Ok(r) => r,
         Err(e) => {
@@ -6078,7 +6080,8 @@ async fn refresh_session_file_with_proof(
     }
     let rule_fields = session_file_rule_fields(project_root).await;
     // The per-session entries are checked before the lock for the same
-    // reason: one row read per entry, none under it (#517). An entry whose
+    // reason: one row read per entry, none of them under it (#517; the Golden
+    // Rules read for an old plugin is the exception named above). An entry whose
     // task is re-claimed between the scan and the write is re-added by the
     // claim's own persist, which splices onto this write's result.
     // The wall-millis moment the scan starts: a claim that re-stamps an
