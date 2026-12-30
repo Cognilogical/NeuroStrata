@@ -9577,9 +9577,9 @@ pub async fn task_create_with_delivery(
         Ok(reason) => reason,
         Err(e) => return e,
     };
-    let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    // Before the first store read that feeds the reply, so a clear or compact
-    // during it ends this epoch. A scope folds case, so the raw name finds it.
+    // Open the reply BEFORE the first store read: a clear or compact during
+    // resolve_namespace must end this epoch, not be captured as the new one.
+    // A scope folds case, so the raw name finds it.
     let reply_scope = match delivered.open_reply(&args, &namespace) {
         Ok(v) => v,
         Err(msg) => {
@@ -9587,6 +9587,7 @@ pub async fn task_create_with_delivery(
                 .to_string()
         }
     };
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
     if let Some(parent) = &parent_id {
         if let Err(e) = crate::domain::validate_id_for_namespace(parent, &namespace) {
             return e.to_string();
@@ -11001,9 +11002,9 @@ pub async fn task_claim_with_delivery(
     if let Some(rejection) = scan_raw_task_args(&args, "task_claim") {
         return rejection;
     }
-    let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    // Before the first store read that feeds the reply, so a clear or compact
-    // during it ends this epoch. A scope folds case, so the raw name finds it.
+    // Open the reply BEFORE the first store read: a clear or compact during
+    // resolve_namespace must end this epoch, not be captured as the new one.
+    // A scope folds case, so the raw name finds it.
     let reply_scope = match delivered.open_reply(&args, &namespace) {
         Ok(v) => v,
         Err(msg) => {
@@ -11011,6 +11012,7 @@ pub async fn task_claim_with_delivery(
                 .to_string()
         }
     };
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
     let principal =
         crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
     // Decisions and rulings follow the same effective principal; unscoped
@@ -47543,14 +47545,25 @@ mod tests {
 
         // A clear while a create or claim looks up its namespace: the reply
         // goes to the old context, so the new one still gets everything.
+        // One clear, on each namespace read in turn, so a later read cannot
+        // hide an early one: create reads twice (the lookup and the existence
+        // check), claim once.
         for claim in [None, Some(id)] {
-            let clearing: Arc<dyn VectorStore> = Arc::new(FaultStore {
-                clear_on_namespaces: Some((ledger.clone(), scope.clone())),
-                ..FaultStore::new(store.clone())
-            });
-            once_call(&clearing, &ledger, claim, main.clone()).await;
-            let reply = once_call(&store, &ledger, None, main.clone()).await;
-            assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
+            let calls: &[usize] = if claim.is_some() { &[1] } else { &[1, 2] };
+            for &call in calls {
+                let clearing: Arc<dyn VectorStore> = Arc::new(FaultStore {
+                    clear_on_namespaces: Some((ledger.clone(), scope.clone())),
+                    clear_on_namespaces_call: call,
+                    ..FaultStore::new(store.clone())
+                });
+                once_call(&clearing, &ledger, claim, main.clone()).await;
+                let reply = once_call(&store, &ledger, None, main.clone()).await;
+                assert_eq!(
+                    sent_and_held(&reply),
+                    (BOTH.to_vec(), vec![]),
+                    "claim {claim:?}, clear on listing {call}"
+                );
+            }
         }
     }
 
@@ -48721,11 +48734,14 @@ mod tests {
         fail_doctor_state_upsert: bool,
         /// Fail an upsert whose content starts with this text.
         fail_upsert_content_prefix: Option<String>,
-        /// Clears this session's context while the namespaces are read.
+        /// Clears this session's context once, during the Nth namespace
+        /// listing (`clear_on_namespaces_call`, 1 = the first).
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
             crate::context::delivered::SessionScope,
         )>,
+        clear_on_namespaces_call: usize,
+        namespace_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl FaultStore {
@@ -48756,6 +48772,8 @@ mod tests {
                 fail_doctor_state_upsert: false,
                 fail_upsert_content_prefix: None,
                 clear_on_namespaces: None,
+                clear_on_namespaces_call: 1,
+                namespace_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -48980,8 +48998,14 @@ mod tests {
             if self.fail_namespaces {
                 anyhow::bail!("injected namespace list failure");
             }
+            let call = self
+                .namespace_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
             if let Some((ledger, scope)) = &self.clear_on_namespaces {
-                ledger.begin_session_epoch(scope, crate::context::delivered::EpochStart::Clear);
+                if call == self.clear_on_namespaces_call {
+                    ledger.begin_session_epoch(scope, crate::context::delivered::EpochStart::Clear);
+                }
             }
             self.inner.list_namespaces().await
         }
