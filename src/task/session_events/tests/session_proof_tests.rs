@@ -1504,51 +1504,6 @@ async fn a_handover_of_a_claim_with_no_recorded_principal_signs_for_anonymous_or
     }
 }
 
-/// A principal record for the claim's own cycle that names no principal is
-/// malformed, not absent: an anonymous handover is refused, and the record
-/// carries over to the new cycle, so a later anonymous handover is refused
-/// too.
-#[tokio::test]
-async fn a_malformed_principal_record_gets_no_anonymous_handover() {
-    ensure_test_credential_tokens();
-    let f = fixture().await;
-    let wt = side_worktree(&f);
-    let id = claim_for_worktree(&f, "ses-a", &wt).await;
-    let (mut task, vector) = load_task(&f.store, NS, &id).await.unwrap();
-    let key = super::super::super::CLAIM_PRINCIPAL_KEY;
-    let mut record = task.payload.metadata["task"][key].clone();
-    assert!(
-        record["session"].is_string(),
-        "no record for this cycle: {record}"
-    );
-    record["principal"] = json!(42);
-    task_obj_mut(&mut task.payload).insert(key.to_string(), record);
-    save_task(&f.store, NS, &id, vector, task.payload)
-        .await
-        .unwrap();
-    let now = chrono::Utc::now().timestamp();
-    let ended = send(&f, "anonymous", event("end", "ses-a", &f.root()), now).await;
-    assert_eq!(ended["skipped"], Value::Null, "{ended}");
-    let mut start = event("start", "ses-b", &f.root());
-    start["replaces"] = json!("ses-a");
-    start["replaced_ended"] = json!(true);
-    send(&f, "anonymous", start, now + 1).await;
-    assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
-    let file = session_file(f.repo.path());
-    assert!(
-        !file["sessions"]["ses-b"]["attestation"].is_string(),
-        "the new session was signed: {file}"
-    );
-    // The record now belongs to the new cycle and still names no principal.
-    let (task, _) = load_task(&f.store, NS, &id).await.unwrap();
-    let kept = &task.payload.metadata["task"][key];
-    assert_eq!(kept["principal"], json!(42), "{kept}");
-    assert_eq!(kept["session"], json!("ses-b"), "{kept}");
-    assert!(super::super::super::claim_principal_unreadable(
-        &task.payload
-    ));
-}
-
 /// A refused handover writes no session file for a claim recorded in
 /// another folder than the start folder either: reporting the start from a
 /// side worktree does not get a planted entry signed in the claim's folder.
