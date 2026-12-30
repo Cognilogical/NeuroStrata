@@ -2744,6 +2744,47 @@ fn proxy_should_wait_for_daemon(db_path: Option<&str>) -> bool {
     db_path.is_some_and(|p| daemon_holds_lock(std::path::Path::new(p)))
 }
 
+/// What the lock-held background monitor should do on one poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockHeldRecoveryAction {
+    /// Daemon answered health, or lock released; nothing to do.
+    Stop,
+    /// Lock still held and daemon not healthy yet; keep waiting.
+    Wait,
+}
+
+/// Pure decision for the lock-held proxy monitor. Never spawns a replacement:
+/// after intentional shutdown the lock is released while health is down, and
+/// spawning would fight shutdown/upgrade. The next proxy start sees no lock and
+/// spawns safely.
+fn lock_held_recovery_action(lock_held: bool, health_ok: bool) -> LockHeldRecoveryAction {
+    if health_ok || !lock_held {
+        LockHeldRecoveryAction::Stop
+    } else {
+        LockHeldRecoveryAction::Wait
+    }
+}
+
+fn spawn_detached_daemon(resolved_addr: &crate::daemon_addr::DaemonAddr) -> anyhow::Result<()> {
+    let exe =
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("neurostrata-mcp"));
+    let mut daemon = std::process::Command::new(exe);
+    daemon
+        .arg("daemon")
+        .arg("--addr")
+        .arg(resolved_addr.addr())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // The daemon is shared by every session: it must never inherit the
+    // starting session's identity from the environment, or every other
+    // session's claim is refused (or any id passes). Identity travels
+    // per call instead (#433 point 1, #517).
+    crate::task::strip_host_session_env(&mut daemon);
+    daemon.spawn()?;
+    Ok(())
+}
+
 /// Whether a store is already present at `db_path`.
 ///
 /// `Path::exists` follows symlinks, so a dangling store symlink would read as
@@ -2808,7 +2849,7 @@ fn fallback_read_only_command(cmd: &Commands) -> bool {
 /// `--no-open` gate (#209), "cannot show it is free" is not "free", and every
 /// caller is safer waiting or refusing than starting a second daemon or
 /// opening the store under a live one.
-fn daemon_holds_lock(db_path: &std::path::Path) -> bool {
+pub(crate) fn daemon_holds_lock(db_path: &std::path::Path) -> bool {
     // Read-only status probes must not create the lock file: open_daemon_lock
     // opens with .create(true), so an absent-but-unheld lock would be
     // materialized just by asking about it.
@@ -7175,6 +7216,28 @@ mod tests {
     }
 
     #[test]
+    fn lock_held_recovery_decision_preserves_no_duplicate_spawn() {
+        assert_eq!(
+            super::lock_held_recovery_action(true, false),
+            super::LockHeldRecoveryAction::Wait
+        );
+        // Lock released while unhealthy: stop (no spawn) so we don't fight an
+        // intentional shutdown/upgrade; next proxy start spawns if needed.
+        assert_eq!(
+            super::lock_held_recovery_action(false, false),
+            super::LockHeldRecoveryAction::Stop
+        );
+        assert_eq!(
+            super::lock_held_recovery_action(true, true),
+            super::LockHeldRecoveryAction::Stop
+        );
+        assert_eq!(
+            super::lock_held_recovery_action(false, true),
+            super::LockHeldRecoveryAction::Stop
+        );
+    }
+
+    #[test]
     fn a_lock_that_cannot_be_checked_counts_as_held() {
         let root =
             std::env::temp_dir().join(format!("ns-unreadable-lock-{}", uuid::Uuid::new_v4()));
@@ -7416,16 +7479,36 @@ mod tests {
         cmd.output().expect("git push runs")
     }
 
-    /// The CLI binary `cargo test` builds beside the test profile dir:
-    /// unit tests run from `<profile>/deps/<test-binary>`, the CLI itself
-    /// is at `<profile>/neurostrata-mcp`.
+    /// The CLI binary beside the test profile dir: check nextest/cargo binary
+    /// env vars first, then resolve `<profile>/neurostrata-mcp` from either
+    /// `<profile>/deps/<bin>` or Cargo's `<profile>/build/<pkg>/<hash>/out/<bin>`
+    /// layout (including extracted nextest archives).
     #[cfg(unix)]
     fn t4_cli_binary() -> std::path::PathBuf {
+        for key in [
+            "NEXTEST_BIN_EXE_neurostrata-mcp",
+            "CARGO_BIN_EXE_neurostrata-mcp",
+        ] {
+            if let Some(path) = std::env::var_os(key).map(std::path::PathBuf::from) {
+                if path.is_file() {
+                    return path;
+                }
+            }
+        }
         let exe = std::env::current_exe().expect("the test binary has a path");
-        exe.parent()
-            .and_then(|deps| deps.parent())
-            .map(|profile| profile.join("neurostrata-mcp"))
-            .expect("the CLI binary path derives from the test binary path")
+        let profile = exe
+            .ancestors()
+            .skip(1)
+            .find(|p| {
+                matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("deps" | "build")
+                )
+            })
+            .and_then(|p| p.parent())
+            .or_else(|| exe.parent().and_then(|deps| deps.parent()))
+            .expect("the CLI binary path derives from the test binary path");
+        profile.join("neurostrata-mcp")
     }
 
     /// A plain `cargo test` builds the test harness, not the CLI bin; CI builds
@@ -13359,14 +13442,18 @@ async fn run() -> anyhow::Result<()> {
     if cli.command.is_none() {
         if daemon_running {
             eprintln!("Daemon is already running. Starting MCP proxy...");
-            server::start_mcp_proxy(server::DaemonOrigin::AlreadyRunning).await?;
+            server::start_mcp_proxy(
+                server::DaemonOrigin::AlreadyRunning,
+                config_db_path().map(std::path::PathBuf::from),
+            )
+            .await?;
             return Ok(());
         } else {
             // The probe can return Silent (timeout) for a daemon that is alive
             // but briefly not answering -- a restart window, model load, etc.
-            // If the lock is held, a daemon exists: wait for it instead of
-            // spawning a second one that will fail the lock check and leave
-            // the proxy hung for 30s reporting "could not reach".
+            // If the lock is held, a daemon exists: do not spawn a second one.
+            // Start the proxy immediately so MCP handshake is local; forwarded
+            // tool calls will retry until the existing daemon answers.
             // Held means the OS lock, not the file: the daemon leaves the file
             // behind on exit, and treating it as a live daemon meant the proxy
             // waited two minutes and never spawned one.
@@ -13375,90 +13462,62 @@ async fn run() -> anyhow::Result<()> {
 
             if lock_held {
                 eprintln!(
-                    "NeuroStrata daemon is starting (lock held); waiting for it to answer..."
+                    "NeuroStrata daemon is starting (lock held); starting MCP proxy (handshake local, tool calls will wait for daemon)..."
                 );
-                let client = daemon_http_client();
-                let health_url = resolved_daemon_addr().health_url();
-                let mut released = false;
-                for _ in 0..1200 {
-                    // up to 2 minutes
-                    if client
-                        .get(&health_url)
-                        .timeout(std::time::Duration::from_millis(500))
-                        .send()
-                        .await
-                        .is_ok()
-                    {
-                        eprintln!("Daemon is already running. Starting MCP proxy...");
-                        server::start_mcp_proxy(server::DaemonOrigin::AlreadyRunning).await?;
-                        return Ok(());
-                    }
-                    // A stopping daemon holds the lock through its final
-                    // checkpoint and never answers again: once it lets go,
-                    // start a new one instead of waiting out the two minutes.
-                    if !proxy_should_wait_for_daemon(db_path.as_deref()) {
-                        released = true;
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-                if !released {
-                    eprintln!("A daemon holds the lock but did not answer within 2 minutes. Refusing to spawn a second instance.");
-                    std::process::exit(1);
-                }
+                let monitor_db_path = db_path.clone();
+                let monitor_addr = resolved_daemon_addr();
+                tokio::spawn(crate::store::ladybug::in_background(
+                    "daemon-lock-monitor",
+                    async move {
+                        let client = daemon_http_client();
+                        let health_url = monitor_addr.health_url();
+                        for _ in 0..1200 {
+                            // up to 2 minutes
+                            let health_ok = client
+                                .get(&health_url)
+                                .timeout(std::time::Duration::from_millis(500))
+                                .send()
+                                .await
+                                .is_ok();
+                            let lock_held_now =
+                                proxy_should_wait_for_daemon(monitor_db_path.as_deref());
+                            match lock_held_recovery_action(lock_held_now, health_ok) {
+                                LockHeldRecoveryAction::Stop => return,
+                                LockHeldRecoveryAction::Wait => {}
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        eprintln!(
+                            "A daemon holds the lock but did not answer within 2 minutes; not spawning a second instance."
+                        );
+                    },
+                ));
+                server::start_mcp_proxy(
+                    server::DaemonOrigin::StartingElsewhere,
+                    db_path.as_deref().map(std::path::PathBuf::from),
+                )
+                .await?;
+                return Ok(());
             }
 
             eprintln!("NeuroStrata MCP Server initializing...");
 
             // Spawn the daemon as a detached process
-            let exe = std::env::current_exe()
-                .unwrap_or_else(|_| std::path::PathBuf::from("neurostrata-mcp"));
             let resolved_addr = resolved_daemon_addr();
-            let mut daemon = std::process::Command::new(exe);
-            daemon
-                .arg("daemon")
-                .arg("--addr")
-                .arg(resolved_addr.addr())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            // The daemon is shared by every session: it must never inherit the
-            // starting session's identity from the environment, or every other
-            // session's claim is refused (or any id passes). Identity travels
-            // per call instead (#433 point 1, #517).
-            crate::task::strip_host_session_env(&mut daemon);
-            daemon.spawn()?;
+            spawn_detached_daemon(&resolved_addr)?;
 
             eprintln!(
-                "Waiting for daemon to become ready (this may take a moment while models load)..."
+                "Daemon spawned; starting MCP proxy (handshake local, tool calls will wait for daemon readiness)..."
             );
 
-            // Wait for daemon to become ready. Bounded per attempt as well as
-            // overall: an unbound port on this machine hangs rather than
-            // refusing -- the behaviour DaemonProbe exists to describe -- so an
-            // untimed send here could spend the whole "20 seconds max" inside
-            // one call.
-            let client = daemon_http_client();
-            let health_url = resolved_addr.health_url();
-            for _ in 0..200 {
-                // 20 seconds max
-                if client
-                    .get(&health_url)
-                    .timeout(std::time::Duration::from_millis(500))
-                    .send()
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            }
-
-            // Deliberately not conditional on that loop having succeeded. A
-            // first run downloads the embedding model and takes far longer than
-            // 20s, and the proxy is told where the daemon came from so it waits
-            // rather than reporting a daemon it started itself as absent.
-            server::start_mcp_proxy(server::DaemonOrigin::SpawnedByUs).await?;
+            // Do not block the MCP handshake on daemon health/model load. The
+            // proxy answers initialize/ping/tools/list locally and retries
+            // forwarded tool calls within the existing startup budget.
+            server::start_mcp_proxy(
+                server::DaemonOrigin::SpawnedByUs,
+                config_db_path().map(std::path::PathBuf::from),
+            )
+            .await?;
             return Ok(());
         }
     }
