@@ -945,9 +945,10 @@ pub(super) fn bump_access_count(metadata: &str) -> String {
 /// The most ids one keyed lookup names.
 pub(super) const TARGET_LOOKUP_BATCH: usize = 500;
 
-/// A row as far as the shape check judges a link to it.
+/// A row as far as the shape check judges a link to it: its memory type,
+/// or, for a type that is not a string (such as NULL), the value it holds.
 pub(super) struct LinkedNode {
-    pub(super) memory_type: String,
+    pub(super) memory_type: std::result::Result<String, String>,
 }
 
 /// A row's namespace. `None` for a row with no namespace: it matches no
@@ -992,25 +993,19 @@ fn existing_ids_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String,
 }
 
 /// Which of `ids` exist, with their memory type. A row whose type is not a
-/// string, such as NULL, is an error: it has no role to judge.
+/// string, such as NULL, is no read failure: it is returned as such, so the
+/// read goes on and the caller reports that one row.
 fn linked_nodes_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, LinkedNode>> {
-    keyed_lookup(conn, ids, "b.memory_type")?
+    Ok(keyed_lookup(conn, ids, "b.memory_type")?
         .into_iter()
         .map(|row| {
-            let id = format!("{}", row[0]);
-            match &row[1] {
-                lbug::Value::String(memory_type) => Ok((
-                    id,
-                    LinkedNode {
-                        memory_type: memory_type.clone(),
-                    },
-                )),
-                other => Err(anyhow::anyhow!(
-                    "link target {id} has no string memory type: {other}"
-                )),
-            }
+            let memory_type = match &row[1] {
+                lbug::Value::String(memory_type) => Ok(memory_type.clone()),
+                other => Err(format!("{other:?}")),
+            };
+            (format!("{}", row[0]), LinkedNode { memory_type })
         })
-        .collect()
+        .collect())
 }
 
 /// What `read_in_batches` read: the rows found, the error for each id not

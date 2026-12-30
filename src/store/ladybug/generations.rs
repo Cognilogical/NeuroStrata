@@ -1305,42 +1305,24 @@ impl LadybugStore {
     }
 }
 
-/// The namespace's latest active generation, for the link checks. A store
-/// with no `IngestGeneration` table, or a namespace with no row in it, has
-/// published no generation, so it reads as 0. A stored pointer that is NULL,
-/// negative or unreadable is corruption and fails, so the targets that need
-/// the generation fail too; any other read failure is returned as well.
+/// The namespace's latest active generation, for the link checks, by the
+/// write path's rule (`active_generation_of`): a NULL or non-positive pointer
+/// is skipped, the highest valid one counts, and none reads as 0. A store with
+/// no `IngestGeneration` table reads as 0 too. Any other read failure is
+/// returned, so the targets that need the generation are reported.
 pub(super) fn link_check_generation(
     conn: &Connection,
     namespace: &str,
 ) -> std::result::Result<u64, String> {
-    // No `active_generation > 0` filter: it would hide a corrupt pointer and
-    // read it as "no generation", as `active_generation_snapshot_of` notes.
-    let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' RETURN g.active_generation",
-        escape_ladybug_string(namespace)
-    );
-    let rows = match conn.query(&query) {
-        Ok(rows) => rows,
+    match active_generations_checked(conn, namespace) {
+        Ok(gens) => Ok(gens.into_iter().max().unwrap_or(0)),
         // The catalog says whether the table is there, in the same turn; a
         // failed probe keeps the read's own error.
-        Err(error) => {
-            return match table_exists_checked(conn, "IngestGeneration") {
-                Ok(false) => Ok(0),
-                _ => Err(error.to_string()),
-            }
-        }
-    };
-    let mut latest = 0u64;
-    for row in rows {
-        let row = row.row_result().map_err(|e| e.to_string())?;
-        let generation = snapshot_generation_of(&row[0], namespace).map_err(|e| e.to_string())?;
-        let generation = u64::try_from(generation).map_err(|_| {
-            format!("negative active_generation in namespace '{namespace}': {generation}")
-        })?;
-        latest = latest.max(generation);
+        Err(error) => match table_exists_checked(conn, "IngestGeneration") {
+            Ok(false) => Ok(0),
+            _ => Err(error.to_string()),
+        },
     }
-    Ok(latest)
 }
 
 /// What the shape check knows about its link targets, keyed by the target
@@ -1381,12 +1363,17 @@ pub(super) fn resolved_link_types(
     // after that may never have been read.
     let stopped = unread.iter().min().map(|(_, error)| error);
     for (target, stored) in resolved {
-        if let Some(node) = nodes.get(&stored) {
-            out.types
-                .insert(target.to_string(), node.memory_type.clone());
-            continue;
-        }
-        let why = if let Some(error) = unread.get(&stored) {
+        let why = if let Some(node) = nodes.get(&stored) {
+            match &node.memory_type {
+                Ok(memory_type) => {
+                    out.types.insert(target.to_string(), memory_type.clone());
+                    continue;
+                }
+                Err(value) => format!(
+                    "link target type could not be read: {target}: no string memory type: {value}"
+                ),
+            }
+        } else if let Some(error) = unread.get(&stored) {
             format!("link target type could not be read: {target}: {error}")
         } else if let Some(error) = stopped {
             format!(

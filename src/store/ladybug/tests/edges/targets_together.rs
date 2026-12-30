@@ -352,7 +352,7 @@ async fn the_type_read_recovers_a_failed_batch_one_id_at_a_time() {
                     anyhow::bail!("this batch failed");
                 }
                 let node = LinkedNode {
-                    memory_type: "fact".to_string(),
+                    memory_type: Ok("fact".to_string()),
                 };
                 Ok([(batch[0].to_string(), node)].into())
             };
@@ -526,13 +526,29 @@ async fn a_link_into_another_project_is_judged_by_its_target_type() {
         })
         .await
         .unwrap();
-    let row = declaring_row(json!({ "extracted_from": ["other::plain", "other::bare"] }));
-    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
-    let mismatches = warnings
+    // Each declaration alone, so a check that stripped the namespace (and
+    // judged `other::bare` by the fact stored under `bare`) would fail here.
+    let plain = declaring_row(json!({ "extracted_from": ["other::plain"] }));
+    let warnings = store.shape_warnings_for("probe", &[plain]).await.unwrap();
+    let mismatches: Vec<_> = warnings
         .iter()
         .filter(|w| w["field"] == "metadata.extracted_from")
-        .count();
-    assert_eq!(mismatches, 1, "{warnings:?}");
+        .collect();
+    assert_eq!(mismatches.len(), 1, "{warnings:?}");
+    assert!(
+        mismatches[0]["why"].as_str().is_some_and(
+            |why| why.contains("endpoint role mismatch") && why.contains("target=fact")
+        ),
+        "{warnings:?}"
+    );
+    let bare = declaring_row(json!({ "extracted_from": ["other::bare"] }));
+    let warnings = store.shape_warnings_for("probe", &[bare]).await.unwrap();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w["field"] == "metadata.extracted_from"),
+        "{warnings:?}"
+    );
     let broken: Vec<String> = store
         .dangling_edges("probe")
         .await
@@ -876,43 +892,92 @@ async fn a_quarantine_spelled_legacy_row_resolves_as_the_link_check_finds_it() {
     assert_eq!(alone.get(&legacy).map(String::as_str), Some("legacy"));
 }
 
-/// A stored generation pointer that is NULL or negative is corruption, not
-/// "no generation": the broken-link check calls the target that needs it
-/// `unresolvable`, and the shape check reports it as unresolved.
+/// A NULL or negative generation pointer is skipped, as the write path skips
+/// it: beside a valid pointer the valid one counts, and a namespace with only
+/// such pointers reads as generation 0. Both checks then agree with the
+/// write-path lookup.
 #[tokio::test]
-async fn a_corrupt_generation_pointer_fails_the_targets_that_need_it() {
-    for pointer in ["", ", active_generation: -1"] {
-        let store = retired_test_store().await;
-        store
-            .with_conn(move |conn| {
-                for (id, metadata) in [("x", "{}"), ("source", r#"{"related_to": ["x"]}"#)] {
-                    conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: 'fact', metadata: '{metadata}'}})"))?;
-                }
-                conn.query(&format!("CREATE (:IngestGeneration {{id: 'probe:src', namespace: 'probe', source_key: 'src'{pointer}}})"))?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let reply = store.dangling_edges("probe").await.unwrap();
-        let broken: Vec<(&str, &str)> = reply
-            .iter()
-            .map(|e| {
-                (
-                    e["declared_target"].as_str().unwrap(),
-                    e["reason"].as_str().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(broken, [("x", "unresolvable")], "{pointer:?}: {reply:?}");
-        let got = store
-            .link_target_types("probe", ["x".to_string()].into())
-            .await
-            .unwrap();
-        assert!(
-            got.unread["x"].contains("link target could not be resolved: x"),
-            "{pointer:?}: {got:?}"
-        );
+async fn a_null_or_negative_generation_pointer_is_skipped_as_on_write() {
+    for bad in ["", ", active_generation: -1"] {
+        for with_valid in [false, true] {
+            let store = retired_test_store().await;
+            store
+                .with_conn(move |conn| {
+                    for (id, memory_type, metadata) in [
+                        ("x", "bare", "{}"),
+                        ("probe::3::x", "scoped", "{}"),
+                        ("source", "fact", r#"{"related_to": ["x"]}"#),
+                    ] {
+                        conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: '{memory_type}', metadata: '{metadata}'}})"))?;
+                    }
+                    conn.query(&format!("CREATE (:IngestGeneration {{id: 'probe:bad', namespace: 'probe', source_key: 'bad'{bad}}})"))?;
+                    if with_valid {
+                        conn.query("CREATE (:IngestGeneration {id: 'probe:src', namespace: 'probe', source_key: 'src', active_generation: 3})")?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let case = format!("{bad:?} with_valid={with_valid}");
+            let on_write = store
+                .with_conn(|conn| Ok(resolve_target_on_write(conn, "probe", "x")))
+                .await
+                .unwrap();
+            let want = if with_valid { "probe::3::x" } else { "x" };
+            assert!(
+                matches!(&on_write, crate::traits::TargetResolution::Resolved(id) if id == want),
+                "{case}: {on_write:?}"
+            );
+            let reply = store.dangling_edges("probe").await.unwrap();
+            assert!(reply.is_empty(), "{case}: {reply:?}");
+            let got = store
+                .link_target_types("probe", ["x".to_string()].into())
+                .await
+                .unwrap();
+            let want_type = if with_valid { "scoped" } else { "bare" };
+            assert_eq!(
+                got.types.get("x").map(String::as_str),
+                Some(want_type),
+                "{case}: {got:?}"
+            );
+        }
     }
+}
+
+/// One untyped target is reported on its own; the targets read after it are
+/// still judged.
+#[tokio::test]
+async fn an_untyped_target_does_not_stop_the_type_read() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            conn.query("CREATE (:Memory {id: 'probe::a', namespace: 'probe', metadata: '{}'})")?;
+            for id in ["probe::b", "probe::z"] {
+                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: 'fact', metadata: '{{}}'}})"))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let row = declaring_row(json!({ "extracted_from": ["probe::a", "probe::b", "probe::z"] }));
+    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
+    let whys: Vec<&str> = warnings
+        .iter()
+        .filter(|w| w["field"] == "metadata.extracted_from")
+        .filter_map(|w| w["why"].as_str())
+        .collect();
+    assert!(
+        whys.iter().any(|why| why
+            .starts_with("link target type could not be read: probe::a: no string memory type")),
+        "{whys:?}"
+    );
+    assert_eq!(
+        whys.iter()
+            .filter(|why| why.contains("endpoint role mismatch"))
+            .count(),
+        2,
+        "{whys:?}"
+    );
 }
 
 /// A generation-scoped row outranks the row stored under the path as
@@ -1001,7 +1066,7 @@ async fn a_failed_link_keeps_the_other_shape_warnings() {
             for (id, memory_type) in [("x", "fact"), ("probe::kept", "fact")] {
                 conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: '{memory_type}', metadata: '{{}}'}})"))?;
             }
-            conn.query("CREATE (:IngestGeneration {id: 'probe:src', namespace: 'probe', source_key: 'src', active_generation: -1})")?;
+            conn.query("ALTER TABLE IngestGeneration DROP active_generation")?;
             Ok(())
         })
         .await

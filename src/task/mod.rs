@@ -47518,24 +47518,24 @@ mod tests {
                 row(
                     "a fact with links",
                     json!({
-                        "related_to": ["needs-the-generation"],
+                        "related_to": ["OtherProj::untyped"],
                         "extracted_from": ["LinkProj::plain-fact"],
                     }),
                 ),
             )
             .await
             .expect("seed the linking row");
-        // A negative generation pointer: the generation cannot be read for
-        // the link checks, while the list still reads.
+        // A link target in another project whose type is NULL: the shape
+        // check cannot judge that link, while the list still reads.
         crate::traits::VectorStore::as_any(store.as_ref())
             .downcast_ref::<crate::store::LadybugStore>()
             .expect("a ladybug store")
             .with_conn(|conn| {
-                conn.query("CREATE (:IngestGeneration {id: 'LinkProj:src', namespace: 'LinkProj', source_key: 'src', active_generation: -1})")?;
+                conn.query("CREATE (:Memory {id: 'OtherProj::untyped', namespace: 'OtherProj', metadata: '{}'})")?;
                 Ok(())
             })
             .await
-            .expect("seed a corrupt generation pointer");
+            .expect("seed an untyped target");
 
         let reply = handle_task_validate(json!({ "namespace": "LinkProj" }), store).await;
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
@@ -47544,7 +47544,7 @@ mod tests {
             shapes.iter().any(|w| w["id"] == "linker"
                 && w["field"] == "metadata.related_to"
                 && w["why"].as_str().is_some_and(|why| why
-                    .starts_with("link target could not be resolved: needs-the-generation: "))),
+                    .starts_with("link target type could not be read: OtherProj::untyped: "))),
             "{reply}"
         );
         assert!(
