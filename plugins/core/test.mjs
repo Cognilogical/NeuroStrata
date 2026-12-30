@@ -262,6 +262,8 @@ import {
 } from './test-support.mjs'
 import './deprecated_exports_tests.mjs'
 import './golden-rules-tests.mjs'
+import './golden-rules-hook-tests.mjs'
+import './golden-rules-block-tests.mjs'
 import {
   RULES_FAILED_BLOCK,
   startRulesDaemon
