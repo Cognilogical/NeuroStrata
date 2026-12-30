@@ -14492,10 +14492,6 @@ while read -r local_ref local_sha _remote_ref _remote_sha; do
     PUSH_SHAS[${#PUSH_SHAS[@]}]="$local_sha"
     PUSH_LOCAL_REFS[${#PUSH_LOCAL_REFS[@]}]="$local_ref"
 done <<< "$PUSH_REFS"
-if [ ${#PUSH_SHAS[@]} -gt 0 ] && ! neurostrata-mcp task gate --help 2>/dev/null | grep -q -- '--rev'; then
-    echo "error: neurostrata-mcp task gate has no --rev — gate NOT run for this push (neurostrata-mcp is too old for this hook; upgrade it)" >&2
-    exit 1
-fi
 # The arguments that name one pushed ref: its commit, and its branch when it
 # is a branch.
 ref_args() {
@@ -14518,6 +14514,8 @@ run_gate() {
     fi
     if [ $code -ne 0 ]; then
         echo "error: neurostrata-mcp task gate exited $code — the gate could NOT run for this push" >&2
+        # An older binary refuses --rev as an unknown option (exit 2).
+        [ $# -gt 1 ] && echo "(if it does not know --rev, neurostrata-mcp is too old for this hook; upgrade it)" >&2
         exit 1
     fi
 }
@@ -14563,7 +14561,7 @@ if [ ${#PROJECT_GATES[@]} -gt 0 ]; then
 fi
 
 exit 0   # the gate passed and all project guards passed
-# neurostrata-hook-sha256: 5781722d935e9f0f5a7f2906ffc0ceb5f829285c50c766ac0a7987d395382c86
+# neurostrata-hook-sha256: 05eb6b475a747b773d2ce26377d5f956efa4885686a38b6ea9819346d914aef9
 "#;
 
 /// SHA-256 of the scaffolded pre-push hook body (excluding the trailing
@@ -18475,7 +18473,7 @@ mod tests {
         let calls = tmp.path().join("calls.txt");
         write_exec_hook(
             &stub_dir.join("neurostrata-mcp"),
-            "#!/bin/sh\nif [ \"$1\" = namespace ]; then cat >/dev/null; echo example-project; exit 0; fi\nif [ \"$3\" = --help ]; then [ -n \"$STUB_OLD\" ] || echo '  --rev <REV>'; exit 0; fi\necho \"$*\" >> \"$STUB_CALLS\"\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = namespace ]; then cat >/dev/null; echo example-project; exit 0; fi\nif [ -n \"$STUB_OLD\" ]; then echo \"error: unexpected argument '--rev' found\" >&2; exit 2; fi\necho \"$*\" >> \"$STUB_CALLS\"\nexit 0\n",
         );
         let run = |stdin: &str, envs: &[(&str, &str)]| -> (Option<i32>, String) {
             let _ = std::fs::remove_file(&calls);
