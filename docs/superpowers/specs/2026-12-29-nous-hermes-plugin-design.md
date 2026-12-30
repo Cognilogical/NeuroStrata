@@ -155,7 +155,7 @@ No Python product dependency introduced; Python tests run only where Python avai
 - **Hook-channel limits:** some context injection may be constrained; degrade per capability matrix.
 - **Name collision confusion:** docs explicitly say “Official Nous Hermes (hermesagent.com)”.
 
-## 11. Open Items (blocking prerequisites for impl plan)
+## 11. Prerequisites (resolved / tracked)
 
 - **Hook signature audit (blocking):** confirm exact Nous hook args/return shapes for block/modify_args/context injection (`pre_tool_call`, `subagent_start`, llm/turn hooks, compaction hook). Produce capability matrix + fallbacks before coding.
 - **State parity audit (blocking):** verify which core behaviors rely on in-memory state vs daemon/session-file state; make required state persisted before claiming parity.
@@ -167,7 +167,7 @@ No Python product dependency introduced; Python tests run only where Python avai
 
 Reviewer: `reviewer` subagent `ses_d3b703b03ffe08oGun5da7l3ez` (free model, not `iceman-contributor-free`).
 
-Incorporated: stateless-bridge state-authority warning, subprocess hygiene/redaction, blocking hook-signature audit prerequisite, install/config/drift/doc cleanup gaps elevated to open prerequisites. Remaining implementation-detail items deferred to writing-plans.
+Incorporated: stateless-bridge state-authority warning, subprocess hygiene/redaction, blocking hook-signature audit prerequisite, install/config/drift/doc cleanup gaps elevated to open prerequisites. Remaining implementation-detail items tracked in neurostrata-jztc and the implementation plan.
 
 ## 13. Review Gate
 
