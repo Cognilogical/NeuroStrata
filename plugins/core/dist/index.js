@@ -2861,7 +2861,8 @@ export class NeuroStrataMCPClient {
      *  got no answer in time, and other sessions' reports that failed at all. */
     failedReports = new Map();
     /** Queued reports that wait here for their turn, by id, with the answer if a
-     *  flush of this client sent one meanwhile. */
+     *  flush of this client sent one meanwhile. Another process can trim one
+     *  from the file, so its reset counts from here too. */
     waiting = new Map();
     /** Sessions with a report that the queue file did not take. */
     unsaved = new Set();
@@ -3023,7 +3024,11 @@ export class NeuroStrataMCPClient {
         const names = (id) => !sessionId || id === sessionId || id === agentId;
         if ([...this.unsaved].some(names))
             return true;
-        const unsure = this.queuedReports()?.some((b) => b.kind !== 'end' && names(b.session_id)) ?? true;
+        const resets = (b) => b.kind !== 'end' && names(b.session_id);
+        for (const { body, answer } of this.waiting.values())
+            if (!answer && resets(body))
+                return true;
+        const unsure = this.queuedReports()?.some(resets) ?? true;
         // Another process can have left it there.
         if (unsure && this.sending.size === 0)
             this.flushDue = true;
@@ -3107,7 +3112,7 @@ export class NeuroStrataMCPClient {
         const owned = (e) => this.ownsReport(e);
         // Over the limit if need be: a failed send trims the queue.
         let saved = save(Number.POSITIVE_INFINITY);
-        this.waiting.set(id, undefined);
+        this.waiting.set(id, { body });
         this.queueRoot = projectRoot;
         const current = () => bodyAtAge({ at: now, body }, Date.now());
         if (!saved && body.kind !== 'end' && current())
@@ -3135,7 +3140,7 @@ export class NeuroStrataMCPClient {
         return async () => {
             const flush = () => this.sendQueuedReports(projectRoot, reportSessions(body), saved ? id : undefined);
             let left = await flush();
-            const answer = this.waiting.get(id);
+            const answer = this.waiting.get(id)?.answer;
             this.waiting.delete(id);
             if (left === 'gone') {
                 if (answer)
@@ -3192,7 +3197,8 @@ export class NeuroStrataMCPClient {
      * another one that the daemon answered with an error, or no usable answer.
      * A flush stops at a report in `failedReports` instead of sending it again:
      * each call of a hook would pay for the same failure. A report of `callers`
-     * is sent again if its failure was quick.
+     * is sent again if its failure was quick. Once a report got no answer, no
+     * other session's is tried: a trimmed queue may no longer hold the failed one.
      * `newId` is an entry that the caller is about to send: only earlier ones go
      * out, those of `callers` in any case. `gone`: it is no longer queued.
      */
@@ -3229,6 +3235,11 @@ export class NeuroStrataMCPClient {
                     return 'own';
                 return failed.result.answered ? 'others' : 'no_answer';
             }
+            if (!isOwn(e) &&
+                [...this.failedReports.values()].some((f) => !f.result.answered)) {
+                this.flushDue = true;
+                return 'no_answer';
+            }
             // The body is built first (its excerpt is read from the transcript,
             // which can stall), then the age is checked right before the send:
             // slow answers or a slow read may have carried the report past the
@@ -3254,8 +3265,9 @@ export class NeuroStrataMCPClient {
                     return 'own';
                 return result.answered ? 'others' : 'no_answer';
             }
-            if (this.waiting.has(e.id))
-                this.waiting.set(e.id, result);
+            const waits = this.waiting.get(e.id);
+            if (waits)
+                waits.answer = result;
             dropPendingSessionEvent(projectRoot, e.id, now, owned);
             if (e.body.kind !== 'compact')
                 rememberStartHandoffs(e.body, result);

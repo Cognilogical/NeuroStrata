@@ -390,7 +390,8 @@ export declare class NeuroStrataMCPClient {
      *  got no answer in time, and other sessions' reports that failed at all. */
     private readonly failedReports;
     /** Queued reports that wait here for their turn, by id, with the answer if a
-     *  flush of this client sent one meanwhile. */
+     *  flush of this client sent one meanwhile. Another process can trim one
+     *  from the file, so its reset counts from here too. */
     private readonly waiting;
     /** Sessions with a report that the queue file did not take. */
     private readonly unsaved;
@@ -488,7 +489,8 @@ export declare class NeuroStrataMCPClient {
      * another one that the daemon answered with an error, or no usable answer.
      * A flush stops at a report in `failedReports` instead of sending it again:
      * each call of a hook would pay for the same failure. A report of `callers`
-     * is sent again if its failure was quick.
+     * is sent again if its failure was quick. Once a report got no answer, no
+     * other session's is tried: a trimmed queue may no longer hold the failed one.
      * `newId` is an entry that the caller is about to send: only earlier ones go
      * out, those of `callers` in any case. `gone`: it is no longer queued.
      */

@@ -40,7 +40,8 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
           res.end()
           return
         }
-        if (state.status === 'hang') return
+        if (state.status === 'hang' || state.hanging === call.report.session_id)
+          return
         reports.push(call.report)
         const reply = {
           handoffs: state.handoffs,
@@ -760,6 +761,91 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       assert.equal(await client.recallEpochUnsure('ses-1'), true)
       for (const send of sends.slice(1)) await send()
       assert.equal(pendingOf(root).length, SESSION_EVENT_PENDING_MAX)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('the epoch stays unsure for a waiting reset that another process trimmed', async () => {
+    const d = await daemon(503)
+    const root = folder()
+    try {
+      const [client, other] = [0, 1].map(
+        () =>
+          new LifecycleClient({
+            endpoint: d.endpoint,
+            token: null,
+            timeoutMs: 5000
+          })
+      )
+      const sends = ['compact', 'end', ...Array(12).fill('compact')].map(
+        (kind, i) => client.queueSessionEvent(report(kind, `ses-${i}`), root)
+      )
+      await other.sendSessionEvent(report('end', 'ses-other'), root)
+      const left = pendingOf(root).map((e) => e.body.session_id)
+      assert.ok(!left.includes('ses-0') && !left.includes('ses-1'))
+      assert.equal(await client.recallEpochUnsure('ses-0'), true)
+      assert.equal(await client.recallEpochUnsure('ses-1'), false, 'an end')
+      assert.equal(await client.recallEpochUnsure('ses-free'), false)
+      d.state.status = 200
+      client.retryOtherReports()
+      for (const send of sends) assert.equal((await send()).ok, true)
+      assert.equal(await client.recallEpochUnsure('ses-0'), false)
+      assert.equal(await client.recallEpochUnsure(), false)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('30 waiting reports cost one time limit when nothing answers, not one each', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const sends = Array.from({ length: 30 }, (_, i) =>
+        client.queueSessionEvent(report('compact', `ses-${i}`), root)
+      )
+      const started = performance.now()
+      for (const send of sends) assert.equal((await send()).ok, false)
+      const took = performance.now() - started
+      assert.ok(took < 3500, `took ${took} ms`)
+      assert.equal(pendingOf(root).length, SESSION_EVENT_PENDING_MAX)
+      d.state.status = 200
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.equal(d.reports.length, SESSION_EVENT_PENDING_MAX)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("one other session's hanging report does not hold back a healthy session's own", async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      d.state.hanging = 'ses-hung'
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const sends = ['ses-hung', 'ses-a', 'ses-b'].map((id) =>
+        client.queueSessionEvent(report('compact', id), root)
+      )
+      for (const send of sends) await send()
+      for (const id of ['ses-a', 'ses-b'])
+        assert.equal(await client.recallEpochUnsure(id), false)
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        ['ses-a', 'ses-b']
+      )
+      assert.equal(await client.recallEpochUnsure('ses-hung'), true)
     } finally {
       d.close()
       rmSync(root, { recursive: true, force: true })
