@@ -4188,7 +4188,12 @@ fn persist_session_file_classified(
                     .get("task_updated_at")?
                     .as_i64()
             })
-            .filter(|_| !scan.top_level_rejected);
+            .filter(|_| {
+                !scan
+                    .rejected_top
+                    .as_ref()
+                    .is_some_and(|rejected| rejected.still_in(&active))
+            });
         let demotes_newer = matches!(
             (incoming_ts, existing_ts),
             (Some(incoming), Some(existing)) if incoming < existing
@@ -4245,16 +4250,7 @@ fn persist_session_file_classified(
         // No task is in progress: drop the fields a finished (completed or
         // released) task left behind, or the session-start hook keeps
         // announcing it as the active task.
-        // Its stamp goes too: left behind, it would keep a later claim with
-        // an older stamp off the top level.
-        for key in [
-            "task_id",
-            "active_task_id",
-            "status",
-            "session_id",
-            "subagent_prompt_injection",
-            "task_updated_at",
-        ] {
+        for key in TOP_LEVEL_TASK_KEYS {
             active.remove(key);
         }
         active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
@@ -4267,9 +4263,12 @@ fn persist_session_file_classified(
         RuleFields::Kept { .. } | RuleFields::AsTheFileHas => Vec::new(),
     };
     // A kept handoff note is written byte for byte, so the rules get only
-    // the room it really takes. A kept note that alone fills the budget stays
-    // as it is (it is not the daemon's to cut) and leaves the rules no room:
-    // the one case where the file holds more than the shared budget.
+    // the room it really takes. The file can then hold more than the shared
+    // budget in two cases, both kept as they are because neither is the
+    // daemon's to cut: a kept note that alone fills the budget (it leaves the
+    // rules no room), and a failed rule read on a file that lists no rule
+    // sources (its rule lines, which no entry attributes, stay as written
+    // beside the kept note).
     let kept_bytes = kept_handoff.as_ref().map(|kept| {
         kept.as_str()
             .map_or_else(|| kept.to_string().len(), str::len)
@@ -4335,16 +4334,17 @@ fn persist_session_file_classified(
         } => {
             // Kept lines were sized beside the old handoff note; beside this
             // one, whole rules move into the count-only notice until it fits.
-            rule_reread::fit_kept_lines(
+            let notice_fits = rule_reread::fit_kept_lines(
                 &mut lines,
                 &mut sources,
                 SESSION_START_SECTION_MAX_BYTES.saturating_sub(handoff_bytes),
             );
             active.insert("golden_rules".to_string(), Value::Array(lines));
             // Moving lines into the notice lengthens the list: a list past
-            // the bounds is left out, as a fresh one would be.
+            // the bounds is left out, as a fresh one would be. So is a list
+            // whose notice did not fit: it would name rules no line shows.
             let sources = Value::Array(sources);
-            if rule_reread::sources_within_bounds(&sources) {
+            if notice_fits && rule_reread::sources_within_bounds(&sources) {
                 active.insert(rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(), sources);
             } else {
                 active.remove(rule_reread::GOLDEN_RULE_SOURCES_KEY);
@@ -6428,6 +6428,73 @@ async fn refresh_session_file_with_proof(
             }
         }
     }
+    enum SnapshotOwnership {
+        /// The task the file already names, with the session id it names and
+        /// whether the file's top-level attestation is the daemon's for that
+        /// session here ([`entry_attested`]).
+        File(Option<String>, Option<bool>),
+        /// The snapshot's candidate, owned by this worktree.
+        Worktree,
+    }
+    // The task the file names counts only while the session that wrote it
+    // still holds the claim, and only when the daemon wrote it there (its
+    // attestation) or the claim is recorded for this folder: a folder writer
+    // cannot plant a held task here and have its holder signed. The
+    // snapshot's candidate counts only while its claim is still in this
+    // worktree: another worktree may have taken it over between the
+    // snapshot's listing and this lock.
+    let still_owned = |ownership: &SnapshotOwnership, task: &Task| match ownership {
+        SnapshotOwnership::File(session, attested) => {
+            file_names_current_claim(session.as_deref(), task)
+                && (*attested == Some(true) || claim_in_folder(task, project_root))
+        }
+        SnapshotOwnership::Worktree => claim_in_folder(task, project_root),
+    };
+    // The file's top level is judged here, once, for a claim and a refresh
+    // alike: a top level the daemon did not write gives no rank to either.
+    // A file that cannot be read now is not taken as one that names no task:
+    // that would clear a live claim from it.
+    let named = match session_file_task_id(project_root) {
+        Ok(named) => named,
+        Err(err) => {
+            tracing::warn!(
+                operation = "refresh_active_session",
+                path = %project_root.display(),
+                error = %err,
+                "could not read the session file; leaving it as it is"
+            );
+            return;
+        }
+    };
+    let canonical_root = session_attestation_canonical_root(project_root);
+    let mut file_top: Option<(Task, SnapshotOwnership)> = None;
+    if let Some((id, session, file)) = named {
+        let attested = session.as_deref().map_or(Some(false), |s| {
+            entry_attested(namespace, s, &canonical_root, &file, "session_attestation")
+        });
+        let ownership = SnapshotOwnership::File(session.clone(), attested);
+        #[cfg(test)]
+        run_stale_read_hook("candidates");
+        match in_progress_task(store, namespace, &id).await {
+            // A held task whose attestation cannot be checked now, outside
+            // its claim's folder: no evidence either way, so the top level is
+            // kept as it is while the rest of the file is refreshed.
+            Ok(Some(task))
+                if attested.is_none()
+                    && file_names_current_claim(session.as_deref(), &task)
+                    && !claim_in_folder(&task, project_root) =>
+            {
+                scan.keep_top_level = true;
+            }
+            Ok(Some(task)) if still_owned(&ownership, &task) => {
+                file_top = Some((task, ownership));
+            }
+            Ok(_) => {
+                scan.rejected_top = Some(RejectedTop::of(id, session, &file));
+            }
+            Err(()) => return,
+        }
+    }
     if let Some((claimed_id, claimed_payload)) = claimed {
         // A completion may land between the claim's save and this lock. Re-read
         // under the lock and persist only while the row is still the in-progress
@@ -6475,80 +6542,20 @@ async fn refresh_session_file_with_proof(
             _ => return,
         }
     }
-    enum SnapshotOwnership {
-        /// The task the file already names, with the session id it names and
-        /// whether the file's top-level attestation is the daemon's for that
-        /// session here ([`entry_attested`]).
-        File(Option<String>, Option<bool>),
-        /// The snapshot's candidate, owned by this worktree.
-        Worktree,
-    }
-    let mut active: Option<(Task, SnapshotOwnership)> = None;
-    // The task the file names counts only while the session that wrote it
-    // still holds the claim, and only when the daemon wrote it there (its
-    // attestation) or the claim is recorded for this folder: a folder writer
-    // cannot plant a held task here and have its holder signed. The
-    // snapshot's candidate counts only while its claim is still in this
-    // worktree: another worktree may have taken it over between the
-    // snapshot's listing and this lock.
-    let still_owned = |ownership: &SnapshotOwnership, task: &Task| match ownership {
-        SnapshotOwnership::File(session, attested) => {
-            file_names_current_claim(session.as_deref(), task)
-                && (*attested == Some(true) || claim_in_folder(task, project_root))
-        }
-        SnapshotOwnership::Worktree => claim_in_folder(task, project_root),
-    };
-    // A file that cannot be read now is not taken as one that names no task:
-    // that would clear a live claim from it.
-    let named = match session_file_task_id(project_root) {
-        Ok(named) => named,
-        Err(err) => {
-            tracing::warn!(
-                operation = "refresh_active_session",
-                path = %project_root.display(),
-                error = %err,
-                "could not read the session file; leaving it as it is"
-            );
-            return;
-        }
-    };
-    let canonical_root = session_attestation_canonical_root(project_root);
     // The file's own task comes first: a claim in this worktree that landed
     // after the snapshot listed the tasks is newer than the snapshot's pick.
-    let candidates = named
-        .map(|(id, session, file)| {
-            let attested = session.as_deref().map_or(Some(false), |s| {
-                entry_attested(namespace, s, &canonical_root, &file, "session_attestation")
-            });
-            (id, SnapshotOwnership::File(session, attested))
-        })
-        .into_iter()
-        .chain(candidate.map(|id| (id.to_string(), SnapshotOwnership::Worktree)));
-    for (id, ownership) in candidates {
-        #[cfg(test)]
-        run_stale_read_hook("candidates");
-        match in_progress_task(store, namespace, &id).await {
-            // A held task whose attestation cannot be checked now, outside
-            // its claim's folder: no evidence either way, so the top level is
-            // kept as it is while the rest of the file is refreshed.
-            Ok(Some(task))
-                if matches!(ownership, SnapshotOwnership::File(ref s, None)
-                    if file_names_current_claim(s.as_deref(), &task)
-                        && !claim_in_folder(&task, project_root)) =>
-            {
-                scan.keep_top_level = true;
-                break;
-            }
-            Ok(Some(task)) if still_owned(&ownership, &task) => {
-                active = Some((task, ownership));
-                break;
-            }
-            Ok(_) => {
-                if matches!(ownership, SnapshotOwnership::File(..)) {
-                    scan.top_level_rejected = true;
+    let mut active = file_top;
+    if active.is_none() && !scan.keep_top_level {
+        if let Some(id) = candidate {
+            #[cfg(test)]
+            run_stale_read_hook("candidates");
+            match in_progress_task(store, namespace, id).await {
+                Ok(Some(task)) if still_owned(&SnapshotOwnership::Worktree, &task) => {
+                    active = Some((task, SnapshotOwnership::Worktree));
                 }
+                Ok(_) => {}
+                Err(()) => return,
             }
-            Err(()) => return,
         }
     }
     // Re-read after filtering: a completion that landed in between must clear
@@ -6796,15 +6803,55 @@ struct SessionClaimScan {
     /// attestation cannot be checked now: a write with no active task keeps
     /// its task fields and attestation as they are.
     keep_top_level: bool,
-    /// The refresh rejected the task the file's top level names (not a held
-    /// claim the daemon wrote here, or finished): its `task_updated_at` ranks
-    /// nothing, so it cannot keep an older live claim off the top level.
-    top_level_rejected: bool,
+    /// The top level the refresh rejected (not a held claim the daemon wrote
+    /// here, or finished), as the file held it then: while the file under the
+    /// persist's lock still holds it, its `task_updated_at` ranks nothing, so
+    /// it cannot keep an older live claim off the top level.
+    rejected_top: Option<RejectedTop>,
     /// `(session, task)` stale entries naming a task the session holds that
     /// the daemon did not write here: a planted entry, never sheltered by the
     /// timestamp guard once its attestation is judged absent under the lock.
     held_planted: std::collections::HashSet<(String, String)>,
 }
+
+/// A rejected top level as the refresh read it: its task, session and stamp.
+#[derive(Clone, Debug, PartialEq)]
+struct RejectedTop {
+    task_id: String,
+    session_id: Option<String>,
+    task_updated_at: Option<Value>,
+}
+
+impl RejectedTop {
+    fn of(task_id: String, session_id: Option<String>, file: &Value) -> Self {
+        Self {
+            task_id,
+            session_id,
+            task_updated_at: file.get("task_updated_at").cloned(),
+        }
+    }
+
+    /// Whether the file `active` still holds this top level: a claim written
+    /// there since the refresh read it keeps its rank.
+    fn still_in(&self, active: &Map<String, Value>) -> bool {
+        active.get("task_id").and_then(Value::as_str) == Some(self.task_id.as_str())
+            && active.get("session_id").and_then(Value::as_str) == self.session_id.as_deref()
+            && active.get("task_updated_at") == self.task_updated_at.as_ref()
+    }
+}
+
+/// The top-level fields of one task in the session file. Every route that
+/// drops a task from the top level drops all of them, its stamp included:
+/// a stamp left behind would keep a later claim with an older stamp off the
+/// top level.
+const TOP_LEVEL_TASK_KEYS: [&str; 6] = [
+    "task_id",
+    "active_task_id",
+    "status",
+    "session_id",
+    "subagent_prompt_injection",
+    "task_updated_at",
+];
 
 /// A session the caller verified as a live holder of a claim in another
 /// worktree: the persist gives it an entry here that names no task, so a
@@ -6832,7 +6879,7 @@ async fn scan_session_claims(
             proof: None,
             proof_at_scan: std::collections::HashMap::new(),
             keep_top_level: false,
-            top_level_rejected: false,
+            rejected_top: None,
             held_planted: Default::default(),
         });
     };
@@ -7036,7 +7083,7 @@ async fn classify_session_claims(
         proof: None,
         proof_at_scan: std::collections::HashMap::new(),
         keep_top_level: false,
-        top_level_rejected: false,
+        rejected_top: None,
         held_planted,
     }
 }
@@ -7409,13 +7456,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                         .map(String::from)
                         == named
                 {
-                    for key in [
-                        "task_id",
-                        "active_task_id",
-                        "status",
-                        "session_id",
-                        "subagent_prompt_injection",
-                    ] {
+                    for key in TOP_LEVEL_TASK_KEYS {
                         active.remove(key);
                     }
                     changed = true;
@@ -36300,7 +36341,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
-                top_level_rejected: false,
+                rejected_top: None,
                 held_planted: Default::default(),
             },
             None,
@@ -36339,7 +36380,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
-                top_level_rejected: false,
+                rejected_top: None,
                 held_planted: Default::default(),
             },
             None,
@@ -36399,7 +36440,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
-                top_level_rejected: false,
+                rejected_top: None,
                 held_planted: Default::default(),
             },
             None,
@@ -36458,7 +36499,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
-                top_level_rejected: false,
+                rejected_top: None,
                 held_planted: Default::default(),
             },
             Some(observed_at),
@@ -36542,7 +36583,7 @@ mod tests {
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
                     keep_top_level: false,
-                    top_level_rejected: false,
+                    rejected_top: None,
                     held_planted: Default::default(),
                 },
                 Some(observed_at),
@@ -36624,7 +36665,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
-                top_level_rejected: false,
+                rejected_top: None,
                 held_planted: Default::default(),
             },
             None,
@@ -36825,7 +36866,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
-                top_level_rejected: false,
+                rejected_top: None,
                 held_planted: Default::default(),
             },
             None,
@@ -36873,7 +36914,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
-                top_level_rejected: false,
+                rejected_top: None,
                 held_planted: Default::default(),
             },
             None,
@@ -36937,7 +36978,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
-                top_level_rejected: false,
+                rejected_top: None,
                 held_planted: Default::default(),
             },
             Some(2_000),
@@ -37021,7 +37062,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
-                top_level_rejected: false,
+                rejected_top: None,
                 held_planted: Default::default(),
             },
             Some(2_000),
@@ -37057,7 +37098,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
-                top_level_rejected: false,
+                rejected_top: None,
                 held_planted: Default::default(),
             },
             Some(2_000),
@@ -37180,7 +37221,7 @@ mod tests {
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
                     keep_top_level: false,
-                    top_level_rejected: false,
+                    rejected_top: None,
                     held_planted: Default::default(),
                 },
                 None,
@@ -37256,7 +37297,7 @@ mod tests {
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
                 keep_top_level: false,
-                top_level_rejected: false,
+                rejected_top: None,
                 held_planted: Default::default(),
             },
             None,
