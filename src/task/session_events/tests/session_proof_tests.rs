@@ -265,7 +265,7 @@ async fn a_proof_written_during_a_refresh_keeps_its_signature() {
     }
     *super::super::super::STALE_READ_HOOK
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |site| {
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |site| {
         if site == "after-scan"
             && std::thread::current().id() == me
             && !hook_fired.swap(true, Ordering::SeqCst)
@@ -377,7 +377,7 @@ async fn a_proof_signed_during_a_snapshot_survives_it() {
     }
     *super::super::super::STALE_READ_HOOK
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |site| {
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |site| {
         if site == "after-scan"
             && std::thread::current().id() == me
             && !hook_fired.swap(true, Ordering::SeqCst)
@@ -412,7 +412,7 @@ fn write_after_scan(path: std::path::PathBuf, body: String) -> AfterScanHook {
     let hook_fired = fired.clone();
     *super::super::super::STALE_READ_HOOK
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |site| {
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |site| {
         if site == "after-scan"
             && std::thread::current().id() == me
             && !hook_fired.swap(true, Ordering::SeqCst)
@@ -520,7 +520,7 @@ async fn an_entry_planted_during_a_refresh_is_dropped() {
     }
     *super::super::super::STALE_READ_HOOK
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |site| {
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |site| {
         if site == "after-scan"
             && std::thread::current().id() == me
             && !hook_fired.swap(true, Ordering::SeqCst)
