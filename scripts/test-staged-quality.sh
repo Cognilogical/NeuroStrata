@@ -2153,11 +2153,11 @@ test_ci_caches_are_pinned_and_scoped() {
 
     local release_workflow="$REPO_ROOT/.github/workflows/release.yml"
     [ -f "$release_workflow" ] || { echo "missing $release_workflow" >&2; return 1; }
-    grep -q 'os: macos-15' "$release_workflow" \
+    grep -Eq '^[[:space:]]*-[[:space:]]+os:[[:space:]]*macos-15([[:space:]]|#|$)' "$release_workflow" \
         || { echo "release.yml must keep macos-15 target" >&2; return 1; }
     local release_macos_override release_macos_build
-    release_macos_override=$(grep -n 'RUSTC_WRAPPER=' "$release_workflow" | head -1 | cut -d: -f1)
-    release_macos_build=$(grep -n 'cargo build' "$release_workflow" | head -1 | cut -d: -f1)
+    release_macos_override=$(grep -En '^[[:space:]]*echo "RUSTC_WRAPPER="' "$release_workflow" | head -1 | cut -d: -f1)
+    release_macos_build=$(grep -En '^[[:space:]]*run:[[:space:]]*cargo build' "$release_workflow" | head -1 | cut -d: -f1)
     [ -n "$release_macos_override" ] && [ -n "$release_macos_build" ] && [ "$release_macos_override" -lt "$release_macos_build" ] \
         || { echo "release.yml must disable RUSTC_WRAPPER before cargo build" >&2; return 1; }
 
