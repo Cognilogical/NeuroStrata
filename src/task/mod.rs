@@ -3573,8 +3573,8 @@ const OLD_PLUGIN_NOTICE_MAX_IDS: usize = 20;
 
 /// The project's Golden Rules as an old plugin reads them from the session
 /// file: whole lines within [`SESSION_START_SECTION_MAX_BYTES`], then one line
-/// counting the rules left out and naming the first of them. The file is shared, so a restricted rule is
-/// never among them.
+/// counting the rules left out and naming the first of them. The file is
+/// shared, so a restricted rule is never among them.
 async fn old_plugin_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) -> RuleLines {
     let rules = match try_collect_golden_rules_shown(store, namespace, GoldenReader::Public).await {
         Ok(rules) => rules,

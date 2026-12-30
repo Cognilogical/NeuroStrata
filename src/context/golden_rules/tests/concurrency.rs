@@ -460,3 +460,24 @@ async fn golden_rules_inflight_copies_three_orders() {
         assert_eq!(shown(&next), next_want, "{order}");
     }
 }
+
+/// A call that read the rules before a compaction leaves the new context's
+/// record alone, also where that holds a newer text of a rule it read.
+#[tokio::test]
+async fn a_read_from_before_a_compaction_retires_nothing_after_it() {
+    let (_tmp, inner) = temp_store().await;
+    pinned(&inner, "gr-1", "old text").await;
+    let ledger = started();
+    let fs = Arc::new(FailStore::wrap(inner));
+    let newer = delivery_key("gr-1", "newer text");
+    let (compact, new_context, key) = (compact_on(&ledger), ledger.clone(), newer.clone());
+    *fs.after_pinned.lock().unwrap() = Some(Box::new(move || {
+        compact();
+        new_context.mark_delivered(&scope(), &[key]);
+    }));
+    let store: Arc<dyn VectorStore> = fs;
+    let args = merged(tracked("r1"), json!({"reports_resets": true}));
+    let reply = call(&store, &ledger, args).await;
+    assert_eq!(shown(&reply), strings(&["gr-1"]), "{reply}");
+    assert!(ledger.is_delivered(&scope(), &newer));
+}

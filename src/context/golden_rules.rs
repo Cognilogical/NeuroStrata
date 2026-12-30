@@ -36,7 +36,8 @@ pub struct GoldenArgs {
     /// `None` when not sent.
     pub reports_resets: Option<bool>,
     /// Ids of rules the caller can't show in this hook: left out of the
-    /// selection, never recorded, and named in `not_shown` while owed.
+    /// selection, never recorded, and named in `not_shown` while owed, or
+    /// with `whole_list` whether owed or not.
     pub skip: std::collections::HashSet<String>,
 }
 
