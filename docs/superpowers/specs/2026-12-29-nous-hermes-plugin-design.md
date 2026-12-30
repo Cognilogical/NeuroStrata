@@ -1,7 +1,7 @@
 # Real Nous Hermes Plugin — Design Spec
 
 **Date:** 2026-12-29  
-**Status:** Draft (pending user review + external free-model vet)  
+**Status:** Draft (user review pending; external free-model vet received — reviewer `ses_d3b703b03ffe08oGun5da7l3ez`, incorporated)  
 **Task:** `neurostrata-jztc`  
 **Target harness:** official Nous Hermes Agent (`https://hermesagent.com/`, `https://github.com/NousResearch/hermes-agent`)
 
@@ -45,16 +45,16 @@ Deliver v1 **native Nous Hermes plugin** support with full NeuroStrata harness p
 ### 5.1 Components
 
 - **Canonical core (TS):** `plugins/core/*` remains behavior source of truth.
-- **Bridge entry (Node, stateless):** new bundled bridge (source: `plugins/nous-hermes/bridge.ts`; built artifact: `plugins/nous-hermes/dist/bridge.mjs`, deterministic bundle).
+- **Bridge entry (Node, per-call process, stateless memory):** new bundled bridge (source: `plugins/nous-hermes/bridge.ts`; built artifact: `plugins/nous-hermes/dist/bridge.mjs`, deterministic bundle).
   - Input (stdin JSON): `{ "v": 1, "op": string, "hook": string, "payload": object, "config": object, "projectRoot": string, "sessionId"?: string }`
   - Output (stdout JSON): `{ "ok": true, "result": object } | { "ok": false, "error": { "code": string, "message": string, "details"?: object } }`
-  - Bridge maps `op` to existing core handlers; no persistent in-memory session authority.
+  - Bridge maps `op` to existing core handlers. **No in-memory bridge state is authoritative.** All durable state must be daemon-backed or file-backed (`.NeuroStrata/active_session.json`, MCP daemon) as core already does for per-event CLI adapters.
 - **Nous Python plugin shim:** installed as `.hermes/plugins/neurostrata/`.
   - `plugin.yaml` — manifest (name/id/version/description/hooks/config schema).
   - `__init__.py` — `register(ctx)`; registers hooks; delegates to bridge.
   - `bridge_client.py` — subprocess JSON bridge caller + Node presence check + bounded timeouts (stdlib only).
   - `README.md` — install/config/troubleshooting.
-- **State/transport:** NeuroStrata MCP daemon + `.NeuroStrata/active_session.json` remain authoritative (same as existing adapters).
+- **State/transport:** NeuroStrata MCP daemon + `.NeuroStrata/active_session.json` remain authoritative (same as existing adapters). Any core in-memory counter not already persisted must be moved to persisted/daemon-backed state before claiming parity for that feature.
 
 ### 5.2 Call Flow
 
@@ -82,6 +82,8 @@ If Node missing:
 - Never silently swallow missing-node errors.
 
 Bridge timeout defaults: guard 5000 ms, non-guard 3000 ms (configurable). Timeout follows same fail-closed/fail-soft matrix.
+
+**Subprocess hygiene / safety:** argv only (no shell), bounded timeout, kill on timeout, capture bounded stderr for diagnostics (redacted), no zombie processes, no secret/PHI payload logging, canonicalize `projectRoot` before passing. Bridge missing/corrupt dist => same explicit error class as runtime-unavailable (not black hole).
 
 ## 6. Hook Mapping (v1)
 
@@ -116,11 +118,12 @@ Observed Nous hooks (confirm exact signatures at implementation): `pre_tool_call
   - project: `.hermes/plugins/neurostrata/` (when project plugin install is enabled/appropriate)
   - user: `~/.hermes/plugins/neurostrata/` (when detected/requested by install path)
 - Writes/updates `plugin.yaml` + shim files + bridge dist. Does not clobber unrelated plugins.
-- Document `HERMES_ENABLE_PROJECT_PLUGINS` requirement for project-scoped plugin loading.
+- Define config schema/keys (namespace, endpoint, tokenFile/bearerToken ref, strictMode, timeouts, intentDetection). Update namespace/config discovery in code/docs.
+- Document `HERMES_ENABLE_PROJECT_PLUGINS` requirement for project-scoped plugin loading and project-vs-user precedence/duplication guard.
 
 ### 7.3 Docs
 
-Update (do not remove Hermes support docs): `README.md`, `docs/extend/harness-plugins.md`, install/feature docs to describe **official Nous Hermes** support, MCP mode, native plugin mode, Node prerequisite, and limitations.
+Update (do not remove Hermes support docs): `README.md`, `docs/extend/harness-plugins.md`, install/feature docs to describe **official Nous Hermes** support, MCP mode, native plugin mode, Node prerequisite, and limitations. Remove/replace stale “Hermes unsupported for session reports / old JS contract” statements once native plugin lands; keep limitations explicit where hooks are unavailable.
 
 ## 8. AGENTS Policy Exception
 
@@ -148,15 +151,22 @@ No Python product dependency introduced; Python tests run only where Python avai
 - **Hook-channel limits:** some context injection may be constrained; degrade per capability matrix.
 - **Name collision confusion:** docs explicitly say “Official Nous Hermes (hermesagent.com)”.
 
-## 11. Open Items (for impl plan)
+## 11. Open Items (blocking prerequisites for impl plan)
 
-- Confirm exact Nous hook argument/return shapes for context injection and blocking.
-- Confirm compaction/turn hooks available for full working-set parity.
-- Decide whether bridge is bundled JS only or JS+source map; keep deterministic build.
-- Decide project vs user install precedence and update behavior.
+- **Hook signature audit (blocking):** confirm exact Nous hook args/return shapes for block/modify_args/context injection (`pre_tool_call`, `subagent_start`, llm/turn hooks, compaction hook). Produce capability matrix + fallbacks before coding.
+- **State parity audit (blocking):** verify which core behaviors rely on in-memory state vs daemon/session-file state; make required state persisted before claiming parity.
+- **Install/config contract (blocking):** define plugin config schema/location for official Nous layout; define user vs project precedence and duplicate-hook prevention.
+- **Build/drift contract:** decide bridge bundle format and drift-check coverage (`plugins/nous-hermes/dist/bridge.mjs` deterministic).
+- **Compaction/turn parity:** confirm available hooks; if absent, document explicit degradation.
 
-## 12. Review Gate
+## 12. External Review Findings (incorporated)
+
+Reviewer: `reviewer` subagent `ses_d3b703b03ffe08oGun5da7l3ez` (free model, not `iceman-contributor-free`).
+
+Incorporated: stateless-bridge state-authority warning, subprocess hygiene/redaction, blocking hook-signature audit prerequisite, install/config/drift/doc cleanup gaps elevated to open prerequisites. Remaining implementation-detail items deferred to writing-plans.
+
+## 13. Review Gate
 
 - Spec self-review: complete before asking user signoff.
 - User review: required.
-- External model vet: required by user — review this spec with a different **free** model (not `iceman-contributor-free`) and record findings.
+- External model vet: required by user — completed (reviewer subagent, free). Findings incorporated; re-vet after major revisions.
