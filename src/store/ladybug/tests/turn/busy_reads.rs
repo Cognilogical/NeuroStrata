@@ -137,8 +137,8 @@ async fn shape_warnings_without_links_need_no_turn() {
     }
 }
 
-/// The shape check yields to other tasks during a long list, as the per-row
-/// reads it replaced did.
+/// The shape check yields to other tasks during a long list, even when no row
+/// declares a link.
 #[tokio::test]
 async fn shape_warnings_yield_during_a_long_list() {
     let (_dir, store) = fresh_store().await;

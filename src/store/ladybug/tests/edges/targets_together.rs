@@ -489,6 +489,38 @@ async fn a_failed_candidate_fails_the_target_even_when_a_better_one_was_found() 
         .unwrap();
 }
 
+/// A link into another project is judged by the type of its target there:
+/// a fact extracted from a fact is a role mismatch.
+#[tokio::test]
+async fn a_link_into_another_project_is_judged_by_its_target_type() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            conn.query("CREATE (:Memory {id: 'plain', namespace: 'other', memory_type: 'fact', content: 'x', metadata: '{}', embedding: CAST([0.1, 0.1, 0.1, 0.1] AS FLOAT[4])})")?;
+            conn.query("CREATE NODE TABLE IF NOT EXISTS LegacyIdAlias (id STRING, namespace STRING, canonical_id STRING, PRIMARY KEY (canonical_id))")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let row = serde_json::json!({
+        "content": "a fact", "user_id": "u", "location": "", "location_lines": "",
+        "memory_type": "fact", "metadata": { "extracted_from": ["other::plain"] },
+    });
+    let row = SearchResult {
+        id: "declarer".to_string(),
+        score: 0.0,
+        payload: serde_json::from_value(row).unwrap(),
+        evidence: None,
+    };
+    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["id"] == "declarer" && w["field"] == "metadata.extracted_from"),
+        "{warnings:?}"
+    );
+}
+
 /// The alias fallback prefers the asked id when both rows exist.
 #[test]
 fn the_asked_id_beats_its_alias() {

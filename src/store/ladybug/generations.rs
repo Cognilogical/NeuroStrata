@@ -1214,12 +1214,10 @@ impl LadybugStore {
             .collect();
         let types = self.memory_types(targets).await?;
         let mut out = Vec::new();
-        for (index, r) in rows.iter().enumerate() {
+        for r in rows {
             // Nothing below awaits, so give other tasks on this worker a turn
-            // now and then during a long list.
-            if index % SHAPE_ROWS_PER_YIELD == SHAPE_ROWS_PER_YIELD - 1 {
-                tokio::task::yield_now().await;
-            }
+            // before each row; a yield is cheap next to the validation.
+            tokio::task::yield_now().await;
             // shacl validate
             for v in crate::rdf::validate_memory(&r.payload) {
                 out.push(serde_json::json!({
@@ -1248,8 +1246,9 @@ impl LadybugStore {
     }
 
     /// The memory type of each (namespace, id) that `get` would find, read
-    /// together by key. It matches `get` on namespace, id, alias and type; it
-    /// reads no embeddings, so a corrupt embedding that fails `get` does not
+    /// together by key. While aliases and generations do not change during
+    /// the call, it matches `get` on namespace, id, alias and type; it reads
+    /// no embeddings, so a corrupt embedding that fails `get` does not
     /// fail this. An id that still can't be read on its own is an error; a
     /// failed staging check counts as no alias, as in `get`.
     pub(super) async fn memory_types(
@@ -1327,9 +1326,6 @@ impl LadybugStore {
 /// normalized in hybrid / cosine-L2 in default mode), so the similarity floor
 /// maps to a maximum distance of `MAX_NORMATIVE_DISTANCE`.
 pub(super) const NORMATIVE_RELEVANCE_FLOOR: f32 = 0.20;
-
-/// How many rows the shape check judges between yields to other tasks.
-pub(super) const SHAPE_ROWS_PER_YIELD: usize = 64;
 
 /// The type found for an asked id, else for the id its alias names. As in
 /// `get_row`, the asked id wins when both rows exist.
