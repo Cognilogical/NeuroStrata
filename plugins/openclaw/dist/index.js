@@ -3275,6 +3275,11 @@ export class NeuroStrataMCPClient {
         this.lastFlush = flush;
         return (await flush) === 'sent';
     }
+    /** Sends what waits in the queue for this session, and nothing else. */
+    async flushOwnSessionEvents(sessionId) {
+        if (this.queueRoot !== null && this.flushDue)
+            await finishedWithin(this.sendQueuedReports(this.queueRoot, [sessionId], undefined, true), SESSION_EVENT_TIMEOUT_MS);
+    }
     /** Waits at most `timeoutMs` for a flush that still has a start of this
      *  session to send: its answer can name a handoff note. */
     async startAnswered(sessionId, timeoutMs) {
@@ -3560,7 +3565,7 @@ export class NeuroStrataMCPClient {
      * `newId` is an entry that the caller is about to send: only earlier ones go
      * out, those of `callers` in any case. `gone`: it is no longer queued.
      */
-    async sendQueuedReports(projectRoot, callers, newId) {
+    async sendQueuedReports(projectRoot, callers, newId, ownOnly = false) {
         const now = Date.now();
         const owned = (e) => this.ownsReport(e);
         const pending = readPendingSessionEvents(projectRoot, now, Number.POSITIVE_INFINITY, owned);
@@ -3587,7 +3592,9 @@ export class NeuroStrataMCPClient {
             !queued
                 .slice(k + 1)
                 .some((later) => reportSessions(later.body).includes(body.session_id));
-        const others = queued.filter((e, k) => !isOwn(e) && !keepsNote(e, k));
+        const others = ownOnly
+            ? []
+            : queued.filter((e, k) => !isOwn(e) && !keepsNote(e, k));
         const mine = queued.filter(isOwn);
         // An unread queue may still hold a reset, and a call that names no session
         // may have left this one's start.
@@ -8258,7 +8265,7 @@ let rulesCallSeq = 0;
  *  call: the newest whole list held once this call's own read ends. Calls
  *  count in the order they started, so a late reply never replaces a newer
  *  one. Empty when the project has no rules. */
-export async function currentRulesBlock(namespace, projectRoot) {
+export async function currentRulesBlock(namespace, projectRoot, onAnswer) {
     const seq = ++rulesCallSeq;
     const client = mcpClient;
     // Hosts that rebuild their prompt ask here once per model call.
@@ -8299,6 +8306,8 @@ export async function currentRulesBlock(namespace, projectRoot) {
         held = { seq, rules: refused ? null : reply };
         heldRules.set(key, held);
     }
+    if (reply.status === 'ok')
+        await onAnswer?.();
     const failure = renderGoldenRules({ status: 'failed', reason: 'no_answer' }, Infinity) ?? '';
     if (!held && reply.status === 'failed' && reply.reason === 'no_answer')
         return savedRulesBlock(projectRoot, namespace) ?? failure;
@@ -8310,9 +8319,9 @@ export async function currentRulesBlock(namespace, projectRoot) {
 }
 /** `currentRulesBlock`, asked now, once `work` has ended, well or not: the
  *  rules go above what `work` puts into the host's text. */
-export async function rulesBlockAfter(namespace, projectRoot, work) {
+export async function rulesBlockAfter(namespace, projectRoot, work, onAnswer) {
     const [block] = await Promise.all([
-        currentRulesBlock(namespace, projectRoot),
+        currentRulesBlock(namespace, projectRoot, onAnswer),
         work.catch(() => { })
     ]);
     return block;
@@ -10038,7 +10047,13 @@ export async function sessionContextHandler(event, config) {
         injectStartHandoffs(event, sessionId);
     }
     catch { }
-    const block = await rulesBlockAfter(config.namespace, effectiveProjectRoot(config), deliverTaskFrame(event, config, sessionId));
+    const block = await rulesBlockAfter(config.namespace, effectiveProjectRoot(config), deliverTaskFrame(event, config, sessionId), 
+    // A daemon that came up late has not had this session's start yet.
+    async () => sessionId && mcpClient?.flushOwnSessionEvents?.(sessionId));
+    try {
+        injectStartHandoffs(event, sessionId);
+    }
+    catch { }
     try {
         if (block !== '' && !Array.isArray(event.system))
             ensureContextSink(event);

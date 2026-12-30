@@ -496,6 +496,54 @@ export function wholeListHostTests(
       })
     })
 
+    for (const saved of [true, false])
+      test(`Golden Rules: a daemon that needs more than the 5 s wait still brings the handoff note with its first answer, ${saved ? 'with' : 'without'} saved rules`, async () => {
+        const file = savedRulesFile(namespace, {
+          ...task,
+          session_id: sessionId,
+          ...(saved ? {} : { golden_rules: [] })
+        })
+        await withHost(file, async ({ call, daemon, state, file: path }) => {
+          state.reportReply = {
+            ok: true,
+            handoffs: [{ task_id: 't-1', note: 'stopped at the parser' }]
+          }
+          await daemon.stop()
+          await call()
+          await new Promise((done) => setTimeout(done, saved ? 6000 : 1000))
+          assert.ok((await timed(call)).took < 1000)
+          // Another process of this host left its start in the queue.
+          const queue = () => JSON.parse(readFileSync(path, 'utf8'))
+          const before = queue()
+          const [own] = before.pending_events
+          const other = structuredClone(own)
+          other.id = other.body.event_id = 'other-start'
+          other.body.session_id = 'ses-other'
+          before.pending_events.unshift(other)
+          writeFileSync(path, JSON.stringify(before))
+          state.down = true
+          await daemon.listen()
+          await call()
+          assert.equal(state.reports.length, 0, 'sent before an answer')
+          state.down = false
+          const first = await call()
+          assert.equal(occurrences(first, RULE.text), 1, first)
+          assert.equal(occurrences(first, 'stopped at the parser'), 1, first)
+          state.calls.length = 0
+          assert.equal(await call(), first)
+          assert.equal(await call(), first)
+          assert.equal(state.calls.length, 2)
+          assert.deepEqual(
+            state.reports.map((report) => report.session_id),
+            [sessionId]
+          )
+          assert.deepEqual(
+            queue().pending_events.map((entry) => entry.id),
+            ['other-start']
+          )
+        })
+      })
+
     for (const [name, file] of NOTHING_SAVED)
       test(`Golden Rules: ${name} keeps the wait for a starting daemon`, async () => {
         await withHost(file(namespace), async ({ call, daemon, state }) => {

@@ -429,6 +429,8 @@ export declare class NeuroStrataMCPClient {
      *  in `callers` first; false if any remain. Does not wait for a flush that
      *  runs already. */
     flushWatchedSessionEvents(...callers: (string | null | undefined)[]): Promise<boolean>;
+    /** Sends what waits in the queue for this session, and nothing else. */
+    flushOwnSessionEvents(sessionId: string): Promise<void>;
     /** Waits at most `timeoutMs` for a flush that still has a start of this
      *  session to send: its answer can name a handoff note. */
     startAnswered(sessionId: string, timeoutMs: number): Promise<void>;
@@ -1181,10 +1183,10 @@ export declare function addHookRules<T extends object>(harness: string, name: st
  *  call: the newest whole list held once this call's own read ends. Calls
  *  count in the order they started, so a late reply never replaces a newer
  *  one. Empty when the project has no rules. */
-export declare function currentRulesBlock(namespace: string, projectRoot: string): Promise<string>;
+export declare function currentRulesBlock(namespace: string, projectRoot: string, onAnswer?: () => Promise<unknown>): Promise<string>;
 /** `currentRulesBlock`, asked now, once `work` has ended, well or not: the
  *  rules go above what `work` puts into the host's text. */
-export declare function rulesBlockAfter(namespace: string, projectRoot: string, work: Promise<unknown>): Promise<string>;
+export declare function rulesBlockAfter(namespace: string, projectRoot: string, work: Promise<unknown>, onAnswer?: () => Promise<unknown>): Promise<string>;
 /** Key of one remembered memory: namespace, id and content revision. */
 declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;
 /** Records the memories a before-handler lookup delivered for `path`. An

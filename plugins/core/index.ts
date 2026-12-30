@@ -3561,6 +3561,15 @@ export class NeuroStrataMCPClient {
     return (await flush) === 'sent'
   }
 
+  /** Sends what waits in the queue for this session, and nothing else. */
+  async flushOwnSessionEvents(sessionId: string): Promise<void> {
+    if (this.queueRoot !== null && this.flushDue)
+      await finishedWithin(
+        this.sendQueuedReports(this.queueRoot, [sessionId], undefined, true),
+        SESSION_EVENT_TIMEOUT_MS
+      )
+  }
+
   /** Waits at most `timeoutMs` for a flush that still has a start of this
    *  session to send: its answer can name a handoff note. */
   async startAnswered(sessionId: string, timeoutMs: number): Promise<void> {
@@ -3918,7 +3927,8 @@ export class NeuroStrataMCPClient {
   private async sendQueuedReports(
     projectRoot: string,
     callers: (string | null | undefined)[],
-    newId?: string
+    newId?: string,
+    ownOnly = false
   ): Promise<'sent' | 'own' | 'others' | 'no_answer' | 'gone'> {
     const now = Date.now()
     const owned = (e: PendingSessionEvent): boolean => this.ownsReport(e)
@@ -3951,7 +3961,9 @@ export class NeuroStrataMCPClient {
       !queued
         .slice(k + 1)
         .some((later) => reportSessions(later.body).includes(body.session_id))
-    const others = queued.filter((e, k) => !isOwn(e) && !keepsNote(e, k))
+    const others = ownOnly
+      ? []
+      : queued.filter((e, k) => !isOwn(e) && !keepsNote(e, k))
     const mine = queued.filter(isOwn)
     // An unread queue may still hold a reset, and a call that names no session
     // may have left this one's start.
@@ -9904,7 +9916,8 @@ let rulesCallSeq = 0
  *  one. Empty when the project has no rules. */
 export async function currentRulesBlock(
   namespace: string,
-  projectRoot: string
+  projectRoot: string,
+  onAnswer?: () => Promise<unknown>
 ): Promise<string> {
   const seq = ++rulesCallSeq
   const client = mcpClient
@@ -9953,6 +9966,7 @@ export async function currentRulesBlock(
     held = { seq, rules: refused ? null : reply }
     heldRules.set(key, held)
   }
+  if (reply.status === 'ok') await onAnswer?.()
   const failure =
     renderGoldenRules({ status: 'failed', reason: 'no_answer' }, Infinity) ?? ''
   if (!held && reply.status === 'failed' && reply.reason === 'no_answer')
@@ -9970,10 +9984,11 @@ export async function currentRulesBlock(
 export async function rulesBlockAfter(
   namespace: string,
   projectRoot: string,
-  work: Promise<unknown>
+  work: Promise<unknown>,
+  onAnswer?: () => Promise<unknown>
 ): Promise<string> {
   const [block] = await Promise.all([
-    currentRulesBlock(namespace, projectRoot),
+    currentRulesBlock(namespace, projectRoot, onAnswer),
     work.catch(() => {})
   ])
   return block
@@ -12125,8 +12140,13 @@ export async function sessionContextHandler(
   const block = await rulesBlockAfter(
     config.namespace,
     effectiveProjectRoot(config),
-    deliverTaskFrame(event, config, sessionId)
+    deliverTaskFrame(event, config, sessionId),
+    // A daemon that came up late has not had this session's start yet.
+    async () => sessionId && mcpClient?.flushOwnSessionEvents?.(sessionId)
   )
+  try {
+    injectStartHandoffs(event, sessionId)
+  } catch {}
   try {
     if (block !== '' && !Array.isArray(event.system)) ensureContextSink(event)
     upsertRulesBlock(event, block)
