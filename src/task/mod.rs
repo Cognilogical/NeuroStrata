@@ -17476,6 +17476,10 @@ pub async fn handle_task_setup(
                     // store's scan budget, which a short page alone hides.
                     let outcome = store
                         .search_with_domain(crate::traits::DomainSearchRequest {
+                            // The store reads for the caller, so rows it may
+                            // not read take no place; an unscoped caller sees
+                            // every row, as before.
+                            principal: reply_principal.unwrap_or("admin"),
                             namespace: &namespace,
                             vector: vec.clone(),
                             limit: fetch,
@@ -17486,8 +17490,12 @@ pub async fn handle_task_setup(
                             exact: true,
                         })
                         .await;
+                    // A full window the store's own filters cut short may
+                    // hide rows past it, as in the task context's loop.
                     let (hits, incomplete) = match outcome {
-                        Ok(outcome) => (outcome.results, outcome.incomplete),
+                        Ok(outcome) => {
+                            (outcome.results, outcome.window_filled || outcome.incomplete)
+                        }
                         Err(e) => {
                             // A failed wider round keeps the readable rows the
                             // earlier rounds found instead of discarding them.
@@ -48309,6 +48317,7 @@ mod tests {
         fail_search_over_limit: Option<usize>,
         /// Mark every outcome search as cut short by the scan budget.
         report_incomplete_search: bool,
+        report_window_filled: bool,
         /// Fail an upsert whose payload records setup's doctor state (the
         /// registry write of `record_setup_doctor_state`).
         fail_doctor_state_upsert: bool,
@@ -48346,6 +48355,7 @@ mod tests {
                 fail_search: false,
                 fail_search_over_limit: None,
                 report_incomplete_search: false,
+                report_window_filled: false,
                 fail_doctor_state_upsert: false,
                 fail_upsert_content_prefix: None,
                 clear_on_namespaces: None,
@@ -48426,6 +48436,7 @@ mod tests {
                 results,
                 mode: crate::traits::DomainMatchMode::Vector,
                 incomplete: self.report_incomplete_search,
+                window_filled: self.report_window_filled,
             })
         }
         async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
