@@ -44,7 +44,9 @@ const HANDOFF_CHECKS = [
   'edit-allowed',
   'upgraded-session',
   'upgrade-open',
+  'upgrade-open-rules',
   'upgrade-new',
+  'upgrade-new-rules',
   'upgrade-lines',
   'upgrade-restart',
   // The sessions behind those checks claim too, so they are left out whole.
@@ -330,6 +332,34 @@ const results = new Map()
 const began = Date.now()
 const mainDeadline = began + 30 * MINUTE
 
+/** Time a person spent at --ask-codex-trust: no limit of this script counts
+ *  it. */
+const person = {
+  spent: 0,
+  since: undefined,
+  time: () =>
+    person.spent + (person.since === undefined ? 0 : Date.now() - person.since)
+}
+
+/** `within`, leaving out the time of `person`. */
+async function withinOwnTime(promise, ms, why) {
+  const [from, waited] = [Date.now(), person.time()]
+  let timer
+  const over = new Promise((_, bad) => {
+    const look = () => {
+      const left = ms + person.time() - waited - (Date.now() - from)
+      if (left <= 0) bad(new Error(why))
+      else timer = setTimeout(look, left)
+    }
+    look()
+  })
+  try {
+    return await Promise.race([promise, over])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 function report(name, result, seconds, why) {
   results.set(name, result)
   const time = seconds === undefined ? '' : ` (${seconds.toFixed(1)}s)`
@@ -337,8 +367,9 @@ function report(name, result, seconds, why) {
 }
 
 /** Runs one check and prints its line. `needs` names checks that must have
- *  passed; without them the check counts as failed, never as passed. */
-async function check(name, needs, limit, fn, { ownClock = false } = {}) {
+ *  passed; without them the check counts as failed, never as passed. `moot`
+ *  says why there is nothing to check. */
+async function check(name, needs, limit, fn, { ownClock = false, moot } = {}) {
   const [agent, part = ''] = name.split(' ')
   if (
     options.skip.has(agent) ||
@@ -350,10 +381,13 @@ async function check(name, needs, limit, fn, { ownClock = false } = {}) {
     (options.skip.has('upgrade') && /^upgrade/.test(part))
   )
     return report(name, 'SKIP')
+  if (moot) return report(name, 'SKIP', undefined, moot)
   const missing = needs.find((n) => results.get(n) !== 'PASS')
   if (missing)
     return report(name, 'FAIL', undefined, `not run: ${missing} failed`)
-  const left = ownClock ? limit : Math.min(limit, mainDeadline - Date.now())
+  const left = ownClock
+    ? limit
+    : Math.min(limit, mainDeadline + person.time() - Date.now())
   if (left <= 0)
     return report(
       name,
@@ -364,7 +398,11 @@ async function check(name, needs, limit, fn, { ownClock = false } = {}) {
   const began = Date.now()
   const seconds = () => (Date.now() - began) / 1000
   try {
-    await within(fn(), left, `no result within ${Math.round(left / 1000)}s`)
+    await withinOwnTime(
+      fn(),
+      left,
+      `no result within ${Math.round(left / 1000)}s`
+    )
     await daemon.assertSame()
     report(name, 'PASS', seconds())
   } catch (e) {
@@ -914,8 +952,8 @@ const claude = {
 
 const codex = {
   name: 'codex',
-  // Its session start hook does not wait for a daemon that is starting.
-  lateColdRules: true,
+  // Its PostToolUse hook runs after every tool, neurostrata_task_list too.
+  hookOnList: true,
   title: 'Codex',
   pkg: '@openai/codex@0.179.0',
   compactReason: 'auto',
@@ -1016,7 +1054,13 @@ ${trusted.join('\n')}`
       },
       stdio: 'inherit'
     })
-    await new Promise((ok, bad) => c.once('close', ok).once('error', bad))
+    person.since = Date.now()
+    try {
+      await new Promise((ok, bad) => c.once('close', ok).once('error', bad))
+    } finally {
+      person.spent = person.time()
+      person.since = undefined
+    }
     return true
   },
   async drive(p, model, session) {
@@ -1220,6 +1264,8 @@ const copilot = {
   title: 'Copilot CLI',
   pkg: '@github/copilot@1.0.129',
   harness: 'github-cli',
+  // Its postToolUse hook runs after every tool, neurostrata_task_list too.
+  hookOnList: true,
   // NeuroStrata has no hook that tells it Copilot's own session, so the
   // checks on claims and handoff notes do not apply.
   noHandoff: true,
@@ -1802,9 +1848,10 @@ async function liveSession(a) {
   await saveMemory(client, p, 'rule', steadyText(steady), {
     metadata: { pinned: true }
   })
+  const waiting = (await readTask(client, HOME, p)).handoffs.at(-1)
   await client.close()
   await daemon.shutdown()
-  const s = { at: {}, steady }
+  const s = { at: {}, steady, waiting }
   const list = () => a.memory('task_list', { namespace: p.ns })
   let live
   const turns = [
@@ -1877,13 +1924,25 @@ const answered = (s, at, what, p, ok = /./) => {
 
 const liveChecks = {
   'cold-start'(s, a, p) {
-    if (!a.lateColdRules)
-      for (const text of [ruleText(p.rule), steadyText(s.steady)])
-        judge(
-          s,
-          s.model.added(0, text) === 1,
-          `the first request held "${text}" ${s.model.added(0, text)} times`
-        )
+    for (const text of [ruleText(p.rule), steadyText(s.steady)])
+      judge(
+        s,
+        s.model.added(0, text) === 1,
+        `the first request held "${text}" ${s.model.added(0, text)} times`
+      )
+    // The daemon answers late here, and the handoff note must not be lost for
+    // it. The agent's first session left the note.
+    if (!a.noHandoff && !options.skip.has('handoff')) {
+      judge(s, s.waiting, 'no handoff note was waiting')
+      const heads = s.model.added(0, noteHead(s.waiting))
+      judge(
+        s,
+        heads === 1 && s.model.addedTogether(0, s.waiting.text.trim()),
+        heads === 0
+          ? late(s, noteHead(s.waiting), 'the waiting handoff note')
+          : `the first request held the waiting handoff note ${heads} times, or not whole`
+      )
+    }
     answered(s, s.at.first, 'its first NeuroStrata call', p, LISTED)
     judge(
       s,
@@ -1910,15 +1969,17 @@ const liveChecks = {
         (i) => JSON.stringify(s.model.work[at + i].body).split(word).length - 1
       )
       // The hooks' texts stay in the conversation, so one more copy stands
-      // there once a hook ran. The call right after the restart may run none:
-      // Claude Code's hooks leave out neurostrata_task_list.
-      const ok = a.wholeList
-        ? n.every((k) => k === 1)
-        : n[0] === 1 && (n[1] === 1 || n[1] === 2) && n[2] === 2 && n[3] === 2
+      // there once a hook ran. The call right after the restart runs none in
+      // Claude Code, whose hooks leave out neurostrata_task_list.
+      const want = a.wholeList
+        ? [1, 1, 1, 1]
+        : a.hookOnList
+          ? [1, 2, 2, 2]
+          : [1, 1, 2, 2]
       judge(
         s,
-        ok,
-        `the rule with ${word} stood ${n.join(', ')} times in the requests from the restart on, not ${a.wholeList ? '1 each' : '1, then 2 from the first file read on'}`
+        n.join() === want.join(),
+        `the rule with ${word} stood ${n.join(', ')} times in the requests from the restart on, not ${want.join(', ')}`
       )
     }
   },
@@ -1955,6 +2016,13 @@ async function besideClaudeSession(a) {
 const bothChecks = {
   'beside-claude'(s, a, p) {
     judge(s, s.model.work[2], 'the session ended too soon')
+    // Copilot CLI's own hooks add no memory tied to a file, so this fact
+    // tells that Claude Code's hooks ran.
+    judge(
+      s,
+      s.model.added(2, p.fact) > 0,
+      "the linked file's fact did not come: Claude Code's hooks did not run"
+    )
     s.model.work.forEach((_, i) => {
       const n = s.model.added(i, p.rule)
       judge(s, n === 1, `request ${i} held the rule ${n} times`)
@@ -2014,11 +2082,14 @@ const outageChecks = {
     judge(s, s.stayedDown, 'something started a daemon during the outage')
     judge(s, s.model.work[back + 1], 'no request followed the outage')
     for (let i = 0; i <= back + 1; i++) {
+      // A hook's text stays in the conversation, and the new daemon has no
+      // record of it: the first hook after the outage adds one more copy.
+      const copies = !a.wholeList && i > back ? 2 : 1
       const rules = s.model.added(i, p.rule)
       judge(
         s,
-        a.wholeList ? rules === 1 : rules > 0,
-        `request ${i} held the rule ${rules} times`
+        rules === copies,
+        `request ${i} held the rule ${rules} times, not ${copies}`
       )
       const lines = s.model.added(i, STALE_LINE)
       const want = a.wholeList && i > down && i <= back ? 1 : 0
@@ -2035,6 +2106,82 @@ const outageChecks = {
     }
   },
   'down-session': clean
+}
+
+/** How long one file read may take while the daemon takes calls and never
+ *  answers: the shortest time limit an agent sets for one hook (Copilot CLI). */
+const FROZEN_STEP_LIMIT = 30_000
+
+/** The daemon freezes during a session: its port still takes connections and
+ *  nothing answers. Two file reads later it goes on. */
+async function frozenSession(a) {
+  const down = a.caseProjects?.find((p) => p.ns === `smoke-${a.name}-down`)
+  const p = down ?? (await caseProject(a, 'down'))
+  const s = { at: {}, asked: [], answered: [], project: p }
+  let frozen = []
+  const signal = (name) => frozen.forEach((pid) => process.kill(pid, name))
+  /** A file read, with the time its request came and the time it was
+   *  answered. */
+  const look = (before) => async (index) => {
+    s.asked[index] = Date.now()
+    before?.(index)
+    const call = a.look(p, p.plain)
+    s.answered[index] = Date.now()
+    return call
+  }
+  const turns = [
+    look(),
+    look((index) => {
+      s.at.frozen = index
+      frozen = daemonsOf(NEW)
+      signal('SIGSTOP')
+    }),
+    look(),
+    look((index) => {
+      s.at.back = index
+      signal('SIGCONT')
+      frozen = []
+    }),
+    { say: 'Done.' }
+  ]
+  try {
+    return Object.assign(await runSession(a, p, turns, false, '-frozen'), s)
+  } finally {
+    signal('SIGCONT')
+  }
+}
+
+const frozenChecks = {
+  'daemon-frozen'(s, a, p) {
+    const { frozen, back } = s.at
+    judge(s, back !== undefined, 'the session did not go on')
+    judge(s, s.model.work[back + 1], 'no request followed')
+    for (let i = frozen; i < back; i++) {
+      const took = s.asked[i + 1] - s.answered[i]
+      judge(
+        s,
+        took <= FROZEN_STEP_LIMIT,
+        `the file read of request ${i} took ${took} ms with a frozen daemon, over ${FROZEN_STEP_LIMIT}`
+      )
+    }
+    for (let i = 0; i <= back + 1; i++) {
+      const rules = s.model.added(i, p.rule)
+      judge(s, rules === 1, `request ${i} held the rule ${rules} times`)
+      const lines = s.model.added(i, STALE_LINE)
+      const want = a.wholeList && i > frozen && i <= back ? 1 : 0
+      judge(
+        s,
+        lines === want,
+        `request ${i} held the not-answering line ${lines} times, not ${want}`
+      )
+      judge(
+        s,
+        s.model.added(i, FAILED_WORDS) === 0,
+        `request ${i} said "${FAILED_WORDS}"`
+      )
+    }
+  },
+  'frozen-session': clean
 }
 
 /** Claude Code only: claim the task, /clear, go on. The new session takes
@@ -2264,8 +2411,8 @@ async function subagentSession(a) {
       (a.encryptsTasks || said.some((t) => t.includes(asked)))
     )
   }
-  // The parent waits for its subagent in Claude Code and OpenCode, but the
-  // order is read from each request, not assumed.
+  // The parent waits for its subagent in Claude Code and goes on in OpenCode;
+  // the order is read from each request, not assumed.
   const next = async (index) => {
     if (fromChild(index)) {
       if (s.at.child !== undefined) {
@@ -2480,7 +2627,18 @@ const sharedChecks = {
       s.model.added(parentLast, s.childRule) > 0,
       'the corrected rule did not reach the parent'
     )
-    if (a.wholeList) noOldText(s, parentLast, s.oldRule)
+    // The whole list is new in every request, so the parent's first one after
+    // the correction must have it. OpenCode's parent goes on while its
+    // subagent runs: only a request after the subagent's is surely later.
+    if (a.wholeList) {
+      const from = s.at.parentAfter > childAgain ? s.at.parentAfter : parentLast
+      judge(
+        s,
+        s.model.added(from, s.childRule) === 1,
+        `the parent's request ${from} did not hold the corrected rule once`
+      )
+      noOldText(s, from, s.oldRule)
+    }
   },
   'parent-claim'(s, a, p) {
     answered(s, s.at.claim, 'the claim', p, CLAIMED)
@@ -2584,6 +2742,7 @@ async function agentChecks(a, session, checks) {
         checks[name] ??
         clearChecks[name] ??
         outageChecks[name] ??
+        frozenChecks[name] ??
         bothChecks[name] ??
         sharedChecks[name]
       )(s, a, s.project ?? a.project)
@@ -2867,6 +3026,14 @@ function installedState(p, harness) {
   }
 }
 
+/** Puts the program under test at `bin`, the way an installer does. */
+function replaceProgram(bin) {
+  const next = `${bin}.new`
+  fs.copyFileSync(options.binary.source, next)
+  fs.chmodSync(next, 0o755)
+  fs.renameSync(next, bin)
+}
+
 /** The program is replaced by a newer one while an agent session is open, as
  *  an installer does it: same path, new file, daemon restarted. A second
  *  session then starts beside the older release's plugin files, and for an
@@ -2895,16 +3062,21 @@ async function upgradeWhileOpen(a) {
         namespace: p.ns,
         project_root: p.dir
       })
-    /** Claim, correct the rule, look twice: the claim is the first write. */
+    /** Corrects the rule and looks, while the model is asked: a hook or
+     *  plugin must bring the new text with the next request. */
+    const correct = async (p, s, index) => {
+      const word = marker('liverule')
+      await correctRule(p, word, 'corrected after an upgrade')
+      s.fixes.push({ at: index, word })
+      return a.look(p, p.plain)
+    }
     const claimAndCorrect = (p, s) => [
       claimTurn(a, p),
       async (index) => {
         s.at.claimed = index
         s.claimed = await readTask(client, home, p)
         s.afterClaim = installedState(p, a.name)
-        s.newRule = marker('liverule')
-        await correctRule(p, s.newRule, 'corrected after an upgrade')
-        return a.look(p, p.plain)
+        return correct(p, s, index)
       },
       async () => {
         s.afterWrite = installedState(p, a.name)
@@ -2916,49 +3088,50 @@ async function upgradeWhileOpen(a) {
       Object.assign(await runSession(a, p, turns, false, label, late), s, {
         project: p
       })
-    const one = { at: {}, rule: open.rule }
+    const one = { at: {}, rule: open.rule, fixes: [] }
     const opened = await session(
       open,
       '-upgrade-open',
       [
         () => a.look(open, open.plain),
         async (index) => {
-          one.at.upgraded = index
           one.before = installedState(open, a.name)
           await client.close()
           await daemon.shutdown()
-          const next = `${bin}.new`
-          fs.copyFileSync(options.binary.source, next)
-          fs.chmodSync(next, 0o755)
-          fs.renameSync(next, bin)
+          replaceProgram(bin)
           migratePoolSetting(home)
           client = await Mcp.open(home, bin, MINUTE)
           await daemon.adopt(home, bin)
-          return a.look(open, open.plain)
+          one.upgraded = true
+          return correct(open, one, index)
         },
         ...claimAndCorrect(open, one)
       ],
       one
     )
-    need(one.at.upgraded !== undefined, opened.trouble ?? 'no upgrade was made')
-    const two = { at: {}, rule: fresh.rule }
+    need(one.upgraded, opened.trouble ?? 'no upgrade was made')
+    const two = { at: {}, rule: fresh.rule, fixes: [] }
     two.before = installedState(fresh, a.name)
     const started = await session(
       fresh,
       '-upgrade-new',
-      [() => a.look(fresh, fresh.plain), ...claimAndCorrect(fresh, two)],
+      [
+        () => a.look(fresh, fresh.plain),
+        (index) => correct(fresh, two, index),
+        ...claimAndCorrect(fresh, two)
+      ],
       two
     )
     let restarted
-    if (a.wholeList)
+    if (a.wholeList) {
+      const words = [one.rule, ...one.fixes.map((f) => f.word)]
       restarted = await session(
         open,
         '-upgrade-restart',
         [() => a.look(open, open.plain), { say: 'Done.' }],
-        { at: {}, rule: one.newRule, oldRule: one.rule }
+        { at: {}, rule: words.pop(), oldRules: words }
       )
-    // v1.19.1 shows Claude Code no Golden Rules at all: nothing to keep then.
-    opened.shown = started.shown = opened.model.added(0, open.rule) > 0
+    }
     return { opened, started, restarted }
   } finally {
     await client.close().catch(() => {})
@@ -2967,11 +3140,9 @@ async function upgradeWhileOpen(a) {
   }
 }
 
-/** The claim replaced the older release's plugin files, and no request was
- *  without a rule: from the first one on when the older release showed this
- *  agent its rules, else from the first hook of the new plugin on. For
- *  OpenCode that is its restart, which has its own check. */
-function neverWithoutRules(s, a) {
+/** The claim replaced the older release's plugin files, and from then on a
+ *  hook brings a corrected rule. */
+function pluginReplaced(s, a) {
   judge(s, s.model.work.length > 0, 'the model was never asked')
   judge(s, s.claimed?.live, 'the task was not claimed')
   judge(s, s.before.bundle, 'the older release installed no plugin')
@@ -2985,38 +3156,81 @@ function neverWithoutRules(s, a) {
     s.afterClaim.bundle !== s.before.bundle,
     "the claim left the older release's plugin in place"
   )
-  const from = s.shown ? 0 : a.wholeList ? Infinity : s.at.claimed + 1
-  for (let i = from; i < s.model.work.length; i++)
-    judge(
-      s,
-      s.model.added(i, s.rule) + s.model.added(i, s.newRule) > 0,
-      `request ${i} held no rule`
-    )
-  // A hook loads the new plugin at once. A running OpenCode need not: 2.6.6
-  // did, but only its restart is held to the corrected rule.
-  if (!a.wholeList)
-    judge(
-      s,
-      firstAt(s, s.newRule) === s.at.claimed + 1,
-      lateBy(s, s.newRule, s.at.claimed + 1)
-    )
+  judge(s, s.fixes.length === 2, 'the session ended before both corrections')
+  // A running OpenCode need not load the new files; its restart does.
+  if (!a.wholeList) broughtFix(s, a, s.fixes.at(-1))
   clean(s)
 }
 
+/** The request after a correction holds the new text, which none did
+ *  before: an older copy in the conversation cannot stand in for it. */
+function broughtFix(s, a, { at, word }) {
+  judge(s, s.model.work[at + 1], 'no request followed a correction')
+  judge(s, firstAt(s, word) === at + 1, lateBy(s, word, at + 1))
+}
+
+/** No request went without the rules, with the older plugin, across the
+ *  change of program and with the new plugin. */
+function neverWithoutRules(s, a) {
+  judge(
+    s,
+    s.model.added(0, s.rule) > 0,
+    'the first request, with the older plugin, held no rule'
+  )
+  judge(s, s.fixes.length === 2, 'the session ended before both corrections')
+  for (const fix of s.fixes) broughtFix(s, a, fix)
+  if (!a.wholeList) return
+  const words = [s.rule, ...s.fixes.map((f) => f.word)]
+  s.model.work.forEach((_, i) => {
+    const current = s.fixes.filter((f) => f.at < i).length
+    const n = words.map((word) => s.model.added(i, word))
+    judge(
+      s,
+      n.every((k, w) => k === (w === current ? 1 : 0)),
+      `request ${i} held the rule and its corrections ${n.join(', ')} times`
+    )
+  })
+}
+
+/** Whether a session file still has the rule lines older plugins read. */
+const ruleLines = (file, words) =>
+  /rule%5D/.test(file) || words.some((word) => file.includes(word))
+
+/** Judges the session file of an upgraded project after a write. A plugin
+ *  that hooks load anew each time is current at once, so its lines go. A
+ *  program that loads it once may run the older one for days: they stay as
+ *  the older release wrote them, and a correction shows after its restart. */
+function rightLines(file, stay, words, when) {
+  need(file, `${when} the session file is empty or gone`)
+  if (stay)
+    need(
+      file.includes(words[0]),
+      `${when} the session file lost the rule an older plugin still reads`
+    )
+  else
+    need(
+      !ruleLines(file, words),
+      `${when} the session file still holds rule lines`
+    )
+}
+
 const upgradeChecks = {
-  'upgrade-open': ({ opened }, a) => neverWithoutRules(opened, a),
-  'upgrade-new': ({ started }, a) => neverWithoutRules(started, a),
-  // Only a hook harness: an OpenCode window may still read these lines.
-  'upgrade-lines'({ opened, started }) {
+  'upgrade-open': ({ opened }, a) => pluginReplaced(opened, a),
+  'upgrade-open-rules': ({ opened }, a) => neverWithoutRules(opened, a),
+  'upgrade-new': ({ started }, a) => pluginReplaced(started, a),
+  'upgrade-new-rules': ({ started }, a) => neverWithoutRules(started, a),
+  'upgrade-lines'({ opened, started }, a) {
     for (const s of [opened, started]) {
       judge(s, s.before.file.includes(s.rule), 'it held no rule to begin with')
-      judge(s, s.afterWrite?.file, 'the session file is gone')
-      judge(
-        s,
-        !s.afterWrite.file.includes(s.rule) &&
-          !s.afterWrite.file.includes(s.newRule),
-        'the session file still holds a rule after a write'
+      judge(s, s.afterWrite, 'the session ended too soon')
+      const words = [s.rule, ...s.fixes.map((f) => f.word)]
+      rightLines(
+        s.afterClaim.file,
+        a.wholeList,
+        words.slice(0, -1),
+        'after the claim'
       )
+      rightLines(s.afterWrite.file, a.wholeList, words, 'after the next write')
     }
   },
   'upgrade-restart'({ restarted: s }) {
@@ -3025,8 +3239,58 @@ const upgradeChecks = {
       const n = s.model.added(i, s.rule)
       judge(s, n === 1, `request ${i} held the current rule ${n} times`)
     })
-    noOldText(s, 0, s.oldRule)
+    for (const word of s.oldRules) noOldText(s, 0, word)
     clean(s)
+  }
+}
+
+/** The session file after an upgrade, for the plugins no session here runs:
+ *  only the program under test reads and writes the files. */
+async function upgradeFiles() {
+  const home = makeHome('upgrade-files')
+  const bin = program('installed-files', options.old)
+  const saved = { HOME, client, diagnose }
+  HOME = home
+  diagnose = { home, bin }
+  client = await Mcp.open(home, bin)
+  try {
+    await daemon.adopt(home, bin)
+    const projects = []
+    for (const harness of ['hermes', 'openclaw']) {
+      const p = await makeProject(client, `${harness}-files`, { harness })
+      await client.call('neurostrata_get_snapshot', {
+        namespace: p.ns,
+        project_root: p.dir
+      })
+      const before = installedState(p, harness)
+      need(before.bundle, `the older release installed no ${harness} plugin`)
+      need(
+        before.file.includes(p.rule),
+        `the older release wrote no rule for ${harness}`
+      )
+      projects.push({ p, harness, before })
+    }
+    await client.close()
+    await daemon.shutdown()
+    replaceProgram(bin)
+    migratePoolSetting(home)
+    client = await Mcp.open(home, bin, MINUTE)
+    await daemon.adopt(home, bin)
+    for (const { p, harness, before } of projects) {
+      const word = marker('liverule')
+      const words = [p.rule, word]
+      await correctRule(p, word, 'corrected after an upgrade')
+      const now = installedState(p, harness)
+      need(
+        now.bundle !== before.bundle,
+        `the first write left the older ${harness} plugin in place`
+      )
+      rightLines(now.file, true, words, `${harness}: after the first write`)
+    }
+  } finally {
+    await client.close().catch(() => {})
+    await daemon.shutdown().catch(() => {})
+    ;({ HOME, client, diagnose } = saved)
   }
 }
 
@@ -3211,6 +3475,7 @@ const planned = [
   ['next', [claude, codex, opencode, opencodeCode, copilot]],
   ['live', [claude, codex, opencode, opencodeCode, copilot]],
   ['down', [claude, codex, opencode, opencodeCode, copilot]],
+  ['frozen', [claude, codex, opencode, opencodeCode, copilot]],
   ['clear', [claude]],
   ['worktree', [claude, opencode]],
   ['child', [claude, codex, opencode, copilot]],
@@ -3219,8 +3484,8 @@ const planned = [
   ['two', [opencode]],
   ['auto', [opencode]],
   ['upgraded', [claude]],
-  ['upgrade-open', [claude, opencode]],
-  ['upgrade-new', [claude, opencode]],
+  ['upgrade-open', [claude, codex, opencode]],
+  ['upgrade-new', [claude, codex, opencode]],
   ['upgrade-restart', [opencode]]
 ].flatMap(([scenario, list]) =>
   list
@@ -3330,6 +3595,15 @@ for (const a of [claude, codex, opencode, opencodeCode, copilot])
       ['down-session', ['kept']]
     ]
   )
+for (const a of [claude, codex, opencode, opencodeCode, copilot])
+  await agentChecks(
+    a,
+    once(() => frozenSession(a)),
+    [
+      ['daemon-frozen', ['kept']],
+      ['frozen-session', ['kept']]
+    ]
+  )
 await agentChecks(
   copilot,
   once(() => besideClaudeSession(copilot)),
@@ -3420,19 +3694,32 @@ if (agents.includes(claude))
     { ownClock: true }
   )
 if (daemon.expected) await daemon.shutdown().catch(() => {})
-for (const a of [claude, opencode]) {
+await check('upgrade-files', ['upgrade'], 5 * MINUTE, upgradeFiles, {
+  ownClock: true
+})
+// v1.19.1 shows these agents no Golden Rules, so there are none to lose.
+const SHOWS_RULES = { text: 'neurostrata-mcp 1.20.0-0' }
+const noOldRules =
+  ov && compareVersions(ov, semver(SHOWS_RULES)) < 0
+    ? `${oldVersion.text} shows agents no Golden Rules; give one from 1.20.0 on`
+    : undefined
+for (const a of [claude, codex, opencode]) {
   const sessions = once(() => upgradeWhileOpen(a))
   for (const name of [
     'upgrade-open',
+    'upgrade-open-rules',
     'upgrade-new',
-    a.wholeList ? 'upgrade-restart' : 'upgrade-lines'
+    'upgrade-new-rules',
+    'upgrade-lines',
+    ...(a.wholeList ? ['upgrade-restart'] : [])
   ])
     await check(
       `${a.name} ${name}`,
       ['upgrade'],
-      8 * MINUTE,
+      // The first check runs all the sessions, each with up to 5 minutes.
+      (a.wholeList ? 3 : 2) * 5 * MINUTE + 3 * MINUTE,
       async () => upgradeChecks[name](await sessions(), a),
-      { ownClock: true }
+      { ownClock: true, moot: /-rules$/.test(name) ? noOldRules : undefined }
     )
 }
 // Each daemon the run started must stop the way a user stops it.
