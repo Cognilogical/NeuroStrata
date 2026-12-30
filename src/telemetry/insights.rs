@@ -1057,7 +1057,7 @@ async fn build_series_report(
             .await
         {
             for s in samples {
-                let gen = s
+                let generation_no = s
                     .labels
                     .get("generation")
                     .and_then(|g| g.parse::<u64>().ok());
@@ -1065,7 +1065,7 @@ async fn build_series_report(
                     s.ts,
                     InsightPoint {
                         ts: s.ts,
-                        generation: gen,
+                        generation: generation_no,
                         value: s.value,
                     },
                 );
@@ -1171,8 +1171,8 @@ pub async fn sample_insights_after_ingest(
         .collect();
 
     let mut labels = BTreeMap::new();
-    if let Some(gen) = generation {
-        labels.insert("generation".to_string(), gen.to_string());
+    if let Some(generation_no) = generation {
+        labels.insert("generation".to_string(), generation_no.to_string());
     }
     let now_ts = Utc::now().timestamp();
 

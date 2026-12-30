@@ -1085,11 +1085,11 @@ pub fn edge_to_quads(
                 )),
             ));
         }
-        if let Some(gen) = prov.generation {
+        if let Some(generation_no) = prov.generation {
             provenance_quals.push((
                 "provenanceGeneration",
                 Term::Literal(Literal::new_typed_literal(
-                    gen.to_string(),
+                    generation_no.to_string(),
                     xsd_integer.clone(),
                 )),
             ));

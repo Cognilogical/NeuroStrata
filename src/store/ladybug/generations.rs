@@ -601,8 +601,8 @@ impl LadybugStore {
                 continue;
             }
             match crate::parser::ingest::split_scoped_id(&m.id) {
-                Some((_, gen, _)) => {
-                    if !gens.is_empty() && !gens.contains(&gen) {
+                Some((_, generation_no, _)) => {
+                    if !gens.is_empty() && !gens.contains(&generation_no) {
                         continue;
                     }
                 }
@@ -900,13 +900,13 @@ impl LadybugStore {
                 // generation for each logical id. Unscoped rows (bare_id_of
                 // returns None) are never deduped.
                 if let Some(bare) = bare_id_of(&id) {
-                    let gen = split_scoped_id(&id)
+                    let generation_no = split_scoped_id(&id)
                         .map(|(_, g, _)| g)
                         .unwrap_or(0);
                     match best_by_bare.get(&bare) {
-                        Some(&(existing_gen, idx)) if gen > existing_gen => {
+                        Some(&(existing_gen, idx)) if generation_no > existing_gen => {
                             results[idx] = sr.clone();
-                            best_by_bare.insert(bare, (gen, idx));
+                            best_by_bare.insert(bare, (generation_no, idx));
                         }
                         Some(_) => {
                             // existing entry has higher or equal gen; skip.
@@ -914,7 +914,7 @@ impl LadybugStore {
                         }
                         None => {
                             let idx = results.len();
-                            best_by_bare.insert(bare, (gen, idx));
+                            best_by_bare.insert(bare, (generation_no, idx));
                             results.push(sr);
                         }
                     }
@@ -1614,14 +1614,14 @@ pub(crate) fn checked_generations_by_source_of(
     for row in conn.query(&query)? {
         let row = row.row_result()?;
         let source_key = format!("{}", row[0]);
-        let gen = match format!("{}", row[1]).parse::<i64>() {
+        let generation_no = match format!("{}", row[1]).parse::<i64>() {
             Ok(g) if g > 0 => g,
             _ => continue,
         };
-        by_source.insert(source_key.clone(), gen);
-        active_set.insert(gen);
+        by_source.insert(source_key.clone(), generation_no);
+        active_set.insert(generation_no);
         if source_key != "docs" {
-            max_non_doc = Some(max_non_doc.unwrap_or(0).max(gen));
+            max_non_doc = Some(max_non_doc.unwrap_or(0).max(generation_no));
         }
     }
     Ok((by_source, active_set, max_non_doc))
@@ -1702,14 +1702,14 @@ fn is_active_scoped_row_with_source(
     active_set: &std::collections::HashSet<i64>,
     _max_non_doc_gen: Option<i64>,
 ) -> Option<String> {
-    let Some((scoped_ns, gen, _bare_id)) = split_scoped_id(id) else {
+    let Some((scoped_ns, generation_no, _bare_id)) = split_scoped_id(id) else {
         // Unscoped (normative or legacy): always reachable.
         return Some(id.to_string());
     };
     if scoped_ns != namespace {
         return None;
     }
-    let gen_i = gen as i64;
+    let gen_i = generation_no as i64;
     if by_source.is_empty() && active_set.is_empty() {
         // No generation table entries yet: nothing is superseded.
         return Some(id.to_string());

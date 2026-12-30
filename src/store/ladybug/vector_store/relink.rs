@@ -48,7 +48,7 @@ impl LadybugStore {
         let active_paths: std::collections::HashSet<String> = memories
             .iter()
             .filter_map(|m| match crate::parser::ingest::split_scoped_id(&m.id) {
-                Some((_, gen, _)) if gen == active_gen => {
+                Some((_, generation_no, _)) if generation_no == active_gen => {
                     Some(crate::parser::ingest::logical_path_of(&m.id).to_string())
                 }
                 _ => None,
@@ -69,7 +69,7 @@ impl LadybugStore {
                     && matches!(m.payload.memory_type.as_str(), "symbol" | "code_ast")
             })
             .filter_map(|m| match crate::parser::ingest::split_scoped_id(&m.id) {
-                Some((_, gen, _)) if gen == active_gen => {
+                Some((_, generation_no, _)) if generation_no == active_gen => {
                     Some(crate::parser::ingest::logical_path_of(&m.id).to_string())
                 }
                 _ => None,
@@ -163,7 +163,7 @@ impl LadybugStore {
             // generation-scoped) are always live.
             if memory.payload.user_id == "auto-ingestor" {
                 match crate::parser::ingest::split_scoped_id(&memory.id) {
-                    Some((_, gen, _)) if gen == active_gen => {}
+                    Some((_, generation_no, _)) if generation_no == active_gen => {}
                     _ => continue,
                 }
             }

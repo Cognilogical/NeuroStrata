@@ -24537,7 +24537,7 @@ mod tests {
 
         // Point daemon project root at a non-git directory (simulating daemon startup in $HOME),
         // while registering the namespace's project_root at the actual git worktree.
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", non_git.path());
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", non_git.path()) };
         let store = store_with_namespace("MyProj").await;
         let rid = crate::registry::registry_row_id("MyProj");
         let reg_vec = StubEmbedder.embed("registry").await.unwrap();
@@ -24573,7 +24573,7 @@ mod tests {
             store.clone(),
         )
         .await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
 
         let expected = gate::GateScope::capture(git_wt.path());
@@ -24757,7 +24757,7 @@ mod tests {
             ],
         );
 
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &main);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &main) };
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "linked work", 2).await;
         let reply = handle_task_claim(
@@ -24771,7 +24771,7 @@ mod tests {
             store.clone(),
         )
         .await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
 
         let expected = gate::GateScope::capture(&linked);
@@ -24956,7 +24956,7 @@ mod tests {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let (_tmp, home, top, nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere) };
         let repo = top.join("scratch");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         let file = repo.join("src").join("a.rs");
@@ -24973,7 +24973,7 @@ mod tests {
         // The nearest marker wins: a `.git` below it takes the entry.
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         record_graph_query_with_root(&store, "example-project", "t", &hint, None).await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(ledger_at(&repo).exists());
         assert!(!ledger_at(&home).exists());
     }
@@ -24991,7 +24991,7 @@ mod tests {
         // (which read the same variable) cannot write into `project`.
         let project = top.join("example-project");
         std::fs::create_dir_all(project.join(".git")).unwrap();
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere) };
         let store = store_with_namespace("example-project").await;
         crate::registry::cache_project_root(
             &store,
@@ -25007,7 +25007,7 @@ mod tests {
             let hint = file.to_string_lossy().to_string();
             record_graph_query_with_root(&store, "example-project", "t", &hint, None).await;
         }
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(!ledger_at(&home).exists());
         assert!(!ledger_at(&docs).exists());
         assert!(
@@ -25032,7 +25032,7 @@ mod tests {
         let _home = override_home_dir_for_test(&home);
         let store = store_with_namespace("example-project").await;
         for daemon_root in [&home, &nowhere] {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", daemon_root);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", daemon_root) };
             record_graph_query_with_root(&store, "example-project", "t", "related", None).await;
         }
         assert!(!ledger_at(&home).exists());
@@ -25040,9 +25040,9 @@ mod tests {
 
         let sub = top.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &sub);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &sub) };
         record_graph_query_with_root(&store, "example-project", "t", "related", None).await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(ledger_at(&top).exists());
         assert!(!sub.join(".NeuroStrata").exists());
     }
@@ -25070,14 +25070,14 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
 
         // (a) home without .git: as hint and as daemon root.
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &home);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &home) };
         let got = receipt_ledger_root(Some(home.to_str().unwrap()), &store, ns).await;
         assert_eq!(got, None);
         // (b) an ancestor `.NeuroStrata` that is not home is a root.
         let got = receipt_ledger_root(Some(sub.to_str().unwrap()), &store, ns).await;
         assert_eq!(got, Some(top.clone()));
         // (c) no qualifying marker: no root, and the recorder writes nothing.
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere) };
         assert_eq!(receipt_ledger_root(None, &store, ns).await, None);
         let fields = tool_receipts::ReceiptFields::new(
             "evt-none".to_string(),
@@ -25106,7 +25106,7 @@ mod tests {
             Some(nowhere.to_str().unwrap()),
         )
         .await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(!nowhere.join(".NeuroStrata").exists());
         assert!(!ledger_at(&home).exists());
         assert!(!ledger_at(&top).exists());
@@ -25130,7 +25130,7 @@ mod tests {
         let _home = override_home_dir_for_test(&home);
         let project = top.join("example-project");
         std::fs::create_dir_all(project.join(".git")).unwrap();
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere) };
         let store = store_with_namespace("example-project").await;
         crate::registry::cache_project_root(
             &store,
@@ -25144,7 +25144,7 @@ mod tests {
 
         let got =
             receipt_ledger_root(Some(docs.to_str().unwrap()), &store, "example-project").await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert_eq!(got, None, "a home hint must not resolve to another project");
     }
 
@@ -25156,7 +25156,7 @@ mod tests {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let (_tmp, home, _top, nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere) };
         let store = store_with_namespace("example-project").await;
         let id = create_task(&store, "example-project", "work started from home", 2).await;
         let reply = handle_task_claim(
@@ -25170,7 +25170,7 @@ mod tests {
             store.clone(),
         )
         .await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
         let (_, payload) = store.get("example-project", &id).await.unwrap().unwrap();
         let worktree = payload.metadata["task"]["worktree"]
@@ -26004,8 +26004,8 @@ mod tests {
         impl Drop for RestoreEnv {
             fn drop(&mut self) {
                 match &self.0 {
-                    Some(v) => std::env::set_var("NEUROSTRATA_SESSION_ID", v),
-                    None => std::env::remove_var("NEUROSTRATA_SESSION_ID"),
+                    Some(v) => unsafe { std::env::set_var("NEUROSTRATA_SESSION_ID", v) },
+                    None => unsafe { std::env::remove_var("NEUROSTRATA_SESSION_ID") },
                 }
             }
         }
@@ -26021,7 +26021,7 @@ mod tests {
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let _restore = RestoreEnv(std::env::var("NEUROSTRATA_SESSION_ID").ok());
-        std::env::set_var("NEUROSTRATA_SESSION_ID", "ses_a");
+        unsafe { std::env::set_var("NEUROSTRATA_SESSION_ID", "ses_a") };
         let reply = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
             store.clone(),
@@ -34070,7 +34070,7 @@ mod tests {
     async fn task_update_without_a_root_never_writes_the_daemon_checkout() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let daemon = git_checkout();
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", daemon.path());
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", daemon.path()) };
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "no root", 2).await;
         let reply = handle_task_update(
@@ -34082,7 +34082,7 @@ mod tests {
             store.clone(),
         )
         .await;
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         assert!(!reply.starts_with("ERROR"), "{reply}");
         assert!(
             !test_session_path(daemon.path()).exists(),
@@ -41679,9 +41679,9 @@ mod tests {
             r#"{"version":1,"namespace":"MyProj"}"#,
         )
         .unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&root);
 
         runtime.block_on(async {
@@ -41729,19 +41729,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -41912,9 +41912,9 @@ mod tests {
             r#"{"version":1,"namespace":"MyProj"}"#,
         )
         .unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&root);
 
         runtime.block_on(async {
@@ -41958,19 +41958,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -41994,9 +41994,9 @@ mod tests {
             r#"{"version":1,"namespace":"MyProj"}"#,
         )
         .unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&root);
 
         runtime.block_on(async {
@@ -42038,19 +42038,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -42080,9 +42080,9 @@ mod tests {
         std::fs::write(&stale, "stale plugin bundle").unwrap();
         let neutral = dir.path().join("neutral");
         std::fs::create_dir_all(&neutral).unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&neutral);
 
         runtime.block_on(async {
@@ -42127,19 +42127,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -42177,9 +42177,9 @@ mod tests {
             serde_json::to_string(&cfg).unwrap(),
         )
         .unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", &xdg);
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&root);
 
         runtime.block_on(async {
@@ -42201,19 +42201,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -42232,9 +42232,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("proj");
         std::fs::create_dir_all(&root).unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
-        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
+        unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         let _ = std::env::set_current_dir(&root);
 
         runtime.block_on(async {
@@ -42286,19 +42286,19 @@ mod tests {
         });
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
         if let Some(v) = prev_root {
-            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+            unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v) };
         } else {
-            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+            unsafe { std::env::remove_var("NEUROSTRATA_PROJECT_ROOT") };
         }
         if let Some(cwd) = prev_cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -42329,8 +42329,8 @@ mod tests {
             dperms.set_mode(0o555);
             std::fs::set_permissions(&dist, dperms).unwrap();
         }
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config")) };
 
         let report = crate::task::harness_plugins::auto_install_detected_plugins(
             &root,
@@ -42362,14 +42362,14 @@ mod tests {
         }
 
         if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+            unsafe { std::env::set_var("HOME", v) };
         } else {
-            std::env::remove_var("HOME");
+            unsafe { std::env::remove_var("HOME") };
         }
         if let Some(v) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", v);
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", v) };
         } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
+            unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
         }
     }
 

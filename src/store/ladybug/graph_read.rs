@@ -29,7 +29,7 @@ use std::collections::HashSet;
 /// always reachable.
 pub(super) fn is_active_id(id: &str, active_gens: &std::collections::HashSet<u64>) -> bool {
     match crate::parser::ingest::split_scoped_id(id) {
-        Some((_, gen, _)) => active_gens.contains(&gen),
+        Some((_, generation_no, _)) => active_gens.contains(&generation_no),
         None => true,
     }
 }
