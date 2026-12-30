@@ -7415,6 +7415,45 @@ export function renderGoldenRules(reply, room, stale = false, size = Buffer.byte
     const block = goldenRulesBlock(lines);
     return size(block) > room ? null : block;
 }
+/** The rules that the daemon last wrote into this project's session file, for a
+ *  start that it gives no answer: marked as possibly out of date, in the file's
+ *  order, those over `room` by id. Null without any. The reply's request is
+ *  absent, so nothing counts as shown. */
+function savedRulesBlock(projectRoot, namespace, room = Infinity, size) {
+    const file = readSavedState(projectRoot);
+    if (!Array.isArray(file?.golden_rules) || file.namespace !== namespace)
+        return null;
+    const rules = [];
+    const more = [];
+    for (const line of file.golden_rules) {
+        const [, id, text] = /^\[[^\]]+\] (\S+): ([^]+)$/.exec(String(line)) ?? [];
+        if (id && text)
+            rules.push({ id, text });
+        // The daemon's line for the rules it left out.
+        const ids = /^\(\+\d+ more Golden Rules: ids (.+); call /.exec(String(line));
+        if (ids)
+            more.push(...ids[1].split(', '));
+    }
+    const block = (shown) => {
+        const rest = rules.filter((rule) => !shown.includes(rule));
+        const notShown = [...rest.map(({ id }) => id), ...more];
+        const reply = { status: 'ok', rules: shown, notShown };
+        return renderGoldenRules(reply, room, true, size);
+    };
+    let shown = [];
+    for (const rule of rules)
+        if (block([...shown, rule]) !== null)
+            shown = [...shown, rule];
+    return block(shown) || null;
+}
+function readSavedState(projectRoot) {
+    try {
+        return asRecord(JSON.parse(readFileSync(sessionStatePath(projectRoot), 'utf8')));
+    }
+    catch {
+        return null;
+    }
+}
 function goldenRulesBlock(lines) {
     return `${WORKING_SET_TIER0_OPEN}\n${lines}${WORKING_SET_TIER0_CLOSE}\n`;
 }
@@ -7492,7 +7531,9 @@ export async function rulesForHook(opts) {
     /** The line that names the rest gives way to a whole rule. */
     const render = (reply, max) => {
         if (reply.status === 'failed')
-            return renderGoldenRules(reply, max, false, size);
+            return ((opts.saved && reply.reason === 'no_answer'
+                ? savedRulesBlock(effectiveProjectRoot(config), namespace, opts.start && noHardLimit ? Infinity : max, size)
+                : null) ?? renderGoldenRules(reply, max, false, size));
         const rules = reply.rules.filter((rule) => !inBrief(rule));
         const notShown = reply.notShown.filter((id) => !unchanged.has(id));
         const text = renderGoldenRules({ ...reply, rules, notShown }, max, false, size);
@@ -7797,6 +7838,7 @@ async function addOwedRules(harness, name, event, reply, startedAt) {
         deadlineMs: Math.max(mcpClient?.answeredBeside ? HOOK_AFTER_REPLY_WAIT_MS : 0, budget - (start ? performance.now() - startedAt : 0)),
         undelivered: target.permissionDecision === 'deny',
         start,
+        saved: start || kind === 'subagentstart',
         // A brief that the host cuts holds no rule for sure.
         brief: kind === 'subagentstart' && room >= 0 ? context : undefined,
         onNone: () => (none = true)
@@ -7885,6 +7927,8 @@ export async function currentRulesBlock(namespace, projectRoot) {
         heldRules.set(key, held);
     }
     const failure = renderGoldenRules({ status: 'failed', reason: 'no_answer' }, Infinity) ?? '';
+    if (!held && reply.status === 'failed' && reply.reason === 'no_answer')
+        return savedRulesBlock(projectRoot, namespace) ?? failure;
     if (!held?.rules)
         return failure;
     const stale = !read && held.seq < seq;
@@ -9529,7 +9573,9 @@ const startWaits = new Map();
  *  makes the token file during the wait. */
 async function waitForDaemon(client) {
     const { bearerToken, tokenFile } = config;
-    const waited = await client.waitForStart();
+    // With rules to show meanwhile nothing waits; a later call brings the rest.
+    const waited = savedRulesBlock(effectiveProjectRoot(config), config.namespace) === null &&
+        (await client.waitForStart());
     const token = bearerToken ?? loadDaemonToken(tokenFile);
     if (token)
         client.replaceToken(token);

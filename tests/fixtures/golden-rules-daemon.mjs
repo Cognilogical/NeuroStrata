@@ -39,6 +39,14 @@ export function refusedGet(req, res) {
   return true
 }
 
+/** A session file with the rule lines as the daemon writes them. */
+const savedRulesFile = (namespace, extra) =>
+  JSON.stringify({
+    namespace,
+    golden_rules: ['[rule] mem-1: the saved rule'],
+    ...extra
+  })
+
 /** With `state.token` set, any other token is refused. */
 function refusedToken({ token }, req, res) {
   if (!token || req.headers.authorization === `Bearer ${token}`) return false
@@ -383,13 +391,29 @@ export function wholeListHostTests(
     }
   )
 
-  if (waitsForStart) {
-    const timed = async (call) => {
-      const started = performance.now()
-      const text = await call()
-      return { text, took: performance.now() - started }
-    }
+  const timed = async (call) => {
+    const started = performance.now()
+    const text = await call()
+    return { text, took: performance.now() - started }
+  }
 
+  test('Golden Rules: saved rules are shown at once, until the daemon answers', async () => {
+    await withHost(savedRulesFile(namespace), async ({ call, daemon }) => {
+      await daemon.stop()
+      const first = await timed(call)
+      assert.ok(first.text.includes('the saved rule'), first.text)
+      assert.equal(first.text.split(RULES_STALE_LINE).length, 2)
+      assert.ok(first.took < 1500, `took ${first.took} ms`)
+      daemon.startIn(0)
+      await new Promise((done) => setTimeout(done, 200))
+      const next = (await timed(call)).text
+      assert.ok(next.includes(RULE.text), next)
+      assert.ok(!next.includes('the saved rule'), next)
+      assert.ok(!next.includes(RULES_STALE_LINE), next)
+    })
+  })
+
+  if (waitsForStart) {
     test('Golden Rules: the first call waits for a daemon that is starting', async () => {
       await withHost(task, async ({ call, daemon }) => {
         await daemon.stop()
@@ -1546,6 +1570,74 @@ export function hookRunnerRulesTests({
         assert.ok(asked.length <= calls, `${state.asked}`)
       }))
 
+  const save = (file, extra) =>
+    writeFileSync(file, savedRulesFile('hook-rules', extra))
+  const isStale = (shown) => shown.split(RULES_STALE_LINE).length === 2
+
+  test(`${label}: a start without the daemon shows the saved rules at once and records nothing`, () =>
+    withHooks(async ({ state, daemon, hook, sessionFile }) => {
+      await daemon.stop()
+      save(sessionFile)
+      const { shown, took } = await timed(hook, 'SessionStart')
+      assert.ok(shown.includes('the saved rule'), shown)
+      assert.ok(isStale(shown), shown)
+      assert.ok(!shown.includes(RULES_FAILED_LINE), shown)
+      assert.ok(took < startMs, `took ${took} ms`)
+      daemon.startIn(0)
+      await new Promise((done) => setTimeout(done, 200))
+      const next = text(await hook('PostToolUse'))
+      assert.equal(next.split(RULE.text).length, 2, next)
+      assert.ok(!next.includes('the saved rule'), next)
+      assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
+      assert.equal(state.settled.length, 1)
+    }))
+
+  test(`${label}: a start with a daemon that hangs shows the saved rules, no later than before`, () =>
+    withHooks(async ({ state, hook, sessionFile }) => {
+      save(sessionFile)
+      state.stalled = true
+      const { shown, took } = await timed(hook, 'SessionStart')
+      assert.ok(shown.includes('the saved rule') && isStale(shown), shown)
+      assert.ok(took < startMs, `took ${took} ms`)
+    }))
+
+  test(`${label}: saved rules stay hidden for a refused token, another namespace, a tool hook and an answer`, () =>
+    withHooks(async ({ state, daemon, hook, sessionFile }) => {
+      save(sessionFile)
+      const hidden = async (name) => {
+        const shown = text(await hook(name))
+        assert.ok(!shown.includes('the saved rule'), `${name}: ${shown}`)
+        return shown
+      }
+      assert.ok((await hidden('SessionStart')).includes(RULE.text))
+      state.token = 'another'
+      assert.ok((await hidden('SessionStart')).includes(RULES_FAILED_LINE))
+      delete state.token
+      state.stalled = true
+      await hidden('PostToolUse')
+      save(sessionFile, { namespace: 'other' })
+      await hidden('SessionStart')
+    }))
+
+  test(`${label}: saved rules that do not fit are named`, () =>
+    withHooks(async ({ state, hook, sessionFile }) => {
+      const long = 'z'.repeat(9950)
+      save(sessionFile, {
+        golden_rules: [
+          `[rule] mem-long: ${long}`,
+          '[preference] mem-1: the saved rule',
+          '(+2 more Golden Rules: ids mem-8, mem-9; call neurostrata_get_snapshot)'
+        ]
+      })
+      state.stalled = true
+      const shown = text(await hook('SessionStart'))
+      assert.ok(shown.includes('the saved rule') && isStale(shown), shown)
+      const named = ['claude', 'codex'].includes(label)
+      assert.equal(shown.includes(long), !named)
+      const ids = `${named ? 'mem-long,' : ''}mem-8,mem-9`
+      assert.ok(shown.includes(`ids:${ids}`), shown.slice(-600))
+    }))
+
   test(`${label}: hooks show no rule from the session file and leave another session's working set alone`, () =>
     withHooks(async ({ root, hook, sessionFile }) => {
       const other = wsState(
@@ -1664,6 +1756,16 @@ export function hookRunnerRulesTests({
         assert.match(shown, /count=1 \| ids:long-1 \|/)
         assert.match(shown, NO_TASK)
         assert.ok(!shown.includes('xxx'))
+      }))
+
+    test(`${label}: a subagent start without the daemon shows the saved rules`, () =>
+      withHooks(async ({ daemon, hook, sessionFile }) => {
+        await daemon.stop()
+        save(sessionFile)
+        const { shown, took } = await timed(hook, 'SubagentStart', agent)
+        assert.ok(shown.includes('the saved rule') && isStale(shown), shown)
+        assert.ok(!shown.includes(RULES_FAILED_LINE), shown)
+        assert.ok(took < 3000, `took ${took} ms`)
       }))
 
     test(`${label}: a subagent start waits no longer than its lookup when nothing answers`, () =>

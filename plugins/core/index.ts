@@ -4650,7 +4650,7 @@ export interface WorkingSetState {
   tool_output_digests: ToolOutputDigest[]
 }
 export interface ActiveSessionState {
-  /** @deprecated Not read. */
+  /** The daemon's copy, shown only while it gives no answer. */
   golden_rules?: string[]
   namespace?: string
   session_id?: string
@@ -9295,6 +9295,50 @@ export function renderGoldenRules(
   return size(block) > room ? null : block
 }
 
+/** The rules that the daemon last wrote into this project's session file, for a
+ *  start that it gives no answer: marked as possibly out of date, in the file's
+ *  order, those over `room` by id. Null without any. The reply's request is
+ *  absent, so nothing counts as shown. */
+function savedRulesBlock(
+  projectRoot: string,
+  namespace: string | null | undefined,
+  room = Infinity,
+  size?: (text: string) => number
+): string | null {
+  const file = readSavedState(projectRoot)
+  if (!Array.isArray(file?.golden_rules) || file.namespace !== namespace)
+    return null
+  const rules: GoldenRule[] = []
+  const more: string[] = []
+  for (const line of file.golden_rules) {
+    const [, id, text] = /^\[[^\]]+\] (\S+): ([^]+)$/.exec(String(line)) ?? []
+    if (id && text) rules.push({ id, text })
+    // The daemon's line for the rules it left out.
+    const ids = /^\(\+\d+ more Golden Rules: ids (.+); call /.exec(String(line))
+    if (ids) more.push(...ids[1].split(', '))
+  }
+  const block = (shown: GoldenRule[]) => {
+    const rest = rules.filter((rule) => !shown.includes(rule))
+    const notShown = [...rest.map(({ id }) => id), ...more]
+    const reply = { status: 'ok' as const, rules: shown, notShown }
+    return renderGoldenRules(reply, room, true, size)
+  }
+  let shown: GoldenRule[] = []
+  for (const rule of rules)
+    if (block([...shown, rule]) !== null) shown = [...shown, rule]
+  return block(shown) || null
+}
+
+function readSavedState(projectRoot: string): Record<string, unknown> | null {
+  try {
+    return asRecord(
+      JSON.parse(readFileSync(sessionStatePath(projectRoot), 'utf8'))
+    )
+  } catch {
+    return null
+  }
+}
+
 function goldenRulesBlock(lines: string): string {
   return `${WORKING_SET_TIER0_OPEN}\n${lines}${WORKING_SET_TIER0_CLOSE}\n`
 }
@@ -9392,6 +9436,8 @@ export async function rulesForHook(opts: {
   /** The launch brief in the same reply: a rule it holds whole is not added
    *  again, only recorded. */
   brief?: string
+  /** Shows the daemon's saved rules when it gives no answer. */
+  saved?: boolean
   /** Runs when the read worked and there is nothing to add. */
   onNone?: () => void
 }): Promise<string> {
@@ -9404,7 +9450,16 @@ export async function rulesForHook(opts: {
   /** The line that names the rest gives way to a whole rule. */
   const render = (reply: GoldenRulesReply, max: number) => {
     if (reply.status === 'failed')
-      return renderGoldenRules(reply, max, false, size)
+      return (
+        (opts.saved && reply.reason === 'no_answer'
+          ? savedRulesBlock(
+              effectiveProjectRoot(config),
+              namespace,
+              opts.start && noHardLimit ? Infinity : max,
+              size
+            )
+          : null) ?? renderGoldenRules(reply, max, false, size)
+      )
     const rules = reply.rules.filter((rule) => !inBrief(rule))
     const notShown = reply.notShown.filter((id) => !unchanged.has(id))
     const text = renderGoldenRules(
@@ -9752,6 +9807,7 @@ async function addOwedRules(
     ),
     undelivered: target.permissionDecision === 'deny',
     start,
+    saved: start || kind === 'subagentstart',
     // A brief that the host cuts holds no rule for sure.
     brief: kind === 'subagentstart' && room >= 0 ? context : undefined,
     onNone: () => (none = true)
@@ -9855,6 +9911,8 @@ export async function currentRulesBlock(
   }
   const failure =
     renderGoldenRules({ status: 'failed', reason: 'no_answer' }, Infinity) ?? ''
+  if (!held && reply.status === 'failed' && reply.reason === 'no_answer')
+    return savedRulesBlock(projectRoot, namespace) ?? failure
   if (!held?.rules) return failure
   const stale = !read && held.seq < seq
   // An empty list from before a failed read is no answer to that read.
@@ -11915,7 +11973,10 @@ const startWaits = new Map<string, Promise<void> | null>()
  *  makes the token file during the wait. */
 async function waitForDaemon(client: NeuroStrataMCPClient): Promise<boolean> {
   const { bearerToken, tokenFile } = config
-  const waited = await client.waitForStart()
+  // With rules to show meanwhile nothing waits; a later call brings the rest.
+  const waited =
+    savedRulesBlock(effectiveProjectRoot(config), config.namespace) === null &&
+    (await client.waitForStart())
   const token = bearerToken ?? loadDaemonToken(tokenFile)
   if (token) client.replaceToken(token)
   return waited

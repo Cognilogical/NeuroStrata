@@ -753,7 +753,7 @@ export interface WorkingSetState {
     tool_output_digests: ToolOutputDigest[];
 }
 export interface ActiveSessionState {
-    /** @deprecated Not read. */
+    /** The daemon's copy, shown only while it gives no answer. */
     golden_rules?: string[];
     namespace?: string;
     session_id?: string;
@@ -1164,6 +1164,8 @@ export declare function rulesForHook(opts: {
     /** The launch brief in the same reply: a rule it holds whole is not added
      *  again, only recorded. */
     brief?: string;
+    /** Shows the daemon's saved rules when it gives no answer. */
+    saved?: boolean;
     /** Runs when the read worked and there is nothing to add. */
     onNone?: () => void;
 }): Promise<string>;

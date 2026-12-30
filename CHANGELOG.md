@@ -8,11 +8,11 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ### Added
 
-- **Golden Rules straight from the daemon (`plugins/core/index.ts`, `src/context/golden_rules.rs`, `src/task/harness_plugins.rs`).** [capability:golden-rules-from-daemon] All six plugins ask the daemon for the Golden Rules (`trigger: "golden_rules"` of `neurostrata_context_plan`) and no longer read them from the session file. They arrive without an active task too, and a corrected rule arrives in the running session.
+- **Golden Rules straight from the daemon (`plugins/core/index.ts`, `src/context/golden_rules.rs`, `src/task/harness_plugins.rs`).** [capability:golden-rules-from-daemon] All six plugins ask the daemon for the Golden Rules (`trigger: "golden_rules"` of `neurostrata_context_plan`) and no longer take them from the session file while it answers. They arrive without an active task too, and a corrected rule arrives in the running session.
 
   Claude Code, Codex and Copilot CLI get each rule whole, once per session or subagent, again after a start, `/clear` or compaction, and again when its text changes. A rule too long for a hook is named by its id. Copilot CLI gets them through a new `postToolUse` hook too, which the installer adds to Copilot's hook file. OpenCode, Hermes and OpenClaw show the whole list on every call.
 
-  When the daemon does not answer, the agent is told that the rules could not be loaded, or that the ones shown may be out of date. A session start whose own report hangs, or a subagent start whose task lookup does, still brings the rules when the daemon answers the rules call. A hook sends a queued report that gets no answer once. A compaction report that could not be sent, or a start with the reason `startup`, `clear` or `compact`, is kept for up to 24 hours, so that the rules and file memory are owed again.
+  When the daemon does not answer, a session or subagent start shows the rules last saved in the session file at once, and OpenCode, Hermes and OpenClaw the last list they have. The agent is told that they may be out of date, or, without any, that the rules could not be loaded. A session start whose own report hangs, or a subagent start whose task lookup does, still brings the rules when the daemon answers the rules call. A hook sends a queued report that gets no answer once. A compaction report that could not be sent, or a start with the reason `startup`, `clear` or `compact`, is kept for up to 24 hours, so that the rules and file memory are owed again.
 
 ### Deprecated
 
