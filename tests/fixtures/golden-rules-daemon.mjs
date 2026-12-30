@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { test } from 'node:test'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { canonicalTempDir, writeMarker } from './root-marker-layout.mjs'
 import { wsNode, wsScope, wsState } from '../../plugins/core/test-support.mjs'
 import { sessionReportCall, sessionReportReply } from './hook-runner-daemon.mjs'
@@ -60,7 +60,7 @@ function daemonSwitch(server) {
 }
 
 export async function startRulesDaemon(rules) {
-  const state = { rules, down: false, stalled: false, calls: [] }
+  const state = { rules, down: false, stalled: false, calls: [], reports: [] }
   const server = http.createServer((req, res) => {
     if (refusedGet(req, res)) return
     let raw = ''
@@ -71,6 +71,7 @@ export async function startRulesDaemon(rules) {
       const args = rpc.params?.arguments ?? {}
       const rulesCall = args.trigger === 'golden_rules'
       if (rulesCall) state.calls.push(args)
+      if (report) state.reports.push(report.report)
       if (state.stalled) return
       if (rulesCall && state.down) {
         res.writeHead(503)
@@ -80,23 +81,26 @@ export async function startRulesDaemon(rules) {
       const body = rulesCall
         ? wholeListReply(state.rules)
         : { files: [], tasks: [] }
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(
-        JSON.stringify(
-          report
-            ? sessionReportReply(report.id, state.reportReply ?? { ok: true })
-            : {
-                jsonrpc: '2.0',
-                id: rpc.id,
-                result:
-                  rpc.method === 'tools/list'
-                    ? { tools: [] }
-                    : {
-                        content: [{ type: 'text', text: JSON.stringify(body) }]
-                      }
-              }
-        )
+      const reply = JSON.stringify(
+        report
+          ? sessionReportReply(report.id, state.reportReply ?? { ok: true })
+          : {
+              jsonrpc: '2.0',
+              id: rpc.id,
+              result:
+                rpc.method === 'tools/list'
+                  ? { tools: [] }
+                  : {
+                      content: [{ type: 'text', text: JSON.stringify(body) }]
+                    }
+            }
       )
+      const send = () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(reply)
+      }
+      if (report && state.reportTakesMs) setTimeout(send, state.reportTakesMs)
+      else send()
     })
   })
   await new Promise((done) => server.listen(0, '127.0.0.1', done))
@@ -556,6 +560,10 @@ export function hookRunnerRulesTests({
         const args = rpc.params?.arguments ?? {}
         if (report) state.log.push('report')
         if (state.stalled || (report && state.stallReports)) return
+        if (report && state.dropReports > 0) {
+          state.dropReports--
+          return
+        }
         if (report) state.reports.push(report.report)
         // The daemon starts the session's record over, its subagents' too.
         const skipped = state.reportReply?.skipped
@@ -609,7 +617,7 @@ export function hookRunnerRulesTests({
       const hook = (
         name,
         extra = {},
-        { closeStdout = false, hookEnv = {} } = {}
+        { closeStdout = false, hookEnv = {}, use = script } = {}
       ) =>
         new Promise((done, fail) => {
           const childEnv = { ...process.env }
@@ -620,7 +628,7 @@ export function hookRunnerRulesTests({
             'CLAUDE_PID'
           ])
             delete childEnv[key]
-          const child = spawn(process.execPath, [script], {
+          const child = spawn(process.execPath, [use], {
             cwd: root,
             env: { ...childEnv, ...env(name), ...hookEnv },
             stdio: ['pipe', 'pipe', 'pipe']
@@ -774,6 +782,56 @@ export function hookRunnerRulesTests({
         )
       }))
 
+    // The daemon takes longer over its first report than the report may take.
+    const lateStart = async ({ state, hook }) => {
+      state.dropReports = 1
+      return text(await hook('SessionStart'))
+    }
+
+    test(`${label}: a note that only the rules call brings is shown after the rules, once`, () =>
+      withHooks(async (h) => {
+        h.state.reportReply = { ok: true, handoffs }
+        const shown = await lateStart(h)
+        assert.equal(notes(shown), 1, shown)
+        assert.equal(shown.split(RULE.text).length, 2, shown)
+        assert.ok(
+          shown.indexOf(RULE.text) < shown.indexOf(handoffs[0].note),
+          shown
+        )
+        assert.equal(notes(text(await h.hook('PostToolUse'))), 0)
+        assert.equal(h.state.reports.length, 1)
+      }))
+
+    test(`${label}: such a note is shown in a project without rules too`, () =>
+      withHooks(async (h) => {
+        h.state.rules = []
+        h.state.reportReply = { ok: true, handoffs }
+        const shown = await lateStart(h)
+        assert.equal(notes(shown), 1, shown)
+      }))
+
+    test(`${label}: such a note without room is named, and the rules stay whole`, () =>
+      withHooks(async (h) => {
+        const note = 'n'.repeat(12_000)
+        h.state.reportReply = { ok: true, handoffs: [{ task_id: 't-1', note }] }
+        const shown = await lateStart(h)
+        assert.equal(shown.split(RULE.text).length, 2, shown)
+        assert.ok(!shown.includes('nnn'), shown)
+        assert.match(shown, /neurostrata_task_get: t-1$/)
+      }))
+
+    test(`${label}: a start report the hook could not send leaves its note to the next hook`, () =>
+      withHooks(async ({ state, daemon, hook }) => {
+        state.reportReply = { ok: true, handoffs }
+        // Both the report and the rules call time out; the daemon answers
+        // again while the hook gives its request back.
+        state.dropReports = 2
+        const start = text(await hook('SessionStart'))
+        const next = text(await hook('PostToolUse'))
+        assert.equal(notes(start) + notes(next), 1, `${start}\n---\n${next}`)
+        assert.ok(next.includes(RULE.text), next)
+      }))
+
     if (preTool)
       test(`${label}: a daemon that starts after the session start still brings the handoff note`, () =>
         withHooks(async ({ state, daemon, hook }) => {
@@ -818,10 +876,7 @@ export function hookRunnerRulesTests({
   test(`${label}: a session start that starts no daemon does not wait for one`, () =>
     withHooks(async ({ daemon, hook }) => {
       await daemon.stop()
-      // Copilot CLI runs Claude Code's hooks too, one after its own, and calls
-      // a start `new`: only its own runner waits.
       const sources = ['clear', 'compact']
-      if (label === 'claude') sources.push('new')
       if (!waitsForStart) sources.push('startup')
       for (const source of sources) {
         const start = await timed(hook, 'SessionStart', { source })
@@ -832,6 +887,61 @@ export function hookRunnerRulesTests({
       await new Promise((done) => setTimeout(done, 100))
       assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
     }))
+
+  if (label === 'claude') {
+    // Copilot CLI runs Claude Code's hooks too, after its own, and calls a
+    // start `new`.
+    const runnerRel = '.NeuroStrata/plugins/github-cli/cli-hook.mjs'
+    const copilotHooks = (
+      root,
+      { event = 'sessionStart', file = true } = {}
+    ) => {
+      const command = `node '${join(root, runnerRel)}'`
+      const write = (rel, body) => {
+        mkdirSync(dirname(join(root, rel)), { recursive: true })
+        writeFileSync(join(root, rel), body)
+      }
+      if (file) write(runnerRel, '')
+      write(
+        '.github/hooks/neurostrata.json',
+        JSON.stringify({
+          version: 1,
+          hooks: {
+            [event]: [{ type: 'command', bash: command, powershell: command }]
+          }
+        })
+      )
+    }
+
+    test(`${label}: a Copilot start does not wait again after our Copilot hook`, () =>
+      withHooks(async ({ daemon, hook, root }) => {
+        copilotHooks(root)
+        await daemon.stop()
+        const start = await timed(hook, 'SessionStart', { source: 'new' })
+        assert.ok(start.shown.includes(RULES_FAILED_LINE), start.shown)
+        assert.ok(start.took < 4000, `took ${start.took} ms`)
+      }))
+
+    for (const [name, setUp] of [
+      ['no Copilot hook of ours', () => {}],
+      [
+        'a Copilot hook file without a start',
+        (root) => copilotHooks(root, { event: 'postToolUse' })
+      ],
+      [
+        'a Copilot hook whose runner is gone',
+        (root) => copilotHooks(root, { file: false })
+      ]
+    ])
+      test(`${label}: a Copilot start waits for the daemon with ${name}`, () =>
+        withHooks(async ({ daemon, hook, root }) => {
+          setUp(root)
+          await daemon.stop()
+          daemon.startIn(2500)
+          const shown = text(await hook('SessionStart', { source: 'new' }))
+          assert.equal(shown.split(RULE.text).length, 2, shown)
+        }))
+  }
 
   test(`${label}: tool hooks say nothing of a failed rules read, a prompt does`, () =>
     withHooks(async ({ state, daemon, hook }) => {

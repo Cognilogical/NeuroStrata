@@ -1796,7 +1796,7 @@ test('a PreToolUse through the runner, in the Claude Code spelling, skips the ta
   assertLeanPreToolUse(assert, run, 'ses-claude-lean')
 })
 
-hookRunnerRulesTests({
+const withHooks = hookRunnerRulesTests({
   label: 'claude',
   launch: true,
   waitsForStart: true,
@@ -1815,3 +1815,80 @@ hookRunnerRulesTests({
       : {})
   })
 })
+
+// The last release whose hooks took the rules from the session file and marked
+// there what they had sent.
+const OLD_RELEASE = '4309338d508792e666a9e2f93b6ce7fda8648e35'
+const oldPart = (rel) =>
+  spawnSync('git', ['show', `${OLD_RELEASE}:plugins/claude/${rel}`], {
+    cwd: dirname(RUNNER),
+    maxBuffer: 1 << 26
+  })
+const hasOldRelease = oldPart('cli-hook.mjs').status === 0
+
+for (const newFirst of [false, true])
+  test(
+    `claude: an old and a new bundle taking turns lose no rule, the ${newFirst ? 'new' : 'old'} one first`,
+    { skip: !hasOldRelease && 'this clone does not hold the old release' },
+    () =>
+      withHooks(async ({ state, hook, sessionFile, root }) => {
+        const dir = join(root, '.NeuroStrata', 'plugins', 'claude')
+        mkdirSync(join(dir, 'dist'), { recursive: true })
+        for (const rel of ['cli-hook.mjs', 'dist/index.js'])
+          writeFileSync(join(dir, rel), oldPart(rel).stdout)
+        const oldRunner = join(dir, 'cli-hook.mjs')
+        // The daemon keeps the file's list for windows that run an old bundle.
+        const setRules = (rules) => {
+          state.rules = rules
+          let session = { namespace: 'hook-rules' }
+          try {
+            session = JSON.parse(readFileSync(sessionFile, 'utf8'))
+          } catch {}
+          session.golden_rules = rules.map(
+            ({ id, text }) => `[rule] ${id}: ${text}`
+          )
+          writeFileSync(sessionFile, JSON.stringify(session))
+        }
+        const shownBy = async (isNew, name, extra) =>
+          (await hook(name, extra, isNew ? {} : { use: oldRunner }))
+            .hookSpecificOutput?.additionalContext ?? ''
+        const first = [
+          { id: 'rule-1', text: 'claim a task first' },
+          { id: 'rule-2', text: 'never force-push' }
+        ]
+        const changed = [
+          { id: 'rule-1', text: 'claim a task, then edit' },
+          first[1],
+          { id: 'rule-3', text: 'run the tests' }
+        ]
+        for (const source of ['startup', 'compact']) {
+          for (const rules of [first, changed]) {
+            setRules(rules)
+            const shown = { old: '', new: '' }
+            // Only the first pass opens the context.
+            const start = rules === first
+            for (let turn = 0; turn < 4; turn++) {
+              const isNew = (turn % 2 === 0) === newFirst
+              shown[isNew ? 'new' : 'old'] += await shownBy(
+                isNew,
+                start && turn === 0 ? 'SessionStart' : 'PostToolUse',
+                start && turn === 0 ? { source } : {}
+              )
+            }
+            const owed = start ? rules : [rules[0], rules[2]]
+            for (const { text } of owed)
+              assert.ok(
+                shown.new.includes(`| ${text}\n`),
+                `${source}: ${text}\n${JSON.stringify(shown, null, 1)}`
+              )
+            if (start && !newFirst)
+              for (const { text } of owed)
+                assert.ok(shown.old.includes(text), shown.old)
+          }
+        }
+        assert.deepEqual(
+          state.givenBack.filter((id) => id !== '*'),
+          []
+        )
+      })
+  )

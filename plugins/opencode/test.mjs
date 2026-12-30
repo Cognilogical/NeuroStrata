@@ -1653,6 +1653,62 @@ test('opencode waits for the compaction report before the first post-compaction 
   }
 })
 
+test('opencode: a start queued while the daemon was away is reported once when another session starts', async () => {
+  const daemon = await startRulesDaemon([{ id: 'rule-1', text: 'a rule' }])
+  daemon.state.reportTakesMs = 400
+  daemon.state.reportReply = {
+    ok: true,
+    handoffs: [{ task_id: 't-1', note: 'stopped at the parser' }]
+  }
+  const root = canonicalTempDir('ns-opencode-once-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const events = [{}, {}].map(() => {
+    let push
+    return { next: new Promise((done) => (push = done)), push }
+  })
+  const stream = (async function* () {
+    for (const { next } of events) yield await next
+  })()
+  const create = (n, sessionID) =>
+    events[n].push({
+      type: 'session.created',
+      location: { directory: root },
+      data: { sessionID, location: { directory: root } }
+    })
+  try {
+    await daemon.stop()
+    const sessionHooks = new Map()
+    await plugin.setup({
+      directory: root,
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: { endpoint: daemon.url, namespace: 'OnceNs', bearerToken: 't' },
+      event: { subscribe: () => stream }
+    })
+    const event = { sessionID: 'ses_once', messages: [], system: [] }
+    const call = sessionHooks.get('context')(event)
+    create(0, 'ses_once')
+    await new Promise((done) => setTimeout(done, 300))
+    daemon.startIn(0)
+    // The queued start is on its way, its answer still to come.
+    while (daemon.state.reports.length === 0)
+      await new Promise((done) => setTimeout(done, 10))
+    create(1, 'ses_next')
+    await call
+    await new Promise((done) => setTimeout(done, 1000))
+    assert.deepEqual(
+      daemon.state.reports.map((report) => report.session_id),
+      ['ses_once', 'ses_next']
+    )
+    assert.ok(JSON.stringify(event.system).includes('stopped at the parser'))
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('opencode clears a pending compaction expectation on compaction.failed', async () => {
   function controlledStream() {
     const queue = []

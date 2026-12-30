@@ -1068,10 +1068,9 @@ export declare function rulesForHook(opts: {
     onNone?: () => void;
 }): Promise<string>;
 /**
- * Puts the owed Golden Rules above the text of a finished hook reply, so that
- * the room left is known. File memory gives way to a rule that fits only
- * without it. `startedAt` (`performance.now()`) is when a session start began:
- * its report and its rules share one deadline. Changes and returns `reply`.
+ * Puts the owed Golden Rules above the text of a finished hook reply, and below
+ * it a handoff note that only this hook's own calls brought: a start report
+ * that failed is sent again with the next call, after the frame was built.
  */
 export declare function addHookRules<T extends object>(harness: string, name: string, event: Record<string, unknown>, reply: T, startedAt?: number): Promise<T>;
 /** The Golden Rules block for a host that rebuilds its prompt on every model
@@ -1424,7 +1423,8 @@ export declare function watchOpenCodeSessions(stream: unknown, folder: string, s
  * first model call for it. Runs before the start report, so that its answer,
  * the handoffs, is still shown. After a clear or compaction the MCP server runs
  * already and starts no daemon. Copilot CLI runs Claude Code's hooks too, after
- * its own, and calls a start `new`: one wait is enough.
+ * its own, and calls a start `new`: when our Copilot hook waited, that is
+ * enough.
  */
 export declare function waitForStartingDaemon(harness: string, name: string, event: Record<string, unknown>): Promise<void>;
 /**

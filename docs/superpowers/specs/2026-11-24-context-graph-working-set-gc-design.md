@@ -1022,6 +1022,7 @@ Rules:
    line, now removed). The window always leads with one whole rule, even
    when that rule alone passes the budget, and the next window starts after
    the last rule shown (`wsDecideRuleWindow`).
+   Superseded by [Golden Rules delivery](../../extend/harness-plugins.md#golden-rules-delivery): a frame holds no rules.
 7. The `4096` UTF-8 byte budget bounds every line that is not a rule: a frame
    passes it only by the whole rules it carries. When the task headers alone
    overflow, they are dropped for that frame, never a rule.

@@ -8644,7 +8644,8 @@ async function giveBackRequests(
         ...session,
         forget_request: requests
       },
-      timeoutMs
+      timeoutMs,
+      afterReply(timeoutMs)
     )
     if (requests.includes(FORGET_ALL_MARKER))
       forgetGiveBackEvicted(giveBackKey(namespace, session), evictedAt)
@@ -8671,7 +8672,8 @@ async function settleRequests(
         ...session,
         settled: requests
       },
-      timeoutMs
+      timeoutMs,
+      afterReply(timeoutMs)
     )
   } catch {
     appendBounded(settledPending, giveBackKey(namespace, session), requests)
@@ -9002,6 +9004,11 @@ const HOOKS_WITH_TEXT =
  *  costs a second copy. */
 const HOOK_AFTER_REPLY_WAIT_MS = 500
 
+/** Such a call leaves a queued start report to the next hook, which can still
+ *  show the handoff note its answer names. */
+const afterReply = (timeoutMs?: number) =>
+  timeoutMs === HOOK_AFTER_REPLY_WAIT_MS
+
 /**
  * The Golden Rules block a hook adds to its reply; empty when this context
  * holds every rule. At most four asks, all inside `deadlineMs`: the free room;
@@ -9145,10 +9152,9 @@ const LAUNCH_RULES_FAILED_BLOCK = goldenRulesBlock(
 const HOOK_RULES_WAIT_MS = 1500
 
 /**
- * Puts the owed Golden Rules above the text of a finished hook reply, so that
- * the room left is known. File memory gives way to a rule that fits only
- * without it. `startedAt` (`performance.now()`) is when a session start began:
- * its report and its rules share one deadline. Changes and returns `reply`.
+ * Puts the owed Golden Rules above the text of a finished hook reply, and below
+ * it a handoff note that only this hook's own calls brought: a start report
+ * that failed is sent again with the next call, after the frame was built.
  */
 export async function addHookRules<T extends object>(
   harness: string,
@@ -9157,6 +9163,42 @@ export async function addHookRules<T extends object>(
   reply: T,
   startedAt = performance.now()
 ): Promise<T> {
+  await addOwedRules(harness, name, event, reply, startedAt)
+  const limit = hookRoom(harness, name)
+  const note =
+    limit > 0 ? takeStartHandoffs(lifecycleSession(event)) : undefined
+  if (!note) return reply
+  const out = reply as Record<string, any>
+  const target = out.hookSpecificOutput ?? out
+  const shown = asString(target.additionalContext) ?? ''
+  const left =
+    limit -
+    Buffer.byteLength(shown) -
+    Buffer.byteLength(asString(target.permissionDecisionReason) ?? '')
+  const tasks = [...note.matchAll(/^- (\S+?)(?=:| \()/gm)].map(([, id]) => id)
+  const text = [
+    note,
+    `${SESSION_HANDOFFS_OPEN} too long for this hook; read them with neurostrata_task_get: ${tasks.join(', ')}`
+  ]
+    .map((each) => (shown ? `\n${each}` : each))
+    .find((each) => Buffer.byteLength(each) <= left)
+  if (text) target.additionalContext = shown + text
+  return reply
+}
+
+/**
+ * Asks once the reply is finished, so that the room left is known. File memory
+ * gives way to a rule that fits only without it. `startedAt`
+ * (`performance.now()`) is when a session start began: its report and its rules
+ * share one deadline. Changes `reply`.
+ */
+async function addOwedRules(
+  harness: string,
+  name: string,
+  event: Record<string, unknown>,
+  reply: object,
+  startedAt: number
+): Promise<void> {
   const limit = hookRoom(harness, name)
   const kind = name.toLowerCase()
   const named = asString(event.session_id ?? event.sessionId ?? event.sessionID)
@@ -9171,7 +9213,7 @@ export async function addHookRules<T extends object>(
     (!sessionId && kind !== 'sessionstart') ||
     (!agentId && kind === 'subagentstart')
   )
-    return reply
+    return
   const out = reply as Record<string, any>
   const target = out.hookSpecificOutput ?? out
   const shown = asString(target.additionalContext) ?? ''
@@ -9225,7 +9267,7 @@ export async function addHookRules<T extends object>(
     (text === RULES_FAILED_BLOCK &&
       (context !== shown || kind === 'pretooluse' || kind === 'posttooluse'))
   )
-    return reply
+    return
   // A block without a rule line only names rules, so the brief's line stays if
   // there is room for both.
   const onlyNames =
@@ -9237,7 +9279,6 @@ export async function addHookRules<T extends object>(
     memory.confirm = memory.memory.giveBack
   }
   target.additionalContext = text + rest
-  return reply
 }
 
 /** How long a model call waits for its rules. A daemon that takes the
@@ -11358,8 +11399,11 @@ function waitForProjectDaemon(projectRoot: string): Promise<void> | null {
     wait = (async () => {
       // A start reported meanwhile is queued; its answer names the handoffs.
       if (await client.waitForStart())
+        // In the order of the other reports, or two could send the same one.
         await finishedWithin(
-          client.flushWatchedSessionEvents(),
+          queueOpenCodeReport(async () => {
+            await client.flushWatchedSessionEvents()
+          }),
           SESSION_EVENT_TIMEOUT_MS
         )
     })()
@@ -13648,13 +13692,44 @@ export async function watchOpenCodeSessions(
   await openCodeReports
 }
 
+/** Whether Copilot CLI runs our own session start hook in this project. */
+function hasCopilotStartHook(projectRoot: string): boolean {
+  try {
+    const { hooks } = JSON.parse(
+      readFileSync(
+        join(projectRoot, '.github', 'hooks', 'neurostrata.json'),
+        'utf8'
+      )
+    )
+    return (
+      existsSync(
+        join(
+          projectRoot,
+          '.NeuroStrata',
+          'plugins',
+          'github-cli',
+          'cli-hook.mjs'
+        )
+      ) &&
+      hooks.sessionStart.some((entry: Record<string, unknown>) =>
+        [entry.bash, entry.powershell].some((command) =>
+          /[\\/]github-cli[\\/]cli-hook\.mjs/.test(String(command))
+        )
+      )
+    )
+  } catch {
+    return false
+  }
+}
+
 /**
  * The first step of a session start hook in Claude Code and Copilot CLI: they
  * start their MCP server, and with it the daemon, beside this hook and hold the
  * first model call for it. Runs before the start report, so that its answer,
  * the handoffs, is still shown. After a clear or compaction the MCP server runs
  * already and starts no daemon. Copilot CLI runs Claude Code's hooks too, after
- * its own, and calls a start `new`: one wait is enough.
+ * its own, and calls a start `new`: when our Copilot hook waited, that is
+ * enough.
  */
 export async function waitForStartingDaemon(
   harness: string,
@@ -13666,7 +13741,9 @@ export async function waitForStartingDaemon(
     name.toLowerCase() !== 'sessionstart' ||
     source === 'clear' ||
     source === 'compact' ||
-    (harness === 'claude' && source === 'new')
+    (harness === 'claude' &&
+      source === 'new' &&
+      hasCopilotStartHook(effectiveProjectRoot(config)))
   )
     return
   await mcpClient?.waitForStart().catch(() => {})
@@ -13692,7 +13769,10 @@ export async function lifecycleHookStep(
     }
     if (lower === 'sessionstart') {
       const started = await reportSessionStart(event, env)
-      return renderHandoffs(started?.handoffs)
+      const text = renderHandoffs(started?.handoffs)
+      // Shown with this frame, so not again after the rules.
+      if (text) takeStartHandoffs(lifecycleSession(event))
+      return text
     }
   } catch {
     // A lifecycle report never changes the hook's reply.
