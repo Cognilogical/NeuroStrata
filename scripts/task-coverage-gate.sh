@@ -23,6 +23,31 @@ git() { command git -c core.quotePath=false -c color.ui=never -c color.diff=neve
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 cd "$ROOT" || exit 0
 
+# --rev SHA judges that commit instead of HEAD, and --ref REF names the local
+# branch being pushed (its upstream stands in for @{u}): the pre-push hook
+# passes each pushed ref, which need not be checked out (#1076).
+TIP="HEAD"
+PUSHED_REF=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --rev) TIP="${2:-}"; shift 2 || shift ;;
+        --ref) PUSHED_REF="${2:-}"; shift 2 || shift ;;
+        *) echo "task-coverage-gate: ERROR: unknown argument $1" >&2; exit 1 ;;
+    esac
+done
+if ! TIP_SHA=$(git rev-parse --verify --quiet --end-of-options "$TIP^{commit}" 2>/dev/null); then
+    echo "task-coverage-gate: ERROR: --rev $TIP does not name a commit" >&2
+    exit 1
+fi
+if [ "$TIP" = "HEAD" ]; then
+    TIP_SHA="HEAD"
+fi
+UPSTREAM=""
+case "$PUSHED_REF" in
+    refs/heads/?*) UPSTREAM="$PUSHED_REF@{u}" ;;
+    "") [ "$TIP_SHA" = "HEAD" ] && UPSTREAM="@{u}" ;;
+esac
+
 # Determine diff range: the branch's own changes, from its merge-base with the
 # default branch on origin (main, master or develop). Not @{u}..HEAD: after a
 # merge of main that range holds main's own docs, and it misses the branch's
@@ -33,40 +58,40 @@ cd "$ROOT" || exit 0
 RANGE=""
 for branch in main master develop; do
     if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
-        base=$(git merge-base "refs/remotes/origin/$branch" HEAD 2>/dev/null) || base=""
+        base=$(git merge-base "refs/remotes/origin/$branch" "$TIP_SHA" 2>/dev/null) || base=""
         if [ -n "$base" ]; then
-            RANGE="$base..HEAD"
+            RANGE="$base..$TIP_SHA"
             break
         fi
     fi
 done
 if [ -z "$RANGE" ]; then
-    if git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
-        RANGE="@{u}..HEAD"
+    if [ -n "$UPSTREAM" ] && git rev-parse --verify --quiet "$UPSTREAM" >/dev/null 2>&1; then
+        RANGE="$UPSTREAM..$TIP_SHA"
     fi
 fi
 if [ -z "$RANGE" ]; then
     for branch in main master develop; do
         if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
-            RANGE="refs/remotes/origin/$branch..HEAD"
+            RANGE="refs/remotes/origin/$branch..$TIP_SHA"
             break
         fi
     done
 fi
 if [ -z "$RANGE" ]; then
-    if git rev-parse --verify --quiet 'HEAD~1' >/dev/null 2>&1; then
-        RANGE="HEAD~1..HEAD"
+    if git rev-parse --verify --quiet "$TIP_SHA~1" >/dev/null 2>&1; then
+        RANGE="$TIP_SHA~1..$TIP_SHA"
     elif [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
         # A shallow boundary is not a first commit: the history needed to find
         # the branch's own changes is missing. Say so and scan an empty range;
         # the doc-manifest check below still runs.
         echo "task-coverage-gate: history is shallow and has no baseline — Markdown and Lean checks skipped"
-        RANGE="HEAD..HEAD"
+        RANGE="$TIP_SHA..$TIP_SHA"
     else
         # A first commit has no parent: judge it against the empty tree, and
         # say so, since every Markdown file then counts as added.
         echo "task-coverage-gate: first commit with no baseline — checking the whole tree"
-        RANGE="$(git hash-object -t tree /dev/null)..HEAD"
+        RANGE="$(git hash-object -t tree /dev/null)..$TIP_SHA"
     fi
 fi
 

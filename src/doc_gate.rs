@@ -207,6 +207,53 @@ fn rename_source(root: &Path, range: &str, rel_path: &str) -> Option<String> {
         .map(|record| record[1].to_string())
 }
 
+/// The commit a pushed ref points at, and its local branch: the pre-push
+/// hook gates each pushed ref, not the checkout (#1076). With one, the doc
+/// gate reads only the committed range ending at `rev`, so an uncommitted
+/// edit no longer satisfies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateRev {
+    pub rev: String,
+    pub branch: Option<String>,
+}
+
+impl GateRev {
+    fn range(&self, root: &Path) -> Option<String> {
+        crate::workflow::connector::committed_diff_range_at(root, &self.rev, self.branch.as_deref())
+    }
+}
+
+/// The added lines of a watched file within `at`'s committed range only; the
+/// whole file at `rev` when the range shows nothing readable for it.
+fn committed_added_lines(root: &Path, rel_path: &str, at: &GateRev) -> String {
+    if let Some(range) = at.range(root) {
+        let source = rename_source(root, &range, rel_path);
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "-U0",
+            "-M",
+            range.as_str(),
+            "--",
+        ];
+        args.extend(source.as_deref());
+        args.push(rel_path);
+        if let Some(out) = git_stdout(root, &args) {
+            return String::from_utf8_lossy(&out)
+                .lines()
+                .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                .map(|l| &l[1..])
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    let spec = format!("{}:{}", at.rev, rel_path);
+    git_stdout(root, &["show", &spec])
+        .map(|out| String::from_utf8_lossy(&out).into_owned())
+        .unwrap_or_default()
+}
+
 fn watched_added_lines(root: &Path, rel_path: &str) -> String {
     if root.join(".git").exists() {
         let tracked = git_stdout(
@@ -266,14 +313,46 @@ pub fn evaluate_doc_gate(
     root: &Path,
     changed_paths_override: Option<Vec<String>>,
 ) -> DocGateReport {
+    evaluate_doc_gate_at(root, changed_paths_override, None)
+}
+
+/// [`evaluate_doc_gate`] for a pushed commit: with `at`, the changed set and
+/// the added lines come only from the committed range ending at `at.rev`
+/// (no `git status`, no working-tree diff). The manifest and the target docs
+/// are still read from the working tree.
+pub fn evaluate_doc_gate_at(
+    root: &Path,
+    changed_paths_override: Option<Vec<String>>,
+    at: Option<&GateRev>,
+) -> DocGateReport {
     // The doc gate is a trust-bearing consumer (PR #206 V-3): its changed
     // set must be observed by the Git connector, never declared by a
     // repo-supplied manifest connector.
     use crate::workflow::connector::WorkflowConnector as _;
     let connector = crate::workflow::connector::GitWorkflowConnector;
-    let changed_paths = changed_paths_override.unwrap_or_else(|| connector.changed_paths(root));
-
     let mut violations: Vec<DocViolation> = Vec::new();
+    let changed_paths = match (changed_paths_override, at) {
+        (Some(paths), _) => paths,
+        (None, None) => connector.changed_paths(root),
+        (None, Some(at)) => match at.range(root) {
+            Some(range) => crate::workflow::connector::committed_changed_paths(root, &range),
+            None => {
+                // No committed range is knowable for this commit: refuse
+                // rather than pass on an empty changed set.
+                violations.push(DocViolation {
+                    rule_id: "pushed_ref".to_string(),
+                    kind: "no_committed_range".to_string(),
+                    path: at.rev.clone(),
+                    detail: format!(
+                        "no committed range for {}: fetch origin/main or set an upstream",
+                        at.rev
+                    ),
+                });
+                Vec::new()
+            }
+        },
+    };
+
     // 3. Load docs/manifest.json; missing or invalid JSON fails the gate.
     let manifest = match load_manifest(root) {
         Ok(m) => m,
@@ -502,7 +581,10 @@ pub fn evaluate_doc_gate(
                 .iter()
                 .any(|wp| cp == wp || cp.starts_with(wp));
             if matches_watch {
-                let added = watched_added_lines(root, cp);
+                let added = match at {
+                    Some(at) => committed_added_lines(root, cp, at),
+                    None => watched_added_lines(root, cp),
+                };
                 for ident in extract_public_surface_identifiers(&added) {
                     if !content.contains(&ident) {
                         violations.push(DocViolation {
@@ -968,6 +1050,117 @@ mod tests {
         run_git(root, &["update-ref", "refs/remotes/origin/feat", "HEAD"]);
         run_git(root, &["remote", "add", "origin", &root.to_string_lossy()]);
         run_git(root, &["branch", "-q", "--set-upstream-to=origin/feat"]);
+    }
+
+    fn head_sha(root: &Path) -> String {
+        git_out(root, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    #[test]
+    fn a_pushed_branch_that_is_not_checked_out_is_judged() {
+        // `git push origin feat` from another branch: the gate judges feat's
+        // commit, not the checkout (#1076).
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        let base_branch = git_out(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        run_git(root, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(root.join("src").join("server.rs"), "fn v2() {}\n").unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface without doc"]);
+        let feat = head_sha(root);
+        run_git(root, &["checkout", "-q", &base_branch]);
+        let at = GateRev {
+            rev: feat.clone(),
+            branch: Some("feat".to_string()),
+        };
+
+        assert!(
+            evaluate_doc_gate(root, None).passed,
+            "the checkout has no change of its own"
+        );
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "the pushed branch's change is judged: {:?}",
+            report.violations
+        );
+
+        run_git(root, &["checkout", "-q", "feat"]);
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface, v2.",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "doc"]);
+        let at = GateRev {
+            rev: head_sha(root),
+            branch: Some("feat".to_string()),
+        };
+        run_git(root, &["checkout", "-q", &base_branch]);
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report.passed,
+            "the branch's committed doc update counts: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn an_uncommitted_doc_edit_counts_mid_session_but_not_for_a_pushed_commit() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        std::fs::write(root.join("src").join("server.rs"), "fn v2() {}\n").unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface without doc"]);
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface, v2.",
+        )
+        .unwrap();
+
+        assert!(
+            evaluate_doc_gate(root, None).passed,
+            "mid-session, the uncommitted doc edit still counts"
+        );
+        let at = GateRev {
+            rev: head_sha(root),
+            branch: None,
+        };
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "a pushed commit carries no doc update: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_pushed_commit_with_no_knowable_range_is_refused() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let at = GateRev {
+            rev: head_sha(root),
+            branch: None,
+        };
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "no_committed_range"),
+            "{:?}",
+            report.violations
+        );
     }
 
     #[test]

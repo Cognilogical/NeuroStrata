@@ -62,7 +62,9 @@ bash32_gate() {
                 esac
                 builtin declare "$@"
             }
-            source "$1"
+            gate=$1
+            shift
+            source "$gate"
         ' _ "$GATE"
     )
 }
@@ -353,6 +355,38 @@ clean_kernel_repo="$TMP/kernel-classifier-clean"
 classifier_repo "$clean_kernel_repo" 'trivial'
 if ! (cd "$clean_kernel_repo" && bash "$GATE"); then
     echo 'FAIL: a classifier change with intact proofs must pass' >&2
+    exit 1
+fi
+
+# --rev judges the given commit, not HEAD: `git push origin feat` from another
+# branch (#1076). feat holds a work item; the checkout does not.
+rev_repo="$TMP/pushed-rev"
+new_repo "$rev_repo"
+base_branch=$(git -C "$rev_repo" rev-parse --abbrev-ref HEAD)
+git -C "$rev_repo" checkout -q -b feat
+printf 'TODO: work item on the pushed branch\n' > "$rev_repo/feat.md"
+git -C "$rev_repo" add feat.md
+git -C "$rev_repo" commit -q -m 'feat work item'
+feat_sha=$(git -C "$rev_repo" rev-parse HEAD)
+git -C "$rev_repo" checkout -q "$base_branch"
+if ! (cd "$rev_repo" && bash "$GATE" >/dev/null 2>&1); then
+    echo 'FAIL: the checkout itself has no work item' >&2
+    exit 1
+fi
+set +e
+rev_output=$(cd "$rev_repo" && bash "$GATE" --rev "$feat_sha" --ref refs/heads/feat 2>&1)
+rev_status=$?
+set -e
+if [ "$rev_status" -eq 0 ] || ! grep -q 'TODO: work item on the pushed branch' <<< "$rev_output"; then
+    printf 'FAIL: --rev must judge the pushed commit\n%s\n' "$rev_output" >&2
+    exit 1
+fi
+set +e
+bad_output=$(cd "$rev_repo" && bash "$GATE" --rev not-a-commit 2>&1)
+bad_status=$?
+set -e
+if [ "$bad_status" -eq 0 ] || ! grep -q 'does not name a commit' <<< "$bad_output"; then
+    printf 'FAIL: an unknown --rev must block\n%s\n' "$bad_output" >&2
     exit 1
 fi
 
