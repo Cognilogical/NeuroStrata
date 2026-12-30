@@ -464,7 +464,7 @@ async fn takeover_notes_name_sessions_by_token() {
 }
 
 /// An older row stored the claimer's raw session id as its assignee. A
-/// handover and the daemon's later entries name the new session by token,
+/// handover entry names the new session by token,
 /// and never copy that raw id into new history.
 #[cfg(test)]
 #[tokio::test]
