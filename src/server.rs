@@ -3153,7 +3153,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_update",
-                "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge says how to save it and correct the rules or facts it changes from the add_memory reply.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3176,13 +3176,13 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_get",
-                "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note and the claim's earlier holders. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
                         "namespace": { "type": "string", "description": "The exact project name." },
-                        "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." },
+                        "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five, and the claim's earlier holders as claim.history instead of claim.history_count." },
                         "session_id": { "type": "string", "description": "Optional caller session id: related rulings this session's context already holds are left out. Without it, everything is sent." },
                         "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
                         "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
@@ -25933,6 +25933,8 @@ mod tests {
             "a link that was not saved is not a reuse success: {reply}"
         );
         assert!(reply.contains("task-that-does-not-exist"), "got {reply}");
+        // The ruling nudge stops on this wording, so it is pinned here.
+        assert!(reply.contains("Found an exact copy"), "got {reply}");
         let (_, stored) = store
             .get("probe", &row)
             .await
@@ -26054,6 +26056,77 @@ mod tests {
         assert!(reply.contains("could not be read"), "got {}", reply);
         assert!(!reply.contains("archive"), "got {}", reply);
         assert!(!reply.contains(&id), "got {}", reply);
+    }
+
+    /// A ruling saved twice with only waits_on is blocked as a duplicate.
+    /// The ruling nudge stops on "a duplicate was detected", so that wording
+    /// is pinned here, and the stored ruling keeps its waits_on.
+    #[tokio::test]
+    async fn add_memory_of_a_ruling_saved_twice_says_duplicate_detected() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let ruling = "Reply only on #465; the split is filed upstream.";
+        let row = seed_rule(
+            &store,
+            "probe",
+            ruling,
+            serde_json::json!({ "waits_on": ["task-t"] }),
+        )
+        .await;
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": ruling,
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "waits_on": ["task-t"] },
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("duplicate detected"), "got {reply}");
+        let (_, stored) = store
+            .get("probe", &row)
+            .await
+            .unwrap()
+            .expect("the stored ruling");
+        assert_eq!(stored.metadata["waits_on"], serde_json::json!(["task-t"]));
+    }
+
+    /// The ruling nudge stops on "Found an exact copy". An exact copy that
+    /// names a missing task says it when its sync record fails too.
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_with_a_missing_task_says_found_when_the_sync_record_fails()
+    {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        seed_rule(&store, "probe", "always use podman", serde_json::json!({})).await;
+        // A mesh is required but there is no outbox, so the record fails.
+        let bus = Arc::new(ThalamicBus::new(4));
+        bus.expect_mesh_durability();
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "always use podman",
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "extracted_from": ["task-that-does-not-exist"] },
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            None,
+            bus,
+        )
+        .await;
+        assert!(reply.contains("Found an exact copy"), "got {reply}");
+        assert!(reply.contains("durable sync record failed"), "got {reply}");
     }
 
     /// When the sync record of an exact copy fails, the reply names the stored
@@ -27242,7 +27315,10 @@ mod tests {
         let nudge = updated["ruling_nudge"]
             .as_str()
             .expect("a ruling note gets the nudge");
-        assert!(nudge.contains("memory_type rule or fact"), "{nudge}");
+        assert!(
+            nudge.contains("If the reply has no similar_memories list"),
+            "{nudge}"
+        );
 
         let added = handle_add_memory(
             serde_json::json!({
@@ -27286,6 +27362,155 @@ mod tests {
             .filter_map(|m| m["id"].as_str())
             .collect();
         assert_eq!(listed, vec![ruling_id.as_str()], "{completed}");
+        // The nudge's keep step names only the add_memory and supersede
+        // replies and tool descriptions, so this hint to retire what waited on
+        // the task applies.
+        assert!(completed["retire_hint"].is_string(), "{completed}");
+        assert!(
+            nudge.contains(
+                "even where the add_memory or supersede_memory reply or tool description says to"
+            ),
+            "{nudge}"
+        );
+    }
+
+    /// The flow the ruling nudge describes, through the handlers an agent
+    /// calls: a ruling note on task_update gets the nudge, the ruling that
+    /// adds an exception is saved with its waits_on, add_memory lists the
+    /// broader rule it changes, that rule is superseded with its whole
+    /// corrected text and the reason, and the saved ruling is kept. The
+    /// corrected rule is linked to the old one and keeps the broader rule;
+    /// the ruling stays live beside it with its waits_on (#1065).
+    #[tokio::test]
+    async fn a_ruling_that_changes_a_stored_rule_leaves_the_corrected_rule_and_the_ruling() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let created = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the merge" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create replies with json");
+        let task_id = created["id"].as_str().expect("id").to_string();
+        crate::task::handle_task_claim(
+            serde_json::json!({ "namespace": "probe", "id": task_id, "assignee": "agent-a" }),
+            store.clone(),
+        )
+        .await;
+        let updated = crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": task_id,
+                "note": "Owner: no panel rerun after a main-only merge that leaves the PR diff identical." }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let updated: Value = serde_json::from_str(&updated).expect("update replies with json");
+        let nudge = updated["ruling_nudge"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a ruling note gets the nudge: {updated}"));
+        for step in [
+            "save it with neurostrata_add_memory",
+            "while you correct the rules the ruling changes, do not archive or supersede it, even where the add_memory or supersede_memory reply or tool description says to",
+            "supersede every rule or fact the ruling changes",
+        ] {
+            assert!(nudge.contains(step), "the nudge says {step:?}: {nudge}");
+        }
+        let rule = "Run the panel before every upstream push.";
+        let rule_id = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert(
+                "probe",
+                &rule_id,
+                StubEmbedder.embed(rule).await.unwrap(),
+                payload(rule),
+            )
+            .await
+            .expect("seed the broader rule");
+
+        let ruling = "No panel rerun after a main-only merge that leaves the PR diff identical.";
+        let added = handle_add_memory(
+            serde_json::json!({ "content": ruling, "namespace": "probe", "memory_type": "rule",
+                "metadata": { "waits_on": task_id } }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        let ruling_id = added
+            .lines()
+            .find_map(|l| l.strip_prefix("Memory ID: "))
+            .unwrap_or_else(|| panic!("add_memory saved the ruling: {added}"))
+            .trim()
+            .to_string();
+        assert!(similar_ids_from(&added).contains(&rule_id), "{added}");
+
+        let corrected = "Run the panel before every upstream push, except after a main-only merge that leaves the PR diff identical.";
+        let superseded = handle_supersede_memory(
+            serde_json::json!({ "id": rule_id, "namespace": "probe",
+                "content": corrected, "reason": "owner exception" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        let successor_id = new_id_from(&superseded);
+        // The supersede reply lists the saved ruling among rows to supersede
+        // or archive; the nudge's keep step is what protects it.
+        assert!(
+            similar_ids_from(&superseded).contains(&ruling_id),
+            "{superseded}"
+        );
+
+        let (_, old) = store
+            .get("probe", &rule_id)
+            .await
+            .unwrap()
+            .expect("old row kept");
+        assert_eq!(old.metadata["superseded_reason"], json!("owner exception"));
+        assert_eq!(
+            old.metadata["superseded_by"],
+            json!(successor_id),
+            "the old rule is retired"
+        );
+        assert!(
+            old.metadata.get("valid_to").is_some(),
+            "the old rule is no longer live"
+        );
+        let (_, successor) = store
+            .get("probe", &successor_id)
+            .await
+            .unwrap()
+            .expect("successor stored");
+        assert_eq!(successor.metadata["supersedes"], json!(rule_id));
+        for key in ["archived", "valid_to", "superseded_by"] {
+            assert!(
+                successor.metadata.get(key).is_none(),
+                "the corrected rule is live: {key} in {:?}",
+                successor.metadata
+            );
+        }
+        assert_eq!(
+            successor.content, corrected,
+            "the successor holds the corrected rule"
+        );
+        let (_, saved) = store
+            .get("probe", &ruling_id)
+            .await
+            .unwrap()
+            .expect("ruling kept");
+        for key in ["archived", "valid_to", "superseded_by"] {
+            assert!(
+                saved.metadata.get(key).is_none(),
+                "the saved ruling stays live: {key} in {:?}",
+                saved.metadata
+            );
+        }
+        assert_eq!(
+            saved.metadata["waits_on"],
+            json!(task_id),
+            "the saved ruling keeps its waits_on"
+        );
     }
 
     #[tokio::test]

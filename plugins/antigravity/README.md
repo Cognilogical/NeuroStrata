@@ -1,0 +1,40 @@
+# `@neurostrata/antigravity-plugin`
+
+Thin Antigravity harness adapter over `@neurostrata/plugin-core`.
+
+## Overview
+
+Antigravity discovers workspace lifecycle hooks from `.agents/hooks.json` using
+a strict protojson camelCase stdin/stdout contract (`SessionStart`,
+`PreToolUse`, `PostToolUse`, `PreInvocation`, `Stop`).
+
+This adapter bundles `@neurostrata/plugin-core` into `dist/index.js` and ships
+`cli-hook.mjs` to translate Antigravity hook payloads and replies:
+
+- **`SessionStart`** — reports session start to the NeuroStrata daemon and
+  injects Golden Rules + handoffs via `injectSteps`.
+- **`PreToolUse`** — enforces Zero-Action Start (`neurostrata_guard_validate`)
+  on `write_file`, `edit_file`, `run_command` (with Lean4 read-only shell
+  exemption parity), stamps `session_id`/`worktree` onto `mcp_neurostrata_*`
+  calls via `overwrite`, and injects `subagent_prompt_injection` into
+  `invoke_subagent` (`Prompt`) and `mcp_t3-code_delegate_task` (`task`).
+- **`PostToolUse`** — updates the NeuroStrata working set for touched files
+  without mutating tool outputs (`{}`).
+- **`PreInvocation`** — injects new working-set / file-touch context via
+  `injectSteps` (debounced by working-set fingerprint).
+- **`Stop`** — turn-boundary hook; reports the Stop event to core and runs the
+  working-set turn boundary, then returns `{}`.
+
+## Auto-Install
+
+Installed automatically into `.NeuroStrata/plugins/antigravity/` and wired into
+`.agents/hooks.json` (under the top-level `"neurostrata"` hook key, preserving
+any user hooks) by `neurostrata-mcp hooks install`, `neurostrata_get_snapshot`,
+and `neurostrata_bootstrap` when Antigravity is detected.
+
+## Build & Test
+
+```bash
+npm run build
+npm test
+```

@@ -1,0 +1,17 @@
+name: neurostrata
+version: '1.0'
+description: NeuroStrata continuity guard and context hooks for Nous Hermes
+provides_hooks:
+  - pre_tool_call
+  - post_tool_call
+  - pre_llm_call
+  - post_llm_call
+  - on_session_start
+  - on_session_end
+  - subagent_start
+  - subagent_stop
+config_schema:
+  strictMode:
+    type: boolean
+    default: false
+    description: Fail closed on mutating tools when NeuroStrata daemon guard denies the call.
