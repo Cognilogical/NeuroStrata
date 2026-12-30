@@ -13,6 +13,7 @@ pub mod harness_plugins;
 pub mod intake;
 pub mod intent;
 pub mod machine;
+mod notes_page;
 pub mod precheck;
 pub mod push_namespaces;
 pub mod receipt;
@@ -938,11 +939,13 @@ fn is_ready(
 
 /// The base record every tool returns alongside its own fields.
 ///
-/// The note history is the crash-recovery read: a fresh claim (a new
-/// session, or one taking over a stale claim) gets it whole to see where the
-/// work stopped (`with_history`). Every other reply goes to the session that
-/// wrote that history -- claims are exclusive per session -- so it carries
-/// only `history_count`; task_list returns the history on request.
+/// `with_history` puts the whole note history in `history`; otherwise only
+/// `history_count`. Replies that go to the session that wrote that history --
+/// claims are exclusive per session -- carry only the count; task_list
+/// returns the history on request. The crash-recovery read (a fresh claim by
+/// a new session, or one taking over a stale claim) and task_get start from
+/// the whole history and cut it to the latest notes, the handoff and a
+/// pointer to older pages ([`notes_page::put_recent`]).
 pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Value {
     let task = payload.metadata.get("task");
     let field = |key: &str| {
@@ -10762,14 +10765,15 @@ pub async fn task_claim_with_delivery(
     }
     let full_rows = wants_metadata(&args);
     let full_context_snapshot = hits_json.clone();
-    // A fresh claim is the crash-recovery read: it carries the whole history.
+    // A fresh claim is the crash-recovery read: the handoff whole, the latest
+    // notes, and one line on reading older ones in pages with task_get.
     let mut reply = json!({
         "id": id,
         "namespace": namespace,
         "status": task.status().as_str(),
         "claimed": true,
         "transition": { "from": from.as_str(), "to": "in_progress" },
-        "task": task_summary(&id, &task.payload, true),
+        "task": fresh_claim_summary(&id, &task.payload),
         "claim": claim_reply_view(task.payload.metadata.get("task"), now),
         "subagent_prompt_injection": subagent_prompt,
     });
@@ -11773,16 +11777,39 @@ fn label_history_row(summary: &mut Value, payload: &MemoryPayload, retired: bool
     }
 }
 
-/// Notes a `neurostrata_task_get` reply carries without `include_history`:
-/// the latest ones, where a handoff note lands.
-const TASK_GET_RECENT_NOTES: usize = 5;
+/// Notes a `neurostrata_task_get` reply carries without `include_history`
+/// or paging arguments: the latest ones, where a handoff note lands.
+const TASK_GET_RECENT_NOTES: usize = notes_page::TASK_RECENT_NOTES;
+
+/// The task record a fresh claim returns: the latest notes with their index,
+/// `history_count`, `last_handoff` when the handoff falls outside them, and
+/// `older_notes` naming how to page back when older notes exist.
+fn fresh_claim_summary(id: &str, payload: &MemoryPayload) -> Value {
+    let mut summary = task_summary(id, payload, true);
+    let notes = summary
+        .get("history")
+        .and_then(|h| h.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(obj) = summary.as_object_mut() {
+        if let Some(oldest) = notes_page::put_recent(obj, &notes).filter(|&i| i > 0) {
+            obj.insert(
+                "older_notes".to_string(),
+                json!(notes_page::older_notes_hint(oldest, oldest)),
+            );
+        }
+    }
+    summary
+}
 
 /// `neurostrata_task_get`: one task's status, holder, worktree and notes,
 /// read without claiming it. A claim is a write: it is refused on a task a
 /// live session holds or a finished one, takes over a stale holder, and marks
 /// the task in progress, so it cannot stand in for a read. The reply carries
 /// the latest notes and `history_count`; `include_history: true` returns every
-/// note. A retired or archived row is still returned, labelled as
+/// note; `notes_before` / `notes_limit` / `notes_query` return one page of
+/// older notes ([`notes_page::put_page`]). Every note carries its `index`.
+/// A retired or archived row is still returned, labelled as
 /// [`label_history_row`] says.
 pub async fn task_get_with_delivery(
     args: Value,
@@ -11830,6 +11857,10 @@ pub async fn task_get_with_delivery(
         .get("include_history")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let paging = match notes_page::parse_paging(&args, include_history) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let (id, payload) = match load_task_for_read(&store, &namespace, &id).await {
         Ok(row) => row,
         Err(e) => return e,
@@ -11841,20 +11872,14 @@ pub async fn task_get_with_delivery(
         .cloned()
         .unwrap_or_default();
     if let Some(obj) = summary.as_object_mut() {
-        if !include_history && notes.len() > TASK_GET_RECENT_NOTES {
-            let (cut, recent) = notes.split_at(notes.len() - TASK_GET_RECENT_NOTES);
-            // An older version kept the handoff in the history, where the cut
-            // would hide it.
-            let full = json!({ "history": notes });
-            let handoff = session_events::handoff_entry(&full)
-                .filter(|h| cut.contains(h) && !recent.contains(h))
-                .cloned();
-            if let Some(handoff) = handoff {
-                obj.insert("last_handoff".to_string(), handoff);
-            }
-            obj.insert("history".to_string(), json!(recent));
+        if include_history {
+            obj.insert("history".to_string(), json!(notes_page::all_notes(&notes)));
+            obj.insert("history_count".to_string(), json!(notes.len()));
+        } else if let Some(paging) = paging.as_ref() {
+            notes_page::put_page(obj, &notes, paging);
+        } else {
+            notes_page::put_recent(obj, &notes);
         }
-        obj.insert("history_count".to_string(), json!(notes.len()));
     }
     let retired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
     label_history_row(&mut summary, &payload, retired);
@@ -17563,6 +17588,7 @@ pub async fn import_beads(
 #[cfg(test)]
 mod tests {
     mod delivery_hook_tests;
+    mod notes_page_tests;
     mod restricted_non_rule_tests;
     mod ruling_nudge_text_tests;
     mod setup_reply_failure_tests;
@@ -31587,10 +31613,11 @@ mod tests {
     }
 
     /// Claims are exclusive per session, so the session holding a task wrote
-    /// its note history and already has it. Only a fresh claim (the
-    /// crash-recovery read) and task_list include_history return it whole;
-    /// every other reply carries history_count. Sizes are measured on 45
-    /// notes of about 1 KB, which real tasks reach.
+    /// its note history and already has it. Only task_list include_history
+    /// returns it whole; a fresh claim (the crash-recovery read) returns the
+    /// latest notes, history_count and a pointer to older pages; every other
+    /// reply carries history_count. Sizes are measured on 45 notes of about
+    /// 1 KB, which real tasks reach.
     #[tokio::test]
     async fn task_replies_carry_the_history_only_where_the_caller_lacks_it() {
         // The size a reply had when task_summary carried the whole history.
@@ -31670,7 +31697,8 @@ mod tests {
         assert!(full["tasks"][0].get("history_count").is_none());
         let list_sizes = (text.len(), full_text.len());
 
-        // A fresh claim by a new session after the holder went stale: whole.
+        // A fresh claim by a new session after the holder went stale: the
+        // latest notes, the count, and where older ones are.
         age_claim(&store, &id).await;
         let text = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
@@ -31680,9 +31708,17 @@ mod tests {
         let fresh: Value = serde_json::from_str(&text).unwrap();
         let history = stored_history(store.clone(), id.clone()).await;
         assert_eq!(history.as_array().unwrap().len(), 48, "+ release + claim");
-        assert_eq!(fresh["task"]["history"], history, "{text}");
-        assert!(fresh["task"].get("history_count").is_none());
-        let fresh_claim_size = text.len();
+        let recent: Vec<Value> = history.as_array().unwrap()[43..]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| notes_page::with_index(n, 43 + i))
+            .collect();
+        assert_eq!(fresh["task"]["history"], json!(recent), "{text}");
+        assert_eq!(fresh["task"]["history_count"], json!(48));
+        assert!(fresh["task"]["older_notes"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("43 older notes:")));
+        let fresh_claim_sizes = (text.len(), size_with_history(&fresh, &history));
 
         // task_complete: the count.
         let vector = StubEmbedder.embed("the lesson").await.unwrap();
@@ -31722,13 +31758,14 @@ mod tests {
             "reply bytes, now vs with the whole history (46-49 notes of ~1 KB): \
              update {update_sizes:?}, repeat claim {repeat_claim_sizes:?}, \
              task_list {list_sizes:?}, complete {complete_sizes:?}; \
-             fresh claim {fresh_claim_size} (unchanged)"
+             fresh claim {fresh_claim_sizes:?}"
         );
         for (name, (now, before)) in [
             ("update", update_sizes),
             ("repeat claim", repeat_claim_sizes),
             ("task_list", list_sizes),
             ("complete", complete_sizes),
+            ("fresh claim", fresh_claim_sizes),
         ] {
             assert!(now * 5 < before, "{name}: {now} bytes vs {before}");
         }
