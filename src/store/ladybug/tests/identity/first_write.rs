@@ -376,8 +376,19 @@ async fn refused_first_write_then_restart_under_chosen_model_records_identity() 
 #[test]
 fn a_test_store_built_under_a_temporary_home_still_searches_after_it_is_gone() {
     const CHILD: &str = "NS_TEST_TEMP_HOME_CHILD";
-    if std::env::var_os(CHILD).is_some() {
+    const MARKER: &str = "ns-test-temporary-home";
+    if let Some(owned) = std::env::var_os(CHILD) {
+        // Only a home the parent created and marked is ever touched.
         let home = crate::util::home_dir().expect("the child's temporary home");
+        assert_eq!(
+            home,
+            std::path::PathBuf::from(&owned),
+            "HOME is the parent's temporary home"
+        );
+        assert!(
+            home.join(MARKER).is_file(),
+            "the parent marked its temporary home"
+        );
         let db = tempfile::tempdir().expect("tempdir");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -396,8 +407,12 @@ fn a_test_store_built_under_a_temporary_home_still_searches_after_it_is_gone() {
                 )
                 .await
                 .expect("first write records the store's embedding identity");
-            // The test that owned the temporary home ends: its folder is deleted.
-            std::fs::remove_dir_all(&home).expect("delete the temporary home");
+            // The test that owned the temporary home ends: its config is deleted.
+            match std::fs::remove_dir_all(home.join(".config")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("delete the temporary config: {e}"),
+            }
             let hits = store
                 .search("probe", vec![1.0, 0.0, 0.0, 0.0], 5, false, false)
                 .await
@@ -407,13 +422,14 @@ fn a_test_store_built_under_a_temporary_home_still_searches_after_it_is_gone() {
         return;
     }
     let home = tempfile::tempdir().expect("temporary home");
+    std::fs::write(home.path().join(MARKER), b"").expect("mark the temporary home");
     let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
         .args([
             "--exact",
             "store::ladybug::tests::identity::first_write::a_test_store_built_under_a_temporary_home_still_searches_after_it_is_gone",
             "--test-threads=1",
         ])
-        .env(CHILD, "1")
+        .env(CHILD, home.path())
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
         .output()
