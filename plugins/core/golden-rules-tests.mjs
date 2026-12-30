@@ -900,7 +900,7 @@ describe('Golden Rules asked from the daemon', () => {
     )
   })
 
-  it('a stalled queued report stays inside deadlineMs', async () => {
+  it('a stalled queued report leaves time for an untracked ask inside deadlineMs', async () => {
     const root = canonicalTempDir('ns-rules-stall-')
     mkdirSync(join(root, '.git'))
     mkdirSync(join(root, '.NeuroStrata'))
@@ -918,12 +918,17 @@ describe('Golden Rules asked from the daemon', () => {
           const got = await core.fetchGoldenRules({
             ...tracked,
             contextEmptied: true,
-            deadlineMs: 150
+            deadlineMs: 400
           })
           // One stalled report alone would take 1.5 s.
           assert.ok(Date.now() - started < 1000, 'the deadline holds')
-          assert.deepEqual(got, failed('no_answer'))
-          assert.equal(calls.length, 0)
+          assert.equal(got.status, 'ok')
+          assert.equal(got.request, undefined)
+          assert.equal(calls.length, 1)
+          // The daemon may not have the reset yet, so it records nothing.
+          assert.equal(calls[0].stateless, true)
+          assert.equal(calls[0].session_id, undefined)
+          assert.equal(calls[0].request_id, undefined)
           assert.deepEqual(queueOf({ session_id: 's1' }), ['*'])
         },
         { projectDir: root }

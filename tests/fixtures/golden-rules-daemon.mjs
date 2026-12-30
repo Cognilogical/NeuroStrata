@@ -670,8 +670,11 @@ export function hookRunnerRulesTests({
           return
         }
         if (state.stalled || (report && state.stallReports)) return
-        if (state.stallListing && rpc.params?.name === 'neurostrata_task_list')
-          return
+        const listing = rpc.params?.name === 'neurostrata_task_list'
+        if (listing && state.stallListing) return
+        if (listing && state.listingTakesMs)
+          await new Promise((done) => setTimeout(done, state.listingTakesMs))
+        if (state.stallUntracked && args.stateless && args.whole_list) return
         if (report && state.dropReports > 0) {
           state.dropReports--
           return
@@ -1533,6 +1536,45 @@ export function hookRunnerRulesTests({
         assert.ok(took < 7300, `took ${took} ms`)
         assert.ok(shown.includes(RULES_FAILED_LINE), shown)
         assert.match(shown, NO_TASK)
+      }))
+
+    for (const [name, stallListing, limitMs] of [
+      ['SubagentStart', true, 9000],
+      ['SubagentStart', false, 4500],
+      ['PostToolUse', false, 3000]
+    ])
+      test(`${label}: a queued report that hangs keeps no rule from ${name}${stallListing ? ', nor does a lookup that hangs too' : ''}`, () =>
+        withHooks(async ({ state, hook }) => {
+          state.stalled = true
+          await hook('PreCompact')
+          Object.assign(state, {
+            stalled: false,
+            stallReports: true,
+            stallListing
+          })
+          const started = performance.now()
+          const shown = text(await hook(name, agent))
+          const took = performance.now() - started
+          assert.ok(shown.includes(`| ${RULE.text}\n`), shown)
+          assert.ok(!shown.includes(RULES_FAILED_LINE), shown)
+          assert.ok(took < limitMs, `took ${took} ms`)
+          // The daemon may not have the reset yet, so nothing is recorded.
+          assert.deepEqual(state.recorded, [])
+          assert.deepEqual(state.reports, [])
+          state.stallReports = state.stallListing = false
+          await hook('PostToolUse', agent)
+          assert.equal(state.reports[0]?.kind, 'compact')
+        }))
+
+    test(`${label}: a subagent start ends with its lookup, not with the call beside it`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.listingTakesMs = 1100
+        state.stallUntracked = true
+        const started = performance.now()
+        const shown = text(await hook('SubagentStart', agent))
+        const took = performance.now() - started
+        assert.ok(shown.includes(`| ${RULE.text}\n`), shown)
+        assert.ok(took < 2200, `took ${took} ms`)
       }))
   }
 

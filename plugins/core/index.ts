@@ -3497,12 +3497,15 @@ export class NeuroStrataMCPClient {
 
   /** `timeoutMs` bounds the whole call, queued reports included; without it
    *  the request alone has the client's own timeout. `skipReports` leaves
-   *  queued reports to the next call, for one whose answer they can't change. */
+   *  queued reports to the next call, for one whose answer they can't change.
+   *  Aborting `controller` with a reason ends a request nobody needs; `hangs`
+   *  stays as it is then. */
   async callTool(
     name: string,
     args: unknown,
     timeoutMs?: number,
-    skipReports = false
+    skipReports = false,
+    controller?: AbortController
   ): Promise<string> {
     // The agent has its reply; what is lost now only costs a second copy.
     if (hookReplyIsOut)
@@ -3532,7 +3535,11 @@ export class NeuroStrataMCPClient {
       )
     }
     const id = ++this.requestId
-    const response = await this.post(buildToolCallRequest(id, name, args), left)
+    const response = await this.post(
+      buildToolCallRequest(id, name, args),
+      left,
+      controller
+    )
     // Compute tool text once; scan only error channel for advisory marker.
     const text =
       response.result === undefined || response.result === null
@@ -3899,10 +3906,10 @@ export class NeuroStrataMCPClient {
 
   private async post(
     body: JsonRpcRequest,
-    timeoutMs = this.timeoutMs
+    timeoutMs = this.timeoutMs,
+    controller = new AbortController()
   ): Promise<JsonRpcResponse> {
     const effectiveTimeoutMs = wsEffectiveTimeoutMs(timeoutMs, this.timeoutMs)
-    const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs)
     try {
       const response = await fetch(this.endpoint, {
@@ -9015,6 +9022,8 @@ export async function fetchGoldenRules(opts: {
   skip?: string[]
   contextEmptied?: boolean
   deadlineMs?: number
+  /** Ends the request when aborted with a reason. */
+  controller?: AbortController
 }): Promise<GoldenRulesReply> {
   const client = mcpClient
   const { namespace, sessionId, deadlineMs } = opts
@@ -9042,7 +9051,8 @@ export async function fetchGoldenRules(opts: {
     stateless: whole,
     forgetAll: opts.contextEmptied,
     maxIds: GOLDEN_RULES_MAX_CONTROL_IDS,
-    timeoutMs: left()
+    // A queued report that hangs leaves time for an untracked ask.
+    timeoutMs: deadlineMs === undefined ? undefined : deadlineMs / 2
   })
   const tracked = plan.session.session_id !== undefined
   // A stateless call cannot carry the wildcard: the next tracked one does.
@@ -9081,7 +9091,9 @@ export async function fetchGoldenRules(opts: {
               : {})
           },
           left(),
-          whole && !sessionId
+          // Nothing is recorded for it, so no reset has to come first.
+          !tracked,
+          opts.controller
         )
       )
     )
@@ -13180,15 +13192,19 @@ async function negotiateCapabilities(): Promise<void> {
 async function besideSlowLookup<T>(lookup: Promise<T>): Promise<T> {
   const client = mcpClient
   const { namespace, requestTimeoutMs } = config
+  const controller = new AbortController()
   let answered = false
   const timer = setTimeout(
     () => {
       const deadlineMs = Math.min(HOOK_RULES_WAIT_MS, requestTimeoutMs / 2)
-      void fetchGoldenRules({ namespace, mode: 'whole', deadlineMs }).then(
-        (reply) => {
-          answered = reply.status === 'ok' || reply.reason !== 'no_answer'
-        }
-      )
+      void fetchGoldenRules({
+        namespace,
+        mode: 'whole',
+        deadlineMs,
+        controller
+      }).then((reply) => {
+        answered = reply.status === 'ok' || reply.reason !== 'no_answer'
+      })
     },
     Math.min(1000, requestTimeoutMs / 4)
   )
@@ -13196,6 +13212,8 @@ async function besideSlowLookup<T>(lookup: Promise<T>): Promise<T> {
     return await lookup
   } finally {
     clearTimeout(timer)
+    // Left open, it would keep the hook's process running.
+    controller.abort(new Error('the lookup has ended'))
     if (client && answered) client.hangs = false
   }
 }
