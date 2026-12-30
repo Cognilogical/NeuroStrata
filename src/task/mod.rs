@@ -4845,50 +4845,67 @@ fn run_ac4_commit_test_hook(namespace: &str, task_id: &str) {
 #[cfg(not(test))]
 fn run_ac4_commit_test_hook(_namespace: &str, _task_id: &str) {}
 
+/// A process-global test hook that fires only on the tokio runtime that
+/// installed it. libtest runs tests in parallel, each on its own runtime;
+/// without the runtime check every other test that reaches the seam runs the
+/// hook too, and a hook that calls `block_in_place` then panics inside an
+/// unrelated current-thread test.
+#[cfg(test)]
+type ScopedTestHookSlot =
+    std::sync::OnceLock<std::sync::Mutex<Option<(tokio::runtime::Id, Ac4CommitTestHookShared)>>>;
+
+#[cfg(test)]
+fn set_scoped_test_hook(slot: &ScopedTestHookSlot, hook: Option<Ac4CommitTestHook>) {
+    let cell = slot.get_or_init(|| std::sync::Mutex::new(None));
+    *cell.lock().expect("hook lock") =
+        hook.map(|hook| (current_runtime_id(), std::sync::Arc::from(hook)));
+}
+
+#[cfg(test)]
+fn run_scoped_test_hook(slot: &ScopedTestHookSlot, namespace: &str, id: &str) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current().map(|h| h.id()) else {
+        return;
+    };
+    let hook = slot.get().and_then(|m| {
+        m.lock()
+            .expect("hook lock")
+            .as_ref()
+            .filter(|(owner, _)| *owner == runtime)
+            .map(|(_, hook)| hook.clone())
+    });
+    if let Some(hook) = hook {
+        hook(namespace, id);
+    }
+}
+
 /// F0320 test seam: fires after precheck, before taking the completion claim lock.
 #[cfg(test)]
-static COMPLETE_PRECHECK_TEST_HOOK: std::sync::OnceLock<
-    std::sync::Mutex<Option<Ac4CommitTestHookShared>>,
-> = std::sync::OnceLock::new();
+static COMPLETE_PRECHECK_TEST_HOOK: ScopedTestHookSlot = std::sync::OnceLock::new();
 
 #[cfg(test)]
 fn set_complete_precheck_test_hook(hook: Option<Ac4CommitTestHook>) {
-    let cell = COMPLETE_PRECHECK_TEST_HOOK.get_or_init(|| std::sync::Mutex::new(None));
-    *cell.lock().expect("hook lock") = hook.map(std::sync::Arc::from);
+    set_scoped_test_hook(&COMPLETE_PRECHECK_TEST_HOOK, hook);
 }
 
 #[cfg(test)]
 fn run_complete_precheck_test_hook(namespace: &str, task_id: &str) {
-    let hook = COMPLETE_PRECHECK_TEST_HOOK
-        .get()
-        .and_then(|m| m.lock().expect("hook lock").clone());
-    if let Some(hook) = hook {
-        hook(namespace, task_id);
-    }
+    run_scoped_test_hook(&COMPLETE_PRECHECK_TEST_HOOK, namespace, task_id);
 }
 
 /// #748 test seam: fires before replay takes the per-task claim lock, after
 /// it has snapshotted an outbox row. The hook may overwrite the row to
 /// simulate a concurrent re-completion.
 #[cfg(test)]
-static REPLAY_OUTBOX_BEFORE_LOCK_HOOK: std::sync::OnceLock<
-    std::sync::Mutex<Option<Ac4CommitTestHookShared>>,
-> = std::sync::OnceLock::new();
+static REPLAY_OUTBOX_BEFORE_LOCK_HOOK: ScopedTestHookSlot = std::sync::OnceLock::new();
 
 #[cfg(test)]
 fn set_replay_outbox_before_lock_hook(hook: Option<Ac4CommitTestHook>) {
-    let cell = REPLAY_OUTBOX_BEFORE_LOCK_HOOK.get_or_init(|| std::sync::Mutex::new(None));
-    *cell.lock().expect("hook lock") = hook.map(std::sync::Arc::from);
+    set_scoped_test_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOK, hook);
 }
 
 #[cfg(test)]
 fn run_replay_outbox_before_lock_hook(namespace: &str, row_id: &str) {
-    let hook = REPLAY_OUTBOX_BEFORE_LOCK_HOOK
-        .get()
-        .and_then(|m| m.lock().expect("hook lock").clone());
-    if let Some(hook) = hook {
-        hook(namespace, row_id);
-    }
+    run_scoped_test_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOK, namespace, row_id);
 }
 
 #[cfg(not(test))]
