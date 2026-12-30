@@ -731,7 +731,6 @@ use self::edges::write_shape_warnings;
 use self::edges::EdgeCitations;
 use self::edges::EdgeProvenanceSource;
 use self::edges::EdgeReplay;
-#[cfg(test)]
 pub use self::edges::EdgeSpec;
 use self::edges::ProvenancedEdge;
 use self::edges::WriteShapeWarning;
