@@ -384,8 +384,10 @@ export declare class NeuroStrataMCPClient {
     private flushDue;
     /** Reports sent but not answered yet, by id. */
     private readonly sending;
-    /** Reports not to send again before `retryOtherReports`, by id: those that
-     *  got no answer in time, and other sessions' reports that failed at all. */
+    /** Queued reports not to send again before `retryOtherReports`, by id: those
+     *  that got no answer in time, and other sessions' reports that failed at
+     *  all. The first send of a new report doesn't count: the hook's next call
+     *  tries it once more, for the handoff note in the answer. */
     private readonly failedReports;
     /** Sessions with a report that the queue file did not take. */
     private readonly unsaved;

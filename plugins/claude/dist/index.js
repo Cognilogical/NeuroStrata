@@ -3189,8 +3189,10 @@ export class NeuroStrataMCPClient {
     flushDue = false;
     /** Reports sent but not answered yet, by id. */
     sending = new Map();
-    /** Reports not to send again before `retryOtherReports`, by id: those that
-     *  got no answer in time, and other sessions' reports that failed at all. */
+    /** Queued reports not to send again before `retryOtherReports`, by id: those
+     *  that got no answer in time, and other sessions' reports that failed at
+     *  all. The first send of a new report doesn't count: the hook's next call
+     *  tries it once more, for the handoff note in the answer. */
     failedReports = new Map();
     /** Sessions with a report that the queue file did not take. */
     unsaved = new Set();
@@ -3333,17 +3335,10 @@ export class NeuroStrataMCPClient {
         return this.postSessionEventOnce(body);
     }
     /** Sends the report `id`, or waits with whoever is sending it already. */
-    sendOnce(id, body, others = false) {
+    sendOnce(id, body) {
         let sending = this.sending.get(id);
         if (!sending) {
-            sending = this.postSessionEvent(body)
-                .then((result) => {
-                const failed = !result.ok && sessionEventRetriable(result.status);
-                if (failed && (this.hangs || others))
-                    this.failedReports.set(id, { result, hung: this.hangs });
-                return result;
-            })
-                .finally(() => this.sending.delete(id));
+            sending = this.postSessionEvent(body).finally(() => this.sending.delete(id));
             this.sending.set(id, sending);
         }
         return sending;
@@ -3564,13 +3559,15 @@ export class NeuroStrataMCPClient {
                 dropPendingSessionEvent(projectRoot, e.id, at, owned);
                 continue;
             }
-            const result = await this.sendOnce(e.id, body, !isOwn(e));
+            const result = await this.sendOnce(e.id, body);
             // A compact clears stale pre-compaction handoffs even when delivery is
             // deferred/retried; a later successful retry may store fresh handoffs.
             if (e.body.kind === 'compact')
                 rememberStartHandoffs(e.body, result);
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.flushDue = true;
+                if (this.hangs || !isOwn(e))
+                    this.failedReports.set(e.id, { result, hung: this.hangs });
                 if (isOwn(e))
                     return 'own';
                 return result.answered ? 'others' : 'no_answer';
