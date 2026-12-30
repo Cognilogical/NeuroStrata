@@ -403,3 +403,141 @@ fn the_vector_scan_floor_matches_the_lexical_cap() {
         crate::store::ladybug::lexical::MAX_LEXICAL_SCAN_ROWS
     );
 }
+
+/// A reply that keeps only rules counts rules when it widens, and the page
+/// picks rules too: 400 closer facts the reply drops (a full candidate pool
+/// at a limit of 100) and hundreds of rows bob may not read do not hide the
+/// five rules behind them.
+#[test]
+fn rules_behind_a_full_pool_of_dropped_facts_still_fill_the_page() {
+    run(async {
+        let store = retired_test_store().await;
+        store
+            .upsert(
+                "probe",
+                "seed-fact",
+                QUERY.to_vec(),
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        let unreadable = retired_test_payload("fact", "kenton", json!({ "visible_to": ["alice"] }));
+        for (prefix, count, vector, payload) in [
+            (
+                "fact",
+                400,
+                [1.0, 0.1, 0.0, 0.0],
+                retired_test_payload("fact", "agent", json!({})),
+            ),
+            ("secret", 700, [1.0, 0.15, 0.0, 0.0], unreadable),
+            (
+                "rule",
+                5,
+                [1.0, 0.5, 0.0, 0.0],
+                retired_test_payload("rule", "agent", json!({})),
+            ),
+        ] {
+            store
+                .create_rows_for_test("probe", prefix, count, &vector, &payload)
+                .await
+                .unwrap();
+        }
+        let rules_only = std::sync::Arc::new(crate::domain::ReplyFilters {
+            filters: crate::search::SearchFilters {
+                memory_types: vec!["rule".to_string()],
+                ..crate::search::SearchFilters::default_filters()
+            },
+            ..Default::default()
+        });
+        let outcome = store
+            .search_hybrid_with_domain(HybridDomainSearchRequest {
+                principal: "bob",
+                namespace: "probe",
+                vector: QUERY.to_vec(),
+                limit: 100,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                domains: &[],
+                query_text: None,
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+                shown: None,
+                keeps: Some(rules_only),
+            })
+            .await
+            .unwrap();
+        let rules: Vec<&str> = ids(&outcome)
+            .into_iter()
+            .filter(|id| id.starts_with("rule-"))
+            .collect();
+        assert_eq!(rules.len(), 5, "{:?}", ids(&outcome));
+        assert!(
+            !ids(&outcome).iter().any(|id| id.starts_with("secret-")),
+            "{:?}",
+            ids(&outcome)
+        );
+    });
+}
+
+/// With no readable row of the asked domain up to the widening bound, the
+/// page treats rows bob may not read as absent: it falls back to other
+/// domains, and the reply says the scan was incomplete, so the fallback page
+/// carries the scan line even when full.
+#[test]
+fn a_fallback_at_the_widening_bound_reports_an_incomplete_scan() {
+    run(async {
+        let store = retired_test_store().await;
+        store
+            .upsert("probe", "seed", QUERY.to_vec(), row("agent", "beta", false))
+            .await
+            .unwrap();
+        for (prefix, count, vector, payload) in [
+            (
+                "secret",
+                995,
+                [1.0, 0.1, 0.0, 0.0],
+                row("kenton", "alpha", true),
+            ),
+            (
+                "beta",
+                4000,
+                [1.0, 0.2, 0.0, 0.0],
+                row("agent", "beta", false),
+            ),
+            (
+                "far-alpha",
+                5,
+                [1.0, 0.5, 0.0, 0.0],
+                row("agent", "alpha", false),
+            ),
+        ] {
+            store
+                .create_rows_for_test("probe", prefix, count, &vector, &payload)
+                .await
+                .unwrap();
+        }
+        let bob = search(&store, "bob", "alpha").await;
+        let found = ids(&bob);
+        assert!(bob.incomplete, "{found:?}");
+        assert!(
+            !found.iter().any(|id| id.starts_with("secret-")),
+            "{found:?}"
+        );
+        let asked = ["alpha".to_string()];
+        if bob.mode == crate::traits::DomainMatchMode::Vector {
+            assert!(
+                crate::domain::page_fell_back(&asked, &bob.results),
+                "{found:?}"
+            );
+            let line = crate::search::append_scan_incomplete_line(
+                String::new(),
+                bob.incomplete,
+                found.len(),
+                found.len(),
+                true,
+            );
+            assert!(line.contains("search_scan: incomplete"), "{line}");
+        }
+    });
+}
