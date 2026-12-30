@@ -15,6 +15,7 @@ import { createInterface } from 'node:readline'
 import { parseArgs, isDeepStrictEqual } from 'node:util'
 import { Model } from './smoke-model.mjs'
 import { CaptureLog } from './smoke-capture.mjs'
+import { codexTrust } from './smoke-codex-trust.mjs'
 import { RunManifest, markerKind, scenarioKey } from './smoke-manifest.mjs'
 
 const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PATH
@@ -31,6 +32,7 @@ const HANDOFF_CHECKS = [
   'after-compact',
   'end',
   'next',
+  'cold-start-note',
   'clear',
   'after-clear',
   'worktree-compact',
@@ -155,6 +157,12 @@ function readArguments() {
     refuse(
       'runs only on Linux, in a container or on a GitHub-hosted runner, so it cannot touch a real store'
     )
+  const trust = codexTrust({ contained, askTrust })
+  const skipWhy = new Map()
+  if (trust.skip && !skip.has('codex')) {
+    skip.add('codex')
+    skipWhy.set('codex', trust.skip)
+  }
   const file = (flag) => {
     const p = path.resolve(v[flag])
     if (!fs.statSync(p, { throwIfNoEntry: false })?.isFile())
@@ -178,7 +186,10 @@ function readArguments() {
     } catch {
       refuse(`--logs: cannot write to ${logsTo}`)
     }
-  return { binary, old, cache, skip, keep: v.keep, logsTo, askTrust }
+  return {
+    ...{ binary, old, cache, skip, skipWhy, keep: v.keep, logsTo, askTrust },
+    codexTrustArgs: trust.args
+  }
 }
 
 const options = readArguments()
@@ -380,7 +391,7 @@ async function check(name, needs, limit, fn, { ownClock = false, moot } = {}) {
     // These sessions need the older release.
     (options.skip.has('upgrade') && /^upgrade/.test(part))
   )
-    return report(name, 'SKIP')
+    return report(name, 'SKIP', undefined, options.skipWhy.get(agent))
   if (moot) return report(name, 'SKIP', undefined, moot)
   const missing = needs.find((n) => results.get(n) !== 'PASS')
   if (missing)
@@ -1067,11 +1078,7 @@ ${trusted.join('\n')}`
     model.note('prompt', 'requested')
     const c = child(
       path.join(bins('codex'), 'codex'),
-      [
-        ...['exec', '--json'],
-        ...(options.askTrust ? [] : ['--dangerously-bypass-hook-trust']),
-        'Please start.'
-      ],
+      [...['exec', '--json'], ...options.codexTrustArgs, 'Please start.'],
       { home: HOME, cwd: p.dir, log: 'codex.log', env: { SMOKE_KEY: 'smoke' } }
     )
     session.process = c
@@ -1930,24 +1937,25 @@ const liveChecks = {
         s.model.added(0, text) === 1,
         `the first request held "${text}" ${s.model.added(0, text)} times`
       )
-    // The daemon answers late here, and the handoff note must not be lost for
-    // it. The agent's first session left the note.
-    if (!a.noHandoff && !options.skip.has('handoff')) {
-      judge(s, s.waiting, 'no handoff note was waiting')
-      const heads = s.model.added(0, noteHead(s.waiting))
-      judge(
-        s,
-        heads === 1 && s.model.addedTogether(0, s.waiting.text.trim()),
-        heads === 0
-          ? late(s, noteHead(s.waiting), 'the waiting handoff note')
-          : `the first request held the waiting handoff note ${heads} times, or not whole`
-      )
-    }
     answered(s, s.at.first, 'its first NeuroStrata call', p, LISTED)
     judge(
       s,
       s.daemons === 1,
       `${s.daemons} daemons ran after the agent started one`
+    )
+  },
+  /** The daemon answers late here, and the handoff note must not be lost for
+   *  it. The agent's first session left the note. */
+  'cold-start-note'(s) {
+    judge(s, s.model.work.length > 0, 'the model was never asked')
+    judge(s, s.waiting, 'no handoff note was waiting')
+    const heads = s.model.added(0, noteHead(s.waiting))
+    judge(
+      s,
+      heads === 1 && s.model.addedTogether(0, s.waiting.text.trim()),
+      heads === 0
+        ? late(s, noteHead(s.waiting), 'the waiting handoff note')
+        : `the first request held the waiting handoff note ${heads} times, or not whole`
     )
   },
   'mid-rule'(s, a, p) {
@@ -2120,32 +2128,39 @@ async function frozenSession(a) {
   const s = { at: {}, asked: [], answered: [], project: p }
   let frozen = []
   const signal = (name) => frozen.forEach((pid) => process.kill(pid, name))
+  const stopped = (pid) =>
+    /^State:\s+T/m.test(fs.readFileSync(`/proc/${pid}/status`, 'utf8'))
   /** A file read, with the time its request came and the time it was
    *  answered. */
   const look = (before) => async (index) => {
     s.asked[index] = Date.now()
-    before?.(index)
+    await before?.(index)
     const call = a.look(p, p.plain)
     s.answered[index] = Date.now()
     return call
   }
   const turns = [
     look(),
-    look((index) => {
+    look(async (index) => {
       s.at.frozen = index
       frozen = daemonsOf(NEW)
+      s.frozenDaemons = frozen.length
       signal('SIGSTOP')
+      await sleep(100)
+      s.stopped = frozen.map(stopped)
     }),
     look(),
     look((index) => {
       s.at.back = index
+      s.stopped.push(...frozen.map(stopped))
       signal('SIGCONT')
       frozen = []
     }),
     { say: 'Done.' }
   ]
   try {
-    return Object.assign(await runSession(a, p, turns, false, '-frozen'), s)
+    const session = await runSession(a, p, turns, false, '-frozen')
+    return Object.assign(session, s, { ended: Date.now() })
   } finally {
     signal('SIGCONT')
   }
@@ -2154,16 +2169,28 @@ async function frozenSession(a) {
 const frozenChecks = {
   'daemon-frozen'(s, a, p) {
     const { frozen, back } = s.at
-    judge(s, back !== undefined, 'the session did not go on')
-    judge(s, s.model.work[back + 1], 'no request followed')
-    for (let i = frozen; i < back; i++) {
-      const took = s.asked[i + 1] - s.answered[i]
+    judge(s, frozen !== undefined, 'the session did not reach the freeze')
+    judge(
+      s,
+      s.frozenDaemons === 1 && s.stopped?.[0],
+      `${s.frozenDaemons} daemons were there to freeze, or the one did not stop`
+    )
+    // Judged before the rest: a read that never ended is over the limit too.
+    for (let i = frozen; i < (back ?? s.asked.length); i++) {
+      const next = s.asked[i + 1]
+      const took = (next ?? s.ended) - s.answered[i]
       judge(
         s,
-        took <= FROZEN_STEP_LIMIT,
-        `the file read of request ${i} took ${took} ms with a frozen daemon, over ${FROZEN_STEP_LIMIT}`
+        next !== undefined && took <= FROZEN_STEP_LIMIT,
+        `the file read of request ${i} ${next ? 'took' : 'had not ended after'} ${took} ms with a frozen daemon; the limit is ${FROZEN_STEP_LIMIT}`
       )
     }
+    judge(
+      s,
+      s.stopped.length === 2 && s.stopped.every(Boolean),
+      `not one daemon frozen from the first of these reads to the last: ${s.stopped}`
+    )
+    judge(s, s.model.work[back + 1], 'no request followed')
     for (let i = 0; i <= back + 1; i++) {
       const rules = s.model.added(i, p.rule)
       judge(s, rules === 1, `request ${i} held the rule ${rules} times`)
@@ -3580,6 +3607,7 @@ for (const a of [claude, codex, opencode, opencodeCode, copilot])
     once(() => liveSession(a)),
     [
       ['cold-start', ['kept']],
+      ...(a.noHandoff ? [] : [['cold-start-note', ['kept']]]),
       ['mid-rule', ['kept']],
       ['restart-once', ['kept']],
       ['across-restart', ['kept']],
