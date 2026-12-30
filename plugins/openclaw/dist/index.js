@@ -3171,9 +3171,9 @@ export class NeuroStrataMCPClient {
     hangs = false;
     /** Project folder with pending lifecycle reports to flush before next call. */
     pendingRoot = null;
-    /** Lifecycle reports that empty context, sent but not answered yet. */
     /** How another session's report failed since the last `retryOtherReports`. */
     othersFailed = null;
+    /** Lifecycle reports sent but not answered yet. */
     reportsInFlight = new Set();
     /** Daemon context epoch last seen per bounded session key.
      *  a clear or compaction in another process advances it, so a touch
@@ -3440,8 +3440,10 @@ export class NeuroStrataMCPClient {
      * from the file once the daemon answers it. Returns false when a report
      * is still retriable (see sessionEventRetriable); that report and the
      * later ones stay. The reports of `callers` go before all others, with those
-     * of the sessions they replace or are replaced by. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
-     * a flush of several reports can take longer. A report is not resent
+     * of the sessions they replace or are replaced by. The call first
+     * clears `othersFailed`, so other sessions' reports are tried again. Each
+     * request has its own SESSION_EVENT_TIMEOUT_MS, so a flush of several
+     * reports can take longer. A report is not resent
      * once the daemon answered it 2xx, except for a reply `error` or an older
      * daemon, because the daemon may have applied it; but two runners can
      * still send the same report, and a replay is not always a no-op (a
