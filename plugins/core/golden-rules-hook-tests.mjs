@@ -460,7 +460,7 @@ describe('Golden Rules asked from the daemon', () => {
           async ({ core }) => {
             // The stub answers 503, so the report stays queued.
             await core.lifecycleHookStep('PreCompact', { session_id: 's1' })
-            const brief = `  - [rule] \`${RULE.id}\`: ${RULE.text}`
+            const brief = `Rules:\n  - [rule] \`${RULE.id}\`: ${RULE.text}`
             const reply = { additionalContext: brief }
             const event = { session_id: 's1', agent_id: 'a1' }
             await core.addHookRules('claude', 'SubagentStart', event, reply)
