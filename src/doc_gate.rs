@@ -97,20 +97,15 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 /// never blocks the gate. Outside a git worktree (temp-dir unit tests), every
 /// markdown file under `docs/` is scanned.
 fn collect_doc_markdown_files(root: &Path) -> Vec<std::path::PathBuf> {
+    // `-z` names are never quoted, so a non-ASCII name matches as it is.
     let tracked: Option<std::collections::BTreeSet<String>> = if root.join(".git").exists() {
-        std::process::Command::new("git")
-            .args(["ls-files", "--", "docs"])
-            .current_dir(root)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| {
-                String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .map(|line| line.trim().replace('\\', "/"))
-                    .filter(|line| !line.is_empty())
-                    .collect()
-            })
+        git_stdout(root, &["ls-files", "-z", "--", "docs"]).map(|out| {
+            String::from_utf8_lossy(&out)
+                .split('\0')
+                .filter(|name| !name.is_empty())
+                .map(String::from)
+                .collect()
+        })
     } else {
         None
     };
@@ -127,7 +122,13 @@ fn collect_doc_markdown_files(root: &Path) -> Vec<std::path::PathBuf> {
             let Ok(rel) = p.strip_prefix(root) else {
                 return false;
             };
-            let rel = rel.to_string_lossy().replace('\\', "/");
+            // Join components with `/`, as git names them; a backslash inside
+            // a Unix file name stays part of the name.
+            let rel = rel
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
             tracked.contains(&rel)
         })
         .collect()
@@ -172,88 +173,88 @@ pub fn extract_public_surface_identifiers(text: &str) -> Vec<String> {
     idents.into_iter().collect()
 }
 
-fn rename_source(root: &Path, range: &str, rel_path: &str) -> Option<String> {
+/// Git's stdout for `args` run in `root`; `None` when git cannot start or
+/// exits non-zero.
+fn git_stdout(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = std::process::Command::new("git")
-        .args(["diff", "-M", "--name-status", "--diff-filter=R", range])
+        .args(args)
         .current_dir(root)
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|line| {
-            let fields: Vec<_> = line.split('\t').collect();
-            (fields.len() == 3 && fields[2] == rel_path).then(|| fields[1].to_string())
-        })
+    out.status.success().then_some(out.stdout)
+}
+
+/// The old path of `rel_path` when the range renames it. Reads `-z` records
+/// (`R<score>`, old, new), whose names git never quotes.
+fn rename_source(root: &Path, range: &str, rel_path: &str) -> Option<String> {
+    let out = git_stdout(
+        root,
+        &[
+            "diff",
+            "--no-color",
+            "-M",
+            "-z",
+            "--name-status",
+            "--diff-filter=R",
+            range,
+        ],
+    )?;
+    let text = String::from_utf8_lossy(&out);
+    let fields: Vec<&str> = text.split('\0').collect();
+    fields
+        .chunks(3)
+        .find(|record| record.len() == 3 && record[2] == rel_path)
+        .map(|record| record[1].to_string())
 }
 
 fn watched_added_lines(root: &Path, rel_path: &str) -> String {
     if root.join(".git").exists() {
-        let tracked = std::process::Command::new("git")
-            .args(["ls-files", "--error-unmatch", "--", rel_path])
-            .current_dir(root)
-            .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false);
+        let tracked = git_stdout(
+            root,
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--error-unmatch",
+                "--",
+                rel_path,
+            ],
+        )
+        .is_some();
         let mut added = Vec::new();
-        let mut inspected = false;
-        // Shared committed baseline (connector::committed_diff_range):
-        // @{u}..HEAD, else origin/main..HEAD, else no committed range —
-        // deliberately no silent HEAD~1..HEAD degradation.
+        // Shared committed baseline: see connector::committed_diff_range for
+        // the order — deliberately no silent HEAD~1..HEAD degradation.
         let range = crate::workflow::connector::committed_diff_range(root);
-        let mut diff_paths = vec![rel_path.to_string()];
-        if let Some(source) = range
-            .as_deref()
-            .and_then(|range| rename_source(root, range, rel_path))
-            .or_else(|| rename_source(root, "HEAD", rel_path))
-        {
-            // Both endpoints are required for Git to recognize pure renames.
-            diff_paths.insert(0, source);
-        }
-        let mut diffs: Vec<Vec<String>> = Vec::new();
-        if let Some(range) = &range {
+        // The committed range (when known), then HEAD against the working
+        // tree. Each comparison finds its own rename source: a name renamed
+        // away in the commits may be reused by an unrelated working file.
+        let comparisons: Vec<&str> = range.as_deref().into_iter().chain(["HEAD"]).collect();
+        let mut inspected = false;
+        for spec in comparisons {
+            let source = rename_source(root, spec, rel_path);
             let mut args = vec![
-                "diff".into(),
-                "-U0".into(),
-                "-M".into(),
-                range.clone(),
-                "--".into(),
+                "--literal-pathspecs",
+                "diff",
+                "--no-color",
+                "-U0",
+                "-M",
+                spec,
+                "--",
             ];
-            args.extend(diff_paths.clone());
-            diffs.push(args);
-        }
-        let mut args = vec![
-            "diff".into(),
-            "-U0".into(),
-            "-M".into(),
-            "HEAD".into(),
-            "--".into(),
-        ];
-        args.extend(diff_paths);
-        diffs.push(args);
-        for args in diffs
-            .iter()
-            .map(|v| v.iter().map(|s| s.as_str()).collect::<Vec<_>>())
-        {
-            if let Ok(out) = std::process::Command::new("git")
-                .args(&args)
-                .current_dir(root)
-                .output()
-            {
-                if out.status.success() {
-                    inspected = true;
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        if line.starts_with('+') && !line.starts_with("+++") {
-                            added.push(line[1..].to_string());
-                        }
+            // Both endpoints are required for Git to recognize pure renames.
+            args.extend(source.as_deref());
+            args.push(rel_path);
+            if let Some(out) = git_stdout(root, &args) {
+                inspected = true;
+                for line in String::from_utf8_lossy(&out).lines() {
+                    if line.starts_with('+') && !line.starts_with("+++") {
+                        added.push(line[1..].to_string());
                     }
                 }
             }
         }
         // Successful Git inspection is authoritative, including deletion-only
-        // diffs. Only new/untracked files or failed Git inspection fall back.
+        // diffs. Only new/untracked files, or a tracked file whose every
+        // comparison failed, fall back to the whole file.
         if tracked && inspected {
             return added.join("\n");
         }
@@ -273,9 +274,6 @@ pub fn evaluate_doc_gate(
     let changed_paths = changed_paths_override.unwrap_or_else(|| connector.changed_paths(root));
 
     let mut violations: Vec<DocViolation> = Vec::new();
-    let checked_tiers: usize;
-    let checked_rules: usize;
-
     // 3. Load docs/manifest.json; missing or invalid JSON fails the gate.
     let manifest = match load_manifest(root) {
         Ok(m) => m,
@@ -318,16 +316,14 @@ pub fn evaluate_doc_gate(
                     detail: format!("unclassified docs directory '{}' at docs/ root", name),
                 });
             }
-        } else if path.is_file() {
-            if !manifest.allowed_root_files.iter().any(|f| f == &name) {
-                hygiene_failed = true;
-                violations.push(DocViolation {
-                    rule_id: "tier-layout".to_string(),
-                    kind: "unclassified_root_file".to_string(),
-                    path: path.to_string_lossy().to_string(),
-                    detail: format!("unclassified docs file '{}' at docs/ root", name),
-                });
-            }
+        } else if path.is_file() && !manifest.allowed_root_files.iter().any(|f| f == &name) {
+            hygiene_failed = true;
+            violations.push(DocViolation {
+                rule_id: "tier-layout".to_string(),
+                kind: "unclassified_root_file".to_string(),
+                path: path.to_string_lossy().to_string(),
+                detail: format!("unclassified docs file '{}' at docs/ root", name),
+            });
         }
     }
 
@@ -398,7 +394,7 @@ pub fn evaluate_doc_gate(
     }
 
     // 6. Check all 3 tiers.
-    checked_tiers = 3;
+    let checked_tiers: usize = 3;
     for (tier_name, tier_spec) in [
         ("vision", &manifest.tiers.vision),
         ("features_api", &manifest.tiers.features_api),
@@ -433,7 +429,7 @@ pub fn evaluate_doc_gate(
     }
 
     // 7. Evaluate surface rules.
-    checked_rules = manifest.surface_rules.len();
+    let checked_rules = manifest.surface_rules.len();
     for rule in &manifest.surface_rules {
         if !["vision", "features_api", "extend"].contains(&rule.tier.as_str()) {
             violations.push(DocViolation {
@@ -882,12 +878,10 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn committed_surface_change_without_doc_update_blocks_on_production_path() {
-        // No changed_paths_override: the gate must see a real committed
-        // changed set (baseline pinned at refs/remotes/origin/main).
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
+    /// A repo whose rule `test-rule-1` requires `docs/vision/target_doc.md`
+    /// to change whenever `src/server.rs` does, committed once with
+    /// `refs/remotes/origin/main` at that baseline.
+    fn co_change_fixture(root: &Path) {
         let docs_dir = root.join("docs");
         std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
         std::fs::create_dir_all(docs_dir.join("features-api")).unwrap();
@@ -922,29 +916,27 @@ mod tests {
             ]
         }"###;
         std::fs::write(docs_dir.join("manifest.json"), manifest).unwrap();
-        let run = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(args)
-                .output()
-                .expect("git available in test env");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        run(&["init", "-q"]);
-        run(&["config", "user.email", "worker@example.com"]);
-        run(&["config", "user.name", "worker"]);
-        run(&["add", "."]);
-        run(&["commit", "-q", "-m", "baseline"]);
-        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run_git(root, &["init", "-q"]);
+        run_git(root, &["config", "user.email", "worker@example.com"]);
+        run_git(root, &["config", "user.name", "worker"]);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+
+    #[test]
+    fn committed_surface_change_without_doc_update_blocks_on_production_path() {
+        // No changed_paths_override: the gate must see a real committed
+        // changed set (baseline pinned at refs/remotes/origin/main).
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
         std::fs::write(root.join("src").join("server.rs"), "fn v2() {}\n").unwrap();
-        run(&["add", "."]);
-        run(&["commit", "-q", "-m", "surface change without doc update"]);
+        run_git(root, &["add", "."]);
+        run_git(
+            root,
+            &["commit", "-q", "-m", "surface change without doc update"],
+        );
 
         let report = evaluate_doc_gate(root, None);
         assert!(
@@ -957,6 +949,225 @@ mod tests {
             report.violations.iter().any(|v| {
                 v.kind == "surface_changed_without_doc_update" && v.rule_id == "test-rule-1"
             }),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    /// Commit the fixture's surface and doc change, then pin it as the
+    /// branch's last push (`refs/remotes/origin/feat`, set as `@{u}`).
+    fn pushed_surface_and_doc_change(root: &Path) {
+        run_git(root, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(root.join("src").join("server.rs"), "fn v2() {}\n").unwrap();
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface, v2.",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface and doc"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+        run_git(root, &["remote", "add", "origin", &root.to_string_lossy()]);
+        run_git(root, &["branch", "-q", "--set-upstream-to=origin/feat"]);
+    }
+
+    #[test]
+    fn a_doc_updated_before_the_last_push_still_counts() {
+        // The range is the branch's own changes from its merge-base with
+        // origin/main, not @{u}..HEAD: a later commit that touches only the
+        // surface (a moved test) must not lose the doc update pushed earlier.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        pushed_surface_and_doc_change(root);
+        std::fs::write(root.join("src").join("server.rs"), "fn v3() {}\n").unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface only"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report.passed,
+            "a doc updated earlier on the branch must satisfy the co-change rule: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_surface_change_merged_in_from_main_is_not_the_branch_change() {
+        // main changes the surface without the doc; the branch merges main.
+        // Only the branch's own changes against the fetched origin/main are
+        // judged, so main's change is not charged to it.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        pushed_surface_and_doc_change(root);
+        run_git(
+            root,
+            &["checkout", "-q", "-b", "upstream-main", "origin/main"],
+        );
+        std::fs::write(root.join("src").join("other.rs"), "fn other() {}\n").unwrap();
+        std::fs::write(
+            root.join("src").join("server.rs"),
+            "fn v1() {}\nfn main_only() {}\n",
+        )
+        .unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "main changes the surface"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run_git(root, &["checkout", "-q", "feat"]);
+        // Take the branch's version of server.rs in the merge so the
+        // branch's net change stays its own surface-and-doc change.
+        run_git(
+            root,
+            &["merge", "-q", "--no-edit", "-X", "ours", "origin/main"],
+        );
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            !report.changed_paths.iter().any(|p| p == "src/other.rs"),
+            "main's own change must not be in the branch's changed set: {:?}",
+            report.changed_paths
+        );
+        assert!(
+            report.passed,
+            "unexpected violations: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn renaming_a_watched_file_away_still_needs_a_doc_update() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        run_git(root, &["mv", "src/server.rs", "src/service.rs"]);
+        run_git(root, &["commit", "-q", "-m", "rename the watched file"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(report.changed_paths.iter().any(|p| p == "src/server.rs"));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn an_uncommitted_rename_of_a_watched_file_still_needs_a_doc_update() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        run_git(root, &["mv", "src/server.rs", "src/service.rs"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(report.changed_paths.iter().any(|p| p == "src/server.rs"));
+        assert!(report.changed_paths.iter().any(|p| p == "src/service.rs"));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    fn git_out(root: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    fn commit_surface_change(root: &Path) {
+        std::fs::write(root.join("src").join("server.rs"), "fn v2() {}\n").unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface change"]);
+        run_git(root, &["commit", "-q", "--allow-empty", "-m", "later"]);
+    }
+
+    #[test]
+    fn an_unrelated_origin_main_is_compared_by_tree() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        // origin/main holds the same tree with no shared history, as in a
+        // shallow or unrelated clone: there is no merge base.
+        let tree = git_out(root, &["rev-parse", "HEAD^{tree}"]);
+        let orphan = git_out(root, &["commit-tree", &tree, "-m", "unrelated"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", &orphan]);
+        commit_surface_change(root);
+
+        assert_eq!(
+            crate::workflow::connector::committed_diff_range(root).as_deref(),
+            Some("refs/remotes/origin/main..HEAD")
+        );
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn without_origin_main_the_upstream_is_the_range() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        run_git(root, &["branch", "base"]);
+        run_git(root, &["branch", "--set-upstream-to=base"]);
+        commit_surface_change(root);
+
+        assert_eq!(
+            crate::workflow::connector::committed_diff_range(root).as_deref(),
+            Some("@{u}..HEAD")
+        );
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn without_origin_main_or_upstream_there_is_no_committed_range() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+
+        assert_eq!(crate::workflow::connector::committed_diff_range(root), None);
+    }
+
+    #[test]
+    fn a_local_branch_named_origin_main_does_not_hide_the_branch_change() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        let changed = "fn v2() {}\n";
+        std::fs::write(root.join("src").join("server.rs"), changed).unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface change"]);
+        // `origin/main` alone would name this local branch, at HEAD.
+        run_git(root, &["branch", "origin/main", "HEAD"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
             "expected co-change violation, got {:?}",
             report.violations
         );
@@ -1034,6 +1245,87 @@ mod tests {
         assert!(
             added.is_empty(),
             "pure rename treated existing source as added: {added:?}"
+        );
+    }
+
+    #[test]
+    fn pure_rename_from_a_non_ascii_name_does_not_treat_source_as_added() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src").join("oldé.rs"),
+            "pub trait LegacyTrait {}\n",
+        )
+        .unwrap();
+        init_git_repo(root);
+        run_git(root, &["config", "core.quotePath", "true"]);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run_git(root, &["mv", "src/oldé.rs", "src/new.rs"]);
+        run_git(root, &["commit", "-q", "-m", "pure rename"]);
+
+        let added = watched_added_lines(root, "src/new.rs");
+        assert!(
+            added.is_empty(),
+            "pure rename from a quoted name treated the source as added: {added:?}"
+        );
+    }
+
+    #[test]
+    fn forced_git_colors_do_not_hide_added_lines() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("api.rs"), "fn keep() {}\n").unwrap();
+        init_git_repo(root);
+        run_git(root, &["config", "color.ui", "always"]);
+        run_git(root, &["config", "color.diff", "always"]);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(
+            root.join("src").join("api.rs"),
+            "fn keep() {}\npub fn new_api() {}\n",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "new api"]);
+
+        let added = watched_added_lines(root, "src/api.rs");
+        assert!(
+            added.contains("pub fn new_api()"),
+            "added lines lost to color: {added:?}"
+        );
+    }
+
+    #[test]
+    fn a_reused_old_name_is_not_scanned_as_part_of_a_committed_rename() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src").join("old.rs"),
+            "pub trait LegacyTrait {}\n",
+        )
+        .unwrap();
+        init_git_repo(root);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run_git(root, &["mv", "src/old.rs", "src/server.rs"]);
+        run_git(root, &["commit", "-q", "-m", "pure rename"]);
+        std::fs::write(root.join("src").join("old.rs"), "pub trait Unrelated {}\n").unwrap();
+        run_git(root, &["add", "src/old.rs"]);
+
+        let added = watched_added_lines(root, "src/server.rs");
+        assert!(
+            !added.contains("Unrelated"),
+            "an unrelated file was scanned: {added:?}"
+        );
+        assert!(
+            !added.contains("LegacyTrait"),
+            "the pure rename was scanned: {added:?}"
         );
     }
 
@@ -1151,6 +1443,37 @@ mod tests {
                 .iter()
                 .any(|v| v.kind == "maintainer_machine_path"),
             "tracked doc with machine path must be flagged: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn machine_path_rule_flags_a_tracked_doc_with_a_non_ascii_name() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        let docs_dir = root.join("docs");
+        std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("features-api")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("extend")).unwrap();
+        std::fs::create_dir_all(docs_dir.join("superpowers")).unwrap();
+        write_manifest_support_dirs(&docs_dir, r#"["docs/superpowers"]"#);
+        std::fs::write(
+            docs_dir.join("superpowers").join("caf\u{e9}.md"),
+            "run from /home/kenton/worktree/<id>",
+        )
+        .unwrap();
+        init_git_repo(root);
+        run_git(root, &["config", "core.quotePath", "true"]);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "maintainer_machine_path"),
+            "tracked non-ASCII doc with machine path must be flagged: {:?}",
             report.violations
         );
     }
