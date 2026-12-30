@@ -3442,6 +3442,7 @@ export class NeuroStrataMCPClient {
   /** Flush queued reports for watched folder; false if any remain. */
   async flushWatchedSessionEvents(): Promise<boolean> {
     if (this.pendingRoot === null) return true
+    if (hookReplyIsOut) return false
     return this.flushSessionEvents(this.pendingRoot)
   }
 
@@ -8644,8 +8645,7 @@ async function giveBackRequests(
         ...session,
         forget_request: requests
       },
-      timeoutMs,
-      afterReply(timeoutMs)
+      timeoutMs
     )
     if (requests.includes(FORGET_ALL_MARKER))
       forgetGiveBackEvicted(giveBackKey(namespace, session), evictedAt)
@@ -8672,8 +8672,7 @@ async function settleRequests(
         ...session,
         settled: requests
       },
-      timeoutMs,
-      afterReply(timeoutMs)
+      timeoutMs
     )
   } catch {
     appendBounded(settledPending, giveBackKey(namespace, session), requests)
@@ -9003,11 +9002,6 @@ const HOOKS_WITH_TEXT =
 /** How long a settle or give-back after the reply may take: a lost one only
  *  costs a second copy. */
 const HOOK_AFTER_REPLY_WAIT_MS = 500
-
-/** Such a call leaves a queued start report to the next hook, which can still
- *  show the handoff note its answer names. */
-const afterReply = (timeoutMs?: number) =>
-  timeoutMs === HOOK_AFTER_REPLY_WAIT_MS
 
 /**
  * The Golden Rules block a hook adds to its reply; empty when this context
@@ -10033,6 +10027,11 @@ interface ReplyConfirmation {
 }
 const replyConfirmations: ReplyConfirmation[] = []
 
+/** Set while the calls made after the reply run. They leave a queued start
+ *  report to the next hook, which can still show the handoff note its answer
+ *  names. */
+let hookReplyIsOut = false
+
 /** Called by a per-hook runner before it handles its one event; `false`
  *  turns it back off (tests). */
 export function deferHookReplyConfirmation(on: boolean = true): void {
@@ -10054,7 +10053,12 @@ async function confirmAfterWrite<T extends object>(
  *  is accepted for callers that pass the reply; it is not needed. */
 export async function hookReplyWritten(_reply?: unknown): Promise<void> {
   const pending = replyConfirmations.splice(0)
-  await Promise.all(pending.map(({ confirm }) => confirm()))
+  hookReplyIsOut = true
+  try {
+    await Promise.all(pending.map(({ confirm }) => confirm()))
+  } finally {
+    hookReplyIsOut = false
+  }
 }
 
 /**
@@ -13723,11 +13727,11 @@ function hasCopilotStartHook(projectRoot: string): boolean {
 }
 
 /**
- * The first step of a session start hook in Claude Code and Copilot CLI: they
- * start their MCP server, and with it the daemon, beside this hook and hold the
- * first model call for it. Runs before the start report, so that its answer,
- * the handoffs, is still shown. After a clear or compaction the MCP server runs
- * already and starts no daemon. Copilot CLI runs Claude Code's hooks too, after
+ * The first step of a session start hook in Claude Code, Codex and Copilot CLI:
+ * they start their MCP server, and with it the daemon, beside this hook and
+ * hold the first model call for it. Runs before the start report, so that its
+ * answer, the handoffs, is still shown. After a clear or compaction the MCP
+ * server runs already and starts no daemon. Copilot CLI runs Claude Code's hooks too, after
  * its own, and calls a start `new`: when our Copilot hook waited, that is
  * enough.
  */

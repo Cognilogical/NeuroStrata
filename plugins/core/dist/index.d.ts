@@ -1418,11 +1418,11 @@ export declare function openCodeSessionReport(event: unknown, folder: string, no
  */
 export declare function watchOpenCodeSessions(stream: unknown, folder: string, sessionDir?: string): Promise<void>;
 /**
- * The first step of a session start hook in Claude Code and Copilot CLI: they
- * start their MCP server, and with it the daemon, beside this hook and hold the
- * first model call for it. Runs before the start report, so that its answer,
- * the handoffs, is still shown. After a clear or compaction the MCP server runs
- * already and starts no daemon. Copilot CLI runs Claude Code's hooks too, after
+ * The first step of a session start hook in Claude Code, Codex and Copilot CLI:
+ * they start their MCP server, and with it the daemon, beside this hook and
+ * hold the first model call for it. Runs before the start report, so that its
+ * answer, the handoffs, is still shown. After a clear or compaction the MCP
+ * server runs already and starts no daemon. Copilot CLI runs Claude Code's hooks too, after
  * its own, and calls a start `new`: when our Copilot hook waited, that is
  * enough.
  */

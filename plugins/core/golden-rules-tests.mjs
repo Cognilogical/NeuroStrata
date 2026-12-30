@@ -1445,6 +1445,46 @@ describe('Golden Rules asked from the daemon', () => {
         }
       ))
 
+    it('no call made after the reply sends a queued start report', () => {
+      const daemon = trackedRules([RULE])
+      const giveBack = (args) => ({
+        ...daemon.answer(args),
+        files: (args.files ?? []).map((path) => ({
+          path,
+          memories: [{ id: 'm1', content: 'a fact', delivery_key: 'm1#1' }]
+        }))
+      })
+      return withDaemon(
+        daemon.answer,
+        async ({ core, state }) => {
+          let reports = 0
+          state.onReport = () => reports++
+          core.deferHookReplyConfirmation()
+          await core.handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Read',
+            tool_input: { file_path: 'src/a.ts' },
+            session_id: 's1'
+          })
+          // The stub answers 503, so the report stays queued.
+          await core.lifecycleHookStep('SessionStart', {
+            session_id: 's1',
+            source: 'startup'
+          })
+          assert.ok(reports > 0)
+          reports = 0
+          await core.hookReplyWritten()
+          core.deferHookReplyConfirmation(false)
+          // The file memory's settle call, which has no time limit of its own.
+          assert.equal(daemon.settled.length, 1)
+          assert.equal(reports, 0)
+          await core.rulesForHook({ ...HOOK, room: 9000 })
+          assert.ok(reports > 0, 'the next hook sends it')
+        },
+        { giveBack }
+      )
+    })
+
     it('a session start with no time left still sends the wildcard after the reply', () =>
       withHook([RULE], async ({ core, daemon, written }) => {
         await core.rulesForHook({

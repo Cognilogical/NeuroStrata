@@ -541,7 +541,11 @@ export function hookRunnerRulesTests({
   longRule = 'whole',
   launch = false,
   // The host starts its MCP server, and so the daemon, beside this hook.
-  waitsForStart = false
+  waitsForStart = false,
+  // The start report and the rules share one short deadline: what a slow
+  // report leaves out comes with the prompt hook, still before the first
+  // request.
+  oneDeadline = false
 }) {
   const RULE = { id: 'rule-1', text: 'claim a task first' }
   const FILE_RULE = 'a rule only the session file has'
@@ -791,7 +795,9 @@ export function hookRunnerRulesTests({
     // The daemon takes longer over its first report than the report may take.
     const lateStart = async ({ state, hook }) => {
       state.dropReports = 1
-      return text(await hook('SessionStart'))
+      const shown = text(await hook('SessionStart'))
+      if (!oneDeadline) return shown
+      return shown + text(await hook('UserPromptSubmit'))
     }
 
     test(`${label}: a note that only the rules call brings is shown after the rules, once`, () =>

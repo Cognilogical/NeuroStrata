@@ -357,6 +357,9 @@ async function main() {
   }
   const name = eventName(event)
   let out
+  const waitedFrom = performance.now()
+  await mod.waitForStartingDaemon?.(HARNESS, name, event)
+  const waited = performance.now() - waitedFrom
   // Codex names no earlier session on `/clear`; its own process, the same
   // across `/clear` and different per session, is the key that pairs them.
   const lifecycleEnv =
@@ -400,8 +403,9 @@ async function main() {
 ${lifecycleText}`
       : lifecycleText
   }
-  // 0 is when node started: Codex's budget covers that and the imports too.
-  await mod.addHookRules?.(HARNESS, name, event, out, 0)
+  // Codex's budget starts with node, so it covers the imports too, but not the
+  // wait for the daemon.
+  await mod.addHookRules?.(HARNESS, name, event, out, waited)
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }
