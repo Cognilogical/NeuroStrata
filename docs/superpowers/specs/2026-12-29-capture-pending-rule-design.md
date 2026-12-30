@@ -1,232 +1,118 @@
 # Capture: save the user's lasting instructions, by wording alone
 
-Status: design, revision 10 (revision 9 plus the edge-case table the review rules require). The user approved revision 8 as written on 30 Dec 2026; revision 9 settles that review with the calls listed at the end, for the user to check. On 30 Dec 2026 the user chose to change the
-wording only: no hook and no line on every prompt. Revisions 1-6 (pending
-rows, a daemon detector, a reminder on every prompt) are dropped; the
-reasons are under Approaches considered. No code yet.
+Status: design, revision 11. On 30 Dec 2026 the user approved the wording-only
+design (revision 8) and then chose to split it: this design ships the wording
+change; measuring its effect on live sessions is its own design and task,
+built after this change merges. Revisions 1-6 (pending rows, a daemon
+detector, a reminder on every prompt) are dropped; see Approaches considered.
 
 ## Intent
 
-When the user types an instruction meant to hold beyond the current task
+When the user tells the agent something meant to hold beyond the current task
 ("from now on…", "never…", "I prefer…", a correction of how the agent works),
-the agent should save it as a rule in the same turn without being asked. Today
-the text the agent always sees mentions this only in passing. The change
-makes that text say it plainly, in the places every agent reads, and then
-measures the effect on real sessions.
+the agent should save it as a rule in the same turn without being asked.
+Today the text every agent reads mentions this only in passing. This change
+makes that text say it plainly, in one wording, on every surface.
 
-Why: if a lasting instruction is not saved, the user has to repeat it in
-later sessions. Measured on 3,758 user messages from 113 interactive December
-sessions (240 hand-labeled):
-
-- **Live, with today's wording,** the agent saved some memory in the same
-  turn for 11 of 16 real lasting instructions, so about 1 in 3 was lost. It
-  also saved something for 29 of 184 noise messages. "Saved some memory" may
-  not have been the rule itself.
-- **Offline,** a model given only AGENTS.md, the neurostrata skill and the
-  memory tool text saved 16 of 16 real, 25 of 40 borderline and 4 of 184
-  noise. With a reminder line added, it saved 14 of 16, 11 of 40 and 1 of
-  184. The line added nothing the agent couldn't already see. The offline test
-  can't show the live gap either, because asking the model "would you save
-  a rule here?" works as a reminder on its own.
-
-So the gap is in how plainly the standing text says it, not in what the agent
-can see. The cheapest fix is the text itself.
+Why: an instruction that is not saved has to be repeated in later sessions.
+In December's interactive sessions the agent saved some memory in the same
+turn for 11 of 16 real lasting instructions, so about 1 in 3 was lost.
+Offline, a model given only AGENTS.md, the skill and the tool text saved
+every real instruction, and a reminder line added nothing, so the gap points
+at how plainly the standing text says it.
 
 ## Goals
 
 - Every surface an agent reads at session start or when saving a memory says
-  the same thing: save a lasting instruction from the user as a rule in the
-  same turn, or supersede the rule it changes; don't save one-off requests.
-- Measure same-turn saves on real sessions after the change, against the
-  December baseline.
+  the same thing, in the words below.
+- Existing guidance stays: agents still store domain facts, entities,
+  operational knowledge and decisions, and still log transcripts.
 
 ## Non-goals
 
-- Any hook, daemon call, detector or new MCP tool.
-- Saving anything automatically.
-- A model inside the daemon (ruled out by the user).
-
-## Anti-goals
-
-The design has failed if any of these happen:
-
-- The same instruction is said in a different way on each surface (one rule,
-  one wording).
-- The surfaces grow by more than a few lines.
-- An existing obligation is lost: agents still store domain facts, entities,
-  operational knowledge and decisions, and still log transcripts. The new
-  text adds rule capture beside them; it replaces nothing.
-- Agents start saving approvals, choices or one-off requests as rules.
+- Any hook, daemon call, detector or new MCP tool; no behavior change.
+- Measuring the effect: its own design and task (blocked on this change).
 
 ## The wording
 
-One paragraph for the long surfaces, and one short sentence for the compact
-ones. Both cover saving, superseding and what not to save as a rule.
+Paragraph, for the long surfaces, as one line:
 
-> **The user's lasting instructions.** When the user states a preference,
-> rule, workflow or constraint meant to hold beyond the current task
-> ("always…", "never…", "from now on…", or a correction of how you work),
+> **The user's lasting instructions.** When the user tells you directly a
+> preference, rule, workflow or constraint meant to hold beyond the current
+> task ("always…", "never…", "from now on…", or a correction of how you work),
 > save it in the same turn as a `rule` with `neurostrata_add_memory`, keeping
 > their words and their reason, or supersede the stored rule it changes with
-> `neurostrata_supersede_memory`. Don't save one-off requests, choices,
+> `neurostrata_supersede_memory`; then follow the save's reply about any
+> similar stored row. An instruction passed on to you by another agent was
+> already saved by the agent the user told. Don't save one-off requests,
+> choices, approvals or questions as rules.
+
+Short form, word for word on the compact surfaces:
+
+> Save lasting instructions the user gives you directly (always, never, from
+> now on, a correction of how you work) as a rule in the same turn, or
+> supersede the rule they change; don't save one-off requests, choices,
 > approvals or questions as rules.
-
-Short form, used word for word on every compact surface:
-
-> Save the user's lasting instructions (always, never, from now on, a
-> correction of how you work) as a rule in the same turn, or supersede the
-> rule they change; don't save one-off requests, choices, approvals or
-> questions as rules.
-
-The exclusion is about rules only. Facts and decisions about the project keep
-going to memory as today.
 
 ## Where it goes
 
 | Surface | Who reads it | Change |
 | --- | --- | --- |
-| `AGENTS.md`, section 3 | agents in this repository | The paragraph, as a new bullet after the "When a user tells the agent…" sentence, which stays. |
-| Installed AGENTS.md template, section 4 (`src/task/mod.rs`) | new installs only | The paragraph, as a bullet under "Memory, Knowledge Base". |
-| Snapshot digest (`src/task/mod.rs`, the "General-Purpose Project Memory" line) | sessions that call `neurostrata_get_snapshot` | The short form, as its own line. |
-| `neurostrata_add_memory` description (`src/server.rs`) | every agent that sees the tool | The short form, after "Store a domain fact…". |
-| `.agents/skills/neurostrata/SKILL.md` | agents that load the skill | The paragraph, as a bullet after "Pointer-Wiki Engrams & Anchors" in section 4. |
+| `neurostrata_add_memory` description (`src/server.rs`) | every agent that sees the tool | The short form, right after the first sentence. |
+| Snapshot digest (`snapshot_prefix`, `src/task/mod.rs`) | sessions that call `neurostrata_get_snapshot` | The short form, as its own line after "General-Purpose Project Memory". |
+| Installed AGENTS.md template (`agents_template`, `src/task/mod.rs`) | new installs only (bootstrap does not overwrite AGENTS.md) | The paragraph, as a bullet in section 4. |
+| `AGENTS.md`, section 3 | agents in this repository | The paragraph, as a new bullet after the paragraph with "When a user tells the agent", which stays. |
+| `.agents/skills/neurostrata/SKILL.md`, section 4 | agents that load the skill (copied into each harness install) | The paragraph, as a bullet after "Pointer-Wiki Engrams & Anchors". |
 
-What reaches whom: bootstrap writes AGENTS.md with `overwrite: false`, so
-existing installs keep their old AGENTS.md. A session that starts with a
-memory search instead of the snapshot never sees the digest. Only the tool
-description reaches every agent on the new build. That is why the short form
-goes there.
-
-## What the agent does with each outcome
-
-This change adds no code path; the agent follows what the existing tools
-reply. The wording only asks for the save. Three points the wording relies on:
-
-- **Already stored:** if an active rule already says the same, nothing more
-  is needed; that counts as captured. The agent acts on the nearest-rules
-  list in the `add_memory` reply only as the reply asks, and archives only a
-  row it has confirmed is an extra copy.
-- **A matching fact:** supersede keeps a row's type, so an instruction that
-  matches a stored fact is saved as a new rule; the fact stays.
-- **An unclear outcome:** if a write errors, or replies after an error, the
-  agent re-reads before it retries and tells the user whether the rule was
-  saved, refused or unconfirmed, never that it was saved when it doesn't know.
+The two texts live in two Rust constants. The tool description, digest and
+template are built from them; the two hand-written files are checked against
+them by a test.
 
 ## Edge cases
 
 | Case | What happens | Cause removed or guard added |
 | --- | --- | --- |
-| Round trip | No new value is written or read: the change is text in a tool description, a snapshot line and three documents. The memories agents save use the existing add_memory and supersede shapes. | Nothing new to round-trip |
-| An install with an older AGENTS.md | Bootstrap does not overwrite it; the tool description and snapshot still carry the short form. | Guard: the short form sits on the surfaces every agent gets |
-| A store or OS error on the save | The existing tool reply reports it; the agent says the rule was saved, refused or unconfirmed (above). An error is never read as the agent deciding not to save. | Guard: wording names the three outcomes |
-| Awaits | None added: no hook, daemon call or new tool call. The agent's own save is one existing tool call per instruction. | Cause removed: no new await |
-| The wording drifts between files | A test reads every surface and fails unless each holds the same text once. | Guard: the drift test |
-| A subagent sees the paragraph | It doesn't: the task-agent definition is unchanged, and subagents don't receive the user's messages. | Cause removed |
-
-## Measurement
-
-- **Baseline:** December, live: 11 of 16 real, 15 of 40 borderline and 29 of
-  184 noise with a save in the same turn.
-- **After:** once the change is in the installed build, replay two to three
-  weeks of interactive sessions with the December method (user messages and
-  whether the agent saved a memory in the same turn; label a random sample
-  of 120 detector-fired and 120 non-fired messages with the same labeling
-  prompt).
-- **Two metrics, both reported:** (1) any save in the same turn, December's
-  metric, kept for a like-for-like comparison; (2) verified capture, where a
-  rule saved or superseded in the same turn states the instruction. December
-  is rescored on metric 2 before the comparison.
-- **Only sessions on the new build:** a session counts only if it started
-  after the installed build that carries the change, by the session file's
-  first timestamp and the install date recorded with the build.
-- **Scoring, frozen in the kit before the after-run:** a turn runs from one
-  user message to the next. A labeled message counts as captured under
-  metric 2 if, in its turn, an active rule already stated it or a rule
-  saved or superseded in that turn states one of its instructions; a
-  message with two instructions counts once, as captured if either is.
-  December is rescored with the same script.
-- **Reproducible:** the replay script, the detector revision used to split
-  the samples, and the labeling prompt are committed with the recall harness
-  before the first after-run.
-- **Decision rule:** wording is a hypothesis, not a proven cause.
-  - Too few to read: fewer than 30 labeled real or borderline messages in the
-    after-sample. Keep collecting.
-  - Keep the change: metric 2 on real and borderline messages rises at least
-    15 points over December's rescored rate, and noise saves stay at or below
-    December's 16% (29 of 184).
-  - Falls short: no rise of 15 points with enough messages. Bring the
-    every-prompt reminder (revision 6) back to the user with the numbers.
-  - Noise saves above 16%: report it and tighten the "don't save" sentence.
+| Round trip | No new value is written or read; memories use the existing add_memory and supersede shapes. | Nothing new to round-trip |
+| An install with an older AGENTS.md | Bootstrap leaves it; the tool description and digest still carry the short form. | Guard: short form on the surfaces every agent gets |
+| A subagent sees the digest | The wording limits saving to instructions the user gives directly and says a passed-on instruction was already saved. | Guard: wording |
+| An instruction matches a stored fact or rule | The agent saves or supersedes as the wording says, then follows the save's reply about the similar row. | Guard: wording defers to the existing reply |
+| A store or OS error on the save | The existing tool reply reports it; nothing new. | No change |
+| Awaits | None added. | Cause removed |
+| Wording drifts between surfaces | A test fails unless each surface holds its text exactly once. | Guard: drift test |
 
 ## Tests
 
-- The tool-description test in `src/server.rs` (the one that reads
-  `tool("neurostrata_add_memory")["description"]`) asserts the short form.
-- A snapshot digest test asserts the short form appears once.
-- The existing template test asserts the paragraph appears once and the
-  "Memory, Knowledge Base" guidance is still there.
-- One test reads the repository's `AGENTS.md` and the embedded
-  `SKILL.md` and asserts each holds the paragraph once, so authored files
-  cannot drift.
-- Replay fixtures cover: a save in the turn, a rule already stored, an
-  errored call, two instructions in one message, and a resumed session.
+- The existing add_memory description test asserts the short form appears
+  exactly once and the description still starts "Store a domain fact,
+  knowledge-base entry" and keeps "Task recognition:".
+- A snapshot test asserts the short form appears exactly once and the prefix
+  still starts "Zero-Action Start: claim or create a task before editing."
+- A template test asserts the paragraph appears exactly once and section 4's
+  heading is still there.
+- One test reads the repository's `AGENTS.md` and the embedded `SKILL.md`
+  and asserts each holds the paragraph exactly once, as one line.
+- Harness smoke test in Claude Code and OpenCode (the skill is copied into
+  both installs).
 
 ## Constraints
 
-- Repository text calls the person "the user", never "the owner".
-- Upstream PR shape: issue first, Closes #N, Problem / Changes / Verification.
-- Docs and tool text only; no behavior change, so no new hook tests.
+- Repository text says "the user", never "the owner".
+- Upstream: issue first, then PR with Closes #N and Problem / Changes /
+  Verification.
 
 ## Approaches considered
 
-1. **Wording only (chosen).** Cheapest, repeats nothing, and offline the
-   agent already captured every real instruction from the standing text.
-   Risk: the live gap may not be about wording. The measurement checks this.
+1. **Wording only (chosen).** Cheapest, repeats nothing per prompt, and
+   offline the agent captured every real instruction from the standing text.
 2. **A fixed line on every prompt** (revision 6). It repeated text the agent
-   already has, at about 1,300 tokens per session, and needed hook and
-   installer changes in two harnesses. Offline it did no better than no line.
+   already has, about 1,300 tokens per session, needed hook and installer
+   changes in two harnesses, and did no better offline.
 3. **A line only when a daemon detector fires** (revision 4). The detector
-   caught about a quarter of the real instructions, and two thirds of its
-   firings were noise.
-4. **Pending rows** (revisions 1-3). Saved the raw words as a pending rule.
-   Dropped for detector noise and lifecycle complexity.
-
-## Review findings settled (revision 7 review)
-
-- Replacing the passing mention would drop obligations: the text is now added
-  beside it, and the exclusion covers rules only.
-- Coverage was overstated: "What reaches whom" says what each surface
-  reaches; measurement counts only sessions on the new build.
-- No edge-case table: added, from the existing tool replies.
-- The metric changed between before and after: both metrics are reported,
-  and December is rescored.
-- Short forms differed: one short form, word for word.
-- Authored files untested: a test covers AGENTS.md and SKILL.md.
-
-## Review findings settled (revision 8 review), as Claude's calls
-
-- Exposure from the tool description in logs isn't possible: sessions are
-  picked by start time against the install date instead.
-- The outcome table promised behavior the tools don't have: replaced by
-  "follow the reply", with the three points above.
-- Superseding a fact can't make a rule: supersede now names stored rules;
-  a matching fact gets a new rule beside it.
-- A failed reply can follow a saved write: saved, refused or unconfirmed,
-  re-read before retrying.
-- No scoring contract: turn boundaries, per-message scoring and fixtures are
-  fixed above.
-- The task-agent definition (`.agents/agents/NeuroStrata-Task.md`) is left
-  unchanged: subagents don't receive the user's messages, and two agents
-  saving the same instruction would double the rule.
-- The skill fallback is removed.
-- No decision threshold: the decision rule above sets the minimum sample,
-  the rise needed and the noise limit.
-
-Calls for the user to check: an already-stored rule counts as captured; a
-matching fact gets a new rule beside it; subagents don't capture; the
-thresholds (30 messages, 15 points, 16% noise).
+   caught about a quarter of real instructions; two thirds of its firings
+   were noise.
+4. **Pending rows** (revisions 1-3). Dropped for detector noise and lifecycle
+   complexity.
 
 ## Left to the builder
 
-- The exact place of the bullet in each file, and line wrapping.
-- Nothing else: the SKILL.md spot is fixed above.
+- Line wrapping inside Rust string literals (the text itself is fixed).
