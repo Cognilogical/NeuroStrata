@@ -1,6 +1,6 @@
 # Capture: save the user's lasting instructions, by wording alone
 
-Status: design, revision 13 (the similar-row sentence removed; the existing save reply governs). On 30 Dec 2026 the user approved the wording-only
+Status: design, revision 14 (last wording and test fixes; further review findings that do not show the approach is wrong go to the build's own review). On 30 Dec 2026 the user approved the wording-only
 design (revision 8) and then chose to split it: this design ships the wording
 change; measuring its effect on live sessions is its own design and task,
 built after this change merges. Revisions 1-6 (pending rows, a daemon
@@ -46,16 +46,16 @@ Paragraph, for the long surfaces, as one line:
 > preference, rule, workflow or constraint meant to hold beyond the current
 > task ("always…", "never…", "from now on…", or a correction of how you work),
 > save it in the same turn as a `rule` with `neurostrata_add_memory`, keeping
-> their words and their reason, or supersede the stored rule it changes with
+> its meaning and the user's reason, or supersede the stored rule it changes with
 > `neurostrata_supersede_memory`. Don't save one-off requests, choices,
 > approvals or questions as rules.
 
 Short form, word for word on the compact surfaces:
 
 > Save lasting instructions the user gives you directly (always, never, from
-> now on, a correction of how you work) as a rule in the same turn, or
-> supersede the rule they change; don't save one-off requests, choices,
-> approvals or questions as rules.
+> now on, a correction of how you work) as a rule in the same turn, with
+> their meaning and reason, or supersede the rule they change; don't save
+> one-off requests, choices, approvals or questions as rules.
 
 ## Where it goes
 
@@ -81,6 +81,7 @@ them by a test.
 | An instruction matches a stored rule or fact | Unchanged: the existing `add_memory` reply (saved, refused, nearest similar rows and its advice) governs; this change adds nothing about it. | No change |
 | A store or OS error on the save | The existing tool reply reports it; nothing new. | No change |
 | Awaits | None added. | Cause removed |
+| The skill copy in an install | Copied by the existing installer, unchanged by this design (content compare, warnings on a failed write); an older binary can restore the older text, as for any skill change. | No change |
 | Wording drifts between surfaces | A test fails unless each surface holds its text exactly once. | Guard: drift test |
 
 ## Tests
@@ -94,7 +95,9 @@ them by a test.
 - A template test asserts the paragraph appears exactly once, between the
   section 4 heading and the section 5 heading.
 - One test reads the repository's `AGENTS.md` and the embedded `SKILL.md`
-  and asserts each holds the paragraph exactly once, as one line.
+  and asserts each holds `- ` plus the paragraph exactly once, as one line,
+  on the line right after its named anchor ("When a user tells the agent"
+  paragraph; the "Pointer-Wiki Engrams & Anchors" bullet).
 - Harness smoke test in Claude Code and OpenCode, the two harnesses that get
   their own copy of the skill.
 
