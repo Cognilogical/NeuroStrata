@@ -532,8 +532,8 @@ async fn rules_a_ruling_may_change(
         // first round included) means the search ran out; keep accumulated
         // rows and stop. A short page alone is not proof of exhaustion -- a
         // backend may cap a page below the requested limit while later rows
-        // exist -- so only a round with no more hits (or the widest fetch)
-        // ends the loop.
+        // exist -- so the loop ends on twelve candidates, a round with no
+        // more hits, or the widest fetch, never on a short page.
         if found.len() >= RULING_RELATED_LIMIT * 4
             || hit_count <= previous_hits
             || fetch >= RULING_SEARCH_FETCH_MAX
