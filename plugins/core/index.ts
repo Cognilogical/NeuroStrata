@@ -3466,6 +3466,9 @@ export class NeuroStrataMCPClient {
     string,
     { result: SessionEventResult; hung: boolean }
   >()
+  /** Queued reports that wait here for their turn, by id, with the answer if a
+   *  flush of this client sent one meanwhile. */
+  private readonly waiting = new Map<string, SessionEventResult | undefined>()
   /** Sessions with a report that the queue file did not take. */
   private readonly unsaved = new Set<string>()
   /** The last flush before a call; it can outlast that call's time limit. */
@@ -3789,13 +3792,17 @@ export class NeuroStrataMCPClient {
         !this.token
       ) !== null
     const owned = (e: PendingSessionEvent): boolean => this.ownsReport(e)
-    // One over the limit: the flush before the send may make room.
-    let saved = save(SESSION_EVENT_PENDING_MAX + 1)
+    // Over the limit if need be: a failed send trims the queue.
+    let saved = save(Number.POSITIVE_INFINITY)
+    this.waiting.set(id, undefined)
     this.queueRoot = projectRoot
     const current = () => bodyAtAge({ at: now, body }, Date.now())
     if (!saved && body.kind !== 'end' && current()) this.unsaved.add(session)
     const keep = (result: SessionEventResult): SessionEventResult => {
-      if (saved) trimPendingSessionEvents(projectRoot, id, owned)
+      // One that still waits here was not tried yet.
+      const tried = (e: PendingSessionEvent): boolean =>
+        owned(e) && !this.waiting.has(e.id)
+      if (saved) trimPendingSessionEvents(projectRoot, id, tried)
       else if ((saved = save(SESSION_EVENT_PENDING_MAX)))
         this.unsaved.delete(session)
       this.flushDue = true
@@ -3810,15 +3817,24 @@ export class NeuroStrataMCPClient {
       return result
     }
     return async () => {
-      const left = await this.sendQueuedReports(
-        projectRoot,
-        reportSessions(body),
-        saved ? id : undefined
-      )
-      const unsent = { ok: false, status: 0 }
-      // A flush sent it while it waited, and kept its handoffs.
-      if (left === 'gone') return unsent
-      if (left === 'own' || left === 'no_answer') return keep(unsent)
+      const flush = () =>
+        this.sendQueuedReports(
+          projectRoot,
+          reportSessions(body),
+          saved ? id : undefined
+        )
+      let left = await flush()
+      const answer = this.waiting.get(id)
+      this.waiting.delete(id)
+      if (left === 'gone') {
+        if (answer) return answer
+        // Another process sent or trimmed it. A second send does no harm: the
+        // daemon knows the event id, and only this answer brings the handoffs.
+        saved = save(Number.POSITIVE_INFINITY)
+        left = await flush()
+      }
+      if (left === 'own' || left === 'no_answer')
+        return keep({ ok: false, status: 0 })
       // The flush above may have waited on slow answers: a report past the
       // window is dropped, not sent for the daemon to stamp at receipt.
       const aged = current()
@@ -3934,6 +3950,7 @@ export class NeuroStrataMCPClient {
         if (isOwn(e)) return 'own'
         return result.answered ? 'others' : 'no_answer'
       }
+      if (this.waiting.has(e.id)) this.waiting.set(e.id, result)
       dropPendingSessionEvent(projectRoot, e.id, now, owned)
       if (e.body.kind !== 'compact') rememberStartHandoffs(e.body, result)
     }

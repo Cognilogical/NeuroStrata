@@ -43,6 +43,7 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         if (state.status === 'hang') return
         reports.push(call.report)
         const reply = {
+          handoffs: state.handoffs,
           ok: state.status === 200,
           did: [],
           skipped: null,
@@ -50,12 +51,16 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
             ? { ok: false, error: 'busy' }
             : {})
         }
-        res.writeHead(state.status, { 'Content-Type': 'application/json' })
-        res.end(
-          JSON.stringify(
-            state.status === 200 ? sessionReportReply(call.id, reply) : reply
+        const answer = () => {
+          res.writeHead(state.status, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify(
+              state.status === 200 ? sessionReportReply(call.id, reply) : reply
+            )
           )
-        )
+        }
+        if (state.takesMs) setTimeout(answer, state.takesMs)
+        else answer()
       })
     })
     return new Promise((done) =>
@@ -707,6 +712,88 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       assert.ok(ids.includes('ses-first'), ids.join())
       assert.ok(!ids.includes('ses-0'), ids.join())
     } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // OpenCode queues each report at once and sends them one after another.
+  for (const kind of ['compact', 'end'])
+    it(`16 ${kind} reports waiting in one process all arrive, once each and in order`, async () => {
+      const d = await daemon(200)
+      const root = folder()
+      try {
+        d.state.takesMs = 200
+        const client = new LifecycleClient({
+          endpoint: d.endpoint,
+          token: null,
+          timeoutMs: 5000
+        })
+        const sessions = Array.from({ length: 16 }, (_, i) => `ses-${i}`)
+        const sends = sessions.map((id) =>
+          client.queueSessionEvent(report(kind, id), root)
+        )
+        for (const send of sends) assert.equal((await send()).ok, true)
+        assert.deepEqual(
+          d.reports.map((r) => r.session_id),
+          sessions
+        )
+        assert.deepEqual(pendingOf(root), [])
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+  it('a failed send trims the queue, but never a report that still waits here', async () => {
+    const d = await daemon(503)
+    const root = folder()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const sends = Array.from({ length: 16 }, (_, i) =>
+        client.queueSessionEvent(report('compact', `ses-${i}`), root)
+      )
+      assert.equal((await sends[0]()).ok, false)
+      assert.equal(await client.recallEpochUnsure('ses-1'), true)
+      for (const send of sends.slice(1)) await send()
+      assert.equal(pendingOf(root).length, SESSION_EVENT_PENDING_MAX)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a waiting start gets its handoffs, whichever process sent it first', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      d.state.handoffs = [{ task_id: 'task-1', note: 'stopped here' }]
+      const make = () =>
+        new LifecycleClient({
+          endpoint: d.endpoint,
+          token: null,
+          timeoutMs: 5000
+        })
+      const client = make()
+      for (const [sender, times] of [
+        [make(), 2],
+        [client, 1]
+      ]) {
+        d.reports.length = 0
+        const send = client.queueSessionEvent(report('start', 'ses-a'), root)
+        assert.equal(await sender.flushSessionEvents(root), true)
+        const result = await send()
+        assert.equal(result.handoffs?.[0].note, 'stopped here')
+        assert.equal(d.reports.length, times)
+        // The daemon knows a repeat by its id.
+        assert.equal(new Set(d.reports.map((r) => r.event_id)).size, 1)
+        assert.deepEqual(pendingOf(root), [])
+      }
+    } finally {
+      d.close()
       rmSync(root, { recursive: true, force: true })
     }
   })

@@ -389,6 +389,9 @@ export declare class NeuroStrataMCPClient {
      *  all. The first send of a new report doesn't count: the hook's next call
      *  tries it once more, for the handoff note in the answer. */
     private readonly failedReports;
+    /** Queued reports that wait here for their turn, by id, with the answer if a
+     *  flush of this client sent one meanwhile. */
+    private readonly waiting;
     /** Sessions with a report that the queue file did not take. */
     private readonly unsaved;
     /** The last flush before a call; it can outlast that call's time limit. */
