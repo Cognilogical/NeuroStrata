@@ -1296,7 +1296,8 @@ describe('Golden Rules asked from the daemon', () => {
       // Without a limit the text alone counts; with one the id and 8 bytes too.
       assert.deepEqual(ask({}), ['r1', 'r2'])
       assert.deepEqual(ask({ max_bytes: 6500 }), ['r1'])
-      assert.equal(ask({ max_bytes: 6501 }), false)
+      assert.deepEqual(ask({ max_bytes: 30720 }), ['r1', 'r2'])
+      assert.equal(ask({ max_bytes: 30721 }), false)
     })
 
     for (const [harness, size] of [
@@ -1347,27 +1348,81 @@ describe('Golden Rules asked from the daemon', () => {
         }
       ))
 
-    for (const [harness, big, mid] of [
-      ['claude', 11000, 8000],
-      ['codex', 9000, 6700]
-    ])
-      it(`every rule behind one over the limit is named on every hook: ${harness}`, () =>
-        withHook(
-          [rule('big', big), rule('mid', mid)],
-          async ({ core, daemon, written }) => {
-            for (let hook = 0; hook < 3; hook++) {
-              const reply = {}
-              const event = { session_id: 's1' }
-              await core.addHookRules(harness, 'PostToolUse', event, reply)
-              assert.match(
-                reply.additionalContext,
-                /count=2 \| ids:big,mid \| not shown in this hook; read it with neurostrata_get_memory\n/
-              )
-              await written()
-            }
-            assertAllAnswered(daemon)
-          }
-        ))
+    /** The texts of successive hooks, each a process of its own. */
+    const hookTexts = async (core, harness, names) => {
+      const texts = []
+      for (const name of names) {
+        const reply = {}
+        const event = { session_id: 's1', source: 'resume' }
+        await core.addHookRules(harness, name, event, reply)
+        await core.hookReplyWritten()
+        core.deferHookReplyConfirmation()
+        texts.push(reply.additionalContext ?? '')
+      }
+      return texts
+    }
+    const TOOLS = Array(3).fill('PostToolUse')
+
+    for (const [name, harness, big, mid] of [
+      ['claude', 'claude', rule('big', 12000), rule('mid', 8000, 'y')],
+      ['codex', 'codex', rule('big', 9000), rule('mid', 7000, 'y')],
+      ['github-cli', 'github-cli', rule('big', 12000), rule('mid', 9000, 'y')],
+      [
+        'claude, both of 2 bytes a letter',
+        'claude',
+        rule('big', 12000, '\u00e8'),
+        rule('mid', 9000, '\u00e9')
+      ]
+    ]) {
+      const count = (texts, { text }) => texts.join('').split(text).length - 1
+
+      it(`a rule behind one over the limit arrives once, and that one stays named: ${name}`, () =>
+        withHook([big, mid], async ({ core, daemon }) => {
+          const texts = await hookTexts(core, harness, TOOLS)
+          assert.ok(texts[0].includes(mid.text), texts[0].slice(0, 300))
+          assert.equal(count(texts, mid), 1)
+          assert.equal(count(texts, big), 0)
+          for (const text of texts.slice(1)) assert.match(text, /ids:big \|/)
+          assertAllAnswered(daemon)
+        }))
+
+      it(`an older daemon refuses the longer limit once, and both stay named: ${name}`, () =>
+        withHook([big, mid], async ({ core, daemon }) => {
+          daemon.maxLimit = 6500
+          const texts = await hookTexts(core, harness, TOOLS)
+          for (const text of texts)
+            assert.match(text, /count=2 \| ids:big,mid \| not shown in this/)
+          assert.equal(daemon.refused.length, 1)
+          assert.ok(daemon.refused[0].max_bytes > 6500)
+          assert.deepEqual(daemon.settled, [])
+          // What the refused call carried is given back all the same.
+          for (const id of daemon.refused[0].forget_request ?? [])
+            assert.ok(daemon.givenBack.includes(id), id)
+          for (const id of daemon.recorded)
+            assert.ok(daemon.givenBack.includes(id), id)
+        }))
+    }
+
+    // The daemon can't leave out the first rule here, so nothing can be
+    // recorded: a start shows the second one, a tool hook would repeat it.
+    it('a wide rule that takes more bytes than the one over the limit arrives at every start', () =>
+      withHook(
+        [rule('big', 12000), rule('wide', 9000, '\u00e9'), RULE],
+        async ({ core, daemon }) => {
+          const wide = '\u00e9'.repeat(9000)
+          const names = ['SessionStart', ...TOOLS, 'SessionStart']
+          const texts = await hookTexts(core, 'claude', names)
+          assert.deepEqual(
+            texts.map((text) => text.includes(wide)),
+            [true, false, false, false, true]
+          )
+          assert.ok(texts.every((text) => text.length <= 10000))
+          assert.equal(texts.join('').split(RULE.text).length, 2)
+          for (const text of texts.slice(1, 4))
+            assert.match(text, /ids:big,wide/)
+          assertAllAnswered(daemon)
+        }
+      ))
 
     it("a subagent without an agent id is recorded under its parent's call, never as the parent", () =>
       withHook([RULE], async ({ core, daemon }) => {
@@ -1920,16 +1975,16 @@ describe('Golden Rules asked from the daemon', () => {
     })
   })
 
-  it('max_bytes is kept within 1 to 6,500', async () => {
+  it('max_bytes is kept within 1 to 30,720', async () => {
     await withDaemon(
       () => okReply(),
       async ({ core, calls }) => {
-        for (const maxBytes of [6501, Infinity, 6500, 10.5, 1, 0, -5, NaN])
+        for (const maxBytes of [30721, Infinity, 6501, 10.5, 1, 0, -5, NaN])
           await core.fetchGoldenRules({ ...tracked, maxBytes })
         await core.fetchGoldenRules(tracked)
         assert.deepEqual(
           calls.map((args) => args.max_bytes),
-          [6500, 6500, 6500, 10, 1, 1, 1, 1, undefined]
+          [30720, 30720, 6501, 10, 1, 1, 1, 1, undefined]
         )
         assert.equal('max_bytes' in calls.at(-1), false)
       }

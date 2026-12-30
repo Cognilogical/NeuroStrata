@@ -486,10 +486,23 @@ export function trackedRules(rules) {
     recorded: [],
     settled: [],
     givenBack: [],
-    held: new Map()
+    held: new Map(),
+    // An older daemon takes 6,500 at most.
+    maxLimit: 30_720,
+    refused: []
   }
   state.answer = (args) => {
     const rulesCall = args.trigger === 'golden_rules'
+    const limit = args.max_bytes
+    // Refused before anything in the call is applied.
+    if (
+      rulesCall &&
+      limit !== undefined &&
+      !(limit >= 1 && limit <= state.maxLimit)
+    ) {
+      state.refused.push(args)
+      return { ok: false, trigger: 'golden_rules', give_backs_applied: false }
+    }
     const key = `${args.session_id}|${args.agent_id ?? ''}`
     const held = state.held.get(key) ?? new Map()
     state.held.set(key, held)
@@ -516,8 +529,6 @@ export function trackedRules(rules) {
       return request !== undefined && state.settled.includes(request)
     }
     const max = args.max_bytes
-    if (max !== undefined && !(max >= 1 && max <= 6500))
-      return { ok: false, trigger: 'golden_rules', give_backs_applied: false }
     const chosen = []
     const notShown = []
     let used = 0

@@ -2810,6 +2810,8 @@ export class NeuroStrataMCPClient {
     /** The last call to end ran into its time limit. In memory only: the next
      *  hook is a new process and asks again. */
     hangs = false;
+    /** The daemon refused a `max_bytes` over 6,500, so it is not asked again. */
+    shortLimitOnly = false;
     /** Project folder with pending lifecycle reports to flush before next call. */
     pendingRoot = null;
     /** Lifecycle reports that empty context, sent but not answered yet. */
@@ -7068,8 +7070,11 @@ const GOLDEN_RULES_MAX_CONTROL_IDS = 64;
 const GOLDEN_RULES_FAILED = 'Golden Rules could not be loaded';
 const GOLDEN_RULES_FAILED_LINE = `${GOLDEN_RULES_FAILED}; they will be sent when NeuroStrata answers.`;
 const GOLDEN_RULES_STALE_LINE = 'NeuroStrata is not answering; these rules may be out of date.';
-/** The largest `max_bytes` the daemon takes; the smallest is 1. */
+/** What a hook asks for first, and all that an older daemon takes as
+ *  `max_bytes`. */
 const GOLDEN_RULES_MAX_BYTES = 6500;
+/** The largest `max_bytes` the daemon takes; the smallest is 1. */
+const GOLDEN_RULES_MAX_BYTES_LIMIT = 30_720;
 /** Reads a golden_rules reply, without `request`. One bad entry fails the
  *  whole reply: a skipped rule would look like a rule that does not exist. */
 function parseGoldenRules(body) {
@@ -7151,7 +7156,7 @@ export async function fetchGoldenRules(opts) {
             ...(!whole && opts.maxBytes !== undefined
                 ? {
                     // NaN is no room either.
-                    max_bytes: Math.max(1, Math.min(GOLDEN_RULES_MAX_BYTES, Math.floor(opts.maxBytes) || 1))
+                    max_bytes: Math.max(1, Math.min(GOLDEN_RULES_MAX_BYTES_LIMIT, Math.floor(opts.maxBytes) || 1))
                 }
                 : {})
         }, left(), whole && !sessionId)));
@@ -7273,7 +7278,8 @@ const RECORD_SHOWN_WAIT_MS = 3000;
  * which the caller drops other text. A whole rule goes before the line that
  * names the rest. A rule over `hardRoom` goes whole with `noHardLimit`;
  * otherwise it stays owed, and a hook that shows no rule names it, given room
- * for one id, and counts the owed ones. Without any limit (`room` Infinity, Copilot CLI's session start) a
+ * for one id, and counts the owed ones. A rule behind such a one that takes
+ * more bytes (non-ASCII text) comes at each start only, unrecorded. Without any limit (`room` Infinity, Copilot CLI's session start) a
  * context that owes every rule takes the whole list at once: the hooks after it
  * have a limit that a long rule never fits.
  * `size` measures text in the unit of the rooms.
@@ -7365,6 +7371,49 @@ export async function rulesForHook(opts) {
         contextEmptied = false;
         return reply;
     };
+    const costOf = ({ id, text }) => Buffer.byteLength(id) + Buffer.byteLength(text) + 8;
+    // One character takes at most 3 bytes; Codex's room is in bytes already.
+    const inBytes = size('\u8a9e') === 3;
+    const askUpTo = async (bytes) => {
+        const client = mcpClient;
+        if (bytes > GOLDEN_RULES_MAX_BYTES && !client?.shortLimitOnly) {
+            const reply = await ask(bytes);
+            if (reply.status === 'ok' || reply.reason !== 'read_failed')
+                return reply;
+            if (client)
+                client.shortLimitOnly = true;
+        }
+        return ask(Math.min(GOLDEN_RULES_MAX_BYTES, bytes));
+    };
+    /** The rules that fit this hook but take more bytes than one before them
+     *  that does not (non-ASCII text); '' without any. No limit leaves that one
+     *  out of a reply, and a reply is recorded as a whole or not at all, so they
+     *  are shown and given back. */
+    const wideRules = async () => {
+        if (mcpClient?.shortLimitOnly)
+            return '';
+        const reply = await askUpTo(GOLDEN_RULES_MAX_BYTES_LIMIT);
+        if (reply.status === 'failed')
+            return '';
+        giveBack(reply);
+        const all = [...reply.rules.map((rule) => rule.id), ...reply.notShown];
+        const block = (rules) => {
+            const ids = rules.map((rule) => rule.id);
+            const notShown = all.filter((id) => !ids.includes(id));
+            return render({ status: 'ok', rules, notShown }, hardRoom);
+        };
+        let blocked = Infinity;
+        let shown = [];
+        for (const rule of reply.rules) {
+            if (inBrief(rule))
+                continue;
+            if (block([rule]) === null)
+                blocked = Math.min(blocked, costOf(rule));
+            else if (costOf(rule) >= blocked && block([...shown, rule]) !== null)
+                shown = [...shown, rule];
+        }
+        return shown.length > 0 ? (block(shown) ?? '') : '';
+    };
     const renderLast = (reply) => {
         const one = reply.status === 'ok' && reply.rules.length === 1;
         return render(reply, one && noHardLimit ? Infinity : hardRoom);
@@ -7377,6 +7426,17 @@ export async function rulesForHook(opts) {
             reply.notShown.length > 0) {
             giveBack(reply);
             return chooseAll();
+        }
+        if (opts.once &&
+            !inBytes &&
+            !noHardLimit &&
+            reply.status === 'ok' &&
+            reply.notShown.length > 0) {
+            const wide = await wideRules();
+            if (wide) {
+                giveBack(reply);
+                return wide;
+            }
         }
         let text = render(reply, room);
         if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
@@ -7391,19 +7451,19 @@ export async function rulesForHook(opts) {
             reply = await ask();
             text = renderLast(reply);
             let ids = [];
+            const roomBytes = inBytes ? hardRoom : 3 * hardRoom;
             // The first of several alone; past one that fits no hook, those behind
-            // it. The daemon takes no limit over 6,500 bytes, so a longer rule
-            // behind such a one stays named only.
+            // it that take fewer bytes.
             while (text === null && reply.status === 'ok' && reply.rules.length > 0) {
-                const [{ id, text: rule }] = reply.rules;
+                const alone = reply.rules.length === 1;
+                const cost = costOf(reply.rules[0]);
                 ids = [...reply.rules.map((each) => each.id), ...reply.notShown];
                 giveBack(reply);
                 if (ids.length === 1)
                     break;
-                const cost = Buffer.byteLength(id) + Buffer.byteLength(rule) + 8;
-                reply = await ask(reply.rules.length > 1 ? cost : Math.min(hardRoom, cost - 1));
+                reply = await askUpTo(alone ? Math.min(roomBytes, cost - 1) : cost);
                 text =
-                    reply.status === 'ok' && reply.rules.length === 0
+                    reply.status === 'failed' || reply.rules.length === 0
                         ? null
                         : renderLast(reply);
             }
@@ -7605,6 +7665,7 @@ async function addOwedRules(harness, name, event, reply, startedAt) {
         deadlineMs: budget - (start ? performance.now() - startedAt : 0),
         undelivered: target.permissionDecision === 'deny',
         start,
+        once: start || kind === 'subagentstart',
         brief: kind === 'subagentstart' ? context : undefined,
         onNone: () => (none = true)
     });
