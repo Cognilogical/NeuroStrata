@@ -11435,6 +11435,10 @@ pub async fn handle_task_update(
         Ok(v) => v,
         Err(e) => return e,
     };
+    let remove_labels = match string_list(&args, "remove_labels") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let blocked_by = match string_list(&args, "blocked_by") {
         Ok(v) => v,
         Err(e) => return e,
@@ -11447,10 +11451,11 @@ pub async fn handle_task_update(
         && priority.is_none()
         && assignee.is_none()
         && add_labels.is_empty()
+        && remove_labels.is_empty()
         && !has_blocked_by
         && !has_parent
     {
-        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, blocked_by, parent_id.".to_string();
+        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, remove_labels, blocked_by, parent_id.".to_string();
     }
 
     // Every field this call can write is judged before the row is loaded or
@@ -11469,6 +11474,9 @@ pub async fn handle_task_update(
         }
         if !add_labels.is_empty() {
             payload.insert("add_labels".to_string(), json!(add_labels));
+        }
+        if !remove_labels.is_empty() {
+            payload.insert("remove_labels".to_string(), json!(remove_labels));
         }
         if has_blocked_by {
             payload.insert("blocked_by".to_string(), json!(blocked_by));
@@ -11562,6 +11570,7 @@ pub async fn handle_task_update(
         || priority.is_some()
         || assignee.is_some()
         || !add_labels.is_empty()
+        || !remove_labels.is_empty()
         || has_blocked_by
         || has_parent;
     if status_change || non_status_change {
@@ -11907,7 +11916,7 @@ pub async fn handle_task_update(
         if let Some(a) = &assignee {
             claim::set_assignee(obj, a);
         }
-        if !add_labels.is_empty() {
+        if !add_labels.is_empty() || !remove_labels.is_empty() {
             let mut labels: Vec<Value> = obj
                 .get("labels")
                 .and_then(|l| l.as_array())
@@ -11918,6 +11927,11 @@ pub async fn handle_task_update(
                     labels.push(json!(label));
                 }
             }
+            // Removed after the adds; a label the task lacks is not an error.
+            labels.retain(|v| {
+                !v.as_str()
+                    .is_some_and(|l| remove_labels.iter().any(|r| r == l))
+            });
             obj.insert("labels".to_string(), Value::Array(labels));
         }
         if has_blocked_by {
@@ -12574,6 +12588,10 @@ async fn task_list_with_warnings(
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return "ERROR: 'assignee' must be a string.".to_string(),
     };
+    let label_filter = match string_list(&args, "labels") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     // A blank query is no filter, as in neurostrata_context_plan.
     // Another type is refused: ignoring it would return the whole listing.
     let query = match args.get("query") {
@@ -12679,6 +12697,20 @@ async fn task_list_with_warnings(
     if let Some(who) = &assignee_filter {
         tasks.retain(|m| {
             claim::legacy_view_of(m.payload.metadata.get("task")).assignee == Some(who.as_str())
+        });
+    }
+    if !label_filter.is_empty() {
+        // A task carrying every label named.
+        tasks.retain(|m| {
+            let labels = m
+                .payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("labels"))
+                .and_then(Value::as_array);
+            label_filter.iter().all(|want| {
+                labels.is_some_and(|ls| ls.iter().any(|l| l.as_str() == Some(want.as_str())))
+            })
         });
     }
     if !include_retired {
