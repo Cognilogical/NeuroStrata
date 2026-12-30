@@ -592,4 +592,32 @@ describe('Golden Rules asked from the daemon', () => {
     assert.match(summary, /task-5/)
     assert.ok(!/\[Rules\]|file rule|Not Shown/u.test(summary), summary)
   })
+
+  it("another session's failing report is tried once per model call", async () => {
+    const projectDir = canonicalTempDir('ns-rules-reports-')
+    mkdirSync(join(projectDir, '.git'))
+    mkdirSync(join(projectDir, '.NeuroStrata'))
+    try {
+      await withDaemon(
+        () => whole([RULE]),
+        async ({ core, state }) => {
+          let reports = 0
+          state.onReport = () => reports++
+          await core.lifecycleHookStep('PreCompact', { session_id: 'ses-a' })
+          const touch = (file) =>
+            core.prefetchMemoriesForFiles(NS, [file], { sessionId: 'ses-b' })
+          for (let call = 0; call < 2; call++) {
+            await ask(core)
+            reports = 0
+            await touch(`src/a${call}.ts`)
+            await touch(`src/b${call}.ts`)
+            assert.equal(reports, 1)
+          }
+        },
+        { projectDir }
+      )
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true })
+    }
+  })
 })

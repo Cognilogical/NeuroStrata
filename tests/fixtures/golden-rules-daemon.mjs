@@ -590,7 +590,7 @@ const NO_CLAIM = 'session not evidenced in reporting folder'
 /** The daemon's reply to a session report, and what the report does to the
  *  record. Without `state.holdsClaim` the session holds no claim. A daemon
  *  with `state.oldCompact` starts nothing over for a compaction it skips.
- *  Every report of `state.failingSession` fails; `state.reportReply` answers
+ *  A report of a session in `state.failing` fails; `state.reportReply` answers
  *  in place of all that. */
 function answerReport(state, report) {
   const { kind, reason, session_id: sessionId, recall_only: only } = report
@@ -601,18 +601,18 @@ function answerReport(state, report) {
     !only && !state.holdsClaim && (kind === 'compact' || kind === 'end')
   const reply =
     state.reportReply ??
-    (sessionId === state.failingSession
-      ? { ok: false, error: 'busy' }
+    (state.failing?.has(sessionId)
+      ? { ok: false, skipped: 'busy', error: 'busy' }
       : null) ??
     (only
       ? { ok: true, recall_only: true }
       : claimless
         ? { ok: true, skipped: NO_CLAIM }
         : { ok: true })
+  // An error without `skipped` comes from a report that was partly applied.
   const refused =
-    reply.error ||
-    (reply.skipped &&
-      (reply.skipped !== NO_CLAIM || kind !== 'compact' || state.oldCompact))
+    reply.skipped &&
+    (reply.skipped !== NO_CLAIM || kind !== 'compact' || state.oldCompact)
   if (resets && !refused) state.reset(sessionId)
   return reply
 }
@@ -656,7 +656,7 @@ export function hookRunnerRulesTests({
       if (refusedGet(req, res)) return
       let raw = ''
       req.on('data', (chunk) => (raw += chunk))
-      req.on('end', () => {
+      req.on('end', async () => {
         if (refusedToken(state, req, res)) return
         const report = sessionReportCall(raw)
         const rpc = JSON.parse(raw)
@@ -694,6 +694,9 @@ export function hookRunnerRulesTests({
               : name === 'neurostrata_task_list'
                 ? (state.listing ?? { tasks: [] })
                 : { tasks: [] }
+        const failing = report && state.failing?.has(report.report.session_id)
+        if (failing && state.failsAfterMs)
+          await new Promise((done) => setTimeout(done, state.failsAfterMs))
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify(

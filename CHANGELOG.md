@@ -15,7 +15,7 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 - **Each rule is shown whole, once per context (`plugins/core/index.ts`).** Claude Code, Codex and Copilot CLI get a rule once per session or subagent, again after a start, `/clear` or compaction, and again when its text changes. OpenCode, Hermes and OpenClaw show the whole list on every call. A rule too long for a hook is named by its id.
 - **A failed read is said (`plugins/core/index.ts`).** When the daemon does not answer, the agent is told that the Golden Rules could not be loaded, or that the ones shown may be out of date.
-- **A reset survives an outage (`plugins/core/index.ts`, `src/task/session_events.rs`).** A compaction in a session without a claim makes its rules and file memory owed again. A start or compaction report that could not be sent is kept for up to 24 hours for that purpose, and one session's failing report no longer holds up the others.
+- **A reset survives an outage (`plugins/core/index.ts`, `src/task/session_events.rs`).** A compaction in a session without a claim makes its rules and file memory owed again. A compaction report that could not be sent, or a start with the reason `startup`, `clear` or `compact`, is kept for up to 24 hours for that purpose. A session no longer waits for another session's report that the daemon answers with an error.
 
 ### Deprecated
 

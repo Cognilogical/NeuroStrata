@@ -449,6 +449,32 @@ describe('Golden Rules asked from the daemon', () => {
           }
         ))
 
+    it('a launch that cannot be recorded reads the whole list once', async () => {
+      const projectDir = canonicalTempDir('ns-rules-unsure-')
+      mkdirSync(join(projectDir, '.git'))
+      mkdirSync(join(projectDir, '.NeuroStrata'))
+      const daemon = trackedRules([RULE, { id: 'new', text: 'Test it.' }])
+      try {
+        await withDaemon(
+          daemon.answer,
+          async ({ core }) => {
+            // The stub answers 503, so the report stays queued.
+            await core.lifecycleHookStep('PreCompact', { session_id: 's1' })
+            const brief = `  - [rule] \`${RULE.id}\`: ${RULE.text}`
+            const reply = { additionalContext: brief }
+            const event = { session_id: 's1', agent_id: 'a1' }
+            await core.addHookRules('claude', 'SubagentStart', event, reply)
+            assert.match(reply.additionalContext, /\| Test it\.\n/)
+            const whole = daemon.calls.filter((call) => call.whole_list)
+            assert.equal(whole.length, 1)
+          },
+          { projectDir, giveBack: daemon.answer }
+        )
+      } finally {
+        rmSync(projectDir, { recursive: true, force: true })
+      }
+    })
+
     it("a subagent without an agent id is recorded under its parent's call, never as the parent", () =>
       withHook([RULE], async ({ core, daemon }) => {
         const ask = async (extra) => {

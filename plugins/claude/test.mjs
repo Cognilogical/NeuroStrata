@@ -1905,7 +1905,7 @@ test("claude: another session's failing report leaves the rules of the others tr
         .map(({ id }) => id)
         .join()
     }
-    state.failingSession = 'ses-a'
+    state.failing = new Set(['ses-a'])
     await shows('SessionStart', { source: 'compact', session_id: 'ses-a' })
     // Running before the failure, and starting during it.
     for (const start of [false, true]) {
@@ -1924,7 +1924,35 @@ test("claude: another session's failing report leaves the rules of the others tr
     const failing = { session_id: 'ses-a' }
     assert.equal(await shows('PostToolUse', failing), 'r1')
     assert.equal(await shows('PostToolUse', failing), 'r1')
-    state.failingSession = null
+    state.failing = null
     assert.equal(await shows('PostToolUse', failing), 'r1')
     assert.equal(await shows('PostToolUse', failing), 'r2')
   }))
+
+for (const [count, ms] of [
+  [9, 100],
+  [3, 400]
+])
+  test(`claude: ${count} sessions whose reports fail after ${ms} ms cost another session one of them per hook`, () =>
+    withHooks(async ({ state, hook, sessionFile }) => {
+      state.rules = ['r1', 'r2'].map((id) => ({ id, text: id.repeat(3000) }))
+      const failing = Array.from({ length: count }, (_, i) => `ses-${i}`)
+      state.failing = new Set(failing)
+      for (const session_id of failing) await hook('PreCompact', { session_id })
+      const { pending_events } = JSON.parse(readFileSync(sessionFile, 'utf8'))
+      assert.equal(pending_events.length, count)
+      state.failsAfterMs = ms
+      const own = { session_id: 'ses-own' }
+      for (const [name, id] of [
+        ['SessionStart', 'r1'],
+        ['PostToolUse', 'r2']
+      ]) {
+        state.reports.length = 0
+        const reply = await hook(name, own)
+        const shown = reply.hookSpecificOutput?.additionalContext ?? ''
+        const text = state.rules.find((rule) => rule.id === id).text
+        assert.ok(shown.includes(text), `${name}: ${shown.slice(0, 200)}`)
+        const others = state.reports.filter((r) => r.session_id !== 'ses-own')
+        assert.equal(others.length, 1, name)
+      }
+    }))

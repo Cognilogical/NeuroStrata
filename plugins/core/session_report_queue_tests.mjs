@@ -711,7 +711,7 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
-  it('a report the daemon answers with an error holds up only its own session and its pair', async () => {
+  it('a flush sends the own session and its pair first, then others up to the first failure, once', async () => {
     const d = await daemon(200)
     const root = folder()
     try {
@@ -729,30 +729,43 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         timeoutMs: 5000
       })
       const sent = () => d.reports.splice(0).map((r) => r.session_id)
-      assert.equal(await client.flushSessionEvents(root), false)
-      assert.deepEqual(sent(), ['ses-a', 'ses-b'])
+      const first = await client.sendSessionEvent(report('end', 'ses-d'), root)
+      assert.equal(first.ok, true)
+      assert.deepEqual(sent(), ['ses-a', 'ses-d'])
       const own = await client.sendSessionEvent(report('end', 'ses-c'), root)
       assert.equal(own.ok, false, 'waits behind its own earlier reports')
-      assert.deepEqual(sent(), ['ses-a'])
-      const other = await client.sendSessionEvent(report('end', 'ses-d'), root)
-      assert.equal(other.ok, true)
-      assert.deepEqual(sent(), ['ses-a', 'ses-d'])
+      assert.deepEqual(sent(), ['ses-a'], 'the end that its start replaces')
+      await client.recallEpochUnsure('ses-b')
+      assert.deepEqual(sent(), ['ses-b'], 'its own goes past the failing one')
+      queuePendingSessionEvent(root, report('compact', 'ses-e'))
+      await client.recallEpochUnsure('ses-d')
+      assert.deepEqual(sent(), [], 'no other one is tried again')
+      client.retryOtherReports()
+      await client.recallEpochUnsure('ses-d')
+      assert.deepEqual(sent(), ['ses-a'], 'the next model call tries once')
       assert.deepEqual(
         [
           await client.recallEpochUnsure('ses-b'),
           await client.recallEpochUnsure('ses-a'),
           await client.recallEpochUnsure('ses-c'),
-          await client.recallEpochUnsure('ses-parent', 'ses-c')
+          await client.recallEpochUnsure('ses-parent', 'ses-c'),
+          await client.recallEpochUnsure()
         ],
-        // An end empties no context.
-        [false, false, true, true]
+        // An end empties no context; without a session any other report counts.
+        [false, false, true, true, true]
       )
       d.state.failing = null
       d.reports.length = 0
       assert.equal(await client.flushSessionEvents(root), true)
       assert.deepEqual(
         d.reports.map((r) => `${r.kind}:${r.session_id}`),
-        ['end:ses-a', 'start:ses-c', 'compact:ses-c', 'end:ses-c']
+        [
+          'end:ses-a',
+          'start:ses-c',
+          'compact:ses-c',
+          'end:ses-c',
+          'compact:ses-e'
+        ]
       )
     } finally {
       d.close()
@@ -780,6 +793,36 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       clearTimeout(timer)
       server.closeAllConnections()
       server.close()
+    }
+  })
+
+  it('a late reset leaves the transcript excerpt out', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const transcript = join(root, 'transcript.jsonl')
+      const message = { content: [{ type: 'text', text: 'Done.' }] }
+      writeFileSync(transcript, JSON.stringify({ type: 'assistant', message }))
+      const compact = report('compact', 'ses-a')
+      const late = Date.now() - 400 * 1000
+      queuePendingSessionEvent(root, compact, late, transcript)
+      queuePendingSessionEvent(root, compact, Date.now(), transcript)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports.map((r) => [r.recall_only, r.excerpt]),
+        [
+          [true, undefined],
+          [undefined, 'Done.']
+        ]
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
     }
   })
 
