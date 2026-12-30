@@ -472,49 +472,69 @@ describe('Golden Rules asked from the daemon', () => {
       )
     })
 
-    it(`a call that waits for its ${waitsFor} shows the list of a new token`, async () => {
-      const root = canonicalTempDir('ns-gr-new-token-')
-      const tokenFile = join(root, 'daemon.token')
-      let accepted = 'old'
-      let rules = [RULE]
-      try {
-        await withDaemon(
-          (_args, token) => (token === accepted ? whole(rules) : { http: 401 }),
-          async ({ core, server, calls }) => {
-            writeFileSync(tokenFile, accepted)
-            await core.initialize({
-              config: {
-                namespace: NS,
-                endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
-                tokenFile,
-                strictMode: false
-              },
-              tool: { hook: async () => {} },
-              hooks: {}
-            })
-            let release
-            const gate = new Promise((done) => (release = done))
-            const earlier = core.rulesBlockAfter(
-              NS,
-              '/project',
-              waitsFor === 'work' ? gate : Promise.resolve(),
-              waitsFor === 'flush' ? () => gate : undefined
-            )
-            while (calls.length === 0)
-              await new Promise((done) => setTimeout(done, 5))
-            await new Promise((done) => setTimeout(done, 100))
-            accepted = 'new'
-            rules = [FIXED]
-            writeFileSync(tokenFile, accepted)
-            assert.equal(await ask(core), blockOf(lineOf(FIXED)))
-            release()
-            assert.equal(await earlier, blockOf(lineOf(FIXED)))
-          }
-        )
-      } finally {
-        rmSync(root, { recursive: true, force: true })
-      }
-    })
+    // The later call finds the new token; the daemon answers it with `reply`,
+    // or not at all.
+    for (const [name, reply, shown] of [
+      ['shows the list of a new token', whole([FIXED]), FIXED],
+      [
+        'keeps its list when a read with a new token fails',
+        { http: 503 },
+        RULE
+      ],
+      ['keeps its list while a read with a new token runs', null, RULE],
+      ['shows no rules after a new token was refused too', { http: 401 }, null]
+    ])
+      it(`a call that waits for its ${waitsFor} ${name}`, async () => {
+        const root = canonicalTempDir('ns-gr-new-token-')
+        const tokenFile = join(root, 'daemon.token')
+        let accepted = 'old'
+        let answer = whole([RULE])
+        try {
+          await withDaemon(
+            (_args, token) => (token === accepted ? answer : { http: 401 }),
+            async ({ core, server, calls }) => {
+              writeFileSync(tokenFile, accepted)
+              await core.initialize({
+                config: {
+                  namespace: NS,
+                  endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+                  tokenFile,
+                  strictMode: false
+                },
+                tool: { hook: async () => {} },
+                hooks: {}
+              })
+              let release
+              const gate = new Promise((done) => (release = done))
+              const earlier = core.rulesBlockAfter(
+                NS,
+                '/project',
+                waitsFor === 'work' ? gate : Promise.resolve(),
+                waitsFor === 'flush' ? () => gate : undefined
+              )
+              while (calls.length === 0)
+                await new Promise((done) => setTimeout(done, 5))
+              await new Promise((done) => setTimeout(done, 100))
+              accepted = 'new'
+              answer = reply
+              writeFileSync(tokenFile, accepted)
+              const later = ask(core)
+              if (reply) await later
+              // The earlier call's, then the later one's with each token.
+              while (calls.length < 3)
+                await new Promise((done) => setTimeout(done, 5))
+              release()
+              assert.equal(await earlier, blockOf(shown ? lineOf(shown) : LINE))
+              assert.equal(
+                await later,
+                blockOf(shown === FIXED ? lineOf(FIXED) : LINE)
+              )
+            }
+          )
+        } finally {
+          rmSync(root, { recursive: true, force: true })
+        }
+      })
   }
 
   it('a call whose read failed shows a list that came while it waits as current', async () => {

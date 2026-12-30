@@ -9980,8 +9980,9 @@ export async function currentRulesBlock(
     heldRules.set(key, held)
   }
   await Promise.all([reply.status === 'ok' && onAnswer?.(), work])
-  // Another call can have replaced or dropped the list, or changed the token.
-  held = heldRules.get(heldKey()) ?? heldRules.get(key)
+  // Another call can have replaced or dropped the list, or changed the token:
+  // this call's list stays until there is an answer with the new one.
+  held = heldRules.get(heldKey()) ?? heldRules.get(key) ?? held
   const failure =
     renderGoldenRules({ status: 'failed', reason: 'no_answer' }, Infinity) ?? ''
   if (!held && reply.status === 'failed' && reply.reason === 'no_answer')
