@@ -254,3 +254,47 @@ async fn session_report_failed_session_check_keeps_the_ledger() {
     );
     assert!(!is_delivered_to(&ledger, "ses-a"), "the retry resets");
 }
+
+/// A compaction refused only for its claim part (no claim held, or a caller
+/// that may not write to the claim) still empties the record, a subagent's
+/// included, and leaves the claim alone. An end refused the same way, and a
+/// compaction from a foreign folder, leave the record as it was.
+#[tokio::test]
+async fn session_report_compact_refused_for_its_claim_still_resets() {
+    use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
+    let f = fixture().await;
+    let now = chrono::Utc::now().timestamp();
+    seed(&f.store, "t-1", ("ses-held", None), &f.root(), now).await;
+    let foreign = git_repo();
+    let foreign = foreign.path().to_string_lossy().into_owned();
+    let root = f.root();
+    let no_claim = SESSION_NOT_EVIDENCED;
+    for (kind, session, folder, skipped, resets) in [
+        ("compact", "ses-a", &root, no_claim, true),
+        ("compact", "ses-held", &root, CALLER_NOT_AUTHORIZED, true),
+        ("end", "ses-a", &root, no_claim, false),
+        ("end", "ses-held", &root, CALLER_NOT_AUTHORIZED, false),
+        ("compact", "ses-a", &foreign, FOLDER_NOT_AUTHORIZED, false),
+    ] {
+        let case = format!("{kind} {session} {skipped}");
+        let ledger = DeliveredLedger::default();
+        let scopes = crate::server::as_principal("someone", || {
+            [None, Some("agent-1")].map(|agent| SessionScope::new(NS, session, agent))
+        });
+        for scope in &scopes {
+            ledger.begin_epoch(scope, EpochStart::Resume);
+            ledger.mark_delivered(scope, &["m1#abc".to_string()]);
+        }
+        let epochs = scopes.each_ref().map(|s| ledger.epoch(s));
+        let before = task_of(&f.store, "t-1").await;
+        let ev = event(kind, session, folder);
+        let reply = handle_report(&ev, f.store.clone(), &ledger, "someone").await;
+        assert_eq!(reply["skipped"], json!(skipped), "{case}: {reply}");
+        assert_eq!(reply["did"], json!([]), "{case}: {reply}");
+        assert_eq!(task_of(&f.store, "t-1").await, before, "{case}");
+        for (scope, epoch) in scopes.iter().zip(epochs) {
+            assert_eq!(!ledger.is_delivered(scope, "m1#abc"), resets, "{case}");
+            assert_eq!(ledger.epoch(scope) != epoch, resets, "{case}");
+        }
+    }
+}

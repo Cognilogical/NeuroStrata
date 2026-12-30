@@ -73,6 +73,14 @@ pub const SESSION_FILE_UNREADABLE: &str = "active_session.json could not be read
 /// report again.
 pub const SESSION_UNCHECKED: &str = "session could not be checked";
 
+/// Why an `end` or `compact` may not write to the session's claims: it holds
+/// none that the daemon can tie to the report.
+const SESSION_NOT_EVIDENCED: &str = "session not evidenced in reporting folder";
+
+/// Why an `end` or `compact` may not write to the claims the session holds:
+/// the caller is not shown to be that session.
+const CALLER_NOT_AUTHORIZED: &str = "caller is not authorized for this session event";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEventKind {
     Start,
@@ -317,11 +325,19 @@ pub(crate) async fn handle_report(
         };
     }
     let reply = handle_session_event(event.clone(), store.clone(), principal).await;
-    // The reset runs only for a report the daemon did not refuse: a skipped
-    // report applies nothing, not even an epoch reset (F0374). Resolve to
-    // the stored namespace id so it reaches the scope a file touch recorded
-    // (#666 V20).
-    if reply.get("skipped").is_none_or(Value::is_null) {
+    // A skipped report resets nothing (F0374), except a compaction refused
+    // only for its claim part: its folder check has passed, as `recall_only`
+    // asks, and the context was emptied whether or not it held a claim.
+    // Resolve to the stored namespace id so the reset reaches the scope a
+    // file touch recorded (#666 V20).
+    let resets = match reply.get("skipped").and_then(Value::as_str) {
+        None => true,
+        Some(SESSION_NOT_EVIDENCED | CALLER_NOT_AUTHORIZED) => {
+            event.kind == Some(SessionEventKind::Compact)
+        }
+        Some(_) => false,
+    };
+    if resets {
         if let Some(namespace) = event
             .namespace
             .as_deref()
@@ -604,7 +620,7 @@ pub(crate) async fn handle_session_event_at(
             .await
         {
             Ok(true) => {}
-            Ok(false) => return reply(vec![], Some("session not evidenced in reporting folder")),
+            Ok(false) => return reply(vec![], Some(SESSION_NOT_EVIDENCED)),
             Err(e) => {
                 // Skipped, so handle_report leaves the recall epoch alone: a
                 // report whose check failed has not passed it.
@@ -636,10 +652,7 @@ pub(crate) async fn handle_session_event_at(
             && p != session
             && !matches!(evidence, SessionFileEvidence::Evidenced)
         {
-            return reply(
-                vec![],
-                Some("caller is not authorized for this session event"),
-            );
+            return reply(vec![], Some(CALLER_NOT_AUTHORIZED));
         }
     }
     match kind {
