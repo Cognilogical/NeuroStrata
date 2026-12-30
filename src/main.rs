@@ -911,7 +911,7 @@ pub(crate) enum TaskCommands {
 
         /// Gate this commit instead of the checkout: the doc gate takes the
         /// changed paths and added lines only from the committed range ending
-        /// at it (the manifest and docs' text still come from the checkout).
+        /// at it, and reads the manifest and target docs as committed there.
         /// The pre-push hook passes each pushed ref's commit (#1076).
         #[arg(long)]
         rev: Option<String>,

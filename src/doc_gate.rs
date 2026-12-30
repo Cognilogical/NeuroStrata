@@ -75,6 +75,19 @@ pub fn load_manifest(root: &Path) -> Result<DocManifest> {
     Ok(serde_json::from_str(&json)?)
 }
 
+/// The manifest as committed at `rev`.
+fn load_manifest_at(root: &Path, rev: &str) -> Result<DocManifest> {
+    let json = file_at(root, rev, "docs/manifest.json")
+        .ok_or_else(|| anyhow::anyhow!("docs/manifest.json not readable at {rev}"))?;
+    Ok(serde_json::from_str(&json)?)
+}
+
+/// A file's text as committed at `rev`, or None when git cannot show it.
+fn file_at(root: &Path, rev: &str, rel_path: &str) -> Option<String> {
+    let spec = format!("{rev}:{rel_path}");
+    git_stdout(root, &["show", &spec]).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
 fn collect_files_recursive(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -386,21 +399,27 @@ pub fn evaluate_doc_gate_at(
     };
 
     // 3. Load docs/manifest.json; missing or invalid JSON fails the gate.
-    let manifest = match load_manifest(root) {
+    let manifest = match at {
+        Some(at) => load_manifest_at(root, &at.rev),
+        None => load_manifest(root),
+    };
+    let manifest = match manifest {
         Ok(m) => m,
         Err(e) => {
+            // Keep a refusal already found for the pushed range.
+            violations.push(DocViolation {
+                rule_id: "manifest".to_string(),
+                kind: "missing_or_invalid_manifest".to_string(),
+                path: "docs/manifest.json".to_string(),
+                detail: format!("docs/manifest.json missing or invalid: {e}"),
+            });
             return DocGateReport {
                 passed: false,
                 connector_id: connector.connector_id().to_string(),
                 checked_tiers: 0,
                 checked_rules: 0,
                 changed_paths,
-                violations: vec![DocViolation {
-                    rule_id: "manifest".to_string(),
-                    kind: "missing_or_invalid_manifest".to_string(),
-                    path: "docs/manifest.json".to_string(),
-                    detail: format!("docs/manifest.json missing or invalid: {e}"),
-                }],
+                violations,
             };
         }
     };
@@ -573,8 +592,23 @@ pub fn evaluate_doc_gate_at(
         } else {
             root.join("docs").join(&rule.target_doc)
         };
-        let target_len = target_doc_path.metadata().map(|m| m.len()).unwrap_or(0);
-        if !target_doc_path.exists() || target_len == 0 {
+        // With a pushed commit the doc's text comes from that commit, so a
+        // doc it deletes or empties counts as missing.
+        let content = match at {
+            Some(at) => {
+                let rel = target_doc_path
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                file_at(root, &at.rev, &rel).unwrap_or_default()
+            }
+            None => std::fs::read_to_string(&target_doc_path).unwrap_or_default(),
+        };
+        let target_len = match at {
+            Some(_) => content.len() as u64,
+            None => target_doc_path.metadata().map(|m| m.len()).unwrap_or(0),
+        };
+        if (at.is_none() && !target_doc_path.exists()) || target_len == 0 {
             violations.push(DocViolation {
                 rule_id: rule.id.clone(),
                 kind: "missing_target_doc".to_string(),
@@ -583,7 +617,6 @@ pub fn evaluate_doc_gate_at(
             });
             continue;
         }
-        let content = std::fs::read_to_string(&target_doc_path).unwrap_or_default();
         for heading in &rule.required_headings {
             if !content.contains(heading) {
                 violations.push(DocViolation {
@@ -1086,6 +1119,57 @@ mod tests {
 
     fn head_sha(root: &Path) -> String {
         git_out(root, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    #[test]
+    fn a_pushed_commit_is_judged_against_its_own_docs() {
+        // The doc's text comes from the pushed commit, not the checkout: a
+        // branch that documents its new identifier passes from any checkout,
+        // and one that deletes its target doc is refused.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        let base_branch = git_out(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        run_git(root, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(
+            root.join("src").join("server.rs"),
+            "pub fn brand_new_entry_point() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface: brand_new_entry_point.",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "documented surface"]);
+        let documented = head_sha(root);
+        run_git(root, &["rm", "-q", "docs/vision/target_doc.md"]);
+        std::fs::write(root.join("src").join("server.rs"), "fn v3() {}\n").unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface, doc deleted"]);
+        let deleted = head_sha(root);
+        run_git(root, &["checkout", "-q", &base_branch]);
+
+        let at = |rev: &str| GateRev {
+            rev: rev.to_string(),
+            branch: Some("feat".to_string()),
+        };
+        let report = evaluate_doc_gate_at(root, None, Some(&at(&documented)));
+        assert!(
+            report.passed,
+            "the identifier is documented in the pushed commit: {:?}",
+            report.violations
+        );
+        let report = evaluate_doc_gate_at(root, None, Some(&at(&deleted)));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "missing_target_doc"),
+            "a doc the pushed commit deletes is missing: {:?}",
+            report.violations
+        );
     }
 
     #[test]

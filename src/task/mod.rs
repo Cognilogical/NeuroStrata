@@ -14486,7 +14486,14 @@ fi
 # With no refs on stdin (the hook run by hand), the checkout is gated.
 PUSH_SHAS=()
 PUSH_LOCAL_REFS=()
-while read -r local_ref local_sha _remote_ref _remote_sha; do
+while IFS= read -r push_line; do
+    # Split from the right: git passes a source such as `HEAD@{1 second ago}`
+    # as given, spaces and all; the other three fields never hold one.
+    rest=${push_line% *}
+    rest=${rest% *}
+    local_sha=${rest##* }
+    local_ref=${rest% *}
+    [ "$local_ref" != "$rest" ] || continue
     [ -n "$local_sha" ] || continue
     case "$local_sha" in *[!0]*) ;; *) continue ;; esac
     PUSH_SHAS[${#PUSH_SHAS[@]}]="$local_sha"
@@ -14565,7 +14572,7 @@ if [ ${#PROJECT_GATES[@]} -gt 0 ]; then
 fi
 
 exit 0   # the gate passed and all project guards passed
-# neurostrata-hook-sha256: 9e9ecf5833c94be2f4dbd5bd1cb25f59745c5db6f05c25522a50054e96a7aa50
+# neurostrata-hook-sha256: 9f693dfb479ee84e7b49a057139d028c9149837a7b50e21e42c086b77f2019cc
 "#;
 
 /// SHA-256 of the scaffolded pre-push hook body (excluding the trailing
@@ -18553,6 +18560,22 @@ mod tests {
         assert!(
             !made.contains("task gate"),
             "a delete-only push gates nothing: {made}"
+        );
+
+        // git passes a source expression as given, spaces included: the
+        // record is split from the right.
+        let spaced = format!("HEAD@{{1 second ago}} {feat} refs/heads/x {zero}\n");
+        let (code, stderr) = run(&spaced, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        let gates: Vec<&str> = made
+            .lines()
+            .filter(|l| l.starts_with("task gate"))
+            .collect();
+        assert_eq!(
+            gates,
+            vec![format!("task gate example-project --rev {feat} --strict")],
+            "{made}"
         );
 
         // The task-coverage guard runs once per sent ref with that ref's args.
