@@ -1299,6 +1299,54 @@ describe('Golden Rules asked from the daemon', () => {
       assert.equal(ask({ max_bytes: 6501 }), false)
     })
 
+    for (const [harness, size] of [
+      ['claude', 9850],
+      ['codex', 7390],
+      ['github-cli', 10100]
+    ])
+      it(`two rules that each fill a hook arrive one by one: ${harness}`, () =>
+        withHook(
+          [rule('r1', size), rule('r2', size, 'y')],
+          async ({ core, daemon }) => {
+            const texts = []
+            for (let hook = 0; hook < 3; hook++) {
+              const reply = {}
+              const event = { session_id: 's1' }
+              await core.addHookRules(harness, 'PostToolUse', event, reply)
+              await core.hookReplyWritten()
+              core.deferHookReplyConfirmation()
+              texts.push(reply.additionalContext ?? '')
+            }
+            assert.ok(
+              texts[0].includes('x'.repeat(size)),
+              texts[0].slice(0, 300)
+            )
+            assert.ok(texts[1].includes('y'.repeat(size)))
+            assert.equal(texts[2], '')
+            assertAllAnswered(daemon)
+          }
+        ))
+
+    it('a rule that escaping makes too long does not keep the ones behind it back', () =>
+      withHook(
+        [rule('big', 5000, '['), rule('mid', 4000), rule('last', 4500, 'y')],
+        async ({ core, daemon }) => {
+          const texts = []
+          for (let hook = 0; hook < 3; hook++) {
+            const reply = {}
+            const event = { session_id: 's1' }
+            await core.addHookRules('codex', 'PostToolUse', event, reply)
+            await core.hookReplyWritten()
+            core.deferHookReplyConfirmation()
+            texts.push(reply.additionalContext)
+          }
+          assert.ok(texts[0].includes('x'.repeat(4000)), texts[0].slice(0, 300))
+          assert.ok(texts[1].includes('y'.repeat(4500)), texts[1].slice(0, 300))
+          for (const text of texts) assert.match(text, /ids:big\b/)
+          assertAllAnswered(daemon)
+        }
+      ))
+
     for (const [harness, big, mid] of [
       ['claude', 11000, 8000],
       ['codex', 9000, 6700]

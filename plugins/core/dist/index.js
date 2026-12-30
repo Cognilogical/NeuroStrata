@@ -7241,8 +7241,8 @@ function hookHardLimit(harness, event) {
 const hookTextSize = (harness, text) => harness === 'codex' ? Buffer.byteLength(text) : text.length;
 /** How much text one reply to `event` normally carries to the model, as
  *  `hookTextSize` counts it; 0 when the host shows the model none. Infinity at
- *  Copilot CLI's session start. Only where no limit was measured (OpenCode's
- *  hook runner, Copilot CLI's subagent start) may one longer rule go over it. */
+ *  Copilot CLI's session start. Only in OpenCode's hook runner, where no limit
+ *  was measured, may one longer rule go over it. */
 export function hookRoom(harness, event) {
     // Copilot's own preToolUse reply carries a decision only.
     if (!HOOKS_WITH_TEXT.test(event) ||
@@ -7268,11 +7268,12 @@ const RECORD_SHOWN_WAIT_MS = 3000;
  * The Golden Rules block a hook adds to its reply; empty when this context
  * holds every rule. It asks inside `deadlineMs`: with the free room; with a
  * third of it when escaping made the block too long; without a limit when
- * no owed rule fits the free room; for the first of several rules alone. The
- * last two may take `hardRoom`, for which the caller drops other text. A rule
- * over that goes whole with `noHardLimit`; otherwise it stays owed, and every
- * hook with room for one id names it and counts the rules it keeps from being
- * sent. Without any limit (`room` Infinity, Copilot CLI's session start) a
+ * no owed rule fits the free room; for the first of several rules alone; for
+ * those behind one that fits no hook. The last three may take `hardRoom`, for
+ * which the caller drops other text. A whole rule goes before the line that
+ * names the rest. A rule over `hardRoom` goes whole with `noHardLimit`;
+ * otherwise it stays owed, and a hook that shows no rule names it, given room
+ * for one id, and counts the owed ones. Without any limit (`room` Infinity, Copilot CLI's session start) a
  * context that owes every rule takes the whole list at once: the hooks after it
  * have a limit that a long rule never fits.
  * `size` measures text in the unit of the rooms.
@@ -7288,7 +7289,13 @@ export async function rulesForHook(opts) {
     const { namespace, sessionId, agentId, deadlineMs, room, noHardLimit } = opts;
     const hardRoom = Math.max(room, opts.hardRoom ?? 0);
     const size = opts.size ?? Buffer.byteLength;
-    const render = (reply, max) => renderGoldenRules(reply, max, false, size);
+    /** The line that names the rest gives way to a whole rule. */
+    const render = (reply, max) => {
+        const text = renderGoldenRules(reply, max, false, size);
+        return text === null && reply.status === 'ok' && reply.rules.length > 0
+            ? renderGoldenRules({ ...reply, notShown: [] }, max, false, size)
+            : text;
+    };
     const free = Math.min(room, GOLDEN_RULES_MAX_BYTES);
     const started = performance.now();
     const session = sessionId
@@ -7378,15 +7385,24 @@ export async function rulesForHook(opts) {
             giveBack(reply);
             reply = await ask();
             text = renderLast(reply);
-            if (text === null && reply.status === 'ok' && reply.rules.length > 1) {
-                const { id, text: rule } = reply.rules[0];
+            let ids = [];
+            // The first of several alone; past one that fits no hook, those behind
+            // it. The daemon takes no limit over 6,500 bytes, so a longer rule
+            // behind such a one stays named only.
+            while (text === null && reply.status === 'ok' && reply.rules.length > 0) {
+                const [{ id, text: rule }] = reply.rules;
+                ids = [...reply.rules.map((each) => each.id), ...reply.notShown];
                 giveBack(reply);
-                reply = await ask(Buffer.byteLength(id) + Buffer.byteLength(rule) + 8);
-                text = renderLast(reply);
+                if (ids.length === 1)
+                    break;
+                const cost = Buffer.byteLength(id) + Buffer.byteLength(rule) + 8;
+                reply = await ask(reply.rules.length > 1 ? cost : Math.min(hardRoom, cost - 1));
+                text =
+                    reply.status === 'ok' && reply.rules.length === 0
+                        ? null
+                        : renderLast(reply);
             }
-            if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
-                giveBack(reply);
-                const ids = [...reply.rules.map((rule) => rule.id), ...reply.notShown];
+            if (text === null && ids.length > 0) {
                 for (const named of [ids, ids.slice(0, 1)]) {
                     text = goldenRulesBlock(wsRulesNotShownLine(named, ids.length, 'not shown in this hook; read it with neurostrata_get_memory'));
                     if (size(text) <= hardRoom)

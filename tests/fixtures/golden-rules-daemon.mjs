@@ -773,6 +773,19 @@ export function hookRunnerRulesTests({
       assert.deepEqual(state.givenBack, [])
     }))
 
+  test(`${label}: two rules that each fill a hook arrive on two hooks`, () =>
+    withHooks(async ({ state, hook }) => {
+      state.rules = [
+        { id: 'long-1'.padEnd(36, '-'), text: 'x'.repeat(7300) },
+        { id: 'long-2'.padEnd(36, '-'), text: 'y'.repeat(7300) }
+      ]
+      // The first one carries the task frame too.
+      let shown = ''
+      for (let i = 0; i < 4; i++) shown += text(await hook('PostToolUse'))
+      for (const { text: rule } of state.rules)
+        assert.equal(shown.split(`| ${rule}\n`).length, 2, shown)
+    }))
+
   test(`${label}: a compaction while the daemon hangs is made up for by the next hook`, () =>
     withHooks(async ({ state, hook }) => {
       assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
