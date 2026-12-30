@@ -6894,7 +6894,7 @@ async fn classify_session_claims(
 /// stale-claim scan from the guarded revalidations apart.
 /// Test seam hook payload: a callback run at each labeled read site.
 #[cfg(test)]
-type StaleReadHook = Box<dyn Fn(&'static str) + Send + Sync>;
+type StaleReadHook = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
 
 #[cfg(test)]
 static STALE_READ_HOOK: std::sync::Mutex<Option<StaleReadHook>> = std::sync::Mutex::new(None);
@@ -6907,11 +6907,14 @@ pub(super) static STALE_READ_HOOK_TESTS: tokio::sync::Mutex<()> = tokio::sync::M
 
 #[cfg(test)]
 fn run_stale_read_hook(site: &'static str) {
-    if let Some(hook) = STALE_READ_HOOK
+    // Release the slot before the call: a hook that waits (for instance on
+    // `SESSION_FILE_LOCK`) must not hold every other test's read site, some
+    // of which run while holding that lock.
+    let hook = STALE_READ_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
+        .clone();
+    if let Some(hook) = hook {
         hook(site);
     }
 }
@@ -32987,7 +32990,7 @@ mod tests {
         let this_test = std::thread::current().id();
         let _clear = ClearHook;
         *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Box::new(move |site: &'static str| {
+            Some(std::sync::Arc::new(move |site: &'static str| {
                 if std::thread::current().id() != this_test {
                     return;
                 }
@@ -33516,7 +33519,7 @@ mod tests {
         }
         let _clear = ScanHook;
         *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Box::new(move |site: &'static str| {
+            Some(std::sync::Arc::new(move |site: &'static str| {
                 if site != "scan" || std::thread::current().id() != this_test {
                     return;
                 }
@@ -33605,7 +33608,7 @@ mod tests {
         let this_test = std::thread::current().id();
         let _clear = ClearHook;
         *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Box::new(move |site: &'static str| {
+            Some(std::sync::Arc::new(move |site: &'static str| {
                 if std::thread::current().id() != this_test {
                     return;
                 }
