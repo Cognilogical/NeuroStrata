@@ -579,9 +579,10 @@ impl Inner {
     /// request bookkeeping remain available to a later Resume.
     fn end(&mut self, scope: &SessionScope) {
         // Still only a mark from an earlier end: a repeated end is one too.
-        let unknown = self.scopes.get(scope).map_or(true, |s| {
-            s.ended_unknown && s.epoch == 0 && s.requests.is_empty()
-        });
+        let unknown = self
+            .scopes
+            .get(scope)
+            .is_none_or(|s| s.ended_unknown && s.epoch == 0 && s.requests.is_empty());
         if unknown {
             self.touch(scope).ended_unknown = true;
             return;
@@ -1009,7 +1010,7 @@ impl DeliveredLedger {
             state.delivered.retain(|key, _| {
                 key.rsplit_once('#')
                     .and_then(|(id, _)| current.get(id))
-                    .map_or(true, |keep| keep.contains(key))
+                    .is_none_or(|keep| keep.contains(key))
             });
         }
     }
@@ -2440,7 +2441,13 @@ mod tests {
             let epoch = l.begin_epoch(&s, EpochStart::Clear);
             let record = |request: &str, pending: bool, key: &String| {
                 assert!(l
-                    .record(&s, Some(epoch), Some(request), pending, &[key.clone()])
+                    .record(
+                        &s,
+                        Some(epoch),
+                        Some(request),
+                        pending,
+                        std::slice::from_ref(key)
+                    )
                     .is_recorded());
             };
             record("r1", true, &a);
