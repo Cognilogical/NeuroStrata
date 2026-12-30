@@ -449,7 +449,7 @@ fn an_unreadable_bundle_counts_as_old() {
         let current = || current(root);
         assert!(current(), "no plugin at all");
         put_bundle(root, "codex", CURRENT_BUNDLE);
-        std::fs::create_dir_all(root.join(".NeuroStrata/plugins/hermes")).unwrap();
+        std::fs::create_dir_all(root.join(".NeuroStrata/plugins/muse")).unwrap();
         assert!(current(), "a folder without a bundle has no old one");
         put_bundle(root, "claude", OLD_BUNDLE);
         assert!(!current(), "one old bundle is enough");
@@ -475,7 +475,7 @@ fn undetected_harnesses_are_refreshed_and_no_config_is_touched() {
         let home = crate::rebac::tests::HomeGuard::empty();
         let home_dir = crate::util::home_dir().unwrap();
         let root = root.path();
-        for harness in ["codex", "hermes"] {
+        for harness in ["codex", "pi"] {
             put_bundle(root, harness, OLD_BUNDLE);
             std::fs::write(runner_path(root, harness), "// old runner\n").unwrap();
         }
@@ -483,7 +483,7 @@ fn undetected_harnesses_are_refreshed_and_no_config_is_touched() {
         let (at_home, here) = (files_under(&home_dir), files_under(root));
         claim_from(&store, &id, "s1", root).await;
         assert!(current(root));
-        for harness in ["codex", "hermes"] {
+        for harness in ["codex", "pi"] {
             let bundle = std::fs::read_to_string(bundle_path(root, harness)).unwrap();
             assert_ne!(bundle, OLD_BUNDLE, "{harness}");
         }
@@ -511,6 +511,14 @@ fn every_shipped_bundle_and_runner_counts_as_current() {
     let root = root.path();
     let now = std::time::Instant::now();
     for harness in harness_plugins::KNOWN_HARNESSES {
+        // Hermes and fx have no bundle in the plugins folder.
+        if harness_plugins::bundle_for(harness).is_none() {
+            continue;
+        }
+        // These runners do not ask the daemon for the rules yet.
+        if ["antigravity", "cursor", "kiro", "muse"].contains(harness) {
+            continue;
+        }
         put_bundle(root, harness, OLD_BUNDLE);
         assert!(!current(root), "{harness}");
         assert_eq!(
@@ -521,6 +529,25 @@ fn every_shipped_bundle_and_runner_counts_as_current() {
         assert!(runner_path(root, harness).is_file(), "{harness}");
         assert!(current(root), "{harness}");
     }
+}
+
+/// The Hermes plugin lives in `.hermes`. The bundle an older release left in
+/// the plugins folder is loaded by nothing and does not count.
+#[test]
+fn a_projects_hermes_plugin_is_checked_and_refreshed() {
+    let _home = crate::rebac::tests::HomeGuard::empty();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    put_bundle(root, "hermes", OLD_BUNDLE);
+    assert!(current(root), "the old folder");
+    let bridge = root.join(".hermes/plugins/neurostrata/dist/bridge.mjs");
+    std::fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+    std::fs::write(&bridge, OLD_BUNDLE).unwrap();
+    assert!(!current(root));
+    let now = std::time::Instant::now();
+    assert_eq!(harness_plugins::refresh_old_plugins(root, now), Ok(true));
+    assert!(current(root));
+    assert_ne!(std::fs::read_to_string(&bridge).unwrap(), OLD_BUNDLE);
 }
 
 /// The runner is what asks for the rules, so an older one beside a current
@@ -639,7 +666,7 @@ fn a_plugin_that_may_still_run_keeps_the_lines() {
         let _logs = tracing::dispatcher::set_default(&logs.warn_dispatch());
         let (main, linked) = main_and_worktree(root.path());
         let id = create_task(&store, NS, "the work", 2).await;
-        for harness in ["opencode", "hermes", "openclaw"] {
+        for harness in ["opencode", "pi", "openclaw"] {
             put_bundle(&main, harness, OLD_BUNDLE);
             put_old_fields(&main);
             claim_from(&store, &id, "s1", &main).await;

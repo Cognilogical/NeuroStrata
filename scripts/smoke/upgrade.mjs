@@ -443,7 +443,7 @@ export async function upgradeFiles() {
   try {
     await daemon.adopt(home, bin)
     const projects = []
-    for (const harness of ['hermes', 'openclaw']) {
+    for (const harness of ['openclaw']) {
       const p = await makeProject(state.client, `${harness}-files`, { harness })
       await addRetiring(p)
       await state.client.call('neurostrata_get_snapshot', {
