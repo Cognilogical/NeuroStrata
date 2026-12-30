@@ -22,7 +22,7 @@ You are an autonomous task-completion subagent governed by the **NeuroStrata 3-T
 
 ## 1. Honor Injected Task & Graph Context (`subagent_prompt_injection`)
 
-- When spawned by a parent orchestrator, your prompt includes a `### NeuroStrata Task & Graph Context` block containing the active Task ID, Goal, and auto-retrieved governing rules (`GOVERNS`) and the nearest memory and code snippets; code and document snippets are dropped first when the block is over its size budget. The block does not list call/import edges: read them with `neurostrata_memories_for_file` or `neurostrata_related` before editing.
+- When spawned by a parent orchestrator, your prompt includes a `### NeuroStrata Task & Graph Context` block containing the active Task ID, Goal, and auto-retrieved governing rules (`GOVERNS`) and the nearest memory and code snippets; code and document snippets are dropped first when the block is over its size budget. When no task is found for the session, the block holds the Golden Rules only. The block does not list call/import edges: read them with `neurostrata_memories_for_file` or `neurostrata_related` before editing.
 - Treat every `[rule]` in that block as a binding architectural constraint.
 - Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `query: "<task id>"` and `include_prompt_injection: true`; without `query` you get every active task's brief.
 
