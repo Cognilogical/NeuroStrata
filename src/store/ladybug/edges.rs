@@ -1085,13 +1085,17 @@ pub(super) fn linked_nodes_with(
 /// the ones not found have their paths expanded. Paths are expanded and read
 /// about one batch at a time. A chunk holds about one batch of candidates plus
 /// the full expansion of its last target, so a single very deep path can
-/// exceed it. Qualified answers, ids found and ids that failed are reused by
-/// later chunks; an id found missing may be read again. An id that cannot be
-/// read even on its own therefore fails every target that needs it, with its
-/// error.
+/// exceed it.
 ///
-/// A target fails when one of its ids cannot be read, or when it needs the
-/// active generation and that cannot be read. Without the generation, a target
+/// Each id of a failed batch is retried once on its own. Qualified answers,
+/// ids found and ids that still failed are kept for the whole call and reused
+/// by later chunks. Ids found missing are not kept, to bound memory, so a
+/// later chunk may read one again; a target judged missing earlier stays
+/// missing even if that later read finds the id. A failed id fails only the
+/// targets judged after its failure that need it, with its error.
+///
+/// A target fails when one of its ids has failed by the time it is judged, or
+/// when it needs the active generation and that cannot be read. Without the generation, a target
 /// that exists as written still resolves. A single lookup would have read
 /// generation 0 instead and could report a wrong answer. The caller passes
 /// the namespace's active generation, or the error from reading it.
@@ -1118,8 +1122,9 @@ pub(super) fn resolve_declared_targets_with<'a>(
     let own_prefix = format!("{namespace}{separator}");
     let targets: BTreeSet<&str> = targets.collect();
     let mut out = HashMap::new();
-    // Every id that could not be read, even on its own, with its error. It is
-    // not read again in this call, so a lasting failure costs one try per id.
+    // Every id that could not be read, even on its own retry, with its error.
+    // It is not read again in this call, so each id is tried alone at most
+    // once.
     let mut failed: BTreeMap<String, String> = BTreeMap::new();
     let mut batch_error: Option<String> = None;
     let mut read = |ids: &[&str], failed: &mut BTreeMap<String, String>| {
