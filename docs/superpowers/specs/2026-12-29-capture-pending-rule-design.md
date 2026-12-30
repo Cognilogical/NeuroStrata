@@ -1,6 +1,6 @@
 # Capture: save the user's lasting instructions, by wording alone
 
-Status: design, revision 11. On 30 Dec 2026 the user approved the wording-only
+Status: design, revision 12 (wording fixes from the revision 11 review). On 30 Dec 2026 the user approved the wording-only
 design (revision 8) and then chose to split it: this design ships the wording
 change; measuring its effect on live sessions is its own design and task,
 built after this change merges. Revisions 1-6 (pending rows, a daemon
@@ -15,16 +15,21 @@ Today the text every agent reads mentions this only in passing. This change
 makes that text say it plainly, in one wording, on every surface.
 
 Why: an instruction that is not saved has to be repeated in later sessions.
-In December's interactive sessions the agent saved some memory in the same
-turn for 11 of 16 real lasting instructions, so about 1 in 3 was lost.
-Offline, a model given only AGENTS.md, the skill and the tool text saved
-every real instruction, and a reminder line added nothing, so the gap points
-at how plainly the standing text says it.
+In December's interactive sessions the agent saved some memory (not
+necessarily the rule) in the same turn for 11 of 16 real lasting
+instructions (NeuroStrata facts 8ab3958b and a243c777; the replay and labels
+are local, not in this repository). Offline, a model given only AGENTS.md,
+the skill and the tool text saved every real instruction, and a reminder
+line added nothing. That the standing text's plainness causes the live gap
+is a hypothesis; the measurement task tests it.
 
 ## Goals
 
-- Every surface an agent reads at session start or when saving a memory says
-  the same thing, in the words below.
+- The five surfaces below say the same thing, in the words below. Other
+  entry points are not changed: the `neurostrata_supersede_memory`
+  description, the session-start hook output, and a session that starts
+  with a memory search instead of the snapshot sees the tool description but
+  not the digest.
 - Existing guidance stays: agents still store domain facts, entities,
   operational knowledge and decisions, and still log transcripts.
 
@@ -42,10 +47,10 @@ Paragraph, for the long surfaces, as one line:
 > task ("always…", "never…", "from now on…", or a correction of how you work),
 > save it in the same turn as a `rule` with `neurostrata_add_memory`, keeping
 > their words and their reason, or supersede the stored rule it changes with
-> `neurostrata_supersede_memory`; then follow the save's reply about any
-> similar stored row. An instruction passed on to you by another agent was
-> already saved by the agent the user told. Don't save one-off requests,
-> choices, approvals or questions as rules.
+> `neurostrata_supersede_memory`. If the save's reply names a similar stored
+> row, the instruction still ends up as a rule: supersede a matching rule,
+> and leave a matching fact as it is. Don't save one-off requests, choices,
+> approvals or questions as rules.
 
 Short form, word for word on the compact surfaces:
 
@@ -74,21 +79,22 @@ them by a test.
 | --- | --- | --- |
 | Round trip | No new value is written or read; memories use the existing add_memory and supersede shapes. | Nothing new to round-trip |
 | An install with an older AGENTS.md | Bootstrap leaves it; the tool description and digest still carry the short form. | Guard: short form on the surfaces every agent gets |
-| A subagent sees the digest | The wording limits saving to instructions the user gives directly and says a passed-on instruction was already saved. | Guard: wording |
-| An instruction matches a stored fact or rule | The agent saves or supersedes as the wording says, then follows the save's reply about the similar row. | Guard: wording defers to the existing reply |
+| A subagent sees the digest | The wording limits saving to instructions the user gives directly; a subagent gets them from another agent. | Guard: wording |
+| An instruction matches a stored rule or fact | The wording keeps it a rule: supersede a matching rule; leave a matching fact and save the rule beside it. | Guard: wording |
 | A store or OS error on the save | The existing tool reply reports it; nothing new. | No change |
 | Awaits | None added. | Cause removed |
 | Wording drifts between surfaces | A test fails unless each surface holds its text exactly once. | Guard: drift test |
 
 ## Tests
 
-- The existing add_memory description test asserts the short form appears
-  exactly once and the description still starts "Store a domain fact,
-  knowledge-base entry" and keeps "Task recognition:".
-- A snapshot test asserts the short form appears exactly once and the prefix
-  still starts "Zero-Action Start: claim or create a task before editing."
-- A template test asserts the paragraph appears exactly once and section 4's
-  heading is still there.
+- The existing add_memory description test asserts the description starts
+  with its first sentence followed directly by the short form, that the
+  short form appears exactly once, and that "Task recognition:" stays.
+- A snapshot test asserts the prefix still starts "Zero-Action Start: claim
+  or create a task before editing.", the short form appears exactly once,
+  and its line comes right after the "General-Purpose Project Memory" line.
+- A template test asserts the paragraph appears exactly once, between the
+  section 4 heading and the section 5 heading.
 - One test reads the repository's `AGENTS.md` and the embedded `SKILL.md`
   and asserts each holds the paragraph exactly once, as one line.
 - Harness smoke test in Claude Code and OpenCode (the skill is copied into
