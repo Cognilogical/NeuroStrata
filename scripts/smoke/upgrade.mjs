@@ -380,10 +380,17 @@ async function retire(p) {
 function rightLines({ file, gone }, stay, words, when) {
   need(file, `${when} the session file is empty or gone`)
   if (stay) {
-    const n = file.match(new RegExp(`"\\[rule\\] [^"]*${words.at(-1)}`, 'g'))
+    const { golden_rules: lines } = JSON.parse(file)
     need(
-      n?.length === 1,
-      `${when} the session file holds the current rule ${n?.length ?? 0} times for an older plugin`
+      Array.isArray(lines) && lines.every((line) => typeof line === 'string'),
+      `${when} the session file has no list of rule lines an older plugin can read`
+    )
+    const current = lines.filter(
+      (line) => line.startsWith('[rule] ') && line.includes(words.at(-1))
+    )
+    need(
+      current.length === 1,
+      `${when} the session file's list holds the current rule ${current.length} times for an older plugin`
     )
     need(
       !words.slice(0, -1).some((word) => file.includes(word)),

@@ -213,6 +213,8 @@ const HANDOFF_SCENARIOS = [
   'worktree',
   'child',
   'child-both',
+  'child-compacted',
+  'compacted',
   'gate',
   'two',
   'auto'
@@ -223,11 +225,13 @@ const planned = [
   ['live', [claude, codex, opencode, opencodeCode, copilot]],
   ['down', [claude, codex, opencode, opencodeCode, copilot]],
   ['frozen', [claude, codex, opencode, opencodeCode, copilot]],
+  ['start-hangs', [claude, codex, copilot]],
   ['clear', [claude]],
   ['worktree', [claude, opencode]],
   ['child', [claude, codex, opencode, copilot]],
   ['child-both', [copilot]],
   ['child-compacted', [codex, copilot]],
+  ['child-slow', [claude, codex, copilot]],
   ['resume', [claude, codex, copilot]],
   ['resumed', [claude, codex, copilot]],
   ['both', [copilot]],
@@ -263,7 +267,10 @@ const planned = [
         state.agents.includes(a) &&
         !(
           options.skip.has('handoff') &&
-          (HANDOFF_SCENARIOS.includes(scenario) || scenario === 'upgraded')
+          (HANDOFF_SCENARIOS.includes(scenario) ||
+            scenario === 'upgraded' ||
+            // Only Codex's parent claims a task there.
+            (scenario === 'child-slow' && a === codex))
         ) &&
         !(options.skip.has('upgrade') && scenario.startsWith('upgrade'))
     )
@@ -588,6 +595,14 @@ await check(
 
 await Promise.race([installing, sleep(1000)])
 await stopAll()
+// The pages reader refuses a run with a session that is not in the plan.
+await check('plan', [], MINUTE, () => {
+  const keys = planned.map((p) => p.key)
+  const others = Object.keys(manifest.data.outcomes).filter(
+    (key) => !keys.includes(key)
+  )
+  need(!others.length, `sessions not in the plan: ${others.join(', ')}`)
+})
 // A planned session that never started (a check it needs failed) is skipped.
 for (const { key } of planned)
   if (!manifest.data.outcomes[key]) manifest.ran(key, 'skipped')

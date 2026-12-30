@@ -40,6 +40,8 @@ const HANDOFF_CHECKS = [
   'parent-claim',
   'subagent-rule',
   'subagent-rule-both',
+  'subagent-compacted',
+  'compacted-rule',
   'beside',
   'resume',
   'auto-compact',
@@ -394,7 +396,8 @@ export async function check(
     // `opencode-code` runs the same program as `opencode`.
     options.skip.has(agent.split('-')[0]) ||
     (options.skip.has('handoff') &&
-      (HANDOFF_CHECKS.includes(part) || name === 'codex file-memory')) ||
+      (HANDOFF_CHECKS.includes(part) ||
+        ['codex file-memory', 'codex subagent-slow-lookup'].includes(name))) ||
     // These sessions need the older release.
     (options.skip.has('upgrade') && /^upgrade/.test(part))
   )
