@@ -917,7 +917,9 @@ const TARGET_LOOKUP_BATCH: usize = 500;
 
 /// A row as far as a link to it is judged.
 struct LinkedNode {
-    namespace: String,
+    /// `None` for a row with no namespace: it matches no namespace, not even
+    /// the empty one, as `b.namespace = ''` would not.
+    namespace: Option<String>,
     memory_type: String,
 }
 
@@ -951,7 +953,10 @@ fn existing_nodes_batch(conn: &Connection, ids: &[&String]) -> Result<HashMap<St
         nodes.insert(
             format!("{}", row[0]),
             LinkedNode {
-                namespace: format!("{}", row[1]),
+                namespace: match &row[1] {
+                    lbug::Value::String(namespace) => Some(namespace.clone()),
+                    _ => None,
+                },
                 memory_type: format!("{}", row[2]),
             },
         );
@@ -963,8 +968,10 @@ fn existing_nodes_batch(conn: &Connection, ids: &[&String]) -> Result<HashMap<St
 /// every declaration at once. A qualified target counts as written, else as its
 /// path in this namespace; any other follows `resolve_target_on_write`. That one
 /// scans the table for each target; this looks all candidates up by key. A
-/// target with a candidate in a batch that could not be read fails, as its own
-/// lookup would have; the other targets still resolve.
+/// qualified target found as written resolves even if a batch holding one of
+/// its other candidates could not be read, since its own lookup stops there.
+/// Otherwise a target with a candidate in a batch that could not be read
+/// fails, as its own lookup would have; the other targets still resolve.
 fn resolve_declared_targets<'a>(
     conn: &Connection,
     namespace: &str,
@@ -1017,42 +1024,57 @@ fn resolve_declared_targets_with<'a>(
     paths
         .into_iter()
         .map(|(target, path)| {
-            let mut asked = vec![target.to_string()];
-            if let Some(path) = path {
-                asked.push(path.to_string());
-                asked.extend(declared_target_candidates(namespace, active_gen, path));
+            // A qualified target is first looked up as written, alone.
+            if target.contains(separator) {
+                if let Some(e) = unread.get(target) {
+                    return (target, TargetResolution::Failed(e.clone()));
+                }
+                if nodes.contains_key(target) {
+                    return (target, TargetResolution::Resolved(target.to_string()));
+                }
             }
-            if let Some(e) = asked.iter().find_map(|id| unread.get(id.as_str())) {
+            let Some(path) = path else {
+                return (target, TargetResolution::Missing);
+            };
+            let candidates = declared_target_candidates(namespace, active_gen, path);
+            let mut asked = std::iter::once(path).chain(candidates.iter().map(String::as_str));
+            if let Some(e) = asked.find_map(|id| unread.get(id)) {
                 return (target, TargetResolution::Failed(e.clone()));
             }
-            let resolution = match path {
-                _ if target.contains(separator) && nodes.contains_key(target) => {
-                    TargetResolution::Resolved(target.to_string())
-                }
-                None => TargetResolution::Missing,
-                Some(path) => {
-                    // The exact id counts in any namespace, an inferred one only
-                    // in this one.
-                    let mut found: Vec<String> =
-                        declared_target_candidates(namespace, active_gen, path)
-                            .into_iter()
-                            .filter(|id| {
-                                nodes
-                                    .get(id)
-                                    .is_some_and(|node| node.namespace == namespace)
-                            })
-                            .collect();
-                    if nodes.contains_key(path) {
-                        found.push(path.to_string());
-                    }
-                    found.sort();
-                    found.dedup();
-                    pick_declared_target(namespace, active_gen, path, &found)
-                }
-            };
-            (target, resolution)
+            // The exact id counts in any namespace, an inferred one only in this
+            // one.
+            let mut found: Vec<String> = candidates
+                .into_iter()
+                .filter(|id| {
+                    nodes
+                        .get(id)
+                        .is_some_and(|node| node.namespace.as_deref() == Some(namespace))
+                })
+                .collect();
+            if nodes.contains_key(path) {
+                found.push(path.to_string());
+            }
+            found.sort();
+            found.dedup();
+            (
+                target,
+                pick_declared_target(namespace, active_gen, path, &found),
+            )
         })
         .collect()
+}
+
+/// Whether a short id names exactly one of `known_ids`: it must be at least 7
+/// bytes long, and exactly one id may start with it. The ids that start with
+/// it sort together right after it, so two looks are enough.
+fn short_id_names_one(known_ids: &BTreeSet<String>, short_id: &str) -> bool {
+    short_id.len() >= 7
+        && known_ids
+            .range(short_id.to_string()..)
+            .take(2)
+            .filter(|id| id.starts_with(short_id))
+            .count()
+            == 1
 }
 
 #[cfg(test)]

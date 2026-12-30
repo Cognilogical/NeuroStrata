@@ -16,6 +16,7 @@ use super::plan_hygiene_row;
 use super::reject_embedded_namespace;
 use super::reject_quarantine_namespace;
 use super::resolve_declared_targets;
+use super::short_id_names_one;
 use super::split_scoped_id;
 use super::ActiveGenerations;
 use super::Connection;
@@ -682,15 +683,9 @@ impl LadybugStore {
                 let target = spec.target_id.as_str();
                 let reason = match &resolutions[target] {
                     crate::traits::TargetResolution::Resolved(_) => continue,
-                    // Unambiguous prefix resolution for short (>=7 char) IDs.
+                    // Unambiguous prefix resolution for short IDs.
                     crate::traits::TargetResolution::Missing
-                        if target.len() >= 7
-                            && known_ids
-                                .range(target.to_string()..)
-                                .take(2)
-                                .filter(|id| id.starts_with(target))
-                                .count()
-                                == 1 =>
+                        if short_id_names_one(&known_ids, target) =>
                     {
                         continue
                     }
@@ -1241,7 +1236,8 @@ impl LadybugStore {
     }
 
     /// The memory type of each (namespace, id) that `get` would find, read
-    /// together by key. A failed read is an error, never a missing row.
+    /// together by key. A failed keyed read is an error; a failed staging check
+    /// counts as no alias, as in `get`.
     pub(super) async fn memory_types(
         &self,
         wanted: std::collections::BTreeSet<(String, String)>,
@@ -1282,7 +1278,7 @@ impl LadybugStore {
                 wanted.iter().map(|(_, id)| id.clone()).collect();
             Ok(existing_nodes(conn, &ids)?
                 .into_iter()
-                .map(|(id, node)| ((node.namespace, id), node.memory_type))
+                .filter_map(|(id, node)| Some(((node.namespace?, id), node.memory_type)))
                 .filter(|(key, _)| wanted.contains(key))
                 .collect())
         })
