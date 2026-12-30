@@ -4000,8 +4000,7 @@ fn persist_session_file_classified(
             continue;
         }
         let mut next = entry.as_object().cloned().unwrap_or_default();
-        next.insert("task_id".to_string(), json!(task_ids[0].clone()));
-        next.insert("task_ids".to_string(), json!(task_ids));
+        set_entry_tasks(&mut next, task_ids, None);
         next.entry("status").or_insert_with(|| json!("in_progress"));
         claims.insert(session.clone(), Value::Object(next));
     }
@@ -4073,8 +4072,7 @@ fn persist_session_file_classified(
                     continue;
                 }
                 let mut next = entry.as_object().cloned().unwrap_or_default();
-                next.insert("task_id".to_string(), json!(task_ids[0].clone()));
-                next.insert("task_ids".to_string(), json!(task_ids));
+                set_entry_tasks(&mut next, task_ids, None);
                 next.entry("status").or_insert_with(|| json!("in_progress"));
                 claims.insert(session, Value::Object(next));
             }
@@ -4184,6 +4182,8 @@ fn persist_session_file_classified(
         // file carries -- the top-level's own, or its session entry's. A file
         // with neither stamp predates the hardening and keeps today's
         // behavior: the claim writes the top level.
+        // A stamp left with no top-level task ranks nothing.
+        let names_task = active.get("task_id").and_then(Value::as_str).is_some();
         let existing_ts = active
             .get("task_updated_at")
             .and_then(|v| v.as_i64())
@@ -4194,7 +4194,8 @@ fn persist_session_file_classified(
                     .get(sid)?
                     .get("task_updated_at")?
                     .as_i64()
-            });
+            })
+            .filter(|_| names_task);
         let demotes_newer = matches!(
             (incoming_ts, existing_ts),
             (Some(incoming), Some(existing)) if incoming < existing
@@ -6814,6 +6815,24 @@ const TOP_LEVEL_TASK_KEYS: [&str; 7] = [
     "handoff_note",
 ];
 
+/// Writes `task_ids` into a session entry a task has left: the first becomes
+/// the session's primary. A primary that changes ranks by its own stamp,
+/// never the departed task's: `stamp` when the caller read the new primary's
+/// row, else the entry carries none. An unchanged primary keeps its stamp.
+fn set_entry_tasks(next: &mut Map<String, Value>, task_ids: Vec<String>, stamp: Option<i64>) {
+    let Some(first) = task_ids.first().cloned() else {
+        return;
+    };
+    if next.get("task_id").and_then(Value::as_str) != Some(first.as_str()) {
+        match stamp {
+            Some(ts) => next.insert("task_updated_at".to_string(), json!(ts)),
+            None => next.remove("task_updated_at"),
+        };
+    }
+    next.insert("task_id".to_string(), json!(first));
+    next.insert("task_ids".to_string(), json!(task_ids));
+}
+
 /// A session the caller verified as a live holder of a claim in another
 /// worktree: the persist gives it an entry here that names no task, so a
 /// report from this folder can prove the session.
@@ -7479,15 +7498,8 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     claims.remove(session.as_str());
                 } else {
                     let mut next = entry.as_object().cloned().unwrap_or_default();
-                    next.insert("task_id".to_string(), json!(kept[0].clone()));
-                    next.insert("task_ids".to_string(), json!(kept));
+                    set_entry_tasks(&mut next, kept, promoted_ts);
                     next.insert("status".to_string(), json!("in_progress"));
-                    // The promoted sibling ranks by its own stamp, not the
-                    // finished task's; unread, it carries none.
-                    match promoted_ts {
-                        Some(ts) => next.insert("task_updated_at".to_string(), json!(ts)),
-                        None => next.remove("task_updated_at"),
-                    };
                     claims.insert(session, Value::Object(next));
                 }
                 changed = true;

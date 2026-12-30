@@ -2167,3 +2167,75 @@ async fn a_promoted_sibling_carries_its_own_stamp() {
         "the sibling ranks by its own stamp: {file}"
     );
 }
+
+/// A session entry a task left: a new primary ranks by the stamp read for
+/// it, or none; an unchanged primary keeps its own stamp.
+#[test]
+fn a_session_entry_ranks_its_primary_by_its_own_stamp() {
+    let entry = || {
+        json!({ "task_id": "a", "task_ids": ["a", "b"], "task_updated_at": 300 })
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    let mut same = entry();
+    super::super::super::set_entry_tasks(&mut same, vec!["a".into()], None);
+    assert_eq!(same["task_updated_at"], json!(300), "unchanged primary");
+    let mut unread = entry();
+    super::super::super::set_entry_tasks(&mut unread, vec!["b".into()], None);
+    assert!(unread.get("task_updated_at").is_none(), "{unread:?}");
+    let mut read = entry();
+    super::super::super::set_entry_tasks(&mut read, vec!["b".into()], Some(100));
+    assert_eq!(read["task_updated_at"], json!(100));
+    assert_eq!(read["task_id"], json!("b"));
+}
+
+/// A snapshot that drops a session's finished primary from its entry
+/// leaves the survivor without the finished task's stamp.
+#[cfg(test)]
+#[tokio::test]
+async fn a_snapshot_dropping_a_finished_primary_drops_its_stamp() {
+    let f = fixture().await;
+    let held = claim_from(&f, "ses-a", &f.root(), &f.root()).await;
+    let gone = create_task(&f, "finished elsewhere").await;
+    edit_session_file(f.repo.path(), |file| {
+        let entry = &mut file["sessions"]["ses-a"];
+        entry["task_id"] = json!(gone);
+        entry["task_ids"] = json!([gone, held]);
+        entry["task_updated_at"] = json!(9_000_000_000_000_000_i64);
+    });
+    snapshot_in(&f, f.repo.path()).await;
+    let file = session_file(f.repo.path());
+    let entry = &file["sessions"]["ses-a"];
+    assert_eq!(entry["task_id"], json!(held), "{file}");
+    assert_ne!(
+        entry["task_updated_at"],
+        json!(9_000_000_000_000_000_i64),
+        "the survivor does not keep the finished task's stamp: {file}"
+    );
+}
+
+/// A stamp left in a file with no top-level task (an older daemon's
+/// cleanup) does not keep the folder's live claim off the top level.
+#[cfg(test)]
+#[tokio::test]
+async fn a_leftover_stamp_with_no_top_level_task_ranks_nothing() {
+    let f = fixture().await;
+    let own = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
+    edit_session_file(f.repo.path(), |file| {
+        let top = file.as_object_mut().unwrap();
+        for key in ["task_id", "status", "session_id", "session_attestation"] {
+            top.remove(key);
+        }
+        top.insert("task_updated_at".into(), json!(9_000_000_000_000_000_i64));
+        top.insert("handoff_note".into(), json!("a finished task's note"));
+    });
+    snapshot_in(&f, f.repo.path()).await;
+    let file = session_file(f.repo.path());
+    assert_eq!(file["task_id"], json!(own), "{file}");
+    assert_ne!(
+        file["handoff_note"],
+        json!("a finished task's note"),
+        "{file}"
+    );
+}
