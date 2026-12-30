@@ -5692,9 +5692,10 @@ export function upsertWorkingSetMessageTailDelta(messages, deltaText) {
     return true;
 }
 /** Puts `block` in place of the first complete block between `open` and
- *  `close` and removes any further one. Only markers on lines of their own
- *  bound a block, and it starts at the last opening one before its end, so
- *  host text after a stray opening marker is never taken with it. */
+ *  `close` and removes any further one. Only whole marker lines bound a block
+ *  (a frame's first line goes on after its marker), and it starts at the last
+ *  opening one before its end, so host text after a stray opening marker is
+ *  never taken with it. */
 function wsReplaceOwnBlocks(text, open, close, block) {
     let out = '';
     let copied = 0;
@@ -5708,9 +5709,12 @@ function wsReplaceOwnBlocks(text, open, close, block) {
         const openAt = from + openIn;
         from = closeAt + close.length;
         const lineEnd = /^(?:\r?\n|$)/u.exec(text.slice(from, from + 2));
-        if (openIn === -1 || !lineEnd)
+        if (openIn === -1 || !lineEnd || text[closeAt - 1] !== '\n')
             continue;
         if (openAt > 0 && text[openAt - 1] !== '\n')
+            continue;
+        if (open === WORKING_SET_TIER0_OPEN &&
+            !/^\r?\n/u.test(text.slice(openAt + open.length, closeAt)))
             continue;
         out += text.slice(copied, openAt);
         // The block ends as the one before it did, so an unchanged one is

@@ -2596,7 +2596,10 @@ describe('Golden Rules asked from the daemon', () => {
         `before\n${WORKING_SET_TIER0_OPEN}\nhost words after it`,
         `quoted ${WORKING_SET_TIER0_OPEN} and ${WORKING_SET_TIER0_CLOSE} inline`,
         `${WORKING_SET_TIER0_CLOSE}\nhost words`,
-        'plain host text'
+        'plain host text',
+        `${WORKING_SET_TIER0_OPEN} example\nkeep me ${WORKING_SET_TIER0_CLOSE}\nend`,
+        `${WORKING_SET_TIER0_OPEN} example\nkeep me\n${WORKING_SET_TIER0_CLOSE}\nend`,
+        `${WORKING_SET_TIER0_OPEN}\nkeep me ${WORKING_SET_TIER0_CLOSE}\nend`
       ]
       for (const host of cases) {
         const sink = make(host)
@@ -2651,6 +2654,14 @@ describe('Golden Rules asked from the daemon', () => {
       cut,
       `[NeuroStrata Note] mine\n${next}tail`
     ])
+  })
+
+  it('host text that quotes the end of a frame inside a line stays', async () => {
+    const core = await import('./dist/index.js')
+    const host = `${WORKING_SET_FRAME_OPEN} is what it adds\nkeep me ${WORKING_SET_FRAME_CLOSE}\nend`
+    const sink = { content: host }
+    core.upsertWorkingSetFrame(sink, FRAME)
+    assert.equal(sink.content, `${FRAME}${host}`)
   })
 
   it('a combined frame from the old plugin is replaced', async () => {
