@@ -488,21 +488,37 @@ export function trackedRules(rules) {
     givenBack: [],
     held: new Map(),
     // An older daemon ignores `skip`.
-    knowsSkip: true
+    knowsSkip: true,
+    // An older daemon refuses `whole_list` without `stateless`, or with `skip`.
+    tracksWholeList: true
+  }
+  /** The daemon starts the session's record over, its subagents' too. */
+  state.reset = (sessionId) => {
+    for (const key of [...state.held.keys()])
+      if (key.startsWith(`${sessionId}|`)) state.held.delete(key)
   }
   state.answer = (args) => {
     const rulesCall = args.trigger === 'golden_rules'
     const limit = args.max_bytes
     // Refused before anything in the call is applied.
-    if (rulesCall && limit !== undefined && !(limit >= 1 && limit <= 6500))
+    if (
+      rulesCall &&
+      ((limit !== undefined &&
+        (args.whole_list || !(limit >= 1 && limit <= 6500))) ||
+        (args.whole_list &&
+          !state.tracksWholeList &&
+          (!args.stateless || args.skip)))
+    )
       return { ok: false, trigger: 'golden_rules', give_backs_applied: false }
     const key = `${args.session_id}|${args.agent_id ?? ''}`
     const held = state.held.get(key) ?? new Map()
     state.held.set(key, held)
     for (const id of args.forget_request ?? []) {
       state.givenBack.push(id)
-      for (const [rule, request] of held)
-        if (id === '*' || id === request) held.delete(rule)
+      for (const [rule, requests] of held) {
+        requests.delete(id)
+        if (id === '*' || requests.size === 0) held.delete(rule)
+      }
     }
     state.settled.push(...(args.settled ?? []))
     if (!rulesCall) return { files: [] }
@@ -515,12 +531,19 @@ export function trackedRules(rules) {
         give_backs_applied: true
       }
     state.calls.push(args)
-    if (args.whole_list) return wholeListReply(state.rules)
+    const keyOf = (rule) => `${rule.id}#${rule.text}`
+    // A rule changed back to an earlier text is owed again.
+    if (args.reports_resets && !args.stateless)
+      for (const rule of state.rules)
+        for (const key of [...held.keys()])
+          if (key.startsWith(`${rule.id}#`) && key !== keyOf(rule))
+            held.delete(key)
     // As in the daemon, a pending request holds nothing until it is settled.
-    const isHeld = (rule) => {
-      const request = held.get(`${rule.id}#${rule.text}`)
-      return request !== undefined && state.settled.includes(request)
-    }
+    const isHeld = (rule) =>
+      !args.whole_list &&
+      [...(held.get(keyOf(rule)) ?? [])].some((request) =>
+        state.settled.includes(request)
+      )
     const max = args.max_bytes
     const chosen = []
     const notShown = []
@@ -533,7 +556,7 @@ export function trackedRules(rules) {
       }
       const size = ruleBytes(rule, max !== undefined)
       const first = max === undefined && chosen.length === 0
-      if (first || used + size <= (max ?? 6500)) {
+      if (args.whole_list || first || used + size <= (max ?? 6500)) {
         chosen.push(rule)
         used += size
       } else notShown.push({ id: rule.id })
@@ -542,7 +565,10 @@ export function trackedRules(rules) {
       state.recorded.push(args.request_id)
     if (!args.stateless)
       for (const rule of chosen)
-        held.set(`${rule.id}#${rule.text}`, args.request_id)
+        held.set(
+          keyOf(rule),
+          (held.get(keyOf(rule)) ?? new Set()).add(args.request_id)
+        )
     if (!args.stateless && !args.pending) state.settled.push(args.request_id)
     return {
       ok: true,
@@ -550,10 +576,39 @@ export function trackedRules(rules) {
       golden_rules: chosen.map((rule) => ({ ...rule, memory_type: 'rule' })),
       not_shown: notShown,
       give_backs_applied: !args.stateless,
-      tracked: !args.stateless
+      tracked: !args.stateless,
+      ...(args.whole_list ? { whole_list: true } : {})
     }
   }
   return state
+}
+
+const NO_CLAIM = 'session not evidenced in reporting folder'
+
+/** The daemon's reply to a session report, and what the report does to the
+ *  record. Without `state.holdsClaim` the session holds no claim. A daemon
+ *  with `state.oldCompact` starts nothing over for a compaction it skips.
+ *  `state.reportReply` answers in place of all that. */
+function answerReport(state, report) {
+  const { kind, reason, session_id: sessionId, recall_only: only } = report
+  const resets =
+    kind === 'compact' ||
+    (kind === 'start' && ['startup', 'clear', 'compact'].includes(reason))
+  const claimless =
+    !only && !state.holdsClaim && (kind === 'compact' || kind === 'end')
+  const reply =
+    state.reportReply ??
+    (only
+      ? { ok: true, recall_only: true }
+      : claimless
+        ? { ok: true, skipped: NO_CLAIM }
+        : { ok: true })
+  const refused =
+    reply.error ||
+    (reply.skipped &&
+      (reply.skipped !== NO_CLAIM || kind !== 'compact' || state.oldCompact))
+  if (resets && !refused) state.reset(sessionId)
+  return reply
 }
 
 /**
@@ -621,12 +676,7 @@ export function hookRunnerRulesTests({
           return
         }
         if (report) state.reports.push(report.report)
-        // The daemon starts the session's record over, its subagents' too.
-        const skipped = state.reportReply?.skipped
-        if (report && !skipped && report.report.reason !== 'resume')
-          for (const key of [...state.held.keys()])
-            if (key.startsWith(`${report.report.session_id}|`))
-              state.held.delete(key)
+        const reportReply = report && answerReport(state, report.report)
         const name = rpc.params?.name
         if (args.trigger === 'golden_rules') state.log.push('rules')
         if (args.settled) state.log.push('settled')
@@ -642,7 +692,7 @@ export function hookRunnerRulesTests({
         res.end(
           JSON.stringify(
             report
-              ? sessionReportReply(report.id, state.reportReply ?? { ok: true })
+              ? sessionReportReply(report.id, reportReply)
               : {
                   jsonrpc: '2.0',
                   id: rpc.id,
@@ -781,17 +831,32 @@ export function hookRunnerRulesTests({
       assert.deepEqual(state.givenBack, [])
     }))
 
-  test(`${label}: two rules that each fill a hook arrive on two hooks`, () =>
+  test(`${label}: two rules that each fill a hook arrive on two different hooks`, () =>
     withHooks(async ({ state, hook }) => {
       state.rules = [
         { id: 'long-1'.padEnd(36, '-'), text: 'x'.repeat(7300) },
         { id: 'long-2'.padEnd(36, '-'), text: 'y'.repeat(7300) }
       ]
       // The first one carries the task frame too.
-      let shown = ''
-      for (let i = 0; i < 4; i++) shown += text(await hook('PostToolUse'))
-      for (const { text: rule } of state.rules)
-        assert.equal(shown.split(`| ${rule}\n`).length, 2, shown)
+      const shown = []
+      for (let i = 0; i < 4; i++) shown.push(text(await hook('PostToolUse')))
+      const [first, second] = state.rules.map(({ text: rule }) => {
+        const on = shown.flatMap((each, i) =>
+          Array(each.split(`| ${rule}\n`).length - 1).fill(i)
+        )
+        assert.equal(on.length, 1, `${rule[0]} on hooks ${on}`)
+        return on[0]
+      })
+      assert.notEqual(first, second)
+    }))
+
+  test(`${label}: a rule changed back to an earlier text is sent again`, () =>
+    withHooks(async ({ state, hook }) => {
+      for (const changed of [RULE.text, 'the corrected rule', RULE.text]) {
+        state.rules = [{ ...RULE, text: changed }]
+        assert.ok(text(await hook('PostToolUse')).includes(changed))
+        assert.ok(!text(await hook('PostToolUse')).includes(changed))
+      }
     }))
 
   test(`${label}: a compaction while the daemon hangs is made up for by the next hook`, () =>

@@ -1040,7 +1040,7 @@ test('session start, compact and end through the runner each post one neurostrat
   }
 })
 
-hookRunnerRulesTests({
+const copilotHooks = hookRunnerRulesTests({
   label: 'github-cli',
   launch: true,
   waitsForStart: true,
@@ -1063,3 +1063,20 @@ hookRunnerRulesTests({
   prompt: false,
   preTool: false
 })
+
+// Copilot CLI reports a compaction with preCompact alone, and its sessions
+// normally hold no claim. An older daemon starts nothing over for that report.
+for (const oldCompact of [false, true])
+  test(`github-cli: after a compaction without a claim the rule ${oldCompact ? 'stays away with an older daemon' : 'is shown again'}`, () =>
+    copilotHooks(async ({ state, hook }) => {
+      state.oldCompact = oldCompact
+      const shows = async () =>
+        (await hook('PostToolUse')).additionalContext?.includes(
+          'claim a task first'
+        ) ?? false
+      assert.equal(await shows(), true)
+      assert.equal(await shows(), false)
+      await hook('PreCompact')
+      assert.equal(state.reports.at(-1).kind, 'compact')
+      assert.equal(await shows(), !oldCompact)
+    }))
