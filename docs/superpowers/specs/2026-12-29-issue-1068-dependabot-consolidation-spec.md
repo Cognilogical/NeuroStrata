@@ -46,7 +46,7 @@ Resolver-required duplicate rules:
 - `thiserror-impl` accompanies it at `2.0.24`; the allowed locked set is exactly `1.0.69` and `2.0.24`.
 - `tracing-attributes` may move only if the resolver requires it; unrelated spanning-range churn (`windows-sys`, `thiserror` 1.x, `sha2`, `getrandom`, and the like) is restored from `HEAD` rather than kept.
 
-`zstd 0.14.6` is **Deferred** (see Guard invariants and Follow-up tracks).
+`zstd 0.14.6` is **Deferred** (see Guard invariants and Follow-up tracks; tracked as neurostrata-xvm5).
 
 ---
 
@@ -133,15 +133,15 @@ Exact locked versions that must not move under #1068:
 - `lbug 0.24.1`
 - `tokio 1.54.1`
 
-Why `zstd 0.14.6` is deferred: `zstd 0.14.6` requires `zstd-safe ^8.5.0`, which requires `zstd-sys ^2.2.1` (building `zstd 1.6.0`). `lbug 0.24.1` bundles its own static `zstd 1.5.7`, and `scripts/check-zstd-match.py` fails on a mismatch between the `zstd-sys` build and the zstd `lbug` bundles. Taking `zstd 0.14.6` while `lbug 0.24.1` is pinned would therefore ship two different zstd releases in one binary (mixing duplicated `ZSTD_*` symbols). The lock must stay on `zstd 0.14.4` / `zstd-safe 8.3.0` / `zstd-sys 2.1.3+zstd.1.5.7` until the next `lbug` upgrade moves its bundled zstd to 1.6.0.
+Why `zstd 0.14.6` is deferred: `zstd 0.14.6` requires `zstd-safe ^8.5.0`, which requires `zstd-sys ^2.2.1` (building `zstd 1.6.0`). `lbug 0.24.1` bundles its own static `zstd 1.5.7`, and `scripts/check-zstd-match.py` fails on a mismatch between the `zstd-sys` build and the zstd `lbug` bundles. Taking `zstd 0.14.6` while `lbug 0.24.1` is pinned would therefore ship two different zstd releases in one binary (mixing duplicated `ZSTD_*` symbols). The lock must stay on `zstd 0.14.4` / `zstd-safe 8.3.0` / `zstd-sys 2.1.3+zstd.1.5.7` until the next `lbug` upgrade moves its bundled zstd to 1.6.0. Tracked as neurostrata-xvm5.
 
-Why `openssl 0.10.83` is deferred: `openssl 0.10.83` requires `openssl-sys ^0.9.119`, which requires `openssl-src ^400.0.1`; the vendored build moves vendored `openssl-src 3.6.3 -> 4.1.0`, that is from `openssl-src 300.6.1+3.6.3` (OpenSSL 3.6.3) to `openssl-src 4.1.0` (OpenSSL 4.1.0). That is an OpenSSL major-version build change across every CI platform, not a lockfile-only patch.
+Why `openssl 0.10.83` is deferred: `openssl 0.10.83` requires `openssl-sys ^0.9.119`, which requires `openssl-src ^400.0.1`; the vendored build moves vendored `openssl-src 3.6.3 -> 4.1.0`, that is from `openssl-src 300.6.1+3.6.3` (OpenSSL 3.6.3) to `openssl-src 4.1.0` (OpenSSL 4.1.0). That is an OpenSSL major-version build change across every CI platform, not a lockfile-only patch. Tracked as neurostrata-avze.
 
 ---
 
 ## Acceptance criteria
 
-- The decision record covers Groups A, B, C, and D, all 17 pending Cargo items (11 in Group A with 10 taken and `zstd` deferred, 5 taken in Group B, 1 deferred in Group C), the 1 pending npm item in Group D, the accepted TypeScript 7.x divergence, the 9 already-current crates, the #1031 `tokio` exclusion, exact target versions, guard invariants, disposition failure witnesses, follow-up tracks, and the eval/test evidence requirements.
+- The decision record covers Groups A, B, C, and D, all 17 pending Cargo items (11 in Group A with 10 taken and `zstd` deferred, 5 taken in Group B, 1 deferred in Group C), the 1 pending npm item in Group D, the accepted TypeScript 7.x divergence, the 9 already-current crates, the #1031 `tokio` exclusion, exact target versions, guard invariants, disposition failure witnesses, follow-up tracks, and the eval/test evidence requirements. Main task neurostrata-frg7; follow-ups neurostrata-xvm5 and neurostrata-avze.
 - Group A lands in one `Cargo.lock`-only commit using only `cargo update -p <package> --precise <version>` for `fastembed 7.8.2`, `tracing 0.1.45`, `tracing-subscriber 0.3.24`, `chrono 0.4.46`, `tree-sitter 0.27.3`, `libc 0.2.192`, `tar 0.4.47`, `notify 9.0.1`, `rand@0.10.4 -> 0.10.5`, and `thiserror@2.0.21 -> 2.0.24` (plus resolver-required `thiserror-impl@2.0.21 -> 2.0.24`), with no unrelated spanning-range churn and no guard movement.
 - Group B lands in one `Cargo.lock`-only commit with all five direct crates at exactly `0.3.53`, changed package names confined to the family allowlist, and no unrelated lock churn.
 - Group D lands in one commit touching only the three plugin `package-lock.json` files; manifests keep `^26.6.6`, TypeScript stays `6.0.3`, and plugin `dist/` stays byte-identical.
@@ -171,7 +171,7 @@ A red test on the Task 1 head is the expected pre-landing witness for Group A, G
 
 ---
 
-## Follow-up tracks
+## Follow-up tracks (neurostrata-xvm5 and neurostrata-avze)
 
 | Track | Trigger and acceptance | Owner surface |
 | --- | --- | --- |
@@ -200,7 +200,7 @@ A red test on the Task 1 head is the expected pre-landing witness for Group A, G
   - `bash scripts/remediation-eval.sh --check-names` -> exits 0.
   - `bash scripts/remediation-eval.sh dependency-issue-1068` -> exits nonzero because those three assertions are red; capture the key failing output.
 - GREEN evidence after Tasks 2-4 and finalization: the same offline test command passes all five; `bash scripts/remediation-eval.sh dependency-issue-1068 --json <path>` exits 0 with PASS and zero ignored; full local gates include `cargo test --offline --locked --test dependency_tracked_upgrades -- --test-threads=1`, `cargo check --offline --locked --workspace --all-targets`, `python3 -I scripts/test_check_zstd_match.py`, `python3 scripts/check-zstd-match.py --root .` (prints `zstd-match: OK`, zstd 1.5.7 on both sides), plugin drift/core/typecheck/tests, and `git diff --check`.
-- Finalized disposition record (Task 5) states the landed versions for Group A (10), Group B (5), and Group D (1); deferred `zstd 0.14.6` with the `lbug` zstd 1.5.7 guard; deferred OpenSSL `0.10.83` / vendored `4.1.0`; accepted TypeScript 7.x divergence; untouched #1031 `tokio` and the 9 already-current crates; and follow-up tracking for `zstd` re-evaluation with the next `lbug` upgrade and OpenSSL 4.1 cross-platform evaluation.
+- Finalized disposition record (Task 5) states the landed versions for Group A (10), Group B (5), and Group D (1); deferred `zstd 0.14.6` with the `lbug` zstd 1.5.7 guard; deferred OpenSSL `0.10.83` / vendored `4.1.0`; accepted TypeScript 7.x divergence; untouched #1031 `tokio` and the 9 already-current crates; and follow-up tracking for `zstd` re-evaluation with the next `lbug` upgrade and OpenSSL 4.1 cross-platform evaluation (main task neurostrata-frg7; follow-ups neurostrata-xvm5 and neurostrata-avze).
 
 ---
 
@@ -227,8 +227,8 @@ Landed versions:
 
 Deferred, accepted, and excluded items as landed:
 
-- `zstd 0.14.6` deferred: `lbug 0.24.1` bundles zstd `1.5.7`, `python3 scripts/check-zstd-match.py --root .` reports `zstd-match: OK` with zstd `1.5.7` on both sides, and the lock keeps `zstd 0.14.4`, `zstd-safe 8.3.0`, and `zstd-sys 2.1.3+zstd.1.5.7`.
-- OpenSSL `0.10.83` deferred: lock keeps `openssl 0.10.82`, `openssl-sys 0.9.118`, and `openssl-src 300.6.1+3.6.3` (OpenSSL 3.6.3); vendored `4.1.0` (OpenSSL 4.1) is not taken.
+- `zstd 0.14.6` deferred: `lbug 0.24.1` bundles zstd `1.5.7`, `python3 scripts/check-zstd-match.py --root .` reports `zstd-match: OK` with zstd `1.5.7` on both sides, and the lock keeps `zstd 0.14.4`, `zstd-safe 8.3.0`, and `zstd-sys 2.1.3+zstd.1.5.7` (tracked as neurostrata-xvm5).
+- OpenSSL `0.10.83` deferred: lock keeps `openssl 0.10.82`, `openssl-sys 0.9.118`, and `openssl-src 300.6.1+3.6.3` (OpenSSL 3.6.3); vendored `4.1.0` (OpenSSL 4.1) is not taken (tracked as neurostrata-avze).
 - TypeScript 7.x divergence accepted: manifests keep `~6.0.3` and lockfiles keep `6.0.3`.
 - #1031 `tokio` untouched at `1.54.1`.
 
@@ -240,4 +240,4 @@ Local verification evidence recorded for the branch (Tasks 1-5):
 - governed `cargo check --offline --locked --workspace --all-targets`: exit 0.
 - plugin checks: 33 / 44 / 44 tests passed for `plugins/claude`, `plugins/hermes`, and `plugins/openclaw`; core plugin `node --test plugins/core/test.mjs` passed 716 with 3 skipped and 0 failed; plugin dist drift check passed.
 
-PR and CI status: **NOT run and NOT green as of this commit**. The branch has not been pushed, no draft PR has been opened yet (Task 6 owns the draft PR), and no GitHub Actions CI run exists for these commits; PR/CI verification remains pending for Task 6. Follow-ups remain tracked: `zstd` re-evaluation with the next `lbug` upgrade and the OpenSSL 4.1 cross-platform evaluation.
+PR and CI status at this M4 commit: **not yet run**. Task 6 (tracked as neurostrata-frg7) pushes the branch, opens the draft PR, and records the actual GitHub Actions results on that PR. Follow-ups remain tracked as neurostrata-xvm5 (`zstd` re-evaluation with the next `lbug` upgrade) and neurostrata-avze (OpenSSL 4.1 cross-platform evaluation).

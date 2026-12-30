@@ -63,7 +63,7 @@
 - Modify: `eval/registry.json`
 
 **Acceptance criteria:**
-- The spec records all groups A/B/C/D, the 17 pending Cargo items (10 taken in A, zstd deferred, 5 taken in B, 1 deferred C), the 1 pending npm item, the TypeScript divergence, the 9 already-current items, #1031 `tokio` exclusion, exact target versions, guard invariants, disposition failure witnesses, follow-up owners (OpenSSL 4.1 and zstd/lbug), and the eval/test evidence requirements.
+- The spec records all groups A/B/C/D, the 17 pending Cargo items (10 taken in A, zstd deferred, 5 taken in B, 1 deferred C), the 1 pending npm item, the TypeScript divergence, the 9 already-current items, #1031 `tokio` exclusion, exact target versions, guard invariants, disposition failure witnesses, follow-up owners (OpenSSL 4.1 and zstd/lbug), and the eval/test evidence requirements. Main task neurostrata-frg7; follow-ups neurostrata-xvm5 (zstd) and neurostrata-avze (OpenSSL).
 - Add exactly these five `#[test]` functions to `tests/dependency_tracked_upgrades.rs` (names are exact and must be discoverable by filter `issue_1068_`):
   - `issue_1068_group_a_compatible_cargo_updates_are_locked`
   - `issue_1068_group_b_rudof_family_is_at_0_3_53`
@@ -121,7 +121,7 @@
 - `bash scripts/remediation-eval.sh dependency-issue-1068 --json /private/var/folders/6l/9y5yzjs54zq2sb15l8bhws7c0000gn/T/opencode/ns-1068-eval.json` exits 0 with PASS/zero failed/zero ignored and the five expected tests; `bash scripts/remediation-eval.sh --check-names` exits 0.
 - Full local gates pass on the final commit: `cargo test --offline --locked --test dependency_tracked_upgrades -- --test-threads=1`; `cargo check --offline --locked --workspace --all-targets`; `python3 -I scripts/test_check_zstd_match.py`; `python3 scripts/check-zstd-match.py --root .`; plugin drift/core/typecheck/tests from Task 4; `git diff --check`; no unexpected files in `git diff --name-only 59da7ae..HEAD` (expect docs/spec/plan, test/eval registry, four lockfiles only).
 - Independent reviewer panel runs on the pinned final commit using Iceman and SubQ Savant models (`opencode-go/iceman-contributor-free`, `opencode-go/subq-savant-1.5`), read-only, with at least these lenses: spec compliance and claim verification (Iceman), lockfile/guard correctness and family coherence (SubQ Savant), test honesty and pass-when-should-fail gaps (Iceman). Findings name reproductions or are marked unconfirmed; the controller adjudicates, and verified Critical/Important findings are fixed in one conventional commit and re-reviewed before Task 6.
-- The final disposition record states: landed versions for A (10), B (5), D (1); deferred zstd 0.14.6 with lbug zstd 1.5.7 guard; deferred OpenSSL 0.10.83/vendored 4.1.0; accepted TypeScript 7.x divergence; untouched #1031 tokio and 9 already-current crates; follow-up tracking for zstd re-evaluation with next lbug upgrade and OpenSSL 4.1 evaluation.
+- The final disposition record states: landed versions for A (10), B (5), D (1); deferred zstd 0.14.6 with lbug zstd 1.5.7 guard; deferred OpenSSL 0.10.83/vendored 4.1.0; accepted TypeScript 7.x divergence; untouched #1031 tokio and 9 already-current crates; follow-up tracking for zstd re-evaluation with next lbug upgrade and OpenSSL 4.1 evaluation. Main task neurostrata-frg7; follow-ups neurostrata-xvm5 and neurostrata-avze.
 
 ### Task 6 — Milestone M5: Push branch and open draft PR (controller-owned)
 
