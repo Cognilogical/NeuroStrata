@@ -49,6 +49,7 @@ Deliver v1 **native Nous Hermes plugin** support with full NeuroStrata harness p
   - Input (stdin JSON): `{ "v": 1, "op": string, "hook": string, "payload": object, "config": object, "projectRoot": string, "sessionId"?: string }`
   - Output (stdout JSON): `{ "ok": true, "result": object } | { "ok": false, "error": { "code": string, "message": string, "details"?: object } }`
   - Bridge maps `op` to existing core handlers. **No in-memory bridge state is authoritative.** All durable state must be daemon-backed or file-backed (`.NeuroStrata/active_session.json`, MCP daemon) as core already does for per-event CLI adapters.
+  - `projectRoot` is canonicalized by shim (realpath) from host hook cwd/context; `sessionId` comes only from host hook/session payload (never from tool args/text). Bridge refuses missing/invalid root. Include protocol/version field for shim↔bridge skew detection.
 - **Nous Python plugin shim:** installed as `.hermes/plugins/neurostrata/`.
   - `plugin.yaml` — manifest (name/id/version/description/hooks/config schema).
   - `__init__.py` — `register(ctx)`; registers hooks; delegates to bridge.
@@ -72,16 +73,18 @@ Example (`post_tool_call`): shim sends tool result/outcome to bridge `after_tool
 
 Node.js is required for bridge execution. **Do not auto-install Node.**
 
-Detection: on plugin load and before first bridge call, run `node --version` (or equivalent PATH lookup) once and cache result.
+Detection: on plugin load and before first bridge call, run `node --version` (or equivalent PATH lookup) once and cache result. Minimum supported Node version is pinned in implementation (>=18 unless bridge build requires higher); too-old Node uses same error class/matrix with found version reported.
 
-If Node missing:
+If Node missing/too-old:
 
-- emit explicit actionable message: `Neurostrata Hermes plugin requires Node.js runtime (node not found in PATH). Install Node.js and restart Hermes.`
+- emit explicit actionable message: `NeuroStrata Hermes plugin requires Node.js runtime (node not found in PATH). Install Node.js and restart Hermes.` (or version-specific variant).
 - **Guard-path (`pre_tool_call` mutating / policy-relevant):** fail-closed in strict mode with same message (no black hole). In non-strict mode, allow with loud warning (configurable; default strict).
 - **Non-guard paths (recall/lifecycle/telemetry/working-set):** fail-soft, one-time visible warning per session/process, no hang.
-- Never silently swallow missing-node errors.
+- Never silently swallow missing-node errors. `ENOENT` at spawn is treated as runtime-unavailable.
 
 Bridge timeout defaults: guard 5000 ms, non-guard 3000 ms (configurable). Timeout follows same fail-closed/fail-soft matrix.
+
+**Installer behavior:** `hooks install`/snapshot probes Node; if missing/too-old, report explicit `harness_plugins.warnings` and do not install a guard-active broken plugin (install disabled/diagnostic mode per chosen implementation). No silent install.
 
 **Subprocess hygiene / safety:** argv only (no shell), bounded timeout, kill on timeout, capture bounded stderr for diagnostics (redacted), no zombie processes, no secret/PHI payload logging, canonicalize `projectRoot` before passing. Bridge missing/corrupt dist => same explicit error class as runtime-unavailable (not black hole).
 
@@ -117,9 +120,10 @@ Observed Nous hooks (confirm exact signatures at implementation): `pre_tool_call
 - Rust installer writes real Nous plugin dir:
   - project: `.hermes/plugins/neurostrata/` (when project plugin install is enabled/appropriate)
   - user: `~/.hermes/plugins/neurostrata/` (when detected/requested by install path)
+- Install **exactly one** active location to prevent duplicate hook registration (precedence defined in impl plan; prefer project when project plugins enabled, else user). Detect/report duplicates.
 - Writes/updates `plugin.yaml` + shim files + bridge dist. Does not clobber unrelated plugins.
-- Define config schema/keys (namespace, endpoint, tokenFile/bearerToken ref, strictMode, timeouts, intentDetection). Update namespace/config discovery in code/docs.
-- Document `HERMES_ENABLE_PROJECT_PLUGINS` requirement for project-scoped plugin loading and project-vs-user precedence/duplication guard.
+- Define config schema/keys (namespace, endpoint, tokenFile/bearerToken ref, strictMode, timeouts, intentDetection). Update namespace/config discovery in code/docs. Inline secrets forbidden in repo-visible project config; allow tokenFile reference.
+- Document `HERMES_ENABLE_PROJECT_PLUGINS` requirement for project-scoped plugin loading and duplication guard.
 
 ### 7.3 Docs
 
