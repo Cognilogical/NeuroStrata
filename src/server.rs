@@ -3204,7 +3204,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "namespace": { "type": "string", "description": "The exact project name." },
                         "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
                         "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
-                        "labels": { "type": "array", "items": { "type": "string" }, "description": "Only tasks carrying every one of these labels." },
+                        "labels": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Only tasks carrying every one of these labels. Null means no filter." },
                         "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
                         "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter." },
                         "include_description": { "type": "boolean", "description": "Return each task's description. Defaults to false." },

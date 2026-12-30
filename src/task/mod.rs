@@ -11916,10 +11916,19 @@ pub async fn handle_task_update(
         if let Some(a) = &assignee {
             claim::set_assignee(obj, a);
         }
-        // A remove alone leaves a stored labels value that is not a list as
-        // it was; an add replaces it, as before.
-        let labels_readable = obj.get("labels").is_none_or(Value::is_array);
-        if !add_labels.is_empty() || (!remove_labels.is_empty() && labels_readable) {
+        // A remove alone that finds nothing to remove (no list, or none of
+        // the labels named) leaves the stored value as it was; an add
+        // replaces a value that is not a list, as before.
+        let removes_something = obj
+            .get("labels")
+            .and_then(Value::as_array)
+            .is_some_and(|ls| {
+                ls.iter().any(|l| {
+                    l.as_str()
+                        .is_some_and(|l| remove_labels.iter().any(|r| r == l))
+                })
+            });
+        if !add_labels.is_empty() || removes_something {
             let mut labels: Vec<Value> = obj
                 .get("labels")
                 .and_then(|l| l.as_array())
