@@ -523,6 +523,10 @@ export function trackedRules(rules) {
       }
     }
     state.settled.push(...(args.settled ?? []))
+    // A settlement reaches only its own context's requests.
+    for (const requests of held.values())
+      for (const id of args.settled ?? [])
+        if (requests.has(id)) requests.set(id, true)
     if (!rulesCall) return { files: [] }
     if (args.give_back_only)
       return {
@@ -543,9 +547,7 @@ export function trackedRules(rules) {
     // As in the daemon, a pending request holds nothing until it is settled.
     const isHeld = (rule) =>
       !args.whole_list &&
-      [...(held.get(keyOf(rule)) ?? [])].some((request) =>
-        state.settled.includes(request)
-      )
+      [...(held.get(keyOf(rule))?.values() ?? [])].includes(true)
     const max = args.max_bytes
     const chosen = []
     const notShown = []
@@ -569,7 +571,10 @@ export function trackedRules(rules) {
       for (const rule of chosen)
         held.set(
           keyOf(rule),
-          (held.get(keyOf(rule)) ?? new Set()).add(args.request_id)
+          (held.get(keyOf(rule)) ?? new Map()).set(
+            args.request_id,
+            !args.pending
+          )
         )
     if (!args.stateless && !args.pending) state.settled.push(args.request_id)
     return {
