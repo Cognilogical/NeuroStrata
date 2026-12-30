@@ -3940,15 +3940,29 @@ export class NeuroStrataMCPClient {
       for (const e of queued.filter(isOwn))
         for (const id of reportSessions(e.body)) own.add(id)
     }
-    const others = queued.filter((e) => !isOwn(e))
-    // An unread queue may still hold a reset.
+    // The process of one hook can't show another session's handoff note, so a
+    // start that can still bring one waits for its own session. It does not
+    // when it moves claims, or when a later report must not overtake it.
+    const keepsNote = ({ at, body }: PendingSessionEvent, k: number): boolean =>
+      deferReplyConfirmations &&
+      body.kind === 'start' &&
+      !body.replaces &&
+      !bodyAtAge({ at, body }, now)?.recall_only &&
+      !queued
+        .slice(k + 1)
+        .some((later) => reportSessions(later.body).includes(body.session_id))
+    const others = queued.filter((e, k) => !isOwn(e) && !keepsNote(e, k))
+    const mine = queued.filter(isOwn)
+    // An unread queue may still hold a reset, and a call that names no session
+    // may have left this one's start.
     this.queueRoot = projectRoot
-    this.flushDue = pending === null
+    this.flushDue =
+      pending === null || mine.length + others.length < queued.length
     // Only reports queued under this client's authority go out with its
     // token (P2-11): a planted or missing-auth entry is never delivered by a
     // tokened client. Legacy no-auth entries are accepted only for no-token
     // clients (cannot bypass a real token binding).
-    for (const e of [...queued.filter(isOwn), ...others]) {
+    for (const e of [...mine, ...others]) {
       const failed = this.failedReports.get(e.id)
       if (failed && (!isOwn(e) || (failed.hung && !newId))) {
         this.flushDue = true

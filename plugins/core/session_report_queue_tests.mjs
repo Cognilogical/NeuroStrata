@@ -14,6 +14,7 @@ import fsModule from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import {
   NeuroStrataMCPClient as LifecycleClient,
+  deferHookReplyConfirmation,
   queuePendingSessionEvent,
   sessionEventAuthBinding,
   SESSION_EVENT_PENDING_MAX,
@@ -1775,5 +1776,131 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       d.close()
       rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  describe("a start queued by another session, whose note only that session's hook can show", () => {
+    const start = (session, extra) => ({
+      ...report('start', session),
+      reason: 'startup',
+      ...extra
+    })
+    /** `queued`: [body, age in ms]. `hook`: a process that serves one hook. */
+    async function withQueue(queued, run, { hook = true } = {}) {
+      const d = await daemon()
+      const root = folder()
+      try {
+        for (const [body, age = 1000] of queued)
+          queuePendingSessionEvent(root, body, Date.now() - age)
+        deferHookReplyConfirmation(hook)
+        const client = () => {
+          const made = new LifecycleClient({
+            endpoint: d.endpoint,
+            token: null,
+            timeoutMs: 5000
+          })
+          made.watchPendingSessionEvents(root)
+          return made
+        }
+        const left = () =>
+          pendingOf(root).map((e) => `${e.body.kind} ${e.body.session_id}`)
+        const sent = () =>
+          d.reports.splice(0).map((r) => `${r.kind} ${r.session_id}`)
+        await run({ d, root, client, left, sent })
+      } finally {
+        deferHookReplyConfirmation(false)
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+
+    it("waits for that session, and other sessions' reports go out past it", () =>
+      withQueue(
+        [
+          [start('ses-a'), 3000],
+          [report('end', 'ses-c'), 2000],
+          [report('compact', 'ses-b'), 1000]
+        ],
+        async ({ d, root, client, left, sent }) => {
+          const b = client()
+          await b.flushSessionEvents(root, 'ses-b')
+          assert.deepEqual(sent(), ['compact ses-b', 'end ses-c'])
+          const end = await b.sendSessionEvent(report('end', 'ses-b'), root)
+          assert.equal(end.ok, true)
+          assert.deepEqual(sent(), ['end ses-b'])
+          assert.deepEqual(left(), ['start ses-a'])
+          assert.equal(await b.recallEpochUnsure('ses-b'), false)
+          const a = client()
+          await a.flushWatchedSessionEvents()
+          assert.deepEqual(sent(), [], 'the call names no session')
+          assert.equal(await a.recallEpochUnsure('ses-a'), false)
+          assert.deepEqual(sent(), ['start ses-a'])
+          assert.deepEqual(left(), [])
+        }
+      ))
+
+    it('goes out from a host that runs for a long time', () =>
+      withQueue(
+        [[start('ses-a')]],
+        async ({ root, client, left, sent }) => {
+          await client().flushSessionEvents(root, 'ses-b')
+          assert.deepEqual(sent(), ['start ses-a'])
+          assert.deepEqual(left(), [])
+        },
+        { hook: false }
+      ))
+
+    for (const [name, queued] of [
+      [
+        'replaces a session, after the end of that one',
+        [
+          [report('end', 'ses-old'), 2000],
+          [start('ses-a', { reason: 'clear', replaces: 'ses-old' })]
+        ]
+      ],
+      [
+        'is followed by a later report of its session',
+        [[start('ses-a'), 2000], [report('compact', 'ses-a')]]
+      ],
+      [
+        'is followed by the start of a session that replaces its own',
+        [
+          [start('ses-a'), 2000],
+          [start('ses-new', { reason: 'clear', replaces: 'ses-a' })]
+        ]
+      ],
+      ['is too old to bring a note', [[start('ses-a'), 11 * 60_000]]]
+    ])
+      it(`goes out when it ${name}`, () =>
+        withQueue(queued, async ({ d, root, client, left }) => {
+          await client().flushSessionEvents(root, 'ses-b')
+          assert.deepEqual(
+            d.reports.map((r) => [r.kind, r.session_id]),
+            queued.map(([body]) => [body.kind, body.session_id])
+          )
+          const old = queued[0][1] > 600_000
+          assert.equal(d.reports[0].recall_only, old ? true : undefined)
+          assert.deepEqual(left(), [])
+        }))
+
+    it('does not cost another session its report when the queue is full', () =>
+      withQueue(
+        Array.from({ length: SESSION_EVENT_PENDING_MAX }, (_, i) => [
+          start(`ses-${i}`),
+          5000 - i
+        ]),
+        async ({ d, root, client, left, sent }) => {
+          await client().flushSessionEvents(root, 'ses-b')
+          assert.equal(left().length, SESSION_EVENT_PENDING_MAX)
+          assert.deepEqual(sent(), [])
+          d.state.status = 503
+          await client().sendSessionEvent(report('end', 'ses-b'), root)
+          assert.equal(left().length, SESSION_EVENT_PENDING_MAX)
+          assert.ok(left().includes('end ses-b'))
+          d.state.status = 200
+          sent()
+          await client().flushSessionEvents(root, 'ses-b')
+          assert.deepEqual(sent(), ['end ses-b'])
+        }
+      ))
   })
 })

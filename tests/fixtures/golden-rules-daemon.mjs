@@ -1211,6 +1211,25 @@ export function hookRunnerRulesTests({
         assert.equal(notes(text(await hook('PostToolUse'))), 0)
       }))
 
+    if (label === 'claude' || label === 'codex')
+      test(`${label}: a note survives another session's hook and is shown by its own, once`, () =>
+        withHooks(async ({ state, hook }) => {
+          state.stalled = true
+          await hook('SessionStart')
+          Object.assign(state, {
+            stalled: false,
+            reportReply: { ok: true, handoffs }
+          })
+          const other = { session_id: 'ses-other' }
+          const beside = text(await hook('UserPromptSubmit', other))
+          assert.equal(notes(beside), 0, beside)
+          assert.ok(beside.includes(RULE.text), beside)
+          const shown = text(await hook('UserPromptSubmit'))
+          assert.equal(notes(shown), 1, shown)
+          assert.equal(notes(text(await hook('PostToolUse'))), 0)
+          assert.equal(state.reports.length, 1)
+        }))
+
     // Copilot CLI's start (resumeKeepsText false) has no limit.
     if (resumeKeepsText)
       test(`${label}: such a note without room is named, and the rules stay whole`, () =>
