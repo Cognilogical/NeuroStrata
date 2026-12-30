@@ -3538,7 +3538,7 @@ fn persist_session_file_dropping_stale(
     persist_session_file_classified(
         project_root,
         namespace,
-        false,
+        RuleLines::Drop,
         active_task,
         &scan,
         stale_observed_at,
@@ -3558,12 +3558,69 @@ fn drop_session_rules(active: &mut Map<String, Value>) {
     }
 }
 
-/// Writes the session file. With `keep_rules` the rule lines stay exactly as
-/// the file has them, for an old plugin that reads them; otherwise they go.
+/// The Golden Rule lines a session-file write leaves for an old plugin.
+enum RuleLines {
+    /// Every plugin asks the daemon: the rule fields go.
+    Drop,
+    /// The rules could not be read: the lines stay as the file has them.
+    AsTheFileHas,
+    /// The project's current rules.
+    Current(Vec<Value>),
+}
+
+/// The project's Golden Rules as an old plugin reads them from the session
+/// file: whole lines within [`SESSION_START_SECTION_MAX_BYTES`], then one line
+/// naming the rules left out. The file is shared, so a restricted rule is
+/// never among them.
+async fn old_plugin_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) -> RuleLines {
+    let rules = match try_collect_golden_rules_shown(store, namespace, GoldenReader::Public).await {
+        Ok(rules) => rules,
+        Err(err) => {
+            tracing::warn!(
+                operation = "refresh_active_session",
+                namespace = %namespace,
+                error = %err,
+                "could not read the Golden Rules; the session file keeps the lines it has"
+            );
+            return RuleLines::AsTheFileHas;
+        }
+    };
+    let whole: Vec<Value> = rules
+        .iter()
+        .map(|r| {
+            let text = r.payload.content.replace('\n', " ");
+            json!(format!("[{}] {}: {text}", r.payload.memory_type, r.id))
+        })
+        .collect();
+    let chosen = select_golden_rules(
+        &whole,
+        |_| false,
+        |line| line.as_str().map_or(0, str::len) + 1,
+        SESSION_START_SECTION_MAX_BYTES,
+        false,
+    );
+    let mut lines: Vec<Value> = chosen.shown.iter().map(|&i| whole[i].clone()).collect();
+    if !chosen.deferred.is_empty() {
+        let ids: Vec<&str> = chosen
+            .deferred
+            .iter()
+            .map(|&i| rules[i].id.as_str())
+            .collect();
+        // The form the old plugins read as a notice, not as a rule.
+        lines.push(json!(format!(
+            "(+{} more Golden Rules: ids {}; call neurostrata_get_snapshot)",
+            ids.len(),
+            ids.join(", ")
+        )));
+    }
+    RuleLines::Current(lines)
+}
+
+/// Writes the session file, its rule fields as `rule_lines` says.
 fn persist_session_file_classified(
     project_root: &std::path::Path,
     namespace: &str,
-    keep_rules: bool,
+    rule_lines: RuleLines,
     active_task: Option<(&str, &MemoryPayload)>,
     scan: &SessionClaimScan,
     stale_observed_at: Option<i64>,
@@ -4002,11 +4059,18 @@ fn persist_session_file_classified(
     // Beside kept rule lines the note always has its own room: an older daemon
     // may have filled the section with rules, and neither may push out the
     // other. Without them it has the whole section.
-    let note_room = if keep_rules {
-        SESSION_START_HANDOFF_MAX_BYTES
-    } else {
-        drop_session_rules(&mut active);
-        SESSION_START_SECTION_MAX_BYTES
+    let note_room = match rule_lines {
+        RuleLines::Drop => {
+            drop_session_rules(&mut active);
+            SESSION_START_SECTION_MAX_BYTES
+        }
+        RuleLines::AsTheFileHas => SESSION_START_HANDOFF_MAX_BYTES,
+        RuleLines::Current(lines) => {
+            active.insert("golden_rules".to_string(), Value::Array(lines));
+            // An older daemon's list of which rule each line was.
+            active.remove("golden_rule_sources");
+            SESSION_START_HANDOFF_MAX_BYTES
+        }
     };
     match handoff
         .map(|note| truncate_bytes(&note.replace('\n', " "), note_room))
@@ -5729,7 +5793,7 @@ async fn revalidated_refresh_write(
 async fn persist_active_session_file_async(
     project_root: &std::path::Path,
     namespace: &str,
-    keep_rules: bool,
+    rule_lines: RuleLines,
     active_task: Option<(String, MemoryPayload)>,
     scan: SessionClaimScan,
     stale_observed_at: Option<i64>,
@@ -5740,7 +5804,7 @@ async fn persist_active_session_file_async(
         persist_session_file_classified(
             &root,
             &namespace,
-            keep_rules,
+            rule_lines,
             active_task
                 .as_ref()
                 .map(|(id, payload)| (id.as_str(), payload)),
@@ -5787,7 +5851,8 @@ enum RuleFields {
     /// Every plugin asks the daemon: they go.
     Drop,
     /// A harness may still run the old plugin it loaded before the refresh:
-    /// lines that are there stay, and a file without any gets nothing.
+    /// they stay in a file that has a rule list, even an empty one, and a file
+    /// without that list gets none.
     KeepExisting,
     /// An old plugin is installed: they stay.
     Keep,
@@ -5801,8 +5866,7 @@ impl RuleFields {
             Self::Keep => true,
             Self::KeepExisting => file
                 .and_then(|file| file.get("golden_rules"))
-                .and_then(Value::as_array)
-                .is_some_and(|lines| !lines.is_empty()),
+                .is_some_and(Value::is_array),
         }
     }
 }
@@ -6080,6 +6144,13 @@ async fn refresh_session_file_with_proof(
         }
     };
     let keep_rules = rule_fields.kept_in(under_lock.as_ref());
+    // Read under the lock, so a refresh that started earlier never writes
+    // older rules over newer ones.
+    let rule_lines = if keep_rules {
+        old_plugin_rule_lines(store, namespace).await
+    } else {
+        RuleLines::Drop
+    };
     if let Some(mut file) = under_lock {
         let canonical_root = session_attestation_canonical_root(project_root);
         for (session, entry) in take_session_claims(&mut file) {
@@ -6123,7 +6194,7 @@ async fn refresh_session_file_with_proof(
             persist_active_session_file_async(
                 project_root,
                 namespace,
-                keep_rules,
+                rule_lines,
                 Some((claimed_id.to_string(), payload)),
                 scan.clone(),
                 stale_observed_at,
@@ -6239,7 +6310,7 @@ async fn refresh_session_file_with_proof(
     persist_active_session_file_async(
         project_root,
         namespace,
-        keep_rules,
+        rule_lines,
         fresh,
         scan,
         stale_observed_at,
@@ -6301,9 +6372,10 @@ async fn refresh_handoff_after_note(
 }
 
 /// Refresh `.NeuroStrata/active_session.json` after a durable memory mutation
-/// (add/supersede/archive). It carries no rules, but each refresh signs the
-/// live sessions' attestations again, and an expired one makes the session's
-/// end and compaction reports be refused. Resolves candidate roots like task_update:
+/// (add/supersede/archive). An old plugin that still reads its rules there gets
+/// the changed ones. Each refresh also signs the live sessions' attestations
+/// again, and an expired one makes the session's end and compaction reports be
+/// refused. Resolves candidate roots like task_update:
 /// explicit root arg plus the namespace registry root, deduped, then applies
 /// the same denied/authorized guards before writing.
 pub(crate) async fn refresh_session_file_after_memory_mutation(
@@ -36023,7 +36095,7 @@ mod tests {
         super::persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            false,
+            RuleLines::Drop,
             None,
             &super::SessionClaimScan {
                 stale: Vec::new(),
@@ -36177,7 +36249,7 @@ mod tests {
         persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            false,
+            RuleLines::Drop,
             Some(("t-sub", &taken)),
             &SessionClaimScan {
                 stale: Vec::new(),

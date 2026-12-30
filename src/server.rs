@@ -34068,6 +34068,7 @@ mod tests {
     }
 
     mod golden_rule_strap_tests;
+    mod old_plugin_tests;
 
     #[tokio::test]
     async fn snapshot_doctor_does_not_report_a_stored_plain_target() {
@@ -41243,6 +41244,20 @@ mod snapshot_narrow_read_tests {
             after.get("task_id").is_none(),
             "the rest of the file is refreshed: {after}"
         );
+
+        // An old plugin still reads the lines, so a failed read leaves them.
+        crate::task::harness_plugins::put_unrefreshable_plugin(&root);
+        std::fs::write(&session_file, serde_json::to_string(&before).unwrap()).unwrap();
+        handle_get_snapshot(
+            json!({ "namespace": NS, "project_root": root.to_string_lossy() }),
+            store.clone(),
+        )
+        .await
+        .expect("the snapshot answers although the global read failed");
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
+        assert_eq!(after["golden_rules"], before["golden_rules"], "{after}");
+        assert!(after.get("task_id").is_none(), "{after}");
     }
 
     /// When the generation bracket never settles, only the target section is

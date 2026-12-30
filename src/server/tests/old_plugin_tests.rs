@@ -1,0 +1,186 @@
+//! A project whose harness still has an older plugin, followed through the
+//! memory tools and the snapshot.
+
+use super::*;
+
+const PROBE: &str = "probe";
+
+async fn put_rule(store: &Arc<dyn VectorStore>, id: &str, text: &str, metadata: Value) {
+    let mut row = payload(text);
+    row.metadata = metadata;
+    store
+        .upsert(PROBE, id, vec![0.1f32; StubEmbedder.dimensions()], row)
+        .await
+        .expect("seed rule");
+}
+
+/// The plugin on disk is current, but OpenCode loaded the one before it: until
+/// it restarts, its window reads the rules from the session file. A corrected,
+/// an added and a retired rule reach it there, and a restricted one never does.
+#[tokio::test]
+// The process-global test lock must stay held across the whole async test;
+// dropping it at an await would let parallel tests race the environment.
+#[allow(clippy::await_holding_lock)]
+async fn an_open_old_window_gets_corrected_added_and_retired_rules() {
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("repo");
+    let bundle = root.join(".NeuroStrata/plugins/opencode/dist/index.js");
+    std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+    std::fs::write(&bundle, "export const RULES_FROM_DAEMON = true;\n").unwrap();
+    std::fs::write(
+        root.join(".NeuroStrata/config.json"),
+        r#"{"version":1,"namespace":"probe"}"#,
+    )
+    .unwrap();
+    let session_file = root.join(".NeuroStrata/active_session.json");
+    let before = json!({
+        "namespace": PROBE,
+        "golden_rules": ["[rule] fix-me: Deploy on Friday.", "[rule] retire-me: Use tabs."],
+        "golden_rule_sources": [
+            { "namespace": PROBE, "id": "fix-me", "type": "rule", "line": 0 },
+            { "namespace": PROBE, "id": "retire-me", "type": "rule", "line": 1 },
+        ],
+    });
+    std::fs::write(&session_file, before.to_string()).unwrap();
+    let lines = || -> Vec<String> {
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
+        file["golden_rules"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no rule lines: {file}"))
+            .iter()
+            .map(|line| line.as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let store: Arc<dyn VectorStore> = Arc::new(
+        crate::store::LadybugStore::for_testing(tmp.path().join("db"), StubEmbedder.dimensions())
+            .expect("open"),
+    );
+    store.init("global").await.expect("init global");
+    store.init(PROBE).await.expect("init probe");
+    put_rule(
+        &store,
+        "fix-me",
+        "Deploy on Friday.",
+        json!({ "pinned": true }),
+    )
+    .await;
+    put_rule(&store, "retire-me", "Use tabs.", json!({ "pinned": true })).await;
+    let secret = json!({ "pinned": true, "visible_to": ["someone-else"] });
+    put_rule(&store, "secret", "The vault is in room 5.", secret).await;
+    let args = |extra: Value| {
+        let mut args = json!({ "namespace": PROBE, "project_root": root.to_string_lossy() });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        args
+    };
+
+    let reply = handle_supersede_memory(
+        args(json!({
+            "id": "fix-me",
+            "content": "Deploy on Monday.",
+            "metadata": { "pinned": true },
+        })),
+        Arc::new(StubEmbedder),
+        store.clone(),
+        quiet_bus(),
+    )
+    .await;
+    assert!(reply.starts_with("Superseded"), "{reply}");
+    let shown = lines();
+    assert!(
+        shown
+            .iter()
+            .any(|line| line.ends_with(": Deploy on Monday.")),
+        "the correction is missing: {shown:?}"
+    );
+    assert!(!shown.concat().contains("Friday"), "{shown:?}");
+    assert!(shown.concat().contains("Use tabs."), "{shown:?}");
+
+    put_rule(
+        &store,
+        "added",
+        "Sign every commit.",
+        json!({ "pinned": true }),
+    )
+    .await;
+    let reply = crate::handlers::archive_memory::handle_archive_memory(
+        args(json!({ "id": "retire-me" })),
+        store.clone(),
+        quiet_bus(),
+    )
+    .await;
+    let shown = lines();
+    assert!(!shown.concat().contains("Use tabs."), "{reply}: {shown:?}");
+    assert!(
+        shown.contains(&"[rule] added: Sign every commit.".to_string()),
+        "{shown:?}"
+    );
+    assert!(!shown.concat().contains("room 5"), "{shown:?}");
+}
+
+/// A write refreshes an old plugin's files and wires nothing. For a Copilot
+/// installation from before postToolUse was wired, the next snapshot adds that
+/// hook to the hooks file it has.
+#[tokio::test]
+// As above: the test lock is held across the whole test.
+#[allow(clippy::await_holding_lock)]
+async fn a_snapshot_wires_post_tool_use_for_an_old_copilot_installation() {
+    use crate::task::harness_plugins::{auto_install_detected_plugins, ConfigNamespace};
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    let _home = crate::rebac::tests::HomeGuard::empty();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+    // Another harness is in use here too, so Copilot is not found by default.
+    std::fs::create_dir_all(root.join(".claude")).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(&root)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let _ = auto_install_detected_plugins(&root, ConfigNamespace::Set(PROBE), Some("github-cli"));
+    let hooks_file = root.join(".github/hooks/neurostrata.json");
+    let hooks = || -> Value {
+        serde_json::from_str(&std::fs::read_to_string(&hooks_file).unwrap()).unwrap()
+    };
+    let mut old = hooks();
+    assert!(old["hooks"]["sessionStart"].is_array(), "{old}");
+    old["hooks"].as_object_mut().unwrap().remove("postToolUse");
+    std::fs::write(&hooks_file, old.to_string()).unwrap();
+    let bundle = root.join(".NeuroStrata/plugins/github-cli/dist/index.js");
+    let old_bundle = "export function workingSetInjection() {}\n";
+    std::fs::write(&bundle, old_bundle).unwrap();
+
+    let store: Arc<dyn VectorStore> = Arc::new(
+        crate::store::LadybugStore::for_testing(tmp.path().join("db"), StubEmbedder.dimensions())
+            .expect("open"),
+    );
+    store.init("global").await.expect("init global");
+    store.init(PROBE).await.expect("init probe");
+    put_rule(&store, "retire-me", "Use tabs.", json!({ "pinned": true })).await;
+    let args = json!({ "namespace": PROBE, "project_root": root.to_string_lossy() });
+    let mut archive = args.clone();
+    archive["id"] = json!("retire-me");
+    let reply =
+        crate::handlers::archive_memory::handle_archive_memory(archive, store.clone(), quiet_bus())
+            .await;
+    assert_ne!(
+        std::fs::read_to_string(&bundle).unwrap(),
+        old_bundle,
+        "{reply}"
+    );
+    assert!(hooks()["hooks"].get("postToolUse").is_none(), "{}", hooks());
+
+    handle_get_snapshot(args, store).await.expect("snapshot");
+    let wired = hooks();
+    let entries = wired["hooks"]["postToolUse"].as_array();
+    assert_eq!(entries.map(Vec::len), Some(1), "{wired}");
+    assert_eq!(
+        wired["hooks"]["sessionStart"], old["hooks"]["sessionStart"],
+        "{wired}"
+    );
+}
