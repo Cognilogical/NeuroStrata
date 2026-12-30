@@ -1397,8 +1397,7 @@ async fn an_admin_repeat_claim_signs_the_worktree_it_names() {
 }
 
 /// Plants an unsigned entry naming `task` for `session` in `folder`'s file,
-/// stamped long ago (an unstamped one is kept unsigned by the timestamp
-/// guard, as one that may have landed during the scan).
+/// stamped long ago.
 fn plant_unsigned_entry(folder: &Path, session: &str, task: &str) {
     edit_session_file(folder, |file| {
         file["sessions"][session] = json!({ "task_id": task, "updated_at": 1 });
@@ -1524,6 +1523,31 @@ async fn an_anonymous_repeat_backfills_the_worktree_of_an_unrecorded_claim() {
         crate::paths::same_location(&recorded, &folder),
         "{recorded}"
     );
+}
+
+/// A principal record of another claim cycle names no one for this one: an
+/// anonymous repeat neither fills the missing worktree nor signs the folder.
+#[tokio::test]
+async fn an_anonymous_repeat_on_a_record_of_another_cycle_backfills_and_signs_nothing() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let other = other_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    strip_claim_scope(&f, &id).await;
+    let (mut task, vector) = load_task(&f.store, NS, &id).await.unwrap();
+    task_obj_mut(&mut task.payload).insert(
+        super::super::super::CLAIM_PRINCIPAL_KEY.into(),
+        json!({ "principal": "anonymous", "session": "ses-old", "claimed_at": "2000-01-01T00:00:00Z" }),
+    );
+    save_task(&f.store, NS, &id, vector, task.payload)
+        .await
+        .unwrap();
+    let folder = other.to_string_lossy().into_owned();
+    let fields = json!({ "worktree": folder, "cwd": folder });
+    repeat_claim(&f, "anonymous", &id, "ses-a", fields).await;
+    assert_eq!(recorded_worktree(&f, &id).await, None);
+    assert!(!attested_in(&other, "ses-a"), "{}", session_file(&other));
+    assert_anonymous_end_refused(&f, "ses-a", &other).await;
 }
 
 /// neurostrata-s0gf via #1051: a memory write's session-file refresh never
