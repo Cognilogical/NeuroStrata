@@ -97,6 +97,10 @@ run_gate() {
         exit 1
     fi
 }
+# A push of deletes only sends no commit: there is nothing to gate.
+if [ -n "$PUSH_REFS" ] && [ ${#PUSH_SHAS[@]} -eq 0 ]; then
+    exit 0
+fi
 for GATE_NAMESPACE in "${GATE_NAMESPACES[@]}"; do
     if [ ${#PUSH_SHAS[@]} -eq 0 ]; then
         run_gate "$GATE_NAMESPACE"
@@ -139,4 +143,4 @@ if [ ${#PROJECT_GATES[@]} -gt 0 ]; then
 fi
 
 exit 0   # the gate passed and all project guards passed
-# neurostrata-hook-sha256: 05eb6b475a747b773d2ce26377d5f956efa4885686a38b6ea9819346d914aef9
+# neurostrata-hook-sha256: 9e9ecf5833c94be2f4dbd5bd1cb25f59745c5db6f05c25522a50054e96a7aa50

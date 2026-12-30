@@ -92,7 +92,9 @@ pub(crate) fn committed_diff_range_at(
             .unwrap_or(false)
     };
     let upstream = match branch {
-        Some(b) => Some(format!("refs/heads/{b}@{{u}}")),
+        // `<branch>@{u}` takes the short name: git does not resolve
+        // `refs/heads/<branch>@{u}`.
+        Some(b) => Some(format!("{b}@{{u}}")),
         None if rev == "HEAD" => Some("@{u}".to_string()),
         None => None,
     };
@@ -106,21 +108,19 @@ pub(crate) fn committed_diff_range_at(
     resolves("refs/remotes/origin/main").then(|| format!("refs/remotes/origin/main..{rev}"))
 }
 
-/// The paths a committed range changes. `--no-renames`: a rename reports both
-/// its old and new path, so a watched file renamed away still counts.
-pub(crate) fn committed_changed_paths(root: &Path, range: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    if let Some(out) = run_git(root, &["diff", "--name-only", "--no-renames", "-z", range]) {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).split('\0') {
-                let norm = normalize_path(line);
-                if !norm.is_empty() {
-                    paths.push(norm);
-                }
-            }
-        }
-    }
-    paths
+/// The paths a committed range changes, or None when git could not list
+/// them. `--no-renames`: a rename reports both its old and new path, so a
+/// watched file renamed away still counts.
+pub(crate) fn committed_changed_paths(root: &Path, range: &str) -> Option<Vec<String>> {
+    let out = run_git(root, &["diff", "--name-only", "--no-renames", "-z", range])
+        .filter(|o| o.status.success())?;
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .map(normalize_path)
+            .filter(|p| !p.is_empty())
+            .collect(),
+    )
 }
 
 /// A path from NUL-delimited Git output (`-z`): never quoted, and with
@@ -196,7 +196,7 @@ impl WorkflowConnector for GitWorkflowConnector {
         // committed_diff_range): a clean/committed checkout — CI, a merged
         // PR, the strict task gate — must not report an empty changed set.
         if let Some(range) = committed_diff_range(root) {
-            paths.extend(committed_changed_paths(root, &range));
+            paths.extend(committed_changed_paths(root, &range).unwrap_or_default());
         }
         if let Some(out) = run_git(root, &["status", "--porcelain", "--no-renames", "-z"]) {
             if out.status.success() {

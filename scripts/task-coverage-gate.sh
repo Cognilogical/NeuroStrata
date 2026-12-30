@@ -35,7 +35,9 @@ while [ $# -gt 0 ]; do
         *) echo "task-coverage-gate: ERROR: unknown argument $1" >&2; exit 1 ;;
     esac
 done
-if ! TIP_SHA=$(git rev-parse --verify --quiet --end-of-options "$TIP^{commit}" 2>/dev/null); then
+# An option-like value is never a commit name; refused before git sees it.
+case "$TIP" in -*|"") echo "task-coverage-gate: ERROR: --rev $TIP does not name a commit" >&2; exit 1 ;; esac
+if ! TIP_SHA=$(git rev-parse --verify --quiet "$TIP^{commit}" 2>/dev/null); then
     echo "task-coverage-gate: ERROR: --rev $TIP does not name a commit" >&2
     exit 1
 fi
@@ -44,7 +46,8 @@ if [ "$TIP" = "HEAD" ]; then
 fi
 UPSTREAM=""
 case "$PUSHED_REF" in
-    refs/heads/?*) UPSTREAM="$PUSHED_REF@{u}" ;;
+    # git resolves <branch>@{u} by the short name only.
+    refs/heads/?*) UPSTREAM="${PUSHED_REF#refs/heads/}@{u}" ;;
     "") [ "$TIP_SHA" = "HEAD" ] && UPSTREAM="@{u}" ;;
 esac
 
@@ -184,8 +187,11 @@ if echo "$ALL_CHANGED" | grep -qE "^(${KERNEL_FILES}|proofs/|${GOVERNED_ALT})"; 
     fi
 fi
 
-# Documentation Manifest & Surface-Diff Gate
-if [ -f "$ROOT/docs/manifest.json" ]; then
+# Documentation Manifest & Surface-Diff Gate. With --rev the hook has already
+# run `task gate --strict --rev`, which checks the docs against the pushed
+# commit; this checkout-wide check would judge the wrong tree, so it is
+# skipped there.
+if [ -f "$ROOT/docs/manifest.json" ] && [ "$TIP" = "HEAD" ]; then
     if [ -x "$ROOT/target/release/neurostrata-mcp" ] && "$ROOT/target/release/neurostrata-mcp" doc-gate --help >/dev/null 2>&1; then
         "$ROOT/target/release/neurostrata-mcp" doc-gate --root "$ROOT" || exit 1
     elif [ -x "$ROOT/target/debug/neurostrata-mcp" ] && "$ROOT/target/debug/neurostrata-mcp" doc-gate --help >/dev/null 2>&1; then

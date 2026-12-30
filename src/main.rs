@@ -3526,20 +3526,17 @@ fn skip_gate_value_skips(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-/// The enclosing git work tree, or None outside one.
 /// The full commit id `rev` names in `root`'s repository, or None when it
 /// names no commit.
 fn resolve_commit(root: &std::path::Path, rev: &str) -> Option<String> {
+    // An option-like value is never a commit name; refused before git sees it.
+    if rev.starts_with('-') {
+        return None;
+    }
     let spec = format!("{rev}^{{commit}}");
     std::process::Command::new("git")
         .current_dir(root)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &spec,
-        ])
+        .args(["rev-parse", "--verify", "--quiet", &spec])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -3548,6 +3545,7 @@ fn resolve_commit(root: &std::path::Path, rev: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The enclosing git work tree, or None outside one.
 fn git_toplevel() -> Option<std::path::PathBuf> {
     let out = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -14223,9 +14221,12 @@ async fn run() -> anyhow::Result<()> {
 
                     match outcome {
                         Ok(mut violations) => {
-                            if strict && cwd.join("docs").join("manifest.json").is_file() {
+                            // The repository root, not the folder the gate runs
+                            // from: a nested folder has no docs/manifest.json.
+                            let doc_root = git_toplevel().unwrap_or_else(|| cwd.clone());
+                            if strict && doc_root.join("docs").join("manifest.json").is_file() {
                                 let doc_report = crate::doc_gate::evaluate_doc_gate_at(
-                                    &cwd,
+                                    &doc_root,
                                     None,
                                     gate_rev.as_ref(),
                                 );

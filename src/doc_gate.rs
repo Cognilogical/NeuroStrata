@@ -335,7 +335,22 @@ pub fn evaluate_doc_gate_at(
         (Some(paths), _) => paths,
         (None, None) => connector.changed_paths(root),
         (None, Some(at)) => match at.range(root) {
-            Some(range) => crate::workflow::connector::committed_changed_paths(root, &range),
+            Some(range) => {
+                match crate::workflow::connector::committed_changed_paths(root, &range) {
+                    Some(paths) => paths,
+                    None => {
+                        // git could not list the commit's changes: refuse rather
+                        // than pass on an empty changed set.
+                        violations.push(DocViolation {
+                            rule_id: "pushed_ref".to_string(),
+                            kind: "changed_set_unreadable".to_string(),
+                            path: at.rev.clone(),
+                            detail: format!("git could not list the changes in {range}"),
+                        });
+                        Vec::new()
+                    }
+                }
+            }
             None => {
                 // No committed range is knowable for this commit: refuse
                 // rather than pass on an empty changed set.
@@ -1138,6 +1153,41 @@ mod tests {
                 .iter()
                 .any(|v| v.kind == "surface_changed_without_doc_update"),
             "a pushed commit carries no doc update: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_pushed_branch_with_no_merge_base_uses_its_own_upstream() {
+        // No origin/main; feat tracks origin/feat and is not checked out.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        let base_branch = git_out(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        pushed_surface_and_doc_change(root);
+        std::fs::write(root.join("src").join("server.rs"), "fn v3() {}\n").unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface only"]);
+        let feat = head_sha(root);
+        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        run_git(root, &["checkout", "-q", &base_branch]);
+        assert_eq!(
+            crate::workflow::connector::committed_diff_range_at(root, &feat, Some("feat")),
+            Some(format!("feat@{{u}}..{feat}")),
+            "the pushed branch's upstream bounds the range"
+        );
+        let at = GateRev {
+            rev: feat,
+            branch: Some("feat".to_string()),
+        };
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "only the commit after the last push is judged: {:?}",
             report.violations
         );
     }

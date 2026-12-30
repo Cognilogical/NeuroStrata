@@ -14519,6 +14519,10 @@ run_gate() {
         exit 1
     fi
 }
+# A push of deletes only sends no commit: there is nothing to gate.
+if [ -n "$PUSH_REFS" ] && [ ${#PUSH_SHAS[@]} -eq 0 ]; then
+    exit 0
+fi
 for GATE_NAMESPACE in "${GATE_NAMESPACES[@]}"; do
     if [ ${#PUSH_SHAS[@]} -eq 0 ]; then
         run_gate "$GATE_NAMESPACE"
@@ -14561,7 +14565,7 @@ if [ ${#PROJECT_GATES[@]} -gt 0 ]; then
 fi
 
 exit 0   # the gate passed and all project guards passed
-# neurostrata-hook-sha256: 05eb6b475a747b773d2ce26377d5f956efa4885686a38b6ea9819346d914aef9
+# neurostrata-hook-sha256: 9e9ecf5833c94be2f4dbd5bd1cb25f59745c5db6f05c25522a50054e96a7aa50
 "#;
 
 /// SHA-256 of the scaffolded pre-push hook body (excluding the trailing
@@ -18540,6 +18544,35 @@ mod tests {
         let (code, stderr) = run(&refs, &[("STUB_OLD", "1")]);
         assert_eq!(code, Some(1), "a binary without --rev blocks the push");
         assert!(stderr.contains("upgrade it"), "{stderr}");
+
+        // A push of deletes only sends no commit: nothing is gated.
+        let deletes = format!("(delete) {zero} refs/heads/old {feat}\n");
+        let (code, stderr) = run(&deletes, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !made.contains("task gate"),
+            "a delete-only push gates nothing: {made}"
+        );
+
+        // The task-coverage guard runs once per sent ref with that ref's args.
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        write_exec_hook(
+            &root.join("scripts").join("task-coverage-gate.sh"),
+            "#!/bin/sh\necho \"coverage $*\" >> \"$STUB_CALLS\"\nexit 0\n",
+        );
+        let (code, stderr) = run(&refs, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        let coverage: Vec<&str> = made.lines().filter(|l| l.starts_with("coverage")).collect();
+        assert_eq!(
+            coverage,
+            vec![
+                format!("coverage --rev {feat} --ref refs/heads/feat"),
+                format!("coverage --rev {tag}"),
+            ],
+            "{made}"
+        );
     }
 
     /// The pre-push hook stays fail-closed around `namespace resolve`: with

@@ -390,4 +390,31 @@ if [ "$bad_status" -eq 0 ] || ! grep -q 'does not name a commit' <<< "$bad_outpu
     exit 1
 fi
 
+# With no origin/main, --ref uses the pushed branch's own upstream: a work item
+# pushed earlier is outside the range, a new one inside it is found.
+up_repo="$TMP/pushed-upstream"
+new_repo "$up_repo"
+base_branch=$(git -C "$up_repo" rev-parse --abbrev-ref HEAD)
+git -C "$up_repo" checkout -q -b feat
+printf 'TODO: pushed earlier\n' > "$up_repo/early.md"
+git -C "$up_repo" add early.md
+git -C "$up_repo" commit -q -m early
+git -C "$up_repo" update-ref refs/remotes/origin/feat HEAD
+git -C "$up_repo" remote add origin "$up_repo"
+git -C "$up_repo" branch -q --set-upstream-to=origin/feat
+printf 'TODO: new on the branch\n' > "$up_repo/late.md"
+git -C "$up_repo" add late.md
+git -C "$up_repo" commit -q -m late
+up_sha=$(git -C "$up_repo" rev-parse HEAD)
+git -C "$up_repo" update-ref -d refs/remotes/origin/main
+git -C "$up_repo" checkout -q "$base_branch"
+set +e
+up_output=$(cd "$up_repo" && bash "$GATE" --rev "$up_sha" --ref refs/heads/feat 2>&1)
+up_status=$?
+set -e
+if [ "$up_status" -eq 0 ] || ! grep -q 'TODO: new on the branch' <<< "$up_output" || grep -q 'TODO: pushed earlier' <<< "$up_output"; then
+    printf 'FAIL: --ref must bound the range by the branch upstream\n%s\n' "$up_output" >&2
+    exit 1
+fi
+
 echo 'task-coverage-gate tests passed'
