@@ -7469,7 +7469,7 @@ export async function rulesForHook(opts) {
         return false;
     };
     const choose = async () => {
-        if (opts.brief && (await briefHoldsAll())) {
+        if (BRIEF_RULE_LINE.test(opts.brief ?? '') && (await briefHoldsAll())) {
             opts.onNone?.();
             return '';
         }
@@ -7554,10 +7554,13 @@ export async function rulesForHook(opts) {
     });
     return text;
 }
+const BRIEF_RULE_LINE = /^ {2}- \[/m;
 /** Whether a launch brief holds a rule whole, as it is now: the daemon writes
  *  each on one line, with line breaks as spaces. */
 function rulesInBrief(brief) {
-    const lines = brief.split(/\r?\n/).filter((line) => line.startsWith('  - ['));
+    const lines = brief
+        .split(/\r?\n/)
+        .filter((line) => BRIEF_RULE_LINE.test(line));
     return ({ id, text }) => lines.some((line) => line.endsWith(`] \`${id}\`: ${text.replace(/\n/g, ' ')}`));
 }
 const HOOK_RULES_LATER_LINE = 'Golden Rules will be sent on the next hook.\n';
