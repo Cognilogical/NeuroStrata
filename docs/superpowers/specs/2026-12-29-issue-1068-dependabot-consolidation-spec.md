@@ -236,7 +236,7 @@ Local verification evidence recorded for the branch (Tasks 1-5):
 
 - `dependency-issue-1068` eval suite: 5 of 5 expected tests pass (PASS, 0 failed, 0 ignored).
 - `ontobug` tests: 68 passed; SHACL 114; ShEx 15; RDFS5 1.
-- zstd-match script tests: 5 passed.
+- zstd-match script tests: 23 passed.
 - governed `cargo check --offline --locked --workspace --all-targets`: exit 0.
 - plugin checks: 33 / 44 / 44 tests passed for `plugins/claude`, `plugins/hermes`, and `plugins/openclaw`; core plugin `node --test plugins/core/test.mjs` passed 716 with 3 skipped and 0 failed; plugin dist drift check passed.
 
