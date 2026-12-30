@@ -767,6 +767,95 @@ async fn a_failed_generation_read_reaches_the_link_check() {
     assert!(err.to_string().contains("target"), "{err:#}");
 }
 
+/// A store with no `IngestGeneration` table has published no generation: a
+/// plain target resolves as generation 0, in both checks, rather than failing.
+#[tokio::test]
+async fn a_store_without_the_generation_table_reads_as_generation_zero() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            for (id, metadata) in [("target", "{}"), ("source", r#"{"related_to": ["target"]}"#)] {
+                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: 'fact', metadata: '{metadata}'}})"))?;
+            }
+            conn.query("DROP TABLE IngestGeneration")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let reply = store.dangling_edges("probe").await.unwrap();
+    assert!(reply.is_empty(), "{reply:?}");
+    let types = store
+        .link_target_types("probe", ["target".to_string()].into())
+        .await
+        .unwrap();
+    assert_eq!(types.get("target").map(String::as_str), Some("fact"));
+}
+
+/// A resolved target whose memory type is NULL has no role to judge, so the
+/// type read fails the call rather than judge the text of a NULL.
+#[tokio::test]
+async fn a_target_with_a_null_type_fails_the_type_read() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            conn.query(
+                "CREATE (:Memory {id: 'probe::untyped', namespace: 'probe', metadata: '{}'})",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let err = store
+        .link_target_types("probe", ["probe::untyped".to_string()].into())
+        .await
+        .expect_err("a NULL type fails the call");
+    let text = format!("{err:#}");
+    assert!(text.contains("probe::untyped"), "{text}");
+    assert!(text.contains("no string memory type"), "{text}");
+}
+
+/// A legacy row with no namespace whose id carries the quarantine prefix is
+/// found by the broken-link check. Once the shape check takes a turn, it
+/// finds that row too; only a list that links into quarantine alone takes
+/// the no-turn shortcut and finds nothing.
+#[tokio::test]
+async fn a_quarantine_spelled_legacy_row_resolves_as_the_link_check_finds_it() {
+    let store = retired_test_store().await;
+    let legacy = format!("{QUARANTINE_NAMESPACE}::x");
+    let declared = json!({ "related_to": [legacy.clone(), "target"] }).to_string();
+    store
+        .with_conn({
+            let legacy = legacy.clone();
+            move |conn| {
+                conn.query(&format!(
+                    "CREATE (:Memory {{id: '{}', memory_type: 'legacy', metadata: '{{}}'}})",
+                    escape_ladybug_string(&legacy)
+                ))?;
+                conn.query("CREATE (:Memory {id: 'target', namespace: 'probe', memory_type: 'fact', metadata: '{}'})")?;
+                conn.query(&format!(
+                    "CREATE (:Memory {{id: 'source', namespace: 'probe', memory_type: 'fact', metadata: '{}'}})",
+                    escape_ladybug_string(&declared)
+                ))?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let reply = store.dangling_edges("probe").await.unwrap();
+    assert!(reply.is_empty(), "{reply:?}");
+    let types = store
+        .link_target_types("probe", [legacy.clone(), "target".to_string()].into())
+        .await
+        .unwrap();
+    assert_eq!(types.get(&legacy).map(String::as_str), Some("legacy"));
+    assert_eq!(types.get("target").map(String::as_str), Some("fact"));
+    let alone = store
+        .link_target_types("probe", [legacy.clone()].into())
+        .await
+        .unwrap();
+    assert!(alone.is_empty(), "{alone:?}");
+}
+
 /// A generation-scoped row outranks the row stored under the path as
 /// written, so an unqualified target needs the generation to be judged.
 #[tokio::test]

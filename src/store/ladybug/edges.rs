@@ -990,17 +990,26 @@ fn existing_ids_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String,
         .collect())
 }
 
-/// Which of `ids` exist, with their memory type.
+/// Which of `ids` exist, with their memory type. A row whose type is not a
+/// string, such as NULL, is an error: it has no role to judge.
 fn linked_nodes_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, LinkedNode>> {
-    Ok(keyed_lookup(conn, ids, "b.memory_type")?
+    keyed_lookup(conn, ids, "b.memory_type")?
         .into_iter()
         .map(|row| {
-            let node = LinkedNode {
-                memory_type: format!("{}", row[1]),
-            };
-            (format!("{}", row[0]), node)
+            let id = format!("{}", row[0]);
+            match &row[1] {
+                lbug::Value::String(memory_type) => Ok((
+                    id,
+                    LinkedNode {
+                        memory_type: memory_type.clone(),
+                    },
+                )),
+                other => Err(anyhow::anyhow!(
+                    "link target {id} has no string memory type: {other}"
+                )),
+            }
         })
-        .collect())
+        .collect()
 }
 
 /// What `read_in_batches` read: the rows found, the error for each id not

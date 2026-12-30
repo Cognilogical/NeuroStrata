@@ -19,6 +19,7 @@ use super::relation_key;
 use super::resolve_declared_targets;
 use super::short_id_names_one;
 use super::split_scoped_id;
+use super::table_exists_checked;
 use super::ActiveGenerations;
 use super::Connection;
 use super::EdgeSpec;
@@ -1264,17 +1265,19 @@ impl LadybugStore {
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(HashMap::new());
         }
-        // A target qualified with the quarantine namespace resolves to
-        // nothing: the keyed lookup skips quarantine rows.
+        // A list that links only into quarantine takes no turn: such a target
+        // finds nothing, since the keyed lookup skips quarantine rows. The
+        // one row this shortcut misjudges is a legacy row with no namespace
+        // whose id carries the quarantine prefix; once a turn is taken,
+        // these targets resolve like any other, as `dangling_edges` does.
         let quarantined = format!(
             "{QUARANTINE_NAMESPACE}{}",
             crate::parser::ingest::NAMESPACE_SEPARATOR
         );
-        let targets: Vec<String> = targets
-            .into_iter()
-            .filter(|target| !target.starts_with(&quarantined))
-            .collect();
-        if targets.is_empty() {
+        if targets
+            .iter()
+            .all(|target| target.starts_with(&quarantined))
+        {
             return Ok(HashMap::new());
         }
         let namespace = namespace.to_string();
@@ -1310,15 +1313,12 @@ pub(super) fn link_check_generation(
 ) -> std::result::Result<u64, String> {
     match active_generations_checked(conn, namespace) {
         Ok(gens) => Ok(gens.into_iter().max().unwrap_or(0)),
-        Err(error) => {
-            let message = error.to_string();
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("ingestgeneration") && lower.contains("does not exist") {
-                Ok(0)
-            } else {
-                Err(message)
-            }
-        }
+        // The catalog says whether the table is there, in the same turn; a
+        // failed probe keeps the read's own error.
+        Err(error) => match table_exists_checked(conn, "IngestGeneration") {
+            Ok(false) => Ok(0),
+            _ => Err(error.to_string()),
+        },
     }
 }
 
