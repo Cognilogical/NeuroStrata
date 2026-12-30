@@ -385,6 +385,48 @@ async fn an_id_that_failed_alone_is_not_read_again() {
         .unwrap();
 }
 
+/// An id found in one chunk is reused by later chunks, so a shared suffix
+/// that resolved once resolves for every link, even if reading it again
+/// would fail.
+#[tokio::test]
+async fn an_id_found_in_one_chunk_serves_the_later_ones() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            let targets: Vec<String> = (0..200).map(|i| format!("dir{i:03}/shared.rs")).collect();
+            let batches = std::cell::Cell::new(0);
+            let asked = std::cell::Cell::new(0);
+            let resolutions = resolve_declared_targets_with(
+                conn,
+                "probe",
+                Ok(3),
+                targets.iter().map(String::as_str),
+                |_, batch| {
+                    batches.set(batches.get() + 1);
+                    if !batch.contains(&"shared.rs") {
+                        return Ok(HashMap::new());
+                    }
+                    asked.set(asked.get() + 1);
+                    if asked.get() > 1 {
+                        anyhow::bail!("read again");
+                    }
+                    Ok(found_in_probe(&["shared.rs"]))
+                },
+            );
+            assert!(batches.get() > 1, "the targets span more than one chunk");
+            for target in &targets {
+                assert!(
+                    matches!(&resolutions[target.as_str()], crate::traits::TargetResolution::Resolved(id) if id == "shared.rs"),
+                    "{target}: {:?}",
+                    resolutions[target.as_str()]
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 /// The alias fallback prefers the asked id when both rows exist.
 #[test]
 fn the_asked_id_beats_its_alias() {

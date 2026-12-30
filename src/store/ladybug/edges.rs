@@ -1085,8 +1085,10 @@ pub(super) fn linked_nodes_with(
 /// the ones not found have their paths expanded. Paths are expanded and read
 /// about one batch at a time. A chunk holds about one batch of candidates plus
 /// the full expansion of its last target, so a single very deep path can
-/// exceed it. An id that cannot be read even on its own is not read again in
-/// the same call: every target that needs it fails with its error.
+/// exceed it. Qualified answers, ids found and ids that failed are reused by
+/// later chunks; an id found missing may be read again. An id that cannot be
+/// read even on its own therefore fails every target that needs it, with its
+/// error.
 ///
 /// A target fails when one of its ids cannot be read, or when it needs the
 /// active generation and that cannot be read. Without the generation, a target
@@ -1131,14 +1133,15 @@ pub(super) fn resolve_declared_targets_with<'a>(
         found
     };
 
-    // Qualified targets, looked up as written. Their answers are reused while
-    // paths are expanded, so apart from a batch retry each id is read once.
+    // Qualified targets, looked up as written. Their answers, every id found
+    // and every id that failed are reused by the path chunks below; an id
+    // found missing in one chunk may be read again in a later one.
     let qualified: BTreeSet<&str> = targets
         .iter()
         .copied()
         .filter(|target| target.contains(separator))
         .collect();
-    let qualified_found = read(&qualified.iter().copied().collect::<Vec<_>>(), &mut failed);
+    let mut found = read(&qualified.iter().copied().collect::<Vec<_>>(), &mut failed);
     // The rest, with the path each resolves as.
     let mut inferred: Vec<(&str, &str)> = Vec::new();
     for target in targets {
@@ -1146,7 +1149,7 @@ pub(super) fn resolve_declared_targets_with<'a>(
             inferred.push((target, target));
         } else if let Some(error) = failed.get(target) {
             out.insert(target, TargetResolution::Failed(error.clone()));
-        } else if qualified_found.contains_key(target) {
+        } else if found.contains_key(target) {
             out.insert(target, TargetResolution::Resolved(target.to_string()));
         } else if let Some(path) = target.strip_prefix(&own_prefix) {
             inferred.push((target, path));
@@ -1178,23 +1181,16 @@ pub(super) fn resolve_declared_targets_with<'a>(
             })
             .collect();
         let wanted: Vec<&str> = ids
-            .iter()
-            .copied()
-            .filter(|id| !qualified.contains(id) && !failed.contains_key(*id))
+            .into_iter()
+            .filter(|id| {
+                !qualified.contains(id) && !found.contains_key(*id) && !failed.contains_key(*id)
+            })
             .collect();
-        let mut found = read(&wanted, &mut failed);
-        let mut unread = HashMap::new();
-        for id in ids {
-            if let Some(node_namespace) = qualified_found.get(id) {
-                found.insert(id.to_string(), node_namespace.clone());
-            }
-            if let Some(error) = failed.get(id) {
-                unread.insert(id.to_string(), error.clone());
-            }
-        }
+        let more = read(&wanted, &mut failed);
+        found.extend(more);
         for (target, path, candidates) in chunk.drain(..) {
             let resolution =
-                resolve_inferred(namespace, &active_gen, path, candidates, &found, &unread);
+                resolve_inferred(namespace, &active_gen, path, candidates, &found, &failed);
             out.insert(target, resolution);
         }
         chunk_ids = 0;
@@ -1213,14 +1209,14 @@ pub(super) fn resolve_declared_targets_with<'a>(
     out
 }
 
-/// What one unqualified path resolves to, from the reads of its chunk.
+/// What one unqualified path resolves to, from the ids read so far.
 fn resolve_inferred(
     namespace: &str,
     active_gen: &std::result::Result<u64, String>,
     path: &str,
     candidates: Vec<String>,
     found: &HashMap<String, Option<String>>,
-    unread: &HashMap<String, String>,
+    unread: &BTreeMap<String, String>,
 ) -> crate::traits::TargetResolution {
     use crate::traits::TargetResolution;
     let mut asked = std::iter::once(path).chain(candidates.iter().map(String::as_str));
