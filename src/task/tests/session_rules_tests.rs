@@ -1,6 +1,6 @@
-//! What the daemon writes into `active_session.json` now that the plugins ask
-//! for the Golden Rules themselves: no rules, unless an older plugin may still
-//! read them there. It then gets the project's current ones.
+//! The Golden Rule lines the daemon keeps in `active_session.json`: the
+//! project's current public rules, for a plugin that gets no answer from the
+//! daemon and for one from before the plugins asked it.
 
 use super::*;
 
@@ -216,8 +216,9 @@ fn assert_current_lines(file: &Value, step: &str) {
     assert!(file.get("golden_rule_sources").is_none(), "{step}: {file}");
 }
 
-/// Claim, note, memory change, release, an update that claims, and completion each take the rule
-/// fields out and leave every other field, and the other session's record.
+/// Claim, note, memory change and an update that claims each save the current
+/// rules; a release and a completion leave the lines alone. Every other field
+/// and the other session's record stay.
 #[test]
 fn a_write_saves_the_current_rules() {
     with_store(|store, root| async move {
