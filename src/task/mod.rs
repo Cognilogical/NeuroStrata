@@ -27,8 +27,6 @@ pub mod session_events;
 pub(crate) use rule_reread::GoldenRule;
 use rule_reread::{reread_public_golden_rules, RereadRules, RuleFields};
 use ruling_text::ruling_nudge;
-#[cfg(test)]
-use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
 pub mod snapshot_readiness;
 pub mod tool_receipts;
 pub mod wiring;
@@ -235,412 +233,12 @@ fn redactions_json(found: &[&'static str]) -> Value {
         .collect::<Vec<_>>())
 }
 
-/// How many stored rules or facts a ruling nudge names.
-const RULING_RELATED_LIMIT: usize = 3;
-/// Rows read from the hybrid search in the first round. When fewer than
-/// [`RULING_RELATED_LIMIT`] of them can be named, the search runs again with
-/// four times as many, up to [`RULING_SEARCH_FETCH_MAX`].
-const RULING_SEARCH_FETCH: usize = 20;
-/// The widest search round of the ruling nudge.
-const RULING_SEARCH_FETCH_MAX: usize = 1280;
-/// How long the nudge's search may take in all; rows found by then are kept.
-const RULING_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-/// Minimum budget reserved for the post-search re-read so it is not starved.
-const RULING_REREAD_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
-/// Max note chars used for embed/lexical search input.
-const RULING_NOTE_MAX_CHARS: usize = 2000;
-/// Characters of each named memory shown in the nudge.
-const RULING_RULE_PREVIEW_CHARS: usize = 120;
-/// Candidate ids one re-read call carries: a failed chunk loses only its own
-/// previews, not every named row's.
-const RULING_REREAD_CHUNK: usize = 4;
-
-/// A stored rule or fact the ruling nudge names.
-#[derive(Debug, Clone)]
-struct RulingRelated {
-    id: String,
-    memory_type: String,
-    content: String,
-    /// Quote the whole text, never a preview: a rule, or a row that counts as
-    /// a Golden Rule, always arrives whole (rule daae1465).
-    whole: bool,
-    /// Name the row by id alone: the fresh read shows it now counts as a
-    /// Golden Rule, but the searched version would only be quoted by its
-    /// preview, so quoting it would cut a rule (rule daae1465).
-    id_only: bool,
-    /// Best vector rank any search round recorded for the row, so the final
-    /// pick keeps the closest rows by meaning across widening rounds.
-    meaning_rank: Option<usize>,
-}
-
-/// Whether the nudge or task_setup quotes a row whole: every `rule` row, and
-/// any active row that counts as a Golden Rule ([`qualifies_as_golden_rule`]:
-/// pinned, or in `global` a `guard_rule` or a row whose text starts with
-/// `RULE:`, `RULE (` or `Project Rule:`). Other rows keep the preview.
-fn ruling_quotes_whole(namespace: &str, payload: &MemoryPayload) -> bool {
-    payload.memory_type == "rule" || qualifies_as_golden_rule(namespace, payload)
-}
-
-#[cfg(test)]
-fn capped_note(note: &str) -> &str {
-    match note.char_indices().nth(RULING_NOTE_MAX_CHARS) {
-        Some((idx, _)) => &note[..idx],
-        None => note,
-    }
-}
-
-/// Bounded note for ruling search/embed: keeps the 2000-char cap but ensures a
-/// detected ruling clause is present even when it appears late in the note.
-fn capped_ruling_note(note: &str) -> String {
-    let total = note.chars().count();
-    if total <= RULING_NOTE_MAX_CHARS {
-        return note.to_string();
-    }
-    if let Some(sig) = crate::task::intent::detect_ruling_signals(note).first() {
-        let starts: Vec<usize> = note.char_indices().map(|(b, _)| b).collect();
-        let start_ci = starts.binary_search(&sig.start).unwrap_or_else(|i| i);
-        let end_ci = starts
-            .binary_search(&sig.end)
-            .unwrap_or_else(|i| i)
-            .min(total);
-        if start_ci < RULING_NOTE_MAX_CHARS && end_ci <= RULING_NOTE_MAX_CHARS {
-            return note.chars().take(RULING_NOTE_MAX_CHARS).collect();
-        }
-        let window_end = end_ci.min(total);
-        let window_start = window_end.saturating_sub(RULING_NOTE_MAX_CHARS);
-        let start_b = starts[window_start];
-        let end_b = if window_end == total {
-            note.len()
-        } else {
-            starts[window_end]
-        };
-        return note[start_b..end_b].to_string();
-    }
-    note.chars().take(RULING_NOTE_MAX_CHARS).collect()
-}
-
-/// Whether the ruling nudge may name this row: a live rule or fact, not the
-/// namespace registry, not a disputed mesh variant, not a row another
-/// instance wrote through the mesh (that row is sovereign: this node must not
-/// supersede it), not private, and not empty. The reader is a separate check
-/// ([`reader_may_see`]): like task_decisions and waiting_memories, the nudge
-/// runs as the effective caller principal, and a row that caller may not read
-/// is not named at all.
-fn ruling_may_name(row: &MemoryPayload, now: i64) -> bool {
-    matches!(row.memory_type.as_str(), "rule" | "fact")
-        && is_live_memory(row, now)
-        && !crate::registry::is_registry_row(&row.metadata)
-        && !crate::synaptic_mesh::conflict::is_conflicting(row)
-        && !crate::store::ladybug::has_foreign_mesh_origin(&row.metadata)
-        && !row
-            .metadata
-            .get("eligibility")
-            .and_then(|v| v.as_str())
-            // Trimmed: a stored ' private ' or 'PRIVATE' is the same refusal
-            // as the exact spelling, or it would slip a private row into the
-            // nudge.
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("private"))
-        && !row.content.trim().is_empty()
-}
-
 /// Whether the effective caller `principal` may read this row. `None` is an
 /// unscoped internal caller, which the task replies leave unfiltered; `Some`
 /// is a caller-facing reply, where `can_read_memory` decides, its admin
 /// bypass included.
 fn reader_may_see(principal: Option<&str>, payload: &MemoryPayload) -> bool {
     principal.is_none_or(|p| crate::rebac::can_read_memory(p, &payload.user_id, &payload.metadata))
-}
-
-/// The search deadline. The re-read's floor is reserved *inside* the total
-/// budget by [`ruling_search_deadline`], so search and re-read together never
-/// exceed [`RULING_SEARCH_TIMEOUT`].
-fn ruling_deadline() -> tokio::time::Instant {
-    tokio::time::Instant::now() + RULING_SEARCH_TIMEOUT
-}
-
-/// The search half's deadline: the total budget less the re-read's reserved
-/// floor, so the floor is part of the budget instead of an extension past it.
-/// When less than the floor remains, the search keeps what time there is (a
-/// deadline in the past would only abort it immediately); the epoch check
-/// keeps the subtraction from underflowing.
-fn ruling_search_deadline(total: tokio::time::Instant) -> tokio::time::Instant {
-    let now = tokio::time::Instant::now();
-    total
-        .checked_sub(RULING_REREAD_MIN_TIMEOUT)
-        .filter(|deadline| *deadline > now)
-        .unwrap_or_else(|| total.max(now))
-}
-
-/// One round of the hybrid search on a ruling note.
-async fn ruling_search_round(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    vector: Vec<f32>,
-    note: &str,
-    fetch: usize,
-) -> anyhow::Result<Vec<SearchResult>> {
-    if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
-        Ok(lb
-            .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
-                namespace,
-                vector,
-                limit: fetch,
-                include_tasks: false,
-                include_archived: false,
-                include_code_ast: false,
-                domains: &[],
-                query_text: Some(note),
-                exact: false,
-                search_mode: crate::traits::SearchMode::Hybrid,
-            })
-            .await?
-            .results)
-    } else {
-        // This backend has no hybrid search: the fallback is vector-only and
-        // does not apply the Ladybug hybrid/domain ranking path (F0453).
-        store.search(namespace, vector, fetch, false, false).await
-    }
-}
-
-/// The rows a ruling note may change: up to four times
-/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note
-/// that [`ruling_may_name`] accepts, de-duplicated across widening rounds
-/// (a round always takes its two closest rows, so the list can pass that by
-/// one); in each round the two closest nameable rows by meaning come first,
-/// the rest in the search's order. F0453: with no hybrid search this falls
-/// back to a vector-only search, so the order may differ. The surplus lets
-/// the re-read backfill rows a candidate lost after the search. A row the
-/// caller may not read is dropped here, so it never uses up a surplus slot.
-/// The search widens until it holds that many, runs out of rows (a round
-/// that returns no more hits than the one before), or reaches [`RULING_SEARCH_FETCH_MAX`]; a later
-/// round's hard error keeps earlier rounds' rows, and at `deadline` it
-/// likewise keeps what it found, but with nothing found at all an error or
-/// timeout is an error.
-async fn rules_a_ruling_may_change(
-    emb: &Arc<dyn Embedder>,
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    note: &str,
-    principal: Option<&str>,
-    deadline: tokio::time::Instant,
-) -> anyhow::Result<Vec<RulingRelated>> {
-    let note = capped_ruling_note(note);
-    let emb2 = Arc::clone(emb);
-    let note_owned = note.clone();
-    let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });
-    let vector = match tokio::time::timeout_at(deadline, &mut embed_handle).await {
-        Ok(Ok(Ok(v))) => v,
-        Ok(Ok(Err(e))) => return Err(e),
-        Ok(Err(e)) => return Err(anyhow::anyhow!("embedding the note panicked: {e}")),
-        Err(_) => {
-            // Abort and reap the embed worker: after this reply reports the
-            // timeout, the cancelled task must not be polled into a retry.
-            // Local inference on a blocking thread cannot be cancelled
-            // (documented in embed.rs); reaping the async half is what abort
-            // can do.
-            embed_handle.abort();
-            let _ = embed_handle.await;
-            tracing::warn!(
-                "ruling nudge: embedding the note timed out; the embed worker was aborted"
-            );
-            anyhow::bail!("embedding the note timed out")
-        }
-    };
-    let mut fetch = RULING_SEARCH_FETCH;
-    let mut previous_hits = 0usize;
-    let mut found: Vec<RulingRelated> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    loop {
-        let store2 = Arc::clone(store);
-        let ns = namespace.to_string();
-        let note2 = note.to_string();
-        let vector2 = vector.clone();
-        let mut search_handle =
-            tokio::spawn(crate::store::ladybug::as_current_caller(async move {
-                ruling_search_round(&store2, &ns, vector2, &note2, fetch).await
-            }));
-        let round = tokio::time::timeout_at(deadline, &mut search_handle).await;
-        let hits = match round {
-            Ok(Ok(Ok(result))) => result,
-            Ok(Ok(Err(e))) => {
-                if found.is_empty() {
-                    return Err(e);
-                }
-                tracing::warn!(error = %e, "ruling nudge: later search round failed; keeping earlier rows");
-                break;
-            }
-            Ok(Err(e)) => {
-                if found.is_empty() {
-                    return Err(anyhow::anyhow!("ruling search task panicked: {e}"));
-                }
-                tracing::warn!(error = %e, "ruling nudge: later search round panicked; keeping earlier rows");
-                break;
-            }
-            Err(_) if found.is_empty() => {
-                // Abort rather than detach: a worker nobody waits for must not
-                // keep issuing store turns after the reply gave up on it.
-                search_handle.abort();
-                anyhow::bail!("the rule search timed out")
-            }
-            Err(_) => {
-                search_handle.abort();
-                break;
-            }
-        };
-        let hit_count = hits.len();
-        let now = chrono::Utc::now().timestamp();
-        // The closest rows by meaning that may be named come first, as in a
-        // search page, so the three-row nudge does not drop them by score.
-        let mut hits = hits;
-        crate::traits::put_meaning_kept_first(&mut hits, |r| {
-            ruling_may_name(&r.payload, now) && reader_may_see(principal, &r.payload)
-        });
-        // The round's kept rows lead the eligible rows; the cap waits until
-        // both are taken so a full list never drops the second one.
-        let mut eligible_in_round = 0usize;
-        for r in hits {
-            let rank = crate::traits::meaning_rank(&r.evidence);
-            if !ruling_may_name(&r.payload, now) || !reader_may_see(principal, &r.payload) {
-                continue;
-            }
-            eligible_in_round += 1;
-            if !seen.insert(r.id.clone()) {
-                // Ranks differ between rounds; keep the best one seen.
-                if let Some(prev) = found.iter_mut().find(|f| f.id == r.id) {
-                    prev.meaning_rank = match (prev.meaning_rank, rank) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
-                }
-                continue;
-            }
-            found.push(RulingRelated {
-                whole: ruling_quotes_whole(namespace, &r.payload),
-                id_only: false,
-                id: r.id,
-                memory_type: r.payload.memory_type,
-                content: r.payload.content,
-                meaning_rank: rank,
-            });
-            if found.len() >= RULING_RELATED_LIMIT * 4
-                && eligible_in_round >= crate::traits::MEANING_KEPT
-            {
-                break;
-            }
-        }
-        // A wider round that brings no new rows means the search ran out;
-        // keep accumulated rows and stop. A short page alone is not proof of
-        // exhaustion -- a backend may cap a page below the requested limit
-        // while later rows exist -- so only a round with nothing new (or the
-        // widest fetch) ends the loop.
-        if found.len() >= RULING_RELATED_LIMIT * 4
-            || hit_count <= previous_hits
-            || fetch >= RULING_SEARCH_FETCH_MAX
-        {
-            break;
-        }
-        previous_hits = hit_count;
-        fetch = (fetch * 4).min(RULING_SEARCH_FETCH_MAX);
-    }
-    Ok(found)
-}
-
-/// The search half of the ruling nudge: `None` when the note does not read as
-/// a ruling, else the rows it may change (empty when the search failed or
-/// found nothing in time, which leaves only the plain nudge).
-async fn ruling_candidates(
-    emb: &Arc<dyn Embedder>,
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    note: Option<&str>,
-    principal: Option<&str>,
-    deadline: tokio::time::Instant,
-) -> Option<Vec<RulingRelated>> {
-    let note = note.filter(|n| !crate::task::intent::detect_ruling_signals(n).is_empty())?;
-    Some(
-        match rules_a_ruling_may_change(emb, store, namespace, note, principal, deadline).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!(error = %e, "ruling nudge: rule search failed; nudge names no rule");
-                Vec::new()
-            }
-        },
-    )
-}
-
-/// Reads the candidate rows again just before the reply and keeps those that
-/// [`ruling_may_name`] still accepts, with the preview text the search saw,
-/// so a row superseded, archived, mesh-imported or made private while the
-/// update ran is not named and an edited row is never named with text its
-/// search score never saw. A row restricted to other readers while the update
-/// ran is dropped too: the check reads the fresh payload. Backfills from the
-/// surplus candidates up to [`RULING_RELATED_LIMIT`]. The ids are read in
-/// chunks, so one unreadable chunk loses only its own previews. A chunk still
-/// running at `deadline` is aborted and the remaining rows are not named.
-async fn ruling_candidates_still_nameable(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    rows: Vec<RulingRelated>,
-    principal: Option<&str>,
-    deadline: tokio::time::Instant,
-) -> Vec<RulingRelated> {
-    if rows.is_empty() {
-        return rows;
-    }
-    let mut fresh: HashMap<String, MemoryPayload> = HashMap::new();
-    for chunk in rows.chunks(RULING_REREAD_CHUNK) {
-        if tokio::time::Instant::now() >= deadline {
-            tracing::warn!(
-                "ruling nudge: re-reading the named rows timed out; the remaining rows are not named"
-            );
-            break;
-        }
-        let ids: Vec<String> = chunk.iter().map(|r| r.id.clone()).collect();
-        let store2 = Arc::clone(store);
-        let ns = namespace.to_string();
-        let mut read_handle = tokio::spawn(crate::store::ladybug::as_current_caller(async move {
-            store2.get_many(&[ns.as_str()], &ids).await
-        }));
-        match tokio::time::timeout_at(deadline, &mut read_handle).await {
-            Ok(Ok(Ok(found))) => fresh.extend(found),
-            Ok(Ok(Err(e))) => {
-                tracing::warn!(error = %e, "ruling nudge: re-reading a chunk of the named rows failed; their previews are not named")
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "ruling nudge: re-reading a chunk of the named rows panicked; their previews are not named")
-            }
-            Err(_) => {
-                read_handle.abort();
-                tracing::warn!(
-                    "ruling nudge: re-reading the named rows timed out; the remaining rows are not named"
-                );
-                break;
-            }
-        }
-    }
-    let now = chrono::Utc::now().timestamp();
-    let mut live: Vec<RulingRelated> = rows
-        .into_iter()
-        .filter_map(|mut r| {
-            let current = fresh
-                .get(&r.id)
-                .filter(|p| ruling_may_name(p, now) && reader_may_see(principal, p))?;
-            // Whether to quote whole, the type and the text all come from
-            // the version the search saw, so a whole quote is never an
-            // older text judged by a newer row. A row that only now counts
-            // as a Golden Rule (pinned since the search) would be quoted
-            // by a preview of its older text, which would cut a rule: it
-            // is named by id alone, for the agent to read whole with
-            // neurostrata_get_memory.
-            r.id_only = !r.whole && ruling_quotes_whole(namespace, current);
-            Some(r)
-        })
-        .collect();
-    // Rows from earlier rounds precede later ones; the closest rows by
-    // meaning among those still nameable go first so the cut keeps them.
-    crate::traits::put_best_ranked_first(&mut live, |r| r.meaning_rank);
-    // Keep the searched preview text; liveness is revalidated.
-    live.into_iter().take(RULING_RELATED_LIMIT).collect()
 }
 
 /// The `waiting_memories` reply field of `task_complete`: live rule and fact
@@ -7700,7 +7298,7 @@ async fn build_task_graph_context_with_rules(
     // to the size.
     let mut kept_hits: Vec<(bool, String)> = Vec::new();
     // The cut to five below must not drop the rows closest by meaning.
-    crate::traits::put_meaning_kept_first(&mut eligible_hits, |_| true);
+    crate::traits::put_meaning_kept_first(&mut eligible_hits);
     for r in eligible_hits {
         let snippet: String = r.payload.content.chars().take(140).collect();
         let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
@@ -12115,38 +11713,6 @@ pub async fn handle_task_update(
             dirty_tree_hash: binding.dirty_tree_hash,
         });
     }
-    // The ruling nudge's search runs only after the task is saved and its
-    // lock released. The search, embed and re-read run in spawned tasks so a
-    // timeout aborts the worker instead of waiting for it: the search leg is
-    // detached from the reply, the embed leg is aborted, and a slow store read
-    // keeps running at most its own call while this reply returns. Search and
-    // re-read share one total budget, with the re-read's floor reserved
-    // inside it rather than added past it.
-    let deadline = ruling_deadline();
-    // The nudge quotes stored rules and facts, so it follows the same effective
-    // principal as the rest of the task replies; an unscoped internal caller
-    // keeps its documented no-filter behavior.
-    let principal =
-        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
-    let reply_principal = crate::server::request_principal()
-        .is_some()
-        .then_some(principal.as_str());
-    let ruling_rows = match ruling_candidates(
-        &emb,
-        &store,
-        &namespace,
-        note.as_deref(),
-        reply_principal,
-        ruling_search_deadline(deadline),
-    )
-    .await
-    {
-        Some(rows) => Some(
-            ruling_candidates_still_nameable(&store, &namespace, rows, reply_principal, deadline)
-                .await,
-        ),
-        None => None,
-    };
     // Byte-compat: both legacy keys stay on the wire. The nudge is retired
     // (always null) because a legacy `queries[]` stamp can no longer certify
     // graph lookup; receipt-based advisories supersede it in `task_validate`.
@@ -12185,7 +11751,7 @@ pub async fn handle_task_update(
         "task": summary,
         "graph_queries_count": graph_queries_count,
         "graph_lookup_nudge": Value::Null,
-        "ruling_nudge": ruling_nudge(&id, note.as_deref(), ruling_rows.as_deref()),
+        "ruling_nudge": ruling_nudge(&id, note.as_deref()),
         "redactions": redactions_json(&redactions),
     }))
 }
@@ -17524,7 +17090,9 @@ pub async fn handle_task_setup(
                         }
                         // A rule, or a row that counts as a Golden Rule, is
                         // sent whole (rule daae1465); other rows keep the cut.
-                        let preview: String = if ruling_quotes_whole(&namespace, &hit.payload) {
+                        let preview: String = if hit.payload.memory_type == "rule"
+                            || qualifies_as_golden_rule(&namespace, &hit.payload)
+                        {
                             hit.payload.content.clone()
                         } else {
                             hit.payload.content.chars().take(160).collect()
@@ -17994,10 +17562,11 @@ pub async fn import_beads(
 
 #[cfg(test)]
 mod tests {
+    mod delivery_hook_tests;
     mod restricted_non_rule_tests;
-    mod ruling_nudge_tests;
-    mod ruling_reader_check_tests;
+    mod ruling_nudge_text_tests;
     mod setup_reply_failure_tests;
+    mod task_setup_reader_tests;
     mod visibility_tests;
     use super::*;
 
@@ -27564,6 +27133,22 @@ mod tests {
             entry.get("title_truncated").is_none(),
             "short title must not be flagged: {entry}"
         );
+    }
+
+    /// A long note whose early sentences use curly apostrophes still keeps
+    /// its late ruling clause in the bounded related_rulings preview (kept
+    /// from the removed nudge excerpt test, #1065).
+    #[test]
+    fn truncate_ruling_preview_keeps_a_late_clause_across_curly_apostrophes() {
+        let prefix = "I haven\u{2019}t decided yet. ".repeat(200);
+        let note = format!("{prefix}Owner ruled: keep the late clause.");
+        let (preview, cut) = truncate_ruling_preview(&note, RELATED_RULINGS_TEXT_MAX_BYTES);
+        assert!(cut, "long note must be flagged as truncated");
+        assert!(
+            preview.contains("Owner ruled: keep the late clause."),
+            "bounded preview must keep the late ruling clause: {preview:?}"
+        );
+        assert!(preview.len() <= RELATED_RULINGS_TEXT_MAX_BYTES);
     }
 
     /// A late ruling in a long note must survive the 2048-byte preview cap:
