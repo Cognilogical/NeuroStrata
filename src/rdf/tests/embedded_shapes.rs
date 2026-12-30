@@ -174,20 +174,30 @@ fn validated_keeping_trigger_message(payload: &MemoryPayload, keep: &str) -> Vec
 }
 
 /// The trigger shape has two untagged messages, and the parser keeps one of
-/// them, in no set order, on each parse. A procedure with no trigger must get
-/// exactly one of the two answers those choices give: one trigger violation
-/// when the kept message repeats the hand-written one, two when it does not.
+/// them, in no set order, on each parse. A procedure whose trigger is missing
+/// or not a string (the projection emits no triple then) must get exactly one
+/// of the two answers those choices give. When it is missing, the count
+/// varies: one trigger violation when the kept message repeats the
+/// hand-written one, two when it does not. When it is not a string, there are
+/// always two, and only the text varies.
 #[test]
-fn a_procedure_without_a_trigger_gets_one_of_the_two_answers() {
-    let mut procedure = payload_with_metadata(json!({}));
-    procedure.memory_type = "procedure".to_string();
-    let one = validated_keeping_trigger_message(&procedure, REQUIRED);
-    let two = validated_keeping_trigger_message(&procedure, BAD_VALUE);
+fn a_procedure_without_a_string_trigger_gets_one_of_the_two_answers() {
     let triggers =
         |v: &[ShaclViolation]| v.iter().filter(|x| x.field == "metadata.trigger").count();
-    assert_eq!((triggers(&one), triggers(&two)), (1, 2), "{one:?}\n{two:?}");
-    let answer = validate_memory(&procedure);
-    assert!(answer == one || answer == two, "{answer:?}");
+    for (metadata, counts) in [(json!({}), (1, 2)), (json!({"trigger": 5}), (2, 2))] {
+        let mut procedure = payload_with_metadata(metadata);
+        procedure.memory_type = "procedure".to_string();
+        let first = validated_keeping_trigger_message(&procedure, REQUIRED);
+        let second = validated_keeping_trigger_message(&procedure, BAD_VALUE);
+        assert_eq!(
+            (triggers(&first), triggers(&second)),
+            counts,
+            "{first:?}\n{second:?}"
+        );
+        assert_ne!(first, second);
+        let answer = validate_memory(&procedure);
+        assert!(answer == first || answer == second, "{answer:?}");
+    }
 }
 
 /// `validate_memory` must use the kept compiled shapes and compile none

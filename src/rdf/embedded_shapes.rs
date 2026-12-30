@@ -46,9 +46,11 @@ type CompiledShape = Result<CompiledShapes, String>;
 ///
 /// One answer changes with this. The trigger property of a procedure has two
 /// untagged `sh:message` values, and the parser keeps one of them in no set
-/// order. A procedure with no trigger thus gets one or two trigger violations
-/// once merged with the hand-written check in `validate_memory`. Which one is
-/// now fixed for the process; before, it was picked again for each memory.
+/// order. It shows when a procedure's trigger is missing or not a string. When
+/// it is missing, the procedure gets one or two trigger violations once merged
+/// with the hand-written check in `validate_memory`. When it is not a string,
+/// it always gets two, and only the text varies. The pick is now fixed for the
+/// process; before, it was picked again for each memory.
 fn compiled_embedded_shapes() -> &'static [(&'static str, CompiledShape)] {
     static COMPILED: OnceLock<Vec<(&'static str, CompiledShape)>> = OnceLock::new();
     COMPILED.get_or_init(|| {
