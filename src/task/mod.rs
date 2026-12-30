@@ -10682,6 +10682,13 @@ pub(crate) fn strip_host_session_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// The token label for an `assignee` that is the caller's own raw session id
+/// (`session`), or `None` when it is a name.
+fn own_session_label(assignee: &str, session: Option<&str>) -> Option<String> {
+    let session = caller_session_id(session)?;
+    (assignee.trim() == session).then(|| claim::history_token(Some(&session)))?
+}
+
 /// The session a call names: its own `session_id`, trimmed, or none. The
 /// daemon's environment is never consulted: one daemon serves every session,
 /// and the harness plugin stamps the caller's real id on the call only when
@@ -10764,6 +10771,10 @@ pub async fn task_claim_with_delivery(
     let assignee = match arg_str(&args, "assignee") {
         // A blank assignee names no one, as an absent one.
         Some(a) if a.trim().is_empty() => claim::ABSENT_IDENTITY_SENTINEL.to_string(),
+        // The caller's own session id is stored as its token, not raw.
+        Some(a) if own_session_label(a, arg_str(&args, "session_id")).is_some() => {
+            own_session_label(a, arg_str(&args, "session_id")).unwrap_or_default()
+        }
         Some("unknown") => {
             return serde_json::json!({"error":{"type":"invalid_request","message":"ERROR: 'assignee' value 'unknown' is reserved as the absent sentinel; omit assignee or pass a real identity."},"content":[]}).to_string();
         }
@@ -11445,7 +11456,11 @@ pub async fn handle_task_update(
             return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string();
         }
     };
-    let assignee = arg_str(&args, "assignee").map(|s| s.to_string());
+    // An assignee that is the caller's own session id is a generated label,
+    // not a name: it is stored as that session's token, never the raw id.
+    let assignee = arg_str(&args, "assignee").map(|a| {
+        own_session_label(a, arg_str(&args, "session_id")).unwrap_or_else(|| a.to_string())
+    });
     let add_labels = match string_list(&args, "add_labels") {
         Ok(v) => v,
         Err(e) => return e,
@@ -49903,6 +49918,50 @@ mod tests {
         let task = &p.metadata["task"];
         assert!(
             claim::is_blank(claim::legacy_view_of(Some(task)).assignee),
+            "{task}"
+        );
+    }
+
+    /// An assignee that is the caller's own session id is stored as its
+    /// token, on an update and on a claim, so no later entry can copy the
+    /// raw id; another session's later handoff entries are by its own token.
+    #[tokio::test]
+    async fn an_assignee_equal_to_the_callers_session_is_stored_as_its_token() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "self label", 2).await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_A", "assignee": "ses_A" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let task = &p.metadata["task"];
+        let token_a = claim::opaque_session_token("ses_A");
+        assert_eq!(
+            claim::legacy_view_of(Some(task)).assignee,
+            Some(token_a.as_str()),
+            "{task}"
+        );
+        assert_eq!(claim::stored_name(Some(task)), None, "{task}");
+
+        let other = create_task(&store, "MyProj", "self label claim", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": other, "session_id": "ses_B", "assignee": "ses_B" }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, p) = store.get("MyProj", &other).await.unwrap().unwrap();
+        let task = &p.metadata["task"];
+        assert_eq!(
+            claim::legacy_view_of(Some(task)).assignee,
+            Some(claim::opaque_session_token("ses_B").as_str()),
+            "{task}"
+        );
+        assert!(
+            !task.to_string().contains("\"assignee\":\"ses_B\""),
             "{task}"
         );
     }

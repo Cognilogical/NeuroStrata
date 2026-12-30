@@ -1217,19 +1217,25 @@ pub fn history_token(session: Option<&str>) -> Option<String> {
 
 /// The `by` of a new history entry: the first of `names` that is a name,
 /// else the token of the real `session`, else `"unknown"`; never the
-/// caller's own raw session id. A blank value, `unknown` or `session`
-/// itself is not a name.
+/// caller's own raw session id. A blank value, `unknown`, `session` itself
+/// or its token is not a name.
 /// Task tools pass only the names given in the call (owner rule B); the
 /// daemon's own entries pass [`stored_name`].
 pub fn history_actor(names: &[Option<&str>], session: Option<&str>) -> String {
     let trimmed = session.map(str::trim);
+    let token = history_token(session);
     names
         .iter()
         .flatten()
         .map(|n| n.trim())
-        .find(|n| !n.is_empty() && *n != ABSENT_IDENTITY_SENTINEL && Some(*n) != trimmed)
+        .find(|n| {
+            !n.is_empty()
+                && *n != ABSENT_IDENTITY_SENTINEL
+                && Some(*n) != trimmed
+                && Some(*n) != token.as_deref()
+        })
         .map(String::from)
-        .or_else(|| history_token(session))
+        .or(token)
         .unwrap_or_else(|| ABSENT_IDENTITY_SENTINEL.to_string())
 }
 
@@ -1382,7 +1388,7 @@ mod tests {
         let tok = opaque_session_token("ses-1");
         assert_eq!(history_actor(&[Some("agent-a")], Some("ses-1")), "agent-a");
         assert_eq!(history_actor(&[], Some("ses-1")), tok);
-        for not_a_name in ["", "  ", "unknown", "ses-1"] {
+        for not_a_name in ["", "  ", "unknown", "ses-1", tok.as_str()] {
             assert_eq!(
                 history_actor(&[Some(not_a_name)], Some("ses-1")),
                 tok,
