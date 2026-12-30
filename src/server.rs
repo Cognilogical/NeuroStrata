@@ -10643,10 +10643,12 @@ pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn Vector
         &namespace,
         &query,
         format,
-        include_retired,
-        include_archived,
+        crate::rdf::sparql::SparqlReadScope {
+            include_retired,
+            include_archived,
+            principal: &principal,
+        },
         cfg,
-        &principal,
     )
     .await;
     match execution {

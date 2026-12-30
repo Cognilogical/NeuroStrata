@@ -622,26 +622,38 @@ pub async fn execute_sparql_query_with_config(
         namespace,
         query_str,
         format,
-        include_retired,
-        include_archived,
+        SparqlReadScope {
+            include_retired,
+            include_archived,
+            principal: "admin",
+        },
         config,
-        "admin",
     )
     .await
 }
 
-/// `execute_sparql_query_with_config` over only the rows `principal` may read.
-#[allow(clippy::too_many_arguments)]
+/// Which rows a SPARQL query reads: retired and archived rows on request, and
+/// only rows `principal` may read (`rebac::can_read_memory`).
+pub struct SparqlReadScope<'a> {
+    pub include_retired: bool,
+    pub include_archived: bool,
+    pub principal: &'a str,
+}
+
+/// `execute_sparql_query_with_config` over only the rows `scope` allows.
 pub async fn execute_sparql_query_as(
     store: &crate::store::ladybug::LadybugStore,
     namespace: &str,
     query_str: &str,
     format: QueryResultsFormat,
-    include_retired: bool,
-    include_archived: bool,
+    scope: SparqlReadScope<'_>,
     config: SparqlConfig,
-    principal: &str,
 ) -> Result<(String, usize, bool, bool), String> {
+    let SparqlReadScope {
+        include_retired,
+        include_archived,
+        principal,
+    } = scope;
     // Parse the SPARQL query using spargebra with pre-registered prefixes
     let query = parser_with_prefixes()
         .parse_query(query_str)
