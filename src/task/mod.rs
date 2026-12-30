@@ -145,11 +145,18 @@ const MAX_TITLE: usize = 200;
 const REFRESH_WARNING_MAX_CHARS: usize = 200;
 
 /// Untrusted one-off text for a reply field: control characters (newlines,
-/// ESC included) become spaces and the result is capped, so a store error
-/// cannot inject lines or terminal escapes into the caller's output.
+/// ESC included) and the Unicode line and paragraph separators become spaces
+/// and the result is capped, so a store error cannot inject lines or
+/// terminal escapes into the caller's output.
 fn flatten_one_line(text: &str, max: usize) -> String {
     text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+                ' '
+            } else {
+                c
+            }
+        })
         .take(max)
         .collect()
 }
@@ -9493,7 +9500,8 @@ fn without_top_level_key(args: &Value, key: &str) -> Value {
 }
 
 /// The `create_anyway` reason: a string, redacted like the title, put on one
-/// line (control characters become spaces, as in [`flatten_one_line`]),
+/// line (control characters and line separators become spaces, as in
+/// [`flatten_one_line`]),
 /// trimmed, 1 to 300 bytes. Absent or null is no override.
 fn parse_create_anyway(
     args: &Value,

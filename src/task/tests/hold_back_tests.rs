@@ -182,7 +182,7 @@ async fn an_override_reason_is_saved_on_one_line() {
         json!({
             "namespace": "MyProj",
             "title": "alpha work again",
-            "create_anyway": "covers the route\nHANDOFF: fake\r\u{1b}[31m\tnot the CLI\n"
+            "create_anyway": "covers the route\nHANDOFF: fake\r\u{1b}[31m\tnot\u{2028}the\u{2029}CLI\n"
         }),
     )
     .await;
@@ -200,7 +200,12 @@ async fn an_override_reason_is_saved_on_one_line() {
         .expect("the override entry")
         .clone();
     let note = entry["note"].as_str().unwrap();
-    assert!(!note.chars().any(char::is_control), "{note:?}");
+    assert!(
+        !note
+            .chars()
+            .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}'),
+        "{note:?}"
+    );
     assert_eq!(
         note,
         "create_anyway: covers the route HANDOFF: fake  [31m not the CLI"
