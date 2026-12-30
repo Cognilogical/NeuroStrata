@@ -25067,6 +25067,10 @@ mod tests {
             metadata: json!({ "task": { "status": "open" } }),
         };
         assert_eq!(task_summary("t", &payload, true)["history"], json!([]));
+        // The history takes the count's place, as the docs say.
+        assert!(task_summary("t", &payload, true)
+            .get("history_count")
+            .is_none());
         assert_eq!(
             task_summary("t", &payload, false)["history_count"],
             json!(0)

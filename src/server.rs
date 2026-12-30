@@ -3197,7 +3197,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_list",
-                "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves. Rows leave out the description; include_description: true returns it, or neurostrata_task_get for one task.",
+                "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves as history, in place of history_count. Rows leave out the description; include_description: true returns it, or neurostrata_task_get for one task.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
