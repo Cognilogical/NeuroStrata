@@ -11632,6 +11632,9 @@ pub async fn handle_task_update(
         }
     };
     let mut new_claim = false;
+    // Whether this call's claim labelled the claimer by its token because
+    // its assignee was blank: then the blank must not overwrite the label.
+    let mut blank_labelled = false;
     let history_before = task
         .task_field("history")
         .and_then(Value::as_array)
@@ -11687,6 +11690,8 @@ pub async fn handle_task_update(
             } else {
                 None
             };
+            blank_labelled =
+                new_assignee.is_some() && assignee.as_deref().is_some_and(|a| a.trim().is_empty());
             // Claiming through task_update must not hollow the machine: an
             // InProgress task with no holder fails the Open/InProgress
             // invariant, and task_update may be the only claim action a
@@ -11925,12 +11930,9 @@ pub async fn handle_task_update(
         if let Some(p) = priority {
             obj.insert("priority".to_string(), json!(p));
         }
-        // A blank assignee clears the field, except on a claim, which just
-        // labelled the claimer by its token.
-        if let Some(a) = assignee
-            .as_deref()
-            .filter(|a| !(new_claim && a.trim().is_empty()))
-        {
+        // A blank assignee clears the field, except where this call's claim
+        // just labelled an unassigned row's claimer by its token.
+        if let Some(a) = assignee.as_deref().filter(|_| !blank_labelled) {
             claim::set_assignee(obj, a);
         }
         if !add_labels.is_empty() {
@@ -49880,6 +49882,29 @@ mod tests {
                 "{extra}: {task}"
             );
         }
+    }
+
+    /// A blank assignee on a claim of an assigned row clears the name, as
+    /// before: no token label was written, so the blank is not skipped.
+    #[tokio::test]
+    async fn a_blank_assignee_on_a_claim_of_an_assigned_row_clears_it() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "assigned claim", 2).await;
+        let reply = update_with(&store, &id, json!({ "assignee": "bob" })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "status": "in_progress", "assignee": "" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let task = &p.metadata["task"];
+        assert!(
+            claim::is_blank(claim::legacy_view_of(Some(task)).assignee),
+            "{task}"
+        );
     }
 
     /// task_claim reads a blank assignee as none: the entry is by the

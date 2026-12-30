@@ -7754,8 +7754,8 @@ mod tests {
 
             // The action's task entry is by the principal, names the
             // action in `via`, and carries the caller's token, no raw id.
-            let action_entry = |e: &serde_json::Value, session: &str| {
-                assert_eq!(e["by"], json!("alice"), "{e}");
+            let action_entry = |e: &serde_json::Value, principal: &str, session: &str| {
+                assert_eq!(e["by"], json!(principal), "{e}");
                 assert_eq!(e["via"], json!("action:all-five-op"), "{e}");
                 assert_eq!(
                     e["session_token"],
@@ -7770,7 +7770,7 @@ mod tests {
                     .and_then(|h| h.iter().rev().find(|e| e["to"] == "in_progress"))
                     .cloned()
                     .expect("apply entry");
-                action_entry(&entry, "ses-apply");
+                action_entry(&entry, "alice", "ses-apply");
             }
 
             let revert = |force: bool, principal: &str| RevertInvocation {
@@ -7802,7 +7802,8 @@ mod tests {
                     .await
                     .unwrap();
 
-                let rev_out = revert_action(&store, &revert(false, "alice"), &DummyActionEmbedder)
+                // Reverted by another principal than the one that applied.
+                let rev_out = revert_action(&store, &revert(false, "admin"), &DummyActionEmbedder)
                     .await
                     .expect("task-step undo succeeds in one call");
                 assert_eq!(rev_out.reverted_receipt_id, receipt_id);
@@ -7829,7 +7830,7 @@ mod tests {
                 );
                 let last = history.last().unwrap();
                 assert_eq!(last["to"], json!("open"));
-                action_entry(last, "ses-revert");
+                action_entry(last, "admin", "ses-revert");
 
                 // Twin/rule/upsert/edges also reverted in the same call.
                 let active_twin =
