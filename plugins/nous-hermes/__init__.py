@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ except ImportError:  # pragma: no cover - test/standalone import path
 _HOOK_SPECS = [
     ("pre_tool_call", "before_tool", "pre_tool_call", True),
     ("post_tool_call", "after_tool", "post_tool_call", False),
-    ("on_tool_start", "before_tool", "pre_tool_call", False),
+    ("on_tool_start", "before_tool", "pre_tool_call", True),
     ("transform_tool_result", "after_tool", "post_tool_call", False),
     ("pre_llm_call", "before_tool", "pre_llm_call", False),
     ("post_llm_call", "after_tool", "post_llm_call", False),
@@ -70,13 +71,22 @@ def _config_strict_mode(ctx: Any, config: dict[str, Any] | None) -> bool:
 
 
 def _namespace(project_root: str) -> str | None:
-    cfg = Path(project_root) / ".hermes" / "plugins" / "neurostrata" / "neurostrata.json"
-    try:
-        data = json.loads(cfg.read_text("utf-8"))
-    except Exception:
-        return None
-    ns = data.get("namespace")
-    return ns if isinstance(ns, str) and ns.strip() else None
+    candidates = [
+        Path(project_root) / ".hermes" / "plugins" / "neurostrata" / "neurostrata.json",
+        Path(project_root) / ".NeuroStrata" / "config.json",
+        Path(__file__).parent / "neurostrata.json",
+    ]
+    for cfg in candidates:
+        try:
+            data = json.loads(cfg.read_text("utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        ns = data.get("namespace")
+        if isinstance(ns, str) and ns.strip():
+            return ns
+    return None
 
 
 def _register_fn(ctx: Any):
@@ -162,17 +172,21 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                 err = result.get("error") or {}
                 code = str(err.get("code") or result.get("code") or "BRIDGE_ERROR")
                 message = str(err.get("message") or result.get("message") or "bridge error")
+                msg = f"NeuroStrata bridge error ({code}): {message}"
                 if is_guard and strict_mode:
-                    return _block(f"NeuroStrata bridge error ({code}): {message}")
-                return _allow()
+                    return _block(msg)
+                print(f"[neurostrata] {msg}", file=sys.stderr)
+                return _allow({"warning": msg, "message": msg})
 
             bridge_result = result.get("result") or {}
             decision = bridge_result.get("decision")
             if decision == "block":
+                reason = str(bridge_result.get("message") or "Blocked by NeuroStrata guard.")
                 if is_guard and strict_mode:
-                    reason = str(bridge_result.get("message") or "Blocked by NeuroStrata guard.")
                     return _block(reason)
-                return _allow()
+                msg = reason
+                print(f"[neurostrata] {msg}", file=sys.stderr)
+                return _allow({"warning": msg, "message": msg})
 
             extra: dict[str, Any] = {}
             if isinstance(bridge_result.get("context"), str) and bridge_result["context"]:

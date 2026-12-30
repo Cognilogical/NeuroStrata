@@ -8620,6 +8620,9 @@ worktree,
 // The pre-edit guard must not inherit the process-global activeTaskId from
 // another session or worktree when the scoped listing has no match (#965).
 fallbackToActiveTask = true) {
+    return resolveActiveTaskFromDaemonInner(namespace, preferredTaskId, withPromptInjection, sessionId, worktree, fallbackToActiveTask, true);
+}
+async function resolveActiveTaskFromDaemonInner(namespace, preferredTaskId, withPromptInjection, sessionId, worktree, fallbackToActiveTask, allowStaleRetry) {
     // Only an explicit false is the lean listing. A caller that omits the flag
     // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
     // keeps the old default: the block is required, so a daemon that cannot
@@ -8643,13 +8646,24 @@ fallbackToActiveTask = true) {
         if (requiresBlock)
             cachedTaskInjection.set(id, block);
     };
+    const projectRoot = worktree
+        ? mutationWorktreeRoot(worktree)
+        : effectiveProjectRoot(config);
+    const scopedTaskId = preferredTaskId ??
+        (session ? readActiveTaskId(projectRoot, session) : null);
     try {
-        const text = await mcpClient.callTool('neurostrata_task_list', {
+        const listArgs = {
             namespace,
             status: 'in_progress',
             // The daemon builds the block only when asked.
             include_prompt_injection: requiresBlock
-        });
+        };
+        // Scope prompt-block generation to this session's known task so the
+        // daemon runs one search instead of N across every in-progress task.
+        if (requiresBlock && scopedTaskId) {
+            listArgs.query = scopedTaskId;
+        }
+        const text = await mcpClient.callTool('neurostrata_task_list', listArgs);
         let body;
         try {
             body = asRecord(JSON.parse(text));
@@ -8679,9 +8693,6 @@ fallbackToActiveTask = true) {
         // The daemon returns them beside the task rows so a session with no task
         // of its own still starts its subagent with the rules.
         const goldenRules = asString(body.golden_rules_prompt) ?? null;
-        const projectRoot = worktree
-            ? mutationWorktreeRoot(worktree)
-            : effectiveProjectRoot(config);
         let target = null;
         let targetRank = 0;
         let firstInProgress = null;
@@ -8777,6 +8788,15 @@ fallbackToActiveTask = true) {
                         : 'missing'
                     : 'not_requested'
             };
+        }
+        if (requiresBlock && scopedTaskId && allowStaleRetry) {
+            // The preferred/persisted task id may be stale (completed or reassigned
+            // while this session holds a different live task). Do a fast lean lookup
+            // to discover the live task id, then fetch only that task's block (O(1)).
+            const live = await resolveActiveTaskFromDaemonInner(namespace, null, false, session, worktree, false, false);
+            if (live.taskId && live.taskId !== scopedTaskId) {
+                return resolveActiveTaskFromDaemonInner(namespace, live.taskId, true, session, worktree, fallbackToActiveTask, false);
+            }
         }
         if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
             cacheInjection(preferredTaskId, null);

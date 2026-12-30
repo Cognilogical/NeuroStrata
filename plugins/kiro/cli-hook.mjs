@@ -32,8 +32,34 @@ function asRecord(value) {
     : {}
 }
 
+function cliArg(name) {
+  const argv = process.argv.slice(2)
+  const flag = `--${name}`
+  const prefix = `${flag}=`
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === flag) {
+      const next = argv[i + 1]
+      if (
+        typeof next === 'string' &&
+        next.length > 0 &&
+        !next.startsWith('--')
+      ) {
+        return next
+      }
+      return undefined
+    }
+    if (typeof arg === 'string' && arg.startsWith(prefix)) {
+      const value = arg.slice(prefix.length)
+      return value.length > 0 ? value : undefined
+    }
+  }
+  return undefined
+}
+
 function eventName(event) {
   return (
+    cliArg('event') ??
     asString(process.env.NEUROSTRATA_HOOK_EVENT) ??
     asString(event?.hook_event_name) ??
     asString(event?.trigger) ??

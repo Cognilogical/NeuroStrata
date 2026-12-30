@@ -16,6 +16,16 @@ MIN_NODE_MINOR = 13
 GUARD_TIMEOUT_SECONDS = 5.0
 NON_GUARD_TIMEOUT_SECONDS = 3.0
 
+_node_state_cache = None
+_node_state_cache_path = None
+
+
+def _reset_node_cache():
+    """Reset cached node probe state (used on path change, missing node, or spawn failure)."""
+    global _node_state_cache, _node_state_cache_path
+    _node_state_cache = None
+    _node_state_cache_path = None
+
 
 def node_unavailable_error(reason: str) -> dict:
     """Explicit, actionable runtime-unavailable error (never fail-open silently)."""
@@ -55,18 +65,27 @@ def _probe_version(node_path: str):
 
 def ensure_node() -> dict:
     """Check Node.js presence and version via argv (no shell). Returns a dict."""
+    global _node_state_cache, _node_state_cache_path
     node_path = shutil.which("node")
     if not node_path:
+        _reset_node_cache()
         return node_unavailable_error("node not found in PATH")
+    if node_path == _node_state_cache_path and isinstance(_node_state_cache, dict) and _node_state_cache.get("ok"):
+        return _node_state_cache
     try:
         major, minor, version_str = _probe_version(node_path)
     except Exception:
+        _reset_node_cache()
         return node_unavailable_error("node version check failed")
     if major < MIN_NODE_MAJOR or (major == MIN_NODE_MAJOR and minor < MIN_NODE_MINOR):
+        _reset_node_cache()
         return node_unavailable_error(
             f"Node.js version {version_str} is too old (need >= {MIN_NODE_MAJOR}.{MIN_NODE_MINOR})"
         )
-    return {"ok": True, "result": {"node_path": node_path, "version": version_str}}
+    result = {"ok": True, "result": {"node_path": node_path, "version": version_str}}
+    _node_state_cache = result
+    _node_state_cache_path = node_path
+    return result
 
 
 def _bound(text: str, limit: int = 500) -> str:
@@ -110,9 +129,14 @@ def call_bridge(input_data: dict, project_root: str, config: dict = None) -> dic
         payload["sessionId"] = session_id
     input_json = json.dumps(payload)
 
+    hook = payload.get("hook")
+    hook_event_name = None
+    nested_payload = payload.get("payload")
+    if isinstance(nested_payload, dict):
+        hook_event_name = nested_payload.get("hook_event_name")
     timeout = (
         GUARD_TIMEOUT_SECONDS
-        if payload.get("op") == "before_tool"
+        if hook == "pre_tool_call" or hook_event_name == "on_tool_start"
         else NON_GUARD_TIMEOUT_SECONDS
     )
 
@@ -125,6 +149,7 @@ def call_bridge(input_data: dict, project_root: str, config: dict = None) -> dic
             text=True,
         )
     except FileNotFoundError:
+        _reset_node_cache()
         return node_unavailable_error("node binary disappeared before spawn")
 
     try:

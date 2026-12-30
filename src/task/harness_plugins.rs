@@ -3912,7 +3912,7 @@ fn wire_kiro_hooks(
                 "trigger": "agentSpawn",
                 "action": {
                     "type": "command",
-                    "command": format!("NEUROSTRATA_HOOK_EVENT=agentSpawn {cmd}")
+                    "command": format!("{cmd} --event agentSpawn")
                 },
                 "timeout": 10,
                 "enabled": true
@@ -3923,7 +3923,7 @@ fn wire_kiro_hooks(
                 "matcher": "*",
                 "action": {
                     "type": "command",
-                    "command": format!("NEUROSTRATA_HOOK_EVENT=preToolUse {cmd}")
+                    "command": format!("{cmd} --event preToolUse")
                 },
                 "timeout": 10,
                 "enabled": true
@@ -3934,7 +3934,7 @@ fn wire_kiro_hooks(
                 "matcher": "*",
                 "action": {
                     "type": "command",
-                    "command": format!("NEUROSTRATA_HOOK_EVENT=postToolUse {cmd}")
+                    "command": format!("{cmd} --event postToolUse")
                 },
                 "timeout": 10,
                 "enabled": true
@@ -3944,7 +3944,7 @@ fn wire_kiro_hooks(
                 "trigger": "stop",
                 "action": {
                     "type": "command",
-                    "command": format!("NEUROSTRATA_HOOK_EVENT=stop {cmd}")
+                    "command": format!("{cmd} --event stop")
                 },
                 "timeout": 10,
                 "enabled": true
@@ -10190,7 +10190,24 @@ export default {};
             let doc: Value =
                 serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
             assert_eq!(doc["version"], "v1");
-            assert_eq!(doc["hooks"].as_array().unwrap().len(), 4);
+            let hooks = doc["hooks"].as_array().unwrap();
+            assert_eq!(hooks.len(), 4);
+            for hook in hooks {
+                let trigger = hook["trigger"].as_str().unwrap();
+                let cmd = hook["action"]["command"].as_str().unwrap();
+                assert!(
+                    cmd.starts_with("node "),
+                    "kiro hook must invoke node: {cmd}"
+                );
+                assert!(
+                    cmd.ends_with(&format!("--event {trigger}")),
+                    "kiro hook must pass --event {trigger}: {cmd}"
+                );
+                assert!(
+                    !cmd.contains("NEUROSTRATA_HOOK_EVENT="),
+                    "kiro hook must not use env var trigger: {cmd}"
+                );
+            }
             let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
             assert_eq!(exclude.matches("/.kiro/hooks/neurostrata.json").count(), 1);
         }

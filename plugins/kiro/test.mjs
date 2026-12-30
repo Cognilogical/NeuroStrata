@@ -51,7 +51,7 @@ function textRpc(payload) {
   return { content: [{ type: 'text', text: JSON.stringify(payload) }] }
 }
 
-function runRunner(event, { endpoint, projectDir, hookEvent }) {
+function runRunner(event, { endpoint, projectDir, hookEvent, hookEventArg }) {
   return new Promise((resolve, reject) => {
     const runnerDir = join(projectDir, '.NeuroStrata', 'plugins', 'kiro')
     mkdirSync(join(runnerDir, 'dist'), { recursive: true })
@@ -74,23 +74,21 @@ function runRunner(event, { endpoint, projectDir, hookEvent }) {
       'const realFetch = globalThis.fetch.bind(globalThis);\n' +
         `globalThis.fetch = (_url, opts) => realFetch(${JSON.stringify(endpoint)}, opts);\n`
     )
-    const child = spawn(
-      process.execPath,
-      [
-        '--import',
-        pathToFileURL(fetchShim).href,
-        join(runnerDir, 'cli-hook.mjs')
-      ],
-      {
-        cwd: projectDir,
-        env: {
-          ...process.env,
-          NEUROSTRATA_NAMESPACE: 'TestNS',
-          ...(hookEvent ? { NEUROSTRATA_HOOK_EVENT: hookEvent } : {})
-        },
-        stdio: ['pipe', 'pipe', 'pipe']
-      }
-    )
+    const args = [
+      '--import',
+      pathToFileURL(fetchShim).href,
+      join(runnerDir, 'cli-hook.mjs')
+    ]
+    if (hookEventArg) args.push('--event', hookEventArg)
+    const child = spawn(process.execPath, args, {
+      cwd: projectDir,
+      env: {
+        ...process.env,
+        NEUROSTRATA_NAMESPACE: 'TestNS',
+        ...(hookEvent ? { NEUROSTRATA_HOOK_EVENT: hookEvent } : {})
+      },
+      stdio: ['pipe', 'pipe', 'pipe']
+    })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (d) => (stdout += d))
@@ -192,6 +190,36 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
       )
       assert.equal(res.code, 0)
       assert.match(res.stdout, /Kiro Golden Rule/)
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('eventName prefers --event CLI arg over NEUROSTRATA_HOOK_EVENT env', async () => {
+    const daemon = await startMockDaemon(() => textRpc({ ok: true }))
+    const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
+    try {
+      mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(dir, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({
+          namespace: 'TestNS',
+          golden_rules: ['[rule] k1: CLI arg wins']
+        })
+      )
+      const res = await runRunner(
+        { session_id: 'kiro-4', cwd: dir },
+        {
+          endpoint: daemon.endpoint,
+          projectDir: dir,
+          hookEvent: 'stop',
+          hookEventArg: 'agentSpawn'
+        }
+      )
+      assert.equal(res.code, 0)
+      assert.match(res.stdout, /CLI arg wins/)
+      assert.doesNotMatch(res.stdout, /"decision":"block"/)
     } finally {
       await daemon.close()
       rmSync(dir, { recursive: true, force: true })
