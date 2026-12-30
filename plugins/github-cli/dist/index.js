@@ -2649,6 +2649,9 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]';
  *  by session id: OpenCode has no start frame, and a start sent again from
  *  the pending queue is answered after its frame went out. */
 const startHandoffsToShow = new Map();
+/** Sessions whose hook has looked for its note: one that comes now is for the
+ *  next hook, a process of its own. */
+const startHandoffsTaken = new Set();
 /** In-flight start reports per session so the first context hook can wait for
  *  the start handoffs instead of polling. */
 const pendingStartReports = new Map();
@@ -2827,22 +2830,26 @@ function hasPendingCompactionReport(sessionId) {
 /** Keeps the handoffs a delivered start or compaction named until its
  *  session is shown them. A compact clears any older handoff first (the
  *  pre-compaction note never outlives compaction); a successful reply may
- *  store fresh handoffs, a rejected/failed reply leaves none. */
+ *  store fresh handoffs, a rejected/failed reply leaves none. False when
+ *  they came too late for this hook: the start then stays queued. */
 function rememberStartHandoffs(body, result) {
     if (body.kind === 'compact') {
         startHandoffsToShow.delete(body.session_id);
         if (!result.ok)
-            return;
+            return true;
         const text = renderHandoffs(result.handoffs);
         if (text)
             startHandoffsToShow.set(body.session_id, text);
-        return;
+        return true;
     }
     if (body.kind !== 'start' || !result.ok)
-        return;
+        return true;
     const text = renderHandoffs(result.handoffs);
+    if (text && startHandoffsTaken.has(body.session_id))
+        return false;
     if (text)
         startHandoffsToShow.set(body.session_id, text);
+    return true;
 }
 /** The handoffs a session has not been shown yet, given once. */
 function takeStartHandoffs(sessionId) {
@@ -3517,8 +3524,7 @@ export class NeuroStrataMCPClient {
                     this.failedReports.set(id, { result, hung: true });
                 return keep(result);
             }
-            rememberStartHandoffs(body, result);
-            return done(result);
+            return (rememberStartHandoffs(body, result) ? done : keep)(result);
         };
     }
     /**
@@ -3617,12 +3623,14 @@ export class NeuroStrataMCPClient {
                     return 'own';
                 return result.answered ? 'others' : 'no_answer';
             }
+            if (e.body.kind !== 'compact' && !rememberStartHandoffs(e.body, result)) {
+                this.flushDue = true;
+                return isOwn(e) ? 'own' : 'others';
+            }
             const waits = this.waiting.get(e.id);
             if (waits)
                 waits.answer = result;
             dropPendingSessionEvent(projectRoot, e.id, now, owned);
-            if (e.body.kind !== 'compact')
-                rememberStartHandoffs(e.body, result);
         }
         return 'sent';
     }
@@ -8099,14 +8107,18 @@ const HOOK_RULES_WAIT_MS = 1500;
 export async function addHookRules(harness, name, event, reply, startedAt = performance.now()) {
     harness = limitsOf(harness, name, event);
     const until = performance.now() + HOOK_RULES_WAIT_MS;
+    const session = lifecycleSession(event);
+    if (session)
+        startHandoffsTaken.delete(session);
     await addOwedRules(harness, name, event, reply, startedAt);
     const limit = hookRoom(harness, name);
-    const session = lifecycleSession(event);
     if (limit > 0 && session)
         await mcpClient
             ?.startAnswered?.(session, Math.max(0, until - performance.now()))
             .catch(() => { });
     const note = limit > 0 ? takeStartHandoffs(session) : undefined;
+    if (limit > 0 && session)
+        startHandoffsTaken.add(session);
     if (!note)
         return reply;
     const out = reply;
@@ -9628,6 +9640,7 @@ export function resetClientForTesting() {
     mcpClient = undefined;
     heldRules.clear();
     startHandoffsToShow.clear();
+    startHandoffsTaken.clear();
     pendingStartReports.clear();
     startReportsStarted.clear();
     openCodeReports = Promise.resolve();

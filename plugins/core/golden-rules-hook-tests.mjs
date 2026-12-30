@@ -876,6 +876,57 @@ describe('Golden Rules asked from the daemon', () => {
       }
     })
 
+    it('a note whose start is answered after the hook looked for it comes with the next hook, once', async () => {
+      const projectDir = canonicalTempDir('ns-late-note-')
+      mkdirSync(join(projectDir, '.git'))
+      mkdirSync(join(projectDir, '.NeuroStrata'))
+      const daemon = trackedRules([RULE])
+      const later = (ms) => new Promise((done) => setTimeout(done, ms))
+      try {
+        await withDaemon(
+          daemon.answer,
+          async ({ core, state }) => {
+            const event = { session_id: 's1', source: 'startup' }
+            // The stub answers 503, so both reports stay queued.
+            await core.lifecycleHookStep('SessionEnd', {
+              session_id: 's1',
+              reason: 'other'
+            })
+            await core.lifecycleHookStep('SessionStart', event)
+            const kinds = []
+            let startAnswer
+            const hookIsOver = new Promise((done) => (startAnswer = done))
+            state.answerReport = async ({ kind }) => {
+              kinds.push(kind)
+              // The start goes out late enough to be alive after the hook.
+              await (kind === 'end' ? later(800) : hookIsOver)
+              return {
+                ok: true,
+                handoffs: [{ task_id: 't-1', note: 'stopped at the parser' }]
+              }
+            }
+            const hook = async () => {
+              const reply = {}
+              await core.addHookRules('claude', 'PostToolUse', event, reply)
+              const shown = reply.additionalContext ?? ''
+              return shown.split('stopped at the parser').length - 1
+            }
+            assert.equal(await hook(), 0)
+            assert.deepEqual(kinds, ['end', 'start'])
+            startAnswer()
+            await later(200)
+            assert.equal(await hook(), 1)
+            assert.deepEqual(kinds, ['end', 'start', 'start'])
+            assert.equal(await hook(), 0)
+            assert.equal(kinds.length, 3)
+          },
+          { projectDir, giveBack: daemon.answer }
+        )
+      } finally {
+        rmSync(projectDir, { recursive: true, force: true })
+      }
+    })
+
     it('a session start with no time left still sends the wildcard after the reply', () =>
       withHook([RULE], async ({ core, daemon, written }) => {
         await core.rulesForHook({

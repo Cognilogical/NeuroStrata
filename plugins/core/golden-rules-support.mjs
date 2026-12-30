@@ -1,5 +1,8 @@
 import { refusedGet } from '../../tests/fixtures/golden-rules-daemon.mjs'
-import { sessionReportCall } from '../../tests/fixtures/hook-runner-daemon.mjs'
+import {
+  sessionReportCall,
+  sessionReportReply
+} from '../../tests/fixtures/hook-runner-daemon.mjs'
 import {
   __giveBackTest,
   WORKING_SET_TIER0_OPEN,
@@ -38,7 +41,8 @@ export const ids = (count) =>
  *  `{ http }` for a bare status, `{ raw }` for the exact tool text,
  *  `{ rpcError }` for a JSON-RPC error, or null to never answer.
  *  `giveBack` answers the other context_plan calls the same way. Lifecycle
- *  reports get a 503, or no answer while `state.stallReports` is set. */
+ *  reports get what `state.answerReport(report)` returns, else a 503, or no
+ *  answer while `state.stallReports` is set. */
 export async function withDaemon(
   answer,
   run,
@@ -51,9 +55,16 @@ export async function withDaemon(
     let raw = ''
     req.on('data', (chunk) => (raw += chunk))
     req.on('end', async () => {
-      if (sessionReportCall(raw)) {
+      const report = sessionReportCall(raw)
+      if (report) {
         state.onReport?.(req.headers.authorization?.replace('Bearer ', ''))
         if (state.stallReports) return
+        if (state.answerReport) {
+          const reply = await state.answerReport(report.report)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(sessionReportReply(report.id, reply)))
+          return
+        }
         res.writeHead(503)
         res.end()
         return
