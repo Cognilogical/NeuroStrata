@@ -746,8 +746,6 @@ use self::edges::LinkedNode;
 use self::edges::ProvenancedEdge;
 use self::edges::WriteShapeWarning;
 #[cfg(test)]
-use self::edges::SINGLE_READ_FAILURES_TO_GIVE_UP;
-#[cfg(test)]
 use self::edges::TARGET_LOOKUP_BATCH;
 #[cfg(test)]
 use self::edges::TOPOLOGY_KEYS;

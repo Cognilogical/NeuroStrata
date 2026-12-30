@@ -389,36 +389,28 @@ async fn a_failed_read_in_one_chunk_does_not_fail_the_next() {
         .unwrap();
 }
 
-/// When every read fails, the link check gives up after a few single reads
-/// in a row instead of trying every id, and every link is `unresolvable`.
+/// A failed type read keeps the engine's message, so a full buffer pool
+/// still gets its advice on the way out of the store turn, as `get` does.
 #[tokio::test]
-async fn the_link_check_gives_up_when_every_read_fails() {
+async fn a_failed_type_read_keeps_its_cause() {
     let store = retired_test_store().await;
-    store
+    let err = store
         .with_conn(|conn| {
-            let targets: Vec<String> = (0..TARGET_LOOKUP_BATCH * 2 + 200)
-                .map(|i| format!("other::a{i:04}"))
-                .collect();
-            let reads = std::cell::Cell::new(0);
-            let resolutions = resolve_declared_targets_with(
-                conn,
-                "probe",
-                Ok(0),
-                targets.iter().map(String::as_str),
-                |_, _| {
-                    reads.set(reads.get() + 1);
-                    anyhow::bail!("the store is broken")
-                },
-            );
-            assert!(targets.iter().all(|t| matches!(
-                resolutions[t.as_str()],
-                crate::traits::TargetResolution::Failed(_)
-            )));
-            assert_eq!(reads.get(), 1 + SINGLE_READ_FAILURES_TO_GIVE_UP);
-            Ok(())
+            let ids: std::collections::BTreeSet<String> = ["target".to_string()].into();
+            let full = |_: &Connection, _: &[&str]| -> Result<HashMap<String, LinkedNode>> {
+                anyhow::bail!(
+                    "Buffer manager exception: Unable to allocate memory! The buffer pool is full and no memory could be freed!"
+                )
+            };
+            linked_nodes_with(conn, &ids, &full)
         })
         .await
-        .unwrap();
+        .err()
+        .expect("the read fails");
+    let text = err.to_string();
+    assert!(text.contains("could not read link target target"), "{text}");
+    assert!(text.contains("The buffer pool is full"), "{text}");
+    assert!(text.contains("store.buffer_pool_bytes"), "{text}");
 }
 
 /// On a store whose generation read fails, the broken-link check reports a
@@ -539,7 +531,8 @@ async fn memory_types_are_read_together_as_get_reads_them() {
 
 /// When ordinary resolution finds nothing (`Missing`), a short id of at least
 /// 7 bytes counts as a link if exactly one memory of the namespace that is
-/// neither archived nor retired starts with it.
+/// neither archived nor retired starts with it. Only rows with a string id and
+/// string metadata are considered.
 #[tokio::test]
 async fn a_short_id_is_no_broken_link_when_one_memory_starts_with_it() {
     let store = retired_test_store().await;

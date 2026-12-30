@@ -689,7 +689,8 @@ impl LadybugStore {
                 let reason = match &resolutions[target] {
                     crate::traits::TargetResolution::Resolved(_) => continue,
                     // When ordinary resolution found nothing, a short id still counts if
-                    // it is the start of exactly one known id.
+                    // it is the start of exactly one known id. Known ids are the rows
+                    // read above: string id, string metadata, not archived or retired.
                     crate::traits::TargetResolution::Missing
                         if short_id_names_one(&known_ids, target) =>
                     {

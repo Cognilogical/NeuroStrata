@@ -1001,15 +1001,9 @@ pub(super) type BatchReads<T> = (
     Option<anyhow::Error>,
 );
 
-/// After this many single-id reads in a row fail, the rest are not tried.
-pub(super) const SINGLE_READ_FAILURES_TO_GIVE_UP: usize = 3;
-
 /// Reads `ids` in batches of `TARGET_LOOKUP_BATCH`. A failed batch of more
 /// than one id is read again one id at a time; a failed read of one id is
-/// final. Once `SINGLE_READ_FAILURES_TO_GIVE_UP` single reads in a row fail,
-/// every id left is marked unread with the last error, so a broken store
-/// does not cost one query per id. With `keep_going` false it stops at the
-/// first id not read.
+/// final. With `keep_going` false it stops at the first id not read.
 pub(super) fn read_in_batches<T>(
     conn: &Connection,
     ids: &[&str],
@@ -1019,51 +1013,26 @@ pub(super) fn read_in_batches<T>(
     let mut found = HashMap::new();
     let mut unread = HashMap::new();
     let mut batch_error = None;
-    let mut failures_in_a_row = 0;
-    let mut given_up: Option<String> = None;
     for batch in ids.chunks(TARGET_LOOKUP_BATCH) {
-        if given_up.is_none() {
-            match read_batch(conn, batch) {
-                Ok(rows) => {
-                    found.extend(rows);
-                    failures_in_a_row = 0;
-                    continue;
-                }
-                Err(error) if batch.len() > 1 => {
-                    batch_error.get_or_insert(error);
-                }
-                // A batch of one id was its single read.
-                Err(error) => {
-                    failures_in_a_row += 1;
-                    if failures_in_a_row >= SINGLE_READ_FAILURES_TO_GIVE_UP {
-                        given_up = Some(format!("{error:#}"));
-                    }
-                    unread.insert(batch[0].to_string(), error);
-                    if !keep_going {
-                        break;
-                    }
-                    continue;
-                }
-            }
-        }
-        for id in batch {
-            if let Some(error) = &given_up {
-                unread.insert(id.to_string(), anyhow::anyhow!("{error}"));
+        let error = match read_batch(conn, batch) {
+            Ok(rows) => {
+                found.extend(rows);
                 continue;
             }
-            match read_batch(conn, std::slice::from_ref(id)) {
-                Ok(rows) => {
-                    found.extend(rows);
-                    failures_in_a_row = 0;
-                }
-                Err(error) => {
-                    failures_in_a_row += 1;
-                    if failures_in_a_row >= SINGLE_READ_FAILURES_TO_GIVE_UP {
-                        given_up = Some(format!("{error:#}"));
-                    }
-                    unread.insert(id.to_string(), error);
-                    if !keep_going {
-                        break;
+            Err(error) => error,
+        };
+        if batch.len() == 1 {
+            unread.insert(batch[0].to_string(), error);
+        } else {
+            batch_error.get_or_insert(error);
+            for id in batch {
+                match read_batch(conn, std::slice::from_ref(id)) {
+                    Ok(rows) => found.extend(rows),
+                    Err(error) => {
+                        unread.insert(id.to_string(), error);
+                        if !keep_going {
+                            break;
+                        }
                     }
                 }
             }
@@ -1098,7 +1067,11 @@ pub(super) fn linked_nodes_with(
         );
     }
     match unread.into_iter().next() {
-        Some((id, error)) => Err(error.context(format!("could not read link target {id}"))),
+        // The cause stays in the message, so `explain_engine_error` and the
+        // caller's log still see it.
+        Some((id, error)) => Err(anyhow::anyhow!(
+            "could not read link target {id}: {error:#}"
+        )),
         None => Ok(nodes),
     }
 }
@@ -1144,7 +1117,7 @@ pub(super) fn resolve_declared_targets_with<'a>(
     let mut out = HashMap::new();
     // For the log: the first batch error, and the ids not read.
     let mut batch_error: Option<String> = None;
-    let mut unread_count = 0;
+    let mut unread_ids: HashSet<String> = HashSet::new();
     let mut unread_example: Option<(String, String)> = None;
     let mut read = |ids: &[&str]| {
         let (found, unread, error) = read_in_batches(conn, ids, &read_batch, true);
@@ -1153,9 +1126,9 @@ pub(super) fn resolve_declared_targets_with<'a>(
         }
         let unread: HashMap<String, String> = unread
             .into_iter()
-            .map(|(id, error)| (id, error.to_string()))
+            .map(|(id, error)| (id, format!("{error:#}")))
             .collect();
-        unread_count += unread.len();
+        unread_ids.extend(unread.keys().cloned());
         if unread_example.is_none() {
             unread_example = unread.iter().next().map(|(id, e)| (id.clone(), e.clone()));
         }
@@ -1164,7 +1137,7 @@ pub(super) fn resolve_declared_targets_with<'a>(
 
     // Qualified targets, looked up as written. Their answers are reused while
     // paths are expanded, so apart from retries each of these ids is read once.
-    let qualified: HashSet<&str> = targets
+    let qualified: BTreeSet<&str> = targets
         .iter()
         .copied()
         .filter(|target| target.contains(separator))
@@ -1236,7 +1209,8 @@ pub(super) fn resolve_declared_targets_with<'a>(
     }
     if let Some((id, error)) = unread_example {
         tracing::warn!(
-            "link check of {namespace} could not read {unread_count} link target ids, for example {id}: {error}"
+            "link check of {namespace} could not read {} link target ids, for example {id}: {error}",
+            unread_ids.len()
         );
     }
     out
