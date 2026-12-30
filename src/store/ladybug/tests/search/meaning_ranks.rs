@@ -221,10 +221,10 @@ fn a_kept_rows_twin_keeps_its_place_after_dedupe() {
     assert_eq!(kept_ids(&page), ["hyb::3::code"]);
 }
 
-/// A caller that picks a few rows of its own kind (the ruling nudge) puts
-/// the two best by meaning among them first and keeps the rest in order.
+/// Task context puts the two rows best by meaning first; the other rows keep
+/// their relative order behind them.
 #[test]
-fn put_meaning_kept_first_orders_the_eligible_rows() {
+fn put_meaning_kept_first_moves_the_two_best_by_meaning_first() {
     use crate::traits::EvidenceKind::DirectMatch;
     let mut rows = vec![
         slot_row("a", "rule", 0.1, DirectMatch),
@@ -234,8 +234,8 @@ fn put_meaning_kept_first_orders_the_eligible_rows() {
         slot_row("d", "rule", 0.5, DirectMatch),
     ];
     ranked(&mut rows, &[("code", 1), ("d", 2), ("c", 3), ("a", 9)]);
-    crate::traits::put_meaning_kept_first(&mut rows, |r| r.payload.memory_type == "rule");
-    assert_eq!(result_ids(&rows), ["d", "c", "a", "b", "code"]);
+    crate::traits::put_meaning_kept_first(&mut rows);
+    assert_eq!(result_ids(&rows), ["code", "d", "a", "b", "c"]);
 }
 
 /// A one-row page keeps the row ranked 1st by meaning, even when the row
