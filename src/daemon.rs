@@ -5975,8 +5975,7 @@ mod tests {
         let root = scratch_root("p1g4-task-labels");
         std::fs::create_dir_all(&root).unwrap();
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(&root.join("db"), 8)
-                .expect("open LadybugStore"),
+            crate::store::LadybugStore::for_testing(root.join("db"), 8).expect("open LadybugStore"),
         );
         let ns = "labels-ns";
         store.init(ns).await.unwrap();

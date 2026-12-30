@@ -22743,10 +22743,10 @@ mod tests {
         assert_eq!(store.list("MyProj", None, None).await.unwrap().len(), rows);
     }
 
-    /// A remove that removes nothing leaves the stored task as it was: no
-    /// labels field appears on a task that had none.
+    /// A remove that removes nothing leaves the stored labels as they were:
+    /// no labels field appears on a task that had none.
     #[tokio::test]
-    async fn task_update_remove_of_an_absent_label_changes_nothing() {
+    async fn task_update_remove_of_an_absent_label_keeps_the_stored_labels() {
         let store = store_with_namespace("MyProj").await;
         let bare = create_task(&store, "MyProj", "no labels", 2).await;
         let before = stored_task(&store, &bare).await.get("labels").cloned();
