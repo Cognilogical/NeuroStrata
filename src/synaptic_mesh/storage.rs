@@ -1303,10 +1303,11 @@ pub(crate) mod git_test_support {
     ///   lock and sleeps. Proves timeout sends SIGTERM before the forced kill
     ///   (#489): a TERM-killed shim runs its handler and removes the lock,
     ///   while an immediate SIGKILL would skip the handler and leave the lock
-    ///   behind. The trap is set before the lock exists, and the handler
-    ///   `exec`s `rm` directly (no delay, no extra fork), because a loaded CI
-    ///   runner can take longer than the 100ms grace to start two processes,
-    ///   and then the forced kill lands before the lock is removed.
+    ///   behind. If the lock cannot be created the shim exits at once, so the
+    ///   test fails on its timeout check instead of passing with no lock. The
+    ///   trap is set before the lock exists, and the handler `exec`s `rm`
+    ///   directly with no delay and no extra fork, to keep cleanup well inside
+    ///   the 100ms grace on a loaded CI runner (#1037).
     pub(crate) struct GitShim {
         dir: PathBuf,
     }
@@ -1362,8 +1363,8 @@ pub(crate) mod git_test_support {
                  fi\n\
                  if [ -f \"$target/.termtrap-git\" ]; then\n\
                  \ttrap 'exec rm -f \"$target/.git/index.lock\"' TERM\n\
-                 \tmkdir -p \"$target/.git\"\n\
-                 \tprintf 'locked\\n' > \"$target/.git/index.lock\"\n\
+                 \tmkdir -p \"$target/.git\" || exit 1\n\
+                 \tprintf 'locked\\n' > \"$target/.git/index.lock\" || exit 1\n\
                  \tprintf '%s\\n' \"$$\" > '{pid}'\n\
                  \tsleep 60 &\n\
                  \twait\n\
@@ -1986,6 +1987,14 @@ mod tests {
         use super::git_test_support::{assert_reaped, read_pid, EnvRestore, GitShim};
         use std::time::Duration;
 
+        // The shim's cleanup is one exec, so this test alone no longer shows
+        // the grace outlasts a real git's cleanup; keep a floor on it.
+        const {
+            assert!(
+                GIT_TERM_GRACE_MS >= 50,
+                "git needs time to remove its lock files after SIGTERM (#489)"
+            );
+        }
         let _env = crate::daemon::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
