@@ -1,7 +1,6 @@
 //! Tests of the embedded SHACL shapes as `validate_memory` runs them: for
 //! fixtures whose answer is fixed, kept compiled shapes answer as a fresh
-//! parse does. The exception is a procedure's trigger message, which the
-//! parser picks in no set order; its test accepts either pick.
+//! parse does.
 
 use serde_json::{json, Value};
 
@@ -60,8 +59,6 @@ fn payload_with_attachments() -> MemoryPayload {
 
 /// The kept compiled shapes must answer as a fresh parse of the same
 /// files does, also when they are used again and for data no shape accepts.
-/// A procedure with no trigger is left to its own test: its message is
-/// picked anew on each parse.
 #[test]
 fn compiled_embedded_shapes_answer_as_freshly_parsed_ones_do() {
     let mut blank = payload_with_metadata(json!({}));
@@ -69,6 +66,11 @@ fn compiled_embedded_shapes_answer_as_freshly_parsed_ones_do() {
     blank.user_id = String::new();
     let mut rule = payload_with_metadata(json!({"enforcement": "sometimes"}));
     rule.memory_type = "rule".to_string();
+    let procedure = |memory_type: &str, metadata: Value| {
+        let mut payload = payload_with_metadata(metadata);
+        payload.memory_type = memory_type.to_string();
+        payload
+    };
     let payloads = [
         payload_with_metadata(json!({"domain": "a", "mentions": ["b"]})),
         payload_with_metadata(json!({"feedback_score": 7, "stale_after": "not-a-date"})),
@@ -77,6 +79,9 @@ fn compiled_embedded_shapes_answer_as_freshly_parsed_ones_do() {
         payload_with_attachments(),
         blank,
         rule,
+        procedure("procedure", json!({})),
+        procedure("procedure", json!({"trigger": 5})),
+        procedure("Procedure", json!({})),
     ];
     let mut graphs: Vec<String> = payloads
         .iter()
@@ -150,62 +155,40 @@ fn a_plain_memory_is_checked_against_the_memory_shapes_only() {
 }
 
 const REQUIRED: &str = "trigger is required for a procedure";
-const BAD_VALUE: &str = "trigger must be a valid enum or every-n-sessions:N / every-n-days:N";
 
-/// What `validate_memory` answers when the trigger shape keeps only `keep`,
-/// with every shapes graph parsed afresh.
-fn validated_keeping_trigger_message(payload: &MemoryPayload, keep: &str) -> Vec<ShaclViolation> {
-    let dropped = if keep == REQUIRED {
-        BAD_VALUE
-    } else {
-        REQUIRED
-    };
-    let data = project_memory_payload_to_turtle(payload);
-    let mut out = memory_rule_violations(payload);
-    for (name, shapes) in embedded_ttl_shapes() {
-        let mut shapes = shapes.to_string();
-        if *name == "memory-shapes.v1.ttl" {
-            let line = format!("sh:message \"{dropped}\" ;");
-            assert_eq!(shapes.matches(&line).count(), 1, "{line}");
-            shapes = shapes.replace(&line, "");
-        }
-        let violations = validate_rdf_with_ontobug(&data, &shapes).expect("validates");
-        merge_w3c_violations(&mut out, violations);
-    }
-    out
-}
-
-/// The trigger shape has two untagged messages, and the parser keeps one of
-/// them, in no set order, on each parse. A `procedure` whose trigger is
-/// missing or not a string (the projection emits no triple then) must get
-/// exactly one of the two answers those choices give. When it is missing, the
-/// count varies: one trigger violation when the kept message repeats the
-/// hand-written one, two when it does not. When it is not a string, there are
-/// always two, and only the text varies. The hand-written check knows only
-/// the lowercase spelling, so any other casing, such as `Procedure`, always
-/// gets one, and only the text
-/// varies.
+/// A trigger's presence and its value are separate property shapes with one
+/// message each, so a procedure whose trigger is missing or not a string gets
+/// the same answer from every parse. The
+/// hand-written check knows only the lowercase spelling, so `Procedure` gets
+/// the shape's answer alone.
 #[test]
-fn a_procedure_without_a_string_trigger_gets_one_of_the_two_answers() {
-    let triggers =
-        |v: &[ShaclViolation]| v.iter().filter(|x| x.field == "metadata.trigger").count();
-    for (memory_type, metadata, counts) in [
-        ("procedure", json!({}), (1, 2)),
-        ("procedure", json!({"trigger": 5}), (2, 2)),
-        ("Procedure", json!({}), (1, 1)),
+fn a_procedure_without_a_string_trigger_gets_one_answer() {
+    for (memory_type, metadata, expected) in [
+        ("procedure", json!({}), vec![REQUIRED]),
+        (
+            "procedure",
+            json!({"trigger": 5}),
+            vec!["trigger must be a string", REQUIRED],
+        ),
+        ("Procedure", json!({}), vec![REQUIRED]),
     ] {
         let mut procedure = payload_with_metadata(metadata);
         procedure.memory_type = memory_type.to_string();
-        let first = validated_keeping_trigger_message(&procedure, REQUIRED);
-        let second = validated_keeping_trigger_message(&procedure, BAD_VALUE);
-        assert_eq!(
-            (triggers(&first), triggers(&second)),
-            counts,
-            "{first:?}\n{second:?}"
-        );
-        assert_ne!(first, second);
-        let answer = validate_memory(&procedure);
-        assert!(answer == first || answer == second, "{answer:?}");
+        let data = project_memory_payload_to_turtle(&procedure);
+        for _ in 0..8 {
+            let mut fresh = memory_rule_violations(&procedure);
+            for (_, shapes) in embedded_ttl_shapes() {
+                let violations = validate_rdf_with_ontobug(&data, shapes).expect("validates");
+                merge_w3c_violations(&mut fresh, violations);
+            }
+            assert_eq!(validate_memory(&procedure), fresh, "{memory_type}");
+        }
+        let triggers: Vec<String> = validate_memory(&procedure)
+            .into_iter()
+            .filter(|v| v.field == "metadata.trigger")
+            .map(|v| v.why)
+            .collect();
+        assert_eq!(triggers, expected, "{memory_type}");
     }
 }
 

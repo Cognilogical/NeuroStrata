@@ -43,17 +43,6 @@ type CompiledShape = Result<CompiledShapes, String>;
 /// The embedded shapes, compiled once per process. They never change, and
 /// compiling them for every memory made a check of a whole namespace take
 /// minutes.
-///
-/// One answer changes with this. The trigger property of a procedure has two
-/// untagged `sh:message` values, and the parser keeps one of them in no set
-/// order. It shows when a `procedure` (lowercase, the only spelling the
-/// hand-written check knows) has a trigger that is missing or not a string. When
-/// it is missing, the procedure gets one or two trigger violations once merged
-/// with the hand-written check in `validate_memory`. When it is not a string,
-/// it always gets two, and only the text varies. Any other casing, such as
-/// `Procedure`, always gets one trigger violation, and only its text varies.
-/// The pick is now fixed for the process; before, it was picked again for
-/// each memory.
 fn compiled_embedded_shapes() -> &'static [(&'static str, CompiledShape)] {
     static COMPILED: OnceLock<Vec<(&'static str, CompiledShape)>> = OnceLock::new();
     COMPILED.get_or_init(|| {
