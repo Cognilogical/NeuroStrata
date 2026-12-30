@@ -7105,6 +7105,7 @@ mod tests {
                                 .stderr(std::process::Stdio::null())
                                 .spawn()
                         else {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
                             continue;
                         };
                         spawned.fetch_add(1, Ordering::Relaxed);
@@ -7119,8 +7120,16 @@ mod tests {
                         }
                         if matches!(child.try_wait(), Ok(None)) {
                             let _ = child.kill();
+                            // Reap the killed child, but never wait on it
+                            // for more than another 5 s.
+                            let reap_by =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            while matches!(child.try_wait(), Ok(None))
+                                && std::time::Instant::now() < reap_by
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
                         }
-                        let _ = child.wait();
                     }
                 })
             })
@@ -7131,6 +7140,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(spawned.load(Ordering::Relaxed) > 0, "no child was spawned");
+        let spawned_before_probes = spawned.load(Ordering::Relaxed);
         let mut stuck = 0;
         for _ in 0..200 {
             let root = std::env::temp_dir().join(format!("ns-spawn-lock-{}", uuid::Uuid::new_v4()));
@@ -7141,10 +7151,15 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&root);
         }
+        let spawned_during_probes = spawned.load(Ordering::Relaxed) - spawned_before_probes;
         drop(stop_guard);
         for spawner in spawners {
             spawner.join().unwrap();
         }
+        assert!(
+            spawned_during_probes > 0,
+            "no child was spawned while the probes ran"
+        );
         assert_eq!(stuck, 0, "a dropped lock stayed held");
     }
 
