@@ -3789,8 +3789,11 @@ fn persist_session_file_classified(
         // file carries -- the top-level's own, or its session entry's. A file
         // with neither stamp predates the hardening and keeps today's
         // behavior: the claim writes the top level.
-        // A stamp left with no top-level task ranks nothing.
-        let names_task = active.get("task_id").and_then(Value::as_str).is_some();
+        // A stamp left with no top-level claim (neither a task nor a
+        // session named) ranks nothing.
+        let names_task = ["task_id", "session_id"]
+            .iter()
+            .any(|key| active.get(*key).and_then(Value::as_str).is_some());
         let existing_ts = active
             .get("task_updated_at")
             .and_then(|v| v.as_i64())
