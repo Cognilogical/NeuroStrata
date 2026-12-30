@@ -889,7 +889,7 @@ fn read_pipe_chunk<R: Read + std::os::windows::io::AsRawHandle>(
 /// buffered byte count without blocking on an empty pipe.
 #[cfg(windows)]
 #[link(name = "kernel32")]
-extern "system" {
+unsafe extern "system" {
     fn PeekNamedPipe(
         named_pipe: *mut std::ffi::c_void,
         buffer: *mut std::ffi::c_void,
