@@ -1243,7 +1243,9 @@ impl LadybugStore {
     }
 
     /// The memory type of each (namespace, id) that `get` would find, read
-    /// together by key. A failed keyed read is an error; a failed staging check
+    /// together by key. It matches `get` on namespace, id, alias and type; it
+    /// reads no embeddings, so a corrupt embedding that fails `get` does not
+    /// fail this. A failed keyed read is an error; a failed staging check
     /// counts as no alias, as in `get`.
     pub(super) async fn memory_types(
         &self,
@@ -1273,7 +1275,7 @@ impl LadybugStore {
                 .collect();
             let found = self.memory_types_by_id(ids).await?;
             for (asked, stored) in aliases {
-                if let Some(memory_type) = found.get(&asked).or_else(|| found.get(&stored)) {
+                if let Some(memory_type) = asked_else_alias(&found, &asked, &stored) {
                     types.insert(asked, memory_type.clone());
                 }
             }
@@ -1320,6 +1322,16 @@ impl LadybugStore {
 /// normalized in hybrid / cosine-L2 in default mode), so the similarity floor
 /// maps to a maximum distance of `MAX_NORMATIVE_DISTANCE`.
 pub(super) const NORMATIVE_RELEVANCE_FLOOR: f32 = 0.20;
+
+/// The type found for an asked id, else for the id its alias names. As in
+/// `get_row`, the asked id wins when both rows exist.
+pub(super) fn asked_else_alias<'a, K: Eq + std::hash::Hash>(
+    found: &'a HashMap<K, String>,
+    asked: &K,
+    stored: &K,
+) -> Option<&'a String> {
+    found.get(asked).or_else(|| found.get(stored))
+}
 
 /// The most recently published generation for a namespace across all sources.
 /// Used to resolve a declared edge target on write, where the source is not

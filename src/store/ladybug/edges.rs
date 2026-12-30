@@ -8,7 +8,7 @@ use crate::parser::ingest::is_unpinned_own_target;
 use anyhow::Result;
 use lbug::Connection;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One shape warning produced during vocabulary validation of a write.
 #[derive(Debug, Clone)]
@@ -1083,9 +1083,10 @@ pub(super) fn linked_nodes_with(
 /// was already a key lookup; resolving a path scanned the table once per
 /// target. This looks every id up by key, the qualified targets first, so only
 /// the ones not found have their paths expanded. Paths are expanded and read
-/// about one batch at a time, and each target is judged by the reads of its
-/// own chunk. A chunk holds about one batch of candidates plus the full
-/// expansion of its last target, so a single very deep path can exceed it.
+/// about one batch at a time. A chunk holds about one batch of candidates plus
+/// the full expansion of its last target, so a single very deep path can
+/// exceed it. An id that cannot be read even on its own is not read again in
+/// the same call: every target that needs it fails with its error.
 ///
 /// A target fails when one of its ids cannot be read, or when it needs the
 /// active generation and that cannot be read. Without the generation, a target
@@ -1115,40 +1116,35 @@ pub(super) fn resolve_declared_targets_with<'a>(
     let own_prefix = format!("{namespace}{separator}");
     let targets: BTreeSet<&str> = targets.collect();
     let mut out = HashMap::new();
-    // For the log: the first batch error, and the ids not read.
+    // Every id that could not be read, even on its own, with its error. It is
+    // not read again in this call, so a lasting failure costs one try per id.
+    let mut failed: BTreeMap<String, String> = BTreeMap::new();
     let mut batch_error: Option<String> = None;
-    let mut unread_ids: HashSet<String> = HashSet::new();
-    let mut unread_example: Option<(String, String)> = None;
-    let mut read = |ids: &[&str]| {
+    let mut read = |ids: &[&str], failed: &mut BTreeMap<String, String>| {
         let (found, unread, error) = read_in_batches(conn, ids, &read_batch, true);
         if batch_error.is_none() {
             batch_error = error.map(|e| format!("{e:#}"));
         }
-        let unread: HashMap<String, String> = unread
-            .into_iter()
-            .map(|(id, error)| (id, format!("{error:#}")))
-            .collect();
-        unread_ids.extend(unread.keys().cloned());
-        if unread_example.is_none() {
-            unread_example = unread.iter().next().map(|(id, e)| (id.clone(), e.clone()));
+        for (id, error) in unread {
+            failed.insert(id, format!("{error:#}"));
         }
-        (found, unread)
+        found
     };
 
     // Qualified targets, looked up as written. Their answers are reused while
-    // paths are expanded, so apart from retries each of these ids is read once.
+    // paths are expanded, so apart from a batch retry each id is read once.
     let qualified: BTreeSet<&str> = targets
         .iter()
         .copied()
         .filter(|target| target.contains(separator))
         .collect();
-    let (qualified_found, qualified_unread) = read(&qualified.iter().copied().collect::<Vec<_>>());
+    let qualified_found = read(&qualified.iter().copied().collect::<Vec<_>>(), &mut failed);
     // The rest, with the path each resolves as.
     let mut inferred: Vec<(&str, &str)> = Vec::new();
     for target in targets {
         if !target.contains(separator) {
             inferred.push((target, target));
-        } else if let Some(error) = qualified_unread.get(target) {
+        } else if let Some(error) = failed.get(target) {
             out.insert(target, TargetResolution::Failed(error.clone()));
         } else if qualified_found.contains_key(target) {
             out.insert(target, TargetResolution::Resolved(target.to_string()));
@@ -1184,14 +1180,15 @@ pub(super) fn resolve_declared_targets_with<'a>(
         let wanted: Vec<&str> = ids
             .iter()
             .copied()
-            .filter(|id| !qualified.contains(id))
+            .filter(|id| !qualified.contains(id) && !failed.contains_key(*id))
             .collect();
-        let (mut found, mut unread) = read(&wanted);
-        for id in ids.into_iter().filter(|id| qualified.contains(id)) {
+        let mut found = read(&wanted, &mut failed);
+        let mut unread = HashMap::new();
+        for id in ids {
             if let Some(node_namespace) = qualified_found.get(id) {
                 found.insert(id.to_string(), node_namespace.clone());
             }
-            if let Some(error) = qualified_unread.get(id) {
+            if let Some(error) = failed.get(id) {
                 unread.insert(id.to_string(), error.clone());
             }
         }
@@ -1207,10 +1204,10 @@ pub(super) fn resolve_declared_targets_with<'a>(
             "link check of {namespace}: a batch read failed, so its ids were read one at a time: {error}"
         );
     }
-    if let Some((id, error)) = unread_example {
+    if let Some((id, error)) = failed.iter().next() {
         tracing::warn!(
             "link check of {namespace} could not read {} link target ids, for example {id}: {error}",
-            unread_ids.len()
+            failed.len()
         );
     }
     out
@@ -1232,7 +1229,8 @@ fn resolve_inferred(
     }
     let active_gen = match active_gen {
         Ok(active_gen) => *active_gen,
-        // Without the generation, only the id as written settles it.
+        // Without the generation, only the path as written (after stripping
+        // an optional namespace) settles it.
         Err(_) if found.contains_key(path) => return TargetResolution::Resolved(path.to_string()),
         Err(error) => return TargetResolution::Failed(error.clone()),
     };

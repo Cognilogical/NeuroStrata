@@ -344,49 +344,67 @@ async fn the_type_read_stops_at_the_first_unread_id() {
         .unwrap();
 }
 
-/// Each target is judged by the reads of its own chunk: an id that failed in
-/// one chunk does not fail a target of a later chunk that read it fine.
+/// Under a lasting failure, an id that failed on its own is not read again
+/// by a later chunk: each id costs one single read, and every link that
+/// needs a failed id is `unresolvable`.
 #[tokio::test]
-async fn a_failed_read_in_one_chunk_does_not_fail_the_next() {
+async fn an_id_that_failed_alone_is_not_read_again() {
     let store = retired_test_store().await;
     store
         .with_conn(|conn| {
-            use crate::traits::TargetResolution;
+            // Path targets sharing a file name span more than one chunk.
             let targets: Vec<String> = (0..200).map(|i| format!("dir{i:03}/shared.rs")).collect();
-            let asked = std::cell::Cell::new(0);
+            let batches = std::cell::Cell::new(0);
+            let singles = std::cell::RefCell::new(Vec::new());
             let resolutions = resolve_declared_targets_with(
                 conn,
                 "probe",
                 Ok(3),
                 targets.iter().map(String::as_str),
                 |_, batch| {
-                    if batch.contains(&"shared.rs") {
-                        asked.set(asked.get() + 1);
-                        // The batch read and the single read of the first chunk.
-                        if asked.get() <= 2 {
-                            anyhow::bail!("this read failed");
-                        }
-                        return Ok(found_in_probe(&["shared.rs"]));
+                    if batch.len() == 1 {
+                        singles.borrow_mut().push(batch[0].to_string());
+                    } else {
+                        batches.set(batches.get() + 1);
                     }
-                    Ok(HashMap::new())
+                    anyhow::bail!("the store is broken")
                 },
             );
-            let failed = targets
-                .iter()
-                .filter(|t| matches!(resolutions[t.as_str()], TargetResolution::Failed(_)))
-                .count();
-            assert!(failed > 0 && failed < targets.len(), "{failed}");
-            assert!(asked.get() > 2, "a later chunk read the id again");
-            let last = targets.last().unwrap();
-            assert!(
-                matches!(&resolutions[last.as_str()], TargetResolution::Resolved(id) if id == "shared.rs"),
-                "{:?}",
-                resolutions[last.as_str()]
-            );
+            assert!(targets.iter().all(|t| matches!(
+                resolutions[t.as_str()],
+                crate::traits::TargetResolution::Failed(_)
+            )));
+            let singles = singles.into_inner();
+            let distinct: std::collections::BTreeSet<&String> = singles.iter().collect();
+            assert_eq!(distinct.len(), singles.len(), "an id was read alone twice");
+            assert!(singles.iter().any(|id| id == "shared.rs"));
+            assert!(batches.get() > 1, "the targets span more than one chunk");
             Ok(())
         })
         .await
         .unwrap();
+}
+
+/// The alias fallback prefers the asked id when both rows exist.
+#[test]
+fn the_asked_id_beats_its_alias() {
+    let asked = ("probe".to_string(), "probe::src/x.rs".to_string());
+    let stored = ("probe".to_string(), "src/x.rs".to_string());
+    let both: HashMap<(String, String), String> = [
+        (asked.clone(), "rule".to_string()),
+        (stored.clone(), "file".to_string()),
+    ]
+    .into();
+    assert_eq!(
+        asked_else_alias(&both, &asked, &stored).map(String::as_str),
+        Some("rule")
+    );
+    let alias_only: HashMap<(String, String), String> =
+        [(stored.clone(), "file".to_string())].into();
+    assert_eq!(
+        asked_else_alias(&alias_only, &asked, &stored).map(String::as_str),
+        Some("file")
+    );
 }
 
 /// A failed type read keeps the engine's message, so a full buffer pool
@@ -470,9 +488,9 @@ async fn link_targets_are_looked_up_on_the_primary_key() {
         .unwrap();
 }
 
-/// Reading the types together finds what `get` finds one by one, a row
-/// known by an older id included, and nothing else. A row with no namespace
-/// is not found under the empty one.
+/// Reading the types together finds the namespace and type `get` finds one by
+/// one, a row known by an older id included, and nothing else. A row with no
+/// namespace is not found under the empty one. Embeddings are not compared.
 #[tokio::test]
 async fn memory_types_are_read_together_as_get_reads_them() {
     let store = retired_test_store().await;
