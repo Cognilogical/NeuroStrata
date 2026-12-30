@@ -5980,6 +5980,24 @@ mod tests {
         );
         let ns = "labels-ns";
         store.init(ns).await.unwrap();
+        // A namespace exists once it holds a row.
+        store
+            .upsert(
+                ns,
+                "labels-seed",
+                vec![0.125; 8],
+                MemoryPayload {
+                    content: "seed".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
         let state = state_with_store(&root, vec![], store.clone()).await;
         let call = |name: &str, arguments: serde_json::Value| {
             let body = serde_json::json!({
