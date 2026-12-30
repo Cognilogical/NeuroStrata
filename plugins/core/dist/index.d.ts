@@ -1039,8 +1039,9 @@ export declare function fetchGoldenRules(opts: {
  *  fit. `stale` puts the may-be-out-of-date line above the rules. */
 export declare function renderGoldenRules(reply: GoldenRulesReply, room: number, stale?: boolean, size?: (text: string) => number): string | null;
 /** How much text one reply to `event` normally carries to the model, as
- *  `hookTextSize` counts it; 0 when the host shows the model none. Without a
- *  known hard limit one longer rule may go over it. */
+ *  `hookTextSize` counts it; 0 when the host shows the model none. Infinity at
+ *  Copilot CLI's session start. Only where no limit was measured (OpenCode's
+ *  hook runner, Copilot CLI's subagent start) may one longer rule go over it. */
 export declare function hookRoom(harness: string, event: string): number;
 /**
  * The Golden Rules block a hook adds to its reply; empty when this context
@@ -1050,8 +1051,9 @@ export declare function hookRoom(harness: string, event: string): number;
  * last two may take `hardRoom`, for which the caller drops other text. A rule
  * over that goes whole with `noHardLimit`; otherwise it stays owed, and every
  * hook with room for one id names it and counts the rules it keeps from being
- * sent. A `start` with `noHardLimit` that owes every rule takes the whole list
- * at once: the hooks after it may have a limit that a long rule never fits.
+ * sent. Without any limit (`room` Infinity, Copilot CLI's session start) a
+ * context that owes every rule takes the whole list at once: the hooks after it
+ * have a limit that a long rule never fits.
  * `size` measures text in the unit of the rooms.
  * Without that room a session `start` says they come later, and any other hook
  * says nothing. What is shown is settled

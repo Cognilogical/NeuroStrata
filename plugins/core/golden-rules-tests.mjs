@@ -1429,6 +1429,41 @@ describe('Golden Rules asked from the daemon', () => {
             })
           })
 
+      it('a slow daemon gets 3 s to record a long start; the rest stays owed', async () => {
+        const rules = [...'abcdefgh'].map((id) => rule(id, 9000, id))
+        const daemon = trackedRules(rules)
+        const slow = async (args) => {
+          await new Promise((done) => setTimeout(done, 300))
+          return daemon.answer(args)
+        }
+        await withDaemon(
+          slow,
+          async ({ core }) => {
+            core.deferHookReplyConfirmation()
+            const reply = {}
+            const event = { sessionId: 's1', source: 'new' }
+            await core.addHookRules('github-cli', 'sessionStart', event, reply)
+            for (const { text } of rules)
+              assert.ok(reply.additionalContext.includes(text))
+            const started = performance.now()
+            await core.hookReplyWritten()
+            const took = performance.now() - started
+            assert.ok(took < 3300, `took ${took} ms`)
+            assert.ok(daemon.settled.length > 0 && daemon.settled.length < 8)
+            // The next hook's ask, from a process of its own.
+            const next = daemon.answer({
+              trigger: 'golden_rules',
+              session_id: 's1',
+              request_id: 'next',
+              pending: true
+            })
+            assert.equal(next.golden_rules.length, 1)
+            core.deferHookReplyConfirmation(false)
+          },
+          { giveBack: slow }
+        )
+      })
+
       it('a start whose write fails leaves every rule owed', () =>
         withHook([RULE, rule('big', 12000)], async ({ core, daemon }) => {
           const event = { sessionId: 's1', source: 'new' }
@@ -1436,6 +1471,27 @@ describe('Golden Rules asked from the daemon', () => {
           assert.deepEqual(daemon.settled, [])
         }))
     })
+
+    for (const source of ['startup', 'resume'])
+      it(`an OpenCode start keeps its room and repeats no rule; later hooks bring the rest: ${source}`, () => {
+        const long = ['a', 'b'].map((id) => rule(id, 9000, id))
+        const rules = [RULE, ...long]
+        return withHook(rules, async ({ core, daemon }) => {
+          const texts = []
+          for (const name of ['SessionStart', 'PostToolUse', 'PostToolUse']) {
+            const reply = {}
+            const event = { session_id: 's1', source }
+            await core.addHookRules('opencode', name, event, reply)
+            await core.hookReplyWritten()
+            core.deferHookReplyConfirmation()
+            texts.push(reply.additionalContext ?? '')
+          }
+          assert.ok(texts[0].length <= 6500, String(texts[0].length))
+          for (const { text } of rules)
+            assert.equal(texts.join('').split(text).length, 2)
+          assert.ok(!daemon.calls.some((call) => call.whole_list))
+        })
+      })
 
     it('a session start without room for rules says when they come, if that fits', () =>
       withHook([RULE], async ({ core, daemon }) => {

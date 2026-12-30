@@ -7318,7 +7318,7 @@ async function giveBackRequests(namespace, session, requests, timeoutMs) {
     }
 }
 /** Settles `requests` on daemon; on failure queues for next touch. */
-async function settleRequests(namespace, session, requests) {
+async function settleRequests(namespace, session, requests, timeoutMs) {
     if (!mcpClient || requests.length === 0 || !session.session_id)
         return;
     try {
@@ -7328,7 +7328,7 @@ async function settleRequests(namespace, session, requests) {
             files: [],
             ...session,
             settled: requests
-        });
+        }, timeoutMs);
     }
     catch {
         appendBounded(settledPending, giveBackKey(namespace, session), requests);
@@ -7565,8 +7565,9 @@ function hookHardLimit(harness, event) {
  *  characters (UTF-16 units) for the others. */
 const hookTextSize = (harness, text) => harness === 'codex' ? Buffer.byteLength(text) : text.length;
 /** How much text one reply to `event` normally carries to the model, as
- *  `hookTextSize` counts it; 0 when the host shows the model none. Without a
- *  known hard limit one longer rule may go over it. */
+ *  `hookTextSize` counts it; 0 when the host shows the model none. Infinity at
+ *  Copilot CLI's session start. Only where no limit was measured (OpenCode's
+ *  hook runner, Copilot CLI's subagent start) may one longer rule go over it. */
 export function hookRoom(harness, event) {
     // Copilot's own preToolUse reply carries a decision only.
     if (!HOOKS_WITH_TEXT.test(event) ||
@@ -7587,6 +7588,7 @@ const HOOKS_WITH_TEXT = /^(sessionstart|userpromptsubmit|pretooluse|posttooluse|
 /** How long a settle or give-back after the reply may take: a lost one only
  *  costs a second copy. */
 const HOOK_AFTER_REPLY_WAIT_MS = 500;
+const RECORD_SHOWN_WAIT_MS = 3000;
 /**
  * The Golden Rules block a hook adds to its reply; empty when this context
  * holds every rule. It asks inside `deadlineMs`: with the free room; with a
@@ -7595,8 +7597,9 @@ const HOOK_AFTER_REPLY_WAIT_MS = 500;
  * last two may take `hardRoom`, for which the caller drops other text. A rule
  * over that goes whole with `noHardLimit`; otherwise it stays owed, and every
  * hook with room for one id names it and counts the rules it keeps from being
- * sent. A `start` with `noHardLimit` that owes every rule takes the whole list
- * at once: the hooks after it may have a limit that a long rule never fits.
+ * sent. Without any limit (`room` Infinity, Copilot CLI's session start) a
+ * context that owes every rule takes the whole list at once: the hooks after it
+ * have a limit that a long rule never fits.
  * `size` measures text in the unit of the rooms.
  * Without that room a session `start` says they come later, and any other hook
  * says nothing. What is shown is settled
@@ -7681,10 +7684,8 @@ export async function rulesForHook(opts) {
     };
     const choose = async () => {
         let reply = await ask(free);
-        // More room than one reply fills: what is left out may fit no later hook.
-        if (opts.start &&
-            room > GOLDEN_RULES_MAX_BYTES &&
-            noHardLimit &&
+        // What is left out here may fit no later hook.
+        if (room === Infinity &&
             reply.status === 'ok' &&
             reply.notShown.length > 0) {
             giveBack(reply);
@@ -7733,7 +7734,7 @@ export async function rulesForHook(opts) {
         return text ?? '';
     };
     const failed = { status: 'failed', reason: 'malformed' };
-    const all = opts.start && noHardLimit && (contextEmptied || !sessionId);
+    const all = room === Infinity && (contextEmptied || !sessionId);
     const text = !(room >= 1)
         ? ''
         : await (all ? chooseAll() : choose()).catch(() => render(failed, hardRoom) ?? '');
@@ -7768,21 +7769,25 @@ async function resetRecord(namespace, session, timeoutMs) {
 }
 /** Records the rules of a start that showed the whole list. The daemon names
  *  them again, a part per call; a part with a rule that was not shown is given
- *  back, and what stays unrecorded only comes twice. */
+ *  back, and what stays unrecorded only comes twice. All of it has 3 seconds:
+ *  a host that ends the hook at its own limit may drop the text, and what was
+ *  recorded by then would be missing. */
 async function recordShown(namespace, sessionId, agentId, shown, contextEmptied) {
     if (!sessionId)
         return;
     const session = touchSession(sessionId, agentId);
     const keyOf = (rule) => JSON.stringify([rule.id, rule.text]);
     const left = new Set(shown.map(keyOf));
-    while (left.size > 0) {
+    const until = performance.now() + RECORD_SHOWN_WAIT_MS;
+    const wait = () => Math.max(0, Math.min(HOOK_AFTER_REPLY_WAIT_MS, until - performance.now()));
+    while (left.size > 0 && wait() > 0) {
         const reply = await fetchGoldenRules({
             namespace,
             sessionId,
             agentId,
             mode: 'tracked',
             contextEmptied,
-            deadlineMs: HOOK_AFTER_REPLY_WAIT_MS
+            deadlineMs: wait()
         });
         contextEmptied = false;
         if (reply.status === 'failed' || !reply.request)
@@ -7790,7 +7795,7 @@ async function recordShown(namespace, sessionId, agentId, shown, contextEmptied)
         const known = reply.rules.map((rule) => left.delete(keyOf(rule)));
         if (known.includes(false))
             return giveBackRequests(namespace, session, [reply.request]);
-        await settleRequests(namespace, session, [reply.request]);
+        await settleRequests(namespace, session, [reply.request], wait());
     }
 }
 const HOOK_RULES_LATER_LINE = 'Golden Rules will be sent on the next hook.\n';
