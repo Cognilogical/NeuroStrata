@@ -34,9 +34,6 @@ impl Holder {
     }
 }
 
-// HandedOver and SessionEnded are written once hand over and session end
-// record their reason; until then only tests and older rows carry them.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
@@ -1029,8 +1026,6 @@ fn archive(claim: &mut Claim, ended: Ended) {
 }
 
 /// Moves the claim to `to`, recording the previous holder as handed over.
-// Called once the hand-over tool lands; tested here so its record is fixed.
-#[allow(dead_code)]
 pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
     let ended = Ended {
         reason: EndReason::HandedOver,
@@ -1252,7 +1247,7 @@ fn redacted_history_view(history: &[PastClaim]) -> Vec<Value> {
 }
 
 /// `{holder, live, claimed_at, seen_at, ended, history, corrupt_downgraded}`
-/// for `task_get`.
+/// for `task_get`; [`leave_out_history`] trims it for the default replies.
 pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
     json!({
         "holder": redacted_holder_view(&c.holder),
@@ -1265,6 +1260,20 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
         // old fields' downgrade: the caller can tell it lost the history.
         "corrupt_downgraded": c.corrupt_downgraded,
     })
+}
+
+/// Replaces a claim view's `history` (past holders) with `history_count`.
+/// task_claim and task_get send the view this way by default: agents did not
+/// use the past holders, which cost every reply (owner, 29 Dec 2026;
+/// task neurostrata-bmdc). task_get with `include_history: true` returns them.
+pub fn leave_out_history(view: &mut Value) {
+    if let Some(obj) = view.as_object_mut() {
+        let count = obj
+            .remove("history")
+            .and_then(|h| h.as_array().map(Vec::len))
+            .unwrap_or(0);
+        obj.insert("history_count".to_string(), json!(count));
+    }
 }
 
 #[cfg(test)]
