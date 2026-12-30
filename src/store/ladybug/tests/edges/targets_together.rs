@@ -427,6 +427,42 @@ async fn an_id_found_in_one_chunk_serves_the_later_ones() {
         .unwrap();
 }
 
+/// As on main, a target fails when any of its candidate reads fails, even if
+/// a higher-priority candidate was found.
+#[tokio::test]
+async fn a_failed_candidate_fails_the_target_even_when_a_better_one_was_found() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            let resolutions = resolve_declared_targets_with(
+                conn,
+                "probe",
+                Ok(3),
+                ["x/plain.rs"].into_iter(),
+                |_, batch| {
+                    if batch == ["plain.rs"] {
+                        anyhow::bail!("plain.rs could not be read");
+                    }
+                    if batch.contains(&"plain.rs") {
+                        anyhow::bail!("this batch failed");
+                    }
+                    Ok(found_in_probe(&["probe::3::x/plain.rs"])
+                        .into_iter()
+                        .filter(|(id, _)| batch.contains(&id.as_str()))
+                        .collect())
+                },
+            );
+            assert!(
+                matches!(&resolutions["x/plain.rs"], crate::traits::TargetResolution::Failed(e) if e == "plain.rs could not be read"),
+                "{:?}",
+                resolutions["x/plain.rs"]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 /// The alias fallback prefers the asked id when both rows exist.
 #[test]
 fn the_asked_id_beats_its_alias() {

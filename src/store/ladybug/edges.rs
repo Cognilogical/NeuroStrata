@@ -994,7 +994,7 @@ fn linked_nodes_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String,
 }
 
 /// What `read_in_batches` read: the rows found, the error for each id not
-/// read, and the error of the first batch that failed.
+/// read, and the error of the first failed batch of more than one id.
 pub(super) type BatchReads<T> = (
     HashMap<String, T>,
     HashMap<String, anyhow::Error>,
@@ -1125,10 +1125,9 @@ pub(super) fn resolve_declared_targets_with<'a>(
     let own_prefix = format!("{namespace}{separator}");
     let targets: BTreeSet<&str> = targets.collect();
     let mut out = HashMap::new();
-    // Every id that could not be read on its own, with its error. Neither a
-    // failed id nor a found one is read again in this call, so each of those
-    // is tried alone at most once; an id found missing may be read again by a
-    // later chunk.
+    // Every id that could not be read on its own, with its error. Once an id
+    // is found or has failed on its own, it is not read again in this call;
+    // an id found missing may be read again by a later chunk.
     let mut failed: BTreeMap<String, String> = BTreeMap::new();
     let mut batch_error: Option<String> = None;
     let mut read = |ids: &[&str], failed: &mut BTreeMap<String, String>| {
