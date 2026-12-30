@@ -8309,8 +8309,13 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         if (!sessionId || !mcpClient)
             return [];
         // Give back directly (daemon owns pending state). On failure it is
-        // queued and resent with this session's next file touch.
-        await giveBackRequests(namespace, session, [...plan.forget, requestId]);
+        // queued and resent with this session's next file touch, and so it is at
+        // once when the call got no answer: a second one would wait as long.
+        const owed = [...plan.forget, requestId];
+        if (mcpClient.hangs)
+            queueGiveBacks(plan.key, owed);
+        else
+            await giveBackRequests(namespace, session, owed);
         return [];
     }
     const out = [];

@@ -666,6 +666,7 @@ export function hookRunnerRulesTests({
         const rpc = JSON.parse(raw)
         const args = rpc.params?.arguments ?? {}
         if (report) state.log.push('report')
+        state.asked?.push(report ? 'report' : (args.trigger ?? 'other'))
         if (state.stalled && args.trigger === 'golden_rules')
           state.log.push('rules')
         if (args.trigger === 'golden_rules' && state.stallRules) {
@@ -1516,6 +1517,34 @@ export function hookRunnerRulesTests({
       assert.equal(state.calls[0].agent_id, 'toolu_1')
       assert.ok(text(await hook('PostToolUse')).includes(RULE.text))
     }))
+
+  // Copilot CLI installs no hook before a tool.
+  const tools = [['PostToolUse', 3000, 1]]
+  if (['claude', 'codex'].includes(label))
+    for (const [tool_name, ms, calls] of [
+      ['Bash', 8000, 1],
+      ['Read', 8000, 1],
+      ['Edit', 13000, 2]
+    ])
+      tools.push(['PreToolUse', ms, calls, tool_name])
+  if (prompt) tools.push(['UserPromptSubmit', 3000, 1])
+  if (launch) tools.push(['SubagentStart', 8000, 2])
+  for (const [name, ms, calls, tool_name] of tools)
+    test(`${label}: with nothing answering ${name} ${tool_name ?? ''} asks for each thing once`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.stalled = true
+        // Another session's report waits: this one's calls stay tracked.
+        await hook('SessionEnd', { session_id: 'ses-other' })
+        state.asked = []
+        const input = { file_path: 'src/a.ts', command: 'ls' }
+        const extra = tool_name ? { tool_name, tool_input: input } : {}
+        if (name === 'SubagentStart') extra.agent_id = 'agent-1'
+        const { took } = await timed(hook, name, extra)
+        assert.ok(took < ms, `took ${took} ms`)
+        const asked = state.asked.filter((each) => each !== 'report')
+        assert.ok(state.asked.length - asked.length <= 1, `${state.asked}`)
+        assert.ok(asked.length <= calls, `${state.asked}`)
+      }))
 
   test(`${label}: hooks show no rule from the session file and leave another session's working set alone`, () =>
     withHooks(async ({ root, hook, sessionFile }) => {
