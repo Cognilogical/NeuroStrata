@@ -2071,8 +2071,8 @@ const bothChecks = {
 
 /** A rule of about 12,000 bytes, longer than the 10,240 characters that
  *  Copilot CLI passes on from the hooks of one tool call. */
-const longRule = (word) => {
-  const pieces = Array.from({ length: 1500 }, (_, i) =>
+const longRule = (word, size = 12_000) => {
+  const pieces = Array.from({ length: size / 8 }, (_, i) =>
     String(i).padStart(7, '0')
   )
   return `Long rule ${word} starts.${pieces.join(' ')} Long rule ${word} ends.`
@@ -2127,6 +2127,34 @@ async function longRuleSessions(a, beside) {
 
 /** With Claude Code's hooks beside ours, a start may show a rule twice. */
 const heldRight = (n, beside) => (beside ? n > 0 : n === 1)
+
+/** Copilot CLI only: more rule text at a session start than any one rule. */
+async function manyLongRules(a) {
+  const p = await caseProject(a, 'long-many')
+  const texts = []
+  for (const size of [39_840, 8_960, 8_960, 8_960, 8_960]) {
+    texts.push(longRule(marker('rule'), size))
+    await saveMemory(client, p, 'rule', texts.at(-1), {
+      metadata: { pinned: true }
+    })
+  }
+  const turns = [() => a.look(p, p.plain), { say: 'Done.' }]
+  const s = await runSession(a, p, turns, false, '-long-many')
+  return Object.assign(s, { project: p, texts })
+}
+
+const manyChecks = {
+  'long-rules-many'(s) {
+    judge(s, s.model.work[1], 'the session ended too soon')
+    s.model.work.forEach((_, i) =>
+      s.texts.forEach((text, k) => {
+        const n = s.model.added(i, text)
+        judge(s, n === 1, `request ${i} held long rule ${k} whole ${n} times`)
+      })
+    )
+    clean(s)
+  }
+}
 
 /** How many lines of request `i` name the rule as not shown. */
 const namings = (s, i, { id }) =>
@@ -3056,6 +3084,7 @@ async function agentChecks(a, session, checks) {
         frozenChecks[name] ??
         resumeChecks[name] ??
         bothChecks[name] ??
+        manyChecks[name] ??
         longChecks[name.replace(/-both$/, '')] ??
         againChecks[name] ??
         sharedChecks[name]
@@ -3805,6 +3834,7 @@ const planned = [
   ['resume', [claude, codex, copilot]],
   ['resumed', [claude, codex, copilot]],
   ['both', [copilot]],
+  ['long-many', [copilot]],
   ...['long', 'long-both'].flatMap((name) => [
     [name, [copilot]],
     [`${name}-later`, [copilot]],
@@ -3958,6 +3988,11 @@ await agentChecks(
     ['beside-claude', ['kept']],
     ['both-session', ['kept']]
   ]
+)
+await agentChecks(
+  copilot,
+  once(() => manyLongRules(copilot)),
+  [['long-rules-many', ['kept']]]
 )
 for (const beside of [false, true]) {
   const end = beside ? '-both' : ''
