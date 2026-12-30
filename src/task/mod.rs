@@ -10831,7 +10831,12 @@ pub async fn task_claim_with_delivery(
     let ctx = Ctx {
         reason: CLAIM_NOTE.to_string(),
         extraction_edge_exists: false,
-        actor: assignee.clone(),
+        // A claim that names no one is by the claiming session's token.
+        actor: if assignee == claim::ABSENT_IDENTITY_SENTINEL && !session.is_empty() {
+            claim::opaque_session_token(&session)
+        } else {
+            assignee.clone()
+        },
         session: session.clone(),
     };
     // A subagent names itself beside its session; it is the holder only of a
@@ -11643,8 +11648,11 @@ pub async fn handle_task_update(
         actor: assignee
             .clone()
             .or_else(|| arg_str(&args, "agent_id").map(str::to_string))
-            .or_else(|| (!caller_session.is_empty()).then(|| caller_session.clone()))
-            .or_else(|| task.claim_fields().assignee.map(String::from))
+            // Owner rule B: the caller, never the stored claim's name, and
+            // never the raw session id.
+            .or_else(|| {
+                (!caller_session.is_empty()).then(|| claim::opaque_session_token(&caller_session))
+            })
             .unwrap_or_else(|| "unknown".to_string()),
         session: caller_session,
     };
@@ -49597,6 +49605,109 @@ mod tests {
             last["by"].as_str(),
             Some("agent-new"),
             "history must record caller principal: {last}"
+        );
+    }
+
+    fn last_history(task: &Value) -> Value {
+        task["task"]["history"]
+            .as_array()
+            .and_then(|h| h.last())
+            .cloned()
+            .unwrap_or_else(|| panic!("no history: {task}"))
+    }
+
+    /// Owner rule B (4053ff47): a note names the caller. With no name passed,
+    /// `by` is the caller's session token, never the stored claim's name.
+    #[tokio::test]
+    async fn a_note_without_a_name_is_by_the_callers_token_not_the_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "note attribution", 2).await;
+        let _ = claim_as(&store, &id, "ses_a").await;
+
+        for session in ["ses_a", "ses_b"] {
+            let reply = update_with(
+                &store,
+                &id,
+                json!({ "session_id": session, "note": format!("note by {session}") }),
+            )
+            .await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+            let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+            let last = last_history(&p.metadata);
+            assert_eq!(
+                last["by"],
+                json!(claim::opaque_session_token(session)),
+                "{last}"
+            );
+            assert_eq!(last["session"], json!(session), "{last}");
+        }
+    }
+
+    /// A name passed in the call wins; a later call without one does not
+    /// borrow it from the claim.
+    #[tokio::test]
+    async fn a_passed_name_holds_only_for_its_own_call() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "named note", 2).await;
+        let _ = claim_as(&store, &id, "ses_a").await;
+
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "assignee": "agent-x", "note": "named" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(last_history(&p.metadata)["by"], "agent-x");
+
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "note": "unnamed" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let last = last_history(&p.metadata);
+        assert_eq!(
+            last["by"],
+            json!(claim::opaque_session_token("ses_a")),
+            "{last}"
+        );
+    }
+
+    /// A caller with no session and no name is "unknown", even on a claimed
+    /// task.
+    #[tokio::test]
+    async fn an_anonymous_note_is_by_unknown() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "anon note", 2).await;
+        let _ = claim_as(&store, &id, "ses_a").await;
+        let reply = update_with(&store, &id, json!({ "note": "anon" })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(last_history(&p.metadata)["by"], "unknown");
+    }
+
+    /// A claim that passes no assignee is by the claiming session's token,
+    /// not the absent-identity sentinel.
+    #[tokio::test]
+    async fn a_claim_without_a_name_is_by_the_callers_token() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "unnamed claim", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a" }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let last = last_history(&p.metadata);
+        assert_eq!(
+            last["by"],
+            json!(claim::opaque_session_token("ses_a")),
+            "{last}"
         );
     }
 
