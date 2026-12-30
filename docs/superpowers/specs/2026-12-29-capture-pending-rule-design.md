@@ -1,6 +1,6 @@
 # Capture: save the user's lasting instructions, by wording alone
 
-Status: design, revision 9 (after a Codex review of revision 8). The user approved revision 8 as written on 30 Dec 2026; revision 9 settles that review with the calls listed at the end, for the user to check. On 30 Dec 2026 the user chose to change the
+Status: design, revision 10 (revision 9 plus the edge-case table the review rules require). The user approved revision 8 as written on 30 Dec 2026; revision 9 settles that review with the calls listed at the end, for the user to check. On 30 Dec 2026 the user chose to change the
 wording only: no hook and no line on every prompt. Revisions 1-6 (pending
 rows, a daemon detector, a reminder on every prompt) are dropped; the
 reasons are under Approaches considered. No code yet.
@@ -111,6 +111,17 @@ reply. The wording only asks for the save. Three points the wording relies on:
 - **An unclear outcome:** if a write errors, or replies after an error, the
   agent re-reads before it retries and tells the user whether the rule was
   saved, refused or unconfirmed, never that it was saved when it doesn't know.
+
+## Edge cases
+
+| Case | What happens | Cause removed or guard added |
+| --- | --- | --- |
+| Round trip | No new value is written or read: the change is text in a tool description, a snapshot line and three documents. The memories agents save use the existing add_memory and supersede shapes. | Nothing new to round-trip |
+| An install with an older AGENTS.md | Bootstrap does not overwrite it; the tool description and snapshot still carry the short form. | Guard: the short form sits on the surfaces every agent gets |
+| A store or OS error on the save | The existing tool reply reports it; the agent says the rule was saved, refused or unconfirmed (above). An error is never read as the agent deciding not to save. | Guard: wording names the three outcomes |
+| Awaits | None added: no hook, daemon call or new tool call. The agent's own save is one existing tool call per instruction. | Cause removed: no new await |
+| The wording drifts between files | A test reads every surface and fails unless each holds the same text once. | Guard: the drift test |
+| A subagent sees the paragraph | It doesn't: the task-agent definition is unchanged, and subagents don't receive the user's messages. | Cause removed |
 
 ## Measurement
 
