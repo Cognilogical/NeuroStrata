@@ -323,6 +323,10 @@ async fn session_report_failed_registry_read_is_retried() {
             deliver_to(&ledger, "ses-a");
             let mut ev = event("compact", "ses-a", &f.root());
             ev["recall_only"] = json!(recall_only);
+            if lookup == "catalog" {
+                // Only the list can say which namespace this spelling means.
+                ev["namespace"] = json!(NS.to_uppercase());
+            }
             *flaky.fail_lookup.lock().unwrap() = Some(lookup);
             let reply = handle_report(&ev, store.clone(), &ledger, "admin").await;
             assert_eq!(
@@ -341,5 +345,31 @@ async fn session_report_failed_registry_read_is_retried() {
             assert!(reply["error"].is_null(), "{case}: {reply}");
             assert!(!is_delivered_to(&ledger, "ses-a"), "{case}: no reset");
         }
+    }
+}
+
+/// The namespace's own registry row proves an exact name, so a failed read of
+/// the namespace list does not hold the report up.
+#[tokio::test]
+async fn session_report_with_an_exact_name_needs_no_namespace_list() {
+    let f = fixture().await;
+    let store: Arc<dyn VectorStore> = Arc::new(FlakyStore {
+        fail_lookup: std::sync::Mutex::new(Some("catalog")),
+        inner: f.store.clone(),
+        fail_writes: AtomicBool::new(false),
+        fail_list: AtomicBool::new(false),
+        fail_write_id: std::sync::Mutex::new(None),
+        fail_list_global: AtomicBool::new(false),
+    });
+    for recall_only in [false, true] {
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        deliver_to(&ledger, "ses-a");
+        let mut ev = event("compact", "ses-a", &f.root());
+        ev["recall_only"] = json!(recall_only);
+        let reply = handle_report(&ev, store.clone(), &ledger, "admin").await;
+        assert!(reply["error"].is_null(), "{recall_only}: {reply}");
+        assert!(!is_delivered_to(&ledger, "ses-a"), "{recall_only}");
+        let healthy = handle_report(&ev, f.store.clone(), &ledger, "admin").await;
+        assert_eq!(reply, healthy, "{recall_only}");
     }
 }

@@ -233,10 +233,14 @@ pub(crate) async fn report_namespace_checked(
     // the folder would then be refused for good.
     let namespace = match crate::server::try_resolve_namespace(store, raw_ns).await {
         Ok(namespace) => namespace,
-        Err(e) => {
-            tracing::warn!(namespace = %raw_ns, error = %e, "session event skipped: the namespace list could not be read");
-            return Err(REGISTRY_UNREADABLE);
-        }
+        // A registry row under this exact name proves it without the list.
+        Err(e) => match super::registry_project_root(store, raw_ns).await {
+            Ok(Some(_)) => raw_ns.to_string(),
+            _ => {
+                tracing::warn!(namespace = %raw_ns, error = %e, "session event skipped: the namespace list could not be read");
+                return Err(REGISTRY_UNREADABLE);
+            }
+        },
     };
     // The same proof the session file asks for, so every worktree of the
     // namespace's checkout is accepted and a foreign folder is refused
