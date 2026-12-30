@@ -305,6 +305,98 @@ async fn in_progress_and_blocked_matches_hold_back() {
 }
 
 #[tokio::test]
+async fn a_blocked_match_is_held_and_takes_a_note_from_another_session() {
+    let store = store_with_namespace("MyProj").await;
+    let first = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work"}),
+    )
+    .await;
+    let id = first["id"].as_str().unwrap();
+    let blocked = handle_task_update(
+        json!({"namespace": "MyProj", "id": id, "status": "blocked", "note": "waits on the vendor"}),
+        measured(),
+        store.clone(),
+    )
+    .await;
+    assert!(blocked.contains("\"blocked\""), "{blocked}");
+    let held = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work again", "session_id": SESSION_B}),
+    )
+    .await;
+    assert_eq!(held["created"], json!(false), "{held}");
+    assert_eq!(held["similar_tasks"][0]["id"], json!(id));
+    assert_eq!(held["similar_tasks"][0]["status"], json!("blocked"));
+    let note = held["similar_tasks_note"].as_str().unwrap();
+    assert!(note.contains("blocked, do not create a copy"), "{note}");
+    // The step the note gives works: another session may add a note.
+    let noted = handle_task_update(
+        json!({"namespace": "MyProj", "id": id, "note": "same need seen again", "session_id": SESSION_B}),
+        measured(),
+        store.clone(),
+    )
+    .await;
+    assert!(!noted.starts_with("ERROR"), "{noted}");
+    let (_, row) = store.get("MyProj", id).await.unwrap().unwrap();
+    let history = row.metadata["task"]["history"].as_array().unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|e| e["note"] == json!("same need seen again")),
+        "{history:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_match_on_the_callers_own_task_is_held_and_parent_id_files_the_part() {
+    let store = store_with_namespace("MyProj").await;
+    let first = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work"}),
+    )
+    .await;
+    let id = first["id"].as_str().unwrap().to_string();
+    let claimed = handle_task_claim(
+        json!({"namespace": "MyProj", "id": id, "assignee": "agent", "session_id": SESSION_B}),
+        store.clone(),
+    )
+    .await;
+    assert!(!claimed.starts_with("ERROR"), "{claimed}");
+    let held = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work again", "session_id": SESSION_B}),
+    )
+    .await;
+    assert_eq!(held["created"], json!(false), "{held}");
+    assert_eq!(held["similar_tasks"][0]["id"], json!(id));
+    assert_eq!(held["similar_tasks"][0]["status"], json!("in_progress"));
+    let note = held["similar_tasks_note"].as_str().unwrap();
+    assert!(note.contains("parent_id set to it"), "{note}");
+    // The step the note gives works: filed under the held task, it is created.
+    let before = task_count(&store).await;
+    let part = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work again", "session_id": SESSION_B, "parent_id": id}),
+    )
+    .await;
+    assert_eq!(part["created"], json!(true), "{part}");
+    assert!(part.get("similar_tasks_error").is_none(), "{part}");
+    assert_eq!(task_count(&store).await, before + 1);
+    let (_, row) = store
+        .get("MyProj", part["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.metadata["contained_by"],
+        json!([id]),
+        "{:?}",
+        row.metadata
+    );
+}
+
+#[tokio::test]
 async fn done_tasks_never_hold_back() {
     let store = store_with_namespace("MyProj").await;
     let first = create(
