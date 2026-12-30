@@ -1476,6 +1476,45 @@ describe('Golden Rules asked from the daemon', () => {
         }
       ))
 
+    for (const left of [160, 200, 300, 400])
+      for (const added of [1, 3, 8])
+        for (const knowsSkip of [true, false])
+          it(`a brief that leaves ${left} characters: ${added} new, ${knowsSkip ? 'current' : 'older'} daemon`, () => {
+            const old = Array.from({ length: 6 }, (_, i) =>
+              rule(`r${i}`, 1000, 'xyzuvw'[i])
+            )
+            const fresh = Array.from({ length: added }, (_, i) =>
+              rule(`n${i}-${'0'.repeat(33)}`, 600, 'abcdefgh'[i])
+            )
+            return withHook([...old, ...fresh], async ({ core, daemon }) => {
+              daemon.knowsSkip = knowsSkip
+              const line = ({ id, text }) => `  - [rule] \`${id}\`: ${text}`
+              const rules = `\n${old.map(line).join('\n')}`
+              const brief = 'h'.repeat(10000 - left - rules.length) + rules
+              const event = { session_id: 's1', agent_id: 'a1' }
+              const reply = { additionalContext: brief }
+              await core.addHookRules('claude', 'SubagentStart', event, reply)
+              const asked = daemon.calls.length
+              assert.ok(asked <= 6, `${asked} calls`)
+              const text = reply.additionalContext
+              assert.ok(text.endsWith(brief))
+              const above = text.slice(0, -brief.length)
+              assert.ok(!/r\d/.test(above), above)
+              if (left > 200)
+                assert.match(above, new RegExp(`count=${added} \\| ids:n0`))
+              await core.hookReplyWritten()
+              core.deferHookReplyConfirmation()
+              assertAllAnswered(daemon)
+              if (!knowsSkip) return
+              const next = {}
+              await core.addHookRules('claude', 'PostToolUse', event, next)
+              for (const { text } of fresh)
+                assert.ok(next.additionalContext.includes(text))
+              for (const { text } of old)
+                assert.ok(!next.additionalContext.includes(text))
+            })
+          })
+
     it("a subagent without an agent id is recorded under its parent's call, never as the parent", () =>
       withHook([RULE], async ({ core, daemon }) => {
         const ask = async (extra) => {

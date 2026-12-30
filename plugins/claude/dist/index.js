@@ -7626,8 +7626,9 @@ export async function rulesForHook(opts) {
     const hardRoom = Math.max(room, opts.hardRoom ?? 0);
     const size = opts.size ?? Buffer.byteLength;
     const inBrief = rulesInBrief(opts.brief ?? '');
-    /** Rules the brief holds as they are now, by id. */
+    /** Rules the brief holds as they are now, and the others, by id. */
     const unchanged = new Set();
+    const notInBrief = new Set();
     /** The line that names the rest gives way to a whole rule. */
     const render = (reply, max) => {
         if (reply.status === 'failed')
@@ -7687,8 +7688,8 @@ export async function rulesForHook(opts) {
     const timeLeft = () => deadlineMs === undefined
         ? undefined
         : Math.max(0, deadlineMs - (performance.now() - started));
-    /** Rules that this hook can't carry. */
-    const skip = [];
+    /** Rules that this hook can't carry or doesn't need. */
+    const skip = new Set();
     const ask = async (maxBytes) => {
         const left = timeLeft();
         if ((left !== undefined && left <= 0) ||
@@ -7700,7 +7701,7 @@ export async function rulesForHook(opts) {
             agentId,
             mode: 'tracked',
             maxBytes,
-            skip,
+            skip: [...skip],
             contextEmptied,
             deadlineMs: left
         });
@@ -7711,6 +7712,11 @@ export async function rulesForHook(opts) {
         const one = reply.status === 'ok' && reply.rules.length === 1;
         return render(reply, one && noHardLimit ? Infinity : hardRoom);
     };
+    const recordBrief = () => recordShown(namespace, sessionId, agentId, {
+        take: inBrief,
+        more: () => true,
+        skip: [...notInBrief]
+    });
     const choose = async () => {
         let reply = await ask(free);
         // What is left out here may fit no later hook.
@@ -7729,8 +7735,9 @@ export async function rulesForHook(opts) {
             });
             if (now.status === 'ok')
                 for (const rule of now.rules)
-                    if (inBrief(rule))
-                        unchanged.add(rule.id);
+                    (inBrief(rule) ? unchanged : notInBrief).add(rule.id);
+            for (const id of unchanged)
+                skip.add(id);
         }
         let text = render(reply, room);
         if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
@@ -7746,27 +7753,34 @@ export async function rulesForHook(opts) {
             text = renderLast(reply);
             let ids = [];
             // The first that fits alone; without any, what is behind those here.
+            // Each round skips at least one more rule, or it is the last.
             while (text === null && reply.status === 'ok' && reply.rules.length > 0) {
                 if (ids.length === 0)
-                    ids = [...reply.rules.map((rule) => rule.id), ...reply.notShown];
+                    ids = [
+                        ...reply.rules.filter((rule) => !inBrief(rule)).map(({ id }) => id),
+                        ...reply.notShown.filter((id) => !unchanged.has(id))
+                    ];
                 giveBack(reply);
                 const most = noHardLimit ? Infinity : hardRoom;
-                const fits = (rule) => render({ status: 'ok', rules: [rule], notShown: [] }, most) !== null;
-                const tooLong = reply.rules
-                    .filter((rule) => !fits(rule))
-                    .map((rule) => rule.id);
-                // An older daemon does not know `skip` and sends the same rule again.
-                if (ids.length === 1 || tooLong.some((id) => skip.includes(id)))
+                const next = reply.rules.find((rule) => !inBrief(rule) &&
+                    render({ status: 'ok', rules: [rule], notShown: [] }, most) !== null);
+                const before = skip.size;
+                for (const rule of reply.rules)
+                    if (rule !== next)
+                        skip.add(rule.id);
+                // An older daemon does not know `skip` and sends the same rules again.
+                if (skip.size === before || ids.every((id) => skip.has(id)))
                     break;
-                skip.push(...tooLong);
-                const next = reply.rules.find(fits);
-                reply = await ask(next && Buffer.byteLength(next.id) + Buffer.byteLength(next.text) + 8);
+                const cost = next && Buffer.byteLength(next.id) + Buffer.byteLength(next.text) + 8;
+                reply = await ask(cost && cost <= GOLDEN_RULES_MAX_BYTES ? cost : undefined);
                 text =
                     reply.status === 'failed' || reply.rules.length === 0
                         ? null
                         : renderLast(reply);
             }
             if (text === null && ids.length > 0) {
+                if (opts.brief && !opts.undelivered)
+                    await confirmAfterWrite({}, recordBrief);
                 for (const named of [ids, ids.slice(0, 1)]) {
                     text = goldenRulesBlock(wsRulesNotShownLine(named, ids.length, 'not shown in this hook; read it with neurostrata_get_memory'));
                     if (size(text) <= hardRoom)
@@ -7789,10 +7803,7 @@ export async function rulesForHook(opts) {
             await confirmAfterWrite({}, async () => {
                 await settleRequests(namespace, session, requests);
                 if (restInBrief)
-                    await recordShown(namespace, sessionId, agentId, {
-                        take: inBrief,
-                        more: () => true
-                    });
+                    await recordBrief();
             });
         return text ?? '';
     };
@@ -7860,6 +7871,7 @@ async function recordShown(namespace, sessionId, agentId, shown, contextEmptied)
             sessionId,
             agentId,
             mode: 'tracked',
+            skip: shown.skip,
             contextEmptied,
             deadlineMs: wait()
         });
