@@ -11,6 +11,13 @@ export const MAX_CAPTURE_BYTES = 200 * 1024 * 1024
 
 /** Answers one agent session from a fixed list of turns and keeps what the
  *  agent sent. A turn is {say}, {tool, args} or a function returning one. */
+/** Copilot CLI asks for its summary in a request like any other, tools
+ *  included; only the last message tells. */
+const asksForSummary = (body) =>
+  /^Please create a detailed summary of the conversation so far\./.test(
+    body?.messages?.at(-1)?.content
+  )
+
 export class Model {
   static async start(name, turns, { logDir, capture } = {}) {
     const m = new Model()
@@ -148,7 +155,7 @@ export class Model {
     const capId = seen(
       !served
         ? 'refused'
-        : this.compacting
+        : this.compacting || asksForSummary(peek)
           ? 'summary'
           : (peek?.tools ?? []).length > 0
             ? 'work'
@@ -164,11 +171,12 @@ export class Model {
       return json(400, { error: { message: 'capture limit reached' } })
     }
     const body = JSON.parse(Buffer.concat(chunks).toString())
-    const kind = this.compacting
-      ? 'summary'
-      : (body.tools ?? []).length > 0
-        ? 'work'
-        : 'other'
+    const kind =
+      this.compacting || asksForSummary(body)
+        ? 'summary'
+        : (body.tools ?? []).length > 0
+          ? 'work'
+          : 'other'
     this.requests.push({ kind, body })
     const at = kind === 'work' ? this.work.length - 1 : -1
     fs.appendFileSync(

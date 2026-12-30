@@ -266,6 +266,7 @@ export const firstChecks = {
   // note, so only a hook or plugin can bring it back into the conversation.
   'after-compact'(s, a, p) {
     judge(s, s.at.afterCompact !== undefined, 'the session did not go on')
+    holdsRule(s, s.at.afterCompact, p, 'the compaction')
     judge(s, s.compacted, 'no handoff note was written at the compaction')
     judge(
       s,
@@ -383,6 +384,16 @@ export function noOldText(s, from, word) {
     (_, i) => i >= from && s.model.added(i, word) > 0
   )
   judge(s, at < 0, `request ${at} still held the old rule`)
+}
+
+/** The first request after a reset must hold the pinned rule whole. */
+export function holdsRule(s, at, p, reset) {
+  judge(s, at !== undefined, `the session did not go on after ${reset}`)
+  judge(
+    s,
+    s.model.added(at, ruleText(p.liveRule ?? p.rule)) > 0,
+    `the first request after ${reset} did not hold the whole pinned rule`
+  )
 }
 
 /** "handoff (<reason>, <time>)": only the note carries it. */

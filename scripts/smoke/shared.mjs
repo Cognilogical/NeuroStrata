@@ -20,6 +20,7 @@ import {
   answered,
   clean,
   correctRule,
+  holdsRule,
   noOldText
 } from './first.mjs'
 import { ownProject } from './program.mjs'
@@ -70,7 +71,8 @@ export const clearChecks = {
       'the new session did not take the claim over'
     )
   },
-  'after-clear'(s) {
+  'after-clear'(s, a, p) {
+    holdsRule(s, s.at.afterClear, p, '/clear')
     const note = s.after?.handoffs.at(-1)
     judge(s, note, 'the task has no handoff note')
     judge(
@@ -468,10 +470,11 @@ export const sharedChecks = {
       'its first request held no whole rule'
     )
     const blocks = s.model.added(child, ` | ${old}`)
+    const briefs = s.model.added(child, old) - blocks
     judge(
       s,
-      blocks <= 1,
-      `its rules blocks held the first rule ${blocks} times`
+      blocks === 0 || (blocks === 1 && briefs === 0),
+      `its rules blocks held the first rule ${blocks} times, its briefs ${briefs} times`
     )
     for (const part of [old, '### Golden Rules']) {
       const n = [child, childAgain].map((i) => s.model.added(i, part))

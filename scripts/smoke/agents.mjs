@@ -571,7 +571,8 @@ export const copilot = {
         env: {
           COPILOT_OFFLINE: 'true',
           COPILOT_PROVIDER_BASE_URL: `${model.url}/v1`,
-          COPILOT_MODEL: 'smoke-model'
+          COPILOT_MODEL: 'smoke-model',
+          ...session.env
         }
       }
     )

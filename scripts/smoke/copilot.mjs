@@ -1,7 +1,7 @@
 // Copilot CLI's own cases: long rules, resumes, and Claude Code's hooks beside ours.
 import fs from 'node:fs'
 import path from 'node:path'
-import { marker, need, state } from './context.mjs'
+import { marker, need, ruleText, state } from './context.mjs'
 import { claude, judge, runSession } from './agents.mjs'
 import { readTask, saveMemory } from './daemon.mjs'
 import { clean, noteHead } from './first.mjs'
@@ -109,6 +109,50 @@ export async function longRuleSessions(a, beside) {
   )
   const all = { project: p, started, later, known, added, beside }
   return Object.assign(resumed, all)
+}
+
+/** Copilot CLI only: a small context window, so it compacts on its own after
+ *  the second call, in a session that claims no task. Then one more tool
+ *  call, whose hook can bring back what the compaction dropped. */
+export async function compactedSession(a) {
+  const p = await caseProject(a, 'compacted')
+  const look = () => a.look(p, p.plain)
+  const s = await runSession(
+    a,
+    p,
+    [look, () => ({ ...look(), reportsFull: true }), look, { say: 'Done.' }],
+    false,
+    '-compacted',
+    {
+      env: {
+        COPILOT_PROVIDER_MAX_PROMPT_TOKENS: '80000',
+        // At the second one it waits for the summary before it goes on.
+        COPILOT_BACKGROUND_COMPACTION_THRESHOLD: '0.7',
+        COPILOT_BUFFER_EXHAUSTION_THRESHOLD: '0.72'
+      }
+    }
+  )
+  return Object.assign(s, { project: p })
+}
+
+export const compactedChecks = {
+  'compacted-rule'(s, a, p) {
+    const text = ruleText(p.rule)
+    judge(s, s.model.added(0, text) > 0, 'the session started without the rule')
+    const kinds = s.model.requests
+      .map((r) => r.kind)
+      .filter((kind) => kind !== 'other')
+    judge(
+      s,
+      kinds.join() === 'work,work,summary,work,work',
+      `its requests were ${kinds.join()}, not one compaction after the second`
+    )
+    judge(
+      s,
+      s.model.added(3, text) > 0,
+      'the request after the first tool call since the compaction did not hold the whole rule'
+    )
+  }
 }
 
 /** With Claude Code's hooks beside ours, a start may show a rule twice. */

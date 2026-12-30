@@ -346,9 +346,12 @@ function neverWithoutRules(s, a) {
   })
 }
 
-/** Whether a session file still has the rule lines older plugins read. */
-const ruleLines = (file, words) =>
-  /rule%5D/.test(file) || words.some((word) => file.includes(word))
+/** What v1.20.0 writes to the session file for its plugins to show. */
+const RULE_FIELDS = [
+  'golden_rules',
+  'golden_rule_sources',
+  'subagent_prompt_injection'
+]
 
 /** A second pinned rule, for `retire`. */
 async function addRetiring(p) {
@@ -390,11 +393,17 @@ function rightLines({ file, gone }, stay, words, when) {
       !gone.some((word) => file.includes(word)),
       `${when} the session file still holds a retired rule`
     )
-  } else
+  } else {
+    const active = JSON.parse(file)
+    const left = [
+      ...RULE_FIELDS.filter((field) => field in active),
+      ...[...words, ...gone].filter((word) => file.includes(word))
+    ]
     need(
-      !ruleLines(file, words),
-      `${when} the session file still holds rule lines`
+      !left.length,
+      `${when} the session file still holds rule lines: ${left.join(', ')}`
     )
+  }
 }
 
 export const upgradeChecks = {
@@ -472,8 +481,9 @@ export async function upgradeFiles() {
     for (const { p, harness, before } of projects) {
       const word = marker('liverule')
       const words = [p.rule, word]
+      // Archiving is the first write. Judged before the correction, which
+      // would hide a refresh that only a new text brings.
       await retire(p)
-      await correctRule(p, word, 'corrected after an upgrade')
       const now = installedState(p, harness)
       need(
         now.bundle !== before.bundle,
@@ -483,7 +493,14 @@ export async function upgradeFiles() {
         isNewBundle(now.bundle),
         `after the first write the ${harness} plugin is not the new program's`
       )
-      rightLines(now, true, words, `${harness}: after the first write`)
+      rightLines(now, true, [p.rule], `${harness}: after the first write`)
+      await correctRule(p, word, 'corrected after an upgrade')
+      const later = installedState(p, harness)
+      need(
+        isNewBundle(later.bundle),
+        `after the next write the ${harness} plugin is not the new program's`
+      )
+      rightLines(later, true, words, `${harness}: after the next write`)
     }
   } finally {
     await state.client.close().catch(() => {})

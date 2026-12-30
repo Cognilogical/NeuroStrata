@@ -43,6 +43,7 @@ import {
 import { agentChecks, once } from './smoke/checks.mjs'
 import {
   besideClaudeSession,
+  compactedSession,
   longRuleSessions,
   manyLongRules,
   resumedWithNote
@@ -227,6 +228,7 @@ const planned = [
   ['resume', [claude, codex, copilot]],
   ['resumed', [claude, codex, copilot]],
   ['both', [copilot]],
+  ['compacted', [copilot]],
   ['blocked', [claude, codex, copilot]],
   ['blocked-both', [copilot]],
   ...['long-many', 'long-two', 'long-many-both', 'long-two-both'].map(
@@ -385,6 +387,11 @@ await agentChecks(
     ['beside-claude', ['kept']],
     ['both-session', ['kept']]
   ]
+)
+await agentChecks(
+  copilot,
+  once(() => compactedSession(copilot)),
+  [['compacted-rule', ['kept']]]
 )
 for (const a of [claude, codex, copilot])
   await agentChecks(
