@@ -230,7 +230,7 @@ async fn a_qualified_target_found_as_written_reads_one_id() {
 }
 
 /// When the active generation cannot be read, a target that needs it fails;
-/// one settled as written does not.
+/// one that exists as written does not.
 #[tokio::test]
 async fn a_failed_generation_read_fails_only_the_targets_that_need_it() {
     let store = retired_test_store().await;
@@ -241,15 +241,29 @@ async fn a_failed_generation_read_fails_only_the_targets_that_need_it() {
                 conn,
                 "probe",
                 Err("generation read failed".to_string()),
-                ["probe::kept", "other::gone", "src/a.rs", "probe::src/b.rs"].into_iter(),
+                [
+                    "probe::kept",
+                    "other::gone",
+                    "src/a.rs",
+                    "probe::src/b.rs",
+                    "kept-bare",
+                    "probe::src/c.rs",
+                ]
+                .into_iter(),
                 |_, batch| {
-                    Ok(found_in_probe(&["probe::kept"])
+                    Ok(found_in_probe(&["probe::kept", "kept-bare", "src/c.rs"])
                         .into_iter()
                         .filter(|(id, _)| batch.contains(&id.as_str()))
                         .collect())
                 },
             );
-            assert!(matches!(resolutions["probe::kept"], TargetResolution::Resolved(_)));
+            for target in ["probe::kept", "kept-bare", "probe::src/c.rs"] {
+                assert!(
+                    matches!(resolutions[target], TargetResolution::Resolved(_)),
+                    "{target}: {:?}",
+                    resolutions[target]
+                );
+            }
             assert!(matches!(resolutions["other::gone"], TargetResolution::Missing));
             for target in ["src/a.rs", "probe::src/b.rs"] {
                 assert!(
@@ -258,6 +272,71 @@ async fn a_failed_generation_read_fails_only_the_targets_that_need_it() {
                     resolutions[target]
                 );
             }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// An id the qualified pass read is not read again for a path: one answer
+/// serves both declarations.
+#[tokio::test]
+async fn an_id_read_once_serves_every_target_that_needs_it() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let resolutions = resolve_declared_targets_with(
+                conn,
+                "probe",
+                Ok(3),
+                ["probe::3::a.rs", "a.rs"].into_iter(),
+                |_, batch| {
+                    if batch.contains(&"probe::3::a.rs") && !asked.borrow().is_empty() {
+                        anyhow::bail!("read twice");
+                    }
+                    asked.borrow_mut().extend(batch.iter().map(|id| id.to_string()));
+                    Ok(found_in_probe(&["probe::3::a.rs"])
+                        .into_iter()
+                        .filter(|(id, _)| batch.contains(&id.as_str()))
+                        .collect())
+                },
+            );
+            for target in ["probe::3::a.rs", "a.rs"] {
+                assert!(
+                    matches!(&resolutions[target], crate::traits::TargetResolution::Resolved(id) if id == "probe::3::a.rs"),
+                    "{target}: {:?}",
+                    resolutions[target]
+                );
+            }
+            let asked = asked.into_inner();
+            assert_eq!(asked.iter().filter(|id| *id == "probe::3::a.rs").count(), 1, "{asked:?}");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// A reader that must stop at the first id it cannot read does: a failing
+/// store costs one batch read and one single read, not one per id.
+#[tokio::test]
+async fn a_read_that_must_stop_does_at_the_first_unread_id() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            let ids: Vec<String> = (0..TARGET_LOOKUP_BATCH * 2)
+                .map(|i| format!("m{i:04}"))
+                .collect();
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let reads = std::cell::Cell::new(0);
+            let failing = |_: &Connection, _: &[&str]| -> Result<HashMap<String, ()>> {
+                reads.set(reads.get() + 1);
+                anyhow::bail!("the store is broken")
+            };
+            let (found, unread) = read_in_batches(conn, &ids, &failing, false);
+            assert!(found.is_empty());
+            assert_eq!(unread.len(), 1);
+            assert_eq!(reads.get(), 2);
             Ok(())
         })
         .await
@@ -349,8 +428,8 @@ async fn memory_types_are_read_together_as_get_reads_them() {
     assert!(types.len() > 3 && types.len() < wanted.len());
 }
 
-/// A short id of at least 7 bytes counts as a link when exactly one active
-/// memory of the namespace starts with it.
+/// A short id of at least 7 bytes counts as a link when exactly one memory of
+/// the namespace that is neither archived nor retired starts with it.
 #[tokio::test]
 async fn a_short_id_is_no_broken_link_when_one_memory_starts_with_it() {
     let store = retired_test_store().await;

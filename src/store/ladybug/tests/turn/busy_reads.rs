@@ -98,8 +98,8 @@ async fn shape_warnings_behind_a_held_turn_report_busy() {
     drop(held);
 }
 
-/// Rows that link to nothing need no store turn: their own warnings come
-/// back while another caller holds it.
+/// Rows that link to nothing, or only into quarantine, need no store turn:
+/// their own warnings come back while another caller holds it.
 #[tokio::test]
 async fn shape_warnings_without_links_need_no_turn() {
     let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
@@ -114,13 +114,27 @@ async fn shape_warnings_without_links_need_no_turn() {
         payload: serde_json::from_value(row).unwrap(),
         evidence: None,
     };
+    // A link into quarantine finds nothing, as with `get`, so it needs no
+    // turn either.
+    let mut linked = row.clone();
+    linked.id = "b".to_string();
+    linked.payload.metadata = serde_json::json!({
+        "related_to": [format!("{QUARANTINE_NAMESPACE}::x")],
+    });
     let held = Arc::clone(&store.write_lock).lock_owned().await;
-    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
+    let warnings = store
+        .shape_warnings_for("probe", &[row, linked])
+        .await
+        .unwrap();
     drop(held);
-    assert!(
-        warnings.iter().any(|w| w["field"] == "content"),
-        "{warnings:?}"
-    );
+    for id in ["a", "b"] {
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w["id"] == id && w["field"] == "content"),
+            "{warnings:?}"
+        );
+    }
 }
 
 /// The typed classification must not mistake an ordinary failure for a

@@ -647,7 +647,8 @@ impl LadybugStore {
 
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
-            // Active memory ids, and the links the active memories declare.
+            // Ids of the memories that are neither archived nor retired, and the
+            // links they declare.
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' RETURN m.id, m.metadata",
                 escape_ladybug_string(&namespace)
@@ -1273,8 +1274,12 @@ impl LadybugStore {
         &self,
         wanted: HashSet<(String, String)>,
     ) -> Result<HashMap<(String, String), String>> {
-        // Nothing to read takes no turn, so a busy store cannot hold up
-        // warnings that need no target.
+        // Quarantine rows are never found, as in `get`. Nothing to read takes
+        // no turn, so a busy store cannot hold up warnings that need no target.
+        let wanted: HashSet<(String, String)> = wanted
+            .into_iter()
+            .filter(|(namespace, _)| namespace != QUARANTINE_NAMESPACE)
+            .collect();
         if wanted.is_empty() {
             return Ok(HashMap::new());
         }
