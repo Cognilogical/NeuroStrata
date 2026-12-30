@@ -1303,11 +1303,12 @@ pub(crate) mod git_test_support {
     ///   lock and sleeps. Proves timeout sends SIGTERM before the forced kill
     ///   (#489): a TERM-killed shim runs its handler and removes the lock,
     ///   while an immediate SIGKILL would skip the handler and leave the lock
-    ///   behind. If the lock cannot be created the shim exits at once, so the
-    ///   test fails on its timeout check instead of passing with no lock. The
-    ///   trap is set before the lock exists, and the handler `exec`s `rm`
-    ///   directly with no delay and no extra fork, to keep cleanup well inside
-    ///   the 100ms grace on a loaded CI runner (#1037).
+    ///   behind. If the lock cannot be created the shim exits at once, so git
+    ///   never times out and the test fails at its "timed out after 1s"
+    ///   check instead of passing with no lock. The trap is set before the
+    ///   lock exists, and the handler `exec`s `rm` directly with no delay and
+    ///   no extra fork, to keep cleanup well inside the 100ms grace on a
+    ///   loaded CI runner (#1037).
     pub(crate) struct GitShim {
         dir: PathBuf,
     }
