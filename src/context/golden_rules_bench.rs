@@ -443,7 +443,9 @@ fn recorded_keys(entries: &[Value], ids: &[String]) -> Vec<String> {
 }
 
 fn trigger_args(ns: &str, session: &str, extra: Value) -> Value {
-    let mut args = json!({"trigger": "golden_rules", "namespace": ns, "session_id": session});
+    let mut args = json!({
+        "trigger": "golden_rules", "namespace": ns, "session_id": session, "reports_resets": true
+    });
     for (k, v) in extra.as_object().expect("object") {
         args[k] = v.clone();
     }
