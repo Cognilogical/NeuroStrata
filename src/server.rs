@@ -30629,16 +30629,24 @@ mod tests {
         let tools = response["result"]["tools"]
             .as_array()
             .expect("tools/list returns an array");
-        for (name, key) in [
-            ("neurostrata_task_update", "remove_labels"),
-            ("neurostrata_task_list", "labels"),
+        for (name, key, kind) in [
+            (
+                "neurostrata_task_update",
+                "remove_labels",
+                serde_json::json!("array"),
+            ),
+            (
+                "neurostrata_task_list",
+                "labels",
+                serde_json::json!(["array", "null"]),
+            ),
         ] {
             let tool = tools
                 .iter()
                 .find(|t| t["name"] == name)
                 .unwrap_or_else(|| panic!("{name} is listed"));
             let property = &tool["inputSchema"]["properties"][key];
-            assert_eq!(property["type"], "array", "{name}.{key}: {tool}");
+            assert_eq!(property["type"], kind, "{name}.{key}: {tool}");
             assert_eq!(property["items"]["type"], "string", "{name}.{key}: {tool}");
         }
     }

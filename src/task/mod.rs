@@ -22712,9 +22712,12 @@ mod tests {
         assert_eq!(labels_of(&store, &id).await, json!([]));
     }
 
-    /// A secret in remove_labels is refused before anything is written.
+    /// A secret in remove_labels is refused before anything is written. The
+    /// raw-argument scan at the top of handle_task_update refuses it first,
+    /// so this test does not prove the later field scan reads remove_labels;
+    /// that line is defense in depth.
     #[tokio::test]
-    async fn secret_in_task_update_remove_labels_is_refused() {
+    async fn secret_in_remove_labels_is_refused_before_any_write() {
         let store = store_with_namespace("MyProj").await;
         let id = labeled_task(&store, "the work", json!(["keep"])).await;
         let (_, before) = store.get("MyProj", &id).await.unwrap().unwrap();
@@ -22729,6 +22732,25 @@ mod tests {
         let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
         assert_eq!(after.metadata, before.metadata);
         assert_eq!(store.list("MyProj", None, None).await.unwrap().len(), rows);
+    }
+
+    /// A remove that removes nothing leaves the stored task as it was: no
+    /// labels field appears on a task that had none.
+    #[tokio::test]
+    async fn task_update_remove_of_an_absent_label_changes_nothing() {
+        let store = store_with_namespace("MyProj").await;
+        let bare = create_task(&store, "MyProj", "no labels", 2).await;
+        let before = stored_task(&store, &bare).await.get("labels").cloned();
+        let reply = update_with(&store, &bare, json!({ "remove_labels": ["missing"] })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(
+            stored_task(&store, &bare).await.get("labels").cloned(),
+            before
+        );
+        let tagged = labeled_task(&store, "tagged", json!(["keep"])).await;
+        let reply = update_with(&store, &tagged, json!({ "remove_labels": ["missing"] })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, &tagged).await, json!(["keep"]));
     }
 
     /// labels: null is no filter, like the other optional arguments.
