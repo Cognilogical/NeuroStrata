@@ -1412,7 +1412,10 @@ export declare function rulesForHook(opts: {
     deadlineMs?: number;
     undelivered?: boolean;
     start?: boolean;
-    /** Runs when the read worked and nothing is owed. */
+    /** The launch brief in the same reply: a rule it holds whole is not added
+     *  again, only recorded. */
+    brief?: string;
+    /** Runs when the read worked and there is nothing to add. */
     onNone?: () => void;
 }): Promise<string>;
 /**

@@ -1357,6 +1357,42 @@ export function hookRunnerRulesTests({
         }
       }))
 
+  // Copilot CLI's own subagent start names no agent, so it asks for no rules.
+  for (const mark of launch && resumeKeepsText ? ['GOLDEN rule', 'rule'] : [])
+    test(`${label}: a subagent gets each rule once, in its brief or beside it: [${mark}]`, () =>
+      withHooks(async ({ state, hook }) => {
+        // As the daemon writes a brief: whole rules, line breaks as spaces.
+        const line = ({ id, text }) =>
+          `  - [${mark}] \`${id}\`: ${text.replace(/\n/g, ' ')}`
+        const rules = [
+          RULE,
+          { id: 'rule-2', text: 'never [force]\npush' },
+          ...['a', 'b', 'c'].map((id) => ({ id, text: id.repeat(2200) }))
+        ]
+        const brief = `### Golden Rules:\n${rules.map(line).join('\n')}\n\ngo`
+        state.rules = rules
+        state.listing = { tasks: [], golden_rules_prompt: brief }
+        const agent = { agent_id: 'agent-1' }
+        assert.equal(text(await hook('SubagentStart', agent)), brief)
+        const later = text(await hook('PostToolUse', agent))
+        assert.ok(!later.includes(RULES_OPEN), later)
+        // One that is not in the brief, or not as it is now, is added.
+        const next = { agent_id: 'agent-2' }
+        state.rules = [
+          { id: 'rule-1', text: 'claim a task, then edit' },
+          { id: 'rule-3', text: 'a new rule' },
+          rules[1]
+        ]
+        const both = text(await hook('SubagentStart', next))
+        assert.ok(both.endsWith(brief), both.slice(0, 500))
+        const added = both.slice(0, -brief.length)
+        assert.ok(added.includes('| claim a task, then edit\n'), added)
+        assert.ok(added.includes('| a new rule\n'), added)
+        assert.ok(!added.includes('rule-2'), added)
+        const last = text(await hook('PostToolUse', next))
+        assert.ok(!last.includes(RULES_OPEN), last)
+      }))
+
   if (launch)
     test(`${label}: a subagent start whose own rules arrive drops the brief's failed-read line`, () =>
       withHooks(async ({ state, hook }) => {

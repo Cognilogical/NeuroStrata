@@ -7623,11 +7623,16 @@ export async function rulesForHook(opts) {
     const { namespace, sessionId, agentId, deadlineMs, room, noHardLimit } = opts;
     const hardRoom = Math.max(room, opts.hardRoom ?? 0);
     const size = opts.size ?? Buffer.byteLength;
+    const inBrief = rulesInBrief(opts.brief ?? '');
     /** The line that names the rest gives way to a whole rule. */
     const render = (reply, max) => {
-        const text = renderGoldenRules(reply, max, false, size);
-        return text === null && reply.status === 'ok' && reply.rules.length > 0
-            ? renderGoldenRules({ ...reply, notShown: [] }, max, false, size)
+        if (reply.status === 'failed')
+            return renderGoldenRules(reply, max, false, size);
+        const rules = reply.rules.filter((rule) => !inBrief(rule));
+        const notShown = reply.notShown.filter((id) => !opts.brief?.includes(`] \`${id}\`: `));
+        const text = renderGoldenRules({ ...reply, rules, notShown }, max, false, size);
+        return text === null && rules.length > 0
+            ? renderGoldenRules({ ...reply, rules, notShown: [] }, max, false, size)
             : text;
     };
     const free = Math.min(room, GOLDEN_RULES_MAX_BYTES);
@@ -7672,7 +7677,7 @@ export async function rulesForHook(opts) {
         }
         const emptied = contextEmptied;
         contextEmptied = false;
-        await confirmAfterWrite({}, () => recordShown(namespace, sessionId, agentId, reply.rules, emptied));
+        await confirmAfterWrite({}, () => recordShown(namespace, sessionId, agentId, inText(reply.rules), emptied));
         return render(reply, Infinity) ?? '';
     };
     const ask = async (maxBytes) => {
@@ -7749,13 +7754,21 @@ export async function rulesForHook(opts) {
         }
         if (reply.status === 'failed')
             return render(reply, hardRoom) ?? '';
-        if (reply.rules.length + reply.notShown.length === 0)
+        if (text === '')
             opts.onNone?.();
         const requests = reply.request ? [reply.request] : [];
+        const restInBrief = opts.brief !== undefined && reply.notShown.length > 0;
         if (opts.undelivered)
             queueGiveBacks(key, requests);
         else if (requests.length > 0)
-            await confirmAfterWrite({}, () => settleRequests(namespace, session, requests));
+            await confirmAfterWrite({}, async () => {
+                await settleRequests(namespace, session, requests);
+                if (restInBrief)
+                    await recordShown(namespace, sessionId, agentId, {
+                        take: inBrief,
+                        more: () => true
+                    });
+            });
         return text ?? '';
     };
     const failed = { status: 'failed', reason: 'malformed' };
@@ -7792,7 +7805,20 @@ async function resetRecord(namespace, session, timeoutMs) {
         return false;
     }
 }
-/** Records the rules of a start that showed the whole list. The daemon names
+/** For `recordShown`: takes each rule of a finished text once. */
+function inText(shown) {
+    const keyOf = (rule) => JSON.stringify([rule.id, rule.text]);
+    const left = new Set(shown.map(keyOf));
+    return { take: (rule) => left.delete(keyOf(rule)), more: () => left.size > 0 };
+}
+/** Whether a launch brief holds a rule whole, as it is now: the daemon writes
+ *  each on one line, with line breaks as spaces. */
+function rulesInBrief(brief) {
+    const lines = brief.split(/\r?\n/).filter((line) => line.startsWith('  - ['));
+    return ({ id, text }) => lines.some((line) => line.endsWith(`] \`${id}\`: ${text.replace(/\n/g, ' ')}`));
+}
+/** Records the rules of a start that showed the whole list, or of a launch
+ *  whose brief has them. The daemon names
  *  them again, a part per call; a part with a rule that was not shown is given
  *  back, and what stays unrecorded only comes twice. All of it has 3 seconds:
  *  a host that ends the hook at its own limit may drop the text, and what was
@@ -7801,11 +7827,9 @@ async function recordShown(namespace, sessionId, agentId, shown, contextEmptied)
     if (!sessionId)
         return;
     const session = touchSession(sessionId, agentId);
-    const keyOf = (rule) => JSON.stringify([rule.id, rule.text]);
-    const left = new Set(shown.map(keyOf));
     const until = performance.now() + RECORD_SHOWN_WAIT_MS;
     const wait = () => Math.max(0, Math.min(HOOK_AFTER_REPLY_WAIT_MS, until - performance.now()));
-    while (left.size > 0 && wait() > 0) {
+    while (shown.more() && wait() > 0) {
         const reply = await fetchGoldenRules({
             namespace,
             sessionId,
@@ -7817,7 +7841,7 @@ async function recordShown(namespace, sessionId, agentId, shown, contextEmptied)
         contextEmptied = false;
         if (reply.status === 'failed' || !reply.request)
             return;
-        const known = reply.rules.map((rule) => left.delete(keyOf(rule)));
+        const known = reply.rules.map(shown.take);
         if (known.includes(false))
             return giveBackRequests(namespace, session, [reply.request], wait());
         await settleRequests(namespace, session, [reply.request], wait());
@@ -7915,6 +7939,7 @@ async function addOwedRules(harness, name, event, reply, startedAt) {
         deadlineMs: budget - (start ? performance.now() - startedAt : 0),
         undelivered: target.permissionDecision === 'deny',
         start,
+        brief: kind === 'subagentstart' ? context : undefined,
         onNone: () => (none = true)
     });
     if (noRoom && start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
