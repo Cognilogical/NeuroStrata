@@ -13,6 +13,8 @@ adapters=()
 for d in plugins/*/; do
   d="${d%/}"
   [ "$d" = "plugins/core" ] && continue
+  # nous-hermes is built and verified in its own section below (emits bridge.mjs alongside index.js).
+  [ "$d" = "plugins/nous-hermes" ] && continue
   [ -f "$d/package.json" ] && adapters+=("$d")
 done
 
@@ -27,7 +29,8 @@ for d in plugins/core "${adapters[@]}"; do
   fi
 done
 
-# Build core first (adapters reference core tsconfig/bundler), then adapters.
+# Build core first (adapters reference core tsconfig/bundler), then adapters,
+# then the nous-hermes compiled bridge.
 npm --prefix plugins/core run build
 for d in "${adapters[@]}"; do
   if [ -f "$d/package.json" ] && grep -q '"build"' "$d/package.json"; then
@@ -35,6 +38,16 @@ for d in "${adapters[@]}"; do
     npm --prefix "$d" run build
   fi
 done
+if [ -f plugins/nous-hermes/package.json ]; then
+  if [ -f plugins/nous-hermes/package-lock.json ]; then
+    npm --prefix plugins/nous-hermes ci --ignore-scripts --no-audit --no-fund
+  else
+    echo "no package-lock.json in plugins/nous-hermes; pin build dependencies for deterministic output" >&2
+    exit 1
+  fi
+  echo "building plugins/nous-hermes"
+  npm --prefix plugins/nous-hermes run build
+fi
 
 # Fail if tracked dist output drifted. On POSIX (Ubuntu/macOS), all 28 tracked
 # artifacts — including sourcemaps (`*.map`), `.d.ts`, and adapter copies — are
@@ -52,6 +65,7 @@ case "${OS:-}:$(uname -s 2>/dev/null || echo unknown)" in
   Windows_NT:*|*:MINGW*|*:MSYS*|*:CYGWIN*)
     # Exclude adapter sourcemaps only; core map stays checked when present.
     for d in "${adapters[@]}"; do map_exclude+=(":!$d/dist/*.map"); done
+    map_exclude+=(":!plugins/nous-hermes/dist/*.map")
     mode="windows-adapter-maps-excluded"
     ;;
 esac
@@ -72,6 +86,24 @@ if [ -n "$untracked" ]; then
   status=1
 fi
 
+
+# Official Nous Hermes bridge (Python shim + self-contained Node bridge inlining @neurostrata/plugin-core).
+# Source-of-truth is plugins/nous-hermes/index.ts; dist is committed and rebuilt above.
+if [ -f plugins/nous-hermes/index.ts ]; then
+  echo "check-plugin-dist-drift: validating rebuilt nous-hermes bridge dist"
+  nous_expected="bridge.mjs index.d.ts index.d.ts.map index.js index.js.map"
+  nous_actual=$(cd plugins/nous-hermes/dist && find . -maxdepth 1 -type f | sed 's|^\./||' | sort | tr '\n' ' ')
+  if [ "$nous_actual" != "$nous_expected " ]; then
+    echo "::error::plugins/nous-hermes emits [$nous_actual], expected [$nous_expected]" >&2
+    status=1
+  fi
+  node --check plugins/nous-hermes/dist/bridge.mjs || { echo "::error::plugins/nous-hermes/dist/bridge.mjs does not parse" >&2; status=1; }
+  node --check plugins/nous-hermes/dist/index.js || { echo "::error::plugins/nous-hermes/dist/index.js does not parse" >&2; status=1; }
+  if ! cmp -s plugins/nous-hermes/dist/index.js plugins/nous-hermes/dist/bridge.mjs; then
+    echo "::error::plugins/nous-hermes/dist/bridge.mjs differs from dist/index.js" >&2
+    status=1
+  fi
+fi
 # Per-adapter artifact set and parse checks (#746 F0463/F0601): each layer must
 # emit exactly its four tracked artifacts, each bundle must parse, and each
 # sourcemap must embed THIS core source -- so a stale adapter fails by name

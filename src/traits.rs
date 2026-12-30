@@ -283,25 +283,13 @@ pub fn meaning_rank(evidence: &Option<Vec<SearchEvidence>>) -> Option<usize> {
     })
 }
 
-/// Moves the `MEANING_KEPT` results with the best meaning rank among those
-/// `eligible` accepts to the front, best first, keeping the order of the rest.
-/// For callers that pick a few rows of their own kind from a search page.
-pub fn put_meaning_kept_first(
-    results: &mut Vec<SearchResult>,
-    eligible: impl Fn(&SearchResult) -> bool,
-) {
-    put_best_ranked_first(results, |r| {
-        eligible(r).then(|| meaning_rank(&r.evidence)).flatten()
-    });
-}
-
-/// Moves the `MEANING_KEPT` items with the best `rank` to the front, best
-/// first, keeping the order of the rest; items without a rank stay put.
-pub fn put_best_ranked_first<T>(items: &mut Vec<T>, rank: impl Fn(&T) -> Option<usize>) {
+/// Moves the `MEANING_KEPT` results with the best meaning rank to the front,
+/// best first; the other results keep their relative order behind them.
+pub fn put_meaning_kept_first(items: &mut Vec<SearchResult>) {
     let mut ranked: Vec<(usize, usize)> = items
         .iter()
         .enumerate()
-        .filter_map(|(i, r)| rank(r).map(|rank| (rank, i)))
+        .filter_map(|(i, r)| meaning_rank(&r.evidence).map(|rank| (rank, i)))
         .collect();
     ranked.sort();
     let front: Vec<usize> = ranked
@@ -312,8 +300,9 @@ pub fn put_best_ranked_first<T>(items: &mut Vec<T>, rank: impl Fn(&T) -> Option<
     if front.is_empty() {
         return;
     }
-    let mut slots: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
-    let mut out: Vec<T> = front.iter().filter_map(|&i| slots[i].take()).collect();
+    let mut slots: Vec<Option<SearchResult>> =
+        std::mem::take(items).into_iter().map(Some).collect();
+    let mut out: Vec<SearchResult> = front.iter().filter_map(|&i| slots[i].take()).collect();
     out.extend(slots.into_iter().flatten());
     *items = out;
 }

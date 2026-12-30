@@ -84,7 +84,7 @@ When this project is joined to a SynapticMesh (`neurostrata-mcp synaptic-mesh st
 ## 4. Bootstrapping & Ingestion
 
 - **Docs:** If `.NeuroStrata/docs/` is missing, call `neurostrata_bootstrap` (new project) or `neurostrata_task_setup` (existing project) and follow the returned instructions — they carry the AGENTS.md template and the first mandatory Goal.
-- **Zero-Touch Harness Plugin Auto-Install:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`) from environment and project markers and installs/wires the zero-dependency plugin bundle under `.NeuroStrata/plugins/<harness>/` with zero user involvement.
+- **Zero-Touch Harness Plugin Auto-Install:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`, `antigravity`, `cursor`, `kiro`, `pi`, `muse`, `fx`) from environment and project markers and installs/wires the plugin with zero user involvement. JS harnesses install under `.NeuroStrata/plugins/<harness>/` (Antigravity wires `.agents/hooks.json`; Cursor/Grok Build wires `.cursor/hooks.json`; Kiro wires `.kiro/hooks/neurostrata.json`; Pi wires `.pi/extensions/neurostrata.js`; Muse Code wires `.muse/hooks.json`; `fx` operates in skills + MCP mode with no hook runtime); official Nous Hermes installs a Python shim + self-contained Node bridge under the active Hermes profile (`HERMES_HOME` / `~/.hermes/plugins/neurostrata/`, or `.hermes/plugins/neurostrata/` when no profile exists; Node.js >=22.13 required; missing/too-old Node is reported and install is skipped).
 - **AST Ingestion:** On fresh install, entering a new codebase, or after structural changes, proactively ingest the AST using `neurostrata_ingest_directory` (or `neurostrata-mcp ingest ...`), followed by `neurostrata-mcp export-graph` to refresh the UI.
 
 ## 5. Global Database & Daemon Security Constraints (Safety)
@@ -99,6 +99,7 @@ When this project is joined to a SynapticMesh (`neurostrata-mcp synaptic-mesh st
 
 - **Containers:** ALWAYS use `podman` and `podman-compose`. NEVER use `docker`.
 - **Data Formats:** ALWAYS prefer strict JSON and JSON Schema over YAML, TOML, or their derivatives.
+- **Python:** Python is forbidden for NeuroStrata product/core implementation. **Exception:** thin harness-plugin shims may use Python only when the target harness plugin API requires Python (currently official Nous Hermes / hermesagent.com). Such shims must delegate behavior to canonical TS core/bridge and must not duplicate NeuroStrata business logic. Python shim code must use stdlib only (no pip/runtime deps).
 - **Non-Interactive Shells:** ALWAYS use non-interactive flags (e.g., `cp -f`, `rm -rf`, `apt-get -y`) to avoid hanging the agent on confirmation prompts.
 
 ## 7. Cost Management & Async Delegation

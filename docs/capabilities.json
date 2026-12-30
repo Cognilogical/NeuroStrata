@@ -176,13 +176,8 @@
     },
     {
       "id": "harness-plugin-session-stamp",
-      "claim": "Hermes and OpenClaw plugin hooks stamp the harness's own session id and agent id on NeuroStrata tool calls, overriding caller-supplied values, and return updatedInput when only the session id changed.",
+      "claim": "OpenClaw plugin hooks stamp the harness's own session id and agent id on NeuroStrata tool calls, overriding caller-supplied values, and return updatedInput when only the session id changed. (Hermes uses a Python shim + Node bridge; session stamping is not implemented in the v1 bridge.)",
       "entrypoints": [
-        {
-          "kind": "ts_fn",
-          "file": "plugins/hermes/index.ts",
-          "symbol": "handleHookEvent"
-        },
         {
           "kind": "ts_fn",
           "file": "plugins/openclaw/index.ts",
@@ -190,11 +185,6 @@
         }
       ],
       "write_path": [
-        {
-          "kind": "ts_fn",
-          "file": "plugins/hermes/index.ts",
-          "symbol": "handleHookEvent"
-        },
         {
           "kind": "ts_fn",
           "file": "plugins/openclaw/index.ts",
@@ -210,13 +200,13 @@
       ],
       "witness": {
         "runner": "node-test",
-        "target": "plugins/hermes",
+        "target": "plugins/openclaw",
         "test": "790: PreToolUse stamps the host session id and keeps the worktree"
       },
       "persistence": null,
       "mutation": {
         "patch": "tests/capability-mutations/harness-plugin-session-stamp.patch",
-        "expected_failure": "HARNESS_SESSION_STAMP_WITNESS"
+        "expected_failure": "790: PreToolUse stamps the host session id and keeps the worktree"
       },
       "docs": ["docs/extend/harness-plugins.md"]
     },
