@@ -1,6 +1,6 @@
 # Capture: save the user's lasting instructions, by wording alone
 
-Status: design, revision 8 (after a Codex review of revision 7). On 30 Dec 2026 the user chose to change the
+Status: design, revision 9 (after a Codex review of revision 8). The user approved revision 8 as written on 30 Dec 2026; revision 9 settles that review with the calls listed at the end, for the user to check. On 30 Dec 2026 the user chose to change the
 wording only: no hook and no line on every prompt. Revisions 1-6 (pending
 rows, a daemon detector, a reminder on every prompt) are dropped; the
 reasons are under Approaches considered. No code yet.
@@ -67,7 +67,7 @@ ones. Both cover saving, superseding and what not to save as a rule.
 > rule, workflow or constraint meant to hold beyond the current task
 > ("always…", "never…", "from now on…", or a correction of how you work),
 > save it in the same turn as a `rule` with `neurostrata_add_memory`, keeping
-> their words and their reason, or supersede the rule it changes with
+> their words and their reason, or supersede the stored rule it changes with
 > `neurostrata_supersede_memory`. Don't save one-off requests, choices,
 > approvals or questions as rules.
 
@@ -89,7 +89,7 @@ going to memory as today.
 | Installed AGENTS.md template, section 4 (`src/task/mod.rs`) | new installs only | The paragraph, as a bullet under "Memory, Knowledge Base". |
 | Snapshot digest (`src/task/mod.rs`, the "General-Purpose Project Memory" line) | sessions that call `neurostrata_get_snapshot` | The short form, as its own line. |
 | `neurostrata_add_memory` description (`src/server.rs`) | every agent that sees the tool | The short form, after "Store a domain fact…". |
-| `.agents/skills/neurostrata/SKILL.md` | agents that load the skill | The paragraph, where the skill says what to store. |
+| `.agents/skills/neurostrata/SKILL.md` | agents that load the skill | The paragraph, as a bullet after "Pointer-Wiki Engrams & Anchors" in section 4. |
 
 What reaches whom: bootstrap writes AGENTS.md with `overwrite: false`, so
 existing installs keep their old AGENTS.md. A session that starts with a
@@ -99,15 +99,18 @@ goes there.
 
 ## What the agent does with each outcome
 
-The existing tools already behave as below; this change adds no code path.
+This change adds no code path; the agent follows what the existing tools
+reply. The wording only asks for the save. Three points the wording relies on:
 
-| Case | What the agent sees | What it does |
-| --- | --- | --- |
-| A rule already says the same | `add_memory` lists the nearest rules in its reply | Keeps one: supersedes the stored rule with the new words, then archives the duplicate, as the reply asks |
-| The instruction changes a stored rule | The nearest rules in the reply, or a search | Supersedes that rule by id with the full new text |
-| The write fails (daemon down, store busy) | An error from the tool | Tells the user the rule was not saved; doesn't claim it was |
-| Unsure which project the rule belongs to | | Saves to the session's project namespace; a rule for every project goes to `global` only if the user says so |
-| Two corrections in one message | | One rule per topic |
+- **Already stored:** if an active rule already says the same, nothing more
+  is needed; that counts as captured. The agent acts on the nearest-rules
+  list in the `add_memory` reply only as the reply asks, and archives only a
+  row it has confirmed is an extra copy.
+- **A matching fact:** supersede keeps a row's type, so an instruction that
+  matches a stored fact is saved as a new rule; the fact stays.
+- **An unclear outcome:** if a write errors, or replies after an error, the
+  agent re-reads before it retries and tells the user whether the rule was
+  saved, refused or unconfirmed, never that it was saved when it doesn't know.
 
 ## Measurement
 
@@ -122,17 +125,27 @@ The existing tools already behave as below; this change adds no code path.
   metric, kept for a like-for-like comparison; (2) verified capture, where a
   rule saved or superseded in the same turn states the instruction. December
   is rescored on metric 2 before the comparison.
-- **Only sessions on the new build:** a session counts only if its
-  `neurostrata_add_memory` description carries the short form, read from the
-  session log.
+- **Only sessions on the new build:** a session counts only if it started
+  after the installed build that carries the change, by the session file's
+  first timestamp and the install date recorded with the build.
+- **Scoring, frozen in the kit before the after-run:** a turn runs from one
+  user message to the next. A labeled message counts as captured under
+  metric 2 if, in its turn, an active rule already stated it or a rule
+  saved or superseded in that turn states one of its instructions; a
+  message with two instructions counts once, as captured if either is.
+  December is rescored with the same script.
 - **Reproducible:** the replay script, the detector revision used to split
   the samples, and the labeling prompt are committed with the recall harness
   before the first after-run.
-- **Next step if it falls short:** if real instructions are still missed at
-  about the December rate, bring the every-prompt reminder (revision 6) back
-  to the user with these numbers. December has only 16 real instructions, so
-  a small change won't show clearly. Two to three weeks of sessions are
-  needed.
+- **Decision rule:** wording is a hypothesis, not a proven cause.
+  - Too few to read: fewer than 30 labeled real or borderline messages in the
+    after-sample. Keep collecting.
+  - Keep the change: metric 2 on real and borderline messages rises at least
+    15 points over December's rescored rate, and noise saves stay at or below
+    December's 16% (29 of 184).
+  - Falls short: no rise of 15 points with enough messages. Bring the
+    every-prompt reminder (revision 6) back to the user with the numbers.
+  - Noise saves above 16%: report it and tighten the "don't save" sentence.
 
 ## Tests
 
@@ -144,6 +157,8 @@ The existing tools already behave as below; this change adds no code path.
 - One test reads the repository's `AGENTS.md` and the embedded
   `SKILL.md` and asserts each holds the paragraph once, so authored files
   cannot drift.
+- Replay fixtures cover: a save in the turn, a rule already stored, an
+  errored call, two instructions in one message, and a resumed session.
 
 ## Constraints
 
@@ -177,7 +192,30 @@ The existing tools already behave as below; this change adds no code path.
 - Short forms differed: one short form, word for word.
 - Authored files untested: a test covers AGENTS.md and SKILL.md.
 
+## Review findings settled (revision 8 review), as Claude's calls
+
+- Exposure from the tool description in logs isn't possible: sessions are
+  picked by start time against the install date instead.
+- The outcome table promised behavior the tools don't have: replaced by
+  "follow the reply", with the three points above.
+- Superseding a fact can't make a rule: supersede now names stored rules;
+  a matching fact gets a new rule beside it.
+- A failed reply can follow a saved write: saved, refused or unconfirmed,
+  re-read before retrying.
+- No scoring contract: turn boundaries, per-message scoring and fixtures are
+  fixed above.
+- The task-agent definition (`.agents/agents/NeuroStrata-Task.md`) is left
+  unchanged: subagents don't receive the user's messages, and two agents
+  saving the same instruction would double the rule.
+- The skill fallback is removed.
+- No decision threshold: the decision rule above sets the minimum sample,
+  the rise needed and the noise limit.
+
+Calls for the user to check: an already-stored rule counts as captured; a
+matching fact gets a new rule beside it; subagents don't capture; the
+thresholds (30 messages, 15 points, 16% noise).
+
 ## Left to the builder
 
 - The exact place of the bullet in each file, and line wrapping.
-- Whether SKILL.md has a natural spot; if not, a short "What to store" line.
+- Nothing else: the SKILL.md spot is fixed above.
