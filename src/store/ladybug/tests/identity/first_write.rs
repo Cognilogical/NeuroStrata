@@ -527,3 +527,17 @@ fn a_symlink_to_a_config_folder_name_is_refused() {
         "the guard refused it: {err:#}"
     );
 }
+
+/// A config folder that is a symlink (say to another store's folder) is
+/// refused, so two test stores never share one embedder config.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_config_folder_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let other = dir.path().join("b.embed-config");
+    std::fs::create_dir(&other).expect("other store's folder");
+    std::os::unix::fs::symlink(&other, dir.path().join("a.embed-config")).expect("symlink");
+    let err = crate::store::ladybug::lifecycle::test_embed_config_dir(&dir.path().join("a"))
+        .expect_err("a symlinked config folder must be refused");
+    assert!(format!("{err:#}").contains("is a symlink"), "{err:#}");
+}

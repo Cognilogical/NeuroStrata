@@ -81,7 +81,16 @@ pub(in crate::store::ladybug) fn test_embed_config_dir(
     }
     let mut dir_name = names.pop().expect("the canonical name");
     dir_name.push(SUFFIX);
-    Ok(canonical.with_file_name(dir_name))
+    let config = canonical.with_file_name(dir_name);
+    // A config folder that is a symlink could be another store's folder, and
+    // two stores sharing one config bring back the deletion race.
+    if std::fs::symlink_metadata(&config).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!(
+            "test embedder config folder {} is a symlink; a test store keeps its own folder",
+            config.display()
+        );
+    }
+    Ok(config)
 }
 
 impl LadybugStore {
