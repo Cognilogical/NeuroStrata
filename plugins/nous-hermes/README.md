@@ -58,9 +58,10 @@ No in-memory authoritative state; durable state is daemon/file-backed.
 
 ## Install / Wiring
 
-Installed automatically by NeuroStrata MCP auto-install (`hooks install` / `get_snapshot` / `bootstrap`) to a single active location — preferring the active Hermes profile (`HERMES_HOME` or `~/.hermes/plugins/neurostrata/`, enabling `neurostrata` in `config.yaml` via validated YAML parsing), falling back to project-local `.hermes/plugins/neurostrata/` when no profile exists. Node.js >= 22.13 is required; missing/too-old Node is reported explicitly and install is skipped.
+Installed automatically by NeuroStrata MCP auto-install (`hooks install` / `get_snapshot` / `bootstrap`) to a single active location — preferring the active Hermes profile (`HERMES_HOME` or `~/.hermes/plugins/neurostrata/`, enabling `neurostrata` in `config.yaml` via a minimal comment-preserving YAML edit validated with `serde_yaml`), falling back to project-local `.hermes/plugins/neurostrata/` when no profile exists. Node.js >= 22.13 is required; missing/too-old Node is reported explicitly and install is skipped.
 
 Caveats:
 
 - Gateway-backed Hermes sessions load project-local plugins only when `HERMES_ENABLE_PROJECT_PLUGINS=1` is set (or when using the active `~/.hermes` / `HERMES_HOME` profile install).
-- `enable_hermes_plugin_in_config` round-trips `config.yaml` via `serde_yaml` (preserving semantics, not comments/formatting).
+- If both an active profile install and a project-local `.hermes/plugins/neurostrata/` copy exist, install emits a duplicate-install warning (regardless of `HERMES_ENABLE_PROJECT_PLUGINS`).
+- `enable_hermes_plugin_in_config` prefers a minimal comment-preserving YAML splice (append missing `plugins:` section or insert the enabled-list item). It accepts the candidate only when `serde_yaml` parses it and the parsed value matches the target document; otherwise it falls back to a full `serde_yaml` round-trip.

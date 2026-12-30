@@ -225,4 +225,269 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test('preToolUse returns JSON hookSpecificOutput.updatedInput for mcp__neurostrata__neurostrata_task_claim', async () => {
+    const daemon = await startMockDaemon(() => textRpc({}))
+    const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
+    try {
+      const res = await runRunner(
+        {
+          session_id: 'kiro-claim-1',
+          cwd: dir,
+          tool_name: 'mcp__neurostrata__neurostrata_task_claim',
+          tool_input: { namespace: 'TestNS', id: 'ns-123' }
+        },
+        { endpoint: daemon.endpoint, projectDir: dir, hookEvent: 'preToolUse' }
+      )
+      assert.equal(res.code, 0)
+      const out = JSON.parse(res.stdout.trim())
+      assert.equal(out.hookSpecificOutput?.hookEventName, 'PreToolUse')
+      assert.equal(out.hookSpecificOutput?.permissionDecision, 'allow')
+      assert.equal(
+        out.hookSpecificOutput?.updatedInput?.session_id,
+        'kiro-claim-1'
+      )
+      assert.equal(
+        typeof out.hookSpecificOutput?.updatedInput?.worktree,
+        'string'
+      )
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('preToolUse routes execute_pwsh to guard and blocks with exit 2 on deny', async () => {
+    const daemon = await startMockDaemon((rpc) => {
+      if (rpc?.params?.name === 'neurostrata_guard_validate') {
+        return textRpc({
+          verdict: {
+            bucket: 'DeterministicReject',
+            reasons: ['Claim a task first'],
+            constraints: []
+          }
+        })
+      }
+      return textRpc({})
+    })
+    const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
+    try {
+      const res = await runRunner(
+        {
+          session_id: 'kiro-pwsh-1',
+          cwd: dir,
+          tool_name: 'execute_pwsh',
+          tool_input: { script: 'Remove-Item -Recurse -Force ./tmp' }
+        },
+        { endpoint: daemon.endpoint, projectDir: dir, hookEvent: 'preToolUse' }
+      )
+      assert.equal(res.code, 2)
+      assert.match(res.stderr, /Claim a task first/)
+      const guard = daemon.calls.find(
+        (c) => c?.params?.name === 'neurostrata_guard_validate'
+      )
+      assert.ok(guard, 'must call guard')
+      assert.equal(guard.params.arguments.action_type, 'bash')
+      assert.equal(guard.params.arguments.is_mutating, true)
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('preToolUse injects subagent prompt for use_subagent and invoke_sub_agent', async () => {
+    const injection =
+      '### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)\n- Task ID: `ns-99`'
+    const daemon = await startMockDaemon((rpc) => {
+      if (rpc?.params?.name === 'neurostrata_task_list') {
+        return textRpc({
+          tasks: [
+            {
+              id: 'ns-99',
+              status: 'in_progress',
+              session_id: 'kiro-sub-1',
+              subagent_prompt_injection: injection
+            }
+          ],
+          golden_rules_prompt: injection
+        })
+      }
+      return textRpc({})
+    })
+    const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
+    try {
+      for (const toolName of ['use_subagent', 'invoke_sub_agent']) {
+        const res = await runRunner(
+          {
+            session_id: 'kiro-sub-1',
+            cwd: dir,
+            tool_name: toolName,
+            tool_input: { prompt: 'Inspect repo' }
+          },
+          {
+            endpoint: daemon.endpoint,
+            projectDir: dir,
+            hookEvent: 'preToolUse'
+          }
+        )
+        assert.equal(res.code, 0, `${toolName} should exit 0`)
+        const out = JSON.parse(res.stdout.trim())
+        assert.equal(out.hookSpecificOutput?.hookEventName, 'PreToolUse')
+        assert.equal(out.hookSpecificOutput?.permissionDecision, 'allow')
+        const updatedPrompt = out.hookSpecificOutput?.updatedInput?.prompt
+        assert.match(
+          updatedPrompt ?? '',
+          /NeuroStrata Task & Graph Context/,
+          toolName
+        )
+        assert.match(updatedPrompt ?? '', /Inspect repo/, toolName)
+      }
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('postToolUse emits structured JSON hookSpecificOutput.additionalContext when non-empty', async () => {
+    const daemon = await startMockDaemon((rpc) => {
+      if (rpc?.params?.name === 'neurostrata_session_report') {
+        return textRpc({ ok: true })
+      }
+      if (rpc?.params?.name === 'neurostrata_memories_for_file') {
+        return textRpc({
+          memories: [
+            {
+              id: 'rule-1',
+              memory_type: 'rule',
+              content: 'Always check graph before editing.'
+            }
+          ]
+        })
+      }
+      return textRpc({})
+    })
+    const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
+    try {
+      mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(dir, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({
+          namespace: 'TestNS',
+          golden_rules: ['[rule] k1: Kiro Golden Rule']
+        })
+      )
+      const res = await runRunner(
+        {
+          session_id: 'kiro-post-1',
+          cwd: dir,
+          tool_name: 'fs_read',
+          tool_input: { path: join(dir, 'README.md') },
+          tool_response: 'hello'
+        },
+        { endpoint: daemon.endpoint, projectDir: dir, hookEvent: 'postToolUse' }
+      )
+      assert.equal(res.code, 0)
+      if (res.stdout.trim()) {
+        const out = JSON.parse(res.stdout.trim())
+        assert.equal(out.hookSpecificOutput?.hookEventName, 'PostToolUse')
+        assert.equal(typeof out.hookSpecificOutput?.additionalContext, 'string')
+        assert.ok(out.hookSpecificOutput.additionalContext.length > 0)
+      } else {
+        // No working-set frame produced; ensure we at least didn't emit plain text
+        assert.equal(res.stdout, '')
+      }
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('PascalCase --event triggers work for SessionStart/PreToolUse/PostToolUse/Stop and agentSpawn alias', async () => {
+    const daemon = await startMockDaemon((rpc) => {
+      if (rpc?.params?.name === 'neurostrata_guard_validate') {
+        return textRpc({
+          verdict: {
+            bucket: 'DeterministicAllow',
+            reasons: [],
+            constraints: []
+          }
+        })
+      }
+      return textRpc({ ok: true })
+    })
+    const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
+    try {
+      mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(dir, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({
+          namespace: 'TestNS',
+          golden_rules: ['[rule] p1: PascalCase']
+        })
+      )
+
+      const start = await runRunner(
+        { session_id: 'kiro-pc-1', cwd: dir },
+        {
+          endpoint: daemon.endpoint,
+          projectDir: dir,
+          hookEventArg: 'SessionStart'
+        }
+      )
+      assert.equal(start.code, 0)
+      assert.match(start.stdout, /PascalCase/)
+
+      const pre = await runRunner(
+        {
+          session_id: 'kiro-pc-1',
+          cwd: dir,
+          tool_name: 'execute_bash',
+          tool_input: { command: 'git status' }
+        },
+        {
+          endpoint: daemon.endpoint,
+          projectDir: dir,
+          hookEventArg: 'PreToolUse'
+        }
+      )
+      assert.equal(pre.code, 0)
+
+      const post = await runRunner(
+        {
+          session_id: 'kiro-pc-1',
+          cwd: dir,
+          tool_name: 'fs_read',
+          tool_input: { path: join(dir, 'README.md') },
+          tool_response: 'ok'
+        },
+        {
+          endpoint: daemon.endpoint,
+          projectDir: dir,
+          hookEventArg: 'PostToolUse'
+        }
+      )
+      assert.equal(post.code, 0)
+
+      const stop = await runRunner(
+        { session_id: 'kiro-pc-1', cwd: dir },
+        { endpoint: daemon.endpoint, projectDir: dir, hookEventArg: 'Stop' }
+      )
+      assert.equal(stop.code, 0)
+      assert.equal(stop.stdout.trim(), '{}')
+
+      const alias = await runRunner(
+        { session_id: 'kiro-pc-1', cwd: dir },
+        {
+          endpoint: daemon.endpoint,
+          projectDir: dir,
+          hookEventArg: 'agentSpawn'
+        }
+      )
+      assert.equal(alias.code, 0)
+      assert.match(alias.stdout, /PascalCase/)
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

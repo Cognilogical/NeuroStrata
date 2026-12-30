@@ -311,7 +311,7 @@ async function main() {
     }
     out = {}
   } else if (lower === 'stop') {
-    const reply = await handler({
+    await handler({
       ...event,
       hook_event_name: 'Stop',
       session_id: sessionId,
@@ -326,15 +326,7 @@ async function main() {
         true
       )
     }
-    if (reply && typeof reply === 'object' && reply.decision === 'block') {
-      out = {
-        followup_message:
-          asString(reply.reason) ??
-          'NeuroStrata task gate requires attention before stopping.'
-      }
-    } else {
-      out = {}
-    }
+    out = {}
   }
 
   await writeStdout(JSON.stringify(out))
@@ -348,7 +340,8 @@ main().catch(async (err) => {
   if (
     failed === 'pretooluse' ||
     failed === 'beforeshellexecution' ||
-    failed === 'beforemcpexecution'
+    failed === 'beforemcpexecution' ||
+    failed === 'beforereadfile'
   ) {
     await writeStdout(
       JSON.stringify({

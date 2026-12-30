@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  symlinkSync,
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -389,5 +390,93 @@ describe('@neurostrata/antigravity-plugin cli-hook contract', () => {
       undefined
     )
     assert.deepEqual(out, { CommandLine: 'echo safe' })
+  })
+
+  test('symlinked cli-hook.mjs entrypoint executes main and emits valid JSON', async () => {
+    const daemon = await startMockDaemon(() => textRpc({}))
+    const dir = mkdtempSync(join(tmpdir(), 'ns-agy-sym-'))
+    try {
+      const runnerDir = join(dir, '.NeuroStrata', 'plugins', 'antigravity')
+      mkdirSync(join(runnerDir, 'dist'), { recursive: true })
+      copyFileSync(
+        join(HERE, 'dist', 'index.js'),
+        join(runnerDir, 'dist', 'index.js')
+      )
+      copyFileSync(join(HERE, 'cli-hook.mjs'), join(runnerDir, 'cli-hook.mjs'))
+      writeFileSync(
+        join(runnerDir, 'package.json'),
+        JSON.stringify({ type: 'module' })
+      )
+      writeFileSync(
+        join(runnerDir, 'neurostrata.json'),
+        JSON.stringify({ id: 'neurostrata-antigravity', namespace: 'TestNS' })
+      )
+      const fetchShim = join(runnerDir, 'fetch-shim.mjs')
+      writeFileSync(
+        fetchShim,
+        'const realFetch = globalThis.fetch.bind(globalThis);\n' +
+          `globalThis.fetch = (_url, opts) => realFetch(${JSON.stringify(daemon.endpoint)}, opts);\n`
+      )
+
+      const symlinkRoot = join(dir, 'symlink-root')
+      symlinkSync(join(dir, '.NeuroStrata'), symlinkRoot, 'dir')
+      const symlinkRunner = join(
+        symlinkRoot,
+        'plugins',
+        'antigravity',
+        'cli-hook.mjs'
+      )
+
+      const res = await new Promise((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          ['--import', pathToFileURL(fetchShim).href, symlinkRunner],
+          {
+            cwd: dir,
+            env: { ...process.env, NEUROSTRATA_NAMESPACE: 'TestNS' },
+            stdio: ['pipe', 'pipe', 'pipe']
+          }
+        )
+        let stdout = ''
+        let stderr = ''
+        child.stdout.on('data', (d) => (stdout += d))
+        child.stderr.on('data', (d) => (stderr += d))
+        child.on('error', reject)
+        child.on('close', (code) => {
+          try {
+            resolve({
+              code,
+              stderr,
+              stdout,
+              json: stdout.trim() ? JSON.parse(stdout) : null
+            })
+          } catch (e) {
+            reject(
+              new Error(
+                `invalid stdout JSON (${e}): ${stdout}\nstderr: ${stderr}`
+              )
+            )
+          }
+        })
+        child.stdin.end(
+          JSON.stringify({
+            hookEventName: 'PostToolUse',
+            conversationId: 'agy-symlink-1',
+            cwd: dir,
+            toolCall: {
+              id: 'tc-sym-1',
+              name: 'read_file',
+              args: { Path: join(dir, 'README.md') }
+            }
+          })
+        )
+      })
+
+      assert.equal(res.code, 0)
+      assert.deepEqual(res.json, {})
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

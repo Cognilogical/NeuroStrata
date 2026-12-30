@@ -53,7 +53,7 @@ function makeFakePi() {
 }
 
 describe('@neurostrata/pi-plugin native extension contract', () => {
-  test('registers session_start, before_agent_start, tool_call, tool_result, session_shutdown and blocks unguarded bash', async () => {
+  test('registers session_start, before_agent_start, tool_call, tool_result, agent_end, session_shutdown and blocks unguarded bash', async () => {
     const daemon = await startMockDaemon((rpc) => {
       if (rpc?.params?.name === 'neurostrata_guard_validate') {
         return textRpc({
@@ -78,6 +78,7 @@ describe('@neurostrata/pi-plugin native extension contract', () => {
         'before_agent_start',
         'tool_call',
         'tool_result',
+        'agent_end',
         'session_shutdown'
       ]) {
         assert.ok(pi.handlers.has(ev), `missing Pi handler ${ev}`)
@@ -143,6 +144,33 @@ describe('@neurostrata/pi-plugin native extension contract', () => {
         { cwd: dir, sessionId: 'pi-ses-3' }
       )
       assert.match(res?.additionalContext ?? '', /Pi Golden Rule/)
+    } finally {
+      await daemon.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('agent_end invokes Stop hook and working-set turn boundary cleanly', async () => {
+    const daemon = await startMockDaemon((rpc) => {
+      if (rpc?.params?.name === 'neurostrata_guard_validate') {
+        return textRpc({ verdict: { bucket: 'DeterministicAllow' } })
+      }
+      return textRpc({ ok: true })
+    })
+    const dir = mkdtempSync(join(tmpdir(), 'ns-pi-'))
+    try {
+      const pi = makeFakePi()
+      neurostrataPiExtension(pi, {
+        namespace: 'TestNS',
+        endpoint: daemon.endpoint
+      })
+      const res = await pi.handlers.get('agent_end')(
+        { turn_id: 'turn-1', event_id: 'evt-1' },
+        { cwd: dir, sessionId: 'pi-ses-stop-1' }
+      )
+      assert.equal(res, undefined)
+      // Handler should have been invoked as Stop (no throw) and turn boundary ran cleanly.
+      // Guard/other daemon calls may occur; the key contract is clean completion.
     } finally {
       await daemon.close()
       rmSync(dir, { recursive: true, force: true })

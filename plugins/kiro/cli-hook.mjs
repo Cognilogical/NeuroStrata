@@ -105,28 +105,79 @@ function normalizeKiroTool(event) {
     event?.tool_input ?? event?.toolInput ?? event?.input ?? event?.args
   )
   const lower = rawName.toLowerCase()
-  if (lower === 'execute_bash' || lower === 'shell') {
-    const cmd = asString(rawInput.command) ?? asString(rawInput.cmd)
+  let promptSourceKey = null
+  let cmdSourceKey = null
+
+  if (
+    lower === 'execute_bash' ||
+    lower === 'shell' ||
+    lower === 'execute_pwsh'
+  ) {
+    if (typeof rawInput.command === 'string') cmdSourceKey = 'command'
+    else if (typeof rawInput.cmd === 'string') cmdSourceKey = 'cmd'
+    else if (typeof rawInput.script === 'string') cmdSourceKey = 'script'
+    const cmd =
+      asString(rawInput.command) ??
+      asString(rawInput.cmd) ??
+      asString(rawInput.script)
     return {
       toolName: 'bash',
-      toolInput: { ...rawInput, ...(cmd ? { command: cmd } : {}) }
+      toolInput: { ...rawInput, ...(cmd ? { command: cmd } : {}) },
+      rawInput,
+      promptSourceKey,
+      cmdSourceKey
     }
   }
   if (lower === 'fs_write') {
     const fp = asString(rawInput.path) ?? asString(rawInput.file_path)
     return {
       toolName: 'write_file',
-      toolInput: { ...rawInput, ...(fp ? { path: fp } : {}) }
+      toolInput: { ...rawInput, ...(fp ? { path: fp } : {}) },
+      rawInput,
+      promptSourceKey,
+      cmdSourceKey
     }
   }
   if (lower === 'fs_read') {
     const fp = asString(rawInput.path) ?? asString(rawInput.file_path)
     return {
       toolName: 'read_file',
-      toolInput: { ...rawInput, ...(fp ? { path: fp } : {}) }
+      toolInput: { ...rawInput, ...(fp ? { path: fp } : {}) },
+      rawInput,
+      promptSourceKey,
+      cmdSourceKey
     }
   }
-  return { toolName: rawName, toolInput: { ...rawInput } }
+  if (
+    lower === 'use_subagent' ||
+    lower === 'invoke_sub_agent' ||
+    lower === 'invoke_subagent'
+  ) {
+    if (typeof rawInput.prompt === 'string') promptSourceKey = 'prompt'
+    else if (typeof rawInput.task === 'string') promptSourceKey = 'task'
+    else if (typeof rawInput.query === 'string') promptSourceKey = 'query'
+    else if (typeof rawInput.instructions === 'string')
+      promptSourceKey = 'instructions'
+    const prompt =
+      promptSourceKey !== null ? rawInput[promptSourceKey] : undefined
+    return {
+      toolName: 'subagent',
+      toolInput: {
+        ...rawInput,
+        ...(typeof prompt === 'string' ? { prompt } : {})
+      },
+      rawInput,
+      promptSourceKey,
+      cmdSourceKey
+    }
+  }
+  return {
+    toolName: rawName,
+    toolInput: { ...rawInput },
+    rawInput,
+    promptSourceKey,
+    cmdSourceKey
+  }
 }
 
 async function main() {
@@ -169,7 +220,8 @@ async function main() {
   const sessionId = sessionIdOf(event)
 
   if (lower === 'pretooluse') {
-    const { toolName, toolInput } = normalizeKiroTool(event)
+    const { toolName, toolInput, rawInput, promptSourceKey, cmdSourceKey } =
+      normalizeKiroTool(event)
     const reply = await handler({
       ...event,
       hook_event_name: 'PreToolUse',
@@ -190,8 +242,96 @@ async function main() {
       return
     }
     const ctx = asString(hook.additionalContext)
-    if (ctx) {
-      await writeStdout(`${ctx}\n`)
+    const updatedInput =
+      hook.updatedInput && typeof hook.updatedInput === 'object'
+        ? hook.updatedInput
+        : null
+    let mappedUpdatedInput = null
+    if (updatedInput) {
+      const mapped = { ...rawInput }
+      for (const [key, value] of Object.entries(updatedInput)) {
+        if (key === 'prompt') {
+          if (promptSourceKey) {
+            mapped[promptSourceKey] = value
+          } else if (rawInput.prompt !== undefined) {
+            mapped.prompt = value
+          } else {
+            // no prompt field existed natively; skip synthetic prompt
+          }
+          continue
+        }
+        if (key === 'command') {
+          if (cmdSourceKey) {
+            mapped[cmdSourceKey] = value
+          } else if (rawInput.command !== undefined) {
+            mapped.command = value
+          } else {
+            // synthetic command normalization (e.g. from script/cmd absent) - skip if not native
+          }
+          continue
+        }
+        mapped[key] = value
+      }
+      // Exclude synthetic normalization keys that did not change / were not native.
+      // If we added command/prompt only for core normalization and the native key
+      // was different, the mapping above wrote to the native key; remove synthetic
+      // keys that weren't present natively.
+      if (
+        promptSourceKey &&
+        promptSourceKey !== 'prompt' &&
+        rawInput.prompt === undefined
+      ) {
+        delete mapped.prompt
+      }
+      if (
+        cmdSourceKey &&
+        cmdSourceKey !== 'command' &&
+        rawInput.command === undefined
+      ) {
+        delete mapped.command
+      }
+      // For fs_write/fs_read we may have synthesized path from file_path; don't emit
+      // synthetic path if it wasn't native and wasn't changed.
+      if (
+        rawInput.path === undefined &&
+        typeof rawInput.file_path === 'string'
+      ) {
+        // path was synthesized; keep only if updatedInput explicitly changed path
+        if (!Object.prototype.hasOwnProperty.call(updatedInput, 'path')) {
+          delete mapped.path
+        }
+      }
+
+      const changed =
+        Object.keys(mapped).some(
+          (k) => JSON.stringify(mapped[k]) !== JSON.stringify(rawInput[k])
+        ) || Object.keys(rawInput).some((k) => !(k in mapped))
+      if (changed) {
+        mappedUpdatedInput = mapped
+      }
+    }
+
+    if (mappedUpdatedInput) {
+      await writeStdout(
+        `${JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'allow',
+            updatedInput: mappedUpdatedInput,
+            ...(ctx ? { additionalContext: ctx } : {})
+          }
+        })}\n`
+      )
+    } else if (ctx) {
+      await writeStdout(
+        `${JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'allow',
+            additionalContext: ctx
+          }
+        })}\n`
+      )
     }
     await mod.hookReplyWritten?.()
     return
@@ -258,14 +398,23 @@ async function main() {
       const text = await mod.workingSetInjection(scope, cycle, {
         subagent: isSubagentEvent(event)
       })
-      if (text) await writeStdout(`${text}\n`)
+      if (text) {
+        await writeStdout(
+          `${JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: 'PostToolUse',
+              additionalContext: text
+            }
+          })}\n`
+        )
+      }
     }
     await mod.hookReplyWritten?.()
     return
   }
 
   if (lower === 'stop' || lower === 'agentstop') {
-    const reply = await handler({
+    await handler({
       ...event,
       hook_event_name: 'Stop',
       session_id: sessionId,
@@ -280,18 +429,7 @@ async function main() {
         true
       )
     }
-    if (reply && typeof reply === 'object' && reply.decision === 'block') {
-      await writeStdout(
-        JSON.stringify({
-          decision: 'block',
-          reason:
-            asString(reply.reason) ??
-            'NeuroStrata task gate requires attention before stopping.'
-        })
-      )
-    } else {
-      await writeStdout('{}')
-    }
+    await writeStdout('{}')
     await mod.hookReplyWritten?.()
     return
   }

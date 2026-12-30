@@ -50,6 +50,11 @@ function projectDirOf(event, ctx) {
   return resolveHookProjectDir(HARNESS, { cwd })
 }
 
+function canonicalEventId(name, nativeId) {
+  const id = asString(nativeId)
+  return id ? `pi:${name}:${id}` : undefined
+}
+
 function workingSetScope(projectDir, sessionId) {
   if (!sessionId) return null
   try {
@@ -232,6 +237,36 @@ export default function neurostrataPiExtension(pi, options = {}) {
       subagent: isSubagentEvent(asRecord(event))
     })
     return text ? { additionalContext: text } : undefined
+  })
+
+  pi.on('agent_end', async (event, ctx) => {
+    const projectDir = projectDirOf(event, ctx)
+    await ensureInit(projectDir)
+    const sessionId = sessionIdOf(event, ctx)
+    await handler({
+      ...asRecord(event),
+      hook_event_name: 'Stop',
+      session_id: sessionId,
+      cwd: projectDir
+    })
+    if (hasWorkingSet) {
+      const scope = workingSetScope(projectDir, sessionId)
+      if (scope) {
+        await mod.runWorkingSetTurnBoundary(
+          scope,
+          canonicalEventId(
+            'stop',
+            event?.turn_id ??
+              event?.turnId ??
+              event?.event_id ??
+              event?.id ??
+              event?.execution_id
+          ),
+          asString(event?.turn_id ?? event?.turnId),
+          true
+        )
+      }
+    }
   })
 
   pi.on('session_shutdown', async (event, ctx) => {

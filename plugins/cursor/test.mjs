@@ -186,4 +186,70 @@ describe('@neurostrata/cursor-plugin cli-hook contract', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test('beforeReadFile fails closed with permission deny on runner error', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ns-cursor-'))
+    try {
+      const runnerDir = join(dir, '.NeuroStrata', 'plugins', 'cursor')
+      mkdirSync(join(runnerDir, 'dist'), { recursive: true })
+      writeFileSync(
+        join(runnerDir, 'dist', 'index.js'),
+        [
+          'export function initialize(){ throw new Error("boom"); }',
+          'export function readHarnessConfig(){ return {}; }',
+          'export function resolveHookProjectDir(){ return process.cwd(); }',
+          'export function usableNamespace(v){ return v; }',
+          'export function isSubagentEvent(){ return false; }',
+          'export default function(){}'
+        ].join('\n')
+      )
+      copyFileSync(join(HERE, 'cli-hook.mjs'), join(runnerDir, 'cli-hook.mjs'))
+      writeFileSync(
+        join(runnerDir, 'package.json'),
+        JSON.stringify({ type: 'module' })
+      )
+      writeFileSync(
+        join(runnerDir, 'neurostrata.json'),
+        JSON.stringify({ id: 'neurostrata-cursor', namespace: 'TestNS' })
+      )
+      const res = await new Promise((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [join(runnerDir, 'cli-hook.mjs')],
+          {
+            cwd: dir,
+            env: { ...process.env, NEUROSTRATA_NAMESPACE: 'TestNS' },
+            stdio: ['pipe', 'pipe', 'pipe']
+          }
+        )
+        let stdout = ''
+        let stderr = ''
+        child.stdout.on('data', (d) => (stdout += d))
+        child.stderr.on('data', (d) => (stderr += d))
+        child.on('error', reject)
+        child.on('close', (code) => {
+          resolve({
+            code,
+            stderr,
+            stdout,
+            json: stdout.trim() ? JSON.parse(stdout) : null
+          })
+        })
+        child.stdin.end(
+          JSON.stringify({
+            hook_event_name: 'beforeReadFile',
+            session_id: 'cur-read-1',
+            cwd: dir,
+            tool_name: 'Read',
+            tool_input: { file_path: join(dir, 'README.md') }
+          })
+        )
+      })
+      assert.equal(res.code, 0)
+      assert.equal(res.json.permission, 'deny')
+      assert.match(res.json.agent_message, /NeuroStrata hook runner failed/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

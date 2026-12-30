@@ -22,9 +22,8 @@ This adapter bundles `@neurostrata/plugin-core` into `dist/index.js` and ships
   without mutating tool outputs (`{}`).
 - **`PreInvocation`** — injects new working-set / file-touch context via
   `injectSteps` (debounced by working-set fingerprint).
-- **`Stop`** — turn-boundary hook; currently passes through `{}` (continue)
-  and runs the working-set turn boundary. `decision:"continue"` is wired for
-  future core stop-blocking hooks (honoring `continuationActive`).
+- **`Stop`** — turn-boundary hook; reports the Stop event to core and runs the
+  working-set turn boundary, then returns `{}`.
 
 ## Auto-Install
 

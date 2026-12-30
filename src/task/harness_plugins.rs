@@ -3449,6 +3449,118 @@ fn hermes_home_dir() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".hermes"))
 }
 
+fn splice_hermes_enabled_item(raw: &str, name: &str, orig: &serde_yaml::Value) -> Option<String> {
+    let plugins_map = orig
+        .as_mapping()
+        .and_then(|m| m.get(serde_yaml::Value::String("plugins".to_string())))
+        .and_then(serde_yaml::Value::as_mapping)?;
+    let enabled = plugins_map.get(serde_yaml::Value::String("enabled".to_string()));
+    match enabled {
+        None => {
+            let lines: Vec<&str> = raw.lines().collect();
+            let mut plugins_idx = None;
+            for (i, l) in lines.iter().enumerate() {
+                if l.trim_end() == "plugins:" && !l.starts_with(' ') && !l.starts_with('\t') {
+                    plugins_idx = Some(i);
+                    break;
+                }
+            }
+            let idx = plugins_idx?;
+            let mut out = String::new();
+            for (i, l) in lines.iter().enumerate() {
+                out.push_str(l);
+                out.push('\n');
+                if i == idx {
+                    out.push_str("  enabled:\n");
+                    out.push_str(&format!("    - {name}\n"));
+                }
+            }
+            if !raw.ends_with('\n') && out.ends_with('\n') {
+                out.pop();
+            }
+            Some(out)
+        }
+        Some(serde_yaml::Value::Sequence(seq)) => {
+            let lines: Vec<&str> = raw.lines().collect();
+            let mut enabled_idx = None;
+            for (i, l) in lines.iter().enumerate() {
+                let t = l.trim_end();
+                if t == "  enabled:" || t == "enabled:" {
+                    enabled_idx = Some(i);
+                    break;
+                }
+            }
+            let idx = enabled_idx?;
+            if seq.is_empty() {
+                if let Some(pos) = raw.find("enabled: []") {
+                    let mut out = raw.to_string();
+                    out.replace_range(
+                        pos..pos + "enabled: []".len(),
+                        &format!("enabled:\n    - {name}"),
+                    );
+                    return Some(out);
+                }
+                let mut out = String::new();
+                for (i, l) in lines.iter().enumerate() {
+                    out.push_str(l);
+                    out.push('\n');
+                    if i == idx {
+                        out.push_str(&format!("    - {name}\n"));
+                    }
+                }
+                if !raw.ends_with('\n') && out.ends_with('\n') {
+                    out.pop();
+                }
+                return Some(out);
+            }
+            let enabled_indent = lines[idx].len() - lines[idx].trim_start().len();
+            let mut last_item = idx;
+            let mut item_indent: Option<usize> = None;
+            for (i, l) in lines.iter().enumerate().skip(idx + 1) {
+                let trimmed = l.trim_start();
+                let indent = l.len() - trimmed.len();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with("- ") && indent > enabled_indent {
+                    last_item = i;
+                    item_indent = Some(indent);
+                    continue;
+                }
+                if indent <= enabled_indent && !trimmed.starts_with("- ") {
+                    break;
+                }
+            }
+            let indent_str = item_indent
+                .map(|n| " ".repeat(n))
+                .unwrap_or_else(|| "    ".to_string());
+            let mut out = String::new();
+            for (i, l) in lines.iter().enumerate() {
+                out.push_str(l);
+                out.push('\n');
+                if i == last_item {
+                    out.push_str(&format!("{indent_str}- {name}\n"));
+                }
+            }
+            if !raw.ends_with('\n') && out.ends_with('\n') {
+                out.pop();
+            }
+            Some(out)
+        }
+        Some(_) => None,
+    }
+}
+
+fn splice_hermes_missing_plugins_section(raw: &str, name: &str) -> String {
+    let mut out = raw.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("plugins:\n  enabled:\n");
+    out.push_str(&format!("    - {name}\n"));
+    out
+}
+
 fn enable_hermes_plugin_in_config(config_path: &Path, name: &str, warnings: &mut Vec<String>) {
     let raw = match std::fs::read_to_string(config_path) {
         Ok(s) => s,
@@ -3457,7 +3569,7 @@ fn enable_hermes_plugin_in_config(config_path: &Path, name: &str, warnings: &mut
             return;
         }
     };
-    let mut doc: serde_yaml::Value = if raw.trim().is_empty() {
+    let orig: serde_yaml::Value = if raw.trim().is_empty() {
         serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
     } else {
         match serde_yaml::from_str(&raw) {
@@ -3472,6 +3584,8 @@ fn enable_hermes_plugin_in_config(config_path: &Path, name: &str, warnings: &mut
             }
         }
     };
+    let mut doc = orig.clone();
+
     let Some(root) = doc.as_mapping_mut() else {
         warnings.push(format!(
             "hermes config {} root is not a YAML mapping; leaving untouched",
@@ -3481,7 +3595,8 @@ fn enable_hermes_plugin_in_config(config_path: &Path, name: &str, warnings: &mut
     };
     let plugins_key = serde_yaml::Value::String("plugins".to_string());
     let enabled_key = serde_yaml::Value::String("enabled".to_string());
-    if matches!(root.get(&plugins_key), None | Some(serde_yaml::Value::Null)) {
+    let plugins_missing = matches!(root.get(&plugins_key), None | Some(serde_yaml::Value::Null));
+    if plugins_missing {
         root.insert(
             plugins_key.clone(),
             serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
@@ -3494,10 +3609,11 @@ fn enable_hermes_plugin_in_config(config_path: &Path, name: &str, warnings: &mut
         ));
         return;
     };
-    if matches!(
+    let enabled_missing = matches!(
         plugins_map.get(&enabled_key),
         None | Some(serde_yaml::Value::Null)
-    ) {
+    );
+    if enabled_missing {
         plugins_map.insert(enabled_key.clone(), serde_yaml::Value::Sequence(Vec::new()));
     }
     let Some(enabled_seq) = plugins_map
@@ -3514,7 +3630,8 @@ fn enable_hermes_plugin_in_config(config_path: &Path, name: &str, warnings: &mut
         return;
     }
     enabled_seq.push(serde_yaml::Value::String(name.to_string()));
-    let serialized = match serde_yaml::to_string(&doc) {
+
+    let rendered_fallback = match serde_yaml::to_string(&doc) {
         Ok(s) => s,
         Err(e) => {
             warnings.push(format!(
@@ -3524,15 +3641,34 @@ fn enable_hermes_plugin_in_config(config_path: &Path, name: &str, warnings: &mut
             return;
         }
     };
-    // Verify round-trip parseability before touching the user's config file.
-    if let Err(e) = serde_yaml::from_str::<serde_yaml::Value>(&serialized) {
+
+    let candidate = if raw.trim().is_empty() {
+        Some(format!("plugins:\n  enabled:\n    - {name}\n"))
+    } else if plugins_missing {
+        Some(splice_hermes_missing_plugins_section(&raw, name))
+    } else {
+        splice_hermes_enabled_item(&raw, name, &orig)
+    };
+
+    let rendered = candidate
+        .and_then(|cand| {
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&cand).ok()?;
+            if parsed == doc {
+                Some(cand)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(rendered_fallback);
+
+    if let Err(e) = serde_yaml::from_str::<serde_yaml::Value>(&rendered) {
         warnings.push(format!(
             "refused to write unparseable hermes config {} ({e})",
             config_path.display()
         ));
         return;
     }
-    if let Err(e) = write_atomically(config_path, &serialized) {
+    if let Err(e) = write_atomically(config_path, &rendered) {
         warnings.push(format!(
             "enable hermes plugin in {}: {e}",
             config_path.display()
@@ -3912,42 +4048,42 @@ fn wire_kiro_hooks(
         "hooks": [
             {
                 "name": "neurostrata-session-start",
-                "trigger": "agentSpawn",
+                "trigger": "SessionStart",
                 "action": {
                     "type": "command",
-                    "command": format!("{cmd} --event agentSpawn")
+                    "command": format!("{cmd} --event SessionStart")
                 },
                 "timeout": 10,
                 "enabled": true
             },
             {
                 "name": "neurostrata-pre-tool",
-                "trigger": "preToolUse",
+                "trigger": "PreToolUse",
                 "matcher": "*",
                 "action": {
                     "type": "command",
-                    "command": format!("{cmd} --event preToolUse")
+                    "command": format!("{cmd} --event PreToolUse")
                 },
                 "timeout": 10,
                 "enabled": true
             },
             {
                 "name": "neurostrata-post-tool",
-                "trigger": "postToolUse",
+                "trigger": "PostToolUse",
                 "matcher": "*",
                 "action": {
                     "type": "command",
-                    "command": format!("{cmd} --event postToolUse")
+                    "command": format!("{cmd} --event PostToolUse")
                 },
                 "timeout": 10,
                 "enabled": true
             },
             {
                 "name": "neurostrata-stop",
-                "trigger": "stop",
+                "trigger": "Stop",
                 "action": {
                     "type": "command",
-                    "command": format!("{cmd} --event stop")
+                    "command": format!("{cmd} --event Stop")
                 },
                 "timeout": 10,
                 "enabled": true
@@ -10002,6 +10138,67 @@ export default {};
     }
 
     #[test]
+    fn hermes_enable_in_config_preserves_comments() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Existing plugins.enabled list: preserve surrounding comments and formatting.
+        let existing = tmp.path().join("existing.yaml");
+        std::fs::write(
+            &existing,
+            "# top comment\nplugins:\n  enabled:\n    - other # keep me\n# trailing comment\n",
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        enable_hermes_plugin_in_config(&existing, "neurostrata", &mut warnings);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let rendered = std::fs::read_to_string(&existing).unwrap();
+        assert!(
+            rendered.contains("# top comment"),
+            "top comment lost: {rendered}"
+        );
+        assert!(
+            rendered.contains("# keep me"),
+            "inline comment lost: {rendered}"
+        );
+        assert!(
+            rendered.contains("# trailing comment"),
+            "trailing comment lost: {rendered}"
+        );
+        let doc: serde_yaml::Value = serde_yaml::from_str(&rendered).expect("valid YAML");
+        let items: Vec<&str> = doc["plugins"]["enabled"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(items, vec!["other", "neurostrata"]);
+
+        // Missing plugins: section: append minimal section while preserving existing comments.
+        let missing = tmp.path().join("missing.yaml");
+        std::fs::write(&missing, "# config comment\nmodel: gpt-test\n").unwrap();
+        let mut warnings = Vec::new();
+        enable_hermes_plugin_in_config(&missing, "neurostrata", &mut warnings);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let rendered = std::fs::read_to_string(&missing).unwrap();
+        assert!(
+            rendered.contains("# config comment"),
+            "comment lost: {rendered}"
+        );
+        assert!(
+            rendered.contains("model: gpt-test"),
+            "existing key lost: {rendered}"
+        );
+        let doc: serde_yaml::Value = serde_yaml::from_str(&rendered).expect("valid YAML");
+        let items: Vec<&str> = doc["plugins"]["enabled"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(items, vec!["neurostrata"]);
+    }
+
+    #[test]
     fn hermes_install_prefers_profile_warns_on_duplicate_and_refuses_symlink() {
         let _env = no_namespace_env();
         let (_tmp, dir) = git_project();
@@ -10195,6 +10392,14 @@ export default {};
             assert_eq!(doc["version"], "v1");
             let hooks = doc["hooks"].as_array().unwrap();
             assert_eq!(hooks.len(), 4);
+            let triggers: Vec<&str> = hooks
+                .iter()
+                .map(|hook| hook["trigger"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                triggers,
+                vec!["SessionStart", "PreToolUse", "PostToolUse", "Stop"]
+            );
             for hook in hooks {
                 let trigger = hook["trigger"].as_str().unwrap();
                 let cmd = hook["action"]["command"].as_str().unwrap();

@@ -60,17 +60,6 @@ function canonicalEventId(name, nativeId) {
   return id ? `muse:${name}:${id}` : undefined
 }
 
-function stopReply(reply) {
-  const out = { continue: true }
-  if (!reply || typeof reply !== 'object') return out
-  if (typeof reply.continue === 'boolean') out.continue = reply.continue
-  if (reply.decision === 'block') {
-    out.decision = 'block'
-    out.reason = asString(reply.reason) ?? 'Blocked by NeuroStrata hook'
-  }
-  return out
-}
-
 async function main() {
   console.log = console.error
   console.info = console.error
@@ -169,7 +158,12 @@ async function main() {
     }
     out = output
   } else if (name === 'Stop') {
-    const reply = await handler(event)
+    await handler({
+      ...event,
+      hook_event_name: 'Stop',
+      session_id: asString(event?.session_id ?? event?.sessionId),
+      cwd: projectDir
+    })
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
     if (scope) {
       await mod.runWorkingSetTurnBoundary(
@@ -179,7 +173,7 @@ async function main() {
         true
       )
     }
-    out = stopReply(reply)
+    out = {}
   } else if (name === 'SubagentStart') {
     out = await handler(event)
   } else {

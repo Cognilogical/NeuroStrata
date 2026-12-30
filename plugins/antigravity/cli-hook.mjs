@@ -368,8 +368,9 @@ async function handleStop(handler, projectDir, event) {
     cwd: projectDir,
     transcript_path: asString(event?.transcriptPath)
   }
-  const reply =
-    typeof handler === 'function' ? await handler(normalizedEvent) : null
+  if (typeof handler === 'function') {
+    await handler(normalizedEvent)
+  }
   if (hasWorkingSet) {
     const scope = workingSetScope(projectDir, event)
     if (scope) {
@@ -379,20 +380,6 @@ async function handleStop(handler, projectDir, event) {
         asString(event?.turnId ?? event?.turn_id),
         true
       )
-    }
-  }
-  // Never loop endlessly when Antigravity already continued once on this turn.
-  if (
-    event?.continuationActive !== true &&
-    reply &&
-    typeof reply === 'object' &&
-    reply.decision === 'block'
-  ) {
-    return {
-      decision: 'continue',
-      reason:
-        asString(reply.reason) ??
-        'NeuroStrata task gate requires attention before stopping.'
     }
   }
   return {}
@@ -458,9 +445,19 @@ async function main() {
   await mod.hookReplyWritten?.()
 }
 
-const isMain =
-  !!process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href
-if (isMain)
+function isMainModule() {
+  if (!process.argv[1]) return false
+  try {
+    return (
+      realpathSync(fileURLToPath(import.meta.url)) ===
+      realpathSync(process.argv[1])
+    )
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href
+  }
+}
+
+if (isMainModule())
   main().catch(async (err) => {
     const reason = String(err)
     process.stderr.write(reason + '\n')
