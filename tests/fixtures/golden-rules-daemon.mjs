@@ -489,8 +489,10 @@ export function trackedRules(rules) {
     held: new Map(),
     // An older daemon ignores `skip`.
     knowsSkip: true,
-    // An older daemon refuses `whole_list` without `stateless`, or with `skip`.
-    tracksWholeList: true
+    // An older daemon refuses `whole_list` without `stateless`.
+    tracksWholeList: true,
+    // A daemon that ignores `whole_list` sends a first batch.
+    knowsWholeList: true
   }
   /** The daemon starts the session's record over, its subagents' too. */
   state.reset = (sessionId) => {
@@ -498,6 +500,7 @@ export function trackedRules(rules) {
       if (key.startsWith(`${sessionId}|`)) state.held.delete(key)
   }
   state.answer = (args) => {
+    if (!state.knowsWholeList) args = { ...args, whole_list: undefined }
     const rulesCall = args.trigger === 'golden_rules'
     const limit = args.max_bytes
     // Refused before anything in the call is applied.
@@ -506,8 +509,7 @@ export function trackedRules(rules) {
       ((limit !== undefined &&
         (args.whole_list || !(limit >= 1 && limit <= 6500))) ||
         (args.whole_list &&
-          !state.tracksWholeList &&
-          (!args.stateless || args.skip)))
+          (args.stateless ? args.skip : !state.tracksWholeList)))
     )
       return { ok: false, trigger: 'golden_rules', give_backs_applied: false }
     const key = `${args.session_id}|${args.agent_id ?? ''}`

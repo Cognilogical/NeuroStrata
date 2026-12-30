@@ -1371,6 +1371,8 @@ export declare function fetchGoldenRules(opts: {
     sessionId?: string | null;
     agentId?: string | null;
     mode: 'tracked' | 'whole';
+    /** `tracked`, with every rule in the reply, also those the context holds. */
+    wholeList?: boolean;
     maxBytes?: number;
     /** Ids the reply leaves out: they stay owed and are in `notShown`. */
     skip?: string[];

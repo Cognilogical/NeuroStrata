@@ -1476,8 +1476,8 @@ describe('Golden Rules asked from the daemon', () => {
         }
       ))
 
-    for (const left of [160, 200, 300, 400])
-      for (const added of [1, 3, 8])
+    for (const left of [50, 160, 200, 300, 400])
+      for (const added of [0, 1, 3, 8])
         for (const knowsSkip of [true, false])
           it(`a brief that leaves ${left} characters: ${added} new, ${knowsSkip ? 'current' : 'older'} daemon`, () => {
             const old = Array.from({ length: 6 }, (_, i) =>
@@ -1500,18 +1500,17 @@ describe('Golden Rules asked from the daemon', () => {
               assert.ok(text.endsWith(brief))
               const above = text.slice(0, -brief.length)
               assert.ok(!/r\d/.test(above), above)
-              if (left > 200)
+              if (left > 200 && added > 0)
                 assert.match(above, new RegExp(`count=${added} \\| ids:n0`))
               await core.hookReplyWritten()
               core.deferHookReplyConfirmation()
               assertAllAnswered(daemon)
-              if (!knowsSkip) return
+              if (!knowsSkip && added > 0) return
               const next = {}
               await core.addHookRules('claude', 'PostToolUse', event, next)
-              for (const { text } of fresh)
-                assert.ok(next.additionalContext.includes(text))
-              for (const { text } of old)
-                assert.ok(!next.additionalContext.includes(text))
+              const later = next.additionalContext ?? ''
+              for (const { text } of fresh) assert.ok(later.includes(text))
+              for (const { text } of old) assert.ok(!later.includes(text))
             })
           })
 
@@ -1642,76 +1641,41 @@ describe('Golden Rules asked from the daemon', () => {
             })
           })
 
-      it('a slow daemon gets 3 s to record a long start; the rest stays owed', async () => {
-        const rules = [...'abcdefgh'].map((id) => rule(id, 9000, id))
-        const daemon = trackedRules(rules)
-        const slow = async (args) => {
-          await new Promise((done) => setTimeout(done, 300))
-          return daemon.answer(args)
-        }
-        await withDaemon(
-          slow,
-          async ({ core }) => {
-            core.deferHookReplyConfirmation()
-            const reply = {}
-            const event = { sessionId: 's1', source: 'new' }
-            await core.addHookRules('github-cli', 'sessionStart', event, reply)
-            for (const { text } of rules)
-              assert.ok(reply.additionalContext.includes(text))
-            const started = performance.now()
-            await core.hookReplyWritten()
-            const took = performance.now() - started
-            assert.ok(took < 3300, `took ${took} ms`)
-            assert.ok(daemon.settled.length > 0 && daemon.settled.length < 8)
-            // The next hook's ask, from a process of its own.
-            const next = daemon.answer({
-              trigger: 'golden_rules',
-              session_id: 's1',
-              request_id: 'next',
-              pending: true
-            })
-            assert.equal(next.golden_rules.length, 1)
-            core.deferHookReplyConfirmation(false)
-          },
-          { giveBack: slow }
-        )
-      })
+      it('a start takes one ask, and its record ends with a compaction right after it', () =>
+        withHook([RULE, rule('big', 12000)], async ({ core, daemon }) => {
+          const event = { sessionId: 's1', source: 'new' }
+          await core.addHookRules('github-cli', 'sessionStart', event, {})
+          assert.equal(daemon.calls.length, 1)
+          assert.equal(daemon.calls[0].whole_list, true)
+          assert.deepEqual(daemon.calls[0].forget_request, ['*'])
+          daemon.reset('s1')
+          await core.hookReplyWritten()
+          core.deferHookReplyConfirmation()
+          assert.match(await run(core, 'postToolUse'), /Claim a task first/)
+        }))
 
-      it('a give-back at the end of the 3 s to record gets only what is left', async () => {
-        const rules = [...'abcdef'].map((id) => rule(id, 9000, id))
-        const daemon = trackedRules(rules)
-        let recordingSince
-        const slow = async (args) => {
-          if (args.forget_request && recordingSince) return null
-          if (!recordingSince) return daemon.answer(args)
-          const wait = (ms) => new Promise((done) => setTimeout(done, ms))
-          const passed = performance.now() - recordingSince
-          // The last ask answers late, with a rule that changed since.
-          if (args.trigger === 'golden_rules' && passed > 2300) {
-            await wait(Math.max(0, 2850 - passed))
-            return {
-              ...daemon.answer(args),
-              golden_rules: [{ id: 'a', text: 'changed', memory_type: 'rule' }]
-            }
-          }
-          await wait(280)
-          return daemon.answer(args)
-        }
-        await withDaemon(
-          slow,
-          async ({ core }) => {
-            core.deferHookReplyConfirmation()
-            const event = { sessionId: 's1', source: 'new' }
-            await core.addHookRules('github-cli', 'sessionStart', event, {})
-            recordingSince = performance.now()
-            await core.hookReplyWritten()
-            const took = performance.now() - recordingSince
-            core.deferHookReplyConfirmation(false)
-            assert.ok(took > 2700 && took < 3150, `took ${took} ms`)
-          },
-          { giveBack: slow }
-        )
-      })
+      for (const old of ['tracksWholeList', 'knowsWholeList'])
+        it(`no rule is lost with a daemon without ${old}`, () => {
+          const rules = ['a', 'b'].map((id) => rule(id, 6000, id))
+          return withHook(rules, async ({ core, daemon }) => {
+            daemon[old] = false
+            const event = { source: 'new' }
+            const texts = [await run(core, 'sessionStart', 0, event)]
+            for (let i = 0; i < 2; i++)
+              texts.push(await run(core, 'postToolUse'))
+            const shown = (from, { text }) =>
+              texts.slice(from).join('').split(text).length - 1
+            // What was shown but not recorded comes once more.
+            const [from, unrecorded] =
+              old === 'tracksWholeList' ? [1, true] : [0, false]
+            assert.deepEqual(
+              rules.map((each) => shown(from, each)),
+              [1, 1]
+            )
+            assert.equal(texts[0].includes(rules[1].text), unrecorded)
+            assert.equal(await run(core, 'postToolUse'), '')
+          })
+        })
 
       it('a start whose write fails leaves every rule owed', () =>
         withHook([RULE, rule('big', 12000)], async ({ core, daemon }) => {

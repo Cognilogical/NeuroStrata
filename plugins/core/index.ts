@@ -8761,22 +8761,17 @@ async function giveBackRequests(
 async function settleRequests(
   namespace: string,
   session: TouchSession,
-  requests: string[],
-  timeoutMs?: number
+  requests: string[]
 ): Promise<void> {
   if (!mcpClient || requests.length === 0 || !session.session_id) return
   try {
-    await mcpClient.callTool(
-      'neurostrata_context_plan',
-      {
-        namespace,
-        trigger: 'file_touch',
-        files: [],
-        ...session,
-        settled: requests
-      },
-      timeoutMs
-    )
+    await mcpClient.callTool('neurostrata_context_plan', {
+      namespace,
+      trigger: 'file_touch',
+      files: [],
+      ...session,
+      settled: requests
+    })
   } catch {
     appendBounded(settledPending, giveBackKey(namespace, session), requests)
   }
@@ -8959,6 +8954,8 @@ export async function fetchGoldenRules(opts: {
   sessionId?: string | null
   agentId?: string | null
   mode: 'tracked' | 'whole'
+  /** `tracked`, with every rule in the reply, also those the context holds. */
+  wholeList?: boolean
   maxBytes?: number
   /** Ids the reply leaves out: they stay owed and are in `notShown`. */
   skip?: string[]
@@ -8968,6 +8965,7 @@ export async function fetchGoldenRules(opts: {
   const client = mcpClient
   const { namespace, sessionId, deadlineMs } = opts
   const whole = opts.mode === 'whole'
+  const list = whole || opts.wholeList
   const keepWildcard = () => {
     if (!whole && sessionId && opts.contextEmptied)
       queueGiveBacks(
@@ -9009,9 +9007,13 @@ export async function fetchGoldenRules(opts: {
             ...(tracked
               ? { request_id: plan.requestId, pending: true, ...plan.controls }
               : { stateless: true }),
-            ...(whole ? { whole_list: true } : { reports_resets: true }),
-            ...(opts.skip?.length ? { skip: [...opts.skip] } : {}),
-            ...(!whole && opts.maxBytes !== undefined
+            ...(whole ? {} : { reports_resets: true }),
+            ...(list ? { whole_list: true } : {}),
+            // The daemon refuses this combination.
+            ...(opts.skip?.length && (tracked || !list)
+              ? { skip: [...opts.skip] }
+              : {}),
+            ...(!list && opts.maxBytes !== undefined
               ? {
                   // NaN is no room either.
                   max_bytes: Math.max(
@@ -9153,7 +9155,6 @@ const HOOKS_WITH_TEXT =
 /** How long a settle or give-back after the reply may take: a lost one only
  *  costs a second copy. */
 const HOOK_AFTER_REPLY_WAIT_MS = 500
-const RECORD_SHOWN_WAIT_MS = 3000
 
 /**
  * The Golden Rules block a hook adds to its reply; empty when this context
@@ -9199,9 +9200,8 @@ export async function rulesForHook(opts: {
   const hardRoom = Math.max(room, opts.hardRoom ?? 0)
   const size = opts.size ?? Buffer.byteLength
   const inBrief = rulesInBrief(opts.brief ?? '')
-  /** Rules the brief holds as they are now, and the others, by id. */
+  /** Rules the brief holds as they are now, by id. */
   const unchanged = new Set<string>()
-  const notInBrief = new Set<string>()
   /** The line that names the rest gives way to a whole rule. */
   const render = (reply: GoldenRulesReply, max: number) => {
     if (reply.status === 'failed')
@@ -9230,39 +9230,14 @@ export async function rulesForHook(opts: {
       queueGiveBacks(key, [reply.request])
   }
   let contextEmptied = opts.contextEmptied
-  /** Every rule in one reply: a pending request holds nothing back, so asking
-   *  again would bring the same rules. Recorded once the reply is written.
-   *  That call is stateless, so the reset goes out beside it: the start report
-   *  may have been refused, and this hook may not live to its reply. */
-  const chooseAll = async (): Promise<string> => {
-    const left =
-      deadlineMs === undefined
-        ? undefined
-        : Math.max(0, deadlineMs - (performance.now() - started))
-    const [reply, isReset] = await Promise.all([
-      fetchGoldenRules({
-        namespace,
-        sessionId,
-        agentId,
-        mode: 'whole',
-        deadlineMs: left
-      }),
-      contextEmptied && sessionId
-        ? resetRecord(namespace, session, left)
-        : false
-    ])
-    if (isReset) contextEmptied = false
-    if (reply.status === 'failed') return render(reply, hardRoom) ?? ''
-    if (reply.rules.length === 0) {
-      opts.onNone?.()
-      return ''
-    }
-    const emptied = contextEmptied
-    contextEmptied = false
+  /** Settled once the reply is written: its text is what `reply` returned. */
+  const settleLater = async (reply: GoldenRulesReply) => {
+    if (opts.undelivered) return giveBack(reply)
+    if (reply.status !== 'ok' || !reply.request) return
+    const requests = [reply.request]
     await confirmAfterWrite({}, () =>
-      recordShown(namespace, sessionId, agentId, inText(reply.rules), emptied)
+      settleRequests(namespace, session, requests)
     )
-    return render(reply, Infinity) ?? ''
   }
   const timeLeft = () =>
     deadlineMs === undefined
@@ -9294,13 +9269,60 @@ export async function rulesForHook(opts: {
     const one = reply.status === 'ok' && reply.rules.length === 1
     return render(reply, one && noHardLimit ? Infinity : hardRoom)
   }
-  const recordBrief = () =>
-    recordShown(namespace, sessionId, agentId, {
-      take: inBrief,
-      more: () => true,
-      skip: [...notInBrief]
+  /** Every rule in one reply, recorded in the context that the call began in. */
+  const askAll = async (
+    mode: 'tracked' | 'whole',
+    without?: Set<string>
+  ): Promise<GoldenRulesReply> => {
+    const reply = await fetchGoldenRules({
+      namespace,
+      sessionId,
+      agentId,
+      mode,
+      wholeList: true,
+      skip: without && [...without],
+      contextEmptied,
+      deadlineMs: timeLeft()
     })
+    contextEmptied = false
+    return reply
+  }
+  const chooseAll = async (): Promise<string> => {
+    let reply = await askAll('tracked')
+    // A daemon that can't record the whole list still sends it.
+    if (reply.status === 'failed' && reply.reason === 'read_failed')
+      reply = await askAll('whole')
+    if (reply.status === 'failed') return render(reply, hardRoom) ?? ''
+    if (reply.rules.length === 0) opts.onNone?.()
+    await settleLater(reply)
+    return render(reply, Infinity) ?? ''
+  }
+  /** Records what the brief holds. True when that is every rule. */
+  const briefHoldsAll = async (): Promise<boolean> => {
+    const all = await askAll('tracked')
+    if (all.status === 'failed') return false
+    const others = new Set<string>()
+    for (const rule of all.rules)
+      (inBrief(rule) ? unchanged : others).add(rule.id)
+    for (const id of unchanged) skip.add(id)
+    if (others.size === 0) {
+      await settleLater(all)
+      return all.notShown.length === 0
+    }
+    giveBack(all)
+    if (unchanged.size === 0) return false
+    const held = await askAll('tracked', others)
+    if (held.status === 'ok' && held.rules.every(inBrief))
+      await settleLater(held)
+    else giveBack(held)
+    return false
+  }
   const choose = async (): Promise<string> => {
+    if (opts.brief && (await briefHoldsAll())) {
+      opts.onNone?.()
+      return ''
+    }
+    if (!(room >= 1)) return ''
     let reply = await ask(free)
     // What is left out here may fit no later hook.
     if (
@@ -9310,18 +9332,6 @@ export async function rulesForHook(opts: {
     ) {
       giveBack(reply)
       return chooseAll()
-    }
-    if (opts.brief && reply.status === 'ok' && reply.notShown.length > 0) {
-      const now = await fetchGoldenRules({
-        namespace,
-        sessionId,
-        mode: 'whole',
-        deadlineMs: timeLeft()
-      })
-      if (now.status === 'ok')
-        for (const rule of now.rules)
-          (inBrief(rule) ? unchanged : notInBrief).add(rule.id)
-      for (const id of unchanged) skip.add(id)
     }
     let text = render(reply, room)
     if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
@@ -9368,8 +9378,6 @@ export async function rulesForHook(opts: {
             : renderLast(reply)
       }
       if (text === null && ids.length > 0) {
-        if (opts.brief && !opts.undelivered)
-          await confirmAfterWrite({}, recordBrief)
         for (const named of [ids, ids.slice(0, 1)]) {
           text = goldenRulesBlock(
             wsRulesNotShownLine(
@@ -9387,19 +9395,12 @@ export async function rulesForHook(opts: {
     }
     if (reply.status === 'failed') return render(reply, hardRoom) ?? ''
     if (text === '') opts.onNone?.()
-    const requests = reply.request ? [reply.request] : []
-    const restInBrief = opts.brief !== undefined && reply.notShown.length > 0
-    if (opts.undelivered) queueGiveBacks(key, requests)
-    else if (requests.length > 0)
-      await confirmAfterWrite({}, async () => {
-        await settleRequests(namespace, session, requests)
-        if (restInBrief) await recordBrief()
-      })
+    await settleLater(reply)
     return text ?? ''
   }
   const failed: GoldenRulesReply = { status: 'failed', reason: 'malformed' }
   const all = room === Infinity && (contextEmptied || !sessionId)
-  const text = !(room >= 1)
+  const text = !(room >= 1 || opts.brief)
     ? ''
     : await (all ? chooseAll() : choose()).catch(
         () => render(failed, hardRoom) ?? ''
@@ -9414,47 +9415,6 @@ export async function rulesForHook(opts: {
   return text
 }
 
-/** Makes the daemon forget what the context held; false when it did not say
- *  so. A queued start report is left to the call beside this one. */
-async function resetRecord(
-  namespace: string,
-  session: TouchSession,
-  timeoutMs: number | undefined
-): Promise<boolean> {
-  try {
-    const text = await mcpClient?.callTool(
-      'neurostrata_context_plan',
-      {
-        namespace,
-        trigger: 'golden_rules',
-        ...session,
-        give_back_only: true,
-        forget_request: [FORGET_ALL_MARKER],
-        reports_resets: true
-      },
-      timeoutMs,
-      true
-    )
-    return asRecord(JSON.parse(text ?? '{}')).give_backs_applied === true
-  } catch {
-    return false
-  }
-}
-
-/** For `recordShown`: takes each rule of a finished text once. */
-function inText(shown: GoldenRule[]): ShownRules {
-  const keyOf = (rule: GoldenRule) => JSON.stringify([rule.id, rule.text])
-  const left = new Set(shown.map(keyOf))
-  return { take: (rule) => left.delete(keyOf(rule)), more: () => left.size > 0 }
-}
-
-interface ShownRules {
-  take: (rule: GoldenRule) => boolean
-  more: () => boolean
-  /** Known not to be shown: a part with one of them would be given back. */
-  skip?: string[]
-}
-
 /** Whether a launch brief holds a rule whole, as it is now: the daemon writes
  *  each on one line, with line breaks as spaces. */
 function rulesInBrief(brief: string): (rule: GoldenRule) => boolean {
@@ -9463,43 +9423,6 @@ function rulesInBrief(brief: string): (rule: GoldenRule) => boolean {
     lines.some((line) =>
       line.endsWith(`] \`${id}\`: ${text.replace(/\n/g, ' ')}`)
     )
-}
-
-/** Records the rules of a start that showed the whole list, or of a launch
- *  whose brief has them. The daemon names
- *  them again, a part per call; a part with a rule that was not shown is given
- *  back, and what stays unrecorded only comes twice. All of it has 3 seconds:
- *  a host that ends the hook at its own limit may drop the text, and what was
- *  recorded by then would be missing. */
-async function recordShown(
-  namespace: string,
-  sessionId: string | undefined,
-  agentId: string | undefined,
-  shown: ShownRules,
-  contextEmptied?: boolean
-): Promise<void> {
-  if (!sessionId) return
-  const session = touchSession(sessionId, agentId)
-  const until = performance.now() + RECORD_SHOWN_WAIT_MS
-  const wait = () =>
-    Math.max(0, Math.min(HOOK_AFTER_REPLY_WAIT_MS, until - performance.now()))
-  while (shown.more() && wait() > 0) {
-    const reply = await fetchGoldenRules({
-      namespace,
-      sessionId,
-      agentId,
-      mode: 'tracked',
-      skip: shown.skip,
-      contextEmptied,
-      deadlineMs: wait()
-    })
-    contextEmptied = false
-    if (reply.status === 'failed' || !reply.request) return
-    const known = reply.rules.map(shown.take)
-    if (known.includes(false))
-      return giveBackRequests(namespace, session, [reply.request], wait())
-    await settleRequests(namespace, session, [reply.request], wait())
-  }
 }
 
 const HOOK_RULES_LATER_LINE = 'Golden Rules will be sent on the next hook.\n'
@@ -9618,7 +9541,8 @@ async function addOwedRules(
     deadlineMs: budget - (start ? performance.now() - startedAt : 0),
     undelivered: target.permissionDecision === 'deny',
     start,
-    brief: kind === 'subagentstart' ? context : undefined,
+    // A brief that the host cuts holds no rule for sure.
+    brief: kind === 'subagentstart' && room >= 0 ? context : undefined,
     onNone: () => (none = true)
   })
   if (noRoom && start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
