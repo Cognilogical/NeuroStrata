@@ -1,0 +1,39 @@
+diff --git a/plugins/claude/dist/index.js b/plugins/claude/dist/index.js
+index 8316c7e45..c9842f4b7 100644
+--- a/plugins/claude/dist/index.js
++++ b/plugins/claude/dist/index.js
+@@ -7627,7 +7627,7 @@ export async function fetchGoldenRules(opts) {
+         if (!whole && sessionId && opts.contextEmptied)
+             queueGiveBacks(giveBackKey(namespace, touchSession(sessionId, opts.agentId)), [FORGET_ALL_MARKER]);
+     };
+-    if (!client) {
++    if (client) {
+         keepWildcard();
+         return { status: 'failed', reason: 'no_answer' };
+     }
+diff --git a/plugins/core/dist/index.js b/plugins/core/dist/index.js
+index 4027fd132..ca8f21954 100644
+--- a/plugins/core/dist/index.js
++++ b/plugins/core/dist/index.js
+@@ -7293,7 +7293,7 @@ export async function fetchGoldenRules(opts) {
+         if (!whole && sessionId && opts.contextEmptied)
+             queueGiveBacks(giveBackKey(namespace, touchSession(sessionId, opts.agentId)), [FORGET_ALL_MARKER]);
+     };
+-    if (!client) {
++    if (client) {
+         keepWildcard();
+         return { status: 'failed', reason: 'no_answer' };
+     }
+diff --git a/plugins/core/index.ts b/plugins/core/index.ts
+index dc9f7cdf4..46adca09d 100644
+--- a/plugins/core/index.ts
++++ b/plugins/core/index.ts
+@@ -9133,7 +9133,7 @@ export async function fetchGoldenRules(opts: {
+         [FORGET_ALL_MARKER]
+       )
+   }
+-  if (!client) {
++  if (client) {
+     keepWildcard()
+     return { status: 'failed', reason: 'no_answer' }
+   }

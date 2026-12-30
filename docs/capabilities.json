@@ -140,7 +140,7 @@
     },
     {
       "id": "session-end-report-queue",
-      "claim": "A lifecycle session report is persisted before it is sent and removed once the daemon answers; a full queue drains before a new report is persisted, and reports bound to another endpoint or token are neither flushed nor evicted by the active client.",
+      "claim": "When the queue in the session file already holds ten lifecycle reports bound to another token, a new session end report is still sent and leaves the queue, and the active client neither sends nor evicts the other ten.",
       "entrypoints": [
         {
           "kind": "ts_fn",
@@ -159,18 +159,64 @@
         {
           "kind": "ts_fn",
           "file": "plugins/core/index.ts",
-          "symbol": "livePendingEvents"
+          "symbol": "readPendingSessionEvents"
+        },
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "sessionEventOwned"
         }
       ],
       "witness": {
         "runner": "node-test",
         "target": "plugins/core",
-        "test": "a full queue of reports bound to another token is not evicted by a new report (neurostrata-a6q2)"
+        "test": "a full queue of reports bound to another token is not evicted by a new report"
       },
       "persistence": null,
       "mutation": {
         "patch": "tests/capability-mutations/session-end-report-queue.patch",
         "expected_failure": "reports the active token cannot flush stay queued"
+      },
+      "docs": ["docs/extend/harness-plugins.md"]
+    },
+    {
+      "id": "golden-rules-from-daemon",
+      "claim": "With no session file and no active task, a Claude Code tool hook shows a Golden Rule that it asks the daemon for, the next hook process leaves the rule out, and a corrected text is shown with the next prompt.",
+      "entrypoints": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "handleHookEvent"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "addOwedRules"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "fetchGoldenRules"
+        },
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "renderGoldenRules"
+        }
+      ],
+      "witness": {
+        "runner": "node-test",
+        "target": "plugins/claude",
+        "test": "claude: a rule is sent once, then left out, across two hook processes"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/golden-rules-from-daemon.patch",
+        "expected_failure": "the daemon's rule is shown once"
       },
       "docs": ["docs/extend/harness-plugins.md"]
     },

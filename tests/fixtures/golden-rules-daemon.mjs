@@ -786,7 +786,8 @@ export function hookRunnerRulesTests({
     withHooks(async ({ state, hook }) => {
       // No session file and no active task.
       const shown = text(await hook('PostToolUse'))
-      assert.equal(shown.split(RULE.text).length, 2, shown)
+      const once = "the daemon's rule is shown once"
+      assert.equal(shown.split(RULE.text).length, 2, `${once}: ${shown}`)
       assert.equal(state.calls[0].reports_resets, true)
       assert.equal(state.calls[0].pending, true)
       assert.deepEqual(state.settled, [state.calls[0].request_id])

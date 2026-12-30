@@ -1,8 +1,8 @@
 diff --git a/plugins/core/dist/index.js b/plugins/core/dist/index.js
-index 888c647b9..5cb9f6102 100644
+index 4027fd132..b27c1be5c 100644
 --- a/plugins/core/dist/index.js
 +++ b/plugins/core/dist/index.js
-@@ -2443,7 +2443,7 @@ function sessionStatePath(projectRoot) {
+@@ -2668,7 +2668,7 @@ function sessionStatePath(projectRoot) {
  }
  /** Queue report for retry in active_session.json; excerpt is reread from transcript. */
  function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, cap = SESSION_EVENT_PENDING_MAX, tokenless = false) {
@@ -11,20 +11,20 @@ index 888c647b9..5cb9f6102 100644
      const { excerpt: _notKept, ...stored } = body;
      if (!stored.occurred_at)
          stored.occurred_at = new Date(now).toISOString();
-@@ -2716,7 +2716,7 @@ export class NeuroStrataMCPClient {
-                 SESSION_EVENT_PENDING_MAX;
-         // Persist before posting: a runner killed mid-request must not lose
-         // the report (issue #767 / neurostrata-a6q2).
--        entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX, !this.token);
-+        entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, stillAtCap ? SESSION_EVENT_PENDING_MAX : SESSION_EVENT_PENDING_MAX, !this.token);
-         if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
-             if (entry)
-                 this.pendingRoot = projectRoot;
+@@ -3111,7 +3111,7 @@ export class NeuroStrataMCPClient {
+         const save = (cap) => enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, cap, !this.token) !== null;
+         const owned = (e) => this.ownsReport(e);
+         // Over the limit if need be: a failed send trims the queue.
+-        let saved = save(Number.POSITIVE_INFINITY);
++        let saved = save(SESSION_EVENT_PENDING_MAX);
+         // One fresh try for a new report: no other call may follow an end. A burst
+         // still pays for one failure.
+         if (this.waiting.size === 0)
 diff --git a/plugins/core/index.ts b/plugins/core/index.ts
-index 2fc9c3996..db7987966 100644
+index dc9f7cdf4..88ecc3cb8 100644
 --- a/plugins/core/index.ts
 +++ b/plugins/core/index.ts
-@@ -2914,7 +2914,7 @@ function enqueuePendingSessionEvent(
+@@ -3178,7 +3178,7 @@ function enqueuePendingSessionEvent(
    tokenless: boolean = false
  ): PendingSessionEvent | null {
    const owned = (e: PendingSessionEvent): boolean =>
@@ -33,12 +33,12 @@ index 2fc9c3996..db7987966 100644
    const { excerpt: _notKept, ...stored } = body
    if (!stored.occurred_at) stored.occurred_at = new Date(now).toISOString()
    if (!stored.event_id) stored.event_id = randomUUID()
-@@ -3277,7 +3277,7 @@ export class NeuroStrataMCPClient {
-       now,
-       transcriptPath,
-       auth,
--      stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX,
-+      stillAtCap ? SESSION_EVENT_PENDING_MAX : SESSION_EVENT_PENDING_MAX,
-       !this.token
-     )
-     if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
+@@ -3798,7 +3798,7 @@ export class NeuroStrataMCPClient {
+       ) !== null
+     const owned = (e: PendingSessionEvent): boolean => this.ownsReport(e)
+     // Over the limit if need be: a failed send trims the queue.
+-    let saved = save(Number.POSITIVE_INFINITY)
++    let saved = save(SESSION_EVENT_PENDING_MAX)
+     // One fresh try for a new report: no other call may follow an end. A burst
+     // still pays for one failure.
+     if (this.waiting.size === 0) this.retryOtherReports()
