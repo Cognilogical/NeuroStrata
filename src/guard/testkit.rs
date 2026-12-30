@@ -495,7 +495,10 @@ impl VectorStore for MockStore {
         crate::traits::refuse_task_scope(&query.scope)?;
         let rows = self.rows.lock().expect("mock store lock");
         let mut out = Vec::new();
-        for r in rows.iter().filter(|r| r.namespace == namespace) {
+        for r in rows
+            .iter()
+            .filter(|r| r.namespace == namespace && !query.exclude_ids.contains(&r.id))
+        {
             if out.len() >= query.limit {
                 break;
             }
@@ -810,5 +813,38 @@ mod tests {
         mock.set_active_generations(HashSet::from([7]));
         mock.set_active_generations_seq(Vec::new());
         assert_eq!(mock.active_generations("ns").await.unwrap(), HashSet::new());
+    }
+
+    /// The mock leaves out `exclude_ids` before its limit, as the real store
+    /// does, so a test passing an exclusion sees the next row.
+    #[tokio::test]
+    async fn raw_distance_leaves_out_excluded_ids_before_the_limit() {
+        let mock = MockStore::new();
+        for id in ["a", "b"] {
+            let payload = MemoryPayload {
+                content: id.into(),
+                user_id: "u".into(),
+                memory_type: "fact".into(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({}),
+            };
+            mock.upsert("ns", id, vec![1.0], payload).await.unwrap();
+        }
+        let rows = mock
+            .nearest_by_raw_distance(
+                "ns",
+                vec![1.0],
+                RawDistanceQuery {
+                    limit: 1,
+                    scope: crate::traits::DedupCandidateScope::Domain,
+                    exclude_ids: vec!["a".to_string()],
+                },
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["b"]);
     }
 }

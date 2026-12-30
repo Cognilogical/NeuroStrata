@@ -266,7 +266,7 @@
     },
     {
       "id": "task-create-hold-back",
-      "claim": "task_create creates nothing when an unfinished task the caller may read looks like the same work, names it in a created: false reply, and creates the task with its reason in history when called again with create_anyway.",
+      "claim": "task_create creates nothing when an unfinished task the caller may read, stored under a plain id, looks like the same work, names it in a created: false reply, and creates the task with its reason in history when called again with create_anyway.",
       "entrypoints": [
         {
           "kind": "mcp_tool",
