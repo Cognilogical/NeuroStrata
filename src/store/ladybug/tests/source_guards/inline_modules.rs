@@ -77,17 +77,17 @@ fn nested_external_cfg_test_modules_do_not_supply_inline_guards() {
             Self::with_system_config();\n\
         }\n";
     let cases = [
-            (
-                "nested-inline-fake",
-                "mod inline {\n    #[cfg(test)]\n    mod fake;\n}\npub fn keep_production() {}\n",
-                "ladybug/inline/fake.rs",
-            ),
-            (
-                "deeply-nested-inline-fake",
-                "mod outer {\n    mod inner {\n        #[cfg(test)]\n        mod fake;\n    }\n}\npub fn keep_production() {}\n",
-                "ladybug/outer/inner/fake.rs",
-            ),
-        ];
+        (
+            "nested-inline-fake",
+            "mod inline {\n    #[cfg(test)]\n    mod fake;\n}\npub fn keep_production() {}\n",
+            "ladybug/inline/fake.rs",
+        ),
+        (
+            "deeply-nested-inline-fake",
+            "mod outer {\n    mod inner {\n        #[cfg(test)]\n        mod fake;\n    }\n}\npub fn keep_production() {}\n",
+            "ladybug/outer/inner/fake.rs",
+        ),
+    ];
     for (label, root_source, child_rel) in cases {
         let tree = write_temp_ladybug_tree(
             label,
@@ -111,18 +111,18 @@ fn nested_external_cfg_test_modules_do_not_supply_inline_guards() {
     }
 
     let tree = write_temp_ladybug_tree(
-            "nested-cfg-test-dir-fake",
-            &[
-                (
-                    "ladybug.rs",
-                    "mod inline {\n    #[cfg(test)]\n    mod fake;\n}\npub fn keep_production() {}\n",
-                ),
-                (
-                    "ladybug/inline/fake/nested.rs",
-                    "pub fn for_testing() {\n    let _ = \".max_db_size(max_db_size)\";\n    Self::with_system_config();\n}\n",
-                ),
-            ],
-        );
+        "nested-cfg-test-dir-fake",
+        &[
+            (
+                "ladybug.rs",
+                "mod inline {\n    #[cfg(test)]\n    mod fake;\n}\npub fn keep_production() {}\n",
+            ),
+            (
+                "ladybug/inline/fake/nested.rs",
+                "pub fn for_testing() {\n    let _ = \".max_db_size(max_db_size)\";\n    Self::with_system_config();\n}\n",
+            ),
+        ],
+    );
     let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
         .expect("production module tree readable");
     let result = check_for_testing_uses_small_max_db_size(&production);
@@ -191,22 +191,22 @@ fn cfg_test_inline_parent_subtree_does_not_supply_inline_guards() {
             Self::with_system_config();\n\
         }\n";
     let cases = [
-            (
-                "cfg-tests-inline-fake",
-                "#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\npub fn keep_production() {}\n",
-                "ladybug/cfg_tests/fake.rs",
-            ),
-            (
-                "cfg-tests-inline-dir-fake",
-                "#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\npub fn keep_production() {}\n",
-                "ladybug/cfg_tests/fake/deeper.rs",
-            ),
-            (
-                "cfg-tests-deep-inline",
-                "#[cfg(test)]\nmod outer {\n    mod inner {\n        mod fake;\n    }\n}\npub fn keep_production() {}\n",
-                "ladybug/outer/inner/fake.rs",
-            ),
-        ];
+        (
+            "cfg-tests-inline-fake",
+            "#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\npub fn keep_production() {}\n",
+            "ladybug/cfg_tests/fake.rs",
+        ),
+        (
+            "cfg-tests-inline-dir-fake",
+            "#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\npub fn keep_production() {}\n",
+            "ladybug/cfg_tests/fake/deeper.rs",
+        ),
+        (
+            "cfg-tests-deep-inline",
+            "#[cfg(test)]\nmod outer {\n    mod inner {\n        mod fake;\n    }\n}\npub fn keep_production() {}\n",
+            "ladybug/outer/inner/fake.rs",
+        ),
+    ];
     for (label, root_source, child_rel) in cases {
         let tree = write_temp_ladybug_tree(
             label,

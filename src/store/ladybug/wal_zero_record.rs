@@ -1,14 +1,14 @@
 use super::tests::{
-    allow_unverified_wal_recovery, plant_corrupted_uncheckpointed_wal, restore_model_env,
-    restore_wal_env, without_model_env, WAL_ENV_LOCK,
+    WAL_ENV_LOCK, allow_unverified_wal_recovery, plant_corrupted_uncheckpointed_wal,
+    restore_model_env, restore_wal_env, without_model_env,
 };
 use super::*;
 use crate::store::wal_accounting::{
-    classify_pair, scan_wal, CommitEvidence, SideObservation, WalAccounting, WalPairObservation,
+    CommitEvidence, SideObservation, WalAccounting, WalPairObservation, classify_pair, scan_wal,
 };
 use crate::store::wal_header::{
-    select_header_source, HeaderConflict, HeaderProbe, HeaderSource, WAL_HEADER_BYTES,
-    WAL_HEADER_CHECKSUMMED_BYTES,
+    HeaderConflict, HeaderProbe, HeaderSource, WAL_HEADER_BYTES, WAL_HEADER_CHECKSUMMED_BYTES,
+    select_header_source,
 };
 
 fn wal_of(db: &std::path::Path) -> std::path::PathBuf {
@@ -60,8 +60,8 @@ async fn store_with_checkpointed_schema(db: &std::path::Path, root: &std::path::
 
 fn memory_row(id: &str) -> String {
     format!(
-            "CREATE (m:Memory {{id: '{id}', namespace: 'probe', content: 'row', user_id: '', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}', embedding: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]}})"
-        )
+        "CREATE (m:Memory {{id: '{id}', namespace: 'probe', content: 'row', user_id: '', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}', embedding: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]}})"
+    )
 }
 
 async fn memory_count(store: &LadybugStore, prefix: &str) -> i64 {

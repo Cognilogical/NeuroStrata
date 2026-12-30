@@ -46,10 +46,12 @@ async fn legacy_row_presence_is_rechecked_inside_the_write_turn() {
         .await
         .expect("presence check");
     assert!(!present, "the recheck must be namespace-scoped");
-    assert!(store
-        .with_conn(|conn| legacy_row_still_present(conn, "other", "mem-2"))
-        .await
-        .expect("presence check"));
+    assert!(
+        store
+            .with_conn(|conn| legacy_row_still_present(conn, "other", "mem-2"))
+            .await
+            .expect("presence check")
+    );
 }
 
 /// The legacy in-place update reports whether it actually wrote: a row an
@@ -177,10 +179,12 @@ async fn legacy_in_place_update_refreshes_lexical_doc_and_keeps_edges() {
 
     let mut updated = payload.clone();
     updated.content = "beta term".to_string();
-    assert!(store
-        .put_legacy_row_in_place("probe", legacy_id, &updated)
-        .await
-        .expect("update the legacy row in place"));
+    assert!(
+        store
+            .put_legacy_row_in_place("probe", legacy_id, &updated)
+            .await
+            .expect("update the legacy row in place")
+    );
 
     assert!(
         store

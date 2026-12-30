@@ -171,10 +171,10 @@ async fn fresh_unrecorded_flip_records_serving_only_when_it_matches_configured()
     let sidecar = read_sidecar(&fx.db);
     assert_eq!(sidecar["has_data"], json!(true));
     assert_eq!(
-            sidecar["descriptor"]["model"],
-            json!("BGESmallENV15"),
-            "the flip records the serving descriptor, which the guard has verified against the configured one"
-        );
+        sidecar["descriptor"]["model"],
+        json!("BGESmallENV15"),
+        "the flip records the serving descriptor, which the guard has verified against the configured one"
+    );
     drop(store);
     let _ = std::fs::remove_dir_all(&fx.root);
     restore_model_env(previous);

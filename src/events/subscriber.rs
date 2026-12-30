@@ -95,7 +95,7 @@ impl RecursionToken {
                 Ok(_) => {
                     return Some(Self {
                         depth: AtomicU8::new(current + 1),
-                    })
+                    });
                 }
                 Err(observed) => current = observed,
             }

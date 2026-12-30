@@ -7,15 +7,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use crate::connectors::{
-    source_digest_matches, DataConnector, DataConnectorRegistry, DataPointerRecord,
-    DataPoolAccessMode, DataPoolSchema, DataSlicePayload, DataSliceRequest, ExternalEffectReceipt,
-    ExternalEffectRequest,
+    DataConnector, DataConnectorRegistry, DataPointerRecord, DataPoolAccessMode, DataPoolSchema,
+    DataSlicePayload, DataSliceRequest, ExternalEffectReceipt, ExternalEffectRequest,
+    source_digest_matches,
 };
 use crate::events::ThalamicBus;
 use crate::formal_kernel::{
-    build_resolve_post_gate_input, build_writeback_post_gate_input, evaluate_connector_post_gate,
-    evaluate_connector_pre_gate, KernelActionReceiptState, KernelConnectorOp,
-    KernelConnectorPostVerdict, KernelConnectorPreGateInput, KernelConnectorPreVerdict,
+    KernelActionReceiptState, KernelConnectorOp, KernelConnectorPostVerdict,
+    KernelConnectorPreGateInput, KernelConnectorPreVerdict, build_resolve_post_gate_input,
+    build_writeback_post_gate_input, evaluate_connector_post_gate, evaluate_connector_pre_gate,
 };
 use crate::kernel::ports::{
     ExecutivePort, KernelWorkflowTransitionVerdict, LadybugExecutivePort, LadybugMemoryPort,

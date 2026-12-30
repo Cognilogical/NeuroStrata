@@ -18,11 +18,11 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::cli::{handle_synaptic_mesh_command, MeshContext, SynapticMeshCommands};
+use super::cli::{MeshContext, SynapticMeshCommands, handle_synaptic_mesh_command};
 use super::conflict;
 use super::import::load_cursor;
-use super::outbox::{outbox_dir_for, OUTBOX_FILE_NAME};
-use super::storage::{MeshStorage, MANIFEST_FILE_NAME};
+use super::outbox::{OUTBOX_FILE_NAME, outbox_dir_for};
+use super::storage::{MANIFEST_FILE_NAME, MeshStorage};
 use super::storage_api::StorageApi;
 
 /// The conventional mesh root: `~/.NeuroStrata/synaptic-mesh`
@@ -568,7 +568,7 @@ fn wal_summary(mesh_dir: &Path) -> WalSummary {
 pub fn sync_enqueue_line(store: &mut dyn StorageApi) -> String {
     let pull = match StorageApi::pull(store) {
         Err(e) if e.starts_with("no mesh joined") => {
-            return "mesh sync-enqueue: no mesh joined — nothing to do".to_string()
+            return "mesh sync-enqueue: no mesh joined — nothing to do".to_string();
         }
         Err(e) => return soft(e),
         Ok(line) => line,
@@ -598,7 +598,7 @@ pub fn recover_report(project_root: &Path) -> String {
         Err(e) => {
             return format!(
                 "mesh recover: the project pointer is unreadable ({e:#}). Fix or delete it manually, then re-join (`mesh join <dir>`)."
-            )
+            );
         }
     };
     let Some((mesh_id, dir, _remote)) = pointer else {
@@ -612,7 +612,7 @@ pub fn recover_report(project_root: &Path) -> String {
                 "mesh recover: the manifest at {} is unreadable ({e:#}). Corrupt-objects recovery (spec §Recovery): back up the WAL at {} and any unpublished commits, then reclone — NEVER `git reset --hard`, never auto-fix.",
                 dir.display(),
                 outbox_dir_for(&dir).join(OUTBOX_FILE_NAME).display()
-            )
+            );
         }
     };
     let root = storage.root().to_path_buf();
@@ -699,13 +699,14 @@ impl StorageApi for MeshService {
         // nothing" was never the intent — the first namespace a project owns
         // is its own.
         let default_ns: Vec<String> = if namespaces.is_empty() {
-            vec![self
-                .project_root
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default")
-                .to_string()]
+            vec![
+                self.project_root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_string(),
+            ]
         } else {
             namespaces.to_vec()
         };
@@ -935,10 +936,12 @@ mod tests {
             )
             .expect("init");
         assert!(Uuid::parse_str(&id).is_ok(), "id is uuid, got {id}");
-        assert!(project
-            .join(".NeuroStrata")
-            .join("synaptic-mesh-ref")
-            .exists());
+        assert!(
+            project
+                .join(".NeuroStrata")
+                .join("synaptic-mesh-ref")
+                .exists()
+        );
         let report = svc.status().expect("status after init");
         assert!(report.contains("platform-team"), "report: {report}");
         assert!(report.contains(&id), "report: {report}");
@@ -1156,10 +1159,12 @@ mod tests {
             &base,
         );
         assert!(leave.contains("left"), "leave reply: {leave}");
-        assert!(!project
-            .join(".NeuroStrata")
-            .join("synaptic-mesh-ref")
-            .exists());
+        assert!(
+            !project
+                .join(".NeuroStrata")
+                .join("synaptic-mesh-ref")
+                .exists()
+        );
     }
 
     #[test]
@@ -1822,7 +1827,7 @@ mod tests {
     #[test]
     fn head_exists_is_bounded_by_the_shared_git_timeout() {
         use crate::synaptic_mesh::storage::git_test_support::{
-            assert_reaped, read_pid, EnvRestore, GitShim,
+            EnvRestore, GitShim, assert_reaped, read_pid,
         };
         use std::time::{Duration, Instant};
 

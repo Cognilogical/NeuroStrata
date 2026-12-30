@@ -4,7 +4,7 @@
 //! injecting a `### 🔄 Topic Switch` marker on tagged turns, rolling the file
 //! at 500KB, and pruning rolled files past the retention window.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -372,7 +372,7 @@ pub async fn handle_append_log(
                     Value::Object(_) => "an object",
                     Value::String(_) => "a string",
                 }
-            )
+            );
         }
     };
 
@@ -598,8 +598,8 @@ mod tests {
     use super::*;
     use crate::guard::testkit::{MockStore, StubEmbedder};
     use crate::traits::Embedder;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -774,11 +774,13 @@ mod tests {
         // file must not exist, and when enabled the append must succeed. Both
         // outcomes are contract; only a crash is a failure.
         if result.contains("Episodic Buffer disabled") {
-            assert!(!root
-                .join(".NeuroStrata")
-                .join("sessions")
-                .join("current.md")
-                .exists());
+            assert!(
+                !root
+                    .join(".NeuroStrata")
+                    .join("sessions")
+                    .join("current.md")
+                    .exists()
+            );
         } else {
             assert!(result.contains("\"appended\":true"));
         }
@@ -820,10 +822,12 @@ mod tests {
         .await;
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
         let recalled = parsed
             .get("recalled")
             .expect("recalled field must be present");
@@ -943,10 +947,12 @@ mod tests {
         .await;
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
         let recalled = parsed
             .get("recalled")
             .expect("recalled field must be present");
@@ -1067,10 +1073,12 @@ mod tests {
         );
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
     }
 
     #[tokio::test]
@@ -1095,10 +1103,12 @@ mod tests {
         .await;
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
         let recalled = parsed
             .get("recalled")
             .expect("recalled field must be present");
@@ -1160,10 +1170,12 @@ mod tests {
         .await;
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
         let recalled = parsed
             .get("recalled")
             .expect("recalled field must be present");
@@ -1222,11 +1234,12 @@ mod tests {
                 result.contains("\"appended\":true"),
                 "namespace {namespace:?} must fall back, not fail: {result}"
             );
-            assert!(root
-                .join(".NeuroStrata")
-                .join("sessions")
-                .join("current.md")
-                .exists());
+            assert!(
+                root.join(".NeuroStrata")
+                    .join("sessions")
+                    .join("current.md")
+                    .exists()
+            );
         }
 
         // A malformed or non-string caller namespace fails before the write,
@@ -1299,10 +1312,12 @@ mod tests {
         .await;
 
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(parsed
-            .get("appended")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
+        assert!(
+            parsed
+                .get("appended")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        );
         // Exactly one embed call for a tagged turn
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -1361,12 +1376,14 @@ mod tests {
             assert_eq!(parsed.get("rolled").and_then(|v| v.as_bool()), Some(false));
             // F1: recalled present (empty because search didn't run - append failed first)
             assert!(parsed.get("recalled").is_some());
-            assert!(parsed
-                .get("recalled")
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .is_empty());
+            assert!(
+                parsed
+                    .get("recalled")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
             // F1: no recalled_from because search didn't run
             assert!(
                 parsed.get("recalled_from").is_none(),

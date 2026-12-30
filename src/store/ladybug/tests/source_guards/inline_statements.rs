@@ -98,43 +98,43 @@ fn attributed_cfg_test_statements_do_not_supply_inline_guards() {
 #[test]
 fn attributed_cfg_test_expression_statements_do_not_supply_inline_guards() {
     for (label, statement) in [
-            (
-                "assignment",
-                "x = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
-            ),
-            (
-                "punctuation",
-                "&SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
-            ),
-        ] {
-            let source = format!(
-                "pub fn for_testing() {{\n\
+        (
+            "assignment",
+            "x = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+        ),
+        (
+            "punctuation",
+            "&SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+        ),
+    ] {
+        let source = format!(
+            "pub fn for_testing() {{\n\
                  #[cfg(test)]\n\
                  {statement}\n\
                  Self::with_system_config();\n\
                  }}\n"
-            );
-            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
-                .unwrap_or_else(|error| {
-                    panic!("{label}: attributed cfg(test) statement should strip cleanly: {error}")
-                });
-            let text = production
-                .iter()
-                .map(|(_, code)| code.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(
-                !text.contains("max_db_size(max_db_size)"),
-                "{label}: attributed cfg(test) statement must not leak override tokens: {text}"
-            );
-            let error = check_for_testing_uses_small_max_db_size(&text).expect_err(&format!(
-                "{label}: attributed cfg(test) statement must not satisfy for_testing guard"
-            ));
-            assert!(
-                error.contains("max_db_size"),
-                "{label}: error must name max_db_size: {error}"
-            );
-        }
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+            .unwrap_or_else(|error| {
+                panic!("{label}: attributed cfg(test) statement should strip cleanly: {error}")
+            });
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("max_db_size(max_db_size)"),
+            "{label}: attributed cfg(test) statement must not leak override tokens: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text).expect_err(&format!(
+            "{label}: attributed cfg(test) statement must not satisfy for_testing guard"
+        ));
+        assert!(
+            error.contains("max_db_size"),
+            "{label}: error must name max_db_size: {error}"
+        );
+    }
 
     let literal_source = "pub fn keep_production() {}\n#[cfg(test)]\n\"FORBIDDEN_LITERAL max_db_size(max_db_size)\";\n";
     let production =
@@ -356,48 +356,49 @@ fn attributed_cfg_test_generics_and_block_expressions_do_not_supply_inline_guard
     );
 
     for (label, statement) in [
-            (
-                "block method chain",
-                "{}.max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
-            ),
-            (
-                "block operator chain",
-                "{ 0 } + { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 0 };",
-            ),
-            (
-                "block cast chain",
-                "{ 0 } as usize + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
-            ),
-            (
-                "control operator chain",
-                "if flag { 0 } else { 1 } + { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 0 };",
-            ),
-            (
-                "control cast chain",
-                "if flag { 0 } else { 1 } as usize + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
-            ),
-        ] {
-            let source = format!(
-                "pub fn for_testing() {{\n    #[cfg(test)]\n    {statement}\n    Self::with_system_config();\n}}\n"
-            );
-            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
-                .unwrap_or_else(|error| panic!("{label}: statement should strip cleanly: {error}"));
-            let text = production
-                .iter()
-                .map(|(_, code)| code.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(
-                !text.contains("max_db_size(max_db_size)"),
-                "{label}: expression must not leak override tokens: {text}"
-            );
-            let error = check_for_testing_uses_small_max_db_size(&text)
-                .expect_err(&format!("{label}: expression must not satisfy for_testing guard"));
-            assert!(
-                error.contains("max_db_size"),
-                "{label}: error must name max_db_size: {error}"
-            );
-        }
+        (
+            "block method chain",
+            "{}.max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+        ),
+        (
+            "block operator chain",
+            "{ 0 } + { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 0 };",
+        ),
+        (
+            "block cast chain",
+            "{ 0 } as usize + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+        ),
+        (
+            "control operator chain",
+            "if flag { 0 } else { 1 } + { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 0 };",
+        ),
+        (
+            "control cast chain",
+            "if flag { 0 } else { 1 } as usize + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+        ),
+    ] {
+        let source = format!(
+            "pub fn for_testing() {{\n    #[cfg(test)]\n    {statement}\n    Self::with_system_config();\n}}\n"
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+            .unwrap_or_else(|error| panic!("{label}: statement should strip cleanly: {error}"));
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("max_db_size(max_db_size)"),
+            "{label}: expression must not leak override tokens: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text).expect_err(&format!(
+            "{label}: expression must not satisfy for_testing guard"
+        ));
+        assert!(
+            error.contains("max_db_size"),
+            "{label}: error must name max_db_size: {error}"
+        );
+    }
 
     let valid_wal = wal_recovery_source_fixture();
     let wal_turbofish = valid_wal.replace(
@@ -462,29 +463,26 @@ fn attributed_cfg_test_generics_and_block_expressions_do_not_supply_inline_guard
     }
 
     for (label, source) in [
-            (
-                "block-led missing terminator",
-                "pub fn for_testing() {\n    #[cfg(test)]\n    {}.method(1) let x = 1;\n    Self::with_system_config();\n}\n",
-            ),
-            (
-                "control missing terminator",
-                "pub fn for_testing() {\n    #[cfg(test)]\n    if flag { } + 1 let x = 1;\n    Self::with_system_config();\n}\n",
-            ),
-            (
-                "block-led EOF",
-                "pub fn for_testing() {\n    #[cfg(test)]\n    {}.method(1)\n",
-            ),
-        ] {
-            let error = production_ladybug_sources(&[(
-                "ladybug.rs".to_string(),
-                source.to_string(),
-            )])
+        (
+            "block-led missing terminator",
+            "pub fn for_testing() {\n    #[cfg(test)]\n    {}.method(1) let x = 1;\n    Self::with_system_config();\n}\n",
+        ),
+        (
+            "control missing terminator",
+            "pub fn for_testing() {\n    #[cfg(test)]\n    if flag { } + 1 let x = 1;\n    Self::with_system_config();\n}\n",
+        ),
+        (
+            "block-led EOF",
+            "pub fn for_testing() {\n    #[cfg(test)]\n    {}.method(1)\n",
+        ),
+    ] {
+        let error = production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())])
             .expect_err(&format!("{label}: missing terminator must fail closed"));
-            assert!(
-                error.to_ascii_lowercase().contains("cfg(test)"),
-                "{label}: error must name cfg(test): {error}"
-            );
-        }
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "{label}: error must name cfg(test): {error}"
+        );
+    }
     let wal_missing = valid_wal.replace(
             "Ok(Database::new(request.local_path, config)?)",
             "#[cfg(test)]\n    {}.method(1) let x = 1;\n    Ok(Database::new(request.local_path, config)?)",

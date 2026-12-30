@@ -928,7 +928,9 @@ fn tracked_upgrades_decision_record_names_all_four() {
         assert!(
             decision_record_action_row(&tables, action),
             "decision record {RECORD} has no unique row pairing {} with {} and {}; swapping SHAs between actions or keeping a stale duplicate table must fail the gate (#339)",
-            action.name, action.version, action.sha
+            action.name,
+            action.version,
+            action.sha
         );
     }
 }
@@ -951,7 +953,8 @@ fn oxiri_pin_matches_the_spareval_dependency_edge() {
         (0, 2),
         "Cargo.toml pins {OXIRI} = {requirement:?} (band {}.{}), but the decision record holds the pin at band 0.2; \
          a coordinated band move is the tracked upgrade itself and must update this gate and the record in the same change",
-        pin_band.0, pin_band.1
+        pin_band.0,
+        pin_band.1
     );
 
     // Duplicate oxiri packages are a split only within the pinned band.
@@ -1055,7 +1058,8 @@ fn oxiri_pin_matches_the_spareval_dependency_edge() {
                 edge_band,
                 (0, 2),
                 "{SPAREVAL} {spareval_version} depends on {OXIRI} {edge_version} (band {}.{}), but the decision record holds the spareval edge at band 0.2 (#339)",
-                edge_band.0, edge_band.1
+                edge_band.0,
+                edge_band.1
             );
             assert_eq!(
                 edge_band, pin_band,
@@ -1083,7 +1087,8 @@ fn dockerfile_base_stays_on_ubuntu_24_04_lts() {
 
     for (index, (image, directives)) in stages.iter().enumerate() {
         assert_eq!(
-            image, BASE_IMAGE,
+            image,
+            BASE_IMAGE,
             "Dockerfile.base stage {} builds from {image:?}; every active stage must stay on {BASE_IMAGE} until the 26.04 LTS migration in #339 is unblocked",
             index + 1
         );
@@ -1194,7 +1199,8 @@ fn artifact_actions_are_upload_v7_download_v8_and_checkout_sha_pinned() {
                 index + 1
             );
             assert_eq!(
-                reference, tracked.sha,
+                reference,
+                tracked.sha,
                 "{}:{}: {action} is pinned to SHA {reference}, but the decision record pins {} at {}; \
                  an unrecorded action revision must not pass the gate (#339)",
                 relative(&path),
@@ -1479,9 +1485,10 @@ fn committed_enumeration_never_follows_symlinks() {
     ];
     let ci = select_committed_paths(&committed, |path| is_ci_config(Path::new(path)));
     assert!(ci.iter().any(|path| relative(path) == "ci/config.yml"));
-    assert!(ci
-        .iter()
-        .all(|path| committed.iter().any(|entry| entry == &relative(path))));
+    assert!(
+        ci.iter()
+            .all(|path| committed.iter().any(|entry| entry == &relative(path)))
+    );
     assert!(!ci.iter().any(|path| relative(path).starts_with("ci/link/")));
     let descriptors =
         select_committed_paths(&committed, |path| is_action_descriptor(Path::new(path)));
@@ -1651,9 +1658,11 @@ Stale: root pin `0.3` was recorded here.
         current_state_row(&tables, "oxiri").as_deref(),
         Some("| `oxiri` | root pin `0.2` | **Blocked** by `spareval 0.2.9` |")
     );
-    assert!(!current_state_row(&tables, "oxiri")
-        .unwrap()
-        .contains("root pin `0.3`"));
+    assert!(
+        !current_state_row(&tables, "oxiri")
+            .unwrap()
+            .contains("root pin `0.3`")
+    );
 
     let swapped = "\
 | Item | Current state | Disposition |
@@ -1662,9 +1671,11 @@ Stale: root pin `0.3` was recorded here.
 | `Dockerfile.base` | root pin `0.2` | **Blocked** by `spareval 0.2.9` |
 ";
     let swapped_tables = markdown_tables(swapped);
-    assert!(!current_state_row(&swapped_tables, "oxiri")
-        .unwrap()
-        .contains("root pin `0.2`"));
+    assert!(
+        !current_state_row(&swapped_tables, "oxiri")
+            .unwrap()
+            .contains("root pin `0.2`")
+    );
 
     let stale = format!(
         "{}\n\n| Action | Version | SHA |\n| --- | --- | --- |\n| `{}` | `{}` | `{}` |\n",

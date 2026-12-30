@@ -1376,9 +1376,10 @@ mod tests {
         });
         let w = validate_epistemic_metadata(&meta, Some("agent"));
         assert!(!w.is_empty(), "generated_by == verified_by should warn");
-        assert!(w
-            .iter()
-            .any(|v| v.field == "verified_by" && v.message.contains("self-verification")));
+        assert!(
+            w.iter()
+                .any(|v| v.field == "verified_by" && v.message.contains("self-verification"))
+        );
 
         // Different values should pass
         let meta = json!({
@@ -1402,9 +1403,10 @@ mod tests {
         });
         let w = validate_epistemic_metadata(&meta, Some("agent"));
         assert!(!w.is_empty(), "missing certificate evidence should warn");
-        assert!(w
-            .iter()
-            .any(|v| v.field == "source" && v.message.contains("formal-kernel")));
+        assert!(
+            w.iter()
+                .any(|v| v.field == "source" && v.message.contains("formal-kernel"))
+        );
 
         let meta = json!({
             "epistemic_tier": "formal_verified",
@@ -1424,9 +1426,10 @@ mod tests {
         });
         let w = validate_epistemic_metadata(&meta, Some("agent"));
         assert!(!w.is_empty(), "missing owner/admin evidence should warn");
-        assert!(w
-            .iter()
-            .any(|v| v.field == "source" && v.message.contains("owner/admin")));
+        assert!(
+            w.iter()
+                .any(|v| v.field == "source" && v.message.contains("owner/admin"))
+        );
 
         let meta = json!({
             "epistemic_tier": "human_governed",
@@ -1446,9 +1449,10 @@ mod tests {
         });
         let w = validate_epistemic_metadata(&meta, Some("agent"));
         assert!(!w.is_empty(), "missing test/receipt evidence should warn");
-        assert!(w
-            .iter()
-            .any(|v| v.field == "source" && v.message.contains("test/command/action")));
+        assert!(
+            w.iter()
+                .any(|v| v.field == "source" && v.message.contains("test/command/action"))
+        );
 
         let meta = json!({
             "epistemic_tier": "empirical_verified",
@@ -1894,9 +1898,11 @@ mod tests {
                 q.object
             );
         }
-        assert!(quads
-            .iter()
-            .any(|q| { on_assertion(q) && q.predicate.as_str() == ns_predicate("notDefinition") }));
+        assert!(
+            quads.iter().any(|q| {
+                on_assertion(q) && q.predicate.as_str() == ns_predicate("notDefinition")
+            })
+        );
         let first = serialize_rdf_star(&quads, "trig-star", false).expect("valid trig-star");
         let second = serialize_rdf_star(&quads, "trig-star", false).expect("valid trig-star");
         assert_eq!(first, second, "projection must be deterministic");

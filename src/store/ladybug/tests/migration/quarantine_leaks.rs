@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    insert_row, insert_row_with_location, memory_ddl, open, query_count, rel_table_ddl,
-    row_payload, seed, stored_metadata, stored_namespace, DIMS,
+    DIMS, insert_row, insert_row_with_location, memory_ddl, open, query_count, rel_table_ddl,
+    row_payload, seed, stored_metadata, stored_namespace,
 };
 use crate::store::ladybug::tests::migration::support::{edge_statement, outgoing_edge_count};
 use serde_json::json;
@@ -273,15 +273,17 @@ async fn quarantined_rows_never_leak_through_read_export_or_lexical_paths() {
 
     // `#8`: the public graph-read API refuses the recovery namespace even
     // for an edge that exists in the database between two quarantined rows.
-    assert!(!store
-        .has_edge(
-            QUARANTINE_NAMESPACE,
-            "orphan-a",
-            "RELATES_TO",
-            "alpha::7::orphan-b",
-        )
-        .await
-        .expect("quarantine has_edge"));
+    assert!(
+        !store
+            .has_edge(
+                QUARANTINE_NAMESPACE,
+                "orphan-a",
+                "RELATES_TO",
+                "alpha::7::orphan-b",
+            )
+            .await
+            .expect("quarantine has_edge")
+    );
 
     // Cross-namespace traversal from a tenant must not walk into it, even
     // though `alpha::7::orphan-b` still carries the `alpha` prefix.
@@ -310,26 +312,30 @@ async fn quarantined_rows_never_leak_through_read_export_or_lexical_paths() {
         "cross-namespace traversal leaked: {leaked_nodes:?}"
     );
 
-    assert!(store
-        .memories_for_file_forms(
-            QUARANTINE_NAMESPACE,
-            None,
-            &["src/main.rs".to_string()],
-            None,
-            false,
-            &[],
-            &[],
-            10,
-        )
-        .await
-        .expect("file forms")
-        .hits
-        .is_empty());
-    assert!(store
-        .list_edges(QUARANTINE_NAMESPACE)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .memories_for_file_forms(
+                QUARANTINE_NAMESPACE,
+                None,
+                &["src/main.rs".to_string()],
+                None,
+                false,
+                &[],
+                &[],
+                10,
+            )
+            .await
+            .expect("file forms")
+            .hits
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_edges(QUARANTINE_NAMESPACE)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let (docs, edges) = store
         .export_wasm_snapshot(QUARANTINE_NAMESPACE, true)
         .await
@@ -351,42 +357,52 @@ async fn quarantined_rows_never_leak_through_read_export_or_lexical_paths() {
     assert_eq!(ast_summary["truncated_collections"], json!([]));
     assert_eq!(ast_summary["related_memories_truncated"], json!(false));
 
-    assert!(store
-        .resolve_canonical_file_seed_id(QUARANTINE_NAMESPACE, &["src/main.rs".to_string()])
-        .await
-        .unwrap()
-        .is_none());
-    assert!(store
-        .nearest_by_raw_distance(
-            QUARANTINE_NAMESPACE,
-            vec![0.0; DIMS],
-            crate::traits::RawDistanceQuery {
-                limit: 5,
-                scope: crate::traits::DedupCandidateScope::Domain,
-            },
-        )
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(store
-        .find_active_exact_content(
-            QUARANTINE_NAMESPACE,
-            "content-orphan-a",
-            crate::traits::DedupCandidateScope::Domain,
-        )
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(store
-        .dangling_edges(QUARANTINE_NAMESPACE)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(store
-        .project_namespace_rdf(QUARANTINE_NAMESPACE, crate::rdf::Tier::Domain, 0)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .resolve_canonical_file_seed_id(QUARANTINE_NAMESPACE, &["src/main.rs".to_string()])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .nearest_by_raw_distance(
+                QUARANTINE_NAMESPACE,
+                vec![0.0; DIMS],
+                crate::traits::RawDistanceQuery {
+                    limit: 5,
+                    scope: crate::traits::DedupCandidateScope::Domain,
+                },
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .find_active_exact_content(
+                QUARANTINE_NAMESPACE,
+                "content-orphan-a",
+                crate::traits::DedupCandidateScope::Domain,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .dangling_edges(QUARANTINE_NAMESPACE)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .project_namespace_rdf(QUARANTINE_NAMESPACE, crate::rdf::Tier::Domain, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         store
             .rebuild_lexical_index(Some(QUARANTINE_NAMESPACE))
@@ -445,17 +461,21 @@ async fn quarantined_rows_never_leak_through_read_export_or_lexical_paths() {
         .await
         .expect("tenant snapshot");
     assert!(tenant_docs.iter().all(|doc| !doc.id.contains("orphan")));
-    assert!(tenant_edges
-        .iter()
-        .all(|edge| !edge.source.contains("orphan") && !edge.target.contains("orphan")));
+    assert!(
+        tenant_edges
+            .iter()
+            .all(|edge| !edge.source.contains("orphan") && !edge.target.contains("orphan"))
+    );
 
     // Recovery still reaches the quarantined rows.
     assert!(store.get_quarantined("orphan-a").await.unwrap().is_some());
-    assert!(store
-        .get_quarantined("alpha::7::orphan-b")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        store
+            .get_quarantined("alpha::7::orphan-b")
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(
         store
             .get_quarantined("orphan-fact")

@@ -532,10 +532,12 @@ mod tests {
 
         let moved = apply(&task, Status::InProgress, &ctx()).expect("legal");
 
-        assert!(moved
-            .task_field("updated_at")
-            .and_then(|v| v.as_str())
-            .is_some());
+        assert!(
+            moved
+                .task_field("updated_at")
+                .and_then(|v| v.as_str())
+                .is_some()
+        );
         assert_eq!(
             moved.task_field("assignee"),
             Some(&serde_json::json!("kenton"))

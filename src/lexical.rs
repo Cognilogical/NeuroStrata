@@ -2,15 +2,15 @@
 //! Unconditionally compiled; `tantivy = "0.27"` is present in Cargo.toml.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, QueryParser, RangeQuery, TermQuery};
 use tantivy::schema::{
-    Field as TantivyField, IndexRecordOption, Schema, Value as TantivyValue, FAST, INDEXED, STORED,
-    STRING,
+    FAST, Field as TantivyField, INDEXED, IndexRecordOption, STORED, STRING, Schema,
+    Value as TantivyValue,
 };
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
 

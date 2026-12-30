@@ -298,7 +298,12 @@ mod tests {
         assert!(normalize_payload_metadata(&known, "ns", &mut meta));
         assert_eq!(
             meta["governs"],
-            serde_json::json!(["ns::src/hello.rs", "ns::src/hello.rs", "ns::src/hello.rs", "other::1::src/x.rs"]),
+            serde_json::json!([
+                "ns::src/hello.rs",
+                "ns::src/hello.rs",
+                "ns::src/hello.rs",
+                "other::1::src/x.rs"
+            ]),
             "a resolved target and a pinned one in this namespace both lose the generation;              another namespace's id is left alone"
         );
         assert!(

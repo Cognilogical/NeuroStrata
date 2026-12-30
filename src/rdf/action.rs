@@ -5378,73 +5378,85 @@ mod tests {
         let cfg = crate::rdf::sparql::SparqlConfig::default();
 
         // 1. Malformed syntax
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "ASK WHERE { ??? }",
-            &[],
-            cfg.clone()
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "ASK WHERE { ??? }",
+                &[],
+                cfg.clone()
+            )
+            .await
+            .is_err()
+        );
         // 2. SELECT instead of ASK
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "SELECT ?s WHERE { ?s ?p ?o }",
-            &[],
-            cfg.clone()
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "SELECT ?s WHERE { ?s ?p ?o }",
+                &[],
+                cfg.clone()
+            )
+            .await
+            .is_err()
+        );
         // 3. SERVICE clause
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "ASK WHERE { SERVICE <https://example.com/sparql> { ?s ?p ?o } }",
-            &[],
-            cfg.clone()
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "ASK WHERE { SERVICE <https://example.com/sparql> { ?s ?p ?o } }",
+                &[],
+                cfg.clone()
+            )
+            .await
+            .is_err()
+        );
         // 4. UPDATE statement
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "INSERT DATA { <urn:a> <urn:b> <urn:c> }",
-            &[],
-            cfg.clone()
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "INSERT DATA { <urn:a> <urn:b> <urn:c> }",
+                &[],
+                cfg.clone()
+            )
+            .await
+            .is_err()
+        );
         // 5. Timeout (0ms budget)
         let timeout_cfg = crate::rdf::sparql::SparqlConfig {
             timeout_ms: 0,
             ..cfg.clone()
         };
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "ASK WHERE { ?s ?p ?o }",
-            &[],
-            timeout_cfg
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "ASK WHERE { ?s ?p ?o }",
+                &[],
+                timeout_cfg
+            )
+            .await
+            .is_err()
+        );
         // 6. Large algebra (max_algebra_nodes = 0)
         let small_algebra_cfg = crate::rdf::sparql::SparqlConfig {
             max_algebra_nodes: 0,
             ..cfg
         };
-        assert!(crate::rdf::sparql::execute_action_ask(
-            &store,
-            "ns-ask",
-            "ASK WHERE { ?s ?p ?o }",
-            &[],
-            small_algebra_cfg
-        )
-        .await
-        .is_err());
+        assert!(
+            crate::rdf::sparql::execute_action_ask(
+                &store,
+                "ns-ask",
+                "ASK WHERE { ?s ?p ?o }",
+                &[],
+                small_algebra_cfg
+            )
+            .await
+            .is_err()
+        );
 
         let after_count = store.list("ns-ask", None, None).await.unwrap().len();
         assert_eq!(before_count, after_count, "row count must remain unchanged");
@@ -7023,10 +7035,12 @@ mod tests {
         assert_eq!(receipt_row.memory_type, "action_receipt");
         assert_eq!(receipt_row.metadata["eligibility"], json!("private"));
 
-        assert!(store
-            .has_edge("ns-batch-commit", "rule-1", "GOVERNS", "fact-1")
-            .await
-            .unwrap());
+        assert!(
+            store
+                .has_edge("ns-batch-commit", "rule-1", "GOVERNS", "fact-1")
+                .await
+                .unwrap()
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7163,17 +7177,21 @@ mod tests {
             rule1.metadata.get("valid_to").is_none(),
             "rule-1 must remain active after rollback"
         );
-        assert!(store
-            .get("ns-batch-rb", &stage.receipt_id)
-            .await
-            .unwrap()
-            .is_none());
-        for created_id in &stage.receipt.created_ids {
-            assert!(store
-                .get("ns-batch-rb", created_id)
+        assert!(
+            store
+                .get("ns-batch-rb", &stage.receipt_id)
                 .await
                 .unwrap()
-                .is_none());
+                .is_none()
+        );
+        for created_id in &stage.receipt.created_ids {
+            assert!(
+                store
+                    .get("ns-batch-rb", created_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -7308,11 +7326,13 @@ mod tests {
             "expected ConflictWithNewerVersion on stale head, got {:?}",
             res
         );
-        assert!(store
-            .get("ns-batch-cas", &stage.receipt_id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get("ns-batch-cas", &stage.receipt_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -7384,10 +7404,12 @@ mod tests {
 
         // 1. Failed commit must not populate lexical index
         store.set_action_batch_fail_after_writes(Some(1));
-        assert!(store
-            .commit_action_batch("ns-batch-idx", stage.write_set.clone())
-            .await
-            .is_err());
+        assert!(
+            store
+                .commit_action_batch("ns-batch-idx", stage.write_set.clone())
+                .await
+                .is_err()
+        );
         store.set_action_batch_fail_after_writes(None);
 
         let hits_after_abort = store
@@ -7737,15 +7759,17 @@ mod tests {
 
             let created_upsert_id =
                 deterministic_upsert_id("ns-all-five", "all-five-op", &params, 2);
-            assert!(store
-                .has_edge(
-                    "ns-all-five",
-                    "edge-anchor-rule",
-                    "GOVERNS",
-                    "fact-fresh-edge"
-                )
-                .await
-                .unwrap());
+            assert!(
+                store
+                    .has_edge(
+                        "ns-all-five",
+                        "edge-anchor-rule",
+                        "GOVERNS",
+                        "fact-fresh-edge"
+                    )
+                    .await
+                    .unwrap()
+            );
             let (_, task_after_apply) = store.get("ns-all-five", "task-1").await.unwrap().unwrap();
             assert_eq!(
                 task_after_apply.metadata["task"]["status"],
@@ -7855,24 +7879,28 @@ mod tests {
                     restored_upsert_row.metadata["tag"],
                     pre_replaced_upsert.metadata["tag"]
                 );
-                assert!(store
-                    .has_edge(
-                        "ns-all-five",
-                        "edge-anchor-rule",
-                        "GOVERNS",
-                        "fact-existing-edge"
-                    )
-                    .await
-                    .unwrap());
-                assert!(!store
-                    .has_edge(
-                        "ns-all-five",
-                        "edge-anchor-rule",
-                        "GOVERNS",
-                        "fact-fresh-edge"
-                    )
-                    .await
-                    .unwrap());
+                assert!(
+                    store
+                        .has_edge(
+                            "ns-all-five",
+                            "edge-anchor-rule",
+                            "GOVERNS",
+                            "fact-existing-edge"
+                        )
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    !store
+                        .has_edge(
+                            "ns-all-five",
+                            "edge-anchor-rule",
+                            "GOVERNS",
+                            "fact-fresh-edge"
+                        )
+                        .await
+                        .unwrap()
+                );
                 let _ = std::fs::remove_dir_all(&tmp);
                 continue;
             }
@@ -9599,9 +9627,9 @@ mod tests {
             .await
             .unwrap()
             .expect("r3 receipt row");
-        if let Some(meta_obj) = r3_payload.metadata["action_receipt"]["row_deltas"][0]
-            ["after_payload"]["metadata"]
-            .as_object_mut()
+        if let Some(meta_obj) =
+            r3_payload.metadata["action_receipt"]["row_deltas"][0]["after_payload"]["metadata"]
+                .as_object_mut()
         {
             meta_obj.remove("facets");
             meta_obj.insert(
@@ -9910,8 +9938,8 @@ mod tests {
             .await
             .unwrap()
             .expect("receipt row");
-        let after_metadata = &mut receipt_payload.metadata["action_receipt"]["row_deltas"][0]
-            ["after_payload"]["metadata"];
+        let after_metadata = &mut receipt_payload.metadata["action_receipt"]["row_deltas"][0]["after_payload"]
+            ["metadata"];
         after_metadata["topology"] = raw_topology;
         if let Some(obj) = after_metadata.as_object_mut() {
             obj.remove("facets");

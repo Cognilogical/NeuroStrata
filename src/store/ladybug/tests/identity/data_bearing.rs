@@ -147,10 +147,10 @@ async fn data_bearing_unbound_backup_and_report_opens_are_never_refused() {
         .expect("the backup open is never refused");
     drop(backup);
     assert_eq!(
-            sidecar_identity(&fx.db),
-            sidecar_before,
-            "backup never moves the recorded descriptor (the checkpoint health beside it may advance, #212)"
-        );
+        sidecar_identity(&fx.db),
+        sidecar_before,
+        "backup never moves the recorded descriptor (the checkpoint health beside it may advance, #212)"
+    );
 
     let report = LadybugStore::for_testing(&fx.db, 4)
         .expect("open temp database")
@@ -161,10 +161,10 @@ async fn data_bearing_unbound_backup_and_report_opens_are_never_refused() {
         .expect("the report open is never refused");
     drop(report);
     assert_eq!(
-            sidecar_identity(&fx.db),
-            sidecar_before,
-            "a report open never moves the recorded descriptor (the checkpoint health beside it may advance, #212)"
-        );
+        sidecar_identity(&fx.db),
+        sidecar_before,
+        "a report open never moves the recorded descriptor (the checkpoint health beside it may advance, #212)"
+    );
     let _ = std::fs::remove_dir_all(&fx.root);
     restore_model_env(previous);
 }
@@ -552,17 +552,17 @@ async fn export_into_a_reused_snapshot_dir_drops_the_stale_sidecar() {
         "the reused snapshot directory carries no stale sidecar"
     );
     assert!(
-            !out.join("ladybug.store.wal").exists(),
-            "the reused snapshot directory carries no stale WAL: the pre-sidecar source had none to place"
-        );
+        !out.join("ladybug.store.wal").exists(),
+        "the reused snapshot directory carries no stale WAL: the pre-sidecar source had none to place"
+    );
     let checksums_json: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(out.join("checksums.json")).expect("read checksums.json"),
     )
     .expect("checksums.json parses");
     assert!(
-            checksums_json.get("store_state_sha256").is_none(),
-            "checksums.json carries no sidecar entry for a sidecar the export did not place: {checksums_json}"
-        );
+        checksums_json.get("store_state_sha256").is_none(),
+        "checksums.json carries no sidecar entry for a sidecar the export did not place: {checksums_json}"
+    );
     let report = crate::storage::snapshot::verify_snapshot(&out).expect("verify export two");
     assert!(report.valid, "the reused snapshot verifies");
     assert!(

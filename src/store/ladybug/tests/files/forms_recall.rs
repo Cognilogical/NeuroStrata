@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    create_form_scan_edge, create_form_scan_row, retired_test_store, seed_form_scan_fixture,
-    superseded_chain_store, SCAN_FORM_A, SCAN_FORM_B,
+    SCAN_FORM_A, SCAN_FORM_B, create_form_scan_edge, create_form_scan_row, retired_test_store,
+    seed_form_scan_fixture, superseded_chain_store,
 };
 use crate::store::ladybug::tests::files::support::{
     observable_form_retrieval, per_form_retrieval_baseline, seed_form_cap_rows,
@@ -192,13 +192,15 @@ async fn memories_for_file_forms_matches_per_form_hits_and_filters() {
             );
             assert_eq!(find_hit("exact-a").unwrap().linked_files, 2);
             assert_eq!(find_hit("fallback-a").unwrap().linked_files, 1);
-            assert!(find_hit("exact-a")
-                .unwrap()
-                .conceptual_bridges
-                .iter()
-                .any(|bridge| {
-                    bridge.via_id == "bridge-via" && bridge.target_id == "bridge-target"
-                }));
+            assert!(
+                find_hit("exact-a")
+                    .unwrap()
+                    .conceptual_bridges
+                    .iter()
+                    .any(|bridge| {
+                        bridge.via_id == "bridge-via" && bridge.target_id == "bridge-target"
+                    })
+            );
             assert!(find_hit("exact-scoped").is_some());
             assert!(find_hit("probe::2::fallback-scoped").is_some());
         } else {
@@ -310,10 +312,10 @@ async fn memories_for_file_forms_matches_per_form_candidate_caps() {
             }
         );
         assert!(a.0.iter().all(|hit| hit.id.starts_with("cap-a-")));
-        assert!(b
-            .0
-            .iter()
-            .all(|hit| hit.id.starts_with("cap-b-") || hit.id.starts_with("cap-extra-")));
+        assert!(
+            b.0.iter()
+                .all(|hit| hit.id.starts_with("cap-b-") || hit.id.starts_with("cap-extra-"))
+        );
 
         let baseline =
             per_form_retrieval_baseline(&store, None, &forms, None, false, &types, &[], 20)

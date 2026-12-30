@@ -1,11 +1,11 @@
 use crate::digital_twin::{TwinAttrValue, TwinDelta, TwinWarning};
 use crate::formal_kernel::{
-    evaluate_scenario_commit, resolve_scenario_row, ScenarioCommitDecision, ScenarioRowVisibility,
+    ScenarioCommitDecision, ScenarioRowVisibility, evaluate_scenario_commit, resolve_scenario_row,
 };
 use crate::rdf::action::{
-    is_active_payload, render_template_string, render_template_value, ActionEffectTemplate,
-    ActionError, ActionSecurityContext, ActionSubmissionFailure, ActionTypeDefinition,
-    SubmissionCriterion,
+    ActionEffectTemplate, ActionError, ActionSecurityContext, ActionSubmissionFailure,
+    ActionTypeDefinition, SubmissionCriterion, is_active_payload, render_template_string,
+    render_template_value,
 };
 use crate::rdf::shacl::ShaclViolation;
 use crate::traits::MemoryPayload;
@@ -2566,11 +2566,13 @@ mod tests {
             extract_twin_variables_map(&live_pump).get("temperature"),
             Some(&72.0)
         );
-        assert!(store
-            .get(ns, "rule-emergency-cutoff")
-            .await
-            .expect("get")
-            .is_none());
+        assert!(
+            store
+                .get(ns, "rule-emergency-cutoff")
+                .await
+                .expect("get")
+                .is_none()
+        );
 
         // 2. SPARQL query on scenario sees 180.0 and staged rule, while live SPARQL sees 72.0
         let ask_180 = "ASK { ?s <urn:neurostrata:ns#twinVar_temperature> ?t . FILTER(?t > 150.0) }";
@@ -2606,9 +2608,10 @@ mod tests {
             .await
             .expect("diff");
         assert_eq!(diff.compared_against, "live");
-        assert!(diff
-            .added_ids
-            .contains(&"rule-emergency-cutoff".to_string()));
+        assert!(
+            diff.added_ids
+                .contains(&"rule-emergency-cutoff".to_string())
+        );
         assert!(diff.added_ids.contains(&"pump-1".to_string()));
         let pump_deltas = diff.twin_deltas.get("pump-1").expect("pump-1 delta");
         assert_eq!(pump_deltas.len(), 1);
@@ -2807,7 +2810,10 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(bad_head_commit, Err(ActionError::ConflictWithNewerVersion { .. })),
+            matches!(
+                bad_head_commit,
+                Err(ActionError::ConflictWithNewerVersion { .. })
+            ),
             "expected ConflictWithNewerVersion on mismatched RowFingerprint head, got {bad_head_commit:?}"
         );
 
@@ -2876,10 +2882,12 @@ mod tests {
         assert!(report.impacted_action_slugs.is_empty());
         assert!(report.schema_ddl_diff.is_empty());
         // Dry run creates no scenario overlay and mutates no live rows.
-        assert!(store
-            .scenarios()
-            .list(ns, chrono::Utc::now().timestamp())
-            .is_empty());
+        assert!(
+            store
+                .scenarios()
+                .list(ns, chrono::Utc::now().timestamp())
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -2947,12 +2955,16 @@ mod tests {
             .expect("seed priv");
 
         let edges = store.list_edges(ns).await.expect("list edges");
-        assert!(edges
-            .iter()
-            .any(|(s, r, t, _)| s == "priv" && r == "GOVERNS" && t == "vis-a"));
-        assert!(edges
-            .iter()
-            .any(|(s, r, t, _)| s == "vis-a" && r == "GOVERNS" && t == "vis-b"));
+        assert!(
+            edges
+                .iter()
+                .any(|(s, r, t, _)| s == "priv" && r == "GOVERNS" && t == "vis-a")
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|(s, r, t, _)| s == "vis-a" && r == "GOVERNS" && t == "vis-b")
+        );
 
         let request = crate::rdf::ontology::OntologyPlanRequest {
             namespace: ns.to_string(),
@@ -3165,11 +3177,13 @@ mod tests {
             kept.staged_upserts.contains_key("late-row"),
             "the stage made during the commit is not lost"
         );
-        assert!(store
-            .get(ns, "commit-row")
-            .await
-            .expect("read committed row")
-            .is_some());
+        assert!(
+            store
+                .get(ns, "commit-row")
+                .await
+                .expect("read committed row")
+                .is_some()
+        );
 
         let next = commit_scenario(&store, &DummyEmbedder(4), ns, "scen-race", false, &sec)
             .await

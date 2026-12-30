@@ -27,6 +27,6 @@ mod upsert;
 mod wal_recovery;
 
 pub(crate) use crate::store::ladybug::tests::common::{
-    allow_unverified_wal_recovery, plant_corrupted_uncheckpointed_wal, restore_model_env,
-    restore_wal_env, without_model_env, RETENTION_ENV_LOCK, WAL_ENV_LOCK,
+    RETENTION_ENV_LOCK, WAL_ENV_LOCK, allow_unverified_wal_recovery,
+    plant_corrupted_uncheckpointed_wal, restore_model_env, restore_wal_env, without_model_env,
 };

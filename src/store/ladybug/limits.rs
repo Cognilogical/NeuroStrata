@@ -1,5 +1,5 @@
 use super::try_wal_pair_sizes;
-use super::{edge_specs, EdgeProvenanceSource};
+use super::{EdgeProvenanceSource, edge_specs};
 use crate::traits::MemoryPayload;
 use lbug::SystemConfig;
 use serde_json::Value;

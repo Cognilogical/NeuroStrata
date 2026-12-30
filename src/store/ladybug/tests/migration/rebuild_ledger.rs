@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    count_memory, insert_row, memory_ddl, open, query_count, seed, FaultGuard,
+    FaultGuard, count_memory, insert_row, memory_ddl, open, query_count, seed,
 };
 use crate::store::ladybug::tests::migration::support::{
     edge_count, edge_endpoints, insert_row_into, rebuild_state_ddl, rebuild_state_row,
@@ -127,22 +127,22 @@ async fn a_committed_swap_drops_backups_without_rolling_back() {
         "Memory__legacy408",
     );
     seed(
-            &db,
-            &memory_ddl("id"),
-            &[
-                &rel_ddl_named("RELATES_TO", "Memory", "Memory"),
-                &insert_row("a", Some("alpha"), "{}"),
-                &insert_row("b", Some("alpha"), "{}"),
-                "MATCH (a:Memory {id: 'a'}), (b:Memory {id: 'b'}) CREATE (a)-[:RELATES_TO {source: 'alpha'}]->(b)",
-                &legacy_ddl,
-                &legacy_rel,
-                &insert_row_into("Memory__legacy408", "x", Some("alpha"), "{}"),
-                rebuild_state_ddl(),
-                &rebuild_state_row("Memory__legacy408", "Memory", "backup"),
-                &rebuild_state_row("RELATES_TO__legacy408", "RELATES_TO", "backup"),
-                &rebuild_state_row("__swap_commit__", "Memory", "committed"),
-            ],
-        );
+        &db,
+        &memory_ddl("id"),
+        &[
+            &rel_ddl_named("RELATES_TO", "Memory", "Memory"),
+            &insert_row("a", Some("alpha"), "{}"),
+            &insert_row("b", Some("alpha"), "{}"),
+            "MATCH (a:Memory {id: 'a'}), (b:Memory {id: 'b'}) CREATE (a)-[:RELATES_TO {source: 'alpha'}]->(b)",
+            &legacy_ddl,
+            &legacy_rel,
+            &insert_row_into("Memory__legacy408", "x", Some("alpha"), "{}"),
+            rebuild_state_ddl(),
+            &rebuild_state_row("Memory__legacy408", "Memory", "backup"),
+            &rebuild_state_row("RELATES_TO__legacy408", "RELATES_TO", "backup"),
+            &rebuild_state_row("__swap_commit__", "Memory", "committed"),
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("committed swap recovers");

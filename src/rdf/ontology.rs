@@ -1,7 +1,7 @@
 use crate::domain;
 use crate::rdf::action::validate_sparql_ask_syntax_and_budget;
 use crate::rdf::reasoning::{
-    nt_triple, DerivationStep, MaterializationCertificate, ReasoningAdapter, ReasoningProfile,
+    DerivationStep, MaterializationCertificate, ReasoningAdapter, ReasoningProfile, nt_triple,
 };
 use crate::rdf::shacl::ShaclViolation;
 use crate::registry;
@@ -2135,12 +2135,12 @@ fn parse_retract_triples(retract: &[String]) -> Result<Vec<oxrdf::Triple>, Ontol
             Some(Ok(_)) => {
                 return Err(OntologyPlanError::Rdf(
                     "retract entry must contain exactly one quad".to_string(),
-                ))
+                ));
             }
             Some(Err(e)) => {
                 return Err(OntologyPlanError::Rdf(format!(
                     "retract entry has trailing malformed content: {e}"
-                )))
+                )));
             }
             None => {}
         }
@@ -3218,11 +3218,12 @@ mod tests {
         assert!(idx.subclasses_of("consensus").is_empty());
 
         // SKOS S27 disjointness: related edge between raft-consensus and its ancestor consensus is rejected
-        assert!(idx
-            .related
-            .get("raft-consensus")
-            .map(|s| !s.contains("consensus"))
-            .unwrap_or(true));
+        assert!(
+            idx.related
+                .get("raft-consensus")
+                .map(|s| !s.contains("consensus"))
+                .unwrap_or(true)
+        );
     }
 }
 

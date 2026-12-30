@@ -61,9 +61,9 @@ async fn lexical_backstop_visible_to_index_corruption() {
 async fn lexical_backstop_integer_archived_index_corruption() {
     let ids = corrupted_index_search_ids("archived-int").await;
     assert!(
-            ids.is_empty(),
-            "integer-archived row must be an archived tombstone even when its index doc says otherwise, got: {ids:?}"
-        );
+        ids.is_empty(),
+        "integer-archived row must be an archived tombstone even when its index doc says otherwise, got: {ids:?}"
+    );
 }
 
 #[tokio::test]

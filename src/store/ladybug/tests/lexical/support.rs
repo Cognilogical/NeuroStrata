@@ -103,9 +103,9 @@ pub(in crate::store::ladybug::tests) async fn corrupted_index_search_ids(
         .map(|hit| hit.id)
         .collect::<Vec<_>>();
     assert!(
-            raw_ids.iter().any(|raw_id| raw_id == id),
-            "doctored index doc for class {class} must be matched by the raw query before the backstop can be tested, got: {raw_ids:?}"
-        );
+        raw_ids.iter().any(|raw_id| raw_id == id),
+        "doctored index doc for class {class} must be matched by the raw query before the backstop can be tested, got: {raw_ids:?}"
+    );
     let outcome = store
         .search_lexical(crate::traits::LexicalSearchRequest {
             namespace: "probe",

@@ -363,7 +363,7 @@ impl WasmEngine {
                     warnings: vec![],
                     error: Some(format!("invalid snapshot JSON: {}", e)),
                 })
-                .unwrap()
+                .unwrap();
             }
         };
         match WasmStore::from_snapshot(parsed, self.store.now_unix) {
@@ -473,7 +473,7 @@ impl WasmEngine {
                         warnings: vec![],
                         error: Some("invalid filter JSON".to_string()),
                     })
-                    .unwrap()
+                    .unwrap();
                 }
             }
         };
@@ -746,10 +746,12 @@ mod tests {
         };
         let (_, report) = WasmStore::from_snapshot(file, 0).unwrap();
         assert!(report.skipped >= 1);
-        assert!(report
-            .warnings
-            .iter()
-            .any(|w| w.reason == "DimensionMismatch"));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.reason == "DimensionMismatch")
+        );
     }
 
     #[test]
@@ -767,10 +769,12 @@ mod tests {
         };
         let (_, report) = WasmStore::from_snapshot(file, 0).unwrap();
         assert!(report.skipped >= 1);
-        assert!(report
-            .warnings
-            .iter()
-            .any(|w| w.reason == "EmbeddingMismatch"));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.reason == "EmbeddingMismatch")
+        );
     }
 
     #[test]

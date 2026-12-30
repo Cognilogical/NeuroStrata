@@ -265,9 +265,11 @@ async fn only_the_task_worked_on_gets_the_handoff() {
     );
     let newer = task_of(&f.store, "t-new").await;
     let older = task_of(&f.store, "t-old").await;
-    assert!(notes(&newer)
-        .iter()
-        .any(|n| n.starts_with("handoff (compact, ")));
+    assert!(
+        notes(&newer)
+            .iter()
+            .any(|n| n.starts_with("handoff (compact, "))
+    );
     assert!(!notes(&older).iter().any(|n| n.starts_with("handoff (")));
 
     let reply = send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 10).await;
@@ -393,10 +395,12 @@ async fn a_report_without_a_message_keeps_the_last_message_and_its_date() {
     late["occurred_at"] = json!(utc(NOW + 15));
     let reply = send(&f, "admin", late, NOW + 25).await;
     assert_eq!(reply["did"], json!([]), "{reply}");
-    assert!(notes(&task_of(&f.store, "t-1").await)
-        .pop()
-        .unwrap()
-        .contains("Wrote the parser"));
+    assert!(
+        notes(&task_of(&f.store, "t-1").await)
+            .pop()
+            .unwrap()
+            .contains("Wrote the parser")
+    );
 }
 
 #[tokio::test]

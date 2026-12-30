@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    alias_target, publication_fixture, query_count, row_payload, seed_legacy_row, stored_int,
-    stored_metadata, stored_namespace, FaultGuard, DIMS,
+    DIMS, FaultGuard, alias_target, publication_fixture, query_count, row_payload, seed_legacy_row,
+    stored_int, stored_metadata, stored_namespace,
 };
 
 /// #1: a publication whose reconciliation fails after the pointer flip
@@ -208,10 +208,10 @@ async fn a_failed_publication_restores_the_previous_generation() {
     .await
     .expect("the restored pointer carries a stamp");
     assert_eq!(
-            version_after_abort,
-            version_before_abort + 1,
-            "the abort restore bumps the publication stamp exactly once, so a bracket pinned before it cannot match an A→B→A flip back to the same generation number"
-        );
+        version_after_abort,
+        version_before_abort + 1,
+        "the abort restore bumps the publication stamp exactly once, so a bracket pinned before it cannot match an A→B→A flip back to the same generation number"
+    );
 }
 
 /// `#M1`: a marker-clear failure AFTER the atomic rollback commit leaves the

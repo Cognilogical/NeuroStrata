@@ -99,7 +99,7 @@ fn receipt_events_are_local_not_mesh_exportable() {
 /// there is nothing sensitive for a mesh export to carry in the first place.
 #[test]
 fn receipts_never_leak_raw_query_or_content() {
-    use tool_receipts::{digest, ReceiptFields, ReceiptStatus};
+    use tool_receipts::{ReceiptFields, ReceiptStatus, digest};
 
     let raw_query = "secret query body";
     let raw_content = "secret memory body";

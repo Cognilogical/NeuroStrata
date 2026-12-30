@@ -14,7 +14,7 @@
 use crate::task::machine::Status;
 use crate::traits::{MemoryPayload, SearchResult, VectorStore};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -1219,10 +1219,12 @@ mod tests {
             vec!["rule-reminder-guard"],
             "an ENFORCED rule citing a REMINDER_WIRES reminder overclaims"
         );
-        assert!(!report
-            .violations
-            .iter()
-            .any(|v| v.id == "rule-automatic-guard"));
+        assert!(
+            !report
+                .violations
+                .iter()
+                .any(|v| v.id == "rule-automatic-guard")
+        );
     }
 
     const NOW: i64 = 1_760_000_000;
@@ -2040,10 +2042,12 @@ mod tests {
             }),
         )];
         let report = evaluate_scoped(&memories, NOW, Some(&current));
-        assert!(report
-            .violations
-            .iter()
-            .any(|v| v.kind == "done_without_extraction"));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "done_without_extraction")
+        );
     }
 
     #[test]
@@ -2253,13 +2257,17 @@ mod tests {
         );
         assert_eq!(report.total_violations, 3, "exactly 3 violations");
         assert_eq!(report.actual_kinds.len(), 3);
-        assert!(report
-            .actual_kinds
-            .contains(&"done_without_extraction".to_string()));
+        assert!(
+            report
+                .actual_kinds
+                .contains(&"done_without_extraction".to_string())
+        );
         assert!(report.actual_kinds.contains(&"in_progress".to_string()));
-        assert!(report
-            .actual_kinds
-            .contains(&"p0_open_over_24h".to_string()));
+        assert!(
+            report
+                .actual_kinds
+                .contains(&"p0_open_over_24h".to_string())
+        );
         // Clean control is counted but never violated.
         assert_eq!(report.counts.total, 4, "fixture plants 4 tasks");
         assert_eq!(report.counts.done, 2, "ns-self-done + ns-self-clean");

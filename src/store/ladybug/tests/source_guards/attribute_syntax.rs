@@ -120,37 +120,37 @@ fn inner_attribute_evidence_does_not_supply_inline_guard_evidence() {
         .expect("production WAL after inner doc attribute must pass");
 
     for (label, source) in [
-            (
-                "inner cfg(test) attribute",
-                "#![cfg(test)]\npub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }\n",
+        (
+            "inner cfg(test) attribute",
+            "#![cfg(test)]\npub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }\n",
+        ),
+        (
+            "inner cfg_attr test attribute",
+            "#![cfg_attr(test, doc = \"FORBIDDEN_INNER\")]\npub fn other() {}\n",
+        ),
+    ] {
+        match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "{label}: error must name cfg: {error}"
             ),
-            (
-                "inner cfg_attr test attribute",
-                "#![cfg_attr(test, doc = \"FORBIDDEN_INNER\")]\npub fn other() {}\n",
-            ),
-        ] {
-            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
-                Err(error) => assert!(
-                    error.to_ascii_lowercase().contains("cfg"),
-                    "{label}: error must name cfg: {error}"
-                ),
-                Ok(production) => {
-                    let text = production
-                        .iter()
-                        .map(|(_, code)| code.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    assert!(
-                        !text.contains("FORBIDDEN_INNER")
-                            && !text.contains("#![cfg")
-                            && !text.contains("for_testing"),
-                        "{label}: inner test cfg attribute leaked into production: {text}"
-                    );
-                    check_for_testing_uses_small_max_db_size(&text)
-                        .expect_err("inner cfg(test) attribute must not supply production");
-                }
+            Ok(production) => {
+                let text = production
+                    .iter()
+                    .map(|(_, code)| code.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    !text.contains("FORBIDDEN_INNER")
+                        && !text.contains("#![cfg")
+                        && !text.contains("for_testing"),
+                    "{label}: inner test cfg attribute leaked into production: {text}"
+                );
+                check_for_testing_uses_small_max_db_size(&text)
+                    .expect_err("inner cfg(test) attribute must not supply production");
             }
         }
+    }
 
     let positive_for_testing = "#![doc = \"kept inner attr\"]\n#![allow(dead_code)]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
     let production =

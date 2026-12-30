@@ -6,10 +6,10 @@
 //! namespace, so it stays on the CLI (AGENTS.md section 5) and is never an MCP
 //! tool.
 
-use crate::paths::{relative_to_on_disk, to_project_relative, RootSource};
+use crate::paths::{RootSource, relative_to_on_disk, to_project_relative};
 use crate::traits::{SearchResult, VectorStore};
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,11 +77,7 @@ impl UndecidedWhy {
 impl AuditReport {
     /// 0 when nothing is fixable, else 1; the other group never counts.
     pub fn exit_code(&self) -> i32 {
-        if self.fixable.is_empty() {
-            0
-        } else {
-            1
-        }
+        if self.fixable.is_empty() { 0 } else { 1 }
     }
 
     /// The human-readable report: one JSON line per fixable memory, then one
@@ -1035,12 +1031,16 @@ mod tests {
             json!([{ "path": "src/a.rs" }])
         );
         assert_eq!(report.exit_code(), 1);
-        assert!(report
-            .to_text()
-            .contains("also stores that path as its first ref"));
-        assert!(report
-            .to_text()
-            .contains("\"reason\":\"path made project-relative\""));
+        assert!(
+            report
+                .to_text()
+                .contains("also stores that path as its first ref")
+        );
+        assert!(
+            report
+                .to_text()
+                .contains("\"reason\":\"path made project-relative\"")
+        );
     }
 
     #[tokio::test]

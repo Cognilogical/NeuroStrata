@@ -144,11 +144,13 @@ mod tests {
         let res = p.judge_duplicates(&mem, &[cand.clone()]).await.unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].confidence, 1.0);
-        assert!(res[0]
-            .reason
-            .as_ref()
-            .unwrap()
-            .contains("canonical-key-match"));
+        assert!(
+            res[0]
+                .reason
+                .as_ref()
+                .unwrap()
+                .contains("canonical-key-match")
+        );
     }
 
     #[tokio::test]

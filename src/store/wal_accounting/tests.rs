@@ -1710,7 +1710,7 @@ fn reference_side(pre: u64, post: u64, shape: Shape, foreign: bool) -> SideVerdi
         None => {
             return SideVerdict::Unknown {
                 reason: UnknownReason::CommitEvidenceUnreadable,
-            }
+            };
         }
     };
     if foreign && !matches!(evidence, CommitEvidence::Unknown) {

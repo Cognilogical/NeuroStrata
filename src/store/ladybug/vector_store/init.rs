@@ -1,9 +1,10 @@
 use crate::store::ladybug::{
-    current_store_bytes_at, estimate_maintenance_wal_bytes, has_pending_rebuild_artifacts,
-    legacy_primary_key_error, memory_table_ddl, migrate_legacy_store, migration_report_needs_retry,
-    reconcile_empty_locked_unknown_width, reconcile_pristine_embedding_width,
-    recover_interrupted_publications, recover_interrupted_rebuild, Arc, CachedStoreState,
-    LadybugStore, LegacyPrimaryKeyMigrationError, MigrationReport, STORE_IDENTITY_DDL,
+    Arc, CachedStoreState, LadybugStore, LegacyPrimaryKeyMigrationError, MigrationReport,
+    STORE_IDENTITY_DDL, current_store_bytes_at, estimate_maintenance_wal_bytes,
+    has_pending_rebuild_artifacts, legacy_primary_key_error, memory_table_ddl,
+    migrate_legacy_store, migration_report_needs_retry, reconcile_empty_locked_unknown_width,
+    reconcile_pristine_embedding_width, recover_interrupted_publications,
+    recover_interrupted_rebuild,
 };
 use anyhow::Result;
 

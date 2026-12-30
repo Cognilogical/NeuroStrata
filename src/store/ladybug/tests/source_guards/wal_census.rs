@@ -1,10 +1,9 @@
 use super::*;
 use crate::store::ladybug::tests::source_guards::module_discovery::read_ladybug_module_tree;
 use crate::store::ladybug::tests::source_guards::{
-    check_wal_recovery_modules_contract, check_wal_recovery_source_contract,
+    WAL_RECOVERY_NEEDLES, check_wal_recovery_modules_contract, check_wal_recovery_source_contract,
     production_ladybug_negative_source_from_tree, production_ladybug_negative_sources,
     production_ladybug_source_from_tree, wal_recovery_source_fixture, write_temp_ladybug_tree,
-    WAL_RECOVERY_NEEDLES,
 };
 
 /// #86/#207/#228 C2 — the recovery-arm census.
@@ -196,19 +195,19 @@ fn wal_recovery_census_rejects_each_missing_needle() {
 #[test]
 fn wal_recovery_census_finds_relocated_child_and_excludes_test_modules() {
     let tree = write_temp_ladybug_tree(
-            "relocated-wal",
-            &[
-                (
-                    "ladybug.rs",
-                    "pub mod wal_recovery;\n#[cfg(test)]\nmod tests {\n    mod injected;\n    fn test_only_open() { let _ = Database::new(\"test\", cfg); }\n}\n",
-                ),
-                ("ladybug/wal_recovery.rs", &wal_recovery_source_fixture()),
-                (
-                    "ladybug/tests/injected.rs",
-                    "fn open_in_mode() { let _ = Database::new(\"test\", cfg); }\n",
-                ),
-            ],
-        );
+        "relocated-wal",
+        &[
+            (
+                "ladybug.rs",
+                "pub mod wal_recovery;\n#[cfg(test)]\nmod tests {\n    mod injected;\n    fn test_only_open() { let _ = Database::new(\"test\", cfg); }\n}\n",
+            ),
+            ("ladybug/wal_recovery.rs", &wal_recovery_source_fixture()),
+            (
+                "ladybug/tests/injected.rs",
+                "fn open_in_mode() { let _ = Database::new(\"test\", cfg); }\n",
+            ),
+        ],
+    );
     let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
         .expect("production module tree readable");
     check_wal_recovery_source_contract(&production)
@@ -267,8 +266,8 @@ fn wal_recovery_negative_census_preserves_macro_arguments() {
     let modules = |source: &str| vec![("ladybug.rs".to_string(), source.to_string())];
 
     let external_debug_open = format!(
-            "{valid_wal}\nfn extra() {{ tracing::debug!(opened = Database::new(path, config).is_ok()); }}\n"
-        );
+        "{valid_wal}\nfn extra() {{ tracing::debug!(opened = Database::new(path, config).is_ok()); }}\n"
+    );
     let error = check_wal_recovery_modules_contract(&modules(&external_debug_open))
         .expect_err("Database::new inside a macro argument must fail the negative census");
     assert!(error.contains("every production open"), "{error}");
@@ -320,14 +319,14 @@ fn wal_recovery_negative_census_preserves_macro_arguments() {
         .expect("a string literal inside a macro is not executable code evidence");
 
     let cfg_test_macro = format!(
-            "{valid_wal}\n#[cfg(test)] fn t() {{ tracing::debug!(opened = Database::new(path, config).is_ok()); }}\n"
-        );
+        "{valid_wal}\n#[cfg(test)] fn t() {{ tracing::debug!(opened = Database::new(path, config).is_ok()); }}\n"
+    );
     check_wal_recovery_modules_contract(&modules(&cfg_test_macro))
         .expect("cfg(test) macro arguments are excluded from both projections");
 
     let macro_rules_decoy = format!(
-            "{valid_wal}\nmacro_rules! decoy {{ () => {{ Database::new(path, config); SideSet::BOTH }}; }}\n"
-        );
+        "{valid_wal}\nmacro_rules! decoy {{ () => {{ Database::new(path, config); SideSet::BOTH }}; }}\n"
+    );
     let error = check_wal_recovery_modules_contract(&modules(&macro_rules_decoy))
         .expect_err("production macro_rules bodies remain in the negative census");
     assert!(error.contains("every production open"), "{error}");
@@ -369,22 +368,22 @@ fn wal_recovery_negative_census_retains_production_macro_rules_bodies() {
     let modules = |source: &str| vec![("ladybug.rs".to_string(), source.to_string())];
 
     let second_open = format!(
-            "{valid_wal}\nmacro_rules! second_open {{ ($path:expr, $config:expr) => {{ Database::new($path, $config) }}; }}\nfn extra() {{ let _ = second_open!(path, config); }}\n"
-        );
+        "{valid_wal}\nmacro_rules! second_open {{ ($path:expr, $config:expr) => {{ Database::new($path, $config) }}; }}\nfn extra() {{ let _ = second_open!(path, config); }}\n"
+    );
     let error = check_wal_recovery_modules_contract(&modules(&second_open))
         .expect_err("invoked macro_rules expanding to Database::new must fail");
     assert!(error.contains("every production open"), "{error}");
 
     let hide_both = format!(
-            "{valid_wal}\nmacro_rules! hide_both {{ () => {{ SideSet::BOTH }}; }}\nfn extra() {{ let _ = hide_both!(); }}\n"
-        );
+        "{valid_wal}\nmacro_rules! hide_both {{ () => {{ SideSet::BOTH }}; }}\nfn extra() {{ let _ = hide_both!(); }}\n"
+    );
     let error = check_wal_recovery_modules_contract(&modules(&hide_both))
         .expect_err("macro_rules expanding to SideSet::BOTH must fail");
     assert!(error.contains("both sides"), "{error}");
 
     let inner_cfg_open = format!(
-            "{valid_wal}\nmacro_rules! inner_cfg_open {{ () => {{ #[cfg(test)] let _ = Database::new(path, config); }}; }}\n"
-        );
+        "{valid_wal}\nmacro_rules! inner_cfg_open {{ () => {{ #[cfg(test)] let _ = Database::new(path, config); }}; }}\n"
+    );
     let error = check_wal_recovery_modules_contract(&modules(&inner_cfg_open))
         .expect_err("cfg(test) inside a production macro_rules body must stay negative");
     assert!(error.contains("every production open"), "{error}");
@@ -395,8 +394,8 @@ fn wal_recovery_negative_census_retains_production_macro_rules_bodies() {
     assert!(error.contains("unclosed"), "{error}");
 
     let cfg_test_only = format!(
-            "{valid_wal}\n#[cfg(test)] macro_rules! test_only {{ () => {{ Database::new(path, config); SideSet::BOTH }}; }}\n"
-        );
+        "{valid_wal}\n#[cfg(test)] macro_rules! test_only {{ () => {{ Database::new(path, config); SideSet::BOTH }}; }}\n"
+    );
     check_wal_recovery_modules_contract(&modules(&cfg_test_only))
         .expect("cfg(test) macro_rules definitions are excluded from both projections");
 
@@ -417,29 +416,29 @@ fn wal_recovery_negative_census_preserves_opaque_macro_tokens() {
     let modules = |source: &str| vec![("ladybug.rs".to_string(), source.to_string())];
 
     let cfg_test_statement_open = format!(
-            "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        let _ = Database::new(path, config);\n    }}\n}}\n"
-        );
+        "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        let _ = Database::new(path, config);\n    }}\n}}\n"
+    );
     let error = check_wal_recovery_modules_contract(&modules(&cfg_test_statement_open))
         .expect_err("an opaque macro must preserve cfg(test) statement tokens in negative census");
     assert!(error.contains("every production open"), "{error}");
 
     let cfg_test_statement_both = format!(
-            "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        let _ = SideSet::BOTH;\n    }}\n}}\n"
-        );
+        "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        let _ = SideSet::BOTH;\n    }}\n}}\n"
+    );
     let error = check_wal_recovery_modules_contract(&modules(&cfg_test_statement_both))
         .expect_err("an opaque macro must preserve cfg(test) SideSet tokens in negative census");
     assert!(error.contains("both sides"), "{error}");
 
     let macro_rules_open = format!(
-            "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        macro_rules! inner {{ () => {{ Database::new(path, config) }}; }}\n    }}\n}}\n"
-        );
+        "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        macro_rules! inner {{ () => {{ Database::new(path, config) }}; }}\n    }}\n}}\n"
+    );
     let error = check_wal_recovery_modules_contract(&modules(&macro_rules_open))
         .expect_err("an opaque macro must preserve nested macro_rules tokens in negative census");
     assert!(error.contains("every production open"), "{error}");
 
     let hidden_root = format!(
-            "{valid_wal}\npub mod hidden;\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        mod hidden;\n    }}\n}}\n"
-        );
+        "{valid_wal}\npub mod hidden;\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        mod hidden;\n    }}\n}}\n"
+    );
     let hidden_tree = write_temp_ladybug_tree(
         "negative-opaque-macro-hidden-mod",
         &[

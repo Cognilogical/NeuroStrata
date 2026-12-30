@@ -23,11 +23,11 @@
 )]
 
 use crate::synaptic_mesh::record::{
-    Lifecycle, LifecycleState, RdfBlock, MESH_RECORD_SCHEMA_VERSION,
+    Lifecycle, LifecycleState, MESH_RECORD_SCHEMA_VERSION, RdfBlock,
 };
 use crate::traits::{Embedder, GraphRead, MemoryPayload, SearchResult, VectorStore};
 use serde::{Deserialize, Serialize};
-use serde_json::{self, json, Value};
+use serde_json::{self, Value, json};
 use std::cmp::Ordering;
 use std::sync::Arc;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -38,8 +38,8 @@ use crate::graph_read::memories_for_file::{not_shown_entry, split_whole_within};
 use crate::guard::{BehavioralRule, GuardValidator, ValidateResponse};
 use crate::store::ladybug::{CallerScope, SearchPage, SearchVisibility};
 use crate::task::intake::{
-    undisposed_high_confidence_obligations, CreateReceiptRequest, Disposition,
-    ListCandidatesRequest, ProvenanceSpan, ResolveCandidateRequest, ReviewState, SourceKind,
+    CreateReceiptRequest, Disposition, ListCandidatesRequest, ProvenanceSpan,
+    ResolveCandidateRequest, ReviewState, SourceKind, undisposed_high_confidence_obligations,
 };
 
 /// Deserializes a JSON-RPC request's `id` member while keeping an explicit
@@ -1504,7 +1504,7 @@ async fn handle_context_plan(
 ) -> String {
     use crate::context::model::{ContextRequest, EgressPolicy};
     use crate::context::{
-        render_plan_text, Budget, ContextItem, ContextService, CONTEXT_PLAN_SCHEMA_VERSION,
+        Budget, CONTEXT_PLAN_SCHEMA_VERSION, ContextItem, ContextService, render_plan_text,
     };
     let namespace = arguments
         .get("namespace")
@@ -2010,7 +2010,7 @@ async fn file_touch_plan(
     store: &Arc<dyn VectorStore>,
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
-    use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+    use crate::context::delivered::{EpochStart, SessionScope, delivery_key};
     use crate::graph_read::memories_for_file::{DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES};
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
@@ -4408,7 +4408,9 @@ pub async fn start_mcp_proxy(
                             // does not race a later lock flip after we already observed it.
                             let lock_state = starting_elsewhere_lock_at_break
                                 .or(starting_elsewhere_last_lock)
-                                .unwrap_or_else(|| db_path.as_deref().map(crate::daemon_holds_lock));
+                                .unwrap_or_else(|| {
+                                    db_path.as_deref().map(crate::daemon_holds_lock)
+                                });
                             starting_elsewhere_unanswered_cause(lock_state, &addr.addr())
                         }
                         DaemonOrigin::AlreadyRunning => {
@@ -6224,20 +6226,19 @@ async fn link_extracted_from_on_reuse(
         return Ok((linked, missing));
     }
     for attempt in 1..=LINK_ATTEMPTS {
-        let (existing_vec, existing_payload) =
-            match store.get(namespace, existing_id).await {
-                Ok(Some(row)) => row,
-                Ok(None) => {
-                    return Err(format!(
-                        "The existing memory '{existing_id}' disappeared before its extracted_from link could be saved. Nothing was stored; save it again."
-                    ))
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "Failed to read the existing memory '{existing_id}' to save its extracted_from link: {e}"
-                    ))
-                }
-            };
+        let (existing_vec, existing_payload) = match store.get(namespace, existing_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return Err(format!(
+                    "The existing memory '{existing_id}' disappeared before its extracted_from link could be saved. Nothing was stored; save it again."
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read the existing memory '{existing_id}' to save its extracted_from link: {e}"
+                ));
+            }
+        };
         if existing_payload.content != incoming_content {
             // The row no longer holds the exact copy that was matched: linking
             // a task to whatever replaced it would file the lineage wrong.
@@ -6303,17 +6304,17 @@ async fn link_extracted_from_on_reuse(
         match store.commit_action_batch(namespace, batch).await {
             Ok(()) => return Ok((linked, missing)),
             Err(ActionError::ConflictWithNewerVersion { .. }) if attempt < LINK_ATTEMPTS => {
-                continue
+                continue;
             }
             Err(ActionError::ConflictWithNewerVersion { .. }) => {
                 return Err(format!(
                     "The existing memory '{existing_id}' changed concurrently while its extracted_from link was being saved. Read it back before retrying; this call stored nothing new."
-                ))
+                ));
             }
             Err(e) => {
                 return Err(format!(
                     "Failed to save the extracted_from link on existing memory '{existing_id}': {e}. The write may have gone through; read the memory back before retrying."
-                ))
+                ));
             }
         }
     }
@@ -7237,10 +7238,9 @@ async fn handle_add_memory(
                         DedupDecision::BlockedExact => format!(
                             "Potential duplicate detected: Memory is similar to an existing memory. {exact_match}"
                         ),
-                        DedupDecision::BlockedModel => format!(
-                            "Blocked by promoted model.{}",
-                            model_match
-                        ),
+                        DedupDecision::BlockedModel => {
+                            format!("Blocked by promoted model.{}", model_match)
+                        }
                         _ => "Memory was not written.".to_string(),
                     };
                 };
@@ -9746,8 +9746,8 @@ async fn handle_ingest_bounded(
     store: Arc<dyn VectorStore>,
 ) -> String {
     use crate::rdf::ingest::{
-        ingest_bounded_classification, BoundedClassificationRequest, CandidateLiteral,
-        CandidateObject, ClassificationCandidate,
+        BoundedClassificationRequest, CandidateLiteral, CandidateObject, ClassificationCandidate,
+        ingest_bounded_classification,
     };
     #[allow(unused_imports)]
     use crate::traits::VectorStore as _;
@@ -14123,8 +14123,8 @@ async fn handle_rebuild_communities(
     store: Arc<dyn VectorStore>,
 ) -> String {
     use crate::community::{
-        detect_communities_with_resolution_async, filter_structural_with_access_counts,
-        COMMUNITY_STRUCTURAL_TYPES,
+        COMMUNITY_STRUCTURAL_TYPES, detect_communities_with_resolution_async,
+        filter_structural_with_access_counts,
     };
     use crate::store::ladybug::edge_specs;
 
@@ -16222,8 +16222,7 @@ fn render_path(ev: &crate::traits::SearchEvidence, orig: &str) -> String {
         };
         // The vocabulary declares the direction: an undirected relation has no
         // arrow, so the connector marks it instead.
-        let connector = if crate::traits::memory_vocabulary()["relations"][edge.relation.as_str()]
-            ["direction"]
+        let connector = if crate::traits::memory_vocabulary()["relations"][edge.relation.as_str()]["direction"]
             == "undirected"
         {
             format!(" --{}-- ", edge.relation)
@@ -16696,7 +16695,7 @@ async fn handle_get_memory(arguments: Value, store: Arc<dyn VectorStore>) -> Str
 
 #[cfg(test)]
 mod startup_tests {
-    use super::{should_wait_for_startup, DaemonOrigin};
+    use super::{DaemonOrigin, should_wait_for_startup};
     use std::time::Duration;
 
     const BUDGET: Duration = Duration::from_secs(600);
@@ -17787,8 +17786,8 @@ mod tests {
     /// hint-less related call mints nothing.
     #[test]
     fn c32_related_proof_mint_dealiases_and_abstains_without_hint() {
-        use crate::task::graph_advisories::{compute_advisories, AdvisoryInput, HIGH_BLAST_TOOL};
-        use crate::task::routing::{next_action, RouteTrigger};
+        use crate::task::graph_advisories::{AdvisoryInput, HIGH_BLAST_TOOL, compute_advisories};
+        use crate::task::routing::{RouteTrigger, next_action};
         use serde_json::json;
         use std::collections::BTreeSet;
 
@@ -19861,7 +19860,7 @@ mod tests {
     /// back and the merged aggregate carries a mean.
     #[tokio::test]
     async fn metrics_query_by_stage_name_only_sweeps_all_kinds() {
-        use crate::time_series::{MetricKind, ALL_METRIC_KINDS};
+        use crate::time_series::{ALL_METRIC_KINDS, MetricKind};
         let dir = std::env::temp_dir().join(format!(
             "ns-metrics-sweep-{}-{}",
             std::process::id(),
@@ -19920,8 +19919,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefix_filters_match_relative_and_absolute_stored_spellings_across_search_locate_and_insights(
-    ) {
+    async fn prefix_filters_match_relative_and_absolute_stored_spellings_across_search_locate_and_insights()
+     {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::LadybugStore::for_testing(tmp.path().join("db"), 384).expect("store"),
@@ -20390,7 +20389,7 @@ mod tests {
     /// would keep citing the deleted relationship to `include_references`.
     #[tokio::test]
     async fn removed_wikilink_retires_edge_source_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -20521,7 +20520,7 @@ mod tests {
     /// edge; the replacement edge carries its own declaration provenance.
     #[tokio::test]
     async fn rebound_declaration_keeps_edge_source_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -20687,7 +20686,7 @@ mod tests {
     /// replacement set must add `ns::z` and leave `c`'s provenance in place.
     #[tokio::test]
     async fn rebound_declaration_preserves_retained_edge_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -20838,7 +20837,7 @@ mod tests {
     /// leaves only the last target cited.
     #[tokio::test]
     async fn multiple_rebound_declarations_accumulate_edge_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -23720,10 +23719,12 @@ mod tests {
         // context_plan and related read the marker the same way.
         let marker = lookup_marker(&store, "probe", &file).await;
         assert!(marker.found.is_none());
-        assert!(marker
-            .note
-            .as_deref()
-            .is_some_and(|n| n.contains("belongs to namespace Probe")));
+        assert!(
+            marker
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("belongs to namespace Probe"))
+        );
     }
 
     #[tokio::test]
@@ -23964,10 +23965,12 @@ mod tests {
         let parsed = lookup(in_worktree.clone()).await;
         assert_eq!(parsed["resolved_path"], serde_json::json!("src/lib.rs"));
         assert_eq!(parsed["resolved_from"], serde_json::json!("marker"));
-        assert!(lookup("src/lib.rs".into())
-            .await
-            .get("resolved_path")
-            .is_none());
+        assert!(
+            lookup("src/lib.rs".into())
+                .await
+                .get("resolved_path")
+                .is_none()
+        );
         // The rule stored with the absolute path still answers for it.
         let parsed = lookup(in_checkout.clone()).await;
         assert!(ids(&parsed).contains(&"abs-rule".to_string()), "{parsed}");
@@ -25790,7 +25793,9 @@ mod tests {
             .await;
             assert_eq!(
                 reply,
-                format!("Blocked by promoted model. It judged this a duplicate of stored memory {kept}. Nothing was stored, and that row stays as it is: {why}.")
+                format!(
+                    "Blocked by promoted model. It judged this a duplicate of stored memory {kept}. Nothing was stored, and that row stays as it is: {why}."
+                )
             );
         }
     }
@@ -25834,7 +25839,9 @@ mod tests {
             .await;
             assert_eq!(
                 reply,
-                format!("Potential duplicate detected: Memory is similar to an existing memory. {expected}")
+                format!(
+                    "Potential duplicate detected: Memory is similar to an existing memory. {expected}"
+                )
             );
         }
     }
@@ -27319,7 +27326,7 @@ mod tests {
     async fn shareable_rule_source_is_portable_ac1_matrix() {
         use crate::events::subscribers::mesh_outbox::MeshOutbox;
         use crate::events::{MemorySubscriber, SubscriberContext};
-        use crate::synaptic_mesh::outbox::{outbox_dir_for, Outbox};
+        use crate::synaptic_mesh::outbox::{Outbox, outbox_dir_for};
         use crate::synaptic_mesh::record::MeshRecord;
         use crate::synaptic_mesh::storage::MeshStorage;
 
@@ -30430,10 +30437,11 @@ mod tests {
             add.contains("Task recognition:"),
             "task recognition kept: {add}"
         );
-        let complete = tool("neurostrata_task_complete")["inputSchema"]["properties"]["memory"]
-            ["properties"]["content"]["description"]
-            .as_str()
-            .unwrap();
+        let complete =
+            tool("neurostrata_task_complete")["inputSchema"]["properties"]["memory"]["properties"]
+                ["content"]["description"]
+                .as_str()
+                .unwrap();
         assert_eq!(
             complete,
             "What did you learn? What rule does this task prove? One topic, with its conditions and reason; \
@@ -33157,10 +33165,12 @@ mod tests {
         } else {
             let parsed: serde_json::Value =
                 serde_json::from_str(text).expect("handler returns JSON");
-            assert!(parsed
-                .get("appended")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false));
+            assert!(
+                parsed
+                    .get("appended")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            );
             assert!(
                 parsed.get("recalled").is_some(),
                 "recalled must be present: {}",
@@ -34487,14 +34497,14 @@ mod tests {
         let before_total = crate::recall_metrics::domain_filter_snapshot()["domain_queries_total"]
             .as_u64()
             .unwrap();
-        let before_bypass = crate::recall_metrics::domain_filter_snapshot()
-            ["single_domain_bypasses"]
-            .as_u64()
-            .unwrap();
-        let before_narrowed = crate::recall_metrics::domain_filter_snapshot()
-            ["domain_narrowed_hits"]
-            .as_u64()
-            .unwrap();
+        let before_bypass =
+            crate::recall_metrics::domain_filter_snapshot()["single_domain_bypasses"]
+                .as_u64()
+                .unwrap();
+        let before_narrowed =
+            crate::recall_metrics::domain_filter_snapshot()["domain_narrowed_hits"]
+                .as_u64()
+                .unwrap();
 
         // filter that does not match -> Vector mode, no narrowing hit
         let _ = handle_search_memory(
@@ -34506,14 +34516,14 @@ mod tests {
         let after_total = crate::recall_metrics::domain_filter_snapshot()["domain_queries_total"]
             .as_u64()
             .unwrap();
-        let after_bypass = crate::recall_metrics::domain_filter_snapshot()
-            ["single_domain_bypasses"]
-            .as_u64()
-            .unwrap();
-        let after_narrowed = crate::recall_metrics::domain_filter_snapshot()
-            ["domain_narrowed_hits"]
-            .as_u64()
-            .unwrap();
+        let after_bypass =
+            crate::recall_metrics::domain_filter_snapshot()["single_domain_bypasses"]
+                .as_u64()
+                .unwrap();
+        let after_narrowed =
+            crate::recall_metrics::domain_filter_snapshot()["domain_narrowed_hits"]
+                .as_u64()
+                .unwrap();
         assert_eq!(after_total, before_total + 1);
         assert_eq!(after_bypass, before_bypass + 1);
         assert_eq!(after_narrowed, before_narrowed);
@@ -35973,8 +35983,8 @@ mod context_plan_tests {
     }
 
     #[tokio::test]
-    async fn context_plan_hoists_registry_root_dedupes_equivalent_files_and_enriches_once_per_logical_file(
-    ) {
+    async fn context_plan_hoists_registry_root_dedupes_equivalent_files_and_enriches_once_per_logical_file()
+     {
         use crate::traits::{MemoryPayload, VectorStore};
         use std::sync::Arc;
 
@@ -37440,12 +37450,16 @@ mod context_plan_tests {
                 counts["logical_files_enriched_per_request"], 100,
                 "counts={counts}; missing={missing:?}"
             );
-            assert!(counts["registry_root_reads_per_request"]
-                .as_u64()
-                .is_some_and(|count| count > 0));
-            assert!(counts["store_memory_multiform_ops_per_request"]
-                .as_u64()
-                .is_some_and(|count| count > 0));
+            assert!(
+                counts["registry_root_reads_per_request"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+            );
+            assert!(
+                counts["store_memory_multiform_ops_per_request"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+            );
             // A plan never carries conceptual bridges, so it reads none.
             assert_eq!(counts["bridge_enrichment_passes_per_request"], 0);
             if let Some(expected) = &expected_counts {
@@ -37493,7 +37507,7 @@ mod context_plan_tests {
 
     #[tokio::test]
     async fn test_handle_context_plan_returns_budgeted_plan() {
-        use crate::context::model::{ContextPlan, Degradation, CONTEXT_PLAN_SCHEMA_VERSION};
+        use crate::context::model::{CONTEXT_PLAN_SCHEMA_VERSION, ContextPlan, Degradation};
         let args_json =
             serde_json::json!({"namespace":"test","max_items":2,"format":"json","query":"test"});
         let embedder = Arc::new(LocalStubEmbedder);
@@ -37608,8 +37622,8 @@ mod context_plan_tests {
     }
 
     #[tokio::test]
-    async fn snapshot_surfaces_global_and_pinned_golden_rules_above_top5_and_persists_active_session(
-    ) {
+    async fn snapshot_surfaces_global_and_pinned_golden_rules_above_top5_and_persists_active_session()
+     {
         use crate::traits::MemoryPayload;
         let tmp_dir = std::env::temp_dir().join(format!("ns-golden-snap-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -39679,7 +39693,7 @@ mod context_plan_tests {
     /// pointers alone exceed a small budget, every one is still sent.
     #[tokio::test]
     async fn file_touch_names_every_memory_it_leaves_out() {
-        use crate::graph_read::memories_for_file::{recall_line_chars, NOT_SHOWN_NOTE};
+        use crate::graph_read::memories_for_file::{NOT_SHOWN_NOTE, recall_line_chars};
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = test_store(&tmp).await;
         let files: Vec<String> = (0..FILE_TOUCH_MAX_FILES + 2)
@@ -40241,11 +40255,7 @@ mod snapshot_narrow_read_tests {
                     .unwrap_or_else(|e| panic!("{read:?} snapshot, args {args}: {e}"));
                 let lists = store.full_lists.load(Ordering::SeqCst);
                 let expected = if read == SnapshotRead::Full {
-                    if fresh_registry {
-                        1
-                    } else {
-                        2
-                    }
+                    if fresh_registry { 1 } else { 2 }
                 } else {
                     narrow_full_lists
                 };
@@ -41926,9 +41936,11 @@ mod domain_registry_handler_tests {
         assert_eq!(rows[0].id, rid);
         assert_eq!(rows[0].payload.metadata["archived"], true);
         assert_eq!(rows[0].payload.metadata["custom"], "keep");
-        assert!(crate::registry::registry_domains(&rows[0].payload.metadata)
-            .iter()
-            .any(|d| d == "beta"));
+        assert!(
+            crate::registry::registry_domains(&rows[0].payload.metadata)
+                .iter()
+                .any(|d| d == "beta")
+        );
     }
 
     #[tokio::test]

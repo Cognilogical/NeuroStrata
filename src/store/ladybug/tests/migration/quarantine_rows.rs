@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    count_memory, insert_row, insert_row_with_location, memory_ddl, open, seed, stored_namespace,
-    DIMS,
+    DIMS, count_memory, insert_row, insert_row_with_location, memory_ddl, open, seed,
+    stored_namespace,
 };
 
 /// Ambiguity quarantine (`#408`): a bare id whose only namespace evidence
@@ -84,16 +84,20 @@ async fn a_conflicting_metadata_claim_is_quarantined_not_exposed_to_another_tena
             .as_deref(),
         Some(QUARANTINE_NAMESPACE)
     );
-    assert!(store
-        .get("beta", "alpha::7::src/main.rs")
-        .await
-        .expect("beta lookup")
-        .is_none());
-    assert!(store
-        .get_quarantined("alpha::7::src/main.rs")
-        .await
-        .expect("recovery lookup")
-        .is_some());
+    assert!(
+        store
+            .get("beta", "alpha::7::src/main.rs")
+            .await
+            .expect("beta lookup")
+            .is_none()
+    );
+    assert!(
+        store
+            .get_quarantined("alpha::7::src/main.rs")
+            .await
+            .expect("recovery lookup")
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -113,21 +117,27 @@ async fn quarantined_rows_are_invisible_to_ordinary_list_search_and_export() {
         .expect("quarantine never blocks open");
     assert_eq!(store.last_migration_report().unwrap().quarantined, 1);
 
-    assert!(store
-        .list(QUARANTINE_NAMESPACE, None, None)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(store
-        .search(QUARANTINE_NAMESPACE, vec![0.0; DIMS], 10, false, false)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(store
-        .get_many(&[QUARANTINE_NAMESPACE], &["orphan-row".to_string()])
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .list(QUARANTINE_NAMESPACE, None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .search(QUARANTINE_NAMESPACE, vec![0.0; DIMS], 10, false, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .get_many(&[QUARANTINE_NAMESPACE], &["orphan-row".to_string()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let graph = store
         .export_graph(false, true, &std::collections::HashMap::new(), None)
         .await
@@ -177,11 +187,13 @@ async fn quarantine_is_hidden_from_ordinary_export_and_edge_reads() {
         .await
         .expect("export path stays callable");
     assert!(docs.is_empty() && edges.is_empty());
-    assert!(store
-        .list_edges(QUARANTINE_NAMESPACE)
-        .await
-        .expect("edge path stays callable")
-        .is_empty());
+    assert!(
+        store
+            .list_edges(QUARANTINE_NAMESPACE)
+            .await
+            .expect("edge path stays callable")
+            .is_empty()
+    );
 }
 
 #[tokio::test]

@@ -80,7 +80,7 @@ pub fn candidates() -> &'static [ModelChoice] {
     ]
 }
 
-use crate::embed::{default_acceptable_embedders, AcceptableEmbedder};
+use crate::embed::{AcceptableEmbedder, default_acceptable_embedders};
 use anyhow::Context;
 use std::fs;
 use std::io::Write;
@@ -819,8 +819,8 @@ pub(crate) fn surface_pending_choice(
 mod tests {
     use super::*;
     use crate::embed::{
-        configured_model_in, default_acceptable_embedders, get_acceptable_embedders_in,
-        AcceptableEmbedder,
+        AcceptableEmbedder, configured_model_in, default_acceptable_embedders,
+        get_acceptable_embedders_in,
     };
     use fastembed::{EmbeddingModel, TextEmbedding};
     use std::fs;

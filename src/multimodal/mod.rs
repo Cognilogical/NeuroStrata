@@ -740,9 +740,11 @@ mod tests {
             height: None,
             alt_text: None,
         };
-        assert!(validate_attachment(&att, &c, None)
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::SizeZero)));
+        assert!(
+            validate_attachment(&att, &c, None)
+                .iter()
+                .any(|x| matches!(x, MultimodalWarning::SizeZero))
+        );
         let big = Attachment {
             id: "b".into(),
             mime: "text/plain".into(),
@@ -753,9 +755,11 @@ mod tests {
             height: None,
             alt_text: None,
         };
-        assert!(validate_attachment(&big, &c, None)
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::SizeExceeded { .. })));
+        assert!(
+            validate_attachment(&big, &c, None)
+                .iter()
+                .any(|x| matches!(x, MultimodalWarning::SizeExceeded { .. }))
+        );
     }
 
     #[test]
@@ -787,9 +791,11 @@ mod tests {
             height: None,
             alt_text: None,
         };
-        assert!(validate_attachment(&bad_digest, &c, Some(bytes))
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::DigestMismatch { .. })));
+        assert!(
+            validate_attachment(&bad_digest, &c, Some(bytes))
+                .iter()
+                .any(|x| matches!(x, MultimodalWarning::DigestMismatch { .. }))
+        );
     }
 
     #[test]
@@ -805,7 +811,7 @@ mod tests {
         png.extend_from_slice(&(0u32.to_be_bytes())); // compression
         png.extend_from_slice(&(0u32.to_be_bytes())); // filter
         png.extend_from_slice(&(0u32.to_be_bytes())); // interlace
-                                                      // Add CRC (4 bytes dummy)
+        // Add CRC (4 bytes dummy)
         png.extend_from_slice(&[0, 0, 0, 0]);
         // IEND chunk
         png.extend_from_slice(b"IEND");
@@ -848,8 +854,8 @@ mod tests {
         webp.extend_from_slice(b"WEBP");
         webp.extend_from_slice(b"VP8 ");
         webp.extend_from_slice(&(10u32.to_le_bytes())); // chunk size
-                                                        // VP8 frame: frame tag (3 bytes) at 20..23, keyframe sync code
-                                                        // 0x9D 0x01 0x2A at 23..26, then 14-bit LE width/height at 26..30.
+        // VP8 frame: frame tag (3 bytes) at 20..23, keyframe sync code
+        // 0x9D 0x01 0x2A at 23..26, then 14-bit LE width/height at 26..30.
         webp.extend_from_slice(&[0x00, 0x00, 0x00]);
         webp.extend_from_slice(&[0x9D, 0x01, 0x2A, 0x01]);
         webp.resize(30, 0);
@@ -876,9 +882,10 @@ mod tests {
             ]
         });
         let w = validate_metadata_attachments(&meta, &c, None);
-        assert!(w
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::AttachmentUnparseable { index: 1, .. })));
+        assert!(
+            w.iter()
+                .any(|x| matches!(x, MultimodalWarning::AttachmentUnparseable { index: 1, .. }))
+        );
     }
 
     #[test]
@@ -907,9 +914,10 @@ mod tests {
             },
         ];
         let w = validate_attachments(&atts, &c, None);
-        assert!(w
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::DuplicateId { id } if id == "dup")));
+        assert!(
+            w.iter()
+                .any(|x| matches!(x, MultimodalWarning::DuplicateId { id } if id == "dup"))
+        );
     }
 
     #[test]
@@ -935,8 +943,9 @@ mod tests {
             }]
         });
         let w = validate_metadata_attachments(&bad, &c, None);
-        assert!(w
-            .iter()
-            .any(|x| matches!(x, MultimodalWarning::DigestMismatch { .. })));
+        assert!(
+            w.iter()
+                .any(|x| matches!(x, MultimodalWarning::DigestMismatch { .. }))
+        );
     }
 }

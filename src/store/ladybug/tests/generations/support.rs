@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    generation_payload, publish_fixture_generation, PROBE_SOURCE,
+    PROBE_SOURCE, generation_payload, publish_fixture_generation,
 };
 use serde_json::json;
 

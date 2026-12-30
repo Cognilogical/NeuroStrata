@@ -333,9 +333,11 @@ async fn a_failed_rules_read_still_writes_the_handover_proof() {
     .await;
     assert_eq!(compact["ok"], json!(true), "{compact}");
     assert_eq!(compact["skipped"], Value::Null, "{compact}");
-    assert!(notes(&task_of(&f.store, &id).await)
-        .iter()
-        .any(|n| n.starts_with("handoff (compact")));
+    assert!(
+        notes(&task_of(&f.store, &id).await)
+            .iter()
+            .any(|n| n.starts_with("handoff (compact"))
+    );
 }
 
 /// A proof a claim for another worktree signs into the session's entry
@@ -1032,9 +1034,11 @@ async fn an_update_that_claims_for_another_worktree_signs_its_own_folder() {
     let now = chrono::Utc::now().timestamp();
     let reply = send(&f, "local-user", event("compact", "ses-a", &f.root()), now).await;
     assert_eq!(reply["skipped"], Value::Null, "{reply}");
-    assert!(notes(&task_of(&f.store, &id).await)
-        .iter()
-        .any(|n| n.starts_with("handoff (compact")));
+    assert!(
+        notes(&task_of(&f.store, &id).await)
+            .iter()
+            .any(|n| n.starts_with("handoff (compact"))
+    );
     // The update recorded its principal: a repeat claim under it writes
     // the proof again once it is gone.
     let path = active_session_path(f.repo.path());
@@ -1100,9 +1104,11 @@ async fn a_blocked_task_moved_back_for_another_worktree_signs_its_own_folder() {
     let reply = send(&f, "local-user", event("compact", "ses-a", &f.root()), now).await;
     assert_eq!(reply["skipped"], Value::Null, "{reply}");
     assert_eq!(reply["ok"], json!(true), "{reply}");
-    assert!(notes(&task_of(&f.store, &id).await)
-        .iter()
-        .any(|n| n.starts_with("handoff (compact")));
+    assert!(
+        notes(&task_of(&f.store, &id).await)
+            .iter()
+            .any(|n| n.starts_with("handoff (compact"))
+    );
 }
 
 /// The proof names no task, so the folder the claim came from shows

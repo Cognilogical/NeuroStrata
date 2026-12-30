@@ -1,3 +1,23 @@
+use super::ActiveGenerations;
+use super::Connection;
+use super::HYGIENE_EDGE_KEYS;
+use super::HashMap;
+use super::HashSet;
+use super::HygieneRow;
+use super::HygieneTarget;
+use super::HygieneWrite;
+use super::LadybugStore;
+use super::MemoryPayload;
+use super::PrefetchedView;
+use super::QUARANTINE_NAMESPACE;
+use super::READ_TURN_BUDGET;
+use super::Result;
+use super::RowResult;
+#[cfg(test)]
+use super::STAGING_TTL_SECS;
+use super::SearchResult;
+use super::Value;
+use super::VectorStore;
 use super::bare_id_of;
 use super::edge_specs;
 use super::escape_ladybug_string;
@@ -16,26 +36,6 @@ use super::reject_embedded_namespace;
 use super::reject_quarantine_namespace;
 use super::resolve_target_on_write;
 use super::split_scoped_id;
-use super::ActiveGenerations;
-use super::Connection;
-use super::HashMap;
-use super::HashSet;
-use super::HygieneRow;
-use super::HygieneTarget;
-use super::HygieneWrite;
-use super::LadybugStore;
-use super::MemoryPayload;
-use super::PrefetchedView;
-use super::Result;
-use super::RowResult;
-use super::SearchResult;
-use super::Value;
-use super::VectorStore;
-use super::HYGIENE_EDGE_KEYS;
-use super::QUARANTINE_NAMESPACE;
-use super::READ_TURN_BUDGET;
-#[cfg(test)]
-use super::STAGING_TTL_SECS;
 
 impl ActiveGenerations {
     #[cfg(test)]
@@ -1736,11 +1736,7 @@ fn is_active_scoped_row_with_source(
     } else {
         by_source.iter().any(|(k, &g)| k != "docs" && g == gen_i)
     };
-    if keep {
-        Some(id.to_string())
-    } else {
-        None
-    }
+    if keep { Some(id.to_string()) } else { None }
 }
 
 /// Each source's recorded previous generation (the rollback target).

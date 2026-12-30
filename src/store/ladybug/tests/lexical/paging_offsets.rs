@@ -312,12 +312,12 @@ async fn lexical_search_limit_fills_with_visible_results_past_restricted_top_hit
         .expect("lexical search as bob");
     let bob_ids: Vec<String> = bob.results.iter().map(|r| r.id.clone()).collect();
     assert_eq!(
-            bob_ids,
-            vec![
-                "b-visible-1".to_string(),
-                "b-visible-2".to_string(),
-                "b-visible-3".to_string()
-            ],
-            "bob must get a full limit of visible results past the restricted top hits, got: {bob_ids:?}"
-        );
+        bob_ids,
+        vec![
+            "b-visible-1".to_string(),
+            "b-visible-2".to_string(),
+            "b-visible-3".to_string()
+        ],
+        "bob must get a full limit of visible results past the restricted top hits, got: {bob_ids:?}"
+    );
 }

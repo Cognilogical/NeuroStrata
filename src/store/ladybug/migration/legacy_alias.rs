@@ -1,3 +1,6 @@
+use crate::store::ladybug::QUARANTINE_NAMESPACE;
+use crate::store::ladybug::RowResult;
+use crate::store::ladybug::STAGING_TTL_SECS;
 use crate::store::ladybug::catalog_tables;
 use crate::store::ladybug::escape_ladybug_string;
 #[cfg(test)]
@@ -10,9 +13,6 @@ use crate::store::ladybug::row_is_protected;
 use crate::store::ladybug::row_is_qualified_identity;
 use crate::store::ladybug::row_logical_path;
 use crate::store::ladybug::table_exists_checked;
-use crate::store::ladybug::RowResult;
-use crate::store::ladybug::QUARANTINE_NAMESPACE;
-use crate::store::ladybug::STAGING_TTL_SECS;
 use anyhow::Result;
 use lbug::Connection;
 use std::collections::HashSet;

@@ -1,11 +1,11 @@
 use crate::store::ladybug::{
-    create_missing_edges, edge_provenance_entry, edge_specs, emit_write_shape_warning,
-    escape_ladybug_string, estimate_edge_pairs_bytes, estimate_edge_targets_bytes,
-    estimate_maintenance_wal_bytes, has_exact_edge_targets, is_retired, is_valid_relation_name,
-    non_quarantine_predicate, reconcile_declared_edges_on, reject_embedded_namespace,
-    reject_quarantine_namespace, retire_replaced_stubs, rollback_or_report, row_source_key,
-    write_shape_warnings, EdgeCitations, EdgeProvenanceSource, EdgeReplay, KnownIds, LadybugStore,
-    RowResult, SearchResult, VectorStore, ROW_OVERHEAD_BYTES,
+    EdgeCitations, EdgeProvenanceSource, EdgeReplay, KnownIds, LadybugStore, ROW_OVERHEAD_BYTES,
+    RowResult, SearchResult, VectorStore, create_missing_edges, edge_provenance_entry, edge_specs,
+    emit_write_shape_warning, escape_ladybug_string, estimate_edge_pairs_bytes,
+    estimate_edge_targets_bytes, estimate_maintenance_wal_bytes, has_exact_edge_targets,
+    is_retired, is_valid_relation_name, non_quarantine_predicate, reconcile_declared_edges_on,
+    reject_embedded_namespace, reject_quarantine_namespace, retire_replaced_stubs,
+    rollback_or_report, row_source_key, write_shape_warnings,
 };
 use anyhow::Result;
 use serde_json::Value;

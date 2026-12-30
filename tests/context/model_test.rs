@@ -11,11 +11,11 @@
 mod model;
 
 use model::{
-    ContextItem, ContextPlan, ContextRequest, Coverage, DecisionLifecycle, Degradation,
-    EgressPolicy, Freshness, SemanticValidation, SourceCurrency, SourceIdentity,
-    CONTEXT_PLAN_SCHEMA_VERSION,
+    CONTEXT_PLAN_SCHEMA_VERSION, ContextItem, ContextPlan, ContextRequest, Coverage,
+    DecisionLifecycle, Degradation, EgressPolicy, Freshness, SemanticValidation, SourceCurrency,
+    SourceIdentity,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn sample_source() -> SourceIdentity {
     SourceIdentity {

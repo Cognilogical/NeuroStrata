@@ -211,36 +211,39 @@ fn cfg_test_type_position_macro_braces_are_stripped_with_item_body() {
 
     // Never-type, lifetime, paren/bracket macros, and macro_rules! must stop at real item body.
     let control_cases = [
-            ("never-fn", "#[cfg(test)] fn diverger() -> ! { let leaked_tok = 1; panic!() }\n"),
-            (
-                "ref-never-fn",
-                "#[cfg(test)] fn ref_diverger<'a>() -> &'a ! { let leaked_tok = 1; panic!() }\n",
-            ),
-            (
-                "static-ref-never-fn",
-                "#[cfg(test)] fn static_ref_diverger() -> &'static ! { let leaked_tok = 1; panic!() }\n",
-            ),
-            (
-                "impl-trait-for-never",
-                "#[cfg(test)] impl Trait for ! { fn f() { let leaked_tok = 1; } }\n",
-            ),
-            (
-                "impl-never",
-                "#[cfg(test)] impl ! { fn f() { let leaked_tok = 1; } }\n",
-            ),
-            (
-                "paren-macro-ret",
-                "#[cfg(test)] fn paren_macro() -> output_type!() { let leaked_tok = 1; }\n",
-            ),
-            (
-                "bracket-macro-ret",
-                "#[cfg(test)] fn bracket_macro() -> output_type![] { let leaked_tok = 1; }\n",
-            ),
-            (
-                "macro-rules",
-                "#[cfg(test)] macro_rules! m { () => { let leaked_tok = 1; } }\n",
-            ),
-        ];
+        (
+            "never-fn",
+            "#[cfg(test)] fn diverger() -> ! { let leaked_tok = 1; panic!() }\n",
+        ),
+        (
+            "ref-never-fn",
+            "#[cfg(test)] fn ref_diverger<'a>() -> &'a ! { let leaked_tok = 1; panic!() }\n",
+        ),
+        (
+            "static-ref-never-fn",
+            "#[cfg(test)] fn static_ref_diverger() -> &'static ! { let leaked_tok = 1; panic!() }\n",
+        ),
+        (
+            "impl-trait-for-never",
+            "#[cfg(test)] impl Trait for ! { fn f() { let leaked_tok = 1; } }\n",
+        ),
+        (
+            "impl-never",
+            "#[cfg(test)] impl ! { fn f() { let leaked_tok = 1; } }\n",
+        ),
+        (
+            "paren-macro-ret",
+            "#[cfg(test)] fn paren_macro() -> output_type!() { let leaked_tok = 1; }\n",
+        ),
+        (
+            "bracket-macro-ret",
+            "#[cfg(test)] fn bracket_macro() -> output_type![] { let leaked_tok = 1; }\n",
+        ),
+        (
+            "macro-rules",
+            "#[cfg(test)] macro_rules! m { () => { let leaked_tok = 1; } }\n",
+        ),
+    ];
     for (label, gated_item) in control_cases {
         let src = format!("{gated_item}pub fn prod_marker() {{}}\n");
         let mods = [("ladybug.rs".to_string(), src)];

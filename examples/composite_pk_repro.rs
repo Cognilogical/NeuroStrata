@@ -167,7 +167,11 @@ fn main() {
             ) {
                 Ok(n) => probe(
                     "the other namespace's row was untouched",
-                    if n == 1 { Ok(()) } else { Err(format!("expected 1, found {}", n)) },
+                    if n == 1 {
+                        Ok(())
+                    } else {
+                        Err(format!("expected 1, found {}", n))
+                    },
                 ),
                 Err(e) => probe("check the other namespace", Err(e)),
             };
@@ -297,7 +301,11 @@ fn main() {
         ) {
             Ok(n) => probe(
                 "the right project's row was the one updated",
-                if n == 1 { Ok(()) } else { Err(format!("expected 1, found {}", n)) },
+                if n == 1 {
+                    Ok(())
+                } else {
+                    Err(format!("expected 1, found {}", n))
+                },
             ),
             Err(e) => probe("check which row changed", Err(e)),
         };
@@ -307,7 +315,11 @@ fn main() {
         ) {
             Ok(n) => probe(
                 "the other project was untouched",
-                if n == 1 { Ok(()) } else { Err(format!("expected 1, found {}", n)) },
+                if n == 1 {
+                    Ok(())
+                } else {
+                    Err(format!("expected 1, found {}", n))
+                },
             ),
             Err(e) => probe("check the other project", Err(e)),
         };
@@ -351,7 +363,11 @@ fn main() {
     ) {
         Ok(n) => probe(
             "a bare 'src' declaration still resolves by suffix within one namespace",
-            if n == 1 { Ok(()) } else { Err(format!("expected 1, found {}", n)) },
+            if n == 1 {
+                Ok(())
+            } else {
+                Err(format!("expected 1, found {}", n))
+            },
         ),
         Err(e) => probe("suffix resolution", Err(e)),
     };

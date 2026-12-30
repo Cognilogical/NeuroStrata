@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 
 use crate::synaptic_mesh::frame::{
-    MeshFrame, MeshPayloadKind, SyncHello, TaskLease, MAX_MESH_FRAME_BYTES,
+    MAX_MESH_FRAME_BYTES, MeshFrame, MeshPayloadKind, SyncHello, TaskLease,
 };
 use crate::synaptic_mesh::outbox::Outbox;
 use crate::synaptic_mesh::transport::{

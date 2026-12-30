@@ -989,7 +989,7 @@ impl OntologyMetadata {
                         format!(
                             "unsupported ontology schema_role '{other}'; supported: ontology, shacl"
                         ),
-                    ))
+                    ));
                 }
             };
         }
@@ -1534,8 +1534,8 @@ mod tests {
 
     #[test]
     fn managed_graph_identity_ignores_the_source_id() {
-        use std::collections::hash_map::DefaultHasher;
         use std::collections::HashSet;
+        use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
         fn identity_hash(id: &ManagedOntologyGraphId) -> u64 {
@@ -1797,12 +1797,16 @@ mod tests {
             "not-registry-content",
             json!({"shacl_shapes": shape}),
         );
-        assert!(managed_source_graphs(ns, &canonical, &arbitrary)
-            .unwrap()
-            .is_empty());
-        assert!(registry_projection_document(ns, &canonical, &arbitrary)
-            .unwrap()
-            .is_none());
+        assert!(
+            managed_source_graphs(ns, &canonical, &arbitrary)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            registry_projection_document(ns, &canonical, &arbitrary)
+                .unwrap()
+                .is_none()
+        );
         // validate_managed_payload should not treat it as registry (so no registry validation error either).
         validate_managed_payload(ns, &canonical, &arbitrary).unwrap();
         let transition = managed_projection_transition(ns, &canonical, None, &arbitrary).unwrap();
@@ -1858,9 +1862,11 @@ mod tests {
         // After relocation such a row is not discoverable/projected unless metadata carries domain_registry mark.
         let relocated_legacy =
             payload_with_content("fact", crate::registry::registry_content(ns), json!({}));
-        assert!(managed_source_graphs(ns, "other-id", &relocated_legacy)
-            .unwrap()
-            .is_empty());
+        assert!(
+            managed_source_graphs(ns, "other-id", &relocated_legacy)
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             registry_projection_document(ns, "other-id", &relocated_legacy)
                 .unwrap()

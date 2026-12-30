@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ontology_catalog::{
-    namespace_projection_scope, ontology_projection_document, ONTOLOGY_MEMORY_TYPE,
+    ONTOLOGY_MEMORY_TYPE, namespace_projection_scope, ontology_projection_document,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -47,14 +47,14 @@ pub(in crate::store::ladybug::tests) async fn seed_row(
     payload: &MemoryPayload,
 ) {
     let query = format!(
-            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
-            escape_ladybug_string(id),
-            escape_ladybug_string(namespace),
-            escape_ladybug_string(&payload.content),
-            escape_ladybug_string(&payload.user_id),
-            escape_ladybug_string(&payload.memory_type),
-            escape_ladybug_string(&payload.metadata.to_string()),
-        );
+        "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+        escape_ladybug_string(id),
+        escape_ladybug_string(namespace),
+        escape_ladybug_string(&payload.content),
+        escape_ladybug_string(&payload.user_id),
+        escape_ladybug_string(&payload.memory_type),
+        escape_ladybug_string(&payload.metadata.to_string()),
+    );
     store
         .with_conn(move |conn| {
             conn.query(&query)?;

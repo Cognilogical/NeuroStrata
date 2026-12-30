@@ -345,8 +345,8 @@ pub(in crate::store::ladybug::tests) fn find_cfg_test_control_body_start(
                 }
                 if in_pattern || !can_end_expr {
                     return Err(format!(
-                            "unsupported attributed #[cfg(test)] control-flow condition block at byte {j}"
-                        ));
+                        "unsupported attributed #[cfg(test)] control-flow condition block at byte {j}"
+                    ));
                 }
                 return Ok(j);
             }
@@ -505,9 +505,9 @@ pub(in crate::store::ladybug::tests) fn find_cfg_test_control_body_start(
                         | b"become"
                 ) {
                     return Err(format!(
-                            "unsupported attributed #[cfg(test)] control-flow condition keyword at byte {j}: {}",
-                            String::from_utf8_lossy(ident)
-                        ));
+                        "unsupported attributed #[cfg(test)] control-flow condition keyword at byte {j}: {}",
+                        String::from_utf8_lossy(ident)
+                    ));
                 } else if matches!(
                     ident,
                     b"as" | b"mut" | b"ref" | b"dyn" | b"crate" | b"super"

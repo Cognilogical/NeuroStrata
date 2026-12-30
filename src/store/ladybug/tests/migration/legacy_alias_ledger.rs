@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    count_memory, insert_row, memory_ddl, open, query_count, row_payload, seed, FaultGuard, DIMS,
+    DIMS, FaultGuard, count_memory, insert_row, memory_ddl, open, query_count, row_payload, seed,
 };
 use crate::store::ladybug::tests::migration::support::{
     alias_migration_state, assert_interrupted_alias_ledger_init_leaves_nothing,
@@ -82,14 +82,14 @@ async fn an_incompatible_alias_ledger_schema_is_refused_and_left_untouched() {
     let db = dir.path().join("legacy.lbug");
     let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
     seed(
-            &db,
-            &memory_ddl("id"),
-            &[
-                "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, payload STRING, PRIMARY KEY (id))",
-                "CREATE (:LegacyAliasMigrationState {id: '__legacy_alias_migration__', payload: 'user-data'})",
-                legacy_row.as_str(),
-            ],
-        );
+        &db,
+        &memory_ddl("id"),
+        &[
+            "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, payload STRING, PRIMARY KEY (id))",
+            "CREATE (:LegacyAliasMigrationState {id: '__legacy_alias_migration__', payload: 'user-data'})",
+            legacy_row.as_str(),
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("the open never blocks");
@@ -132,14 +132,14 @@ async fn an_exact_schema_user_owned_alias_ledger_sentinel_is_refused_and_left_un
     let db = dir.path().join("legacy.lbug");
     let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
     seed(
-            &db,
-            &memory_ddl("id"),
-            &[
-                "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, state STRING, owner STRING, PRIMARY KEY (id))",
-                "CREATE (:LegacyAliasMigrationState {id: '__legacy_alias_migration__', state: 'user-state', owner: 'user-service'})",
-                legacy_row.as_str(),
-            ],
-        );
+        &db,
+        &memory_ddl("id"),
+        &[
+            "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, state STRING, owner STRING, PRIMARY KEY (id))",
+            "CREATE (:LegacyAliasMigrationState {id: '__legacy_alias_migration__', state: 'user-state', owner: 'user-service'})",
+            legacy_row.as_str(),
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("the open never blocks");
@@ -179,14 +179,14 @@ async fn an_exact_schema_user_owned_alias_ledger_sentinel_is_refused_and_left_un
     let db = dir.path().join("legacy.lbug");
     let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
     seed(
-            &db,
-            &memory_ddl("id"),
-            &[
-                "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, state STRING, PRIMARY KEY (id))",
-                "CREATE (:LegacyAliasMigrationState {id: '__legacy_alias_migration__', state: 'user-state'})",
-                legacy_row.as_str(),
-            ],
-        );
+        &db,
+        &memory_ddl("id"),
+        &[
+            "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, state STRING, PRIMARY KEY (id))",
+            "CREATE (:LegacyAliasMigrationState {id: '__legacy_alias_migration__', state: 'user-state'})",
+            legacy_row.as_str(),
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("the open never blocks");
@@ -296,13 +296,13 @@ async fn an_interrupted_alias_ledger_initialization_recovers_cleanly_on_retry() 
     let db = dir.path().join("legacy.lbug");
     let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
     seed(
-            &db,
-            &memory_ddl("id"),
-            &[
-                "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, state STRING, owner STRING, PRIMARY KEY (id))",
-                legacy_row.as_str(),
-            ],
-        );
+        &db,
+        &memory_ddl("id"),
+        &[
+            "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, state STRING, owner STRING, PRIMARY KEY (id))",
+            legacy_row.as_str(),
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("the open never blocks");

@@ -255,115 +255,115 @@ fn raw_ident_cfg_cfg_attr_and_range_tails_are_normalized_and_tightened() {
 #[test]
 fn attributed_cfg_test_preceding_attributes_do_not_leak_inline_guard_evidence() {
     for (label, source) in [
-            (
-                "for_testing doc before cfg(test)",
-                "#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+        (
+            "for_testing doc before cfg(test)",
+            "#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+        ),
+        (
+            "for_testing allow and doc before cfg(test)",
+            "#[allow(dead_code)]\n#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+        ),
+        (
+            "for_testing allow code attr before cfg(test)",
+            "#[allow(pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); })]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+        ),
+        (
+            "for_testing mixed non-test cfg before cfg(test)",
+            "#[cfg(not(test))]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+        ),
+        (
+            "for_testing cfg_attr test mixed chain",
+            "#[cfg_attr(test, doc = \"FORBIDDEN_ATTR_LITERAL\")]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+        ),
+    ] {
+        match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "{label}: fail-closed error must name cfg: {error}"
             ),
-            (
-                "for_testing allow and doc before cfg(test)",
-                "#[allow(dead_code)]\n#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
-            ),
-            (
-                "for_testing allow code attr before cfg(test)",
-                "#[allow(pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); })]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
-            ),
-            (
-                "for_testing mixed non-test cfg before cfg(test)",
-                "#[cfg(not(test))]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
-            ),
-            (
-                "for_testing cfg_attr test mixed chain",
-                "#[cfg_attr(test, doc = \"FORBIDDEN_ATTR_LITERAL\")]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
-            ),
-        ] {
-            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
-                Err(error) => assert!(
-                    error.to_ascii_lowercase().contains("cfg"),
-                    "{label}: fail-closed error must name cfg: {error}"
-                ),
-                Ok(production) => {
-                    let text = production
-                        .iter()
-                        .map(|(_, code)| code.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    assert!(
-                        !text.contains("FORBIDDEN_ATTR_LITERAL")
-                            && !text.contains("dead_code")
-                            && !text.contains("max_db_size(max_db_size)")
-                            && !text.contains("FAKE")
-                            && !text.contains("allow")
-                            && !text.contains("cfg_attr")
-                            && !text.contains("not(test)")
-                            && !text.contains("#[cfg"),
-                        "{label}: preceding or mixed attributes leaked: {text}"
-                    );
-                    let error = check_for_testing_uses_small_max_db_size(&text)
-                        .expect_err("preceding attributes must not satisfy for_testing guard");
-                    assert!(
-                        error.contains("for_testing exists"),
-                        "{label}: error must say production for_testing is missing: {error}"
-                    );
-                }
+            Ok(production) => {
+                let text = production
+                    .iter()
+                    .map(|(_, code)| code.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    !text.contains("FORBIDDEN_ATTR_LITERAL")
+                        && !text.contains("dead_code")
+                        && !text.contains("max_db_size(max_db_size)")
+                        && !text.contains("FAKE")
+                        && !text.contains("allow")
+                        && !text.contains("cfg_attr")
+                        && !text.contains("not(test)")
+                        && !text.contains("#[cfg"),
+                    "{label}: preceding or mixed attributes leaked: {text}"
+                );
+                let error = check_for_testing_uses_small_max_db_size(&text)
+                    .expect_err("preceding attributes must not satisfy for_testing guard");
+                assert!(
+                    error.contains("for_testing exists"),
+                    "{label}: error must say production for_testing is missing: {error}"
+                );
             }
         }
+    }
 
     let valid_wal = wal_recovery_source_fixture();
     for (label, replacement) in [
-            (
-                "wal doc before cfg(test)",
-                "#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+        (
+            "wal doc before cfg(test)",
+            "#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+        ),
+        (
+            "wal allow Database before cfg(test)",
+            "#[allow(Database::new)]\n    #[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+        ),
+        (
+            "wal mixed non-test cfg before cfg(test)",
+            "#[cfg(not(test))]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+        ),
+        (
+            "wal cfg_attr test mixed chain",
+            "#[cfg_attr(test, doc = \"Database::new\")]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+        ),
+    ] {
+        let attributed_wal = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            replacement,
+        );
+        assert_ne!(attributed_wal, valid_wal);
+        match production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)]) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "{label}: fail-closed error must name cfg: {error}"
             ),
-            (
-                "wal allow Database before cfg(test)",
-                "#[allow(Database::new)]\n    #[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
-            ),
-            (
-                "wal mixed non-test cfg before cfg(test)",
-                "#[cfg(not(test))]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
-            ),
-            (
-                "wal cfg_attr test mixed chain",
-                "#[cfg_attr(test, doc = \"Database::new\")]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
-            ),
-        ] {
-            let attributed_wal = valid_wal.replace(
-                "Ok(Database::new(request.local_path, config)?)",
-                replacement,
-            );
-            assert_ne!(attributed_wal, valid_wal);
-            match production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)]) {
-                Err(error) => assert!(
-                    error.to_ascii_lowercase().contains("cfg"),
-                    "{label}: fail-closed error must name cfg: {error}"
-                ),
-                Ok(production) => {
-                    let text = production
-                        .iter()
-                        .map(|(_, code)| code.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    assert!(
-                        !text.contains("Database::new")
-                            && !text.contains("FORBIDDEN_ATTR_LITERAL")
-                            && !text.contains("FAKE")
-                            && !text.contains("dead_code")
-                            && !text.contains("allow")
-                            && !text.contains("cfg_attr")
-                            && !text.contains("not(test)")
-                            && !text.contains("#[cfg"),
-                        "{label}: preceding or mixed attributes leaked: {text}"
-                    );
-                    let error = check_wal_recovery_source_contract(&text)
-                        .expect_err("preceding attributes must not satisfy WAL guard");
-                    assert!(
-                        error.contains("every production open")
-                            && error.contains("inside open_in_mode"),
-                        "{label}: error must name the shared-opener invariant: {error}"
-                    );
-                }
+            Ok(production) => {
+                let text = production
+                    .iter()
+                    .map(|(_, code)| code.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    !text.contains("Database::new")
+                        && !text.contains("FORBIDDEN_ATTR_LITERAL")
+                        && !text.contains("FAKE")
+                        && !text.contains("dead_code")
+                        && !text.contains("allow")
+                        && !text.contains("cfg_attr")
+                        && !text.contains("not(test)")
+                        && !text.contains("#[cfg"),
+                    "{label}: preceding or mixed attributes leaked: {text}"
+                );
+                let error = check_wal_recovery_source_contract(&text)
+                    .expect_err("preceding attributes must not satisfy WAL guard");
+                assert!(
+                    error.contains("every production open")
+                        && error.contains("inside open_in_mode"),
+                    "{label}: error must name the shared-opener invariant: {error}"
+                );
             }
         }
+    }
 
     let positive_for_testing = "#[doc = \"kept production attr\"]\n#[allow(dead_code)]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
     let production =

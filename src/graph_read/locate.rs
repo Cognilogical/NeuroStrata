@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::formal_kernel::allocate_hybrid_slots;
-use crate::graph_read::hybrid::{compute_symbol_match, SymbolMatchGrade};
+use crate::graph_read::hybrid::{SymbolMatchGrade, compute_symbol_match};
 use crate::rebac::{can_read_memory, resolve_principal};
 use crate::traits::{Embedder, GraphRead, SearchMode, SearchResult, VectorStore};
 
@@ -1529,9 +1529,10 @@ mod tests {
         assert_eq!(top.callers_count, 2);
         assert_eq!(top.callees_count, 1);
         assert!(top.blast_radius_count >= 2);
-        assert!(top
-            .governing_rule_ids
-            .contains(&"neurostrata-p1ex".to_string()));
+        assert!(
+            top.governing_rule_ids
+                .contains(&"neurostrata-p1ex".to_string())
+        );
         assert!(
             !top.governing_rule_ids
                 .contains(&"cites-daemon-only".to_string()),
@@ -1539,10 +1540,11 @@ mod tests {
         );
         assert!(top.why.contains("check_caller_path"));
 
-        assert!(resp
-            .governing_rules
-            .iter()
-            .any(|r| r.id == "neurostrata-p1ex"));
+        assert!(
+            resp.governing_rules
+                .iter()
+                .any(|r| r.id == "neurostrata-p1ex")
+        );
         assert_eq!(resp.failed_attempts.len(), 1);
         assert_eq!(resp.failed_attempts[0].id, "attempt-symlink-bypass");
 

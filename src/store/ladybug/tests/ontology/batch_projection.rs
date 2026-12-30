@@ -1,9 +1,9 @@
 use super::*;
-use crate::store::ladybug::tests::ontology::support::{
-    action_batch, graph_state, ontology_metadata, ontology_payload, plain_payload,
-    project_ontology, project_ontology_as, test_store, ScenarioEmbedder, OWL,
-};
 use crate::store::ladybug::tests::ontology::FaultGuard;
+use crate::store::ladybug::tests::ontology::support::{
+    OWL, ScenarioEmbedder, action_batch, graph_state, ontology_metadata, ontology_payload,
+    plain_payload, project_ontology, project_ontology_as, test_store,
+};
 
 #[tokio::test]
 async fn commit_action_batch_projects_ontology_rows_once_before_commit() {
@@ -219,8 +219,8 @@ async fn commit_action_batch_orders_intra_batch_ontology_import_dependencies() {
 #[tokio::test]
 async fn scenario_commit_does_not_double_project_catalog() {
     use crate::rdf::scenario::{
-        commit_scenario, create_scenario, stage_scenario_memory, ScenarioCommitOutcome,
-        ScenarioMemoryStage,
+        ScenarioCommitOutcome, ScenarioMemoryStage, commit_scenario, create_scenario,
+        stage_scenario_memory,
     };
 
     let (_dir, store) = test_store().await;
@@ -270,10 +270,10 @@ async fn scenario_commit_does_not_double_project_catalog() {
     );
 
     assert_eq!(
-            managed_projection_probe::count_for_namespace(ns),
-            1,
-            "the scenario commit projects its managed source exactly once, through the batch transaction"
-        );
+        managed_projection_probe::count_for_namespace(ns),
+        1,
+        "the scenario commit projects its managed source exactly once, through the batch transaction"
+    );
     assert!(
         store
             .get(ns, "scen-onto")

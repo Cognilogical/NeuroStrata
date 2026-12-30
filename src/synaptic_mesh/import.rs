@@ -40,18 +40,18 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::Context as _;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::conflict::{self, ConflictKind};
 
-use crate::formal_kernel::{evaluate_import_precheck, KernelImportPrecheck};
+use crate::formal_kernel::{KernelImportPrecheck, evaluate_import_precheck};
 
 use super::manifest::Trust;
 use super::record::{
-    Lifecycle, LifecycleState, MeshRecord, RdfBlock, Relationship, MESH_RECORD_SCHEMA_VERSION,
+    Lifecycle, LifecycleState, MESH_RECORD_SCHEMA_VERSION, MeshRecord, RdfBlock, Relationship,
 };
-use super::storage::{run, run_ok, MeshStorage};
+use super::storage::{MeshStorage, run, run_ok};
 use crate::traits::{Embedder, MemoryPayload, VectorStore};
 
 /// The on-disk schema version of the accepted-head cursor file.
@@ -1066,8 +1066,8 @@ fn validate_parsed_record(
 ///   future, so a validator refuses what it does not understand rather than
 ///   silently accepting it.
 pub fn epoch_gate(candidate_epoch: u32, manifest_epoch: u32) -> Result<(), String> {
-    use crate::formal_kernel::epoch_gate_decision;
     use crate::formal_kernel::KernelEpochDecision;
+    use crate::formal_kernel::epoch_gate_decision;
     match epoch_gate_decision(candidate_epoch, manifest_epoch) {
         KernelEpochDecision::Apply => Ok(()),
         KernelEpochDecision::QuarantineOld => Err(format!(
@@ -1542,9 +1542,11 @@ fn apply_lifecycle_markers(
             metadata.insert("archived".to_string(), json!(true));
             metadata.insert(
                 "archived_at".to_string(),
-                json!(archived_at
-                    .map(|t| t.timestamp())
-                    .unwrap_or_else(|| chrono::Utc::now().timestamp())),
+                json!(
+                    archived_at
+                        .map(|t| t.timestamp())
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp())
+                ),
             );
         }
         LifecycleState::Tombstoned => {
@@ -1555,9 +1557,11 @@ fn apply_lifecycle_markers(
             metadata.insert("tombstoned".to_string(), json!(true));
             metadata.insert(
                 "tombstoned_at".to_string(),
-                json!(tombstoned_at
-                    .map(|t| t.timestamp())
-                    .unwrap_or_else(|| chrono::Utc::now().timestamp())),
+                json!(
+                    tombstoned_at
+                        .map(|t| t.timestamp())
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp())
+                ),
             );
         }
         LifecycleState::Superseded => {
@@ -2990,9 +2994,9 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use uuid::Uuid;
 
     /// Mirrors server.rs's established StubEmbedder (1.8.0 lesson): the
@@ -7921,7 +7925,7 @@ mod tests {
     #[test]
     fn current_head_is_bounded_by_the_shared_git_timeout() {
         use crate::synaptic_mesh::storage::git_test_support::{
-            assert_reaped, read_pid, EnvRestore, GitShim,
+            EnvRestore, GitShim, assert_reaped, read_pid,
         };
         use std::time::{Duration, Instant};
 

@@ -179,8 +179,10 @@ async fn a_start_that_replaces_moves_only_that_sessions_claims() {
     assert!(moved.ended.is_none());
     assert_eq!(moved.history[0].holder.session_id, "ses-a");
     assert_eq!(moved.history[0].ended.reason, EndReason::HandedOver);
-    assert!(notes(&task_of(&f.store, "t-a").await)
-        .contains(&"session ses-a replaced by ses-c (clear)".to_string()));
+    assert!(
+        notes(&task_of(&f.store, "t-a").await)
+            .contains(&"session ses-a replaced by ses-c (clear)".to_string())
+    );
     assert_eq!(claim_of(&f.store, "t-b").await.holder.session_id, "ses-b");
     // The replaced session's claim in another folder moves too.
     assert_eq!(

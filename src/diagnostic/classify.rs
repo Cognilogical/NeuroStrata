@@ -10,7 +10,7 @@
 //! caller-supplied bool/flag. An exact (vault) row binds only the literal id or
 //! its own-namespace-stripped alias; it never suffix/legacy-resolves.
 
-use crate::store::ladybug::{edge_specs, has_exact_edge_targets, GenerationScope, KnownIds};
+use crate::store::ladybug::{GenerationScope, KnownIds, edge_specs, has_exact_edge_targets};
 use crate::traits::{SearchResult, VectorStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,7 +193,7 @@ pub async fn read_rows_with_optional_pin(
     store: &dyn VectorStore,
     namespace: &str,
 ) -> anyhow::Result<(Vec<SearchResult>, Option<std::collections::HashSet<u64>>)> {
-    use crate::diagnostic::bracket::{bracket_generation_rows, BracketFailure, RowReadRetry};
+    use crate::diagnostic::bracket::{BracketFailure, RowReadRetry, bracket_generation_rows};
     match bracket_generation_rows(
         store,
         namespace,

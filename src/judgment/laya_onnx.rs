@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -435,7 +435,7 @@ fn parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad> {
         None => {
             return Err(anyhow!(
                 "calibration.json missing feature_schema (expected {LAYA_PAIR_FEATURE_SCHEMA_V1})"
-            ))
+            ));
         }
         Some(x) => x
             .as_str()
@@ -541,13 +541,13 @@ fn load_bundle_tokenizer(root: &Path) -> Result<BundleTokenizerLoad> {
                 .map_err(|e| anyhow!("Cannot read tokenizer.json at {}: {e}", path.display()))?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(BundleTokenizerLoad::Absent)
+            return Ok(BundleTokenizerLoad::Absent);
         }
         Err(e) => {
             return Err(anyhow!(
                 "Cannot read tokenizer.json at {}: {e}",
                 path.display()
-            ))
+            ));
         }
     };
     // Parse first so a corrupt present file is always a hard error, even if it
@@ -2076,7 +2076,7 @@ pub fn laya_input_width(session: &Session) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::laya::{builtin_onnx_model_bytes, LAYA_PAIR_FEATURE_NAMES};
+    use crate::laya::{LAYA_PAIR_FEATURE_NAMES, builtin_onnx_model_bytes};
 
     /// Write the explicit whitespace tokenizer a bundle must carry now that
     /// `load()` fails closed on an absent tokenizer.json.
@@ -2198,7 +2198,7 @@ mod tests {
             let p = LayaOnnxProvider::load(&dir, sem, &fixture_anchor(&dir))
                 .expect("bundle with manifest and model loads");
             assert_eq!(p.state(), RuntimeState::Unavailable); // fake model fails session creation
-                                                              // Manifest fields must be stored, not discarded.
+            // Manifest fields must be stored, not discarded.
             assert_eq!(p.model_version(), "v1");
             assert_eq!(p.embedder_id(), "laya");
             let _ = std::fs::remove_dir_all(&dir);
@@ -2745,8 +2745,8 @@ mod tests {
     }
 
     fn local_registry_with_bundle(root: &Path, manifest: &str) {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
         use sha2::{Digest, Sha256};
         use tar::Builder;
         let model_bytes = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
@@ -2839,13 +2839,15 @@ mod tests {
         std::fs::write(target.join("model.onnx"), b"installed-model").unwrap();
         std::fs::copy(root.join("registry.json"), target.join("registry.json")).unwrap();
 
-        assert!(LayaOnnxProvider::fetch_model_with_anchor(
-            "laya-test",
-            target.to_str().unwrap(),
-            &fetched_model_anchor("new-v2", CalibrationTier::Gold)
-        )
-        .await
-        .is_err());
+        assert!(
+            LayaOnnxProvider::fetch_model_with_anchor(
+                "laya-test",
+                target.to_str().unwrap(),
+                &fetched_model_anchor("new-v2", CalibrationTier::Gold)
+            )
+            .await
+            .is_err()
+        );
         let manifest = std::fs::read_to_string(target.join("manifest.json")).unwrap();
         assert!(
             manifest.contains("installed-v1"),
@@ -2950,16 +2952,20 @@ mod tests {
         std::fs::write(target.join("model.onnx"), b"installed-model").unwrap();
         std::fs::copy(root.join("registry.json"), target.join("registry.json")).unwrap();
 
-        assert!(LayaOnnxProvider::fetch_model_with_anchor(
-            "laya-test",
-            target.to_str().unwrap(),
-            &fetched_model_anchor("new-v2", CalibrationTier::ProxyInternal)
-        )
-        .await
-        .is_err());
-        assert!(std::fs::read_to_string(target.join("manifest.json"))
-            .unwrap()
-            .contains("installed-v1"));
+        assert!(
+            LayaOnnxProvider::fetch_model_with_anchor(
+                "laya-test",
+                target.to_str().unwrap(),
+                &fetched_model_anchor("new-v2", CalibrationTier::ProxyInternal)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            std::fs::read_to_string(target.join("manifest.json"))
+                .unwrap()
+                .contains("installed-v1")
+        );
         assert_eq!(
             std::fs::read(target.join("model.onnx")).unwrap(),
             b"installed-model"
@@ -4885,7 +4891,7 @@ impl LearningRuntimeManager {
             Err(e) => {
                 return LayaReadiness::Degraded {
                     reason: format!("runtime unavailable: {}", e),
-                }
+                };
             }
         };
         let tokenizer_path = runtime.model_cache.join("tokenizer.json");
@@ -4898,7 +4904,7 @@ impl LearningRuntimeManager {
                         meta.len(),
                         MAX_TOKENIZER_BYTES
                     ),
-                }
+                };
             }
             Ok(_) => match std::fs::read(&tokenizer_path) {
                 Ok(bytes) => bytes,
@@ -4909,13 +4915,13 @@ impl LearningRuntimeManager {
                             tokenizer_path.display(),
                             e
                         ),
-                    }
+                    };
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return LayaReadiness::Degraded {
                     reason: format!("tokenizer artifact missing: {}", tokenizer_path.display()),
-                }
+                };
             }
             Err(e) => {
                 return LayaReadiness::Degraded {
@@ -4924,7 +4930,7 @@ impl LearningRuntimeManager {
                         tokenizer_path.display(),
                         e
                     ),
-                }
+                };
             }
         };
         if let Err(e) = parse_bundle_tokenizer(&tokenizer_path, &tokenizer_bytes) {
@@ -5183,8 +5189,8 @@ mod ensure_ready_tests {
     }
 
     #[tokio::test]
-    async fn learning_runtime_manager_ensure_ready_degrades_on_stub_model_with_trainer_binary_present(
-    ) {
+    async fn learning_runtime_manager_ensure_ready_degrades_on_stub_model_with_trainer_binary_present()
+     {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
@@ -5470,8 +5476,8 @@ mod ensure_ready_tests {
     }
 
     #[tokio::test]
-    async fn learning_runtime_manager_ensure_ready_degrades_when_trainer_present_but_tokenizer_missing(
-    ) {
+    async fn learning_runtime_manager_ensure_ready_degrades_when_trainer_present_but_tokenizer_missing()
+     {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("laya-train"), b"#!/bin/sh\n").unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));

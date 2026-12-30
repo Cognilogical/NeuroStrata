@@ -1,10 +1,10 @@
+use crate::store::ladybug::MigrationReport;
 use crate::store::ladybug::inspect_memory_columns;
 use crate::store::ladybug::legacy_primary_key_error;
 use crate::store::ladybug::migrate_legacy_id_aliases;
 use crate::store::ladybug::migrate_null_namespaces;
 use crate::store::ladybug::needs_primary_key_rebuild;
 use crate::store::ladybug::rebuild_memory_table_with_id_key;
-use crate::store::ladybug::MigrationReport;
 use anyhow::Result;
 use lbug::Connection;
 

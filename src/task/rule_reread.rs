@@ -11,7 +11,7 @@
 use super::{golden_rule_candidates_public, golden_rule_line, golden_rules_among_public};
 use super::{golden_rules_ids_notice, golden_rules_short_notice};
 use crate::traits::{SearchResult, VectorStore};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -405,27 +405,29 @@ pub(super) fn sources_within_bounds(value: &Value) -> bool {
 
 fn sources_list(rules: &[GoldenRule], lines: &[String]) -> Value {
     let mut next = 0usize;
-    json!(rules
-        .iter()
-        .map(|g| {
-            let r = &g.rule;
-            let whole = golden_rule_line(
-                &r.payload.memory_type,
-                &r.id,
-                &r.payload.content.replace('\n', " "),
-            );
-            let line = (lines.get(next) == Some(&whole)).then(|| {
-                next += 1;
-                next - 1
-            });
-            json!({
-                "namespace": g.namespace,
-                "id": r.id,
-                "type": r.payload.memory_type,
-                "line": line,
+    json!(
+        rules
+            .iter()
+            .map(|g| {
+                let r = &g.rule;
+                let whole = golden_rule_line(
+                    &r.payload.memory_type,
+                    &r.id,
+                    &r.payload.content.replace('\n', " "),
+                );
+                let line = (lines.get(next) == Some(&whole)).then(|| {
+                    next += 1;
+                    next - 1
+                });
+                json!({
+                    "namespace": g.namespace,
+                    "id": r.id,
+                    "type": r.payload.memory_type,
+                    "line": line,
+                })
             })
-        })
-        .collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    )
 }
 
 /// Re-read the collected Golden Rule rows, each in its own namespace, just

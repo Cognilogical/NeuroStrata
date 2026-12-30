@@ -2988,12 +2988,16 @@ fn strip_cfg_test_range(
                         }
                         _ => CfgDeclContext::Expr,
                     };
-                    let (item_end, external_modules) =
-                        parse_cfg_test_item(tokens, cursor, decl_context)?.ok_or_else(|| {
-                            format!(
+                    let (item_end, external_modules) = parse_cfg_test_item(
+                        tokens,
+                        cursor,
+                        decl_context,
+                    )?
+                    .ok_or_else(|| {
+                        format!(
                             "malformed #[cfg(test)] item after attributes at token {chain_start}"
                         )
-                        })?;
+                    })?;
                     if item_end > end {
                         return Err(format!(
                             "cfg(test) item at token {chain_start} escapes its module range"
@@ -4501,7 +4505,9 @@ fn non_test_attribute_evidence_does_not_supply_raw_guard_evidence() {
             ["impl VectorStore", "nearest_by_raw_distance"],
         ),
     ] {
-        let source = format!("pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n{attr}");
+        let source = format!(
+            "pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n{attr}"
+        );
         let tokens = lex_rust(&source).unwrap_or_else(|error| panic!("{label}: must lex: {error}"));
         let (code, _) = strip_cfg_test_modules(&tokens)
             .unwrap_or_else(|error| panic!("{label}: must strip: {error}"));
@@ -4520,7 +4526,8 @@ fn non_test_attribute_evidence_does_not_supply_raw_guard_evidence() {
             text.contains("DOC"),
             "{label}: attributed production item must remain in evidence: {text}"
         );
-        let trait_error = check_trait_declarations(&source).expect_err("attribute-only tokens must not declare traits");
+        let trait_error = check_trait_declarations(&source)
+            .expect_err("attribute-only tokens must not declare traits");
         assert!(
             trait_error.contains("nearest_by_raw_distance")
                 || trait_error.contains("find_active_exact_content"),
@@ -4895,7 +4902,8 @@ fn macro_bodies_and_invocations_do_not_supply_raw_guard_evidence() {
         let error = check_trait_declarations(&source)
             .expect_err("macro bodies must not declare trait methods");
         assert!(
-            error.contains("nearest_by_raw_distance") || error.contains("find_active_exact_content"),
+            error.contains("nearest_by_raw_distance")
+                || error.contains("find_active_exact_content"),
             "{label}: error must name the missing trait method: {error}"
         );
     }
@@ -4955,21 +4963,29 @@ fn trait_declarations_reject_wrong_scope_and_wrong_kind_items() {
     for (label, source) in [
         (
             "const and type instead of pub struct",
-            format!("{methods}pub const RawDistanceQuery: usize = 0; pub type RawDistanceCandidate = (); pub enum ExactContentCandidate {{ A }}\n"),
+            format!(
+                "{methods}pub const RawDistanceQuery: usize = 0; pub type RawDistanceCandidate = (); pub enum ExactContentCandidate {{ A }}\n"
+            ),
         ),
         (
             "non-pub struct",
-            format!("{methods}struct RawDistanceQuery; pub struct RawDistanceCandidate; pub struct ExactContentCandidate;\n"),
+            format!(
+                "{methods}struct RawDistanceQuery; pub struct RawDistanceCandidate; pub struct ExactContentCandidate;\n"
+            ),
         ),
         (
             "nested pub struct",
-            format!("{methods}fn holder() {{ pub struct RawDistanceQuery; }} pub struct RawDistanceCandidate; pub struct ExactContentCandidate;\n"),
+            format!(
+                "{methods}fn holder() {{ pub struct RawDistanceQuery; }} pub struct RawDistanceCandidate; pub struct ExactContentCandidate;\n"
+            ),
         ),
     ] {
         let error = check_trait_declarations(&source)
             .expect_err("wrong-scope or wrong-kind type declarations must fail");
         assert!(
-            error.contains("RawDistanceQuery") || error.contains("RawDistanceCandidate") || error.contains("ExactContentCandidate"),
+            error.contains("RawDistanceQuery")
+                || error.contains("RawDistanceCandidate")
+                || error.contains("ExactContentCandidate"),
             "{label}: error must name the missing pub struct: {error}"
         );
     }
@@ -5118,7 +5134,10 @@ fn relocated_module_override_is_found() {
     let tree = write_temp_tree(
         "relocated-overrides",
         &[
-            ("ladybug.rs", "pub struct LadybugStore;\npub mod vector_store;\n"),
+            (
+                "ladybug.rs",
+                "pub struct LadybugStore;\npub mod vector_store;\n",
+            ),
             (
                 "ladybug/vector_store.rs",
                 "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n",

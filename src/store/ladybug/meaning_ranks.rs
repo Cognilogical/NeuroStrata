@@ -1,5 +1,5 @@
 //! Meaning-rank helpers: a temporary sibling of `search.rs` until `#886` folds them into `search/rank.rs`.
-use super::{bare_id_of, SearchResult, MAX_NORMATIVE_DISTANCE, NORMATIVE_MEMORY_TYPES};
+use super::{MAX_NORMATIVE_DISTANCE, NORMATIVE_MEMORY_TYPES, SearchResult, bare_id_of};
 
 /// Records each direct match's vector rank on its DirectMatch evidence
 /// (`MEANING_RANK_PREFIX`), replacing an earlier one, so that

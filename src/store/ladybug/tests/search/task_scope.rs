@@ -191,11 +191,13 @@ async fn task_row_still_eligible_applies_store_filters() {
         .expect("a plain open task is eligible");
     assert_eq!(vec_back.len(), 4);
     assert_eq!(payload.memory_type, "task");
-    assert!(store
-        .task_row_still_eligible("probe", "t-missing")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .task_row_still_eligible("probe", "t-missing")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     put_task_row(
         &store,
@@ -258,11 +260,13 @@ async fn task_row_still_eligible_applies_store_filters() {
         )
         .await
         .unwrap();
-    assert!(store
-        .task_row_still_eligible("probe", "a-rule")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .task_row_still_eligible("probe", "a-rule")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -487,11 +491,13 @@ async fn trait_defaults_refuse_only_the_task_scope() {
         limit: 5,
         scope: DedupCandidateScope::Domain,
     };
-    assert!(store
-        .nearest_by_raw_distance("probe", v.clone(), domain.clone())
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .nearest_by_raw_distance("probe", v.clone(), domain.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         !store
             .nearest_page_by_raw_distance("probe", v, domain)
@@ -499,11 +505,13 @@ async fn trait_defaults_refuse_only_the_task_scope() {
             .unwrap()
             .exhausted
     );
-    assert!(store
-        .find_active_exact_content("probe", "x", DedupCandidateScope::Domain)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .find_active_exact_content("probe", "x", DedupCandidateScope::Domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -695,11 +703,13 @@ async fn task_rows_with_damaged_metadata_are_skipped_by_both_reads() {
         page.rows.is_empty(),
         "a task with unreadable metadata is not offered"
     );
-    assert!(store
-        .task_row_still_eligible("probe", "t-damaged")
-        .await
-        .expect("re-read answers")
-        .is_none());
+    assert!(
+        store
+            .task_row_still_eligible("probe", "t-damaged")
+            .await
+            .expect("re-read answers")
+            .is_none()
+    );
 }
 
 #[tokio::test]

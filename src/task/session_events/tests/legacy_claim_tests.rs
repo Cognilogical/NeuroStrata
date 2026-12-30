@@ -139,14 +139,18 @@ async fn a_compaction_never_renews_a_legacy_claim() {
     );
     let live_task = task_of(&f.store, "t-live").await;
     assert_eq!(live_task["updated_at"], json!(utc(live)));
-    assert!(notes(&live_task)
-        .iter()
-        .any(|n| n.starts_with("handoff (compact, ")));
+    assert!(
+        notes(&live_task)
+            .iter()
+            .any(|n| n.starts_with("handoff (compact, "))
+    );
     let stale_task = task_of(&f.store, "t-stale").await;
     assert_eq!(stale_task["updated_at"], json!(utc(stale)));
-    assert!(!notes(&stale_task)
-        .iter()
-        .any(|n| n.starts_with("handoff (")));
+    assert!(
+        !notes(&stale_task)
+            .iter()
+            .any(|n| n.starts_with("handoff ("))
+    );
     assert_eq!(
         legacy_state(&f.store, "t-live", now).await,
         KernelClaimState::Live

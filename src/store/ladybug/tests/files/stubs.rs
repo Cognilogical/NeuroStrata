@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    governs_edges_from, retired_test_payload, retired_test_store, PROBE_SOURCE,
+    PROBE_SOURCE, governs_edges_from, retired_test_payload, retired_test_store,
 };
 use serde_json::json;
 

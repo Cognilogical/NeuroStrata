@@ -1,5 +1,5 @@
 use crate::traits::Embedder;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 use serde::{Deserialize, Serialize};
@@ -248,9 +248,9 @@ pub fn shared_ort_environment() -> Result<&'static ort::environment::Environment
 /// value a test can inspect without loading a model.
 fn arena_execution_providers(disabled: bool) -> Option<Vec<ort::ep::ExecutionProviderDispatch>> {
     if disabled {
-        Some(vec![ort::ep::CPU::default()
-            .with_arena_allocator(false)
-            .build()])
+        Some(vec![
+            ort::ep::CPU::default().with_arena_allocator(false).build(),
+        ])
     } else {
         None
     }
@@ -291,7 +291,8 @@ pub fn verify_model_checksum(
     if !file.is_file() {
         return Err(anyhow!(
             "Embedder supply-chain error: model '{}' model file not found in cache for verification (pinned SHA: {}).",
-            model_name, pinned_sha
+            model_name,
+            pinned_sha
         ));
     }
     let actual = hash_file_sha256(&file)?;
@@ -343,11 +344,14 @@ fn resolve_snapshot_dir(model_dir: &Path, model_name: &str, pinned_sha: &str) ->
         1 => Ok(snapshots.pop().expect("exactly one snapshot")),
         0 => Err(anyhow!(
             "Embedder supply-chain error: model '{}' model file not found in cache for verification (pinned SHA: {}).",
-            model_name, pinned_sha
+            model_name,
+            pinned_sha
         )),
         count => Err(anyhow!(
             "Embedder supply-chain error: model '{}' has {} cached snapshots and no refs/main to select one; refusing to guess which to verify (pinned SHA: {}).",
-            model_name, count, pinned_sha
+            model_name,
+            count,
+            pinned_sha
         )),
     }
 }

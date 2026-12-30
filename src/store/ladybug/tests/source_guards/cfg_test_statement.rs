@@ -478,8 +478,8 @@ pub(in crate::store::ladybug::tests) fn find_cfg_test_statement_end(
             b',' if allow_comma && angle_depth == 0 => {
                 if saw_ambiguous_comma_expr {
                     return Err(format!(
-                            "unsupported attributed #[cfg(test)] comma-terminated expression at byte {j}"
-                        ));
+                        "unsupported attributed #[cfg(test)] comma-terminated expression at byte {j}"
+                    ));
                 }
                 if is_colon_prefixed
                     || in_generic_params

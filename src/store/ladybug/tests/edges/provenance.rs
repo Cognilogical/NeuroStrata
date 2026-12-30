@@ -55,9 +55,11 @@ async fn project_namespace_rdf_includes_nodes_and_edges() {
         .expect("project");
     assert!(quads.iter().any(|q| q.predicate.ends_with("#content")));
     assert!(quads.iter().any(|q| q.predicate.ends_with("#governs")));
-    assert!(quads
-        .iter()
-        .all(|q| q.graph.as_deref() == Some("urn:neurostrata:graph:probe:domain:gen:1")));
+    assert!(
+        quads
+            .iter()
+            .all(|q| q.graph.as_deref() == Some("urn:neurostrata:graph:probe:domain:gen:1"))
+    );
 }
 
 #[tokio::test]

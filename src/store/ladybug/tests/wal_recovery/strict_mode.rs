@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    allow_unverified_wal_recovery, restore_model_env, restore_wal_env, without_model_env,
-    WAL_ENV_LOCK,
+    WAL_ENV_LOCK, allow_unverified_wal_recovery, restore_model_env, restore_wal_env,
+    without_model_env,
 };
 
 /// #82: `NEUROSTRATA_STRICT_WAL=1` wins over
@@ -292,17 +292,17 @@ async fn strict_wal_refuses_frozen_checkpoint_wal_mismatch_and_reopens_verified_
     unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", "1") };
 
     match LadybugStore::with_system_config(&db, 8, verifying_config()) {
-            Ok(_) => panic!(
-                "strict WAL verification must refuse a checksum mismatch on .wal.checkpoint even when .wal is absent (#191)"
-            ),
-            Err(err) => {
-                let text = err.to_string();
-                assert!(
-                    text.contains("DB checksum config mismatch"),
-                    "refusal must name the mismatch: {text}"
-                );
-            }
+        Ok(_) => panic!(
+            "strict WAL verification must refuse a checksum mismatch on .wal.checkpoint even when .wal is absent (#191)"
+        ),
+        Err(err) => {
+            let text = err.to_string();
+            assert!(
+                text.contains("DB checksum config mismatch"),
+                "refusal must name the mismatch: {text}"
+            );
         }
+    }
 
     // Opting out of strict WAL verification drains `.wal.checkpoint` via
     // CHECKPOINT and reopens the live handle under `verifying_config()` (#191).

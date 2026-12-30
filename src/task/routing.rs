@@ -10,7 +10,7 @@
 //! matches it returns an empty vector: abstention emits no action and no
 //! warning (R4.4).
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Version of the wire shape emitted by `agent_routing_contract_json`.
 pub const CONTRACT_VERSION: &str = "1.0";

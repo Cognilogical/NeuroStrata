@@ -990,9 +990,11 @@ fn a_failed_reread_keeps_the_text_the_file_holds() {
 
         put_rule(&base, "global", "g-a", "edited text", json!({})).await;
         let collected = collect(&base).await;
-        assert!(collected
-            .iter()
-            .any(|g| g.rule.payload.content.contains("edited text")));
+        assert!(
+            collected
+                .iter()
+                .any(|g| g.rule.payload.content.contains("edited text"))
+        );
         put_rule(
             &base,
             "global",

@@ -1,9 +1,9 @@
 use super::*;
-use crate::store::ladybug::tests::ontology::support::{
-    graph_state, ontology_metadata, ontology_payload, ordinary_payload, projected_ids,
-    schema_entry, test_store, OWL,
-};
 use crate::store::ladybug::tests::ontology::FaultGuard;
+use crate::store::ladybug::tests::ontology::support::{
+    OWL, graph_state, ontology_metadata, ontology_payload, ordinary_payload, projected_ids,
+    schema_entry, test_store,
+};
 
 #[tokio::test]
 async fn upsert_ontology_memory_projects_schema_entry_and_graph() {
@@ -57,11 +57,11 @@ async fn upsert_ontology_memory_replaces_projection_on_changed_sha256() {
     let id = "probe::onto-a";
     let iri = "http://example.org/onto/a";
     let first = format!(
-            "@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n<http://example.org/First> a owl:Class .\n"
-        );
+        "@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n<http://example.org/First> a owl:Class .\n"
+    );
     let second = format!(
-            "@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n<http://example.org/Second> a owl:Class .\n"
-        );
+        "@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n<http://example.org/Second> a owl:Class .\n"
+    );
     store
         .upsert(
             "probe",

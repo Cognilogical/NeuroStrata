@@ -790,247 +790,247 @@ fn spawn_sites(text: &str) -> Vec<(usize, String)> {
 /// line that spawns them, with why each is safe. Naming each site, not a
 /// per-file count, means one unnamed spawn cannot replace another.
 const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
-        (
-            "src/community.rs",
-            "tokio::task::spawn_blocking(move || detect_communities_with_resolution(&edges, resolution))",
-            "Leiden detection over an in-memory edge list",
-        ),
-        (
-            "src/daemon.rs",
-            "tokio::spawn({",
-            "the judgment provider health probe: it logs a result",
-        ),
-        (
-            "src/daemon.rs",
-            "turn_watch.spawn(store.watch_held_turn());",
-            "the turn watch: it reads the holder slot and takes no turn",
-        ),
-        (
-            "src/embed.rs",
-            "let mut embeddings = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {",
-            "fastembed inference on the blocking pool",
-        ),
-        (
-            "src/embed.rs",
-            "let embeddings = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {",
-            "fastembed inference on the blocking pool",
-        ),
-        (
-            "src/ingest_jobs.rs",
-            "tokio::task::spawn_blocking(move || {",
-            "canonicalizing a directory path",
-        ),
-        (
-            "src/procmem.rs",
-            "Some(every) => tokio::spawn(run_sampler(log_path(), every, stop)),",
-            "the memory sampler task",
-        ),
-        (
-            "src/procmem.rs",
-            "None => tokio::spawn(async {}),",
-            "the memory sampler task when sampling is off",
-        ),
-        (
-            "src/procmem.rs",
-            "match tokio::task::spawn_blocking(move || {",
-            "sampling and appending memory statistics",
-        ),
-        (
-            "src/server.rs",
-            "let train_res = tokio::task::spawn_blocking(move || {",
-            "KGE training reads the graph export and writes model files",
-        ),
-        (
-            "src/synaptic_mesh/cli.rs",
-            "mesh_runtime().spawn(async move {",
-            "a blocking bridge onto the mesh runtime",
-        ),
-        (
-            "src/synaptic_mesh/cli.rs",
-            "tokio::spawn(async move {",
-            "the mesh reactor loop",
-        ),
-        (
-            "src/synaptic_mesh/mesh_service.rs",
-            "s.spawn(|| {",
-            "a scoped thread joining one federated mesh request",
-        ),
-        (
-            "src/synaptic_mesh/nats.rs",
-            "tokio::spawn(async move {",
-            "serving one mesh peer connection",
-        ),
-        (
-            "src/synaptic_mesh/p2p.rs",
-            "tokio::spawn(async move {",
-            "accepting mesh connections",
-        ),
-        (
-            "src/synaptic_mesh/p2p.rs",
-            "tokio::spawn(async move {",
-            "handling one inbound mesh stream",
-        ),
-        (
-            "src/synaptic_mesh/storage.rs",
-            "let stdout_reader = match std::thread::Builder::new().spawn(move || {",
-            "draining a git child's stdout pipe",
-        ),
-        (
-            "src/synaptic_mesh/storage.rs",
-            "let stderr_reader = match std::thread::Builder::new().spawn(move || {",
-            "draining a git child's stderr pipe",
-        ),
-        (
-            "src/synaptic_mesh/storage.rs",
-            "let _ = std::thread::Builder::new().spawn(move || {",
-            "reaping a git child",
-        ),
-        (
-            "src/judgment/laya_onnx.rs",
-            "tokio::task::spawn_blocking(move || {",
-            "fetching a model artifact",
-        ),
-        (
-            "src/judgment/laya_onnx.rs",
-            "let judgments = tokio::task::spawn_blocking(move || {",
-            "ONNX inference",
-        ),
-        (
-            "src/judgment/laya_onnx.rs",
-            "match tokio::task::spawn_blocking(move || {",
-            "probing a model artifact",
-        ),
-        (
-            "src/rdf/sparql.rs",
-            "let timer_handle = tokio::spawn({",
-            "a query deadline timer",
-        ),
-        (
-            "src/rdf/sparql.rs",
-            "let timer_handle = tokio::spawn({",
-            "a query deadline timer",
-        ),
-        (
-            "src/rdf/sparql.rs",
-            "let timer_handle = tokio::spawn({",
-            "a query deadline timer",
-        ),
-        (
-            "src/rdf/sparql.rs",
-            "let timer_handle = tokio::spawn({",
-            "a query deadline timer",
-        ),
-        (
-            "src/rdf/sparql.rs",
-            "tokio::task::spawn_blocking(move || -> Result<(String, usize, bool, bool), String> {",
-            "SPARQL evaluation over an in-memory dataset",
-        ),
-        (
-            "src/rdf/sparql.rs",
-            "tokio::task::spawn_blocking(move || -> Result<(String, usize, bool, bool), String> {",
-            "SPARQL evaluation over an in-memory dataset",
-        ),
-        (
-            "src/rdf/sparql.rs",
-            "let eval_join = tokio::task::spawn_blocking(move || -> Result<bool, String> {",
-            "SPARQL evaluation over an in-memory dataset",
-        ),
-        (
-            "src/rdf/sparql.rs",
-            "let eval_join = tokio::task::spawn_blocking(move || -> Result<bool, String> {",
-            "SPARQL evaluation over an in-memory dataset",
-        ),
-        (
-            "src/guard/sandbox.rs",
-            "let _ = tokio::task::spawn_blocking(move || {",
-            "parking leftover sandbox containers once per process",
-        ),
-        (
-            "src/guard/sandbox.rs",
-            "let result = match tokio::task::spawn_blocking(move || {",
-            "removing one sandbox container",
-        ),
-        (
-            "src/guard/sandbox.rs",
-            "let mut stdout_task = tokio::spawn(read_pipe(child.stdout.take()));",
-            "reading a sandbox child's stdout pipe",
-        ),
-        (
-            "src/guard/sandbox.rs",
-            "let mut stderr_task = tokio::spawn(read_pipe(child.stderr.take()));",
-            "reading a sandbox child's stderr pipe",
-        ),
-        (
-            "src/task/mod.rs",
-            "let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });",
-            "embedding a note",
-        ),
-        (
-            "src/task/mod.rs",
-            "match tokio::time::timeout(budget, tokio::task::spawn_blocking(work)).await {",
-            "the bounded blocking helper: its callers pass compute closures",
-        ),
-        (
-            "src/task/mod.rs",
-            "if let Err(err) = tokio::task::spawn_blocking(move || {",
-            "persisting the session file",
-        ),
-        (
-            "src/task/mod.rs",
-            "let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {",
-            "reading the session file",
-        ),
-        (
-            "src/task/mod.rs",
-            "match tokio::task::spawn_blocking(move || -> std::io::Result<()> {",
-            "writing the session file",
-        ),
-        (
-            "src/store/ladybug/turn.rs",
-            "match tokio::task::spawn_blocking(move || {",
-            "acquiring the cross-process cap lock",
-        ),
-        (
-            "src/store/ladybug/turn.rs",
-            "tokio::task::spawn_blocking(move || {",
-            "an engine call under a turn the async caller already holds and names",
-        ),
-        (
-            "src/store/ladybug/turn.rs",
-            "tokio::task::spawn_blocking(move || {",
-            "an engine call under a turn the async caller already holds and names",
-        ),
-        (
-            "src/semantic_eval/competency.rs",
-            "let timer = tokio::spawn({",
-            "a query deadline timer",
-        ),
-        (
-            "src/semantic_eval/competency.rs",
-            "let eval_join = tokio::task::spawn_blocking(move || -> Result<ActualOutcome> {",
-            "competency evaluation over an in-memory dataset",
-        ),
-        (
-            "src/parser/ingest.rs",
-            "scope.spawn(move || {",
-            "a scoped parser thread",
-        ),
-        (
-            "src/parser/ingest.rs",
-            "let producer = tokio::task::spawn_blocking(move || {",
-            "the blocking producer walks and parses files",
-        ),
-        (
-            "src/task/tests/ruling_nudge_tests.rs",
-            "std::thread::spawn(move || {",
-            "a test thread with its own runtime, to show hooks stay per runtime",
-        ),
-        (
-            "src/task/tests/ruling_nudge_tests.rs",
-            "tokio::spawn(async move {",
-            "a test double that clears its busy flag after a delay",
-        ),
-    ];
+    (
+        "src/community.rs",
+        "tokio::task::spawn_blocking(move || detect_communities_with_resolution(&edges, resolution))",
+        "Leiden detection over an in-memory edge list",
+    ),
+    (
+        "src/daemon.rs",
+        "tokio::spawn({",
+        "the judgment provider health probe: it logs a result",
+    ),
+    (
+        "src/daemon.rs",
+        "turn_watch.spawn(store.watch_held_turn());",
+        "the turn watch: it reads the holder slot and takes no turn",
+    ),
+    (
+        "src/embed.rs",
+        "let mut embeddings = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {",
+        "fastembed inference on the blocking pool",
+    ),
+    (
+        "src/embed.rs",
+        "let embeddings = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {",
+        "fastembed inference on the blocking pool",
+    ),
+    (
+        "src/ingest_jobs.rs",
+        "tokio::task::spawn_blocking(move || {",
+        "canonicalizing a directory path",
+    ),
+    (
+        "src/procmem.rs",
+        "Some(every) => tokio::spawn(run_sampler(log_path(), every, stop)),",
+        "the memory sampler task",
+    ),
+    (
+        "src/procmem.rs",
+        "None => tokio::spawn(async {}),",
+        "the memory sampler task when sampling is off",
+    ),
+    (
+        "src/procmem.rs",
+        "match tokio::task::spawn_blocking(move || {",
+        "sampling and appending memory statistics",
+    ),
+    (
+        "src/server.rs",
+        "let train_res = tokio::task::spawn_blocking(move || {",
+        "KGE training reads the graph export and writes model files",
+    ),
+    (
+        "src/synaptic_mesh/cli.rs",
+        "mesh_runtime().spawn(async move {",
+        "a blocking bridge onto the mesh runtime",
+    ),
+    (
+        "src/synaptic_mesh/cli.rs",
+        "tokio::spawn(async move {",
+        "the mesh reactor loop",
+    ),
+    (
+        "src/synaptic_mesh/mesh_service.rs",
+        "s.spawn(|| {",
+        "a scoped thread joining one federated mesh request",
+    ),
+    (
+        "src/synaptic_mesh/nats.rs",
+        "tokio::spawn(async move {",
+        "serving one mesh peer connection",
+    ),
+    (
+        "src/synaptic_mesh/p2p.rs",
+        "tokio::spawn(async move {",
+        "accepting mesh connections",
+    ),
+    (
+        "src/synaptic_mesh/p2p.rs",
+        "tokio::spawn(async move {",
+        "handling one inbound mesh stream",
+    ),
+    (
+        "src/synaptic_mesh/storage.rs",
+        "let stdout_reader = match std::thread::Builder::new().spawn(move || {",
+        "draining a git child's stdout pipe",
+    ),
+    (
+        "src/synaptic_mesh/storage.rs",
+        "let stderr_reader = match std::thread::Builder::new().spawn(move || {",
+        "draining a git child's stderr pipe",
+    ),
+    (
+        "src/synaptic_mesh/storage.rs",
+        "let _ = std::thread::Builder::new().spawn(move || {",
+        "reaping a git child",
+    ),
+    (
+        "src/judgment/laya_onnx.rs",
+        "tokio::task::spawn_blocking(move || {",
+        "fetching a model artifact",
+    ),
+    (
+        "src/judgment/laya_onnx.rs",
+        "let judgments = tokio::task::spawn_blocking(move || {",
+        "ONNX inference",
+    ),
+    (
+        "src/judgment/laya_onnx.rs",
+        "match tokio::task::spawn_blocking(move || {",
+        "probing a model artifact",
+    ),
+    (
+        "src/rdf/sparql.rs",
+        "let timer_handle = tokio::spawn({",
+        "a query deadline timer",
+    ),
+    (
+        "src/rdf/sparql.rs",
+        "let timer_handle = tokio::spawn({",
+        "a query deadline timer",
+    ),
+    (
+        "src/rdf/sparql.rs",
+        "let timer_handle = tokio::spawn({",
+        "a query deadline timer",
+    ),
+    (
+        "src/rdf/sparql.rs",
+        "let timer_handle = tokio::spawn({",
+        "a query deadline timer",
+    ),
+    (
+        "src/rdf/sparql.rs",
+        "tokio::task::spawn_blocking(move || -> Result<(String, usize, bool, bool), String> {",
+        "SPARQL evaluation over an in-memory dataset",
+    ),
+    (
+        "src/rdf/sparql.rs",
+        "tokio::task::spawn_blocking(move || -> Result<(String, usize, bool, bool), String> {",
+        "SPARQL evaluation over an in-memory dataset",
+    ),
+    (
+        "src/rdf/sparql.rs",
+        "let eval_join = tokio::task::spawn_blocking(move || -> Result<bool, String> {",
+        "SPARQL evaluation over an in-memory dataset",
+    ),
+    (
+        "src/rdf/sparql.rs",
+        "let eval_join = tokio::task::spawn_blocking(move || -> Result<bool, String> {",
+        "SPARQL evaluation over an in-memory dataset",
+    ),
+    (
+        "src/guard/sandbox.rs",
+        "let _ = tokio::task::spawn_blocking(move || {",
+        "parking leftover sandbox containers once per process",
+    ),
+    (
+        "src/guard/sandbox.rs",
+        "let result = match tokio::task::spawn_blocking(move || {",
+        "removing one sandbox container",
+    ),
+    (
+        "src/guard/sandbox.rs",
+        "let mut stdout_task = tokio::spawn(read_pipe(child.stdout.take()));",
+        "reading a sandbox child's stdout pipe",
+    ),
+    (
+        "src/guard/sandbox.rs",
+        "let mut stderr_task = tokio::spawn(read_pipe(child.stderr.take()));",
+        "reading a sandbox child's stderr pipe",
+    ),
+    (
+        "src/task/mod.rs",
+        "let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });",
+        "embedding a note",
+    ),
+    (
+        "src/task/mod.rs",
+        "match tokio::time::timeout(budget, tokio::task::spawn_blocking(work)).await {",
+        "the bounded blocking helper: its callers pass compute closures",
+    ),
+    (
+        "src/task/mod.rs",
+        "if let Err(err) = tokio::task::spawn_blocking(move || {",
+        "persisting the session file",
+    ),
+    (
+        "src/task/mod.rs",
+        "let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {",
+        "reading the session file",
+    ),
+    (
+        "src/task/mod.rs",
+        "match tokio::task::spawn_blocking(move || -> std::io::Result<()> {",
+        "writing the session file",
+    ),
+    (
+        "src/store/ladybug/turn.rs",
+        "match tokio::task::spawn_blocking(move || {",
+        "acquiring the cross-process cap lock",
+    ),
+    (
+        "src/store/ladybug/turn.rs",
+        "tokio::task::spawn_blocking(move || {",
+        "an engine call under a turn the async caller already holds and names",
+    ),
+    (
+        "src/store/ladybug/turn.rs",
+        "tokio::task::spawn_blocking(move || {",
+        "an engine call under a turn the async caller already holds and names",
+    ),
+    (
+        "src/semantic_eval/competency.rs",
+        "let timer = tokio::spawn({",
+        "a query deadline timer",
+    ),
+    (
+        "src/semantic_eval/competency.rs",
+        "let eval_join = tokio::task::spawn_blocking(move || -> Result<ActualOutcome> {",
+        "competency evaluation over an in-memory dataset",
+    ),
+    (
+        "src/parser/ingest.rs",
+        "scope.spawn(move || {",
+        "a scoped parser thread",
+    ),
+    (
+        "src/parser/ingest.rs",
+        "let producer = tokio::task::spawn_blocking(move || {",
+        "the blocking producer walks and parses files",
+    ),
+    (
+        "src/task/tests/ruling_nudge_tests.rs",
+        "std::thread::spawn(move || {",
+        "a test thread with its own runtime, to show hooks stay per runtime",
+    ),
+    (
+        "src/task/tests/ruling_nudge_tests.rs",
+        "tokio::spawn(async move {",
+        "a test double that clears its busy flag after a delay",
+    ),
+];
 
 /// Child modules a file declares as `#[cfg(test)] mod name;`. Their files are
 /// test code as a whole, so the spawn scan must not read them as production

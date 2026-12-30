@@ -58,20 +58,20 @@ async fn ast_neighborhood_for_file_bundles_related_and_ast_summary() {
 
     let seed = |id: &str, location: &str, memory_type: &str, metadata: &str| {
         format!(
-                "CREATE (m:Memory {{id: '{}', namespace: 'probe', content: 'c', user_id: 'u', memory_type: '{}', agent_name: 'a', location: '{}', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]}})",
-                escape_ladybug_string(id),
-                memory_type,
-                escape_ladybug_string(location),
-                escape_ladybug_string(metadata)
-            )
+            "CREATE (m:Memory {{id: '{}', namespace: 'probe', content: 'c', user_id: 'u', memory_type: '{}', agent_name: 'a', location: '{}', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]}})",
+            escape_ladybug_string(id),
+            memory_type,
+            escape_ladybug_string(location),
+            escape_ladybug_string(metadata)
+        )
     };
     let edge = |rel: &str, a: &str, b: &str| {
         format!(
-                "MERGE (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) MERGE (a)-[r:{} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)",
-                escape_ladybug_string(a),
-                escape_ladybug_string(b),
-                rel
-            )
+            "MERGE (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) MERGE (a)-[r:{} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)",
+            escape_ladybug_string(a),
+            escape_ladybug_string(b),
+            rel
+        )
     };
 
     let rows = [
@@ -256,11 +256,11 @@ async fn ast_neighborhood_for_file_bundles_related_and_ast_summary() {
         let rel_id = format!("mem-fanout-rel-{i}");
         let caller_id = format!("mem-fanout-caller-{i}");
         let create_rel = format!(
-                "CREATE (m:Memory {{id: '{rel_id}', namespace: 'probe', content: '{long_content}', user_id: 'u', memory_type: 'fact', agent_name: 'a', location: 'other.rs', location_lines: '', metadata: '{{}}', embedding: [0.0,0.0,0.0,0.0]}})"
-            );
+            "CREATE (m:Memory {{id: '{rel_id}', namespace: 'probe', content: '{long_content}', user_id: 'u', memory_type: 'fact', agent_name: 'a', location: 'other.rs', location_lines: '', metadata: '{{}}', embedding: [0.0,0.0,0.0,0.0]}})"
+        );
         let create_caller = format!(
-                "CREATE (m:Memory {{id: '{caller_id}', namespace: 'probe', content: '{long_content}', user_id: 'u', memory_type: 'symbol', agent_name: 'a', location: 'caller.rs#function:c{i}@1', location_lines: '', metadata: '{{}}', embedding: [0.0,0.0,0.0,0.0]}})"
-            );
+            "CREATE (m:Memory {{id: '{caller_id}', namespace: 'probe', content: '{long_content}', user_id: 'u', memory_type: 'symbol', agent_name: 'a', location: 'caller.rs#function:c{i}@1', location_lines: '', metadata: '{{}}', embedding: [0.0,0.0,0.0,0.0]}})"
+        );
         let edge_rel = edge("RELATES_TO", "mem-rule-a", &rel_id);
         let edge_caller = edge("DEPENDS_ON", &caller_id, "mem-sym-foo");
         store

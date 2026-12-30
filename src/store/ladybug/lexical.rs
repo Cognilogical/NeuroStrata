@@ -1,17 +1,17 @@
+use super::ActiveGenerations;
+use super::HashMap;
+#[cfg(test)]
+use super::LEXICAL_PUBLISH_AFTER_HYDRATION;
+use super::LadybugStore;
+use super::MemoryPayload;
+use super::QUARANTINE_NAMESPACE;
+use super::VectorStore;
 use super::is_archived;
 use super::is_mesh_conflicting;
 use super::is_registry_row;
 use super::is_retired_at;
 use super::row_source_key;
 use super::rows_by_id;
-use super::ActiveGenerations;
-use super::HashMap;
-use super::LadybugStore;
-use super::MemoryPayload;
-use super::VectorStore;
-#[cfg(test)]
-use super::LEXICAL_PUBLISH_AFTER_HYDRATION;
-use super::QUARANTINE_NAMESPACE;
 use anyhow::Result;
 
 /// Rows read per store turn while a lexical search loads its hits, so a
@@ -519,6 +519,14 @@ pub(crate) async fn search_lexical_paged(
     })
 }
 
+use super::CallerScope;
+use super::HybridDomainSearchRequest;
+use super::RowResult;
+use super::STRUCTURAL_MEMORY_TYPES;
+use super::SearchInnerRequest;
+use super::SearchPage;
+use super::SearchVisibility;
+use super::TantivyLexicalRequest;
 #[cfg(test)]
 use super::current_store_bytes_at;
 use super::effective_valid_to;
@@ -526,14 +534,6 @@ use super::escape_ladybug_string;
 use super::estimate_field_row_bytes;
 use super::parse_metadata_or_warn;
 use super::search_inner;
-use super::CallerScope;
-use super::HybridDomainSearchRequest;
-use super::RowResult;
-use super::SearchInnerRequest;
-use super::SearchPage;
-use super::SearchVisibility;
-use super::TantivyLexicalRequest;
-use super::STRUCTURAL_MEMORY_TYPES;
 use crate::parser::ingest::split_scoped_id;
 use crate::traits::DomainSearchOutcome;
 use crate::traits::SearchResult;

@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    alias_target, count_memory, insert_row, memory_ddl, open, row_payload, seed, stored_namespace,
-    DIMS,
+    DIMS, alias_target, count_memory, insert_row, memory_ddl, open, row_payload, seed,
+    stored_namespace,
 };
 
 #[tokio::test]

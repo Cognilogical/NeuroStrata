@@ -25,24 +25,24 @@ mod ruling_text;
 pub mod session_events;
 
 pub(crate) use rule_reread::GoldenRule;
-use rule_reread::{reread_public_golden_rules, RereadRules, RuleFields};
+use rule_reread::{RereadRules, RuleFields, reread_public_golden_rules};
 use ruling_text::ruling_nudge;
 #[cfg(test)]
-use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
+use ruling_text::{RULING_ID_MAX_CHARS, ruling_preview};
 pub mod snapshot_readiness;
 pub mod tool_receipts;
 pub mod wiring;
 
 use crate::formal_kernel::{
-    evaluate_claim_decision, KernelClaimDecision, KernelClaimState, KernelHolderRelation,
+    KernelClaimDecision, KernelClaimState, KernelHolderRelation, evaluate_claim_decision,
 };
 use crate::judgment::DeduplicationChecker;
 
 use crate::store::LadybugStore;
 use crate::traits::{Embedder, GraphRead, MemoryPayload, SearchResult, VectorStore};
 use intake::undisposed_high_confidence_obligations;
-use machine::{annotate, apply, Ctx, Status, Task};
-use serde_json::{json, Map, Value};
+use machine::{Ctx, Status, Task, annotate, apply};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use unicode_segmentation::UnicodeSegmentation;
@@ -229,10 +229,12 @@ fn redact_task_payload(payload: &mut MemoryPayload) -> usize {
 /// The `redactions` reply field: one `{"category": ...}` per secret replaced,
 /// empty when none. Never the secret itself.
 fn redactions_json(found: &[&'static str]) -> Value {
-    json!(found
-        .iter()
-        .map(|category| json!({ "category": category }))
-        .collect::<Vec<_>>())
+    json!(
+        found
+            .iter()
+            .map(|category| json!({ "category": category }))
+            .collect::<Vec<_>>()
+    )
 }
 
 /// How many stored rules or facts a ruling nudge names.
@@ -2932,7 +2934,7 @@ fn leave_out_delivered_rulings(
     ledger: &crate::context::delivered::DeliveredLedger,
     scope: &crate::context::delivered::SessionScope,
 ) -> Vec<String> {
-    use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
+    use crate::context::delivered::{DeliveryItem, delivery_key, plan_once};
     let Some(rulings) = reply["related_rulings"].as_array().cloned() else {
         return Vec::new();
     };
@@ -5790,7 +5792,7 @@ pub(crate) fn session_root_denial(
         Err(err) => {
             return Some(RootDenial::UnreadableSessionFile(format!(
                 "an active_session.json that could not be read ({err})"
-            )))
+            )));
         }
     };
     if let Some(active) = active {
@@ -8336,7 +8338,7 @@ fn leave_out_delivered(
     ledger: &crate::context::delivered::DeliveredLedger,
     scope: &crate::context::delivered::SessionScope,
 ) -> Vec<String> {
-    use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
+    use crate::context::delivered::{DeliveryItem, delivery_key, plan_once};
     let field = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
     // Plan over every memory list (golden_rules, items, normative_memories,
     // structural_anchors). Some rows may appear in only one list after #743
@@ -9320,7 +9322,7 @@ pub async fn task_create_with_delivery(
         Some(other) => {
             return format!(
                 "ERROR: neurostrata_task_create.include_context must be a boolean, got {other}"
-            )
+            );
         }
     };
     let principal =
@@ -17992,8 +17994,8 @@ mod tests {
     mod hybrid_meaning_tests;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     use crate::server::with_authenticated_principal_for_test;
-    use crate::store::ladybug::RowResult;
     use crate::store::LadybugStore;
+    use crate::store::ladybug::RowResult;
 
     /// The shared daemon is spawned detached by a session: every harness
     /// session variable is stripped from the child command so it cannot
@@ -18143,12 +18145,14 @@ mod tests {
         let current = task_payload_without_retired_entries(&store, "probe", &task).await;
         assert_eq!(
             current.metadata["task"]["subagent_prompt_injection"],
-            json!([
-                TASK_BLOCK_ENTRIES_HEADER,
-                "  - [GOLDEN rule] `rule-live`: Run the tests.",
-                "- Mandatory Graph-First Lookup Rule: ...",
-            ]
-            .join("\n"))
+            json!(
+                [
+                    TASK_BLOCK_ENTRIES_HEADER,
+                    "  - [GOLDEN rule] `rule-live`: Run the tests.",
+                    "- Mandatory Graph-First Lookup Rule: ...",
+                ]
+                .join("\n")
+            )
         );
 
         // When every memory entry is dropped, its header goes with them.
@@ -18169,16 +18173,18 @@ mod tests {
         let current = task_payload_without_retired_entries(&store, "probe", &task).await;
         assert_eq!(
             current.metadata["task"]["subagent_prompt_injection"],
-            json!([
-                "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
-                TASK_BLOCK_BRIDGES_HEADER,
-                "  - fact-live -> src/a.rs -> rule-live",
-                "- Mandatory Graph-First Lookup Rule: ...",
-            ]
-            .join(
-                "
+            json!(
+                [
+                    "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+                    TASK_BLOCK_BRIDGES_HEADER,
+                    "  - fact-live -> src/a.rs -> rule-live",
+                    "- Mandatory Graph-First Lookup Rule: ...",
+                ]
+                .join(
+                    "
 "
-            ))
+                )
+            )
         );
 
         task.metadata["task"]["subagent_prompt_injection"] = json!(block);
@@ -20774,11 +20780,13 @@ mod tests {
             "an unwired pre-push gate is uncovered"
         );
         // the gate is still advertised at all (git exists)
-        assert!(wiring_block["automatic"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["id"] == "task-gate" && w["runs_in"] == "git-pre-push"));
+        assert!(
+            wiring_block["automatic"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["id"] == "task-gate" && w["runs_in"] == "git-pre-push")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -20904,12 +20912,14 @@ mod tests {
         assert_eq!(verified["hook_installed"], json!(false));
         assert_eq!(verified["hook_project_guards"], json!([]));
         // no hook, so nothing runs on a bare `git push` yet
-        assert!(wiring_block["automatic"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|w| w["runs_in"] == "project-pipeline")
-            .all(|w| w.get("client_side").is_none() && w.get("hook_runs_this").is_none()));
+        assert!(
+            wiring_block["automatic"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|w| w["runs_in"] == "project-pipeline")
+                .all(|w| w.get("client_side").is_none() && w.get("hook_runs_this").is_none())
+        );
         let text = wire_instruction["text"].as_str().unwrap();
         assert!(
             text.contains("hooks install"),
@@ -20979,10 +20989,12 @@ mod tests {
             "a gate that never runs is uncovered"
         );
         // so the project is told to install at the path git actually runs
-        assert!(wire_instruction["text"]
-            .as_str()
-            .unwrap()
-            .contains("hooks install"));
+        assert!(
+            wire_instruction["text"]
+                .as_str()
+                .unwrap()
+                .contains("hooks install")
+        );
         assert!(!wire_instruction["files"].as_array().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -21067,12 +21079,14 @@ mod tests {
         let base = tempfile::tempdir().expect("tempdir");
         let root = dunce::canonicalize(base.path()).unwrap().join("--help");
         std::fs::create_dir_all(&root).unwrap();
-        assert!(std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
         let hook = root.join("pre-push");
         std::fs::write(&hook, SCAFFOLDED_PRE_PUSH_HOOK).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -21136,11 +21150,13 @@ mod tests {
                 .any(|w| w["runs_in"] == "git-pre-push"),
             "no git, no git-pre-push category"
         );
-        assert!(wiring_block["coverage"]["uncovered"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|u| u == "memory-to-repo-drift"));
+        assert!(
+            wiring_block["coverage"]["uncovered"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u == "memory-to-repo-drift")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -21159,12 +21175,14 @@ mod tests {
         std::fs::create_dir_all(root.join("scripts").join("hooks")).unwrap();
         std::fs::create_dir_all(root.join("bin")).unwrap();
         // a git project, so `git rev-parse --show-toplevel` resolves
-        assert!(std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
 
         let hook = root.join("scripts").join("hooks").join("pre-push");
         std::fs::write(&hook, SCAFFOLDED_PRE_PUSH_HOOK).unwrap();
@@ -21308,9 +21326,11 @@ mod tests {
             !contents.iter().any(|c| c.contains("JavaScript")),
             "1 tooling js file out of 9 must not earn a rule"
         );
-        assert!(rules
-            .iter()
-            .all(|r| r["heuristic"] == true && r["verified"] == false));
+        assert!(
+            rules
+                .iter()
+                .all(|r| r["heuristic"] == true && r["verified"] == false)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -21406,14 +21426,18 @@ mod tests {
         assert_eq!(payload.metadata["task"]["status"], json!("open"));
         assert_eq!(payload.metadata["task"]["priority"], json!(1));
         assert_eq!(payload.metadata["task"]["task_type"], json!("task"));
-        assert!(payload.metadata["task"]["created_at"]
-            .as_str()
-            .unwrap()
-            .ends_with('Z'));
-        assert!(payload.metadata["task"]["history"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            payload.metadata["task"]["created_at"]
+                .as_str()
+                .unwrap()
+                .ends_with('Z')
+        );
+        assert!(
+            payload.metadata["task"]["history"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -21650,15 +21674,18 @@ mod tests {
 
         let update_id = create_task(&store, "MyProj", "update save path", 2).await;
         let (vector, mut row) = store.get("MyProj", &update_id).await.unwrap().unwrap();
-        row.metadata["task"]["subagent_prompt_injection"] = json!([
-            "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)".to_string(),
-            format!("- Namespace: `MyProj` | Task ID: `{update_id}` | Goal: update save path"),
-            TASK_BLOCK_ENTRIES_HEADER.to_string(),
-            "  - [GOLDEN rule] `pub-save`: ALWAYS: public save rule".to_string(),
-            "  - [GOLDEN rule] `sec-save`: ALWAYS: secret save rule".to_string(),
-            "- Mandatory Graph-First Lookup Rule: ...".to_string(),
-        ]
-        .join("\n"));
+        row.metadata["task"]["subagent_prompt_injection"] = json!(
+            [
+                "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)"
+                    .to_string(),
+                format!("- Namespace: `MyProj` | Task ID: `{update_id}` | Goal: update save path"),
+                TASK_BLOCK_ENTRIES_HEADER.to_string(),
+                "  - [GOLDEN rule] `pub-save`: ALWAYS: public save rule".to_string(),
+                "  - [GOLDEN rule] `sec-save`: ALWAYS: secret save rule".to_string(),
+                "- Mandatory Graph-First Lookup Rule: ...".to_string(),
+            ]
+            .join("\n")
+        );
         store
             .upsert("MyProj", &update_id, vector, row)
             .await
@@ -22431,12 +22458,16 @@ mod tests {
             row.metadata
         );
         let edges = store.list_edges("MyProj").await.unwrap();
-        assert!(!edges
-            .iter()
-            .any(|(from, rel, to, _)| from == &p1 && rel == "CONTAINS" && to == &child));
-        assert!(!edges
-            .iter()
-            .any(|(from, rel, to, _)| from == &p2 && rel == "CONTAINS" && to == &child));
+        assert!(
+            !edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p1 && rel == "CONTAINS" && to == &child)
+        );
+        assert!(
+            !edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p2 && rel == "CONTAINS" && to == &child)
+        );
     }
 
     #[tokio::test]
@@ -23102,10 +23133,12 @@ mod tests {
             payload.content, "the work",
             "a refused rename writes nothing"
         );
-        assert!(payload.metadata["task"]["history"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            payload.metadata["task"]["history"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -23221,10 +23254,12 @@ mod tests {
         .await;
         assert!(reply.contains("\"renamed\": null"), "{}", reply);
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
-        assert!(payload.metadata["task"]["history"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            payload.metadata["task"]["history"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -24872,10 +24907,12 @@ mod tests {
             None,
             &[home.path().to_path_buf()],
         );
-        assert!(!home
-            .path()
-            .join(".NeuroStrata/active_session.json")
-            .exists());
+        assert!(
+            !home
+                .path()
+                .join(".NeuroStrata/active_session.json")
+                .exists()
+        );
         let work = home.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         persist_active_session_file_with_home(
@@ -25181,10 +25218,12 @@ mod tests {
             Some(home.clone()),
             "a claim from home must not be stored unattributed"
         );
-        assert!(!home
-            .join(".NeuroStrata")
-            .join("active_session.json")
-            .exists());
+        assert!(
+            !home
+                .join(".NeuroStrata")
+                .join("active_session.json")
+                .exists()
+        );
     }
 
     #[tokio::test]
@@ -25334,9 +25373,11 @@ mod tests {
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
         assert_eq!(parsed["redactions"][0]["category"], "github_pat", "{reply}");
         assert!(!reply.contains(key), "{reply}");
-        assert!(history()
-            .await
-            .contains("Handoff: push with [REDACTED:github_pat]"));
+        assert!(
+            history()
+                .await
+                .contains("Handoff: push with [REDACTED:github_pat]")
+        );
         assert!(!history().await.contains(key), "no raw secret in history");
 
         let reply = handle_task_update(
@@ -25387,9 +25428,11 @@ mod tests {
             "a redacted create writes the row"
         );
         assert!(!reply.contains(key), "{reply}");
-        assert!(stored(secret_create["id"].as_str().unwrap().to_string())
-            .await
-            .contains("rotate [REDACTED:github_pat]"));
+        assert!(
+            stored(secret_create["id"].as_str().unwrap().to_string())
+                .await
+                .contains("rotate [REDACTED:github_pat]")
+        );
 
         // Clean text is stored verbatim; no redactions are reported.
         let reply = handle_task_create(
@@ -25779,10 +25822,12 @@ mod tests {
             let same_scope = gate::run_scoped(&store, "MyProj", Some(&expected))
                 .await
                 .unwrap();
-            assert!(same_scope
-                .violations
-                .iter()
-                .any(|v| v.kind == "in_progress"));
+            assert!(
+                same_scope
+                    .violations
+                    .iter()
+                    .any(|v| v.kind == "in_progress")
+            );
             let independent = gate::GateScope {
                 branch: Some("feature/independent".to_string()),
                 worktree: Some("/repo/independent".to_string()),
@@ -25790,10 +25835,12 @@ mod tests {
             let other_scope = gate::run_scoped(&store, "MyProj", Some(&independent))
                 .await
                 .unwrap();
-            assert!(!other_scope
-                .violations
-                .iter()
-                .any(|v| v.kind == "in_progress"));
+            assert!(
+                !other_scope
+                    .violations
+                    .iter()
+                    .any(|v| v.kind == "in_progress")
+            );
         });
     }
 
@@ -26448,9 +26495,11 @@ mod tests {
             let reply = read(whole).await;
             assert_eq!(ruling_notes(&reply), [SLOW_CI_RULING], "{reply}");
             assert!(reply.get("related_rulings_already_delivered").is_none());
-            assert!(reply
-                .get("related_rulings_already_delivered_note")
-                .is_none());
+            assert!(
+                reply
+                    .get("related_rulings_already_delivered_note")
+                    .is_none()
+            );
         }
         let again = read(main.clone()).await;
         assert!(ruling_notes(&again).is_empty(), "{again}");
@@ -38143,8 +38192,8 @@ mod tests {
     /// J-6/J-12: content dedupe skips a retired duplicate and mints a fresh
     /// active memory instead of reusing (or blocking on) the retired row.
     #[tokio::test]
-    async fn task_complete_content_dedupe_skips_a_retired_duplicate_and_writes_a_fresh_active_memory(
-    ) {
+    async fn task_complete_content_dedupe_skips_a_retired_duplicate_and_writes_a_fresh_active_memory()
+     {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim(&store, &id).await;
@@ -40743,9 +40792,11 @@ mod tests {
         assert!(reply["subagent_prompt_injection"].is_string(), "{reply}");
         let id = reply["id"].as_str().unwrap();
         let (_, stored) = inner.get("proj", id).await.unwrap().expect("the task");
-        assert!(stored.metadata["task"]
-            .get("subagent_prompt_injection")
-            .is_none());
+        assert!(
+            stored.metadata["task"]
+                .get("subagent_prompt_injection")
+                .is_none()
+        );
         let logged = logs.text();
         assert!(
             logged.contains("could not store the subagent prompt block"),
@@ -43034,10 +43085,12 @@ mod tests {
         // prescribed trigger onto its own trigger_id. The prescription lives
         // only in prescribed_action_ids and is resolved by the executing tool.
         assert_eq!(fields.trigger_id, "T_PATH");
-        assert!(fields
-            .prescribed_action_ids
-            .iter()
-            .any(|a| a == "T_HIGH_BLAST:abc123"));
+        assert!(
+            fields
+                .prescribed_action_ids
+                .iter()
+                .any(|a| a == "T_HIGH_BLAST:abc123")
+        );
 
         // Isolated worktree ledger seeded with that attributed receipt.
         let tmp = std::env::temp_dir().join(format!("ns-advisory-e2e-{}", uuid::Uuid::new_v4()));
@@ -43435,11 +43488,13 @@ mod tests {
         assert_eq!(verified["hook_installed"], json!(false));
         assert_eq!(verified["gate_point_resolved"], json!(false));
         let wiring = &parsed["wiring"];
-        assert!(wiring["coverage"]["uncovered"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|u| u == "memory-to-repo-drift"));
+        assert!(
+            wiring["coverage"]["uncovered"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u == "memory-to-repo-drift")
+        );
         assert!(
             wiring["automatic"]
                 .as_array()
@@ -43706,14 +43761,18 @@ mod tests {
             "hook replacement + beads migration: {:?}",
             created
         );
-        assert!(created[1]["title"]
-            .as_str()
-            .unwrap()
-            .contains("Migrate 2 beads issues"));
-        assert!(created[1]["metadata_hint"]
-            .as_str()
-            .unwrap()
-            .contains("neurostrata-mcp task import proj --from-beads .beads/issues.jsonl"));
+        assert!(
+            created[1]["title"]
+                .as_str()
+                .unwrap()
+                .contains("Migrate 2 beads issues")
+        );
+        assert!(
+            created[1]["metadata_hint"]
+                .as_str()
+                .unwrap()
+                .contains("neurostrata-mcp task import proj --from-beads .beads/issues.jsonl")
+        );
 
         let instructions = parsed["instructions"].as_array().unwrap();
         assert_eq!(
@@ -43730,9 +43789,11 @@ mod tests {
             "the import step is instructed: {:?}",
             instructions
         );
-        assert!(instructions
-            .iter()
-            .any(|i| i["tool"] == json!("neurostrata_add_memory")));
+        assert!(
+            instructions
+                .iter()
+                .any(|i| i["tool"] == json!("neurostrata_add_memory"))
+        );
         assert!(
             instructions
                 .iter()
@@ -45289,11 +45350,13 @@ mod tests {
         .await;
         let created = once_call(&store, &started_ledger(), None, json!({"session_id": "s1"})).await;
         let id = created["id"].as_str().expect("created task id");
-        assert!(created["auto_retrieved_context"]["golden_rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|rule| rule["id"] != "rule-later"));
+        assert!(
+            created["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|rule| rule["id"] != "rule-later")
+        );
 
         let claimed = once_call(
             &store,
@@ -45313,11 +45376,13 @@ mod tests {
             prompt.contains("later rule survives the oversized predecessor"),
             "a deferred later rule cannot be starved by an oversized rule: {prompt}"
         );
-        assert!(claimed["auto_retrieved_context"]["golden_rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|rule| rule["id"] != "rule-later"));
+        assert!(
+            claimed["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|rule| rule["id"] != "rule-later")
+        );
     }
 
     #[tokio::test]
@@ -46145,7 +46210,7 @@ mod tests {
     /// file-touch consumer reads.
     #[tokio::test]
     async fn full_mode_delivery_records_snippet_key_for_file_touch() {
-        use crate::context::delivered::{delivery_key, SessionScope};
+        use crate::context::delivered::{SessionScope, delivery_key};
         let store = once_store().await;
         let ledger = started_ledger();
         let scope = SessionScope::new("OnceNs", "s1", None);
@@ -46171,7 +46236,7 @@ mod tests {
     /// snippet-less row for one id collide.
     #[test]
     fn an_empty_snippet_records_no_constant_file_touch_key() {
-        use crate::context::delivered::{delivery_key, SessionScope};
+        use crate::context::delivered::{SessionScope, delivery_key};
         let ledger = started_ledger();
         let scope = SessionScope::new("OnceNs", "s1", None);
         let mut ctx = json!({
@@ -46196,7 +46261,7 @@ mod tests {
     /// bounded: exactly one duplicate resend, then the new key holds.
     #[tokio::test]
     async fn a_legacy_ledger_key_costs_one_resend_then_holds() {
-        use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+        use crate::context::delivered::{EpochStart, SessionScope, delivery_key};
         let store = once_store().await;
         // Learn the old-form (snippet) key the previous code recorded.
         let probe = started_ledger();
@@ -46429,7 +46494,7 @@ mod tests {
     /// the session. Counting their bytes against the cap starves it forever.
     #[tokio::test]
     async fn deferred_golden_rule_arrives_whole_once_earlier_rules_are_delivered() {
-        use crate::context::delivered::{delivery_key, DeliveredLedger, EpochStart, SessionScope};
+        use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope, delivery_key};
         let store = temp_store().await;
         store.init("probe").await.expect("init probe");
         let big = "D".repeat(3000);
@@ -46537,10 +46602,12 @@ mod tests {
         assert_eq!(some[0]["trigger_id"], "T_SEED_EXPAND");
         assert_eq!(some[0]["tool"], "neurostrata_related");
         assert_eq!(some[0]["args"]["id"], "s1");
-        assert!(some[0]["action_id"]
-            .as_str()
-            .unwrap()
-            .starts_with("T_SEED_EXPAND:"));
+        assert!(
+            some[0]["action_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("T_SEED_EXPAND:")
+        );
     }
 
     #[test]
@@ -47946,10 +48013,12 @@ mod tests {
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
         assert_eq!(parsed["root_marker"]["kind"], json!("other_namespace"));
         assert_eq!(parsed["harness_plugins"]["skipped"], json!(true));
-        assert!(parsed["root_hint"]
-            .as_str()
-            .unwrap()
-            .contains("other-project"));
+        assert!(
+            parsed["root_hint"]
+                .as_str()
+                .unwrap()
+                .contains("other-project")
+        );
         assert!(!other.join(".NeuroStrata").join("plugins").exists());
 
         // Bootstrap carries the same two fields.
@@ -48208,11 +48277,13 @@ mod tests {
             )),
             "the lost Superseded pulse is replayed: {pulses:?}"
         );
-        assert!(store
-            .get("MyProj", &completion_event_outbox_id(&parent))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(&parent))
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // The mirror case: a stopped attempt that never committed must not
         // publish a replacement lesson.
@@ -48232,11 +48303,13 @@ mod tests {
         // The row is fresh: an in-flight completion in another process may
         // still commit it, so replay retains it for a later pass instead of
         // deleting a live pulse.
-        assert!(store
-            .get("MyProj", &completion_event_outbox_id(&uncommitted))
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(&uncommitted))
+                .await
+                .unwrap()
+                .is_some()
+        );
         // Once the row is older than the in-flight window it cannot belong to
         // a running completion: replay discards it.
         let (vector, mut payload) = store
@@ -48256,11 +48329,13 @@ mod tests {
             .unwrap();
         replay_pending_completion_events(&store, &bus2).await;
         assert!(seen2.lock().unwrap().is_empty());
-        assert!(store
-            .get("MyProj", &completion_event_outbox_id(&uncommitted))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(&uncommitted))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// A store wrapper with switchable faults for the recovery/rollback
@@ -50482,11 +50557,13 @@ mod tests {
             1,
             "the post-emit listing must not drop the committed lesson: {parsed}"
         );
-        assert!(inner
-            .get("MyProj", extracted[0].as_str().unwrap())
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            inner
+                .get("MyProj", extracted[0].as_str().unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// F0500 / PR #733 F7: a future `staged_at` is a forged or skewed clock,

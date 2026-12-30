@@ -1,5 +1,5 @@
 use crate::store::ladybug::{
-    all_active_generations, is_retired_at, LadybugStore, RowResult, QUARANTINE_NAMESPACE,
+    LadybugStore, QUARANTINE_NAMESPACE, RowResult, all_active_generations, is_retired_at,
 };
 use anyhow::Result;
 

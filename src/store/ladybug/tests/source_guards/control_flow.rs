@@ -153,109 +153,109 @@ fn cfg_test_control_flow_condition_blocks_fail_closed() {
     );
 
     for (label, snippet) in [
-            (
-                "if let range pattern and turbofish const block",
-                "fn f() {\n    #[cfg(test)] if let 1..=3 = x { () } else if foo::<{ 1 }>() { () } else { () } pub fn keep() {}\n}\n",
-            ),
-            (
-                "if cast with static lifetime",
-                "fn f() {\n    #[cfg(test)] if x as &'static str == \"\" { () } pub fn keep() {}\n}\n",
-            ),
-            (
-                "if raw match identifier",
-                "fn f() {\n    #[cfg(test)] if r#match { () } pub fn keep() {}\n}\n",
-            ),
-        ] {
-            let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
-            for negative in [false, true] {
-                let projection = if negative { "negative" } else { "positive" };
-                let scanned = if negative {
-                    production_ladybug_negative_sources(&modules)
-                } else {
-                    production_ladybug_sources(&modules)
-                };
-                let scanned = scanned
-                    .unwrap_or_else(|error| panic!("{label} ({projection}): must parse: {error}"));
-                assert!(
-                    scanned[0].1.contains("keep"),
-                    "{label} ({projection}): expected keep preserved, got: {}",
-                    scanned[0].1
-                );
-            }
+        (
+            "if let range pattern and turbofish const block",
+            "fn f() {\n    #[cfg(test)] if let 1..=3 = x { () } else if foo::<{ 1 }>() { () } else { () } pub fn keep() {}\n}\n",
+        ),
+        (
+            "if cast with static lifetime",
+            "fn f() {\n    #[cfg(test)] if x as &'static str == \"\" { () } pub fn keep() {}\n}\n",
+        ),
+        (
+            "if raw match identifier",
+            "fn f() {\n    #[cfg(test)] if r#match { () } pub fn keep() {}\n}\n",
+        ),
+    ] {
+        let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let scanned = if negative {
+                production_ladybug_negative_sources(&modules)
+            } else {
+                production_ladybug_sources(&modules)
+            };
+            let scanned = scanned
+                .unwrap_or_else(|error| panic!("{label} ({projection}): must parse: {error}"));
+            assert!(
+                scanned[0].1.contains("keep"),
+                "{label} ({projection}): expected keep preserved, got: {}",
+                scanned[0].1
+            );
         }
+    }
 }
 
 #[test]
 fn cfg_test_match_arm_boundaries_fail_closed() {
     let valid_wal = wal_recovery_source_fixture();
     for (label, snippet) in [
-            (
-                "exact block-bodied match arm repro",
-                "match value { #[cfg(test)] None => {} _ => { Database::new(path, cfg); } }",
-            ),
-            (
-                "guarded match arm",
-                "match value { #[cfg(test)] Some(x) if x > 0 => {} _ => { Database::new(path, cfg); } }",
-            ),
-            (
-                "leading or-pattern match arm",
-                "match value { #[cfg(test)] | None | Some(_) => {} _ => { Database::new(path, cfg); } }",
-            ),
-            (
-                "inline const block pattern arm",
-                "match value { #[cfg(test)] const { 1 } => {} _ => { Database::new(path, cfg); } }",
-            ),
-            (
-                "inline const block or-pattern arm",
-                "match value { #[cfg(test)] const { 1 } | const { 2 } => {} _ => { Database::new(path, cfg); } }",
-            ),
-            (
-                "inline const block guarded arm",
-                "match value { #[cfg(test)] const { 1 } if flag => {} _ => { Database::new(path, cfg); } }",
-            ),
-            (
-                "inline const block range arm",
-                "match value { #[cfg(test)] const { 1 }..=const { 2 } => {} _ => { Database::new(path, cfg); } }",
-            ),
-            (
-                "brace macro pattern arm",
-                "match value { #[cfg(test)] pat_mac! {} => {} _ => { Database::new(path, cfg); } }",
-            ),
-            (
-                "brace macro guarded turbofish arm",
-                "match value { #[cfg(test)] pat_mac! {} if foo::<u8, u16>() => { Database::new(path, cfg); } _ => {} }",
-            ),
-            (
-                "inline const block guarded turbofish arm",
-                "match value { #[cfg(test)] const { 1 } if foo::<u8, u16>() => { Database::new(path, cfg); } _ => {} }",
-            ),
-            (
-                "brace macro guarded qualified path arm",
-                "match value { #[cfg(test)] pat_mac! {} if <A<B, C> as Trait>::check() => { Database::new(path, cfg); } _ => {} }",
-            ),
-            (
-                "comma-terminated match arm",
-                "match value { #[cfg(test)] None => 1, _ => { Database::new(path, cfg); } }",
-            ),
-        ] {
-            let source = format!("{valid_wal}\nfn production_extra() {{\n    {snippet}\n}}\n");
-            let modules = vec![("ladybug.rs".to_string(), source)];
-            for negative in [false, true] {
-                let projection = if negative { "negative" } else { "positive" };
-                let scanned = if negative {
-                    production_ladybug_negative_sources(&modules)
-                } else {
-                    production_ladybug_sources(&modules)
-                };
-                let Err(error) = scanned else {
-                    panic!("{label} ({projection}): match arm must fail closed");
-                };
-                assert!(
-                    error.to_ascii_lowercase().contains("cfg(test)"),
-                    "{label} ({projection}): error must name cfg(test): {error}"
-                );
-            }
+        (
+            "exact block-bodied match arm repro",
+            "match value { #[cfg(test)] None => {} _ => { Database::new(path, cfg); } }",
+        ),
+        (
+            "guarded match arm",
+            "match value { #[cfg(test)] Some(x) if x > 0 => {} _ => { Database::new(path, cfg); } }",
+        ),
+        (
+            "leading or-pattern match arm",
+            "match value { #[cfg(test)] | None | Some(_) => {} _ => { Database::new(path, cfg); } }",
+        ),
+        (
+            "inline const block pattern arm",
+            "match value { #[cfg(test)] const { 1 } => {} _ => { Database::new(path, cfg); } }",
+        ),
+        (
+            "inline const block or-pattern arm",
+            "match value { #[cfg(test)] const { 1 } | const { 2 } => {} _ => { Database::new(path, cfg); } }",
+        ),
+        (
+            "inline const block guarded arm",
+            "match value { #[cfg(test)] const { 1 } if flag => {} _ => { Database::new(path, cfg); } }",
+        ),
+        (
+            "inline const block range arm",
+            "match value { #[cfg(test)] const { 1 }..=const { 2 } => {} _ => { Database::new(path, cfg); } }",
+        ),
+        (
+            "brace macro pattern arm",
+            "match value { #[cfg(test)] pat_mac! {} => {} _ => { Database::new(path, cfg); } }",
+        ),
+        (
+            "brace macro guarded turbofish arm",
+            "match value { #[cfg(test)] pat_mac! {} if foo::<u8, u16>() => { Database::new(path, cfg); } _ => {} }",
+        ),
+        (
+            "inline const block guarded turbofish arm",
+            "match value { #[cfg(test)] const { 1 } if foo::<u8, u16>() => { Database::new(path, cfg); } _ => {} }",
+        ),
+        (
+            "brace macro guarded qualified path arm",
+            "match value { #[cfg(test)] pat_mac! {} if <A<B, C> as Trait>::check() => { Database::new(path, cfg); } _ => {} }",
+        ),
+        (
+            "comma-terminated match arm",
+            "match value { #[cfg(test)] None => 1, _ => { Database::new(path, cfg); } }",
+        ),
+    ] {
+        let source = format!("{valid_wal}\nfn production_extra() {{\n    {snippet}\n}}\n");
+        let modules = vec![("ladybug.rs".to_string(), source)];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let scanned = if negative {
+                production_ladybug_negative_sources(&modules)
+            } else {
+                production_ladybug_sources(&modules)
+            };
+            let Err(error) = scanned else {
+                panic!("{label} ({projection}): match arm must fail closed");
+            };
+            assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label} ({projection}): error must name cfg(test): {error}"
+            );
         }
+    }
 
     for (label, snippet) in [
         (
@@ -279,8 +279,8 @@ fn cfg_test_match_arm_boundaries_fail_closed() {
     }
 
     let nested_control = format!(
-            "{valid_wal}\nfn production_extra() {{\n    match value {{ None => {{ #[cfg(test)] if true {{}} Database::new(path, cfg); }} _ => {{}} }}\n}}\n"
-        );
+        "{valid_wal}\nfn production_extra() {{\n    match value {{ None => {{ #[cfg(test)] if true {{}} Database::new(path, cfg); }} _ => {{}} }}\n}}\n"
+    );
     let nested_modules = vec![("ladybug.rs".to_string(), nested_control)];
     for negative in [false, true] {
         let projection = if negative { "negative" } else { "positive" };
@@ -306,234 +306,234 @@ fn cfg_test_match_arm_boundaries_fail_closed() {
     );
 
     for (label, snippet) in [
-            (
-                "sequential if turbofish control",
-                "fn production_extra() {\n    #[cfg(test)] if true {} if foo::<u8, u16>() { Database::new(path, cfg); }\n}\n",
-            ),
-            (
-                "sequential if comparison control",
-                "fn production_extra() {\n    #[cfg(test)] if true {} if a < b { Database::new(path, cfg); }\n}\n",
-            ),
-        ] {
-            let source = format!("{valid_wal}\n{snippet}");
-            let modules = vec![("ladybug.rs".to_string(), source)];
-            for negative in [false, true] {
-                let projection = if negative { "negative" } else { "positive" };
-                let scanned = if negative {
-                    production_ladybug_negative_sources(&modules)
-                } else {
-                    production_ladybug_sources(&modules)
-                }
-                .unwrap_or_else(|error| panic!("{label} ({projection}): {error}"));
-                assert_eq!(
-                    scanned[0].1.matches("Database::new(").count(),
-                    2,
-                    "{label} ({projection}) must preserve following if block open: {}",
-                    scanned[0].1
-                );
+        (
+            "sequential if turbofish control",
+            "fn production_extra() {\n    #[cfg(test)] if true {} if foo::<u8, u16>() { Database::new(path, cfg); }\n}\n",
+        ),
+        (
+            "sequential if comparison control",
+            "fn production_extra() {\n    #[cfg(test)] if true {} if a < b { Database::new(path, cfg); }\n}\n",
+        ),
+    ] {
+        let source = format!("{valid_wal}\n{snippet}");
+        let modules = vec![("ladybug.rs".to_string(), source)];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let scanned = if negative {
+                production_ladybug_negative_sources(&modules)
+            } else {
+                production_ladybug_sources(&modules)
             }
-            let Err(error) = check_wal_recovery_modules_contract(&modules) else {
-                panic!("{label}: WAL census must reject extra production open");
-            };
-            assert!(
-                error.contains("every production open"),
-                "{label}: error must name single-opener invariant: {error}"
+            .unwrap_or_else(|error| panic!("{label} ({projection}): {error}"));
+            assert_eq!(
+                scanned[0].1.matches("Database::new(").count(),
+                2,
+                "{label} ({projection}) must preserve following if block open: {}",
+                scanned[0].1
             );
         }
+        let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+            panic!("{label}: WAL census must reject extra production open");
+        };
+        assert!(
+            error.contains("every production open"),
+            "{label}: error must name single-opener invariant: {error}"
+        );
+    }
 }
 
 #[test]
 fn cfg_test_struct_field_comparisons_preserve_following_fields() {
     let valid_wal = wal_recovery_source_fixture();
     for (label, snippet) in [
-            (
-                "exact struct-field comparison repro",
-                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 };\n}\n",
-            ),
-            (
-                "identifier struct-field comparison",
-                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: a < b, db: Database::new(path, cfg), active: c > d };\n}\n",
-            ),
-            (
-                "true literal control",
-                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: true, db: Database::new(path, cfg), active: 2 > 1 };\n}\n",
-            ),
-            (
-                "turbofish inside struct literal",
-                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: foo::<HashMap<u8, u16>>(), db: Database::new(path, cfg) };\n}\n",
-            ),
-            (
-                "contextual union expression guard",
-                "fn production_extra() {\n    if union { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; }\n}\n",
-            ),
-            (
-                "nested struct const array literal",
-                "struct Outer {\n    arr: [u8; { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; 1 }],\n}\n",
-            ),
-            (
-                "enum discriminant struct literal",
-                "enum Outer {\n    Disc = { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; 1 }\n}\n",
-            ),
-        ] {
-            let source = format!("{valid_wal}\n{snippet}");
-            let modules = vec![("ladybug.rs".to_string(), source)];
-            for negative in [false, true] {
-                let projection = if negative { "negative" } else { "positive" };
-                let scanned = if negative {
-                    production_ladybug_negative_sources(&modules)
-                } else {
-                    production_ladybug_sources(&modules)
-                }
-                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
-                let text = &scanned[0].1;
-                assert!(
-                    text.contains("db: Database::new(")
-                        && !text.contains("1 < 2")
-                        && !text.contains("a < b")
-                        && !text.contains("HashMap"),
-                    "{label} ({projection}): expected test field stripped and db preserved, got: {text}"
-                );
+        (
+            "exact struct-field comparison repro",
+            "fn production_extra() {\n    let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 };\n}\n",
+        ),
+        (
+            "identifier struct-field comparison",
+            "fn production_extra() {\n    let _ = State { #[cfg(test)] test: a < b, db: Database::new(path, cfg), active: c > d };\n}\n",
+        ),
+        (
+            "true literal control",
+            "fn production_extra() {\n    let _ = State { #[cfg(test)] test: true, db: Database::new(path, cfg), active: 2 > 1 };\n}\n",
+        ),
+        (
+            "turbofish inside struct literal",
+            "fn production_extra() {\n    let _ = State { #[cfg(test)] test: foo::<HashMap<u8, u16>>(), db: Database::new(path, cfg) };\n}\n",
+        ),
+        (
+            "contextual union expression guard",
+            "fn production_extra() {\n    if union { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; }\n}\n",
+        ),
+        (
+            "nested struct const array literal",
+            "struct Outer {\n    arr: [u8; { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; 1 }],\n}\n",
+        ),
+        (
+            "enum discriminant struct literal",
+            "enum Outer {\n    Disc = { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; 1 }\n}\n",
+        ),
+    ] {
+        let source = format!("{valid_wal}\n{snippet}");
+        let modules = vec![("ladybug.rs".to_string(), source)];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let scanned = if negative {
+                production_ladybug_negative_sources(&modules)
+            } else {
+                production_ladybug_sources(&modules)
             }
-            let Err(error) = check_wal_recovery_modules_contract(&modules) else {
-                panic!("{label}: WAL census must reject extra production open in db field");
-            };
+            .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+            let text = &scanned[0].1;
             assert!(
-                error.contains("every production open"),
-                "{label}: error must name single-opener invariant: {error}"
+                text.contains("db: Database::new(")
+                    && !text.contains("1 < 2")
+                    && !text.contains("a < b")
+                    && !text.contains("HashMap"),
+                "{label} ({projection}): expected test field stripped and db preserved, got: {text}"
             );
         }
+        let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+            panic!("{label}: WAL census must reject extra production open in db field");
+        };
+        assert!(
+            error.contains("every production open"),
+            "{label}: error must name single-opener invariant: {error}"
+        );
+    }
 
     for (label, snippet) in [
-            (
-                "qualified path in struct field",
-                "fn extra() { let _ = State { #[cfg(test)] test: <HashMap<u8, u16> as Trait>::VALUE, db: Database::new(path, cfg) }; }",
-            ),
-            (
-                "multi-arg closure in struct field",
-                "fn extra() { let _ = State { #[cfg(test)] test: |x, y| x + y, db: Database::new(path, cfg) }; }",
-            ),
-            (
-                "closure return type in struct field",
-                "fn extra() { let _ = State { #[cfg(test)] test: |x| -> HashMap<u8, u16> { x }, db: Database::new(path, cfg) }; }",
-            ),
-            (
-                "bit-shift in struct field",
-                "fn extra() { let _ = State { #[cfg(test)] test: a << 1, db: Database::new(path, cfg), active: b >> 1 }; }",
-            ),
-        ] {
-            let source = format!("{valid_wal}\n{snippet}\n");
-            let modules = vec![("ladybug.rs".to_string(), source)];
-            for negative in [false, true] {
-                let projection = if negative { "negative" } else { "positive" };
-                let scanned = if negative {
-                    production_ladybug_negative_sources(&modules)
-                } else {
-                    production_ladybug_sources(&modules)
-                };
-                let Err(error) = scanned else {
-                    panic!("{label} ({projection}): ambiguous struct field must fail closed");
-                };
-                assert!(
-                    error.to_ascii_lowercase().contains("cfg(test)"),
-                    "{label} ({projection}): error must name cfg(test): {error}"
-                );
-            }
+        (
+            "qualified path in struct field",
+            "fn extra() { let _ = State { #[cfg(test)] test: <HashMap<u8, u16> as Trait>::VALUE, db: Database::new(path, cfg) }; }",
+        ),
+        (
+            "multi-arg closure in struct field",
+            "fn extra() { let _ = State { #[cfg(test)] test: |x, y| x + y, db: Database::new(path, cfg) }; }",
+        ),
+        (
+            "closure return type in struct field",
+            "fn extra() { let _ = State { #[cfg(test)] test: |x| -> HashMap<u8, u16> { x }, db: Database::new(path, cfg) }; }",
+        ),
+        (
+            "bit-shift in struct field",
+            "fn extra() { let _ = State { #[cfg(test)] test: a << 1, db: Database::new(path, cfg), active: b >> 1 }; }",
+        ),
+    ] {
+        let source = format!("{valid_wal}\n{snippet}\n");
+        let modules = vec![("ladybug.rs".to_string(), source)];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let scanned = if negative {
+                production_ladybug_negative_sources(&modules)
+            } else {
+                production_ladybug_sources(&modules)
+            };
+            let Err(error) = scanned else {
+                panic!("{label} ({projection}): ambiguous struct field must fail closed");
+            };
+            assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label} ({projection}): error must name cfg(test): {error}"
+            );
         }
+    }
 
     for (label, snippet, expected_preserved, forbidden) in [
-            (
-                "generic struct with where clause",
-                "struct Holder<F> where F: Fn(u8) -> u8 { #[cfg(test)] field: HashMap<String, usize>, production: HashMap<u8, u16>, }",
-                "production",
-                &["String", "usize"][..],
-            ),
-            (
-                "struct-like enum variant",
-                "enum Holder { Variant { #[cfg(test)] field: HashMap<String, usize>, production: u8 } }",
-                "production",
-                &["HashMap", "String", "usize"][..],
-            ),
-            (
-                "union declaration",
-                "union Holder { #[cfg(test)] field: std::mem::ManuallyDrop<HashMap<String, usize>>, production: u8 }",
-                "production",
-                &["ManuallyDrop", "HashMap", "String", "usize"][..],
-            ),
-            (
-                "fn parameter list",
-                "fn helper(#[cfg(test)] field: HashMap<String, usize>, production: u8) {}",
-                "production",
-                &["HashMap", "String", "usize"][..],
-            ),
-            (
-                "generic param with trait bound commas",
-                "struct Holder<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> { production: u8 }",
-                "production",
-                &["Trait", "AlphaArg", "BetaArg"][..],
-            ),
-            (
-                "final generic param before closing angle",
-                "struct Holder<U, #[cfg(test)] T: Trait<AlphaArg, BetaArg>> { production: u8 }",
-                "production",
-                &["Trait", "AlphaArg", "BetaArg"][..],
-            ),
-            (
-                "generic param default type",
-                "struct Holder<#[cfg(test)] T = DefaultType<AlphaArg, BetaArg>, U> { production: u8 }",
-                "production",
-                &["DefaultType", "AlphaArg", "BetaArg"][..],
-            ),
-            (
-                "const generic param",
-                "struct Holder<#[cfg(test)] const N: usize, U> { production: u8 }",
-                "production",
-                &["const", "usize"][..],
-            ),
-            (
-                "impl header generic param",
-                "impl<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> Holder<U> { fn production(&self) {} }",
-                "production",
-                &["Trait", "AlphaArg", "BetaArg"][..],
-            ),
-            (
-                "trait header generic param",
-                "trait Bound<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> { fn production(&self); }",
-                "production",
-                &["Trait", "AlphaArg", "BetaArg"][..],
-            ),
-            (
-                "type alias generic param",
-                "type Alias<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> = Production<U>;",
-                "Production",
-                &["Trait", "AlphaArg", "BetaArg"][..],
-            ),
-        ] {
-            let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
-            for negative in [false, true] {
-                let projection = if negative { "negative" } else { "positive" };
-                let scanned = if negative {
-                    production_ladybug_negative_sources(&modules)
-                } else {
-                    production_ladybug_sources(&modules)
-                }
-                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
-                let text = &scanned[0].1;
+        (
+            "generic struct with where clause",
+            "struct Holder<F> where F: Fn(u8) -> u8 { #[cfg(test)] field: HashMap<String, usize>, production: HashMap<u8, u16>, }",
+            "production",
+            &["String", "usize"][..],
+        ),
+        (
+            "struct-like enum variant",
+            "enum Holder { Variant { #[cfg(test)] field: HashMap<String, usize>, production: u8 } }",
+            "production",
+            &["HashMap", "String", "usize"][..],
+        ),
+        (
+            "union declaration",
+            "union Holder { #[cfg(test)] field: std::mem::ManuallyDrop<HashMap<String, usize>>, production: u8 }",
+            "production",
+            &["ManuallyDrop", "HashMap", "String", "usize"][..],
+        ),
+        (
+            "fn parameter list",
+            "fn helper(#[cfg(test)] field: HashMap<String, usize>, production: u8) {}",
+            "production",
+            &["HashMap", "String", "usize"][..],
+        ),
+        (
+            "generic param with trait bound commas",
+            "struct Holder<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> { production: u8 }",
+            "production",
+            &["Trait", "AlphaArg", "BetaArg"][..],
+        ),
+        (
+            "final generic param before closing angle",
+            "struct Holder<U, #[cfg(test)] T: Trait<AlphaArg, BetaArg>> { production: u8 }",
+            "production",
+            &["Trait", "AlphaArg", "BetaArg"][..],
+        ),
+        (
+            "generic param default type",
+            "struct Holder<#[cfg(test)] T = DefaultType<AlphaArg, BetaArg>, U> { production: u8 }",
+            "production",
+            &["DefaultType", "AlphaArg", "BetaArg"][..],
+        ),
+        (
+            "const generic param",
+            "struct Holder<#[cfg(test)] const N: usize, U> { production: u8 }",
+            "production",
+            &["const", "usize"][..],
+        ),
+        (
+            "impl header generic param",
+            "impl<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> Holder<U> { fn production(&self) {} }",
+            "production",
+            &["Trait", "AlphaArg", "BetaArg"][..],
+        ),
+        (
+            "trait header generic param",
+            "trait Bound<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> { fn production(&self); }",
+            "production",
+            &["Trait", "AlphaArg", "BetaArg"][..],
+        ),
+        (
+            "type alias generic param",
+            "type Alias<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> = Production<U>;",
+            "Production",
+            &["Trait", "AlphaArg", "BetaArg"][..],
+        ),
+    ] {
+        let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let scanned = if negative {
+                production_ladybug_negative_sources(&modules)
+            } else {
+                production_ladybug_sources(&modules)
+            }
+            .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+            let text = &scanned[0].1;
+            assert!(
+                text.contains(expected_preserved),
+                "{label} ({projection}): expected {expected_preserved:?} preserved, got: {text}"
+            );
+            for needle in forbidden {
                 assert!(
-                    text.contains(expected_preserved),
-                    "{label} ({projection}): expected {expected_preserved:?} preserved, got: {text}"
+                    !text.contains(needle),
+                    "{label} ({projection}): leaked test token {needle:?}: {text}"
                 );
-                for needle in forbidden {
-                    assert!(
-                        !text.contains(needle),
-                        "{label} ({projection}): leaked test token {needle:?}: {text}"
-                    );
-                }
             }
         }
+    }
 
     let combined = format!(
-            "{valid_wal}\nfn helper<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U>(#[cfg(test)] field: HashMap<String, usize>, production: U) {{\n    let _ = State {{ #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }};\n}}\n"
-        );
+        "{valid_wal}\nfn helper<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U>(#[cfg(test)] field: HashMap<String, usize>, production: U) {{\n    let _ = State {{ #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }};\n}}\n"
+    );
     let combined_modules = vec![("ladybug.rs".to_string(), combined)];
     for negative in [false, true] {
         let projection = if negative { "negative" } else { "positive" };

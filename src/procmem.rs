@@ -222,11 +222,7 @@ pub fn mark_daemon_process() {
 /// Returns the process role: "daemon" when served by the running daemon, "cli"
 /// when the CLI computes status in-process because the daemon is down.
 fn role_for(is_daemon: bool) -> &'static str {
-    if is_daemon {
-        "daemon"
-    } else {
-        "cli"
-    }
+    if is_daemon { "daemon" } else { "cli" }
 }
 
 /// Turns profiling on for this process: the growth log and the sampler.

@@ -1,4 +1,4 @@
 pub mod preflight;
 pub mod snapshot;
 
-pub use snapshot::{compute_storage_status, verify_snapshot, StorageHygieneConfig};
+pub use snapshot::{StorageHygieneConfig, compute_storage_status, verify_snapshot};

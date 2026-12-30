@@ -18,12 +18,13 @@ async fn relationship_label_queries_return_actual_table_names() {
         .iter()
         .find(|r| r.id == "probe::src/a.rs::run")
         .unwrap();
-    assert!(sym
-        .evidence
-        .as_ref()
-        .unwrap()
-        .iter()
-        .any(|e| e.kind == crate::traits::EvidenceKind::DirectMatch));
+    assert!(
+        sym.evidence
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == crate::traits::EvidenceKind::DirectMatch)
+    );
 }
 
 #[tokio::test]
@@ -308,10 +309,11 @@ async fn active_rule_survives_via_another_active_intermediate() {
         }
     }
     // The surviving path travels through the active intermediate.
-    assert!(gov2.iter().all(|e| e
-        .path
-        .iter()
-        .any(|edge| edge.target == "probe::src/b.rs" || edge.source == "probe::src/b.rs")));
+    assert!(gov2.iter().all(|e| {
+        e.path
+            .iter()
+            .any(|edge| edge.target == "probe::src/b.rs" || edge.source == "probe::src/b.rs")
+    }));
 }
 
 #[tokio::test]

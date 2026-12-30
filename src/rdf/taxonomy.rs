@@ -20,16 +20,17 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::domain;
 use crate::formal_kernel::{
-    classify_epistemic_status, compute_epistemic_coverage_bps, compute_frontier_leverage_bps,
-    realization_status_gap_bps, validate_skos_disjointness, validate_taxonomy_dag, EpistemicStatus,
+    EpistemicStatus, classify_epistemic_status, compute_epistemic_coverage_bps,
+    compute_frontier_leverage_bps, realization_status_gap_bps, validate_skos_disjointness,
+    validate_taxonomy_dag,
 };
 use crate::rdf::action::{
-    is_active_payload, ActionError, ActionSecurityContext, ActionWriteSet, EdgeDelta,
-    EdgeMutationOp, ExpectedHead, StagedMemoryWrite,
+    ActionError, ActionSecurityContext, ActionWriteSet, EdgeDelta, EdgeMutationOp, ExpectedHead,
+    StagedMemoryWrite, is_active_payload,
 };
 use crate::store::ladybug::LadybugStore;
 use crate::traits::{Embedder, MemoryPayload, SearchResult, VectorStore};
@@ -1336,39 +1337,27 @@ pub async fn execute_taxonomy(
     );
 
     let mut res = match op.as_str() {
-        "set_thesis" => {
-            execute_set_thesis(store, embedder, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
+        "set_thesis" => execute_set_thesis(store, embedder, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
         "upsert_concept" => {
             execute_upsert_concept(store, embedder, &namespace, &req, &effective_principal).await
         }
-        "tree" => {
-            execute_tree(store, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
-        "briefing" => {
-            execute_briefing(store, embedder, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
-        "compare" => {
-            execute_compare(store, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
-        "gaps" => {
-            execute_gaps(store, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
-        "advise" => {
-            execute_advise(store, &namespace, &req, &effective_principal)
-                .await
-                .map_err(TaxonomyError::from)
-        }
+        "tree" => execute_tree(store, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
+        "briefing" => execute_briefing(store, embedder, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
+        "compare" => execute_compare(store, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
+        "gaps" => execute_gaps(store, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
+        "advise" => execute_advise(store, &namespace, &req, &effective_principal)
+            .await
+            .map_err(TaxonomyError::from),
         other => Err(TaxonomyError::NotCommitted(format!(
             "unknown taxonomy operation '{other}': expected set_thesis|upsert_concept|tree|briefing|compare|gaps|advise"
         ))),
@@ -7219,9 +7208,11 @@ mod tests {
         assert!(edges.iter().any(|(from, rel, to, _)| from == &source_legacy
             && rel == "RELATES_TO"
             && to == &target_legacy));
-        assert!(!edges
-            .iter()
-            .any(|(from, _, to, _)| from == &canonical_source && to == &canonical_target));
+        assert!(
+            !edges
+                .iter()
+                .any(|(from, _, to, _)| from == &canonical_source && to == &canonical_target)
+        );
 
         let real = migrate_legacy_taxonomy_row_ids(&store, ns, false)
             .await
@@ -7232,11 +7223,13 @@ mod tests {
         assert!(store.get(ns, &canonical_source).await.unwrap().is_some());
         assert!(store.get(ns, &canonical_target).await.unwrap().is_some());
         let edges = store.list_edges(ns).await.expect("edges");
-        assert!(edges
-            .iter()
-            .any(|(from, rel, to, _)| from == &canonical_source
-                && rel == "RELATES_TO"
-                && to == &canonical_target));
+        assert!(
+            edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &canonical_source
+                    && rel == "RELATES_TO"
+                    && to == &canonical_target)
+        );
         assert!(
             !edges.iter().any(|(from, rel, to, _)| from == &source_legacy
                 && rel == "RELATES_TO"
@@ -7928,11 +7921,13 @@ mod tests {
         assert_eq!(canonical_id, "concept-team.2e.proj--core-concept-v1");
         assert!(store.get(ns, &canonical_id).await.unwrap().is_some());
         // The metadata slug never mints a canonical under a different identity.
-        assert!(store
-            .get(ns, &concept_row_id(ns, "memory-architecture", 1))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &concept_row_id(ns, "memory-architecture", 1))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let (_, old) = store
             .get(ns, "concept-team~2eproj--core-concept-v1")
             .await
@@ -8095,11 +8090,13 @@ mod tests {
             "thesis-team.2e.proj--v99"
         );
         assert!(retired.metadata.get("migrated_to_canonical_id").is_none());
-        assert!(store
-            .get(ns, &thesis_row_id(ns, 2))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &thesis_row_id(ns, 2))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -8138,11 +8135,13 @@ mod tests {
             .unwrap();
         assert!(row.metadata.get("superseded_by").is_none());
         assert!(row.metadata.get("migrated_to_canonical_id").is_none());
-        assert!(store
-            .get(ns, &thesis_row_id(ns, 1))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &thesis_row_id(ns, 1))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -8556,11 +8555,13 @@ mod tests {
         assert_eq!(report.sovereign_skipped, 1, "{:?}", report.details);
 
         // No canonical row was invented and the restricted row is untouched.
-        assert!(store
-            .get(ns, &thesis_row_id(ns, 1))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &thesis_row_id(ns, 1))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let (_, row) = store.get(ns, legacy).await.unwrap().unwrap();
         assert!(row.metadata.get("superseded_by").is_none());
         assert!(row.metadata.get("migrated_to_canonical_id").is_none());
@@ -8770,27 +8771,35 @@ mod tests {
         .expect("dotted namespace upgrade");
         assert_eq!(dotted["thesis_id"], "thesis-team.2e.proj--v2");
         assert_ne!(literal["thesis_id"], dotted["thesis_id"]);
-        assert!(store
-            .get(literal_ns, "thesis-team-2e-proj--v2")
-            .await
-            .unwrap()
-            .is_some());
-        assert!(store
-            .get(dotted_ns, "thesis-team.2e.proj--v2")
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .get(literal_ns, "thesis-team-2e-proj--v2")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get(dotted_ns, "thesis-team.2e.proj--v2")
+                .await
+                .unwrap()
+                .is_some()
+        );
         // Neither upgrade touched the other namespace's row.
-        assert!(store
-            .get(dotted_ns, "thesis-team-2e-proj--v2")
-            .await
-            .unwrap()
-            .is_none());
-        assert!(store
-            .get(literal_ns, "thesis-team.2e.proj--v2")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(dotted_ns, "thesis-team-2e-proj--v2")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get(literal_ns, "thesis-team.2e.proj--v2")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -8838,11 +8847,13 @@ mod tests {
                 .is_some(),
             "the owner's row stays intact"
         );
-        assert!(store
-            .get(intruder, "thesis-team~2eproj--v1")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(intruder, "thesis-team~2eproj--v1")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -8878,11 +8889,13 @@ mod tests {
             err.to_string().contains("refusing to create"),
             "unexpected error: {err}"
         );
-        assert!(store
-            .get(ns, "thesis-team~2eproj--v1")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, "thesis-team~2eproj--v1")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -9207,11 +9220,13 @@ mod tests {
         assert!(domains.iter().any(|d| d == "existing"));
         assert!(domains.iter().any(|d| d == "graph-memory"));
         // canonical absent row must not be created as duplicate
-        assert!(store
-            .get(ns, &crate::registry::registry_row_id(ns))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &crate::registry::registry_row_id(ns))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -9760,9 +9775,11 @@ mod tests {
         )
         .await
         .expect("bob briefing");
-        assert!(!serde_json::to_string(&bob_briefing)
-            .unwrap()
-            .contains("secret-proprietary-algo"));
+        assert!(
+            !serde_json::to_string(&bob_briefing)
+                .unwrap()
+                .contains("secret-proprietary-algo")
+        );
 
         let bob_gaps = execute_taxonomy(
             &store,
@@ -9776,9 +9793,11 @@ mod tests {
         )
         .await
         .expect("bob gaps");
-        assert!(!serde_json::to_string(&bob_gaps)
-            .unwrap()
-            .contains("secret-proprietary-algo"));
+        assert!(
+            !serde_json::to_string(&bob_gaps)
+                .unwrap()
+                .contains("secret-proprietary-algo")
+        );
 
         // 3. Even when Alice calls advise, external_research_agenda never includes restricted concepts
         let alice_advise = execute_taxonomy(
@@ -9801,8 +9820,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn briefing_forward_expand_backward_prune_removes_ungrounded_outer_leaves_but_keeps_bridges(
-    ) {
+    async fn briefing_forward_expand_backward_prune_removes_ungrounded_outer_leaves_but_keeps_bridges()
+     {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
@@ -9888,8 +9907,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compare_and_advise_rank_frontier_leverage_and_report_insufficient_evidence_and_non_goals(
-    ) {
+    async fn compare_and_advise_rank_frontier_leverage_and_report_insufficient_evidence_and_non_goals()
+     {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
@@ -9911,7 +9930,7 @@ mod tests {
                     "local-sovereignty".to_string(),
                 ]),
                 non_goals: Some(vec![
-                    "distributed consensus cluster orchestration".to_string()
+                    "distributed consensus cluster orchestration".to_string(),
                 ]),
                 ..Default::default()
             },
@@ -9952,7 +9971,7 @@ mod tests {
                 broader: Some(vec!["retrieval".to_string()]),
                 contrasts_with: Some(vec!["distributed-cluster-index".to_string()]),
                 tradeoffs: Some(vec![
-                    "Higher indexing latency vs superior recall".to_string()
+                    "Higher indexing latency vs superior recall".to_string(),
                 ]),
                 references: Some(vec!["Formal et al. (2021) SPLADE SIGIR".to_string()]),
                 comparable_implementations: Some(vec![ComparableImplementation {
@@ -9965,7 +9984,7 @@ mod tests {
                 realization_status: Some("unimplemented".to_string()),
                 current_limitations: Some(vec!["BM25 lacks learned term expansion".to_string()]),
                 frontier_opportunities: Some(vec![
-                    "Add quantized sparse expansion postings".to_string()
+                    "Add quantized sparse expansion postings".to_string(),
                 ]),
                 evaluation_scores: Some(BTreeMap::from([
                     ("determinism".to_string(), 9500),
@@ -10123,9 +10142,11 @@ mod tests {
         .await
         .expect("concept without a thesis");
         assert!(namespace_has_taxonomy_rows(&store, ns).await);
-        assert!(render_snapshot_taxonomy_section(&store, ns)
-            .await
-            .contains("1 unrestricted concepts"));
+        assert!(
+            render_snapshot_taxonomy_section(&store, ns)
+                .await
+                .contains("1 unrestricted concepts")
+        );
     }
 
     #[tokio::test]
@@ -10840,12 +10861,14 @@ mod tests {
         )
         .expect("deterministic UUIDv5");
         assert_eq!(u1, u2);
-        assert!(crate::synaptic_mesh::worker::parse_or_derive_mesh_uuid(
-            "NeuroStrata",
-            "rule",
-            "not-a-uuid"
-        )
-        .is_none());
+        assert!(
+            crate::synaptic_mesh::worker::parse_or_derive_mesh_uuid(
+                "NeuroStrata",
+                "rule",
+                "not-a-uuid"
+            )
+            .is_none()
+        );
 
         // End-to-end ThalamicBus + CLI outbox tee -> drain_once -> apply_changed round-trip
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -11582,7 +11605,7 @@ mod tests {
 
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_rewrites_metadata_refs_visible_in_object_view() {
-        use crate::graph_read::object_view::{hydrate_object_view, ObjectViewRequest};
+        use crate::graph_read::object_view::{ObjectViewRequest, hydrate_object_view};
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
@@ -11944,11 +11967,13 @@ mod tests {
             "victim must not be migrated under attacker-controlled version: {victim:?}"
         );
         // Attacker must not have produced a canonical under victim-v99.
-        assert!(store
-            .get(ns, &concept_row_id(ns, "victim", 99))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &concept_row_id(ns, "victim", 99))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -12008,16 +12033,20 @@ mod tests {
             .expect("attacker row present");
         assert!(attacker.metadata.get("superseded_by").is_none());
         assert!(attacker.metadata.get("migrated_to_canonical_id").is_none());
-        assert!(store
-            .get(ns, &concept_row_id(ns, "victim", 99))
-            .await
-            .unwrap()
-            .is_none());
-        assert!(store
-            .get(ns, &concept_row_id(ns, "victim-concept", 99))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get(ns, &concept_row_id(ns, "victim", 99))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get(ns, &concept_row_id(ns, "victim-concept", 99))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -14328,9 +14357,7 @@ mod tests {
                 assert_eq!(
                     failure_detail_lines(&report),
                     vec![
-                        format!(
-                            "skip {inactive}: legacy row is inactive (retained/readable)"
-                        ),
+                        format!("skip {inactive}: legacy row is inactive (retained/readable)"),
                         format!(
                             "fail: get legacy {inactive} for metadata ref rewrite failed: outer-ref-legacy-get: inner-ref-legacy-get"
                         ),

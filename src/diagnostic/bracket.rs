@@ -247,9 +247,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{bracket_generation_rows, row_read_retry_delay, BracketFailure, RowReadRetry};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use super::{BracketFailure, RowReadRetry, bracket_generation_rows, row_read_retry_delay};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     /// The backoff is bounded and deterministic: 25, 50, 100, 200, then capped.

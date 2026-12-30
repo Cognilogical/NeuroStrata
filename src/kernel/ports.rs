@@ -1017,11 +1017,7 @@ impl ExecutivePort for LadybugExecutivePort {
                 None => false,
                 Some(p) => can_read_memory(p, payload.user_id.as_str(), &payload.metadata),
             };
-            if visible {
-                Ok(Some(payload))
-            } else {
-                Ok(None)
-            }
+            if visible { Ok(Some(payload)) } else { Ok(None) }
         } else {
             Ok(None)
         }

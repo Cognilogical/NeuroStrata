@@ -14,8 +14,8 @@ use crate::traits::{
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// One stored row: the namespace it belongs to, its id, its vector, its payload.
 #[derive(Clone)]

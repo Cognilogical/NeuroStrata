@@ -13,11 +13,11 @@
 //! nothing about the harness that sent them.
 
 use super::claim::{self, EndReason, Holder};
-use super::machine::{annotate, Ctx, Status, Task};
+use super::machine::{Ctx, Status, Task, annotate};
 use super::{claim_lock, gate, is_admin_or_owner, load_task, redact_into, save_task, task_obj_mut};
-use crate::formal_kernel::{handover_allowed, KernelClaimState};
+use crate::formal_kernel::{KernelClaimState, handover_allowed};
 use crate::traits::{SearchResult, VectorStore};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1513,11 +1513,7 @@ async fn in_progress_tasks(
 /// place, so reporting `ended` for it would claim a release that did not
 /// happen.
 fn handoff_action(end: bool, ended: bool) -> &'static str {
-    if end && ended {
-        "ended"
-    } else {
-        "handoff"
-    }
+    if end && ended { "ended" } else { "handoff" }
 }
 
 /// The write context shared by the session lifecycle handlers: the store,

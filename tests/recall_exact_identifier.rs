@@ -27,7 +27,7 @@ mod util;
 mod search;
 
 use search::{
-    fact_shape_matches, is_stale_for_filter, path_prefix_matches, type_allowed, SearchFilters,
+    SearchFilters, fact_shape_matches, is_stale_for_filter, path_prefix_matches, type_allowed,
 };
 use std::path::{Path, PathBuf};
 
@@ -2799,12 +2799,16 @@ fn strip_cfg_test_range(
                         }
                         _ => CfgDeclContext::Expr,
                     };
-                    let (item_end, external_modules) =
-                        parse_cfg_test_item(tokens, cursor, decl_context)?.ok_or_else(|| {
-                            format!(
+                    let (item_end, external_modules) = parse_cfg_test_item(
+                        tokens,
+                        cursor,
+                        decl_context,
+                    )?
+                    .ok_or_else(|| {
+                        format!(
                             "malformed #[cfg(test)] item after attributes at token {chain_start}"
                         )
-                        })?;
+                    })?;
                     if item_end > end {
                         return Err(format!(
                             "cfg(test) item at token {chain_start} escapes its module range"
@@ -3528,12 +3532,19 @@ fn mutated_raw_distance_contracts_are_rejected() {
 
     // Text the compiler drops must not stand in for the predicate either.
     for (label, body) in [
-        ("comment", "// AND m.content = '{}'\n let q = \"AND m.content CONTAINS '{}'\";"),
-        ("cfg(test)", "#[cfg(test)] let t = \"AND m.content = '{}'\"; let q = \"AND m.content CONTAINS '{}'\";"),
+        (
+            "comment",
+            "// AND m.content = '{}'\n let q = \"AND m.content CONTAINS '{}'\";",
+        ),
+        (
+            "cfg(test)",
+            "#[cfg(test)] let t = \"AND m.content = '{}'\"; let q = \"AND m.content CONTAINS '{}'\";",
+        ),
     ] {
         let source = format!("fn find_active_exact_content() {{ {body} }}\n");
-        check_exact_content_item(&[("ladybug.rs", source.as_str())])
-            .expect_err(&format!("a predicate in a {label} must not satisfy the check"));
+        check_exact_content_item(&[("ladybug.rs", source.as_str())]).expect_err(&format!(
+            "a predicate in a {label} must not satisfy the check"
+        ));
     }
 
     let cases: [(&str, &str, &str); 5] = [
@@ -5300,24 +5311,30 @@ fn trait_contract_requires_vector_store_body_and_exact_declaration_kinds() {
     for (label, source) in [
         (
             "const and type instead of pub struct",
-            format!("{methods}pub const RawDistanceQuery: usize = 0; pub type RawDistanceCandidate = (); pub enum ExactContentCandidate {{ A }}\n"),
+            format!(
+                "{methods}pub const RawDistanceQuery: usize = 0; pub type RawDistanceCandidate = (); pub enum ExactContentCandidate {{ A }}\n"
+            ),
         ),
         (
             "non-pub struct",
-            format!("{methods}struct RawDistanceQuery; pub struct RawDistanceCandidate; pub struct ExactContentCandidate;\n"),
+            format!(
+                "{methods}struct RawDistanceQuery; pub struct RawDistanceCandidate; pub struct ExactContentCandidate;\n"
+            ),
         ),
         (
             "nested pub struct",
-            format!("{methods}fn holder() {{ pub struct RawDistanceQuery; }} pub struct RawDistanceCandidate; pub struct ExactContentCandidate;\n"),
+            format!(
+                "{methods}fn holder() {{ pub struct RawDistanceQuery; }} pub struct RawDistanceCandidate; pub struct ExactContentCandidate;\n"
+            ),
         ),
     ] {
-        let error = check_raw_distance_semantic_contract(
-            &[("ladybug.rs", valid_lane_source())],
-            &source,
-        )
-        .expect_err("wrong-scope or wrong-kind type declarations must fail");
+        let error =
+            check_raw_distance_semantic_contract(&[("ladybug.rs", valid_lane_source())], &source)
+                .expect_err("wrong-scope or wrong-kind type declarations must fail");
         assert!(
-            error.contains("RawDistanceQuery") || error.contains("RawDistanceCandidate") || error.contains("ExactContentCandidate"),
+            error.contains("RawDistanceQuery")
+                || error.contains("RawDistanceCandidate")
+                || error.contains("ExactContentCandidate"),
             "{label}: error must name the missing pub struct: {error}"
         );
     }
@@ -5510,7 +5527,10 @@ fn relocated_lane_in_child_module_satisfies_contract() {
     let tree = write_temp_tree(
         "relocated-lane",
         &[
-            ("ladybug.rs", "pub struct LadybugStore;\npub mod vector_store;\n"),
+            (
+                "ladybug.rs",
+                "pub struct LadybugStore;\npub mod vector_store;\n",
+            ),
             (
                 "ladybug/vector_store.rs",
                 "fn lane() {\n    let a = \"AND m.content = '{}'\";\n    let b = \"ORDER BY dist ASC, m.id ASC\";\n    let c = \"array_distance(m.embedding, {})\";\n    let d = \"0.0\";\n}\n",

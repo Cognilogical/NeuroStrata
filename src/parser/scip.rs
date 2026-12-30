@@ -466,7 +466,7 @@ mod tests {
 
     #[tokio::test]
     async fn tier1_workspace_linker_and_tier2_scip_ingest_enrich_cross_file_edges() {
-        use crate::parser::ingest::{resolve_cross_file_calls_for_generation, StagedSymbolInfo};
+        use crate::parser::ingest::{StagedSymbolInfo, resolve_cross_file_calls_for_generation};
         use crate::store::LadybugStore;
         use crate::traits::MemoryPayload;
 

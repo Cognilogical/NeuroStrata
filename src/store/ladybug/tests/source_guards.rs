@@ -4,8 +4,8 @@ pub(in crate::store::ladybug::tests) use production_sources::{
     production_ladybug_source_from_tree, production_ladybug_sources,
 };
 pub(in crate::store::ladybug::tests) use source_contracts::{
-    check_for_testing_uses_small_max_db_size, check_wal_recovery_modules_contract,
-    check_wal_recovery_source_contract, WAL_RECOVERY_NEEDLES,
+    WAL_RECOVERY_NEEDLES, check_for_testing_uses_small_max_db_size,
+    check_wal_recovery_modules_contract, check_wal_recovery_source_contract,
 };
 pub(in crate::store::ladybug::tests) use source_fixtures::{
     wal_recovery_source_fixture, write_temp_ladybug_tree,
