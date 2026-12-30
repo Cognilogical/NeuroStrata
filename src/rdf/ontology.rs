@@ -1988,25 +1988,34 @@ fn shacl_def_from_extracted(
     let mut messages = BTreeMap::new();
     let mut property_constraints = Vec::new();
 
+    // A node shape may hold several property shapes on one path (the
+    // procedure trigger has one for presence and one for value). Their
+    // constraints all apply, so they are combined, not replaced: the largest
+    // minimum, the smallest maximum, and the first of every other value.
     for prop in &shape.property_constraints {
         let path = prop.path.clone();
-        property_constraints.push((path.clone(), None));
-        min_counts.insert(path.clone(), prop.min_count.unwrap_or(0).max(0) as u32);
-        max_counts.insert(
-            path.clone(),
-            prop.max_count.unwrap_or(u32::MAX as i64).max(0) as u32,
-        );
+        if !property_constraints.iter().any(|(p, _)| *p == path) {
+            property_constraints.push((path.clone(), None));
+        }
+        let min = prop.min_count.unwrap_or(0).max(0) as u32;
+        let min_entry = min_counts.entry(path.clone()).or_insert(min);
+        *min_entry = (*min_entry).max(min);
+        let max = prop.max_count.unwrap_or(u32::MAX as i64).max(0) as u32;
+        let max_entry = max_counts.entry(path.clone()).or_insert(max);
+        *max_entry = (*max_entry).min(max);
         if let Some(dt) = &prop.datatype {
-            datatypes.insert(path.clone(), dt.clone());
+            datatypes.entry(path.clone()).or_insert_with(|| dt.clone());
         }
         if let Some(nk) = &prop.node_kind {
-            node_kinds.insert(path.clone(), nk.clone());
+            node_kinds.entry(path.clone()).or_insert_with(|| nk.clone());
         }
         if !prop.in_values.is_empty() {
-            in_values.insert(path.clone(), prop.in_values.clone());
+            in_values
+                .entry(path.clone())
+                .or_insert_with(|| prop.in_values.clone());
         }
         if let Some(msg) = &prop.message {
-            messages.insert(path.clone(), msg.clone());
+            messages.entry(path.clone()).or_insert_with(|| msg.clone());
         }
     }
 
@@ -3821,5 +3830,55 @@ ns:AndMergeShape a sh:NodeShape ;
             2,
             "shared msg survives once per field: {v:?}"
         );
+    }
+
+    /// Two property shapes on one path, as the procedure trigger has (one for
+    /// presence, one for value): the imported constraint keeps the strictest
+    /// counts and lists the path once, in either order.
+    #[test]
+    fn property_shapes_on_one_path_combine_in_either_order() {
+        let path = "https://neurostrata.org/vocab#trigger";
+        let presence = r#"[ sh:path ns:trigger ; sh:minCount 1 ; sh:message "required" ]"#;
+        let value =
+            r#"[ sh:path ns:trigger ; sh:maxCount 1 ; sh:in ( "a" "b" ) ; sh:message "bad" ]"#;
+        for (first, second) in [(presence, value), (value, presence)] {
+            let ttl = format!(
+                "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+                 @prefix ns: <https://neurostrata.org/vocab#> .\n\
+                 ns:P a sh:NodeShape ; sh:targetClass ns:Procedure ;\n\
+                 sh:property {first} ;\n\
+                 sh:property {second} .\n"
+            );
+            let mut idx = OntologyIndex::empty();
+            idx.merge_shacl_document(&ttl, "test").expect("merges");
+            let shape = &idx.shacl_shapes[0];
+            assert_eq!(shape.min_counts[path], 1, "{first} then {second}");
+            assert_eq!(shape.max_counts[path], 1, "{first} then {second}");
+            assert!(shape.in_values.contains_key(path), "{first} then {second}");
+            let listed = shape
+                .property_constraints
+                .iter()
+                .filter(|(p, _)| p == path)
+                .count();
+            assert_eq!(listed, 1, "{first} then {second}");
+        }
+    }
+
+    /// The shipped memory schema keeps the procedure trigger required once
+    /// imported.
+    #[test]
+    fn the_shipped_procedure_trigger_stays_required_once_imported() {
+        let (_, ttl) = crate::rdf::shacl::embedded_ttl_shapes()
+            .iter()
+            .find(|(name, _)| *name == "memory-shapes.v1.ttl")
+            .expect("shipped");
+        let mut idx = OntologyIndex::empty();
+        idx.merge_shacl_document(ttl, "embedded").expect("merges");
+        let shape = idx
+            .shacl_shapes
+            .iter()
+            .find(|s| s.shape_iri.ends_with("ProcedureShape"))
+            .expect("procedure shape");
+        assert_eq!(shape.min_counts["https://neurostrata.org/vocab#trigger"], 1);
     }
 }
