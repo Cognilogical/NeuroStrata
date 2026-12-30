@@ -11443,7 +11443,11 @@ pub async fn handle_task_update(
             return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string();
         }
     };
-    let assignee = arg_str(&args, "assignee").map(|s| s.to_string());
+    // A blank assignee names no one: it is read as not given, so a claim
+    // through this call is labelled by the caller's token, not by blanks.
+    let assignee = arg_str(&args, "assignee")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string());
     let add_labels = match string_list(&args, "add_labels") {
         Ok(v) => v,
         Err(e) => return e,
@@ -49822,6 +49826,32 @@ mod tests {
                 None => assert!(entry.get("session_token").is_none(), "{entry}"),
             }
         }
+    }
+
+    /// A blank assignee on a claim through task_update is read as none: the
+    /// stored label is the caller's token, not the blanks.
+    #[tokio::test]
+    async fn a_blank_assignee_on_an_update_claim_stores_the_token() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "blank assignee", 2).await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "status": "in_progress", "assignee": "  " }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let task = &p.metadata["task"];
+        assert_eq!(
+            claim::legacy_view_of(Some(task)).assignee,
+            Some(claim::opaque_session_token("ses_a").as_str()),
+            "{task}"
+        );
+        assert_eq!(
+            last_history(&p.metadata)["by"],
+            json!(claim::opaque_session_token("ses_a"))
+        );
     }
 
     /// A claim that passes no assignee is by the claiming session's token,
