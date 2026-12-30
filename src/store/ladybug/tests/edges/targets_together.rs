@@ -233,8 +233,10 @@ async fn a_qualified_target_found_as_written_reads_one_id() {
         .unwrap();
 }
 
-/// When the active generation cannot be read, a target that needs it fails;
-/// one that exists as written does not.
+/// When the active generation cannot be read, every target left to infer
+/// fails, even one stored under the path as written, since a
+/// generation-scoped row would outrank it. A qualified target found as
+/// written needs no generation.
 #[tokio::test]
 async fn a_failed_generation_read_fails_only_the_targets_that_need_it() {
     let store = retired_test_store().await;
@@ -252,24 +254,35 @@ async fn a_failed_generation_read_fails_only_the_targets_that_need_it() {
                     "probe::src/b.rs",
                     "kept-bare",
                     "probe::src/c.rs",
+                    "x",
                 ]
                 .into_iter(),
                 |_, batch| {
-                    Ok(found_in_probe(&["probe::kept", "kept-bare", "src/c.rs"])
-                        .into_iter()
-                        .filter(|(id, _)| batch.contains(&id.as_str()))
-                        .collect())
+                    Ok(found_in_probe(&[
+                        "probe::kept",
+                        "kept-bare",
+                        "src/c.rs",
+                        "x",
+                        "probe::3::x",
+                    ])
+                    .into_iter()
+                    .filter(|(id, _)| batch.contains(&id.as_str()))
+                    .collect())
                 },
             );
-            for target in ["probe::kept", "kept-bare", "probe::src/c.rs"] {
-                assert!(
-                    matches!(resolutions[target], TargetResolution::Resolved(_)),
-                    "{target}: {:?}",
-                    resolutions[target]
-                );
-            }
+            assert!(
+                matches!(&resolutions["probe::kept"], TargetResolution::Resolved(id) if id == "probe::kept"),
+                "{:?}",
+                resolutions["probe::kept"]
+            );
             assert!(matches!(resolutions["other::gone"], TargetResolution::Missing));
-            for target in ["src/a.rs", "probe::src/b.rs"] {
+            for target in [
+                "src/a.rs",
+                "probe::src/b.rs",
+                "kept-bare",
+                "probe::src/c.rs",
+                "x",
+            ] {
                 assert!(
                     matches!(&resolutions[target], TargetResolution::Failed(e) if e == "generation read failed"),
                     "{target}: {:?}",
@@ -703,8 +716,10 @@ async fn a_failed_type_read_keeps_its_cause() {
     assert!(text.contains("store.buffer_pool_bytes"), "{text}");
 }
 
-/// On a store whose generation read fails, the broken-link check reports a
-/// path link as `unresolvable` and still finds a link that exists as written.
+/// On a store whose generation read fails, the broken-link check reports
+/// every unqualified link as `unresolvable`, even one whose row exists as
+/// written, and still finds a qualified link that exists as written. The
+/// shape check fails rather than read a failed target as clean.
 #[tokio::test]
 async fn a_failed_generation_read_reaches_the_link_check() {
     let store = retired_test_store().await;
@@ -712,7 +727,11 @@ async fn a_failed_generation_read_reaches_the_link_check() {
         .with_conn(|conn| {
             for (id, metadata) in [
                 ("target", "{}"),
-                ("source", r#"{"related_to": ["target", "src/a.rs"]}"#),
+                ("probe::kept", "{}"),
+                (
+                    "source",
+                    r#"{"related_to": ["target", "src/a.rs", "probe::kept"]}"#,
+                ),
             ] {
                 conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: 'fact', metadata: '{metadata}'}})"))?;
             }
@@ -731,7 +750,86 @@ async fn a_failed_generation_read_reaches_the_link_check() {
             )
         })
         .collect();
-    assert_eq!(broken, [("src/a.rs", "unresolvable")], "{reply:?}");
+    assert_eq!(
+        broken,
+        [("target", "unresolvable"), ("src/a.rs", "unresolvable")],
+        "{reply:?}"
+    );
+    let kept = store
+        .link_target_types("probe", ["probe::kept".to_string()].into())
+        .await
+        .unwrap();
+    assert_eq!(kept.get("probe::kept").map(String::as_str), Some("fact"));
+    let err = store
+        .link_target_types("probe", ["target".to_string()].into())
+        .await
+        .expect_err("a failed target fails the shape check");
+    assert!(err.to_string().contains("target"), "{err:#}");
+}
+
+/// A generation-scoped row outranks the row stored under the path as
+/// written, so an unqualified target needs the generation to be judged.
+#[tokio::test]
+async fn a_scoped_row_outranks_the_bare_row_and_needs_the_generation() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            for (id, memory_type) in [("x", "bare"), ("probe::3::x", "scoped")] {
+                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: '{memory_type}', metadata: '{{}}'}})"))?;
+            }
+            conn.query("CREATE (:IngestGeneration {id: 'probe:src', namespace: 'probe', source_key: 'src', active_generation: 3})")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let types = store
+        .link_target_types("probe", ["x".to_string()].into())
+        .await
+        .unwrap();
+    assert_eq!(types.get("x").map(String::as_str), Some("scoped"));
+    store
+        .with_conn(|conn| {
+            conn.query("ALTER TABLE IngestGeneration DROP active_generation")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(store
+        .link_target_types("probe", ["x".to_string()].into())
+        .await
+        .is_err());
+}
+
+/// A target whose read fails in the shape check's own turn fails the call
+/// with an error that names it; the other targets do not hide it.
+#[tokio::test]
+async fn a_failed_target_read_fails_the_shape_check() {
+    let store = retired_test_store().await;
+    let err = store
+        .with_conn(|conn| {
+            conn.query("CREATE (:Memory {id: 'probe::target', namespace: 'probe', memory_type: 'fact', metadata: '{}'})")?;
+            let resolutions = resolve_declared_targets_with(
+                conn,
+                "probe",
+                Ok(0),
+                ["probe::target", "probe::broken"].into_iter(),
+                |_, batch| {
+                    if batch.contains(&"probe::broken") {
+                        anyhow::bail!("injected read failure");
+                    }
+                    Ok(found_in_probe(&["probe::target"])
+                        .into_iter()
+                        .filter(|(id, _)| batch.contains(&id.as_str()))
+                        .collect())
+                },
+            );
+            resolved_link_types(conn, resolutions)
+        })
+        .await
+        .expect_err("a failed target read fails the call");
+    let text = format!("{err:#}");
+    assert!(text.contains("probe::broken"), "{text}");
+    assert!(text.contains("injected read failure"), "{text}");
 }
 
 /// The keyed lookup reads the table on its primary key, not with a scan.

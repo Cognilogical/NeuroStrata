@@ -1110,10 +1110,13 @@ pub(super) fn linked_nodes_with(
 /// even if a higher-priority candidate was found.
 ///
 /// A target fails when one of its ids has failed by the time it is judged, or
-/// when it needs the active generation and that cannot be read. Without the generation, a target
-/// that exists as written still resolves. A single lookup would have read
-/// generation 0 instead and could report a wrong answer. The caller passes
-/// the namespace's active generation, or the error from reading it.
+/// when it needs the active generation and that cannot be read. Every
+/// unqualified target needs it: a generation-scoped row outranks the row
+/// stored under the path as written (`pick_declared_target`), so without the
+/// generation no answer is safe. A qualified target found as written needs no
+/// generation and still resolves. A single lookup reads generation 0 instead
+/// and can report a wrong answer. The caller passes the namespace's active
+/// generation, or the error from reading it.
 pub(super) fn resolve_declared_targets<'a>(
     conn: &Connection,
     namespace: &str,
@@ -1177,18 +1180,29 @@ pub(super) fn resolve_declared_targets_with<'a>(
             out.insert(target, TargetResolution::Missing);
         }
     }
-    if let (Err(error), false) = (&active_gen, inferred.is_empty()) {
-        tracing::warn!("link check could not read the active generation of {namespace}: {error}");
-    }
+    let active_gen = match active_gen {
+        Ok(active_gen) => active_gen,
+        // Without the generation, no target left to infer can be settled: a
+        // generation-scoped row would outrank the path as written.
+        Err(error) => {
+            if !inferred.is_empty() {
+                tracing::warn!(
+                    "link check could not read the active generation of {namespace}: {error}"
+                );
+            }
+            for (target, _) in inferred.drain(..) {
+                out.insert(target, TargetResolution::Failed(error.clone()));
+            }
+            // Nothing is left to resolve with it.
+            0
+        }
+    };
 
     let mut chunk: Vec<(&str, &str, Vec<String>)> = Vec::new();
     let mut chunk_ids = 0;
     let mut inferred = inferred.into_iter().peekable();
     while let Some((target, path)) = inferred.next() {
-        let candidates = match active_gen {
-            Ok(active_gen) => declared_target_candidates(namespace, active_gen, path),
-            Err(_) => Vec::new(),
-        };
+        let candidates = declared_target_candidates(namespace, active_gen, path);
         chunk_ids += 1 + candidates.len();
         chunk.push((target, path, candidates));
         if chunk_ids < TARGET_LOOKUP_BATCH && inferred.peek().is_some() {
@@ -1210,7 +1224,7 @@ pub(super) fn resolve_declared_targets_with<'a>(
         found.extend(more);
         for (target, path, candidates) in chunk.drain(..) {
             let resolution =
-                resolve_inferred(namespace, &active_gen, path, candidates, &found, &failed);
+                resolve_inferred(namespace, active_gen, path, candidates, &found, &failed);
             out.insert(target, resolution);
         }
         chunk_ids = 0;
@@ -1232,7 +1246,7 @@ pub(super) fn resolve_declared_targets_with<'a>(
 /// What one unqualified path resolves to, from the ids read so far.
 fn resolve_inferred(
     namespace: &str,
-    active_gen: &std::result::Result<u64, String>,
+    active_gen: u64,
     path: &str,
     candidates: Vec<String>,
     found: &HashMap<String, Option<String>>,
@@ -1243,13 +1257,6 @@ fn resolve_inferred(
     if let Some(error) = asked.find_map(|id| unread.get(id)) {
         return TargetResolution::Failed(error.clone());
     }
-    let active_gen = match active_gen {
-        Ok(active_gen) => *active_gen,
-        // Without the generation, only the path as written (after stripping
-        // an optional namespace) settles it.
-        Err(_) if found.contains_key(path) => return TargetResolution::Resolved(path.to_string()),
-        Err(error) => return TargetResolution::Failed(error.clone()),
-    };
     // The exact id counts in any namespace, an inferred one only in this one.
     let mut found_ids: Vec<String> = candidates
         .into_iter()

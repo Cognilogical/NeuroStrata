@@ -772,6 +772,8 @@ pub(crate) use self::generations::checked_generations_by_source_of;
 pub(crate) use self::generations::is_active_scoped_row;
 #[cfg(test)]
 use self::generations::publication_phase_barrier;
+#[cfg(test)]
+use self::generations::resolved_link_types;
 pub(crate) use self::generations::row_source_key;
 #[cfg(test)]
 use self::generations::snapshot_generation_of;
