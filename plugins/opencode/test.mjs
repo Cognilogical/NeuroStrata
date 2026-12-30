@@ -2963,6 +2963,84 @@ test('opencode reports compaction and deletion of a session it did not see start
   }
 })
 
+test('opencode asks for file memory untracked while a compaction report waits behind another session', async () => {
+  const reports = []
+  const touches = []
+  let release
+  const slow = new Promise((done) => (release = done))
+  let begin
+  const touched = new Promise((done) => (begin = done))
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => (raw += chunk))
+    req.on('end', async () => {
+      const report = sessionReportCall(raw)
+      const rpc = JSON.parse(raw)
+      if (report) reports.push(report.report.session_id)
+      if (report?.report.session_id === 'ses_slow') await slow
+      if (rpc.params?.name === 'neurostrata_context_plan')
+        touches.push(rpc.params.arguments)
+      const content = [{ type: 'text', text: '{"files":[]}' }]
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify(
+          report
+            ? sessionReportReply(report.id, { ok: true })
+            : { jsonrpc: '2.0', id: rpc.id, result: { content } }
+        )
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-waiting-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const compacted = (sessionID) => ({
+      type: 'session.compaction.ended',
+      data: { sessionID, location: { directory: root } }
+    })
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: async function* () {
+          await touched
+          yield compacted('ses_slow')
+          yield compacted('ses_r')
+        }
+      }
+    })
+    const tracked = async () => {
+      await prefetchMemoriesForFile('LifecycleNs', 'src/a.rs', {
+        sessionId: 'ses_r'
+      })
+      return touches.at(-1).stateless !== true
+    }
+    // A client's first call flushes the queue; later ones only when it is due.
+    assert.equal(await tracked(), true)
+    begin()
+    await settle(reports, 1)
+    assert.equal(await tracked(), false)
+    assert.deepEqual(reports, ['ses_slow'])
+    release()
+    await settle(reports, 2)
+    await new Promise((done) => setTimeout(done, 100))
+    assert.equal(await tracked(), true)
+    assert.deepEqual(reports, ['ses_slow', 'ses_r'], 'each is sent once')
+  } finally {
+    release()
+    server.closeAllConnections?.()
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // OpenCode's `project.canonical` is the main checkout, while events name the
 // folder the session runs in: a linked worktree, or a folder in the checkout.
 for (const [where, sub] of [

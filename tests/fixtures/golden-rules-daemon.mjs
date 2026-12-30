@@ -1110,6 +1110,26 @@ export function hookRunnerRulesTests({
         assert.equal(notes(text(await hook('PostToolUse'))), 0)
       }))
 
+    // As after /clear: the end of the session goes out before its start.
+    test(`${label}: a note is shown when its start waits behind a slow end`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.stalled = true
+        await hook('SessionEnd')
+        await hook('SessionStart')
+        Object.assign(state, {
+          stalled: false,
+          reportReply: { ok: true, handoffs },
+          reportMs: { end: 900 }
+        })
+        const started = performance.now()
+        const shown = text(await hook('PostToolUse'))
+        const took = performance.now() - started
+        assert.equal(notes(shown), 1, shown)
+        assert.ok(shown.includes(RULE.text), shown)
+        assert.ok(took < 2300, `took ${took} ms`)
+        assert.equal(notes(text(await hook('PostToolUse'))), 0)
+      }))
+
     // Copilot CLI's start (resumeKeepsText false) has no limit.
     if (resumeKeepsText)
       test(`${label}: such a note without room is named, and the rules stay whole`, () =>
@@ -1585,6 +1605,33 @@ export function hookRunnerRulesTests({
           state.stallReports = state.stallListing = false
           await hook('PostToolUse', agent)
           assert.equal(state.reports[0]?.kind, 'compact')
+        }))
+
+    for (const [name, tool_name, tool_input] of [
+      ['PostToolUse', 'Bash', { command: 'npm test' }],
+      ...(preTool
+        ? [
+            ['PreToolUse', 'Bash', { command: 'npm test' }],
+            ['PreToolUse', 'Edit', { file_path: 'a.txt', new_string: 'b' }]
+          ]
+        : [])
+    ])
+      test(`${label}: ${name} (${tool_name}) sends a report that hangs once`, () =>
+        withHooks(async ({ state, hook }) => {
+          state.stalled = true
+          await hook('SessionEnd')
+          await hook('PreCompact')
+          Object.assign(state, { stalled: false, stallReports: true })
+          // The next hook is a new process and tries again.
+          for (let i = 0; i < 2; i++) {
+            state.log.length = 0
+            const call = { tool_name, tool_input }
+            const shown = text(await hook(name, call))
+            const tries = state.log.filter((entry) => entry === 'report')
+            assert.equal(tries.length, 1)
+            assert.ok(shown.includes(RULE.text), shown)
+          }
+          assert.deepEqual(state.recorded, [])
         }))
 
     // The hook asks twice while the `end` ahead of the reset is unanswered.

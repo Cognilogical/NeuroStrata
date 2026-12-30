@@ -3057,6 +3057,19 @@ function dropPendingSessionEvent(projectRoot, id, now, owned) {
         return state;
     });
 }
+/** Brings the queue back to its limit, never at the cost of `keepId`. */
+function trimPendingSessionEvents(projectRoot, keepId, owned) {
+    mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
+        const queued = current?.pending_events;
+        const kept = livePendingEvents(queued, Date.now(), SESSION_EVENT_PENDING_MAX, undefined, owned, keepId);
+        if (!Array.isArray(queued) || kept.length === queued.length)
+            return undefined;
+        return { ...current, pending_events: kept };
+    });
+}
+function warnExpiredReport(body) {
+    console.warn('[NeuroStrata] Dropped expired session report (past daemon trust window)', { kind: body.kind, session_id: body.session_id, event_id: body.event_id });
+}
 function pendingBody(e) {
     const excerpt = lastAssistantExcerpt(e.transcript_path);
     const body = e.body.occurred_at
@@ -3169,17 +3182,20 @@ export class NeuroStrataMCPClient {
     /** The last call to end ran into its time limit. In memory only: the next
      *  hook is a new process and asks again. */
     hangs = false;
-    /** Project folder with pending lifecycle reports to flush before next call. */
-    pendingRoot = null;
-    /** Project folder of the last flush. While one runs, `pendingRoot` is null,
-     *  but this folder's queue still holds what is not answered. */
-    flushedRoot = null;
+    /** Project folder whose queue of lifecycle reports this client sends. That
+     *  file alone tells which reports the daemon may not have yet. */
+    queueRoot = null;
+    /** The queue may hold a report that no flush is sending. */
+    flushDue = false;
+    /** Reports sent but not answered yet, by id. */
+    sending = new Map();
+    /** Reports not to send again before `retryOtherReports`, by id: those that
+     *  got no answer in time, and other sessions' reports that failed at all. */
+    failedReports = new Map();
+    /** Sessions with a report that the queue file did not take. */
+    unsaved = new Set();
     /** The last flush before a call; it can outlast that call's time limit. */
     lastFlush = Promise.resolve();
-    /** How another session's report failed since the last `retryOtherReports`. */
-    othersFailed = null;
-    /** Lifecycle reports sent but not answered yet, or not in the queue yet. */
-    reportsInFlight = new Set();
     /** Daemon context epoch last seen per bounded session key.
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
@@ -3237,20 +3253,29 @@ export class NeuroStrataMCPClient {
      *  in `callers` first; false if any remain. Does not wait for a flush that
      *  runs already. */
     async flushWatchedSessionEvents(...callers) {
-        if (this.pendingRoot === null)
+        if (this.queueRoot === null || !this.flushDue)
             return true;
         if (hookReplyIsOut)
             return false;
-        const flush = this.sendQueuedReports(this.pendingRoot, callers);
+        const flush = this.sendQueuedReports(this.queueRoot, callers);
         this.lastFlush = flush;
         return (await flush) === 'sent';
     }
-    /** Waits at most `timeoutMs` for the answer to a queued start of this session
-     *  that is in flight: it can name a handoff note. */
+    /** Waits at most `timeoutMs` for a flush that still has a start of this
+     *  session to send: its answer can name a handoff note. */
     async startAnswered(sessionId, timeoutMs) {
-        const inFlight = [...this.reportsInFlight].some((body) => body.kind === 'start' && body.session_id === sessionId);
-        if (inFlight)
+        const queued = this.sending.size > 0 && this.queuedReports();
+        if (queued &&
+            queued.some((b) => b.kind === 'start' && b.session_id === sessionId))
             await finishedWithin(this.lastFlush, timeoutMs);
+    }
+    /** This client's reports in the queue file; null when it can't be read. */
+    queuedReports() {
+        if (this.queueRoot === null)
+            return [];
+        const owned = (e) => this.ownsReport(e);
+        const queued = readPendingSessionEvents(this.queueRoot, Date.now(), Number.POSITIVE_INFINITY, owned);
+        return queued && queued.filter(owned).map((e) => e.body);
     }
     /** `timeoutMs` bounds the whole call, queued reports included; without it
      *  the request alone has the client's own timeout. `skipReports` leaves
@@ -3305,31 +3330,40 @@ export class NeuroStrataMCPClient {
     }
     /** Send one lifecycle report as MCP tool call; never throws. */
     async postSessionEvent(body) {
-        this.reportsInFlight.add(body);
-        try {
-            return await this.postSessionEventOnce(body);
-        }
-        finally {
-            this.reportsInFlight.delete(body);
-        }
+        return this.postSessionEventOnce(body);
     }
-    /** True when a report other than an end is queued or in flight for this
-     *  session or agent (for any, without a session), so the daemon may not have
-     *  its reset yet, or when that is not known: the queue can't be read, or
-     *  `timeoutMs` ran out. */
+    /** Sends the report `id`, or waits with whoever is sending it already. */
+    sendOnce(id, body, others = false) {
+        let sending = this.sending.get(id);
+        if (!sending) {
+            sending = this.postSessionEvent(body)
+                .then((result) => {
+                const failed = !result.ok && sessionEventRetriable(result.status);
+                if (failed && (this.hangs || others))
+                    this.failedReports.set(id, { result, hung: this.hangs });
+                return result;
+            })
+                .finally(() => this.sending.delete(id));
+            this.sending.set(id, sending);
+        }
+        return sending;
+    }
+    /** True when the queue holds a report other than an end for this session or
+     *  agent (for any, without a session), so the daemon may not have its reset
+     *  yet, or when that is not known: the queue can't be read, a report could
+     *  not be put there, or `timeoutMs` ran out. */
     async recallEpochUnsure(sessionId, agentId, timeoutMs) {
         const flushed = this.flushWatchedSessionEvents(sessionId, agentId);
         if (!(await finishedWithin(flushed, timeoutMs)))
             return true;
-        const names = ({ kind, session_id: id }) => kind !== 'end' && (!sessionId || id === sessionId || id === agentId);
-        if ([...this.reportsInFlight].some(names))
+        const names = (id) => !sessionId || id === sessionId || id === agentId;
+        if ([...this.unsaved].some(names))
             return true;
-        const root = this.pendingRoot ?? (this.reportsInFlight.size ? this.flushedRoot : null);
-        if (root === null)
-            return false;
-        const owned = (e) => this.ownsReport(e);
-        const queued = readPendingSessionEvents(root, Date.now(), Number.POSITIVE_INFINITY, owned);
-        return queued?.some((e) => owned(e) && names(e.body)) ?? true;
+        const unsure = this.queuedReports()?.some((b) => b.kind !== 'end' && names(b.session_id)) ?? true;
+        // Another process can have left it there.
+        if (unsure && this.sending.size === 0)
+            this.flushDue = true;
+        return unsure;
     }
     /** The daemon's context epoch this process last saw for a session, if
      *  any. Unknown after a restart: the touch then sends no known_epoch and
@@ -3388,73 +3422,70 @@ export class NeuroStrataMCPClient {
             clearTimeout(timer);
         }
     }
-    /** Send report after queued ones; persist before post, drop only on non-retriable answer. */
+    /** Sends a report after those queued before it. */
     async sendSessionEvent(rawBody, projectRoot, transcriptPath) {
+        return this.queueSessionEvent(rawBody, projectRoot, transcriptPath)();
+    }
+    /** Puts a report into the queue file at once and returns what sends it. It
+     *  leaves the file when the daemon answered it or it is too old, so a runner
+     *  killed in between loses nothing (issue #767 / neurostrata-a6q2). */
+    queueSessionEvent(rawBody, projectRoot, transcriptPath) {
         // Carry event time + stable identity for replay-vs-real-end detection.
         const body = {
             ...rawBody,
             occurred_at: rawBody.occurred_at || new Date().toISOString(),
             event_id: rawBody.event_id || randomUUID()
         };
+        const { event_id: id, session_id: session } = body;
         const now = Date.now();
         const auth = sessionEventAuthBinding(this.endpoint, this.token);
-        // At cap, flush older reports first; if still full of foreign-bound reports, keep over cap.
-        let entry = null;
-        const atCap = () => (readPendingSessionEvents(projectRoot, now)?.length ?? 0) >=
-            SESSION_EVENT_PENDING_MAX;
-        const sessions = reportSessions(body);
-        const pendingAtCap = atCap();
-        if (pendingAtCap) {
-            // Not in the queue yet, so a rules call must see it here.
-            this.reportsInFlight.add(body);
-            const wait = await this.mustWait(projectRoot, sessions).finally(() => this.reportsInFlight.delete(body));
-            if (wait) {
-                const queued = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, SESSION_EVENT_PENDING_MAX, !this.token);
-                if (queued)
-                    this.pendingRoot = projectRoot;
-                return { ok: false, status: 0 };
+        const save = (cap) => enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, cap, !this.token) !== null;
+        const owned = (e) => this.ownsReport(e);
+        // One over the limit: the flush before the send may make room.
+        let saved = save(SESSION_EVENT_PENDING_MAX + 1);
+        this.queueRoot = projectRoot;
+        const current = () => bodyAtAge({ at: now, body }, Date.now());
+        if (!saved && body.kind !== 'end' && current())
+            this.unsaved.add(session);
+        const keep = (result) => {
+            if (saved)
+                trimPendingSessionEvents(projectRoot, id, owned);
+            else if ((saved = save(SESSION_EVENT_PENDING_MAX)))
+                this.unsaved.delete(session);
+            this.flushDue = true;
+            // Compact clears stale pre-compaction handoffs even when it waits.
+            rememberStartHandoffs(body, result);
+            return result;
+        };
+        const done = (result) => {
+            if (saved)
+                dropPendingSessionEvent(projectRoot, id, Date.now(), owned);
+            // An answered reset covers an older one that was never saved.
+            if (body.kind !== 'end')
+                this.unsaved.delete(session);
+            return result;
+        };
+        return async () => {
+            const left = await this.sendQueuedReports(projectRoot, reportSessions(body), saved ? id : undefined);
+            const unsent = { ok: false, status: 0 };
+            // A flush sent it while it waited, and kept its handoffs.
+            if (left === 'gone')
+                return unsent;
+            if (left === 'own' || left === 'no_answer')
+                return keep(unsent);
+            // The flush above may have waited on slow answers: a report past the
+            // window is dropped, not sent for the daemon to stamp at receipt.
+            const aged = current();
+            if (!aged) {
+                warnExpiredReport(body);
+                return done({ ok: false, status: 410 });
             }
-        }
-        const stillAtCap = pendingAtCap && atCap();
-        // Persist before posting: a runner killed mid-request must not lose
-        // the report (issue #767 / neurostrata-a6q2).
-        entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX, !this.token);
-        if (await this.mustWait(projectRoot, sessions, entry?.id)) {
-            if (entry)
-                this.pendingRoot = projectRoot;
-            return { ok: false, status: 0 };
-        }
-        // The flush above may have waited on slow answers: a report past the
-        // window is dropped, not sent for the daemon to stamp at receipt.
-        const aged = bodyAtAge({ at: now, body }, Date.now());
-        if (!aged) {
-            console.warn('[NeuroStrata] Dropped expired session report (past daemon trust window)', {
-                kind: body.kind,
-                session_id: body.session_id,
-                event_id: body.event_id
-            });
-            if (entry)
-                dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) => this.ownsReport(e));
-            return { ok: false, status: 410 };
-        }
-        const result = await this.postSessionEvent(aged);
-        // Compact clears stale pre-compaction handoffs even on retriable failure;
-        // a later successful flush stores fresh handoffs.
-        rememberStartHandoffs(body, result);
-        if (entry) {
-            if (result.ok || !sessionEventRetriable(result.status)) {
-                dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) => this.ownsReport(e));
-            }
-            else {
-                this.pendingRoot = projectRoot;
-            }
-        }
-        else if (!result.ok && sessionEventRetriable(result.status)) {
-            // Best effort: persist failed before the post, so try once more.
-            if (queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath, auth, !this.token))
-                this.pendingRoot = projectRoot;
-        }
-        return result;
+            const result = await this.sendOnce(id, aged);
+            if (!result.ok && sessionEventRetriable(result.status))
+                return keep(result);
+            rememberStartHandoffs(body, result);
+            return done(result);
+        };
     }
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
@@ -3462,7 +3493,7 @@ export class NeuroStrataMCPClient {
      * is still retriable (see sessionEventRetriable); that report and the
      * later ones stay. The reports of `callers` go before all others, with those
      * of the sessions they replace or are replaced by. The call first
-     * clears `othersFailed`, so other sessions' reports are tried again. Each
+     * clears `failedReports`, so all are tried again. Each
      * request has its own SESSION_EVENT_TIMEOUT_MS, so a flush of several
      * reports can take longer. A report is not resent
      * once the daemon answered it 2xx, except for a reply `error` or an older
@@ -3474,31 +3505,28 @@ export class NeuroStrataMCPClient {
         this.retryOtherReports();
         return (await this.sendQueuedReports(projectRoot, callers)) === 'sent';
     }
-    /** Whether a report of `sessions` must stay queued: an earlier one of theirs
-     *  did not get through, or the daemon gave another one no answer. */
-    async mustWait(projectRoot, sessions, excludeId) {
-        const left = await this.sendQueuedReports(projectRoot, sessions, excludeId);
-        return left === 'own' || left === 'no_answer';
-    }
-    /** Lets the next flush try other sessions' reports again. A process that
-     *  serves one hook never needs it. */
+    /** Lets the next flush try failed reports again. A process that serves one
+     *  hook needs it only for a call that the agent makes to NeuroStrata. */
     retryOtherReports() {
-        this.othersFailed = null;
+        this.failedReports.clear();
     }
     /**
      * As `flushSessionEvents`; tells what stopped it: a report of `callers`,
      * another one that the daemon answered with an error, or no usable answer.
-     * After another one failed, only those of `callers` are sent until
-     * `retryOtherReports`: each call of a hook would pay for the same failure.
-     * `excludeId` skips one entry that the caller is already sending, so the
-     * same report is not posted twice in one call while still letting earlier
-     * pending reports go first.
+     * A flush stops at a report in `failedReports` instead of sending it again:
+     * each call of a hook would pay for the same failure. A report of `callers`
+     * is sent again if its failure was quick.
+     * `newId` is an entry that the caller is about to send: only earlier ones go
+     * out, those of `callers` in any case. `gone`: it is no longer queued.
      */
-    async sendQueuedReports(projectRoot, callers, excludeId) {
+    async sendQueuedReports(projectRoot, callers, newId) {
         const now = Date.now();
         const owned = (e) => this.ownsReport(e);
         const pending = readPendingSessionEvents(projectRoot, now, Number.POSITIVE_INFINITY, owned);
-        const queued = (pending ?? []).filter((e) => owned(e) && !(excludeId && e.id === excludeId));
+        const end = newId ? pending?.findIndex((e) => e.id === newId) : undefined;
+        if (end === -1)
+            return 'gone';
+        const queued = (pending ?? []).slice(0, end).filter(owned);
         const own = new Set(callers);
         const isOwn = (e) => reportSessions(e.body).some((id) => own.has(id));
         // A replaced session can itself have replaced one.
@@ -3510,16 +3538,19 @@ export class NeuroStrataMCPClient {
         }
         const others = queued.filter((e) => !isOwn(e));
         // An unread queue may still hold a reset.
-        this.pendingRoot = pending === null ? projectRoot : null;
-        this.flushedRoot = projectRoot;
+        this.queueRoot = projectRoot;
+        this.flushDue = pending === null;
         // Only reports queued under this client's authority go out with its
         // token (P2-11): a planted or missing-auth entry is never delivered by a
         // tokened client. Legacy no-auth entries are accepted only for no-token
         // clients (cannot bypass a real token binding).
         for (const e of [...queued.filter(isOwn), ...others]) {
-            if (this.othersFailed && !isOwn(e)) {
-                this.pendingRoot = projectRoot;
-                return this.othersFailed;
+            const failed = this.failedReports.get(e.id);
+            if (failed && (!isOwn(e) || (failed.hung && !newId))) {
+                this.flushDue = true;
+                if (isOwn(e))
+                    return 'own';
+                return failed.result.answered ? 'others' : 'no_answer';
             }
             // The body is built first (its excerpt is read from the transcript,
             // which can stall), then the age is checked right before the send:
@@ -3529,24 +3560,20 @@ export class NeuroStrataMCPClient {
             const at = Date.now();
             const body = bodyAtAge({ at: e.at, body: whole }, at);
             if (!body) {
-                console.warn('[NeuroStrata] Dropped expired session report (past daemon trust window)', {
-                    kind: e.body?.kind,
-                    session_id: e.body?.session_id,
-                    event_id: e.body?.event_id
-                });
+                warnExpiredReport(e.body);
                 dropPendingSessionEvent(projectRoot, e.id, at, owned);
                 continue;
             }
-            const result = await this.postSessionEvent(body);
+            const result = await this.sendOnce(e.id, body, !isOwn(e));
             // A compact clears stale pre-compaction handoffs even when delivery is
             // deferred/retried; a later successful retry may store fresh handoffs.
             if (e.body.kind === 'compact')
                 rememberStartHandoffs(e.body, result);
             if (!result.ok && sessionEventRetriable(result.status)) {
-                this.pendingRoot = projectRoot;
+                this.flushDue = true;
                 if (isOwn(e))
                     return 'own';
-                return (this.othersFailed = result.answered ? 'others' : 'no_answer');
+                return result.answered ? 'others' : 'no_answer';
             }
             dropPendingSessionEvent(projectRoot, e.id, now, owned);
             if (e.body.kind !== 'compact')
@@ -3556,7 +3583,8 @@ export class NeuroStrataMCPClient {
     }
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot) {
-        this.pendingRoot = projectRoot;
+        this.queueRoot = projectRoot;
+        this.flushDue = true;
     }
     async listToolNames(timeoutMs) {
         const id = ++this.requestId;
@@ -9831,16 +9859,7 @@ export async function sessionContextHandler(event, config) {
                 kind: 'start'
             };
             claimStartReport(sessionId);
-            const work = queueOpenCodeReport(async () => {
-                try {
-                    const result = await mcpClient.sendSessionEvent(body, folder);
-                    rememberStartHandoffs(body, result);
-                }
-                catch {
-                    // fail-soft: start handoff delivery never blocks context
-                }
-            });
-            trackPendingStartReport(sessionId, work);
+            trackPendingStartReport(sessionId, queueOpenCodeReport(mcpClient.queueSessionEvent(body, folder)));
         }
         if (pendingStartReports.has(sessionId)) {
             await awaitPendingStartReport(sessionId);
@@ -9974,13 +9993,7 @@ export async function sessionCompactionHandler(event, config) {
             kind: 'compact',
             ...(sessionParents.has(sessionId) ? { recall_only: true } : {})
         };
-        const report = queueOpenCodeReport(async () => {
-            const result = await mcpClient
-                .sendSessionEvent(body, folder)
-                .catch(() => undefined);
-            if (result)
-                rememberStartHandoffs(body, result);
-        });
+        const report = queueOpenCodeReport(mcpClient.queueSessionEvent(body, folder));
         trackCompactionReport(sessionId, report);
         await awaitCompactionReport(sessionId);
     }
@@ -11758,12 +11771,7 @@ export async function watchOpenCodeSessions(stream, folder, sessionDir = folder)
             }
             if (body.kind === 'start' && !claimStartReport(body.session_id))
                 continue;
-            const report = queueOpenCodeReport(async () => {
-                const result = await client.sendSessionEvent(body, folder);
-                // Non-start reports must not clear start handoffs that have not
-                // yet been shown; once-only display is handled by take/inject.
-                rememberStartHandoffs(body, result);
-            });
+            const report = queueOpenCodeReport(client.queueSessionEvent(body, folder));
             if (body.kind === 'start')
                 trackPendingStartReport(body.session_id, report);
             if (body.kind === 'compact')

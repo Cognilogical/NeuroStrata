@@ -377,17 +377,20 @@ export declare class NeuroStrataMCPClient {
     /** The last call to end ran into its time limit. In memory only: the next
      *  hook is a new process and asks again. */
     hangs: boolean;
-    /** Project folder with pending lifecycle reports to flush before next call. */
-    private pendingRoot;
-    /** Project folder of the last flush. While one runs, `pendingRoot` is null,
-     *  but this folder's queue still holds what is not answered. */
-    private flushedRoot;
+    /** Project folder whose queue of lifecycle reports this client sends. That
+     *  file alone tells which reports the daemon may not have yet. */
+    private queueRoot;
+    /** The queue may hold a report that no flush is sending. */
+    private flushDue;
+    /** Reports sent but not answered yet, by id. */
+    private readonly sending;
+    /** Reports not to send again before `retryOtherReports`, by id: those that
+     *  got no answer in time, and other sessions' reports that failed at all. */
+    private readonly failedReports;
+    /** Sessions with a report that the queue file did not take. */
+    private readonly unsaved;
     /** The last flush before a call; it can outlast that call's time limit. */
     private lastFlush;
-    /** How another session's report failed since the last `retryOtherReports`. */
-    private othersFailed;
-    /** Lifecycle reports sent but not answered yet, or not in the queue yet. */
-    private readonly reportsInFlight;
     /** Daemon context epoch last seen per bounded session key.
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
@@ -420,9 +423,11 @@ export declare class NeuroStrataMCPClient {
      *  in `callers` first; false if any remain. Does not wait for a flush that
      *  runs already. */
     flushWatchedSessionEvents(...callers: (string | null | undefined)[]): Promise<boolean>;
-    /** Waits at most `timeoutMs` for the answer to a queued start of this session
-     *  that is in flight: it can name a handoff note. */
+    /** Waits at most `timeoutMs` for a flush that still has a start of this
+     *  session to send: its answer can name a handoff note. */
     startAnswered(sessionId: string, timeoutMs: number): Promise<void>;
+    /** This client's reports in the queue file; null when it can't be read. */
+    private queuedReports;
     /** `timeoutMs` bounds the whole call, queued reports included; without it
      *  the request alone has the client's own timeout. `skipReports` leaves
      *  queued reports to the next call, for one whose answer they can't change.
@@ -431,10 +436,12 @@ export declare class NeuroStrataMCPClient {
     callTool(name: string, args: unknown, timeoutMs?: number, skipReports?: boolean, controller?: AbortController): Promise<string>;
     /** Send one lifecycle report as MCP tool call; never throws. */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
-    /** True when a report other than an end is queued or in flight for this
-     *  session or agent (for any, without a session), so the daemon may not have
-     *  its reset yet, or when that is not known: the queue can't be read, or
-     *  `timeoutMs` ran out. */
+    /** Sends the report `id`, or waits with whoever is sending it already. */
+    private sendOnce;
+    /** True when the queue holds a report other than an end for this session or
+     *  agent (for any, without a session), so the daemon may not have its reset
+     *  yet, or when that is not known: the queue can't be read, a report could
+     *  not be put there, or `timeoutMs` ran out. */
     recallEpochUnsure(sessionId?: string | null, agentId?: string | null, timeoutMs?: number): Promise<boolean>;
     /** The daemon's context epoch this process last saw for a session, if
      *  any. Unknown after a restart: the touch then sends no known_epoch and
@@ -447,15 +454,19 @@ export declare class NeuroStrataMCPClient {
      *  through callTool, which flushes pending reports first. One abort
      *  covers the headers and the body. */
     private postSessionEventOnce;
-    /** Send report after queued ones; persist before post, drop only on non-retriable answer. */
+    /** Sends a report after those queued before it. */
     sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
+    /** Puts a report into the queue file at once and returns what sends it. It
+     *  leaves the file when the daemon answered it or it is too old, so a runner
+     *  killed in between loses nothing (issue #767 / neurostrata-a6q2). */
+    queueSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): () => Promise<SessionEventResult>;
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
      * from the file once the daemon answers it. Returns false when a report
      * is still retriable (see sessionEventRetriable); that report and the
      * later ones stay. The reports of `callers` go before all others, with those
      * of the sessions they replace or are replaced by. The call first
-     * clears `othersFailed`, so other sessions' reports are tried again. Each
+     * clears `failedReports`, so all are tried again. Each
      * request has its own SESSION_EVENT_TIMEOUT_MS, so a flush of several
      * reports can take longer. A report is not resent
      * once the daemon answered it 2xx, except for a reply `error` or an older
@@ -464,20 +475,17 @@ export declare class NeuroStrataMCPClient {
      * repeated start, compact or clear starts the recall epoch over again).
      */
     flushSessionEvents(projectRoot: string, ...callers: (string | null | undefined)[]): Promise<boolean>;
-    /** Whether a report of `sessions` must stay queued: an earlier one of theirs
-     *  did not get through, or the daemon gave another one no answer. */
-    private mustWait;
-    /** Lets the next flush try other sessions' reports again. A process that
-     *  serves one hook never needs it. */
+    /** Lets the next flush try failed reports again. A process that serves one
+     *  hook needs it only for a call that the agent makes to NeuroStrata. */
     retryOtherReports(): void;
     /**
      * As `flushSessionEvents`; tells what stopped it: a report of `callers`,
      * another one that the daemon answered with an error, or no usable answer.
-     * After another one failed, only those of `callers` are sent until
-     * `retryOtherReports`: each call of a hook would pay for the same failure.
-     * `excludeId` skips one entry that the caller is already sending, so the
-     * same report is not posted twice in one call while still letting earlier
-     * pending reports go first.
+     * A flush stops at a report in `failedReports` instead of sending it again:
+     * each call of a hook would pay for the same failure. A report of `callers`
+     * is sent again if its failure was quick.
+     * `newId` is an entry that the caller is about to send: only earlier ones go
+     * out, those of `callers` in any case. `gone`: it is no longer queued.
      */
     private sendQueuedReports;
     /** Bind the folder whose pending reports go out before the next call. */
