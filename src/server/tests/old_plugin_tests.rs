@@ -122,13 +122,14 @@ async fn an_open_old_window_gets_corrected_added_and_retired_rules() {
     assert!(!shown.concat().contains("room 5"), "{shown:?}");
 }
 
-/// A write refreshes an old plugin's files and wires nothing. For a Copilot
-/// installation from before postToolUse was wired, the next snapshot adds that
-/// hook to the hooks file it has.
+/// A write that refreshes an old plugin's files adds postToolUse to the hooks
+/// file of a Copilot installation from before that hook was wired, and keeps
+/// the user's own entries. Without a hooks file it makes none, and it leaves
+/// another harness's wiring alone.
 #[tokio::test]
 // As above: the test lock is held across the whole test.
 #[allow(clippy::await_holding_lock)]
-async fn a_snapshot_wires_post_tool_use_for_an_old_copilot_installation() {
+async fn a_write_wires_post_tool_use_for_an_old_copilot_installation() {
     use crate::task::harness_plugins::{auto_install_detected_plugins, ConfigNamespace};
     let _env_guard = crate::daemon::project_root_env_test_lock();
     let _home = crate::rebac::tests::HomeGuard::empty();
@@ -149,11 +150,21 @@ async fn a_snapshot_wires_post_tool_use_for_an_old_copilot_installation() {
     };
     let mut old = hooks();
     assert!(old["hooks"]["sessionStart"].is_array(), "{old}");
-    old["hooks"].as_object_mut().unwrap().remove("postToolUse");
+    let own = json!({ "type": "command", "bash": "./mine.sh", "powershell": "./mine.ps1" });
+    let old_hooks = old["hooks"].as_object_mut().unwrap();
+    old_hooks.remove("postToolUse");
+    old_hooks["sessionStart"]
+        .as_array_mut()
+        .unwrap()
+        .push(own.clone());
+    old_hooks.insert("preToolUse".into(), json!([own]));
     std::fs::write(&hooks_file, old.to_string()).unwrap();
+    let codex_bundle = root.join(".NeuroStrata/plugins/codex/dist/index.js");
+    std::fs::create_dir_all(codex_bundle.parent().unwrap()).unwrap();
     let bundle = root.join(".NeuroStrata/plugins/github-cli/dist/index.js");
     let old_bundle = "export function workingSetInjection() {}\n";
     std::fs::write(&bundle, old_bundle).unwrap();
+    std::fs::write(&codex_bundle, old_bundle).unwrap();
 
     let store: Arc<dyn VectorStore> = Arc::new(
         crate::store::LadybugStore::for_testing(tmp.path().join("db"), StubEmbedder.dimensions())
@@ -168,19 +179,37 @@ async fn a_snapshot_wires_post_tool_use_for_an_old_copilot_installation() {
     let reply =
         crate::handlers::archive_memory::handle_archive_memory(archive, store.clone(), quiet_bus())
             .await;
-    assert_ne!(
-        std::fs::read_to_string(&bundle).unwrap(),
-        old_bundle,
-        "{reply}"
-    );
-    assert!(hooks()["hooks"].get("postToolUse").is_none(), "{}", hooks());
-
-    handle_get_snapshot(args, store).await.expect("snapshot");
+    for bundle in [&bundle, &codex_bundle] {
+        let text = std::fs::read_to_string(bundle).unwrap();
+        assert_ne!(text, old_bundle, "{bundle:?}: {reply}");
+    }
     let wired = hooks();
     let entries = wired["hooks"]["postToolUse"].as_array();
     assert_eq!(entries.map(Vec::len), Some(1), "{wired}");
+    assert!(wired["hooks"]["preToolUse"]
+        .as_array()
+        .unwrap()
+        .contains(&own));
     assert_eq!(
         wired["hooks"]["sessionStart"], old["hooks"]["sessionStart"],
         "{wired}"
     );
+    assert!(!root.join(".codex").exists(), "Codex was wired");
+}
+
+/// The same write makes no hooks file where there is none.
+#[test]
+fn a_refresh_makes_no_copilot_hooks_file() {
+    use crate::task::harness_plugins::refresh_installed_plugin_files;
+    let _home = crate::rebac::tests::HomeGuard::empty();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    let bundle = root.join(".NeuroStrata/plugins/github-cli/dist/index.js");
+    std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(root.join(".github/hooks")).unwrap();
+    std::fs::write(&bundle, "old").unwrap();
+    let warnings = refresh_installed_plugin_files(&root);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_ne!(std::fs::read_to_string(&bundle).unwrap(), "old");
+    assert!(!root.join(".github/hooks/neurostrata.json").exists());
 }

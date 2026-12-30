@@ -1752,8 +1752,9 @@ pub(crate) fn old_plugin_may_still_run(root: &Path, now: std::time::Instant) -> 
 
 /// Writes the current files of every harness plugin that has a bundle in
 /// `root`, and of the shared core, whether or not the harness is in use.
-/// Wires nothing: no harness config, nothing outside the plugins folder.
-fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
+/// Outside the plugins folder it only repairs an existing Copilot hooks file
+/// ([`COPILOT_HOOKS_REL`]); it makes no harness config and changes no other.
+pub(crate) fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
     if root == Path::new("/tmp") {
         return warnings;
@@ -1765,7 +1766,16 @@ fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
             .join(harness)
             .join("dist/index.js");
         if std::fs::symlink_metadata(bundle).is_ok() {
-            write_harness_files(root, harness, &mut warnings);
+            let files = write_harness_files(root, harness, &mut warnings);
+            // An installation from before postToolUse was wired has no later
+            // hook to bring a corrected rule. Its own hooks file is repaired
+            // only once the files that handle the event are in place.
+            if let Some(files) = files.filter(|f| {
+                *harness == "github-cli" && f.all_written && root.join(COPILOT_HOOKS_REL).exists()
+            }) {
+                let runner = plain_abs_path(&files.runner);
+                wire_copilot_hooks(root, &runner, GITHUB_CLI_INDEX_JS, &mut warnings);
+            }
         }
     }
     warnings
