@@ -911,7 +911,7 @@ pub(crate) enum TaskCommands {
 
         /// Gate this commit instead of the checkout: the doc gate takes the
         /// changed paths and added lines only from the committed range ending
-        /// at it, and reads the manifest and target docs as committed there.
+        /// at it, and runs its file checks on that commit's own docs/ folder.
         /// The pre-push hook passes each pushed ref's commit (#1076).
         #[arg(long)]
         rev: Option<String>,
@@ -14254,7 +14254,9 @@ async fn run() -> anyhow::Result<()> {
                     match outcome {
                         Ok(mut violations) => {
                             let doc_root = doc_gate_root(gate_rev.is_some(), &cwd, git_toplevel());
-                            if strict && doc_root.join("docs").join("manifest.json").is_file() {
+                            if strict
+                                && crate::doc_gate::manifest_present(&doc_root, gate_rev.as_ref())
+                            {
                                 let doc_report = crate::doc_gate::evaluate_doc_gate_at(
                                     &doc_root,
                                     None,
