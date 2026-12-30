@@ -47425,8 +47425,9 @@ mod tests {
         assert!(parsed.get("stale").is_some(), "legacy `stale` key retained");
     }
 
-    /// task_validate reports the broken-link check and the shape check from
-    /// the rows it listed: one link to nothing, one link of the wrong role.
+    /// task_validate reports both the broken-link check and the shape check
+    /// (which uses the rows task_validate listed): one link to nothing, one
+    /// link of the wrong role.
     #[tokio::test]
     async fn task_validate_reports_broken_links_and_role_mismatches() {
         let store = store_with_namespace("LinkProj").await;

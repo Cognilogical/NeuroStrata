@@ -389,6 +389,69 @@ async fn a_failed_read_in_one_chunk_does_not_fail_the_next() {
         .unwrap();
 }
 
+/// When every read fails, the link check gives up after a few single reads
+/// in a row instead of trying every id, and every link is `unresolvable`.
+#[tokio::test]
+async fn the_link_check_gives_up_when_every_read_fails() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            let targets: Vec<String> = (0..TARGET_LOOKUP_BATCH * 2 + 200)
+                .map(|i| format!("other::a{i:04}"))
+                .collect();
+            let reads = std::cell::Cell::new(0);
+            let resolutions = resolve_declared_targets_with(
+                conn,
+                "probe",
+                Ok(0),
+                targets.iter().map(String::as_str),
+                |_, _| {
+                    reads.set(reads.get() + 1);
+                    anyhow::bail!("the store is broken")
+                },
+            );
+            assert!(targets.iter().all(|t| matches!(
+                resolutions[t.as_str()],
+                crate::traits::TargetResolution::Failed(_)
+            )));
+            assert_eq!(reads.get(), 1 + SINGLE_READ_FAILURES_TO_GIVE_UP);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// On a store whose generation read fails, the broken-link check reports a
+/// path link as `unresolvable` and still finds a link that exists as written.
+#[tokio::test]
+async fn a_failed_generation_read_reaches_the_link_check() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            for (id, metadata) in [
+                ("target", "{}"),
+                ("source", r#"{"related_to": ["target", "src/a.rs"]}"#),
+            ] {
+                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: 'fact', metadata: '{metadata}'}})"))?;
+            }
+            conn.query("ALTER TABLE IngestGeneration DROP active_generation")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let reply = store.dangling_edges("probe").await.unwrap();
+    let broken: Vec<(&str, &str)> = reply
+        .iter()
+        .map(|e| {
+            (
+                e["declared_target"].as_str().unwrap(),
+                e["reason"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(broken, [("src/a.rs", "unresolvable")], "{reply:?}");
+}
+
 /// The keyed lookup reads the table on its primary key, not with a scan.
 #[tokio::test]
 async fn link_targets_are_looked_up_on_the_primary_key() {

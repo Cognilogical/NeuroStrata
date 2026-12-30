@@ -729,8 +729,6 @@ use self::edges::metadata_claims_vault_provenance;
 #[cfg(test)]
 use self::edges::parse_edge_specs;
 use self::edges::pick_declared_target;
-#[cfg(test)]
-use self::edges::read_in_batches;
 use self::edges::reconcile_contains_parents_on;
 use self::edges::reconcile_declared_edges_on;
 use self::edges::resolve_declared_targets;
@@ -747,6 +745,8 @@ pub use self::edges::EdgeSpec;
 use self::edges::LinkedNode;
 use self::edges::ProvenancedEdge;
 use self::edges::WriteShapeWarning;
+#[cfg(test)]
+use self::edges::SINGLE_READ_FAILURES_TO_GIVE_UP;
 #[cfg(test)]
 use self::edges::TARGET_LOOKUP_BATCH;
 #[cfg(test)]

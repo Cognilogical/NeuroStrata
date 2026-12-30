@@ -1001,9 +1001,15 @@ pub(super) type BatchReads<T> = (
     Option<anyhow::Error>,
 );
 
+/// After this many single-id reads in a row fail, the rest are not tried.
+pub(super) const SINGLE_READ_FAILURES_TO_GIVE_UP: usize = 3;
+
 /// Reads `ids` in batches of `TARGET_LOOKUP_BATCH`. A failed batch of more
 /// than one id is read again one id at a time; a failed read of one id is
-/// final. With `keep_going` false it stops at the first id not read.
+/// final. Once `SINGLE_READ_FAILURES_TO_GIVE_UP` single reads in a row fail,
+/// every id left is marked unread with the last error, so a broken store
+/// does not cost one query per id. With `keep_going` false it stops at the
+/// first id not read.
 pub(super) fn read_in_batches<T>(
     conn: &Connection,
     ids: &[&str],
@@ -1013,26 +1019,51 @@ pub(super) fn read_in_batches<T>(
     let mut found = HashMap::new();
     let mut unread = HashMap::new();
     let mut batch_error = None;
+    let mut failures_in_a_row = 0;
+    let mut given_up: Option<String> = None;
     for batch in ids.chunks(TARGET_LOOKUP_BATCH) {
-        let error = match read_batch(conn, batch) {
-            Ok(rows) => {
-                found.extend(rows);
+        if given_up.is_none() {
+            match read_batch(conn, batch) {
+                Ok(rows) => {
+                    found.extend(rows);
+                    failures_in_a_row = 0;
+                    continue;
+                }
+                Err(error) if batch.len() > 1 => {
+                    batch_error.get_or_insert(error);
+                }
+                // A batch of one id was its single read.
+                Err(error) => {
+                    failures_in_a_row += 1;
+                    if failures_in_a_row >= SINGLE_READ_FAILURES_TO_GIVE_UP {
+                        given_up = Some(format!("{error:#}"));
+                    }
+                    unread.insert(batch[0].to_string(), error);
+                    if !keep_going {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        for id in batch {
+            if let Some(error) = &given_up {
+                unread.insert(id.to_string(), anyhow::anyhow!("{error}"));
                 continue;
             }
-            Err(error) => error,
-        };
-        if batch.len() == 1 {
-            unread.insert(batch[0].to_string(), error);
-        } else {
-            batch_error.get_or_insert(error);
-            for id in batch {
-                match read_batch(conn, std::slice::from_ref(id)) {
-                    Ok(rows) => found.extend(rows),
-                    Err(error) => {
-                        unread.insert(id.to_string(), error);
-                        if !keep_going {
-                            break;
-                        }
+            match read_batch(conn, std::slice::from_ref(id)) {
+                Ok(rows) => {
+                    found.extend(rows);
+                    failures_in_a_row = 0;
+                }
+                Err(error) => {
+                    failures_in_a_row += 1;
+                    if failures_in_a_row >= SINGLE_READ_FAILURES_TO_GIVE_UP {
+                        given_up = Some(format!("{error:#}"));
+                    }
+                    unread.insert(id.to_string(), error);
+                    if !keep_going {
+                        break;
                     }
                 }
             }
@@ -1075,8 +1106,9 @@ pub(super) fn linked_nodes_with(
 /// What each declared target of a namespace resolves to, for a check that reads
 /// every declaration at once. The rules are those of the single lookups: a
 /// qualified target counts as written, else as its path in this namespace; any
-/// other follows `resolve_target_on_write`. Those scan the table once per
-/// target; this looks every id up by key, the qualified targets first, so only
+/// other follows `resolve_target_on_write`. A qualified target found as written
+/// was already a key lookup; resolving a path scanned the table once per
+/// target. This looks every id up by key, the qualified targets first, so only
 /// the ones not found have their paths expanded. Paths are expanded and read
 /// about one batch at a time, and each target is judged by the reads of its
 /// own chunk. A chunk holds about one batch of candidates plus the full
@@ -1130,8 +1162,8 @@ pub(super) fn resolve_declared_targets_with<'a>(
         (found, unread)
     };
 
-    // Qualified targets, looked up as written. Their answers serve the paths
-    // below too, so each of these ids is read once.
+    // Qualified targets, looked up as written. Their answers are reused while
+    // paths are expanded, so apart from retries each of these ids is read once.
     let qualified: HashSet<&str> = targets
         .iter()
         .copied()

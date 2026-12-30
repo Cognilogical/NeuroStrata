@@ -1264,10 +1264,15 @@ impl LadybugStore {
             }
         }
         if !aliases.is_empty() {
-            let stored = aliases.iter().map(|(_, stored)| stored.clone()).collect();
-            let found = self.memory_types_by_id(stored).await?;
+            // As `get_row` does, read the asked id and its alias in one turn
+            // and prefer the asked one, which a writer may have added since.
+            let ids = aliases
+                .iter()
+                .flat_map(|(asked, stored)| [asked.clone(), stored.clone()])
+                .collect();
+            let found = self.memory_types_by_id(ids).await?;
             for (asked, stored) in aliases {
-                if let Some(memory_type) = found.get(&stored) {
+                if let Some(memory_type) = found.get(&asked).or_else(|| found.get(&stored)) {
                     types.insert(asked, memory_type.clone());
                 }
             }
