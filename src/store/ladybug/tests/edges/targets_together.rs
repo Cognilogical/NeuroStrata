@@ -521,6 +521,48 @@ async fn a_link_into_another_project_is_judged_by_its_target_type() {
     );
 }
 
+/// On a cold alias cache, loading the aliases can recover a row with no
+/// namespace that the first type read missed. The type read finds it, as
+/// `get` does, and the shape check judges a link to it.
+#[tokio::test]
+async fn a_row_recovered_by_the_alias_load_is_read_again() {
+    use crate::store::ladybug::tests::common::{insert_row, memory_ddl, open, seed};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy.lbug");
+    seed(
+        &db,
+        &memory_ddl("id"),
+        &[&insert_row("x", None, r#"{"namespace":"probe"}"#)],
+    );
+    let store = open(&db);
+    let row = serde_json::json!({
+        "content": "a fact", "user_id": "u", "location": "", "location_lines": "",
+        "memory_type": "fact", "metadata": { "extracted_from": ["x"] },
+    });
+    let row = SearchResult {
+        id: "declarer".to_string(),
+        score: 0.0,
+        payload: serde_json::from_value(row).unwrap(),
+        evidence: None,
+    };
+    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["id"] == "declarer" && w["field"] == "metadata.extracted_from"),
+        "{warnings:?}"
+    );
+    let (_, alone) = store.get("probe", "x").await.unwrap().expect("get finds x");
+    let types = store
+        .memory_types([("probe".to_string(), "x".to_string())].into())
+        .await
+        .unwrap();
+    assert_eq!(
+        types.get(&("probe".to_string(), "x".to_string())),
+        Some(&alone.memory_type)
+    );
+}
+
 /// The alias fallback prefers the asked id when both rows exist.
 #[test]
 fn the_asked_id_beats_its_alias() {

@@ -1250,7 +1250,9 @@ impl LadybugStore {
     /// the call, it matches `get` on namespace, id, alias and type; it reads
     /// no embeddings, so a corrupt embedding that fails `get` does not
     /// fail this. An id that still can't be read on its own is an error; a
-    /// failed staging check counts as no alias, as in `get`.
+    /// failed staging check counts as no alias, as in `get`. Every id the
+    /// first read missed is read again after the alias lookup, because loading
+    /// the aliases can recover a row with no namespace, as `get` would find.
     pub(super) async fn memory_types(
         &self,
         wanted: std::collections::BTreeSet<(String, String)>,
@@ -1259,27 +1261,34 @@ impl LadybugStore {
             .memory_types_by_id(wanted.iter().cloned().collect())
             .await?;
         // As in `get`: a row an older binary wrote is found through its alias.
-        let mut aliases = Vec::new();
+        let mut missing = Vec::new();
         for (namespace, id) in wanted {
             if namespace == QUARANTINE_NAMESPACE
                 || types.contains_key(&(namespace.clone(), id.clone()))
             {
                 continue;
             }
-            if let Some(stored) = self.resolve_legacy_alias(&namespace, &id).await? {
-                aliases.push(((namespace.clone(), id), (namespace, stored)));
-            }
+            let stored = self.resolve_legacy_alias(&namespace, &id).await?;
+            missing.push((
+                (namespace.clone(), id),
+                stored.map(|stored| (namespace, stored)),
+            ));
         }
-        if !aliases.is_empty() {
+        if !missing.is_empty() {
             // As `get_row` does, read the asked id and its alias in one turn
-            // and prefer the asked one, which a writer may have added since.
-            let ids = aliases
+            // and prefer the asked one, which a writer or the alias load may
+            // have added since.
+            let ids = missing
                 .iter()
-                .flat_map(|(asked, stored)| [asked.clone(), stored.clone()])
+                .flat_map(|(asked, stored)| std::iter::once(asked.clone()).chain(stored.clone()))
                 .collect();
             let found = self.memory_types_by_id(ids).await?;
-            for (asked, stored) in aliases {
-                if let Some(memory_type) = asked_else_alias(&found, &asked, &stored) {
+            for (asked, stored) in missing {
+                let memory_type = match &stored {
+                    Some(stored) => asked_else_alias(&found, &asked, stored),
+                    None => found.get(&asked),
+                };
+                if let Some(memory_type) = memory_type {
                     types.insert(asked, memory_type.clone());
                 }
             }

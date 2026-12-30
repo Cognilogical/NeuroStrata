@@ -169,7 +169,8 @@ async fn shape_warnings_yield_during_a_long_list() {
     store.shape_warnings_for("probe", &rows).await.unwrap();
     let seen = ticks.load(Ordering::Relaxed);
     ticker.abort();
-    // A lower bound: the ticker keeps getting turns all through the list.
+    // An aggregate lower bound on yields: it shows the check yielded about
+    // once per row overall, not that the ticker ran evenly throughout.
     assert!(
         seen >= rows.len() / 2,
         "the ticker ran {seen} times for {} rows",
