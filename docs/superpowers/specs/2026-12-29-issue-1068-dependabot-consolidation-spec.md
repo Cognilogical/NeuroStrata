@@ -201,3 +201,43 @@ A red test on the Task 1 head is the expected pre-landing witness for Group A, G
   - `bash scripts/remediation-eval.sh dependency-issue-1068` -> exits nonzero because those three assertions are red; capture the key failing output.
 - GREEN evidence after Tasks 2-4 and finalization: the same offline test command passes all five; `bash scripts/remediation-eval.sh dependency-issue-1068 --json <path>` exits 0 with PASS and zero ignored; full local gates include `cargo test --offline --locked --test dependency_tracked_upgrades -- --test-threads=1`, `cargo check --offline --locked --workspace --all-targets`, `python3 -I scripts/test_check_zstd_match.py`, `python3 scripts/check-zstd-match.py --root .` (prints `zstd-match: OK`, zstd 1.5.7 on both sides), plugin drift/core/typecheck/tests, and `git diff --check`.
 - Finalized disposition record (Task 5) states the landed versions for Group A (10), Group B (5), and Group D (1); deferred `zstd 0.14.6` with the `lbug` zstd 1.5.7 guard; deferred OpenSSL `0.10.83` / vendored `4.1.0`; accepted TypeScript 7.x divergence; untouched #1031 `tokio` and the 9 already-current crates; and follow-up tracking for `zstd` re-evaluation with the next `lbug` upgrade and OpenSSL 4.1 cross-platform evaluation.
+
+---
+
+## Final execution record
+
+Recorded at Milestone M4 (Task 5) on branch `chore/deps-1068-dependabot-consolidation`, based on `59da7ae5aa9693311d25f3b19df312537b44a1c8`.
+
+| Step | Commit | Effect |
+| --- | --- | --- |
+| Plan | `e55ca13f7` | issue #1068 execution plan |
+| Spec | `0fe2f56b2` | dependency consolidation and eval contract |
+| Eval gate | `16002b9b4` | offline issue #1068 eval tests and registry entry |
+| Group A | `769d8e521` | `Cargo.lock` only: ten compatible Cargo crates at exact targets |
+| Group B | `def992540` | `Cargo.lock` only: rudof family at `0.3.53` |
+| Group D | `5ff6deeb5` | three plugin `package-lock.json` files only: `@types/node` `26.6.12` |
+
+Current HEAD at finalization before this docs commit: `5ff6deeb551c08a6a91b938531eb57181449198d`; this docs commit becomes HEAD when committed.
+
+Landed versions:
+
+- Group A (10 direct targets, all at exact target): `fastembed 7.8.2`, `tracing 0.1.45`, `tracing-subscriber 0.3.24`, `chrono 0.4.46`, `tree-sitter 0.27.3`, `libc 0.2.192`, `tar 0.4.47`, `notify 9.0.1`, `rand 0.10.5` (`0.8.8` and `0.9.5` kept), `thiserror 2.0.24` (`1.0.69` kept) with `thiserror-impl 2.0.24` (`1.0.69` kept). Resolver-required fallout in the same commit: `tracing-attributes 0.1.31 -> 0.1.32` and new `windows-sys 0.101.0` / `windows-link 0.101.0` entries required by `notify 9.0.1`; no other locked version moved.
+- Group B (5 direct plus 9 transitive family crates, all at `0.3.53`): `rudof_rdf`, `rudof_iri`, `shacl`, `shex_ast`, `shex_validation`; transitive family `mie`, `prefixmap`, `rbe`, `rudof_config`, `rudof_typing`, `rudof_viz`, `shape_path`, `rudof_rdf_sink`, `sparql_service`. Controller ruling: `term_size 0.3.2` removed as resolver-required fallout of `shex_ast 0.3.53`.
+- Group D: `@types/node 26.6.12` in the `plugins/claude`, `plugins/hermes`, and `plugins/openclaw` lockfiles only; manifests keep `^26.6.6` and TypeScript stays `6.0.3` in all three locks and `~6.0.3` in manifests.
+
+Deferred, accepted, and excluded items as landed:
+
+- `zstd 0.14.6` deferred: `lbug 0.24.1` bundles zstd `1.5.7`, `python3 scripts/check-zstd-match.py --root .` reports `zstd-match: OK` with zstd `1.5.7` on both sides, and the lock keeps `zstd 0.14.4`, `zstd-safe 8.3.0`, and `zstd-sys 2.1.3+zstd.1.5.7`.
+- OpenSSL `0.10.83` deferred: lock keeps `openssl 0.10.82`, `openssl-sys 0.9.118`, and `openssl-src 300.6.1+3.6.3` (OpenSSL 3.6.3); vendored `4.1.0` (OpenSSL 4.1) is not taken.
+- TypeScript 7.x divergence accepted: manifests keep `~6.0.3` and lockfiles keep `6.0.3`.
+- #1031 `tokio` untouched at `1.54.1`.
+
+Local verification evidence recorded for the branch (Tasks 1-5):
+
+- `dependency-issue-1068` eval suite: 5 of 5 expected tests pass (PASS, 0 failed, 0 ignored).
+- `ontobug` tests: 68 passed; SHACL 114; ShEx 15; RDFS5 1.
+- zstd-match script tests: 5 passed.
+- governed `cargo check --offline --locked --workspace --all-targets`: exit 0.
+- plugin checks: 33 / 44 / 44 tests passed for `plugins/claude`, `plugins/hermes`, and `plugins/openclaw`; core plugin `node --test plugins/core/test.mjs` passed 716 with 3 skipped and 0 failed; plugin dist drift check passed.
+
+PR and CI status: **NOT run and NOT green as of this commit**. The branch has not been pushed, no draft PR has been opened yet (Task 6 owns the draft PR), and no GitHub Actions CI run exists for these commits; PR/CI verification remains pending for Task 6. Follow-ups remain tracked: `zstd` re-evaluation with the next `lbug` upgrade and the OpenSSL 4.1 cross-platform evaluation.
