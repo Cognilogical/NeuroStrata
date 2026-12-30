@@ -33,6 +33,8 @@ const HANDOFF_CHECKS = [
   'end',
   'next',
   'cold-start-note',
+  'resume-note',
+  'resume-note-both',
   'clear',
   'after-clear',
   'worktree-compact',
@@ -1324,8 +1326,15 @@ const copilot = {
     // resume.
     const own = path.join(HOME, '.copilot/hooks')
     fs.rmSync(own, { recursive: true, force: true })
-    if (session.resume)
+    if (session.resume) {
       fs.cpSync(path.join(p.dir, '.github/hooks'), own, { recursive: true })
+      const beside = path.join(p.dir, '.claude/settings.local.json')
+      if (fs.existsSync(beside)) {
+        const { hooks } = JSON.parse(fs.readFileSync(beside, 'utf8'))
+        const file = path.join(own, 'claude.json')
+        fs.writeFileSync(file, JSON.stringify({ version: 1, hooks }))
+      }
+    }
     model.note('prompt', 'requested')
     const c = child(
       path.join(bins('copilot'), 'copilot'),
@@ -2011,11 +2020,10 @@ const liveChecks = {
   'live-session': clean
 }
 
-/** Copilot CLI only: it also reads a project's .claude settings, so a
- *  project set up for both agents runs NeuroStrata's hooks of both. */
-async function besideClaudeSession(a) {
-  const p = await caseProject(a, 'both')
-  // The folder tells NeuroStrata that Claude Code is used here too.
+/** Sets the project up for Claude Code too, whose hooks Copilot CLI also
+ *  runs. */
+async function addClaudeHooks(p) {
+  // The folder tells NeuroStrata that Claude Code is used here.
   fs.mkdirSync(path.join(p.dir, '.claude'), { recursive: true })
   await client.call('neurostrata_get_snapshot', {
     namespace: p.ns,
@@ -2025,6 +2033,13 @@ async function besideClaudeSession(a) {
     fs.existsSync(path.join(p.dir, '.claude/settings.local.json')),
     'no Claude Code hooks were installed'
   )
+}
+
+/** Copilot CLI only: it also reads a project's .claude settings, so a
+ *  project set up for both agents runs NeuroStrata's hooks of both. */
+async function besideClaudeSession(a) {
+  const p = await caseProject(a, 'both')
+  await addClaudeHooks(p)
   const turns = [
     () => a.look(p, p.plain),
     () => a.look(p, p.linked),
@@ -2052,6 +2067,168 @@ const bothChecks = {
   },
   'both-session': clean
 }
+
+/** A rule of about 12,000 bytes, longer than the 10,240 characters that
+ *  Copilot CLI passes on from the hooks of one tool call. */
+const longRule = (word) => {
+  const pieces = Array.from({ length: 1500 }, (_, i) =>
+    String(i).padStart(7, '0')
+  )
+  return `Long rule ${word} starts.${pieces.join(' ')} Long rule ${word} ends.`
+}
+
+/** Copilot CLI only: a long rule that is there when the session starts, and
+ *  one that comes during a session, which is then resumed. */
+async function longRuleSessions(a, beside) {
+  const label = beside ? 'long-both' : 'long'
+  const pin = async (p) => {
+    const word = marker('rule')
+    const id = await saveMemory(client, p, 'rule', longRule(word), {
+      metadata: { pinned: true }
+    })
+    return { word, id }
+  }
+  const project = async (name) => {
+    const p = await caseProject(a, name)
+    if (beside) await addClaudeHooks(p)
+    return p
+  }
+  const early = await project(label)
+  const known = await pin(early)
+  const looks = (p) => [() => a.look(p, p.plain), () => a.look(p, p.plain)]
+  const done = { say: 'Done.' }
+  const started = await runSession(
+    ...[a, early, [...looks(early), done], false, `-${label}`]
+  )
+  const p = await project(`${label}-later`)
+  let added
+  const later = await runSession(
+    a,
+    p,
+    [
+      async () => {
+        added = await pin(p)
+        return a.look(p, p.plain)
+      },
+      ...looks(p),
+      done
+    ],
+    false,
+    `-${label}-later`
+  )
+  const resumed = await runSession(
+    ...[a, p, [...looks(p), done], false, `-${label}-resumed`],
+    { resume: { id: later.id } }
+  )
+  const all = { project: p, started, later, known, added, beside }
+  return Object.assign(resumed, all)
+}
+
+/** With Claude Code's hooks beside ours, a start may show a rule twice. */
+const heldRight = (n, beside) => (beside ? n > 0 : n === 1)
+
+/** Fails when request `i` holds a piece of a long rule but not all of it. */
+function neverCut(s, i, { word }) {
+  const [starts, whole] = [`Long rule ${word} starts.`, longRule(word)]
+  const [n, all] = [s.model.added(i, starts), s.model.added(i, whole)]
+  judge(s, n === all, `request ${i} held a cut copy of the long rule`)
+  return all
+}
+
+const longChecks = {
+  'long-rule'({ started: s, known, beside }) {
+    judge(s, s.model.work[2], 'the session ended too soon')
+    s.model.work.forEach((_, i) => {
+      const n = neverCut(s, i, known)
+      judge(
+        s,
+        heldRight(n, beside),
+        `request ${i} held the whole long rule ${n} times`
+      )
+    })
+  },
+  'long-rule-later'(resumed) {
+    const { later: s, added, beside } = resumed
+    judge(s, s.model.work[3], 'the session ended too soon')
+    s.model.work.forEach((_, i) => {
+      const n = neverCut(s, i, added)
+      judge(
+        s,
+        i === 0 || n > 0 || s.model.added(i, added.id) > 0,
+        `request ${i} neither held nor named the long rule`
+      )
+    })
+    judge(resumed, resumed.model.work.length > 0, 'the model was never asked')
+    resumed.model.work.forEach((_, i) => {
+      const n = neverCut(resumed, i, added)
+      judge(
+        resumed,
+        heldRight(n, beside),
+        `resumed: request ${i} held it whole ${n} times`
+      )
+    })
+  },
+  'long-session'(resumed) {
+    for (const s of [resumed.started, resumed.later, resumed]) clean(s)
+  }
+}
+
+/** Copilot CLI only: a Claude Code session leaves a handoff note, then a
+ *  Copilot session starts, ends and is resumed. */
+async function resumedWithNote(a, beside) {
+  const label = beside ? 'again-both' : 'again'
+  const p = await caseProject(a, label)
+  await addClaudeHooks(p)
+  const wrote = await runSession(
+    ...[claude, p, [claimTurn(claude, p), { say: 'Done.' }], false],
+    `-${label}-note`
+  )
+  clean(wrote)
+  const note = (await readTask(client, HOME, p)).handoffs.at(-1)
+  need(note, 'Claude Code left no handoff note')
+  if (!beside)
+    fs.rmSync(path.join(p.dir, '.claude'), { recursive: true, force: true })
+  const turns = () => [() => a.look(p, p.plain), { say: 'Done.' }]
+  const first = await runSession(a, p, turns(), false, `-${label}`)
+  clean(first)
+  const s = await runSession(a, p, turns(), false, `-${label}-resumed`, {
+    resume: { id: first.id }
+  })
+  return Object.assign(s, { project: p, first, note, beside })
+}
+
+const againChecks = {
+  'resume-note'(s, a, p) {
+    for (const [name, x] of [
+      ['first', s.first],
+      ['resumed', s]
+    ]) {
+      judge(x, x.model.work.length > 0, `${name}: the model was never asked`)
+      const rules = x.model.added(0, p.rule)
+      judge(
+        x,
+        heldRight(rules, s.beside),
+        `${name}: the rule stood ${rules} times`
+      )
+      // The start text is a message of its own, the tool replies are others.
+      const body = x.model.work[0].body
+      const said = body.messages.filter((m) => m.role === 'user')
+      const frames = JSON.stringify(said).split('[NeuroStrata Active Context]')
+      judge(
+        x,
+        frames.length === 2,
+        `${name}: the context frame stood ${frames.length - 1} times`
+      )
+      const notes = x.model.added(0, noteHead(s.note))
+      judge(
+        x,
+        notes === 1 && x.model.addedTogether(0, s.note.text.trim()),
+        `${name}: the handoff note stood ${notes} times, or not whole`
+      )
+    }
+  }
+}
+againChecks['resume-note-both'] = againChecks['resume-note']
 
 /** The line a plugin that shows the whole list puts above rules it holds
  *  from before the daemon went away (plugins/core/index.ts). */
@@ -2844,6 +3021,8 @@ async function agentChecks(a, session, checks) {
         frozenChecks[name] ??
         resumeChecks[name] ??
         bothChecks[name] ??
+        longChecks[name.replace(/-both$/, '')] ??
+        againChecks[name] ??
         sharedChecks[name]
       )(s, a, s.project ?? a.project)
     })
@@ -3582,6 +3761,18 @@ const planned = [
   ['resume', [claude, codex, copilot]],
   ['resumed', [claude, codex, copilot]],
   ['both', [copilot]],
+  ...['long', 'long-both'].flatMap((name) => [
+    [name, [copilot]],
+    [`${name}-later`, [copilot]],
+    [`${name}-resumed`, [copilot]]
+  ]),
+  ...(agents.includes(claude) ? ['again', 'again-both'] : []).flatMap(
+    (name) => [
+      [`${name}-note`, [claude]],
+      [name, [copilot]],
+      [`${name}-resumed`, [copilot]]
+    ]
+  ),
   ['gate', [codex, opencode]],
   ['two', [opencode]],
   ['auto', [opencode]],
@@ -3724,6 +3915,25 @@ await agentChecks(
     ['both-session', ['kept']]
   ]
 )
+for (const beside of [false, true]) {
+  const end = beside ? '-both' : ''
+  await agentChecks(
+    copilot,
+    once(() => longRuleSessions(copilot, beside)),
+    [
+      [`long-rule${end}`, ['kept']],
+      [`long-rule-later${end}`, ['kept']],
+      [`long-session${end}`, ['kept']]
+    ]
+  )
+  // Claude Code writes the note these need.
+  if (agents.includes(claude))
+    await agentChecks(
+      copilot,
+      once(() => resumedWithNote(copilot, beside)),
+      [[`resume-note${end}`, ['kept']]]
+    )
+}
 if (agents.includes(claude))
   await agentChecks(
     claude,
