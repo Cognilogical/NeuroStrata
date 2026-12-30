@@ -10762,6 +10762,8 @@ pub async fn task_claim_with_delivery(
     // claim::is_session for the session equivalent). An explicit "unknown"
     // is rejected so callers cannot confuse the sentinel with a real identity.
     let assignee = match arg_str(&args, "assignee") {
+        // A blank assignee names no one, as an absent one.
+        Some(a) if a.trim().is_empty() => claim::ABSENT_IDENTITY_SENTINEL.to_string(),
         Some("unknown") => {
             return serde_json::json!({"error":{"type":"invalid_request","message":"ERROR: 'assignee' value 'unknown' is reserved as the absent sentinel; omit assignee or pass a real identity."},"content":[]}).to_string();
         }
@@ -11443,11 +11445,7 @@ pub async fn handle_task_update(
             return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string();
         }
     };
-    // A blank assignee names no one: it is read as not given, so a claim
-    // through this call is labelled by the caller's token, not by blanks.
-    let assignee = arg_str(&args, "assignee")
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.to_string());
+    let assignee = arg_str(&args, "assignee").map(|s| s.to_string());
     let add_labels = match string_list(&args, "add_labels") {
         Ok(v) => v,
         Err(e) => return e,
@@ -11680,10 +11678,11 @@ pub async fn handle_task_update(
             let unclaimed = claim::is_unheld(task.payload.metadata.get("task"));
             let unassigned = claim::is_blank(task.claim_fields().assignee);
             let new_assignee = if claiming && unclaimed && unassigned {
-                // A claimer without a name is labelled by its session's
-                // token, never its raw id.
+                // A claimer without a name (none, or blank) is labelled by
+                // its session's token, never its raw id.
                 assignee
                     .clone()
+                    .filter(|a| !a.trim().is_empty())
                     .or_else(|| claim::history_token(caller_session.as_deref()))
             } else {
                 None
@@ -11926,7 +11925,12 @@ pub async fn handle_task_update(
         if let Some(p) = priority {
             obj.insert("priority".to_string(), json!(p));
         }
-        if let Some(a) = &assignee {
+        // A blank assignee clears the field, except on a claim, which just
+        // labelled the claimer by its token.
+        if let Some(a) = assignee
+            .as_deref()
+            .filter(|a| !(new_claim && a.trim().is_empty()))
+        {
             claim::set_assignee(obj, a);
         }
         if !add_labels.is_empty() {
@@ -49846,6 +49850,55 @@ mod tests {
         assert_eq!(
             claim::legacy_view_of(Some(task)).assignee,
             Some(claim::opaque_session_token("ses_a").as_str()),
+            "{task}"
+        );
+        assert_eq!(
+            last_history(&p.metadata)["by"],
+            json!(claim::opaque_session_token("ses_a"))
+        );
+    }
+
+    /// Outside a claim, a blank assignee still clears the stored one, alone
+    /// or beside another field.
+    #[tokio::test]
+    async fn a_blank_assignee_still_clears_an_assignment() {
+        for extra in [json!({}), json!({ "priority": 1 })] {
+            let store = store_with_namespace("MyProj").await;
+            let id = create_task(&store, "MyProj", "unassign", 2).await;
+            let reply = update_with(&store, &id, json!({ "assignee": "bob" })).await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+            let mut args = json!({ "assignee": "" });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            let reply = update_with(&store, &id, args).await;
+            assert!(!reply.starts_with("ERROR"), "{extra}: {reply}");
+            let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+            let task = &p.metadata["task"];
+            assert!(
+                claim::is_blank(claim::legacy_view_of(Some(task)).assignee),
+                "{extra}: {task}"
+            );
+        }
+    }
+
+    /// task_claim reads a blank assignee as none: the entry is by the
+    /// caller's token and the blanks are not stored as a name.
+    #[tokio::test]
+    async fn a_blank_assignee_on_task_claim_is_read_as_none() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "blank claim", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "assignee": "  " }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let task = &p.metadata["task"];
+        assert_ne!(
+            claim::legacy_view_of(Some(task)).assignee,
+            Some("  "),
             "{task}"
         );
         assert_eq!(

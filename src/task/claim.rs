@@ -1269,9 +1269,12 @@ fn recorded_holder_sessions(task: Option<&Value>) -> impl Iterator<Item = &str> 
 
 /// Whether `value` has the exact shape [`opaque_session_token`] writes.
 fn is_session_token(value: &str) -> bool {
-    value
-        .strip_prefix("sid:")
-        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    value.strip_prefix("sid:").is_some_and(|hex| {
+        hex.len() == 16
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 /// Whether a history `entry` was written by `caller_session`: by its token,
@@ -1421,6 +1424,11 @@ mod tests {
         assert_eq!(
             stored_name(Some(&row("sid:reviewer"))),
             Some("sid:reviewer".into())
+        );
+        // Tokens are lowercase hex; an uppercase look-alike is a name.
+        assert_eq!(
+            stored_name(Some(&row("sid:ABCDEF0123456789"))),
+            Some("sid:ABCDEF0123456789".into())
         );
         // A claim object that no longer parses still marks its sessions.
         let mut damaged = row("ses-a");
