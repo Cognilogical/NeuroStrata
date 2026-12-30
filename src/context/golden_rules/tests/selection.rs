@@ -47,7 +47,7 @@ async fn golden_rules_oversized_first_default() {
     assert_eq!(not_shown(&reply), strings(&["gr-2"]));
 }
 
-/// A rule over every max_bytes is still reachable: once the rules ranked
+/// A rule over the caller's max_bytes is still reachable: once the rules ranked
 /// above it are held, a call without max_bytes sends it whole, first.
 #[tokio::test]
 async fn golden_rules_oversized_owed_rule_comes_whole_after_held_ones() {
@@ -88,13 +88,32 @@ async fn golden_rules_max_bytes_hard_limit() {
     let reply = call(&store, &ledger, json!({"max_bytes": 6500})).await;
     assert_eq!(shown(&reply), strings(&["gr-2"]));
     assert_eq!(not_shown(&reply), strings(&["gr-1"]));
-    for bad in [json!(0), json!(6501), json!("100"), json!(1.5)] {
+    for bad in [json!(0), json!(30_721), json!("100"), json!(1.5)] {
         let refused = call(&store, &ledger, json!({"max_bytes": bad})).await;
         assert_eq!(refused["ok"], json!(false), "{refused}");
         assert_eq!(refused["give_backs_applied"], json!(false));
         assert_eq!(refused["trigger"], json!("golden_rules"));
         assert!(refused["error"].as_str().unwrap().contains("max_bytes"));
     }
+}
+
+/// A rule over the default budget, behind one no hook can carry, arrives whole
+/// under the caller's larger limit. Without a limit the default budget holds.
+#[tokio::test]
+async fn golden_rules_larger_max_bytes_reaches_a_rule_behind_an_oversized_one() {
+    let (_tmp, store) = temp_store().await;
+    let second = sized("two", 8_000);
+    pinned(&store, "gr-1", &sized("one", 12_000)).await;
+    pinned(&store, "gr-2", &second).await;
+    let ledger = started();
+    let reply = call(&store, &ledger, json!({"max_bytes": 10_000})).await;
+    assert_ok(&reply, false);
+    assert_eq!(shown(&reply), strings(&["gr-2"]));
+    assert_eq!(reply["golden_rules"][0]["text"], json!(second));
+    assert_eq!(not_shown(&reply), strings(&["gr-1"]));
+    let reply = call(&store, &ledger, json!({})).await;
+    assert_eq!(shown(&reply), strings(&["gr-1"]));
+    assert_eq!(not_shown(&reply), strings(&["gr-2"]));
 }
 
 #[tokio::test]

@@ -6,8 +6,12 @@
 
 use serde_json::Value;
 
-// Largest `max_bytes` a caller may ask for: claim's Golden Rule budget.
+// The budget without `max_bytes`: claim's.
 use crate::task::TASK_GOLDEN_RULE_MAX_BYTES;
+
+/// Largest `max_bytes` a caller may ask for: the largest hook, 10,240
+/// characters, at 3 bytes each.
+pub const GOLDEN_RULES_MAX_BYTES_LIMIT: usize = 30_720;
 
 /// Most entries `forget_request` or `settled` may carry.
 pub const GOLDEN_RULES_MAX_CONTROLS: usize = 64;
@@ -72,11 +76,11 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
     let max_bytes = match object.get("max_bytes") {
         None => None,
         Some(v) => match v.as_u64() {
-            Some(n) if (1..=TASK_GOLDEN_RULE_MAX_BYTES as u64).contains(&n) => Some(n as usize),
+            Some(n) if (1..=GOLDEN_RULES_MAX_BYTES_LIMIT as u64).contains(&n) => Some(n as usize),
             _ => {
                 return Err(format!(
                     "max_bytes must be an integer from 1 to {}",
-                    TASK_GOLDEN_RULE_MAX_BYTES
+                    GOLDEN_RULES_MAX_BYTES_LIMIT
                 ))
             }
         },

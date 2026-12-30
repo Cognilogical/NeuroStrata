@@ -3903,7 +3903,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "file_path": { "type": "string", "description": "Optional governed file path." },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths. With trigger file_touch: the files the tool call touches, as neurostrata_memories_for_file takes a path." },
                         "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
-                        "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown. For golden_rules: an integer 1-6500, a hard limit on the rules chosen, charging each rule's id bytes + text bytes + 8 (memory types, delivery keys and the JSON around them are not counted); a rule that does not fit is left out and named in not_shown, so a rule over max_bytes is never sent under it. Without it the budget is 6,500 bytes of rule text and the first owed rule is sent whole at any size: when a reply with max_bytes sends nothing but not_shown is not empty, call again without max_bytes." },
+                        "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown. For golden_rules: an integer 1-30720, a hard limit on the rules chosen, charging each rule's id bytes + text bytes + 8 (memory types, delivery keys and the JSON around them are not counted); a rule that does not fit is left out and named in not_shown, so a rule over max_bytes is never sent under it. Without it the budget is 6,500 bytes of rule text and the first owed rule is sent whole at any size: when a reply with max_bytes sends nothing but not_shown is not empty, call again without max_bytes." },
                         "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale from the context plan." },
                         "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
                         "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
@@ -40331,7 +40331,7 @@ mod context_plan_tests {
         assert!(text("give_back_only").contains("golden_rules"), "{props}");
         let max_bytes = text("max_bytes");
         assert!(
-            max_bytes.contains("golden_rules") && max_bytes.contains("6500"),
+            max_bytes.contains("golden_rules") && max_bytes.contains("30720"),
             "{max_bytes}"
         );
         assert_eq!(schema["required"], json!(["namespace"]), "{schema}");

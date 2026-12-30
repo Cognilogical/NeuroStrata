@@ -215,7 +215,9 @@ fn golden_rules_args_max_bytes_not_integer_refused() {
 #[test]
 fn golden_rules_args_max_bytes_out_of_range_refused() {
     assert_refused_naming(with("max_bytes", json!(0)), "max_bytes");
-    assert_refused_naming(with("max_bytes", json!(6501)), "max_bytes");
+    let got = validate_golden_args(&with("max_bytes", json!(30_720))).expect("valid");
+    assert_eq!(got.max_bytes, Some(30_720));
+    assert_refused_naming(with("max_bytes", json!(30_721)), "max_bytes");
 }
 
 #[test]
