@@ -1598,10 +1598,11 @@ async fn an_anonymous_repeat_backfills_the_worktree_of_an_unrecorded_claim() {
     );
 }
 
-/// A principal record of another claim cycle names no one for this one: an
-/// anonymous repeat neither fills the missing worktree nor signs the folder.
+/// A principal record of another claim cycle counts as no record, as at the
+/// `/clear` handover: an anonymous repeat fills the missing worktree and
+/// signs the folder.
 #[tokio::test]
-async fn an_anonymous_repeat_on_a_record_of_another_cycle_backfills_and_signs_nothing() {
+async fn an_anonymous_repeat_on_a_record_of_another_cycle_backfills_and_signs() {
     let f = fixture().await;
     let wt = side_worktree(&f);
     let other = other_worktree(&f);
@@ -1618,9 +1619,12 @@ async fn an_anonymous_repeat_on_a_record_of_another_cycle_backfills_and_signs_no
     let folder = other.to_string_lossy().into_owned();
     let fields = json!({ "worktree": folder, "cwd": folder });
     repeat_claim(&f, "anonymous", &id, "ses-a", fields).await;
-    assert_eq!(recorded_worktree(&f, &id).await, None);
-    assert!(!attested_in(&other, "ses-a"), "{}", session_file(&other));
-    assert_anonymous_end_refused(&f, "ses-a", &other).await;
+    let recorded = recorded_worktree(&f, &id).await.expect("backfilled");
+    assert!(
+        crate::paths::same_location(&recorded, &folder),
+        "{recorded}"
+    );
+    assert!(evidenced(&other, "ses-a"), "{}", session_file(&other));
 }
 
 /// neurostrata-s0gf via #1051: a memory write's session-file refresh never
