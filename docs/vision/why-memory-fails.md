@@ -20,7 +20,7 @@
 
 ### 4. Blank-Slate Subagents
 * **Why Traditional Tools Fail:** When an orchestrator spawns a worker subagent to implement a slice, the subagent starts with a blank context window and zero knowledge of project invariants—leading to reward-hacking stubs or rule violations.
-* **The NeuroStrata Fix:** Claiming a task (`neurostrata_task_claim`) automatically runs a hybrid vector + 1-hop graph search on the task's title and description, returning a ready-to-paste `subagent_prompt_injection` block. Zero-touch harness plugins prepend this context automatically.
+* **The NeuroStrata Fix:** Taking a task with a claim (`neurostrata_task_claim`) automatically runs a hybrid vector + 1-hop graph search on the task's title (vector only on a store without hybrid search), returning a ready-to-paste `subagent_prompt_injection` block. Zero-touch harness plugins prepend this context automatically.
 
 ### 5. Unverified "Done" Claims & Ephemeral TODOs
 * **Why Traditional Tools Fail:** Agents routinely mark markdown checkboxes `[x]` without extracting what caused the bug or verifying that all work is complete before `git push`.
