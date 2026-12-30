@@ -294,12 +294,17 @@ pub async fn project_sparql_dataset_for_principal_async(
         Vec::new()
     };
     let tax_view = if has_concepts {
-        let active_rows: Vec<(String, crate::traits::MemoryPayload)> = active_memories
-            .iter()
-            .map(|m| (m.id.clone(), m.payload.clone()))
-            .collect();
+        // When the caller reads every active row, the readable rows are the
+        // active rows; copy them only when some were left out.
+        let active_rows: Option<Vec<(String, crate::traits::MemoryPayload)>> =
+            (active_memories.len() != kept_rows.len()).then(|| {
+                active_memories
+                    .iter()
+                    .map(|m| (m.id.clone(), m.payload.clone()))
+                    .collect()
+            });
         Some(crate::rdf::taxonomy::build_principal_taxonomy_view(
-            &active_rows,
+            active_rows.as_deref().unwrap_or(&kept_rows),
             &edges,
             principal,
         ))

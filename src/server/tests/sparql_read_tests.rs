@@ -133,7 +133,8 @@ async fn local_sparql_principal_argument_needs_an_admin_caller() {
 
 /// When the newest version of a digital twin is restricted, a caller who may
 /// not read it sees no version of that twin, not the older readable one
-/// (without include_retired, which asks for every version).
+/// (without include_retired, which keeps older versions that pass the other
+/// filters).
 #[tokio::test]
 async fn local_sparql_does_not_fall_back_to_an_older_readable_version() {
     use crate::traits::MemoryPayload;
@@ -186,7 +187,8 @@ async fn local_sparql_does_not_fall_back_to_an_older_readable_version() {
     );
     assert!(!reader.contains("twin-v1"), "{reader}");
 
-    // include_retired asks for every version: each is shown if readable.
+    // include_retired keeps older versions that pass the other filters; each
+    // is shown if readable.
     let history = |principal: &'static str| {
         let store = store.clone();
         async move {
@@ -216,9 +218,8 @@ async fn local_sparql_does_not_fall_back_to_an_older_readable_version() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// No data from a restricted concept reaches a caller who may not read it:
-/// not its row, its labels or its text, and the taxonomy does not derive a
-/// narrower link from it. A readable concept's own links, written in its own
+/// A restricted concept's row, labels and text do not reach a caller who may
+/// not read it, and the taxonomy does not derive a narrower link from it. A readable concept's own links, written in its own
 /// metadata, still name their targets: the caller already reads that row.
 #[tokio::test]
 async fn local_sparql_leaves_out_restricted_concept_data() {
