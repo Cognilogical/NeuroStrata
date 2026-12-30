@@ -218,23 +218,38 @@ pub struct GateRev {
 }
 
 impl GateRev {
+    /// The committed range ending at `rev`, both ends as commit ids. Resolved
+    /// once per evaluation: a ref such as origin/main can move while the gate
+    /// runs, and every read must see the same range.
     fn range(&self, root: &Path) -> Option<String> {
-        crate::workflow::connector::committed_diff_range_at(root, &self.rev, self.branch.as_deref())
+        let range = crate::workflow::connector::committed_diff_range_at(
+            root,
+            &self.rev,
+            self.branch.as_deref(),
+        )?;
+        let (base, tip) = range.split_once("..")?;
+        let commit = |r: &str| {
+            let spec = format!("{r}^{{commit}}");
+            git_stdout(root, &["rev-parse", "--verify", "--quiet", &spec])
+                .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        Some(format!("{}..{}", commit(base)?, commit(tip)?))
     }
 }
 
-/// The added lines of a watched file within `at`'s committed range only; the
-/// whole file at `rev` when the range shows nothing readable for it.
-fn committed_added_lines(root: &Path, rel_path: &str, at: &GateRev) -> String {
-    if let Some(range) = at.range(root) {
-        let source = rename_source(root, &range, rel_path);
+/// The added lines of a watched file within `range` (from [`GateRev::range`])
+/// only; the whole file at `rev` when the range shows nothing readable for it.
+fn committed_added_lines(root: &Path, rel_path: &str, at: &GateRev, range: Option<&str>) -> String {
+    if let Some(range) = range {
+        let source = rename_source(root, range, rel_path);
         let mut args = vec![
             "--literal-pathspecs",
             "diff",
             "--no-color",
             "-U0",
             "-M",
-            range.as_str(),
+            range,
             "--",
         ];
         args.extend(source.as_deref());
@@ -331,12 +346,14 @@ pub fn evaluate_doc_gate_at(
     use crate::workflow::connector::WorkflowConnector as _;
     let connector = crate::workflow::connector::GitWorkflowConnector;
     let mut violations: Vec<DocViolation> = Vec::new();
+    // Resolved once, so the changed set and the added lines read one range.
+    let at_range = at.and_then(|at| at.range(root));
     let changed_paths = match (changed_paths_override, at) {
         (Some(paths), _) => paths,
         (None, None) => connector.changed_paths(root),
-        (None, Some(at)) => match at.range(root) {
+        (None, Some(at)) => match at_range.as_deref() {
             Some(range) => {
-                match crate::workflow::connector::committed_changed_paths(root, &range) {
+                match crate::workflow::connector::committed_changed_paths(root, range) {
                     Some(paths) => paths,
                     None => {
                         // git could not list the commit's changes: refuse rather
@@ -597,7 +614,7 @@ pub fn evaluate_doc_gate_at(
                 .any(|wp| cp == wp || cp.starts_with(wp));
             if matches_watch {
                 let added = match at {
-                    Some(at) => committed_added_lines(root, cp, at),
+                    Some(at) => committed_added_lines(root, cp, at, at_range.as_deref()),
                     None => watched_added_lines(root, cp),
                 };
                 for ident in extract_public_surface_identifiers(&added) {
@@ -1178,9 +1195,15 @@ mod tests {
             "the pushed branch's upstream bounds the range"
         );
         let at = GateRev {
-            rev: feat,
+            rev: feat.clone(),
             branch: Some("feat".to_string()),
         };
+        let upstream = git_out(root, &["rev-parse", "origin/feat"]);
+        assert_eq!(
+            at.range(root),
+            Some(format!("{upstream}..{feat}")),
+            "the gate fixes both ends to commit ids, so a moving ref cannot change it mid-run"
+        );
         let report = evaluate_doc_gate_at(root, None, Some(&at));
         assert!(
             report
@@ -1188,6 +1211,40 @@ mod tests {
                 .iter()
                 .any(|v| v.kind == "surface_changed_without_doc_update"),
             "only the commit after the last push is judged: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_pushed_commit_whose_changes_git_cannot_list_is_refused() {
+        // The range resolves (commits are intact) but the pushed commit's
+        // tree is missing, so `git diff --name-only` fails.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        pushed_surface_and_doc_change(root);
+        let feat = head_sha(root);
+        let tree = git_out(root, &["rev-parse", &format!("{feat}^{{tree}}")]);
+        let object = root
+            .join(".git")
+            .join("objects")
+            .join(&tree[..2])
+            .join(&tree[2..]);
+        // Moved aside, not deleted: git writes objects read-only.
+        std::fs::rename(&object, object.with_extension("gone")).unwrap();
+        let at = GateRev {
+            rev: feat,
+            branch: Some("feat".to_string()),
+        };
+        assert!(at.range(root).is_some(), "the range itself still resolves");
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(!report.passed);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "changed_set_unreadable"),
+            "{:?}",
             report.violations
         );
     }

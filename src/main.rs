@@ -909,9 +909,10 @@ pub(crate) enum TaskCommands {
         #[arg(long)]
         self_test: bool,
 
-        /// Gate this commit instead of the checkout: the doc gate reads only
-        /// the committed range ending at it, so uncommitted files do not
-        /// count. The pre-push hook passes each pushed ref's commit (#1076).
+        /// Gate this commit instead of the checkout: the doc gate takes the
+        /// changed paths and added lines only from the committed range ending
+        /// at it (the manifest and docs' text still come from the checkout).
+        /// The pre-push hook passes each pushed ref's commit (#1076).
         #[arg(long)]
         rev: Option<String>,
 
@@ -3545,6 +3546,20 @@ fn resolve_commit(root: &std::path::Path, rev: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Where `task gate --strict` looks for docs/manifest.json. With `--rev` the
+/// repository root: the hook may run from a nested folder, which has no
+/// manifest. Without it the folder the gate runs from, as before #1076.
+fn doc_gate_root(
+    rev_given: bool,
+    cwd: &std::path::Path,
+    toplevel: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    match toplevel {
+        Some(top) if rev_given => top,
+        _ => cwd.to_path_buf(),
+    }
+}
+
 /// The enclosing git work tree, or None outside one.
 fn git_toplevel() -> Option<std::path::PathBuf> {
     let out = std::process::Command::new("git")
@@ -4670,6 +4685,23 @@ async fn run_list(read: &ReadSource, namespace: &str) -> anyhow::Result<()> {
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_gate_looks_for_the_manifest_at_the_repo_root_only_with_rev() {
+        let cwd = std::path::Path::new("/repo/src");
+        let top = Some(std::path::PathBuf::from("/repo"));
+        assert_eq!(
+            doc_gate_root(true, cwd, top.clone()),
+            std::path::PathBuf::from("/repo"),
+            "with --rev a nested folder still finds the repository's manifest"
+        );
+        assert_eq!(
+            doc_gate_root(false, cwd, top),
+            cwd.to_path_buf(),
+            "without --rev the gate looks where it runs, as before"
+        );
+        assert_eq!(doc_gate_root(true, cwd, None), cwd.to_path_buf());
+    }
 
     #[test]
     fn whitespace_equivalent_versions_share_one_train_lock() {
@@ -14221,9 +14253,7 @@ async fn run() -> anyhow::Result<()> {
 
                     match outcome {
                         Ok(mut violations) => {
-                            // The repository root, not the folder the gate runs
-                            // from: a nested folder has no docs/manifest.json.
-                            let doc_root = git_toplevel().unwrap_or_else(|| cwd.clone());
+                            let doc_root = doc_gate_root(gate_rev.is_some(), &cwd, git_toplevel());
                             if strict && doc_root.join("docs").join("manifest.json").is_file() {
                                 let doc_report = crate::doc_gate::evaluate_doc_gate_at(
                                     &doc_root,

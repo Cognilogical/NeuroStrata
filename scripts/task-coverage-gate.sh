@@ -27,10 +27,11 @@ cd "$ROOT" || exit 0
 # branch being pushed (its upstream stands in for @{u}): the pre-push hook
 # passes each pushed ref, which need not be checked out (#1076).
 TIP="HEAD"
+REV_GIVEN=0
 PUSHED_REF=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --rev) TIP="${2:-}"; shift 2 || shift ;;
+        --rev) TIP="${2:-}"; REV_GIVEN=1; shift 2 || shift ;;
         --ref) PUSHED_REF="${2:-}"; shift 2 || shift ;;
         *) echo "task-coverage-gate: ERROR: unknown argument $1" >&2; exit 1 ;;
     esac
@@ -41,7 +42,7 @@ if ! TIP_SHA=$(git rev-parse --verify --quiet "$TIP^{commit}" 2>/dev/null); then
     echo "task-coverage-gate: ERROR: --rev $TIP does not name a commit" >&2
     exit 1
 fi
-if [ "$TIP" = "HEAD" ]; then
+if [ "$REV_GIVEN" = 0 ]; then
     TIP_SHA="HEAD"
 fi
 UPSTREAM=""
@@ -87,7 +88,8 @@ if [ -z "$RANGE" ]; then
     elif [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
         # A shallow boundary is not a first commit: the history needed to find
         # the branch's own changes is missing. Say so and scan an empty range;
-        # the doc-manifest check below still runs.
+        # the doc-manifest check below still runs (in the checkout run; with --rev,
+        # `task gate --rev` checks the docs).
         echo "task-coverage-gate: history is shallow and has no baseline — Markdown and Lean checks skipped"
         RANGE="$TIP_SHA..$TIP_SHA"
     else
@@ -191,7 +193,7 @@ fi
 # run `task gate --strict --rev`, which checks the docs against the pushed
 # commit; this checkout-wide check would judge the wrong tree, so it is
 # skipped there.
-if [ -f "$ROOT/docs/manifest.json" ] && [ "$TIP" = "HEAD" ]; then
+if [ -f "$ROOT/docs/manifest.json" ] && [ "$REV_GIVEN" = 0 ]; then
     if [ -x "$ROOT/target/release/neurostrata-mcp" ] && "$ROOT/target/release/neurostrata-mcp" doc-gate --help >/dev/null 2>&1; then
         "$ROOT/target/release/neurostrata-mcp" doc-gate --root "$ROOT" || exit 1
     elif [ -x "$ROOT/target/debug/neurostrata-mcp" ] && "$ROOT/target/debug/neurostrata-mcp" doc-gate --help >/dev/null 2>&1; then

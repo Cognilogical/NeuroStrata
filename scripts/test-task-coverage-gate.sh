@@ -417,4 +417,31 @@ if [ "$up_status" -eq 0 ] || ! grep -q 'TODO: new on the branch' <<< "$up_output
     exit 1
 fi
 
+# Any --rev, HEAD included, skips the checkout-wide doc check: `task gate --rev`
+# checks the docs. Only a run without --rev calls it.
+doc_repo="$TMP/rev-doc-check"
+new_repo "$doc_repo"
+mkdir -p "$doc_repo/docs" "$doc_repo/target/release"
+printf '{}\n' > "$doc_repo/docs/manifest.json"
+git -C "$doc_repo" add docs/manifest.json
+git -C "$doc_repo" commit -q -m manifest
+cat > "$doc_repo/target/release/neurostrata-mcp" <<'STUB'
+#!/usr/bin/env bash
+[ "${2:-}" = "--help" ] && exit 0
+echo ran >> "$(dirname "$0")/doc-gate-calls"
+STUB
+chmod +x "$doc_repo/target/release/neurostrata-mcp"
+doc_calls="$doc_repo/target/release/doc-gate-calls"
+(cd "$doc_repo" && bash "$GATE" --rev HEAD >/dev/null 2>&1) || true
+(cd "$doc_repo" && bash "$GATE" --rev "$(git rev-parse HEAD)" >/dev/null 2>&1) || true
+if [ -e "$doc_calls" ]; then
+    echo 'FAIL: --rev HEAD and --rev <sha> must skip the checkout doc check' >&2
+    exit 1
+fi
+(cd "$doc_repo" && bash "$GATE" >/dev/null 2>&1) || true
+if [ ! -e "$doc_calls" ]; then
+    echo 'FAIL: a run without --rev must call the checkout doc check' >&2
+    exit 1
+fi
+
 echo 'task-coverage-gate tests passed'
