@@ -12009,35 +12009,56 @@ const startWaits = new Map<string, Promise<void> | null>()
 /** `waitForStart`, then the token again: on its first start ever the daemon
  *  makes the token file during the wait. */
 async function waitForDaemon(client: NeuroStrataMCPClient): Promise<boolean> {
-  const { bearerToken, tokenFile } = config
+  // Another project can be set up during the wait.
+  const own = config
   const waited = await client.waitForStart()
-  const token = bearerToken ?? loadDaemonToken(tokenFile)
-  if (token) client.replaceToken(token)
+  rereadToken(client, own)
   return waited
 }
 
-/** The wait to share, or nothing once it is over. */
-function waitForProjectDaemon(projectRoot: string): Promise<void> | null {
+function rereadToken(
+  client: NeuroStrataMCPClient,
+  { bearerToken, tokenFile } = config
+): void {
+  const token = bearerToken ?? loadDaemonToken(tokenFile)
+  if (token) client.replaceToken(token)
+}
+
+/** Whether a start can show rules without the daemon, and so needs no wait. */
+const hasSavedRules = (): boolean =>
+  savedRulesBlock(effectiveProjectRoot(config), config.namespace) !== null
+
+/** Sends the queued reports in the order of the others, or two calls could
+ *  send the same one. A start reported before the daemon was up is among them;
+ *  its answer names the handoffs. */
+const sendQueuedStarts = (client: NeuroStrataMCPClient): Promise<unknown> =>
+  finishedWithin(
+    queueOpenCodeReport(async () => {
+      await client.flushWatchedSessionEvents()
+    }),
+    SESSION_EVENT_TIMEOUT_MS
+  )
+
+/** The wait to share, or nothing once it is over. With saved rules to show it
+ *  goes on beside the calls; one that finds it running sends the queued start
+ *  itself, so the first call with the daemon has the handoffs. */
+function waitForProjectDaemon(projectRoot: string): Promise<unknown> | null {
   const client = mcpClient
   if (!client) return null
   let wait = startWaits.get(projectRoot)
+  const running = wait !== undefined
   if (wait === undefined) {
     wait = (async () => {
-      // A start reported meanwhile is queued; its answer names the handoffs.
-      if (await waitForDaemon(client))
-        // In the order of the other reports, or two could send the same one.
-        await finishedWithin(
-          queueOpenCodeReport(async () => {
-            await client.flushWatchedSessionEvents()
-          }),
-          SESSION_EVENT_TIMEOUT_MS
-        )
+      if (await waitForDaemon(client)) await sendQueuedStarts(client)
     })()
       .catch(() => {})
       .finally(() => startWaits.set(projectRoot, null))
     startWaits.set(projectRoot, wait)
   }
-  return wait
+  if (!wait || !hasSavedRules()) return wait
+  if (!running) return null
+  rereadToken(client)
+  return sendQueuedStarts(client)
 }
 
 /**
@@ -14428,6 +14449,7 @@ function startsEmpty(event: Record<string, unknown>): boolean {
  * answer, the handoffs, is still shown. After a clear or compaction the MCP
  * server runs already and starts no daemon. Copilot CLI runs Claude Code's
  * hooks too, after its own: when our Copilot hook waited, that is enough.
+ * With saved rules to show it does not wait; a later hook brings the rest.
  */
 export async function waitForStartingDaemon(
   harness: string,
@@ -14442,7 +14464,8 @@ export async function waitForStartingDaemon(
     (harness === 'claude' && ourCopilotHookRan('sessionStart', event))
   )
     return
-  if (mcpClient) await waitForDaemon(mcpClient).catch(() => {})
+  if (mcpClient && !hasSavedRules())
+    await waitForDaemon(mcpClient).catch(() => {})
 }
 
 /**

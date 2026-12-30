@@ -47,6 +47,24 @@ const savedRulesFile = (namespace, extra) =>
     ...extra
   })
 
+/** Session files without a saved rule to show for the namespace. */
+const NOTHING_SAVED = [
+  ['no session file', () => null],
+  [
+    'a broken session file',
+    (namespace) => savedRulesFile(namespace).slice(0, -3)
+  ],
+  [
+    'an empty copy',
+    (namespace) => savedRulesFile(namespace, { golden_rules: [] })
+  ],
+  [
+    'a copy without a readable rule',
+    (namespace) => savedRulesFile(namespace, { golden_rules: ['cut', 7] })
+  ],
+  ["another namespace's copy", () => savedRulesFile('another-one')]
+]
+
 /** With `state.token` set, any other token is refused. */
 function refusedToken({ token }, req, res) {
   if (!token || req.headers.authorization === `Bearer ${token}`) return false
@@ -65,6 +83,9 @@ function daemonSwitch(server) {
       clearTimeout(timer)
       server.closeAllConnections()
       return new Promise((done) => server.close(done))
+    },
+    listen() {
+      return new Promise((done) => server.listen(port, '127.0.0.1', done))
     },
     startIn(ms) {
       timer = setTimeout(() => server.listen(port, '127.0.0.1'), ms)
@@ -121,10 +142,11 @@ export async function startRulesDaemon(rules) {
     })
   })
   await new Promise((done) => server.listen(0, '127.0.0.1', done))
-  const { stop, startIn } = daemonSwitch(server)
+  const { stop, listen, startIn } = daemonSwitch(server)
   return {
     state,
     stop,
+    listen,
     startIn,
     url: `http://127.0.0.1:${server.address().port}/mcp`,
     close: () => void stop()
@@ -403,11 +425,7 @@ export function wholeListHostTests(
       const first = await timed(call)
       assert.ok(first.text.includes('the saved rule'), first.text)
       assert.equal(first.text.split(RULES_STALE_LINE).length, 2)
-      const [least, most] = waitsForStart ? [4500, 7000] : [0, 1500]
-      assert.ok(
-        first.took >= least && first.took < most,
-        `took ${first.took} ms`
-      )
+      assert.ok(first.took < 1500, `took ${first.took} ms`)
       daemon.startIn(0)
       await new Promise((done) => setTimeout(done, 200))
       const next = (await timed(call)).text
@@ -448,7 +466,7 @@ export function wholeListHostTests(
       })
     })
 
-    test('Golden Rules: saved rules do not cut the wait for a starting daemon short', async () => {
+    test('Golden Rules: after the saved rules the first call with the daemon brings its rules and the handoff note', async () => {
       await withHost(savedRulesFile(namespace), async (h) => {
         h.state.rules = [RULE, { id: 'rule-2', text: 'for some readers only' }]
         h.state.reportReply = {
@@ -456,15 +474,36 @@ export function wholeListHostTests(
           handoffs: [{ task_id: 't-1', note: 'stopped at the parser' }]
         }
         await h.daemon.stop()
-        h.daemon.startIn(1000)
-        const first = await h.call()
+        const { text: first, took } = await timed(h.call)
+        assert.ok(first.includes('the saved rule'), first)
+        assert.ok(took < 1500, `took ${took} ms`)
+        assert.equal(await h.call(), first)
+        // The call comes as soon as the daemon listens, before the next look.
+        await h.daemon.listen()
+        const next = await h.call()
         for (const { text } of h.state.rules)
-          assert.equal(occurrences(first, text), 1, first)
-        assert.equal(occurrences(first, 'stopped at the parser'), 1, first)
-        assert.ok(!first.includes('the saved rule'), first)
-        assert.ok(!first.includes(RULES_STALE_LINE), first)
+          assert.equal(occurrences(next, text), 1, next)
+        assert.equal(occurrences(next, 'stopped at the parser'), 1, next)
+        assert.ok(!next.includes('the saved rule'), next)
+        assert.ok(!next.includes(RULES_STALE_LINE), next)
+        assert.equal(await h.call(), next)
+        await new Promise((done) => setTimeout(done, 300))
+        assert.equal(await h.call(), next)
+        assert.equal(h.state.reports.length, 1)
       })
     })
+
+    for (const [name, file] of NOTHING_SAVED)
+      test(`Golden Rules: ${name} keeps the wait for a starting daemon`, async () => {
+        await withHost(file(namespace), async ({ call, daemon, state }) => {
+          await daemon.stop()
+          daemon.startIn(1500)
+          const first = await call()
+          assert.equal(occurrences(first, RULE.text), 1, first)
+          assert.ok(!first.includes(RULES_STALE_LINE), first)
+          assert.equal(state.reports.length, 1)
+        })
+      })
 
     test('Golden Rules: a daemon that never starts holds up the first call only', async () => {
       await withHost(task, async ({ call, daemon }) => {
@@ -1124,20 +1163,44 @@ export function hookRunnerRulesTests({
         )
       }))
 
-    test(`${label}: saved rules do not cut the wait for a starting daemon short`, () =>
+    test(`${label}: after the saved rules the first hook with the daemon brings its rules and the handoff note, once`, () =>
       withHooks(async ({ state, daemon, hook, sessionFile }) => {
         save(sessionFile)
         state.rules = [RULE, { id: 'rule-2', text: 'for some readers only' }]
         state.reportReply = { ok: true, handoffs }
         await daemon.stop()
-        daemon.startIn(1500)
-        const shown = text(await hook('SessionStart'))
+        const { shown: start, took } = await timed(hook, 'SessionStart')
+        assert.ok(start.includes('the saved rule') && isStale(start), start)
+        assert.ok(took < startMs, `took ${took} ms`)
+        await daemon.listen()
+        const shown = text(
+          await hook(prompt ? 'UserPromptSubmit' : 'PostToolUse')
+        )
         for (const rule of state.rules)
           assert.equal(shown.split(rule.text).length, 2, shown)
         assert.equal(notes(shown), 1, shown)
         assert.ok(!shown.includes('the saved rule'), shown)
         assert.ok(!shown.includes(RULES_STALE_LINE), shown)
+        const later = text(await hook('PostToolUse'))
+        assert.equal(notes(later), 0, later)
+        assert.ok(!later.includes(RULE.text), later)
+        assert.equal(state.reports.length, 1)
       }))
+
+    for (const [name, file] of NOTHING_SAVED)
+      test(`${label}: ${name} keeps the wait for a starting daemon`, () =>
+        withHooks(async ({ state, daemon, hook, sessionFile }) => {
+          const saved = file('hook-rules')
+          if (saved === null) rmSync(sessionFile, { force: true })
+          else writeFileSync(sessionFile, saved)
+          state.reportReply = { ok: true, handoffs }
+          await daemon.stop()
+          daemon.startIn(1500)
+          const shown = text(await hook('SessionStart'))
+          assert.equal(shown.split(RULE.text).length, 2, shown)
+          assert.equal(notes(shown), 1, shown)
+          assert.ok(!shown.includes(RULES_STALE_LINE), shown)
+        }))
 
     // The daemon takes longer over its first report than the report may take.
     // The start then shows the rules, untracked; the next hook sends the report
@@ -1646,8 +1709,7 @@ export function hookRunnerRulesTests({
       assert.ok(shown.includes('the saved rule'), shown)
       assert.ok(isStale(shown), shown)
       assert.ok(!shown.includes(RULES_FAILED_LINE), shown)
-      const [least, most] = waitsForStart ? [4500, 8000] : [0, startMs]
-      assert.ok(took >= least && took < most, `took ${took} ms`)
+      assert.ok(took < startMs, `took ${took} ms`)
       daemon.startIn(0)
       await new Promise((done) => setTimeout(done, 200))
       const next = text(await hook('PostToolUse'))

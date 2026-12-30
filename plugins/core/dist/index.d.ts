@@ -1531,6 +1531,7 @@ export declare function isClaudeHookInCopilot(event: Record<string, unknown>): b
  * answer, the handoffs, is still shown. After a clear or compaction the MCP
  * server runs already and starts no daemon. Copilot CLI runs Claude Code's
  * hooks too, after its own: when our Copilot hook waited, that is enough.
+ * With saved rules to show it does not wait; a later hook brings the rest.
  */
 export declare function waitForStartingDaemon(harness: string, name: string, event: Record<string, unknown>): Promise<void>;
 /**
