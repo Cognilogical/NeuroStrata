@@ -264,7 +264,7 @@ async fn saved_override(reason: &str) -> (String, Value) {
 }
 
 #[tokio::test]
-async fn a_control_character_inside_a_secret_leaves_no_tail() {
+async fn an_escape_inside_a_secret_leaves_no_tail() {
     let (saved, reply) =
         saved_override("differs; password=Q7vR2mL9\u{1b}[0mxK4pZ8nW3tY6bH1cJ5").await;
     assert!(!saved.contains("xK4pZ8nW3tY6bH1cJ5"), "{saved}");

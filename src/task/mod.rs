@@ -9139,8 +9139,9 @@ fn parse_create_anyway(
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => {
             // Redact, flatten, redact again: the first pass sees a value a
-            // control character runs through, the second an assignment that
-            // flattening joins up; both name their categories in the reply.
+            // non-whitespace control character (such as ESC) runs through,
+            // the second an assignment that flattening joins up; both name
+            // their categories in the reply.
             let first = redact_into(raw, redactions);
             let flattened = flatten_one_line(&first, usize::MAX);
             let redacted = redact_into(&flattened, redactions);
