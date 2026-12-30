@@ -237,8 +237,9 @@ fn golden_rules_args_skip() {
         assert_refused_naming(with("skip", bad), "skip");
     }
     let mut whole = with("skip", json!(["gr-1"]));
-    whole["stateless"] = json!(true);
     whole["whole_list"] = json!(true);
+    validate_golden_args(&whole).expect("a tracked whole list takes skip");
+    whole["stateless"] = json!(true);
     assert_eq!(refused(whole), "whole_list cannot be combined with skip");
 }
 

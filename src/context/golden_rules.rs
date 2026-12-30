@@ -29,8 +29,7 @@ pub struct GoldenArgs {
     pub namespace: String,
     pub give_back_only: bool,
     pub max_bytes: Option<usize>,
-    /// Every rule in this one reply, for a host that rebuilds its prompt on
-    /// each model call and so keeps nothing between calls.
+    /// Every rule in this one reply, held or not.
     pub whole_list: bool,
     /// The caller reports this context's clears and compactions, so a
     /// subagent or a session unknown after a daemon restart is tracked too.
@@ -91,16 +90,11 @@ pub fn validate_golden_args(raw: &Value) -> Result<GoldenArgs, String> {
 
     let flag = |field: &str| object.get(field).and_then(Value::as_bool) == Some(true);
     let whole_list = flag("whole_list");
-    // A tracked reply would record rules as held, and a byte limit would
-    // leave some out; either contradicts asking for the whole list.
-    if whole_list && !flag("stateless") {
-        return Err("whole_list needs stateless to be true".to_string());
-    }
     if whole_list && max_bytes.is_some() {
         return Err("whole_list cannot be combined with max_bytes".to_string());
     }
     let skip = skipped_ids(object.get("skip"))?;
-    if whole_list && object.contains_key("skip") {
+    if whole_list && flag("stateless") && object.contains_key("skip") {
         return Err("whole_list cannot be combined with skip".to_string());
     }
 
@@ -344,6 +338,15 @@ pub async fn golden_rules_plan(
     };
     // A skipped rule takes no room, like a held one, but it is still owed.
     let select = |is_held: &dyn Fn(&Value) -> bool| {
+        if golden.whole_list {
+            let (deferred, shown) =
+                (0..entries.len()).partition(|&i| golden.skip.contains(&id_of(&entries[i])));
+            return crate::task::GoldenSelection {
+                shown,
+                deferred,
+                ..Default::default()
+            };
+        }
         let mut chosen = pick(&|e| golden.skip.contains(&id_of(e)) || is_held(e));
         if !golden.skip.is_empty() {
             let (held, owed): (Vec<usize>, Vec<usize>) =
@@ -355,11 +358,6 @@ pub async fn golden_rules_plan(
         chosen
     };
     let selection = match &reply {
-        // Validation made it stateless, so there is nothing to hold or record.
-        _ if golden.whole_list => crate::task::GoldenSelection {
-            shown: (0..entries.len()).collect(),
-            ..Default::default()
-        },
         None => select(&|_| false),
         Some(rc) => {
             // Held from the held check through the record, with no await
