@@ -68,6 +68,27 @@ fn result_iris(reply: &str) -> Vec<String> {
         .collect()
 }
 
+/// Every (subject, predicate, object) of a SELECT ?s ?p ?o result whose
+/// object is an IRI.
+fn result_links(reply: &str) -> Vec<(String, String, String)> {
+    let reply: Value = serde_json::from_str(reply).expect("reply json");
+    let results: Value =
+        serde_json::from_str(reply["results"].as_str().expect("results")).expect("results json");
+    results["results"]["bindings"]
+        .as_array()
+        .expect("bindings")
+        .iter()
+        .filter(|b| b["o"]["type"] == "uri")
+        .filter_map(|b| {
+            Some((
+                b["s"]["value"].as_str()?.to_string(),
+                b["p"]["value"].as_str()?.to_string(),
+                b["o"]["value"].as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
 async fn subjects_as(principal: &str, store: &Arc<dyn VectorStore>) -> String {
     query_as(
         principal,
@@ -272,7 +293,7 @@ async fn local_sparql_taxonomy_hides_restricted_concepts() {
             "secret-root",
             vec![0.1, 0.2, 0.3, 0.4],
             concept(
-                "secret-root",
+                "Secret Root",
                 json!({}),
                 json!({ "visible_to": ["owner-user"] }),
             ),
@@ -287,7 +308,7 @@ async fn local_sparql_taxonomy_hides_restricted_concepts() {
             concept(
                 "open-leaf",
                 json!({
-                    "broader": ["secret-root"],
+                    "broader": ["Secret_Root"],
                     "related": ["secret-child"],
                     "contrasts_with": ["secret-child"],
                 }),
@@ -303,19 +324,111 @@ async fn local_sparql_taxonomy_hides_restricted_concepts() {
     assert!(stranger.contains("open-leaf"), "{stranger}");
     let stranger_iris = result_iris(&stranger);
     assert!(
-        !stranger_iris.iter().any(|iri| iri.contains("secret-")),
+        !stranger_iris
+            .iter()
+            .any(|iri| iri.to_lowercase().contains("secret")),
         "{stranger_iris:?}"
     );
 
     let reader = query_as("owner-user", None, all, &store).await;
-    let reader_iris = result_iris(&reader);
+    let reader_links = result_links(&reader);
+    let leaf = "urn:neurostrata:concept:sparql-read:open-leaf";
+    for (predicate, target) in [
+        (
+            "http://www.w3.org/2004/02/skos/core#broader",
+            "urn:neurostrata:concept:sparql-read:Secret_Root",
+        ),
+        (
+            "http://www.w3.org/2004/02/skos/core#related",
+            "urn:neurostrata:concept:sparql-read:secret-child",
+        ),
+        (
+            "urn:neurostrata:ns#contrastsWith",
+            "urn:neurostrata:concept:sparql-read:secret-child",
+        ),
+    ] {
+        assert!(
+            reader_links
+                .iter()
+                .any(|(s, p, o)| s == leaf && p == predicate && o == target),
+            "reader misses {predicate} {target}: {reader_links:?}"
+        );
+    }
     assert!(
-        reader_iris.iter().any(|iri| iri.ends_with(":secret-child")),
-        "{reader_iris:?}"
+        reader_links.iter().any(
+            |(s, p, o)| s == "urn:neurostrata:concept:sparql-read:open-parent"
+                && p == "http://www.w3.org/2004/02/skos/core#narrower"
+                && o == "urn:neurostrata:concept:sparql-read:secret-child"
+        ),
+        "reader misses open-parent narrower secret-child: {reader_links:?}"
     );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A readable thesis does not link to a restricted concept, even when the
+/// caller may read no concept at all.
+#[tokio::test]
+async fn local_sparql_thesis_hides_restricted_canonical_concepts() {
+    use crate::traits::MemoryPayload;
+    let (tmp, store) = store_with_open_and_restricted("thesis").await;
+    let row = |memory_type: &str, metadata: Value| MemoryPayload {
+        content: format!("{memory_type} row"),
+        user_id: "u1".to_string(),
+        memory_type: memory_type.to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata,
+    };
+    store
+        .upsert(
+            "sparql-read",
+            "open-thesis",
+            vec![0.1, 0.2, 0.3, 0.4],
+            row(
+                "thesis",
+                json!({ "thesis": { "canonical_concepts": ["secret-only"] } }),
+            ),
+        )
+        .await
+        .expect("thesis");
+    store
+        .upsert(
+            "sparql-read",
+            "secret-only",
+            vec![0.1, 0.2, 0.3, 0.4],
+            row(
+                "concept",
+                json!({
+                    "concept": {
+                        "slug": "secret-only",
+                        "pref_label": "secret-only label",
+                        "definition": "secret-only definition",
+                    },
+                    "visible_to": ["owner-user"],
+                }),
+            ),
+        )
+        .await
+        .expect("restricted concept");
+    let all = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+
+    let stranger = query_as("stranger", None, all, &store).await;
+    assert!(stranger.contains("open-thesis"), "{stranger}");
+    let stranger_iris = result_iris(&stranger);
     assert!(
-        reader_iris.iter().any(|iri| iri.ends_with(":secret-root")),
-        "{reader_iris:?}"
+        !stranger_iris.iter().any(|iri| iri.contains("secret-only")),
+        "{stranger_iris:?}"
+    );
+
+    let reader = query_as("owner-user", None, all, &store).await;
+    assert!(
+        result_links(&reader)
+            .iter()
+            .any(|(s, p, o)| s == "urn:neurostrata:memory:open-thesis"
+                && p == "urn:neurostrata:ns#canonicalConcept"
+                && o == "secret-only"),
+        "{reader}"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
