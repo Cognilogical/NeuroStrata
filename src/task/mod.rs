@@ -6921,8 +6921,11 @@ fn run_stale_read_hook(site: &'static str) {
 #[cfg(test)]
 type ClearPhaseHook = Box<dyn Fn(&std::path::Path) + Send + Sync>;
 
+/// Process-global like the completion seams, so the hook keeps the runtime
+/// that installed it and fires only there (see [`ScopedTestHookSlot`]).
 #[cfg(test)]
-static CLEAR_PHASE_HOOK: std::sync::Mutex<Option<ClearPhaseHook>> = std::sync::Mutex::new(None);
+static CLEAR_PHASE_HOOK: std::sync::Mutex<Option<(tokio::runtime::Id, ClearPhaseHook)>> =
+    std::sync::Mutex::new(None);
 
 /// Held by every test that installs [`CLEAR_PHASE_HOOK`]: there is one hook
 /// for the whole test binary, so two such tests running at once would
@@ -6932,15 +6935,20 @@ static CLEAR_PHASE_HOOK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::cons
 
 #[cfg(test)]
 fn set_clear_phase_hook(hook: Option<ClearPhaseHook>) {
-    *CLEAR_PHASE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    *CLEAR_PHASE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+        hook.map(|hook| (current_runtime_id(), hook));
 }
 
 #[cfg(test)]
 fn run_clear_phase_hook(session_path: &std::path::Path) {
-    if let Some(hook) = CLEAR_PHASE_HOOK
+    let Ok(runtime) = tokio::runtime::Handle::try_current().map(|h| h.id()) else {
+        return;
+    };
+    if let Some((_, hook)) = CLEAR_PHASE_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
+        .filter(|(owner, _)| *owner == runtime)
     {
         hook(session_path);
     }
@@ -34567,6 +34575,88 @@ mod tests {
     fn complete_precheck_hook_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A scoped seam stays silent on every other runtime and outside any
+    /// runtime, and still fires for its owner from the test body, a spawned
+    /// task and the blocking pool.
+    #[test]
+    fn scoped_test_hook_fires_only_on_the_runtime_that_set_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SLOT: ScopedTestHookSlot = std::sync::OnceLock::new();
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+        };
+        let (owner, other) = (runtime(), runtime());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        owner.block_on(async {
+            set_scoped_test_hook(
+                &SLOT,
+                Some(Box::new(move |_ns, _id| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })),
+            );
+        });
+
+        other.block_on(async {
+            run_scoped_test_hook(&SLOT, "ns", "id");
+            tokio::task::spawn_blocking(|| run_scoped_test_hook(&SLOT, "ns", "id"))
+                .await
+                .expect("blocking task");
+        });
+        run_scoped_test_hook(&SLOT, "ns", "id");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no bystander runs the hook"
+        );
+
+        owner.block_on(async {
+            run_scoped_test_hook(&SLOT, "ns", "id");
+            tokio::spawn(async { run_scoped_test_hook(&SLOT, "ns", "id") })
+                .await
+                .expect("spawned task");
+            tokio::task::spawn_blocking(|| run_scoped_test_hook(&SLOT, "ns", "id"))
+                .await
+                .expect("blocking task");
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "the owner runs the hook");
+        set_scoped_test_hook(&SLOT, None);
+    }
+
+    /// The cleanup seam is scoped the same way: another runtime's cleanup
+    /// passes the seam without running this test's hook.
+    #[tokio::test]
+    async fn clear_phase_hook_fires_only_on_the_runtime_that_set_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        set_clear_phase_hook(Some(Box::new(move |_path: &std::path::Path| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })));
+        let _guard = ClearPhaseHookGuard;
+
+        std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(async { run_clear_phase_hook(std::path::Path::new("other")) });
+        })
+        .join()
+        .expect("bystander thread");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no bystander runs the hook"
+        );
+
+        run_clear_phase_hook(std::path::Path::new("mine"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the owner runs the hook");
     }
 
     /// The write phase runs on the blocking pool: an `io::Error` there must be
