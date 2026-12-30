@@ -34,6 +34,35 @@ describe('exports of 1.20.0 kept for one release', () => {
     assert.match(types, /^export interface WsRuleWindow /m)
   })
 
+  it('working-set frames keep their old arguments and result fields, without effect', () => {
+    const state = wsState(wsScope(process.cwd()))
+    const plain = core.renderWorkingSetFrame(state, {})
+    assert.equal(plain.goldenFingerprint, '')
+    assert.equal(plain.goldenBranch, 'none')
+    const old = { omitGoldenRules: true, rulesSent: 'x' }
+    assert.deepEqual(core.renderWorkingSetFrame(state, {}, old), plain)
+    assert.deepEqual(
+      core.renderWorkingSetDeltaFrame(state, null, { omitImmortalRules: true }),
+      core.renderWorkingSetDeltaFrame(state, null)
+    )
+    const types = readFileSync(
+      new URL('./dist/index.d.ts', import.meta.url),
+      'utf8'
+    )
+    for (const [name, count] of [
+      ['omitGoldenRules\\?: boolean', 1],
+      ['rulesSent\\?: string', 1],
+      ['omitImmortalRules\\?: boolean', 1],
+      ['goldenFingerprint\\?: string', 3],
+      ['golden_injected_fingerprint\\?: string', 1],
+      ['golden_injected_mac\\?: string', 1],
+      ['golden_rules\\?: string\\[\\]', 1],
+      ['memoryMutated\\?: boolean', 1]
+    ])
+      assert.equal(types.match(new RegExp(name, 'g'))?.length, count, name)
+    assert.match(types, /type WorkingSetNodeKind =[^;]*'golden_rule'/)
+  })
+
   it('a stand-in for the rules says that they are missing', () => {
     const prefix = core.renderWorkingSetTier0Prefix({}, null)
     assert.match(prefix.text, /Golden Rules could not be loaded/)

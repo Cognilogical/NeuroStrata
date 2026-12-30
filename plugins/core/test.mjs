@@ -19475,7 +19475,8 @@ describe('session reports go to the daemon as an MCP tool call', () => {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.write(half(bigPartialStart))
       },
-      DROP
+      // Half an answer does not say that the daemon took the report.
+      { ok: false, status: 0, kept: true }
     ],
     ['HTTP 401', raw(401, '{}'), { ok: false, status: 401, kept: false }],
     ['HTTP 403', raw(403, '{}'), { ok: false, status: 403, kept: false }],

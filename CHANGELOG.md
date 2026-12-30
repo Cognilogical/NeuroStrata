@@ -18,7 +18,7 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 - **Exports of `@neurostrata/plugin-core` that chose or recorded rules from the session file (`plugins/core/index.ts`).** [capability:golden-rules-from-daemon] Eleven names stay for one release and no longer choose or record rules: `WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES`, `WORKING_SET_TIER0_MAX_BYTES`, `WsRuleWindow`, `cachedSubagentPromptByTask`, `cachedTaskInjection`, `enrichAndInjectSubagentPrompt`, `recordWorkingSetFrameDelivered`, `renderRuleWindowForTesting`, `renderWorkingSetTier0Prefix`, `wsDecideRuleWindow` and `wsShaCallsForTesting`. `persistInjectionMarks` keeps its five arguments and ignores `golden` and `fallback`; `persistFrameMarks(scope, last, delivered?)` replaces it.
 
-  Signatures changed too: `renderWorkingSetFrame` loses its third argument and the fields `goldenFingerprint` and `goldenBranch`, `renderWorkingSetDeltaFrame` the option `omitImmortalRules`, and the `runWorkingSet*` cycles the field `goldenFingerprint`: a frame holds no rules. `WorkingSetState`, `ActiveSessionState`, `WorkingSetNodeKind` and `CodeModeInspection` lose their Golden Rules members, and `PromptInjectionState` gains `rules_unread`.
+  Kept without effect as well: the third argument of `renderWorkingSetFrame` and its fields `goldenFingerprint` (empty) and `goldenBranch` (`none`), the option `omitImmortalRules` of `renderWorkingSetDeltaFrame`, the field `goldenFingerprint` of the `runWorkingSet*` cycles, and the Golden Rules members of `WorkingSetState`, `ActiveSessionState`, `WorkingSetNodeKind` and `CodeModeInspection`. In `WorkingSetState` they are optional now. `PromptInjectionState` gains `rules_unread`.
 
 ## [1.20.0] - 2026-12-27
 

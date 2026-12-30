@@ -1929,6 +1929,33 @@ test("claude: another session's failing report leaves the rules of the others tr
     assert.equal(await shows('PostToolUse', failing), 'r2')
   }))
 
+test("claude: another session's hanging report leaves the rules of the others tracked", () =>
+  withHooks(async ({ state, hook }) => {
+    state.rules = ['r1', 'r2'].map((id) => ({ id, text: id.repeat(3000) }))
+    const shows = async (session_id, name = 'PostToolUse', extra = {}) => {
+      const reply = await hook(name, { session_id, ...extra })
+      const text = reply.hookSpecificOutput?.additionalContext ?? ''
+      return state.rules
+        .filter((rule) => text.includes(rule.text))
+        .map(({ id }) => id)
+        .join()
+    }
+    state.stallReports = true
+    await shows('ses-a', 'SessionStart', { source: 'compact' })
+    assert.equal(await shows('ses-b'), 'r1')
+    assert.equal(await shows('ses-b'), 'r2')
+    assert.equal(await shows('ses-b'), '')
+    // Its own reset hangs, then waits behind the other session's.
+    assert.equal(await shows('ses-a'), 'r1')
+    assert.equal(await shows('ses-a'), 'r1')
+    await shows('ses-b', 'SessionStart', { source: 'compact' })
+    assert.equal(await shows('ses-b'), 'r1')
+    assert.equal(await shows('ses-b'), 'r1')
+    state.stallReports = false
+    assert.equal(await shows('ses-b'), 'r1')
+    assert.equal(await shows('ses-b'), 'r2')
+  }))
+
 for (const [count, ms] of [
   [9, 100],
   [3, 400]

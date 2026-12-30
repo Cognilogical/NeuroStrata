@@ -446,8 +446,8 @@ export declare class NeuroStrataMCPClient {
     private sendOnce;
     /** True when the queue holds a report other than an end for this session or
      *  agent (for any, without a session), so the daemon may not have its reset
-     *  yet, or when that is not known: the queue can't be read, a report could
-     *  not be put there, or `timeoutMs` ran out. */
+     *  yet, or when that is not known: the queue can't be read, or a report
+     *  could not be put there. Sends the queue first, for at most `timeoutMs`. */
     recallEpochUnsure(sessionId?: string | null, agentId?: string | null, timeoutMs?: number): Promise<boolean>;
     /** The daemon's context epoch this process last saw for a session, if
      *  any. Unknown after a restart: the touch then sends no known_epoch and
@@ -631,7 +631,9 @@ export declare const WORKING_SET_HOT_TAIL_MESSAGES = 12;
 export declare const WORKING_SET_TIER0_OPEN = "[NeuroStrata Golden Rules \u2014 IMMORTAL PREFIX]";
 export declare const WORKING_SET_TIER0_CLOSE = "[NeuroStrata End Immortal Prefix]";
 export declare const WORKING_SET_STRIDE_MARKER = "[NeuroStrata Quantized History Stride ";
-export type WorkingSetNodeKind = 'task_header' | 'file' | 'symbol' | 'memory' | 'ast_summary' | 'conceptual_bridge' | 'recall_text';
+export type WorkingSetNodeKind = 'task_header'
+/** @deprecated Never used. */
+ | 'golden_rule' | 'file' | 'symbol' | 'memory' | 'ast_summary' | 'conceptual_bridge' | 'recall_text';
 export type WorkingSetTier = 'Immortal' | 'PinnedRoot' | 'YoungGen' | 'EvictedStub';
 export type WorkingSetGcAction = 'retain_full' | 'promote_to_young_gen' | 'demote_to_stub' | 'retain_stub';
 export type WorkingSetCacheTier = 'Tier0SystemPrefix' | 'Tier1QuantizedHistory' | 'Tier2TailDelta' | 'EvictedHeapStub';
@@ -720,6 +722,10 @@ export interface ToolOutputDigest {
 }
 export interface WorkingSetState {
     version: 1;
+    /** @deprecated Never set. */
+    golden_injected_fingerprint?: string;
+    /** @deprecated Never set. */
+    golden_injected_mac?: string;
     project_id: string;
     namespace: string;
     session_id: string;
@@ -747,6 +753,8 @@ export interface WorkingSetState {
     tool_output_digests: ToolOutputDigest[];
 }
 export interface ActiveSessionState {
+    /** @deprecated Not read. */
+    golden_rules?: string[];
     namespace?: string;
     session_id?: string;
     task_id?: string;
@@ -829,14 +837,26 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
 export declare function recordReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<void>;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here.
  *  The Golden Rules are a block of their own, never part of it. */
-export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>): {
+export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, 
+/** @deprecated Without effect: a frame holds no rules. */
+_options?: {
+    omitGoldenRules?: boolean;
+    rulesSent?: string;
+}): {
     text: string;
     usedBytes: number;
     fingerprint: string;
+    /** @deprecated Always empty. */
+    goldenFingerprint: string;
+    /** @deprecated Always `none`. */
+    goldenBranch: 'none' | 'full' | 'partial';
 };
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0.
  *  The Golden Rules are a block of their own, outside this budget. */
-export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, options?: {
+export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, 
+/** `omitImmortalRules` is deprecated and without effect. */
+options?: {
+    omitImmortalRules?: boolean;
     maxBytes?: number;
 }): {
     text: string;
@@ -897,6 +917,8 @@ export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, e
 export declare function runWorkingSetContextCycle(scopeInput: WorkingSetScope, eventId?: string): Promise<{
     frame: string;
     fingerprint: string;
+    /** @deprecated Never set: a frame holds no rules. */
+    goldenFingerprint?: string;
     changed: boolean;
     hadOwnState: boolean;
 }>;
@@ -909,6 +931,8 @@ export declare function runWorkingSetPromptCycle(input: {
 }): Promise<{
     frame: string;
     fingerprint: string;
+    /** @deprecated Never set: a frame holds no rules. */
+    goldenFingerprint?: string;
     changed: boolean;
     activatedIds: string[];
 }>;
@@ -929,6 +953,8 @@ export declare function runWorkingSetToolCycle(input: {
 }): Promise<{
     frame: string;
     fingerprint: string;
+    /** @deprecated Never set: a frame holds no rules. */
+    goldenFingerprint?: string;
     changed: boolean;
     /** @deprecated Results are never replaced; always null. */
     replacementText: null;
@@ -968,6 +994,8 @@ export declare function isSubagentTool(name: string): boolean;
 export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
 export interface CodeModeInspection {
+    /** @deprecated Never set. */
+    memoryMutated?: boolean;
     id?: string;
     completedId?: string;
     completedIds: string[];

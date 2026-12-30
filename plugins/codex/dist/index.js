@@ -2927,7 +2927,8 @@ const reportSessions = (body) => [body.session_id, body.replaces].filter((id) =>
 /** Whether the report says that the session's context was emptied. */
 function reportsReset({ kind, reason }) {
     return (kind === 'compact' ||
-        (kind === 'start' && /^(startup|clear|compact)$/.test(reason ?? '')));
+        (kind === 'start' &&
+            /^(startup|clear|compact)$/i.test((reason ?? '').trim())));
 }
 /** The body to send at `now`, its age taken from the older of queued-at and
  *  occurred_at. Past the daemon's trust window a reset goes out as that alone,
@@ -3349,12 +3350,13 @@ export class NeuroStrataMCPClient {
     }
     /** True when the queue holds a report other than an end for this session or
      *  agent (for any, without a session), so the daemon may not have its reset
-     *  yet, or when that is not known: the queue can't be read, a report could
-     *  not be put there, or `timeoutMs` ran out. */
+     *  yet, or when that is not known: the queue can't be read, or a report
+     *  could not be put there. Sends the queue first, for at most `timeoutMs`. */
     async recallEpochUnsure(sessionId, agentId, timeoutMs) {
         const flushed = this.flushWatchedSessionEvents(sessionId, agentId);
-        if (!(await finishedWithin(flushed, timeoutMs)))
-            return true;
+        // What it did not send in time is still in the queue, also another
+        // session's report, which says nothing about this one.
+        await finishedWithin(flushed, timeoutMs);
         const names = (id) => !sessionId || id === sessionId || id === agentId;
         if ([...this.unsaved].some(names))
             return true;
@@ -3416,8 +3418,12 @@ export class NeuroStrataMCPClient {
             try {
                 envelope = await response.json();
             }
-            catch {
-                return { ok: false, status: 200 };
+            catch (err) {
+                if (err instanceof SyntaxError)
+                    return { ok: false, status: 200 };
+                // Half an answer does not say that the daemon took the report.
+                this.hangs = controller.signal.aborted;
+                return { ok: false, status: 0 };
             }
             return decodeSessionReportReply(envelope, id);
         }
@@ -5883,7 +5889,9 @@ function wsHandoffLine(activeSession, maxBytes = WORKING_SET_SUMMARY_MAX_BYTES) 
 }
 /** Render one bounded, marker-safe frame; state nodes are never demoted here.
  *  The Golden Rules are a block of their own, never part of it. */
-export function renderWorkingSetFrame(state, activeSession) {
+export function renderWorkingSetFrame(state, activeSession, 
+/** @deprecated Without effect: a frame holds no rules. */
+_options) {
     const close = `${WORKING_SET_FRAME_CLOSE}\n`;
     const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`;
     const handoff = wsHandoffLine(activeSession);
@@ -5943,7 +5951,9 @@ export function renderWorkingSetFrame(state, activeSession) {
     return {
         text,
         usedBytes: Buffer.byteLength(text),
-        fingerprint: wsSha(text)
+        fingerprint: wsSha(text),
+        goldenFingerprint: '',
+        goldenBranch: 'none'
     };
 }
 /** One id in a Not Shown manifest: comma and pipe are manifest delimiters, escaped with frame tokens. */
@@ -5973,7 +5983,9 @@ function wsRulesNotShownLine(ids, count, how = `expand:${WS_RULES_EXPAND_TOOL}`)
 }
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0.
  *  The Golden Rules are a block of their own, outside this budget. */
-export function renderWorkingSetDeltaFrame(state, activeSession, options) {
+export function renderWorkingSetDeltaFrame(state, activeSession, 
+/** `omitImmortalRules` is deprecated and without effect. */
+options) {
     const parent = wsRecord(activeSession) ?? {};
     const close = `${WORKING_SET_FRAME_CLOSE}\n`;
     const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`;
@@ -7740,8 +7752,9 @@ export function renderGoldenRules(reply, room, stale = false, size = Buffer.byte
 function goldenRulesBlock(lines) {
     return `${WORKING_SET_TIER0_OPEN}\n${lines}${WORKING_SET_TIER0_CLOSE}\n`;
 }
-/** Copilot CLI joins the texts of all hooks of a tool call and cuts the end
- *  without a word: 10,240 characters, measured on 1.0.129. Ours goes first. */
+/** Copilot CLI joins the texts of all `postToolUse` hooks of a tool call and
+ *  cuts the end without a word: 10,240 characters, measured on 1.0.129. Ours
+ *  goes first. The text of Claude Code's `PreToolUse` arrives separately. */
 const COPILOT_TOOL_HOOK_LIMIT = 10_240;
 /** Where a host is known to cut a longer hook text: Claude Code takes 10,000
  *  characters, Codex about 2,500 tokens (3 bytes each here). */
@@ -8139,9 +8152,12 @@ async function addOwedRules(harness, name, event, reply, startedAt) {
         return;
     // A block without a rule line only names rules, so the brief's line stays if
     // there is room for both.
-    const onlyNames = !text.includes('\n  - ') && size(text + shown) <= limit;
-    let rest = onlyNames ? shown : context;
+    const noRule = !text.includes('\n  - ');
+    let rest = noRule && size(text + shown) <= limit ? shown : context;
     if (memory?.memory && size(text) > room) {
+        // It gives way to a rule, not to the name of one: a later hook names it.
+        if (noRule && text !== RULES_FAILED_BLOCK)
+            return;
         rest = context.slice(memory.memory.text.length).trimStart();
         if (out.systemMessage === memory.memory.text)
             delete out.systemMessage;

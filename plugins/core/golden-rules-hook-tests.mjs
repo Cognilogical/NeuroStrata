@@ -1006,5 +1006,52 @@ describe('Golden Rules asked from the daemon', () => {
         { giveBack: touch }
       )
     })
+
+    it('in Codex file memory stays when the rule is only named, and the rule is named once there is room', async () => {
+      const daemon = trackedRules([rule('r1', 9000)])
+      const touch = (args) => {
+        const reply = daemon.answer(args)
+        if (!args.files?.length) return reply
+        return {
+          files: args.files.map((path) => ({
+            path,
+            memories: [
+              {
+                id: 'mem-1',
+                delivery_key: 'mem-1#a',
+                memory_type: 'rule',
+                content: '\u6f22'.repeat(2420)
+              }
+            ]
+          }))
+        }
+      }
+      await withDaemon(
+        daemon.answer,
+        async ({ core, calls }) => {
+          core.deferHookReplyConfirmation()
+          const event = {
+            hook_event_name: 'PreToolUse',
+            session_id: 's1',
+            tool_name: 'Read',
+            tool_input: { file_path: join(tmpdir(), 'a.ts') }
+          }
+          const reply = await core.handleHookEvent(event)
+          const output = reply.hookSpecificOutput
+          const memory = output.additionalContext
+          assert.match(memory, /\u6f22{3}/)
+          await core.addHookRules('codex', 'PreToolUse', event, reply)
+          assert.equal(output.additionalContext, memory)
+          const next = {}
+          await core.addHookRules('codex', 'PostToolUse', event, next)
+          const named = next.additionalContext ?? ''
+          assert.match(named, /Not Shown\].*r1/)
+          await core.hookReplyWritten()
+          core.deferHookReplyConfirmation(false)
+          assert.ok(!daemon.givenBack.includes('mem-1#a'))
+        },
+        { giveBack: touch }
+      )
+    })
   })
 })

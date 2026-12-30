@@ -40,6 +40,14 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
           res.end()
           return
         }
+        if (state.body !== undefined) {
+          // Headers arrive; the body stalls, is cut off, or is no JSON.
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.write(state.body)
+          if (state.then === 'cut') setTimeout(() => res.destroy(), 50)
+          if (state.then === 'end') res.end()
+          return
+        }
         if (state.status === 'hang' || state.hanging === call.report.session_id)
           return
         reports.push(call.report)
@@ -909,6 +917,95 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         ['ses-a', 'ses-b']
       )
       assert.equal(await client.recallEpochUnsure('ses-hung'), true)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  for (const [then, kept] of [
+    ['stall', true],
+    ['cut', true],
+    ['end', false]
+  ])
+    for (const how of ['sent directly', 'sent from the queue'])
+      it(`a reset whose answer has ${then === 'end' ? 'a body that is no JSON leaves' : `a body that ends in a ${then} stays in`} the queue: ${how}`, async () => {
+        const d = await daemon(200)
+        const root = folder()
+        try {
+          d.state.body = '{"jsonrpc":'
+          d.state.then = then
+          const client = new LifecycleClient({
+            endpoint: d.endpoint,
+            token: null,
+            timeoutMs: 5000
+          })
+          if (how === 'sent directly')
+            await client.sendSessionEvent(report('compact', 'ses-a'), root)
+          else {
+            queuePendingSessionEvent(root, report('compact', 'ses-a'))
+            await client.flushSessionEvents(root)
+          }
+          assert.equal(client.hangs, then === 'stall')
+          assert.equal(pendingOf(root).length, kept ? 1 : 0)
+          delete d.state.body
+          assert.equal(await client.flushSessionEvents(root), true)
+          assert.equal(d.reports.length, kept ? 1 : 0)
+        } finally {
+          d.close()
+          rmSync(root, { recursive: true, force: true })
+        }
+      })
+
+  it('a reset waiting behind a report that hangs is unsure at the time limit, another session is not', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      d.state.hanging = 'ses-hung'
+      queuePendingSessionEvent(root, report('compact', 'ses-hung'))
+      const make = () =>
+        new LifecycleClient({
+          endpoint: d.endpoint,
+          token: null,
+          timeoutMs: 5000
+        })
+      const client = make()
+      const sending = client.sendSessionEvent(report('compact', 'ses-a'), root)
+      assert.equal(await client.recallEpochUnsure('ses-a', null, 100), true)
+      const other = make()
+      other.watchPendingSessionEvents(root)
+      assert.equal(await other.recallEpochUnsure('ses-free', null, 100), false)
+      const hung = make()
+      hung.watchPendingSessionEvents(root)
+      assert.equal(await hung.recallEpochUnsure('ses-hung', null, 100), true)
+      await sending
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a start reason counts as a reset the way the daemon reads it', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const at = Date.now() - 11 * 60 * 1000
+      for (const reason of [' Compact ', 'Resume'])
+        queuePendingSessionEvent(
+          root,
+          { ...report('start', reason), reason },
+          at
+        )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports.map((r) => [r.reason, r.recall_only]),
+        [[' Compact ', true]]
+      )
     } finally {
       d.close()
       rmSync(root, { recursive: true, force: true })
