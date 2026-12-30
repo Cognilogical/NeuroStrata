@@ -323,14 +323,24 @@ impl DataGraph {
     }
 
     pub fn validate(&self, shapes: &CompiledShapes, mode: &Mode) -> Result<Report> {
+        Ok(self.validate_if_targeted(shapes, mode)?.unwrap_or(Report {
+            conforms: true,
+            results: Vec::new(),
+        }))
+    }
+
+    /// As `validate`, but `None` when the shapes were skipped because nothing
+    /// here can be targeted by them. Lets callers and tests see the skip.
+    pub fn validate_if_targeted(
+        &self,
+        shapes: &CompiledShapes,
+        mode: &Mode,
+    ) -> Result<Option<Report>> {
         if !self.may_be_targeted_by(shapes) {
-            return Ok(Report {
-                conforms: true,
-                results: Vec::new(),
-            });
+            return Ok(None);
         }
         // A clone shares the parsed triples.
-        check(self.data.clone(), &shapes.schema, mode)
+        check(self.data.clone(), &shapes.schema, mode).map(Some)
     }
 }
 
@@ -646,5 +656,61 @@ mod tests {
         let prop = &shapes[0].property_constraints[0];
         assert_eq!(prop.path, format!("{EX}age"));
         assert_eq!(prop.min_count, Some(2));
+    }
+
+    /// Skipping shapes that target no class in the data must never change an
+    /// answer: also for a class reached through a subclass, and for shapes
+    /// that find their nodes another way.
+    #[test]
+    fn compiled_shapes_answer_the_same_when_nothing_is_targeted() {
+        let prefixes = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             @prefix ex: <http://example.org/> .\n";
+        // Named, because an unnamed property gets a new id on every parse.
+        let name = "sh:property ex:P . ex:P sh:path ex:name ; sh:minCount 1 .";
+        let shapes = [
+            format!("{prefixes}ex:S a sh:NodeShape ; sh:targetClass ex:Person ; {name}"),
+            format!("{prefixes}ex:S a sh:NodeShape ; sh:targetNode ex:a ; {name}"),
+            format!("{prefixes}ex:S a sh:NodeShape ; sh:targetSubjectsOf ex:age ; {name}"),
+            format!("{prefixes}ex:S a sh:PropertyShape ; sh:path ex:name ; sh:minCount 1 ."),
+        ];
+        let data = [
+            "ex:a a ex:Person .",
+            "ex:a a ex:Robot ; ex:age 3 .",
+            "ex:a a ex:Student . ex:Student rdfs:subClassOf ex:Person .",
+        ];
+        let mut conforming = Vec::new();
+        let mut skipped = Vec::new();
+        for shapes in &shapes {
+            let compiled = CompiledShapes::from_turtle(shapes).expect("shapes compile");
+            for data in data {
+                let data = format!("{prefixes}{data}");
+                let always_run = shacl_turtle(&data, shapes, &Mode::Native).expect("validates");
+                let graph = DataGraph::from_turtle(&data).expect("data parses");
+                let report = graph.validate(&compiled, &Mode::Native).expect("validates");
+                assert_eq!(report, always_run, "{shapes}\n{data}");
+                conforming.push(report.conforms);
+                let checked = graph
+                    .validate_if_targeted(&compiled, &Mode::Native)
+                    .expect("validates");
+                skipped.push(checked.is_none());
+            }
+        }
+        let expected = [
+            [false, true, false],
+            [false, false, false],
+            [true, false, true],
+            [true, true, true],
+        ];
+        assert_eq!(conforming, expected.concat());
+        // Skipped: a class target with no node of that class, and shapes with
+        // no target at all. Never when the data declares a subclass.
+        let expected_skips = [
+            [false, true, false],
+            [false, false, false],
+            [false, false, false],
+            [true, true, false],
+        ];
+        assert_eq!(skipped, expected_skips.concat());
     }
 }

@@ -1,94 +1,15 @@
 use crate::traits::MemoryPayload;
 use serde_json::Value;
-use std::sync::OnceLock;
 
 use crate::rdf::provenance::validate_epistemic_metadata;
 
-static EMBEDDED_SHAPES: &[(&str, &str)] = &[
-    (
-        "memory-shapes.v1.ttl",
-        include_str!("../schemas/shacl/memory-shapes.v1.ttl"),
-    ),
-    ("fact.ttl", include_str!("../schemas/shacl/fact.ttl")),
-    ("rule.ttl", include_str!("../schemas/shacl/rule.ttl")),
-    (
-        "attempt-shapes.v1.ttl",
-        include_str!("../schemas/shacl/attempt-shapes.v1.ttl"),
-    ),
-    (
-        "edge-shapes.v1.ttl",
-        include_str!("../schemas/shacl/edge-shapes.v1.ttl"),
-    ),
-    (
-        "topology-shapes.v1.ttl",
-        include_str!("../schemas/shacl/topology-shapes.v1.ttl"),
-    ),
-    (
-        "mesh-record-shapes.v1.ttl",
-        include_str!("../schemas/shacl/mesh-record-shapes.v1.ttl"),
-    ),
-    (
-        "multimodal-shapes.v1.ttl",
-        include_str!("../schemas/shacl/multimodal-shapes.v1.ttl"),
-    ),
-];
+// An explicit path, because tests/shacl_validation_test.rs compiles this file
+// through #[path], where a plain `mod` would look in src/rdf/.
+#[path = "shacl/embedded.rs"]
+mod embedded;
 
-pub fn embedded_ttl_shapes() -> &'static [(&'static str, &'static str)] {
-    EMBEDDED_SHAPES
-}
-
-type CompiledShape = Result<ontobug::validate::CompiledShapes, String>;
-
-/// The embedded shapes, compiled once per process. They never change, and
-/// compiling them for every memory made a check of a whole namespace take
-/// minutes.
-fn compiled_embedded_shapes() -> &'static [(&'static str, CompiledShape)] {
-    static COMPILED: OnceLock<Vec<(&'static str, CompiledShape)>> = OnceLock::new();
-    COMPILED.get_or_init(|| {
-        embedded_ttl_shapes()
-            .iter()
-            .map(|(name, content)| {
-                // A failure here means the shipped schemas drifted from strict
-                // W3C SHACL-Core compliance.
-                let shapes = ontobug::validate::CompiledShapes::from_turtle(content)
-                    .map_err(|e| e.to_string());
-                if shapes.is_err() {
-                    tracing::warn!(shape = %name, "embedded SHACL shape failed to parse");
-                }
-                (*name, shapes)
-            })
-            .collect()
-    })
-}
-
-pub fn parse_embedded_shapes() -> usize {
-    compiled_embedded_shapes()
-        .iter()
-        .filter(|(_, shapes)| shapes.is_ok())
-        .count()
-}
-
-/// Validate one Turtle data graph against every embedded shapes graph, in
-/// order. The data is parsed once. A shapes graph that cannot be checked
-/// reports its error under its own name.
-fn validate_against_embedded_shapes(
-    data_ttl: &str,
-) -> Vec<(&'static str, Result<Vec<ShaclViolation>, String>)> {
-    let data = ontobug::validate::DataGraph::from_turtle(data_ttl).map_err(|e| e.to_string());
-    compiled_embedded_shapes()
-        .iter()
-        .map(|(name, shapes)| {
-            let checked = match (shapes, &data) {
-                (Err(e), _) | (_, Err(e)) => Err(e.clone()),
-                (Ok(shapes), Ok(data)) => data
-                    .validate(shapes, &ontobug::validate::Mode::Native)
-                    .map(violations_from_report)
-                    .map_err(|e| e.to_string()),
-            };
-            (*name, checked)
-        })
-        .collect()
-}
+use embedded::validate_against_embedded_shapes;
+pub use embedded::{embedded_ttl_shapes, parse_embedded_shapes};
 
 /// Validate RDF data against SHACL shapes using ontobug/rudof.
 ///
@@ -1502,14 +1423,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parse_embedded_shapes_returns_count() {
-        assert!(
-            parse_embedded_shapes() > 0,
-            "embedded SHACL .ttl shapes must parse"
-        );
-    }
-
-    #[test]
     fn ontobug_validation_accepts_turtle_without_prefix_directives() {
         let shapes = r#"
             @prefix sh: <http://www.w3.org/ns/shacl#> .
@@ -1763,7 +1676,7 @@ mod tests {
         );
     }
 
-    fn payload_with_metadata(metadata: Value) -> MemoryPayload {
+    pub(super) fn payload_with_metadata(metadata: Value) -> MemoryPayload {
         MemoryPayload {
             content: "content".to_string(),
             user_id: "u1".to_string(),
@@ -1773,12 +1686,6 @@ mod tests {
             location_lines: "".to_string(),
             metadata,
         }
-    }
-
-    #[test]
-    fn embedded_shape_inventory_is_exactly_eight() {
-        assert_eq!(embedded_ttl_shapes().len(), 8);
-        assert_eq!(parse_embedded_shapes(), 8);
     }
 
     #[test]
@@ -2248,116 +2155,6 @@ ns:CriticalityShape a sh:NodeShape ;
                 );
             }
         }
-    }
-
-    /// The kept compiled shapes must answer as a fresh parse of the same
-    /// files does, also when they are used again and for data no shape accepts.
-    #[test]
-    fn compiled_embedded_shapes_answer_as_freshly_parsed_ones_do() {
-        let mut blank = payload_with_metadata(json!({}));
-        blank.content = String::new();
-        blank.user_id = String::new();
-        let mut rule = payload_with_metadata(json!({"enforcement": "sometimes"}));
-        rule.memory_type = "rule".to_string();
-        let payloads = [
-            payload_with_metadata(json!({"domain": "a", "mentions": ["b"]})),
-            payload_with_metadata(json!({"feedback_score": 7, "stale_after": "not-a-date"})),
-            payload_with_metadata(json!({"topology": {"component": 3}, "task": {"status": "x"}})),
-            payload_with_metadata(json!("bare")),
-            blank,
-            rule,
-        ];
-        let mut graphs: Vec<String> = payloads
-            .iter()
-            .map(project_memory_payload_to_turtle)
-            .collect();
-        graphs.push("this is not turtle".to_string());
-        let mut found = 0;
-        for _ in 0..2 {
-            for data in &graphs {
-                let fresh: Vec<_> = embedded_ttl_shapes()
-                    .iter()
-                    .map(|(name, shapes)| {
-                        let checked = validate_rdf_with_ontobug(data, shapes);
-                        (*name, checked.map_err(|e| e.to_string()))
-                    })
-                    .collect();
-                found += fresh
-                    .iter()
-                    .filter(|(_, checked)| checked.as_ref().is_ok_and(|v| !v.is_empty()))
-                    .count();
-                assert_eq!(validate_against_embedded_shapes(data), fresh, "{data}");
-            }
-        }
-        assert!(found > 0, "the payloads must break some shapes");
-    }
-
-    /// The speedup itself: the shapes are compiled once, and a plain memory is
-    /// checked only against the files for memories.
-    #[test]
-    fn a_plain_memory_is_checked_against_the_memory_shapes_only() {
-        assert!(std::ptr::eq(
-            compiled_embedded_shapes(),
-            compiled_embedded_shapes()
-        ));
-        let mut fact = payload_with_metadata(json!({"domain": "a"}));
-        fact.memory_type = "fact".to_string();
-        let data = project_memory_payload_to_turtle(&fact);
-        let data = ontobug::validate::DataGraph::from_turtle(&data).expect("data parses");
-        let checked: Vec<&str> = compiled_embedded_shapes()
-            .iter()
-            .filter(|(_, shapes)| {
-                shapes
-                    .as_ref()
-                    .is_ok_and(|shapes| data.may_be_targeted_by(shapes))
-            })
-            .map(|(name, _)| *name)
-            .collect();
-        assert_eq!(checked, ["memory-shapes.v1.ttl", "fact.ttl"]);
-    }
-
-    /// Skipping shapes that target no class in the data must never change an
-    /// answer: also for a class reached through a subclass, and for shapes
-    /// that find their nodes another way.
-    #[test]
-    fn compiled_shapes_answer_the_same_when_nothing_is_targeted() {
-        use ontobug::validate::{shacl_turtle, CompiledShapes, DataGraph, Mode};
-        let prefixes = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
-             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
-             @prefix ex: <http://example.org/> .\n";
-        // Named, because an unnamed property gets a new id on every parse.
-        let name = "sh:property ex:P . ex:P sh:path ex:name ; sh:minCount 1 .";
-        let shapes = [
-            format!("{prefixes}ex:S a sh:NodeShape ; sh:targetClass ex:Person ; {name}"),
-            format!("{prefixes}ex:S a sh:NodeShape ; sh:targetNode ex:a ; {name}"),
-            format!("{prefixes}ex:S a sh:NodeShape ; sh:targetSubjectsOf ex:age ; {name}"),
-            format!("{prefixes}ex:S a sh:PropertyShape ; sh:path ex:name ; sh:minCount 1 ."),
-        ];
-        let data = [
-            "ex:a a ex:Person .",
-            "ex:a a ex:Robot ; ex:age 3 .",
-            "ex:a a ex:Student . ex:Student rdfs:subClassOf ex:Person .",
-        ];
-        let mut conforming = Vec::new();
-        for shapes in &shapes {
-            let compiled = CompiledShapes::from_turtle(shapes).expect("shapes compile");
-            for data in data {
-                let data = format!("{prefixes}{data}");
-                let always_run = shacl_turtle(&data, shapes, &Mode::Native).expect("validates");
-                let report = DataGraph::from_turtle(&data)
-                    .and_then(|data| data.validate(&compiled, &Mode::Native))
-                    .expect("validates");
-                assert_eq!(report, always_run, "{shapes}\n{data}");
-                conforming.push(report.conforms);
-            }
-        }
-        let expected = [
-            [false, true, false],
-            [false, false, false],
-            [true, false, true],
-            [true, true, true],
-        ];
-        assert_eq!(conforming, expected.concat());
     }
 
     #[test]
