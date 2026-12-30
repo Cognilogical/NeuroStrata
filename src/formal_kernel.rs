@@ -707,6 +707,10 @@ pub const PROCEDURE_SESSION_ESTIMATE_SECONDS: i64 = 3_600;
 ///   `last_performed_at` is `Some(last)`, uses `sessions_since_last_fire.unwrap_or(n_sessions - 1).max(0)`
 ///   and returns `last.saturating_add(sessions_elapsed.saturating_mul(PROCEDURE_SESSION_ESTIMATE_SECONDS))`.
 /// - In all other cases (including `days <= 0`, `n_sessions <= 1`, or never performed), returns `now`.
+// proofs/scripts/extract-aeneas.sh compiles this file with --edition=2021, where
+// let chains are unavailable, so keep the nested conditions that edition-2024
+// clippy wants to collapse.
+#[allow(clippy::collapsible_if)]
 pub const fn compute_procedure_next_due(
     now: i64,
     last_performed_at: Option<i64>,
