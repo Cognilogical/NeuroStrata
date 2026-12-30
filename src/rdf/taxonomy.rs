@@ -14556,7 +14556,8 @@ mod tests {
     /// The briefing's hybrid search runs as the caller, so rows the caller may
     /// not read take no rank from a readable concept. With limit 1, "orbit-a"
     /// beats "orbit-b" (40 points ahead on text) only through the search boost
-    /// its grounding fact earns; if the search ran as admin, fifty rows only
+    /// its grounding fact earns (both concept rows sit behind the readable
+    /// facts, so neither earns more than the floor boost directly); if the search ran as admin, fifty rows only
     /// alice may read would push that fact out of the hits and "orbit-b" would
     /// take the slot.
     #[tokio::test]
@@ -14592,13 +14593,18 @@ mod tests {
             )
             .await
             .expect("seed grounding fact");
-        for i in 0..10 {
+        // Readable facts that match the query by text and vector, so both
+        // concept rows rank past them and earn only the floor boost directly.
+        for i in 0..20 {
             store
                 .upsert(
                     ns,
                     &format!("filler-{i:02}"),
                     vec![0.1, 0.1, 0.1, 0.0],
-                    fact(json!({ "valid_from": 0 })),
+                    MemoryPayload {
+                        content: "orbit orbit notes".to_string(),
+                        ..fact(json!({ "valid_from": 0 }))
+                    },
                 )
                 .await
                 .expect("seed filler fact");
@@ -14608,7 +14614,7 @@ mod tests {
                 concept_row_id(ns, "orbit-a", 1),
                 "orbit-a",
                 "Seeded definition",
-                query_vec,
+                [-1.0, -1.0, 0.0, 0.0],
             ),
             (
                 concept_row_id(ns, "orbit-b", 1),
