@@ -1299,14 +1299,14 @@ pub(crate) mod git_test_support {
     ///   `git-grandchild.pid` next to the pid file), which is how the
     ///   timeout test proves the kill reaches the whole tree.
     /// - `.termtrap-git` simulates a git process holding a lock file: it
-    ///   creates `$target/.git/index.lock`, traps SIGTERM to remove it (after
-    ///   a short 20ms delay, like a real git finishing its current syscall)
-    ///   and exit, and sleeps. Proves timeout sends SIGTERM before the forced
-    ///   kill (#489) and that the 100ms grace period outlasts a realistic
-    ///   short cleanup: a TERM-killed shim runs its handler and removes the
-    ///   lock, while an immediate SIGKILL would skip the handler and leave
-    ///   the lock behind. The delay stays well inside the grace so cleanup
-    ///   is deterministic instead of racing the forced kill.
+    ///   traps SIGTERM to remove `$target/.git/index.lock`, then creates that
+    ///   lock and sleeps. Proves timeout sends SIGTERM before the forced kill
+    ///   (#489): a TERM-killed shim runs its handler and removes the lock,
+    ///   while an immediate SIGKILL would skip the handler and leave the lock
+    ///   behind. The trap is set before the lock exists, and the handler
+    ///   `exec`s `rm` directly (no delay, no extra fork), because a loaded CI
+    ///   runner can take longer than the 100ms grace to start two processes,
+    ///   and then the forced kill lands before the lock is removed.
     pub(crate) struct GitShim {
         dir: PathBuf,
     }
@@ -1361,9 +1361,9 @@ pub(crate) mod git_test_support {
                  \texec sleep 60\n\
                  fi\n\
                  if [ -f \"$target/.termtrap-git\" ]; then\n\
+                 \ttrap 'exec rm -f \"$target/.git/index.lock\"' TERM\n\
                  \tmkdir -p \"$target/.git\"\n\
                  \tprintf 'locked\\n' > \"$target/.git/index.lock\"\n\
-                 \ttrap 'sleep 0.02; rm -f \"$target/.git/index.lock\"; exit 0' TERM\n\
                  \tprintf '%s\\n' \"$$\" > '{pid}'\n\
                  \tsleep 60 &\n\
                  \twait\n\
