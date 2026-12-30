@@ -746,4 +746,56 @@ mod tests {
         ];
         assert_eq!(skipped, expected_skips.concat());
     }
+
+    const NT_SHAPES: &str = "\
+        <http://example.org/S> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#NodeShape> .\n\
+        <http://example.org/S> <http://www.w3.org/ns/shacl#targetClass> <http://example.org/Person> .\n\
+        <http://example.org/S> <http://www.w3.org/ns/shacl#property> <http://example.org/P> .\n\
+        <http://example.org/P> <http://www.w3.org/ns/shacl#path> <http://example.org/name> .\n\
+        <http://example.org/P> <http://www.w3.org/ns/shacl#minCount> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
+    const NT_PERSON: &str =
+        "<http://example.org/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .\n";
+    const NT_NAME: &str = "<http://example.org/a> <http://example.org/name> \"Ada\" .\n";
+
+    /// `shacl` as it was before `check` was split out: the always-run
+    /// reference for N-Triples data.
+    fn shacl_reference(data: &str, shapes: &str, shapes_format: &RDFFormat) -> Result<Report> {
+        let schema = shacl_schema(shapes, shapes_format)?;
+        let report = Processor {
+            data: graph(data, &RDFFormat::NTriples)?,
+        }
+        .validate(&schema, &Mode::Native, &ShaclConfig::default())
+        .map_err(|e| Error::Validation(e.to_string()))?;
+        Ok(Report::from_rudof(&report))
+    }
+
+    /// The N-Triples entry point answers as the reference does: for data that
+    /// conforms, data that does not, and data or shapes that do not parse.
+    #[test]
+    fn shacl_on_n_triples_answers_as_the_reference_does() {
+        let conforming = format!("{NT_PERSON}{NT_NAME}");
+        let cases = [
+            (conforming.as_str(), NT_SHAPES, true),
+            (NT_PERSON, NT_SHAPES, false),
+            ("not n-triples", NT_SHAPES, false),
+            (NT_PERSON, "not n-triples", false),
+        ];
+        for (data, shapes, conforms) in cases {
+            let answer = shacl(data, shapes, &RDFFormat::NTriples, &Mode::Native);
+            let reference = shacl_reference(data, shapes, &RDFFormat::NTriples);
+            match (&answer, &reference) {
+                (Ok(answer), Ok(reference)) => {
+                    assert_eq!(answer, reference, "{data}");
+                    assert_eq!(answer.conforms, conforms, "{data}");
+                }
+                (Err(answer), Err(reference)) => {
+                    assert_eq!(answer.to_string(), reference.to_string(), "{data}");
+                }
+                _ => panic!("{data}\n{answer:?}\n{reference:?}"),
+            }
+        }
+        let violating =
+            shacl(NT_PERSON, NT_SHAPES, &RDFFormat::NTriples, &Mode::Native).expect("validates");
+        assert_eq!(violating.results.len(), 1, "{violating:?}");
+    }
 }

@@ -155,11 +155,41 @@ mod tests {
         }
     }
 
+    /// Once kept, the shapes are not compiled again.
     #[test]
     fn the_shapes_are_compiled_once() {
-        assert!(std::ptr::eq(
-            compiled_embedded_shapes(),
-            compiled_embedded_shapes()
-        ));
+        use ontobug::validate::shapes_compiled_on_this_thread as compiled;
+        let data = "@prefix ex: <http://example.org/> .\nex:a a ex:Thing .\n";
+        let _ = check_embedded_shapes(data);
+        let before = compiled();
+        let _ = check_embedded_shapes(data);
+        let _ = check_embedded_shapes(data);
+        assert_eq!(compiled(), before);
+    }
+
+    const NT_SHAPES: &str = "\
+        <http://example.org/S> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#NodeShape> .\n\
+        <http://example.org/S> <http://www.w3.org/ns/shacl#targetClass> <http://example.org/Person> .\n\
+        <http://example.org/S> <http://www.w3.org/ns/shacl#property> <http://example.org/P> .\n\
+        <http://example.org/P> <http://www.w3.org/ns/shacl#path> <http://example.org/name> .\n\
+        <http://example.org/P> <http://www.w3.org/ns/shacl#minCount> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
+    const NT_PERSON: &str =
+        "<http://example.org/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .\n";
+    const NT_NAME: &str = "<http://example.org/a> <http://example.org/name> \"Ada\" .\n";
+
+    /// CI does not run ontobug's own tests, which compare its N-Triples entry
+    /// point with the code it replaced. Here it must answer as the Turtle one
+    /// does for the same triples, which are also valid Turtle.
+    #[test]
+    fn shacl_on_n_triples_answers_as_on_turtle() {
+        use ontobug::validate::{shacl, shacl_turtle, RDFFormat};
+        let conforming = format!("{NT_PERSON}{NT_NAME}");
+        for (data, conforms) in [(conforming.as_str(), true), (NT_PERSON, false)] {
+            let answer =
+                shacl(data, NT_SHAPES, &RDFFormat::NTriples, &Mode::Native).expect("validates");
+            let turtle = shacl_turtle(data, NT_SHAPES, &Mode::Native).expect("validates");
+            assert_eq!(answer, turtle, "{data}");
+            assert_eq!(answer.conforms, conforms, "{data}");
+        }
     }
 }
