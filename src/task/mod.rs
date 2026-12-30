@@ -10401,7 +10401,13 @@ pub(crate) async fn claim_into(
             let stale_label = claim::history_actor(&[], Some(&stale));
             let session_label = claim::history_actor(&[], Some(&session));
             // The old holder: its stored name, else its session's token.
-            let holder_name = claim::history_actor(&[stored_holder_name.as_deref()], Some(&stale));
+            // Never the incoming caller's own session id stored as a name.
+            let holder_name = claim::history_actor(
+                &[stored_holder_name
+                    .as_deref()
+                    .filter(|n| *n != session.trim())],
+                Some(&stale),
+            );
             // An ended claim did not go stale; the caller's own claim can be
             // one, ended by something other than its session (mixed daemons).
             let ended = matches!(
@@ -12720,8 +12726,11 @@ async fn task_list_with_warnings(
         tasks.retain(|m| gate::task_status(m) != Status::Done);
     }
     if let Some(who) = &assignee_filter {
+        // A session-id assignee is stored as its token; match either.
+        let token = claim::history_token(Some(who));
         tasks.retain(|m| {
-            claim::legacy_view_of(m.payload.metadata.get("task")).assignee == Some(who.as_str())
+            let stored = claim::legacy_view_of(m.payload.metadata.get("task")).assignee;
+            stored == Some(who.as_str()) || (token.is_some() && stored == token.as_deref())
         });
     }
     if !include_retired {
@@ -49964,6 +49973,23 @@ mod tests {
             !task.to_string().contains("\"assignee\":\"ses_B\""),
             "{task}"
         );
+
+        // A task_list filter given the session id still finds the task.
+        let listed: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({ "namespace": "MyProj", "assignee": "ses_B" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let ids: Vec<&str> = listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert!(ids.contains(&other.as_str()), "{listed}");
     }
 
     /// task_claim reads a blank assignee as none: the entry is by the

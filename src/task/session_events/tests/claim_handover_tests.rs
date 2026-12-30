@@ -577,3 +577,40 @@ async fn takeover_after_a_handover_names_the_holder_by_token() {
         assert!(entry["note"].as_str().unwrap().contains(&holder), "{entry}");
     }
 }
+
+/// A stale claim whose stored assignee is the incoming caller's own session
+/// id: the takeover note names the old holder by token and never copies the
+/// caller's raw id.
+#[cfg(test)]
+#[tokio::test]
+async fn takeover_never_names_the_incoming_session_by_its_raw_id() {
+    let f = fixture().await;
+    // Last seen long ago: stale by the wall clock.
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), 1_700_000_000).await;
+    let (mut task, vector) = load_task(&f.store, NS, "t-1").await.unwrap();
+    claim::set_assignee(task_obj_mut(&mut task.payload), "ses-b");
+    save_task(&f.store, NS, "t-1", vector, task.payload)
+        .await
+        .unwrap();
+    let reply = crate::task::handle_task_claim(
+        json!({ "namespace": NS, "id": "t-1", "session_id": "ses-b", "assignee": "agent-b" }),
+        f.store.clone(),
+    )
+    .await;
+    assert!(!reply.starts_with("ERROR"), "{reply}");
+    let task = task_of(&f.store, "t-1").await;
+    let took = task["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|h| h["note"].as_str().is_some_and(|n| n.contains("took over")))
+        .cloned()
+        .unwrap_or_else(|| panic!("no takeover: {task}"));
+    let note = took["note"].as_str().unwrap();
+    assert!(!note.contains("ses-b") && !note.contains("ses-a"), "{note}");
+    assert!(
+        note.contains(&claim::opaque_session_token("ses-a")),
+        "{note}"
+    );
+}
