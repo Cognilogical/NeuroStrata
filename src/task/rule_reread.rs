@@ -391,12 +391,20 @@ pub(super) fn says_which_rules(file: &Map<String, Value>, namespace: &str) -> bo
 /// the whole-rule lines are the rules' renderings in list order, some left
 /// out, so each rule's line is found walking forward.
 /// `None` when the list would be over [`MAX_GOLDEN_RULE_SOURCES`] entries
-/// or [`MAX_GOLDEN_RULE_SOURCES_BYTES`] bytes: the key is then left out.
+/// or [`MAX_GOLDEN_RULE_SOURCES_BYTES`] bytes, or when it names rules left
+/// out while no notice line follows the rules (the notice did not fit): a
+/// reader does not trust that shape, so the key is then left out.
 pub(super) fn sources_value(rules: &[GoldenRule], lines: &[String]) -> Option<Value> {
     if rules.len() > MAX_GOLDEN_RULE_SOURCES {
         return None;
     }
     let value = sources_list(rules, lines);
+    let entries = value.as_array().map_or(&[][..], Vec::as_slice);
+    let shown = entries.iter().filter(|s| !s["line"].is_null()).count();
+    let left_out = shown < entries.len();
+    if left_out && lines.len() == shown {
+        return None;
+    }
     sources_within_bounds(&value).then_some(value)
 }
 

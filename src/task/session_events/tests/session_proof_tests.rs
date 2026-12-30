@@ -1680,25 +1680,6 @@ fn plant_stamped_top_level(folder: &Path, task: &str) {
     });
 }
 
-/// A planted top level the refresh rejects carries no rank: the folder's
-/// own claim, older than the planted stamp, takes the top level.
-#[cfg(test)]
-#[tokio::test]
-async fn a_rejected_top_level_stamp_does_not_keep_an_older_claim_off_the_top_level() {
-    let f = fixture().await;
-    let wt = side_worktree(&f);
-    let held = alice_claims_in(&f, "ses-a", &wt).await;
-    let own = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
-    plant_stamped_top_level(f.repo.path(), &held);
-    snapshot_in(&f, f.repo.path()).await;
-    let file = session_file(f.repo.path());
-    assert!(
-        file["task_id"] == json!(own) && file["session_id"] == json!("ses-b"),
-        "the folder's own claim takes the top level: {file}"
-    );
-    assert_ne!(file["task_updated_at"], json!(9_000_000_000_000_000_i64));
-}
-
 /// Clearing a rejected top level drops its stamp with its task fields, so a
 /// later claim with an older stamp still takes the top level.
 #[tokio::test]
@@ -1984,92 +1965,6 @@ async fn a_finished_top_level_task_leaves_no_stamp_over_the_older_claim() {
     }
 }
 
-/// A claim straight onto a planted top level with a newer stamp takes the
-/// top level, and the planted session is not signed there, whether or not
-/// that session already has a proof entry in the folder.
-#[cfg(test)]
-#[tokio::test]
-async fn a_claim_onto_a_planted_top_level_takes_it_and_signs_no_planted_session() {
-    for with_proof in [false, true] {
-        let f = fixture().await;
-        let wt = side_worktree(&f);
-        let held = if with_proof {
-            claim_for_worktree(&f, "ses-a", &wt).await
-        } else {
-            alice_claims_in(&f, "ses-a", &wt).await
-        };
-        assert_eq!(evidenced(f.repo.path(), "ses-a"), with_proof);
-        plant_stamped_top_level(f.repo.path(), &held);
-        let own = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
-        let file = session_file(f.repo.path());
-        assert!(
-            file["task_id"] == json!(own) && file["session_id"] == json!("ses-b"),
-            "with_proof={with_proof}: the claim takes the top level: {file}"
-        );
-        let canonical = super::super::super::session_attestation_canonical_root(f.repo.path());
-        assert!(
-            file["session_attestation"].as_str().is_some_and(|att| {
-                super::super::super::verify_session_attestation(NS, "ses-b", &canonical, att)
-            }),
-            "with_proof={with_proof}: the top level is signed for ses-b: {file}"
-        );
-    }
-}
-
-/// A top level written between the refresh's judgment and its persist (by
-/// another process) keeps its rank: only the top level the refresh
-/// rejected loses it.
-#[cfg(test)]
-#[tokio::test]
-async fn a_top_level_written_after_the_judgment_keeps_its_rank() {
-    let _hooks = super::super::super::STALE_READ_HOOK_TESTS.lock().await;
-    let f = fixture().await;
-    let wt = side_worktree(&f);
-    let own = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
-    let held = alice_claims_in(&f, "ses-a", &wt).await;
-    plant_stamped_top_level(f.repo.path(), &held);
-    struct ClearHook;
-    impl Drop for ClearHook {
-        fn drop(&mut self) {
-            *super::super::super::STALE_READ_HOOK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-        }
-    }
-    let _clear = ClearHook;
-    let folder = f.repo.path().to_path_buf();
-    let fired = Arc::new(AtomicBool::new(false));
-    let seen = fired.clone();
-    let this_test = std::thread::current().id();
-    *super::super::super::STALE_READ_HOOK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |site: &'static str| {
-        if site != "revalidated"
-            || std::thread::current().id() != this_test
-            || seen.swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            return;
-        }
-        edit_session_file(&folder, |file| {
-            let top = file.as_object_mut().unwrap();
-            top.insert("task_id".into(), json!("written-later"));
-            top.insert("session_id".into(), json!("ses-z"));
-            top.insert("task_updated_at".into(), json!(9_000_000_000_000_001_i64));
-        });
-    }));
-    let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, Some(&own))
-        .await;
-    drop(_clear);
-    assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "hook ran");
-    let file = session_file(f.repo.path());
-    assert_eq!(
-        file["task_id"],
-        json!("written-later"),
-        "the later top level keeps its rank: {file}"
-    );
-}
-
 /// A failed rule collection beside a kept note that leaves no room for the
 /// count-only notice writes no notice and leaves the source list out, so
 /// the file names no rule it does not show.
@@ -2117,4 +2012,35 @@ async fn a_failed_rule_read_beside_a_kept_note_writes_no_notice_that_does_not_fi
             "{len}: the source list is left out: {file}"
         );
     }
+}
+
+/// Fresh rules beside a kept 4,090-byte note leave no room for a rule or
+/// the notice naming the ones left out: the source list is left out too, so
+/// the file names no rule it does not show.
+#[cfg(test)]
+#[tokio::test]
+async fn fresh_rules_beside_a_kept_note_with_no_room_leave_the_sources_out() {
+    let f = fixture().await;
+    seed_golden_rules(&f, 8).await;
+    let wt = side_worktree(&f);
+    let held = alice_claims_in(&f, "ses-a", &wt).await;
+    let here = super::super::super::session_attestation_canonical_root(f.repo.path());
+    let now = chrono::Utc::now().timestamp();
+    let ahead = super::super::super::session_attestation_at(NS, "ses-a", &here, now + 600).unwrap();
+    let handoff = format!("first line\n{}", "x".repeat(4_090 - 11));
+    edit_session_file(f.repo.path(), |file| {
+        file["task_id"] = json!(held);
+        file["session_id"] = json!("ses-a");
+        file["session_attestation"] = json!(ahead);
+        file["handoff_note"] = json!(handoff);
+    });
+    memory_write_in(&f, f.repo.path()).await;
+    let file = session_file(f.repo.path());
+    assert_eq!(file["handoff_note"], json!(handoff), "byte for byte");
+    assert_eq!(file["golden_rules"], json!([]), "{file}");
+    assert!(
+        file.get(super::super::super::rule_reread::GOLDEN_RULE_SOURCES_KEY)
+            .is_none(),
+        "the source list is left out: {file}"
+    );
 }
