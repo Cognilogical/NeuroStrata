@@ -1081,6 +1081,8 @@ export type GoldenRulesReply = {
     rules: GoldenRule[];
     /** Ids of owed rules that did not fit. */
     notShown: string[];
+    /** Their number, when `notShown` does not name all. */
+    leftOut?: number;
     /** Settles or gives back every rule of this reply; absent when the
      *  daemon recorded nothing. */
     request?: string;
@@ -1164,7 +1166,7 @@ export declare function rulesForHook(opts: {
     /** The launch brief in the same reply: a rule it holds whole is not added
      *  again, only recorded. */
     brief?: string;
-    /** Shows the daemon's saved rules when it gives no answer. */
+    /** Shows the daemon's saved rules when it answers no ask. */
     saved?: boolean;
     /** Runs when the read worked and there is nothing to add. */
     onNone?: () => void;

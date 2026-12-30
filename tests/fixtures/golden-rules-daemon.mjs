@@ -397,13 +397,17 @@ export function wholeListHostTests(
     return { text, took: performance.now() - started }
   }
 
-  test('Golden Rules: saved rules are shown at once, until the daemon answers', async () => {
+  test('Golden Rules: saved rules are shown without the daemon, until it answers', async () => {
     await withHost(savedRulesFile(namespace), async ({ call, daemon }) => {
       await daemon.stop()
       const first = await timed(call)
       assert.ok(first.text.includes('the saved rule'), first.text)
       assert.equal(first.text.split(RULES_STALE_LINE).length, 2)
-      assert.ok(first.took < 1500, `took ${first.took} ms`)
+      const [least, most] = waitsForStart ? [4500, 7000] : [0, 1500]
+      assert.ok(
+        first.took >= least && first.took < most,
+        `took ${first.took} ms`
+      )
       daemon.startIn(0)
       await new Promise((done) => setTimeout(done, 200))
       const next = (await timed(call)).text
@@ -444,6 +448,24 @@ export function wholeListHostTests(
       })
     })
 
+    test('Golden Rules: saved rules do not cut the wait for a starting daemon short', async () => {
+      await withHost(savedRulesFile(namespace), async (h) => {
+        h.state.rules = [RULE, { id: 'rule-2', text: 'for some readers only' }]
+        h.state.reportReply = {
+          ok: true,
+          handoffs: [{ task_id: 't-1', note: 'stopped at the parser' }]
+        }
+        await h.daemon.stop()
+        h.daemon.startIn(1000)
+        const first = await h.call()
+        for (const { text } of h.state.rules)
+          assert.equal(occurrences(first, text), 1, first)
+        assert.equal(occurrences(first, 'stopped at the parser'), 1, first)
+        assert.ok(!first.includes('the saved rule'), first)
+        assert.ok(!first.includes(RULES_STALE_LINE), first)
+      })
+    })
+
     test('Golden Rules: a daemon that never starts holds up the first call only', async () => {
       await withHost(task, async ({ call, daemon }) => {
         await daemon.stop()
@@ -471,6 +493,12 @@ export function wholeListHostTests(
         state.stalled = true
         const first = await timed(call)
         assert.ok(first.text.includes(RULES_FAILED_LINE), first.text)
+        assert.ok(first.took < 4000, `took ${first.took} ms`)
+      })
+      await withHost(savedRulesFile(namespace), async ({ call, state }) => {
+        state.stalled = true
+        const first = await timed(call)
+        assert.ok(first.text.includes('the saved rule'), first.text)
         assert.ok(first.took < 4000, `took ${first.took} ms`)
       })
     })
@@ -698,6 +726,8 @@ export function hookRunnerRulesTests({
           state.stalled = true
           return
         }
+        if (args.trigger === 'golden_rules' && state.rulesAnswers-- === 0)
+          state.stalled = true
         if (state.stalled || (report && state.stallReports)) return
         const listing = rpc.params?.name === 'neurostrata_task_list'
         if (listing && state.stallListing) return
@@ -1092,6 +1122,21 @@ export function hookRunnerRulesTests({
           state.reports.map((report) => report.kind),
           ['start']
         )
+      }))
+
+    test(`${label}: saved rules do not cut the wait for a starting daemon short`, () =>
+      withHooks(async ({ state, daemon, hook, sessionFile }) => {
+        save(sessionFile)
+        state.rules = [RULE, { id: 'rule-2', text: 'for some readers only' }]
+        state.reportReply = { ok: true, handoffs }
+        await daemon.stop()
+        daemon.startIn(1500)
+        const shown = text(await hook('SessionStart'))
+        for (const rule of state.rules)
+          assert.equal(shown.split(rule.text).length, 2, shown)
+        assert.equal(notes(shown), 1, shown)
+        assert.ok(!shown.includes('the saved rule'), shown)
+        assert.ok(!shown.includes(RULES_STALE_LINE), shown)
       }))
 
     // The daemon takes longer over its first report than the report may take.
@@ -1574,7 +1619,7 @@ export function hookRunnerRulesTests({
     writeFileSync(file, savedRulesFile('hook-rules', extra))
   const isStale = (shown) => shown.split(RULES_STALE_LINE).length === 2
 
-  test(`${label}: a start without the daemon shows the saved rules at once and records nothing`, () =>
+  test(`${label}: a start without the daemon shows the saved rules and records nothing`, () =>
     withHooks(async ({ state, daemon, hook, sessionFile }) => {
       await daemon.stop()
       save(sessionFile)
@@ -1582,7 +1627,8 @@ export function hookRunnerRulesTests({
       assert.ok(shown.includes('the saved rule'), shown)
       assert.ok(isStale(shown), shown)
       assert.ok(!shown.includes(RULES_FAILED_LINE), shown)
-      assert.ok(took < startMs, `took ${took} ms`)
+      const [least, most] = waitsForStart ? [4500, 8000] : [0, startMs]
+      assert.ok(took >= least && took < most, `took ${took} ms`)
       daemon.startIn(0)
       await new Promise((done) => setTimeout(done, 200))
       const next = text(await hook('PostToolUse'))
@@ -1636,6 +1682,42 @@ export function hookRunnerRulesTests({
       assert.equal(shown.includes(long), !named)
       const ids = `${named ? 'mem-long,' : ''}mem-8,mem-9`
       assert.ok(shown.includes(`ids:${ids}`), shown.slice(-600))
+    }))
+
+  for (const [name, notice, count] of [
+    [
+      'over 20 ids',
+      `(+40 more Golden Rules: ids ${Array.from({ length: 20 }, (_, i) => `mem-${i + 10}`).join(', ')}, ...; call neurostrata_get_snapshot)`,
+      40
+    ],
+    ['no ids', '(+3 more Golden Rules: call neurostrata_get_snapshot)', 3]
+  ])
+    test(`${label}: a saved line for left-out rules with ${name} keeps its number`, () =>
+      withHooks(async ({ state, hook, sessionFile }) => {
+        save(sessionFile, {
+          golden_rules: ['[rule] mem-1: the saved rule', notice]
+        })
+        state.stalled = true
+        const shown = text(await hook('SessionStart'))
+        assert.ok(shown.includes('the saved rule'), shown)
+        const line = /count=(\d+) \| ids:(\S+) \|/.exec(shown)
+        assert.equal(line?.[1], `${count}`, shown)
+        assert.ok(line[2].endsWith('...'), shown)
+        assert.equal(line[2].split('...').length, 2, shown)
+      }))
+
+  test(`${label}: a daemon that answers the first ask only gets no saved rules shown`, () =>
+    withHooks(async ({ state, hook, sessionFile }) => {
+      save(sessionFile)
+      // Neither fits beside the frame, so a hook with a limit asks again.
+      state.rules = [
+        { id: 'big-1', text: '"'.repeat(9000) },
+        { id: 'big-2', text: 'z'.repeat(9950) }
+      ]
+      state.rulesAnswers = 1
+      const shown = text(await hook('SessionStart'))
+      if (resumeKeepsText) assert.ok(state.stalled)
+      assert.ok(!shown.includes('the saved rule'), shown)
     }))
 
   test(`${label}: hooks show no rule from the session file and leave another session's working set alone`, () =>

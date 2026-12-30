@@ -9086,6 +9086,8 @@ export type GoldenRulesReply =
       rules: GoldenRule[]
       /** Ids of owed rules that did not fit. */
       notShown: string[]
+      /** Their number, when `notShown` does not name all. */
+      leftOut?: number
       /** Settles or gives back every rule of this reply; absent when the
        *  daemon recorded nothing. */
       request?: string
@@ -9284,10 +9286,9 @@ export function renderGoldenRules(
   let lines: string
   if (reply.status === 'failed') lines = `${GOLDEN_RULES_FAILED_LINE}\n`
   else {
-    const { rules, notShown } = reply
+    const { rules, notShown, leftOut = notShown.length } = reply
     lines = rules.map((rule) => wsGoldenProjection(rule, rule.text)).join('')
-    if (notShown.length > 0)
-      lines += wsRulesNotShownLine(notShown, notShown.length)
+    if (leftOut > 0) lines += wsRulesNotShownLine(notShown, leftOut)
   }
   if (lines === '') return ''
   if (stale) lines = `${GOLDEN_RULES_STALE_LINE}\n${lines}`
@@ -9310,17 +9311,24 @@ function savedRulesBlock(
     return null
   const rules: GoldenRule[] = []
   const more: string[] = []
+  let moreCount = 0
   for (const line of file.golden_rules) {
     const [, id, text] = /^\[[^\]]+\] (\S+): ([^]+)$/.exec(String(line)) ?? []
     if (id && text) rules.push({ id, text })
-    // The daemon's line for the rules it left out.
-    const ids = /^\(\+\d+ more Golden Rules: ids (.+); call /.exec(String(line))
-    if (ids) more.push(...ids[1].split(', '))
+    // The daemon's line for the rules it left out: it names some or, in 1.20.0,
+    // none.
+    const [, left, ids] =
+      /^\(\+(\d+) more Golden Rules: (?:ids (.+?)(?:, \.\.\.)?; )?call /.exec(
+        String(line)
+      ) ?? []
+    moreCount += Number(left ?? 0)
+    if (ids) more.push(...ids.split(', '))
   }
   const block = (shown: GoldenRule[]) => {
     const rest = rules.filter((rule) => !shown.includes(rule))
     const notShown = [...rest.map(({ id }) => id), ...more]
-    const reply = { status: 'ok' as const, rules: shown, notShown }
+    const leftOut = rest.length + moreCount
+    const reply = { status: 'ok' as const, rules: shown, notShown, leftOut }
     return renderGoldenRules(reply, room, true, size)
   }
   let shown: GoldenRule[] = []
@@ -9436,7 +9444,7 @@ export async function rulesForHook(opts: {
   /** The launch brief in the same reply: a rule it holds whole is not added
    *  again, only recorded. */
   brief?: string
-  /** Shows the daemon's saved rules when it gives no answer. */
+  /** Shows the daemon's saved rules when it answers no ask. */
   saved?: boolean
   /** Runs when the read worked and there is nothing to add. */
   onNone?: () => void
@@ -9445,13 +9453,14 @@ export async function rulesForHook(opts: {
   const hardRoom = Math.max(room, opts.hardRoom ?? 0)
   const size = opts.size ?? Buffer.byteLength
   const inBrief = rulesInBrief(opts.brief ?? '')
+  let { saved } = opts
   /** Rules the brief holds as they are now, by id. */
   const unchanged = new Set<string>()
   /** The line that names the rest gives way to a whole rule. */
   const render = (reply: GoldenRulesReply, max: number) => {
     if (reply.status === 'failed')
       return (
-        (opts.saved && reply.reason === 'no_answer'
+        (saved && reply.reason === 'no_answer'
           ? savedRulesBlock(
               effectiveProjectRoot(config),
               namespace,
@@ -9488,6 +9497,11 @@ export async function rulesForHook(opts: {
       queueGiveBacks(key, [reply.request])
   }
   let contextEmptied = opts.contextEmptied
+  const asked = (reply: GoldenRulesReply): GoldenRulesReply => {
+    contextEmptied = false
+    if (reply.status === 'ok' || reply.reason !== 'no_answer') saved = false
+    return reply
+  }
   /** Settled once the reply is written: its text is what `reply` returned. */
   const settleLater = async (reply: GoldenRulesReply) => {
     if (opts.undelivered) return giveBack(reply)
@@ -9517,8 +9531,7 @@ export async function rulesForHook(opts: {
       contextEmptied,
       deadlineMs: left
     })
-    contextEmptied = false
-    return reply
+    return asked(reply)
   }
   const renderLast = (reply: GoldenRulesReply) => {
     const one = reply.status === 'ok' && reply.rules.length === 1
@@ -9540,8 +9553,7 @@ export async function rulesForHook(opts: {
       contextEmptied,
       deadlineMs: timeLeft()
     })
-    contextEmptied = false
-    return reply
+    return asked(reply)
   }
   const chooseAll = async (): Promise<string> => {
     let reply = await askAll('tracked')
@@ -11973,10 +11985,7 @@ const startWaits = new Map<string, Promise<void> | null>()
  *  makes the token file during the wait. */
 async function waitForDaemon(client: NeuroStrataMCPClient): Promise<boolean> {
   const { bearerToken, tokenFile } = config
-  // With rules to show meanwhile nothing waits; a later call brings the rest.
-  const waited =
-    savedRulesBlock(effectiveProjectRoot(config), config.namespace) === null &&
-    (await client.waitForStart())
+  const waited = await client.waitForStart()
   const token = bearerToken ?? loadDaemonToken(tokenFile)
   if (token) client.replaceToken(token)
   return waited

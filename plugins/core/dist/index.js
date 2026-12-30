@@ -7403,10 +7403,10 @@ export function renderGoldenRules(reply, room, stale = false, size = Buffer.byte
     if (reply.status === 'failed')
         lines = `${GOLDEN_RULES_FAILED_LINE}\n`;
     else {
-        const { rules, notShown } = reply;
+        const { rules, notShown, leftOut = notShown.length } = reply;
         lines = rules.map((rule) => wsGoldenProjection(rule, rule.text)).join('');
-        if (notShown.length > 0)
-            lines += wsRulesNotShownLine(notShown, notShown.length);
+        if (leftOut > 0)
+            lines += wsRulesNotShownLine(notShown, leftOut);
     }
     if (lines === '')
         return '';
@@ -7425,19 +7425,23 @@ function savedRulesBlock(projectRoot, namespace, room = Infinity, size) {
         return null;
     const rules = [];
     const more = [];
+    let moreCount = 0;
     for (const line of file.golden_rules) {
         const [, id, text] = /^\[[^\]]+\] (\S+): ([^]+)$/.exec(String(line)) ?? [];
         if (id && text)
             rules.push({ id, text });
-        // The daemon's line for the rules it left out.
-        const ids = /^\(\+\d+ more Golden Rules: ids (.+); call /.exec(String(line));
+        // The daemon's line for the rules it left out: it names some or, in 1.20.0,
+        // none.
+        const [, left, ids] = /^\(\+(\d+) more Golden Rules: (?:ids (.+?)(?:, \.\.\.)?; )?call /.exec(String(line)) ?? [];
+        moreCount += Number(left ?? 0);
         if (ids)
-            more.push(...ids[1].split(', '));
+            more.push(...ids.split(', '));
     }
     const block = (shown) => {
         const rest = rules.filter((rule) => !shown.includes(rule));
         const notShown = [...rest.map(({ id }) => id), ...more];
-        const reply = { status: 'ok', rules: shown, notShown };
+        const leftOut = rest.length + moreCount;
+        const reply = { status: 'ok', rules: shown, notShown, leftOut };
         return renderGoldenRules(reply, room, true, size);
     };
     let shown = [];
@@ -7526,12 +7530,13 @@ export async function rulesForHook(opts) {
     const hardRoom = Math.max(room, opts.hardRoom ?? 0);
     const size = opts.size ?? Buffer.byteLength;
     const inBrief = rulesInBrief(opts.brief ?? '');
+    let { saved } = opts;
     /** Rules the brief holds as they are now, by id. */
     const unchanged = new Set();
     /** The line that names the rest gives way to a whole rule. */
     const render = (reply, max) => {
         if (reply.status === 'failed')
-            return ((opts.saved && reply.reason === 'no_answer'
+            return ((saved && reply.reason === 'no_answer'
                 ? savedRulesBlock(effectiveProjectRoot(config), namespace, opts.start && noHardLimit ? Infinity : max, size)
                 : null) ?? renderGoldenRules(reply, max, false, size));
         const rules = reply.rules.filter((rule) => !inBrief(rule));
@@ -7556,6 +7561,12 @@ export async function rulesForHook(opts) {
             queueGiveBacks(key, [reply.request]);
     };
     let contextEmptied = opts.contextEmptied;
+    const asked = (reply) => {
+        contextEmptied = false;
+        if (reply.status === 'ok' || reply.reason !== 'no_answer')
+            saved = false;
+        return reply;
+    };
     /** Settled once the reply is written: its text is what `reply` returned. */
     const settleLater = async (reply) => {
         if (opts.undelivered)
@@ -7584,8 +7595,7 @@ export async function rulesForHook(opts) {
             contextEmptied,
             deadlineMs: left
         });
-        contextEmptied = false;
-        return reply;
+        return asked(reply);
     };
     const renderLast = (reply) => {
         const one = reply.status === 'ok' && reply.rules.length === 1;
@@ -7605,8 +7615,7 @@ export async function rulesForHook(opts) {
             contextEmptied,
             deadlineMs: timeLeft()
         });
-        contextEmptied = false;
-        return reply;
+        return asked(reply);
     };
     const chooseAll = async () => {
         let reply = await askAll('tracked');
@@ -9573,9 +9582,7 @@ const startWaits = new Map();
  *  makes the token file during the wait. */
 async function waitForDaemon(client) {
     const { bearerToken, tokenFile } = config;
-    // With rules to show meanwhile nothing waits; a later call brings the rest.
-    const waited = savedRulesBlock(effectiveProjectRoot(config), config.namespace) === null &&
-        (await client.waitForStart());
+    const waited = await client.waitForStart();
     const token = bearerToken ?? loadDaemonToken(tokenFile);
     if (token)
         client.replaceToken(token);
