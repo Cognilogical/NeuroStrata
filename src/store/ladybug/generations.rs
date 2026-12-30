@@ -1781,35 +1781,82 @@ pub(super) fn active_generation_of_source(
 }
 
 /// The body of [`LadybugStore::list_rows_where`] on a connection the caller
-/// already holds, so one store turn can run several listings. The caller
-/// keeps `_quarantine` out.
+/// already holds. The caller keeps `_quarantine` out.
 pub(super) fn list_rows_on(
     conn: &Connection,
     namespace: &str,
     conditions: Vec<String>,
 ) -> Result<Vec<SearchResult>> {
-    let namespace = namespace.to_string();
-    let safe_ns = escape_ladybug_string(&namespace);
+    Ok(list_rows_in(conn, &[namespace.to_string()], conditions)?
+        .pop()
+        .unwrap_or_default())
+}
 
-    // The active generations for this namespace, resolved per source so a
+/// [`list_rows_on`] for several namespaces in one scan: element `i` is what
+/// `list_rows_on(conn, &namespaces[i], conditions)` returns. A scan costs
+/// about the same however few rows match, so one scan for all of them is
+/// cheaper than one per namespace. Each namespace's rows keep the scan's
+/// relative order and go through that namespace's own generation filter,
+/// dedup and shadow check. The caller keeps `_quarantine` out.
+pub(super) fn list_rows_in(
+    conn: &Connection,
+    namespaces: &[String],
+    conditions: Vec<String>,
+) -> Result<Vec<Vec<SearchResult>>> {
+    struct Listing {
+        by_source: HashMap<String, i64>,
+        active_set: HashSet<i64>,
+        max_code_gen: Option<i64>,
+        best_by_bare: HashMap<String, (u64, usize)>,
+        results: Vec<SearchResult>,
+    }
+    if namespaces.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // The active generations for each namespace, resolved per source so a
     // row is validated against the source that owns it (not just any
-    // active generation in the namespace). Read once per search.
-    let (by_source, active_set, max_code_gen) = checked_generations_by_source_of(conn, &namespace)?;
-
-    let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
+    // active generation in the namespace). Read once per listing.
+    let mut listings = Vec::with_capacity(namespaces.len());
+    for namespace in namespaces {
+        let (by_source, active_set, max_code_gen) =
+            checked_generations_by_source_of(conn, namespace)?;
+        listings.push(Listing {
+            by_source,
+            active_set,
+            max_code_gen,
+            best_by_bare: HashMap::new(),
+            results: Vec::new(),
+        });
+    }
 
     let filtered = !conditions.is_empty();
-    let mut where_parts = vec![format!("m.namespace = '{}'", safe_ns)];
+    let namespace_clause = if namespaces.len() == 1 {
+        format!("m.namespace = '{}'", escape_ladybug_string(&namespaces[0]))
+    } else {
+        let list = namespaces
+            .iter()
+            .map(|n| format!("'{}'", escape_ladybug_string(n)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("m.namespace IN [{list}]")
+    };
+    let mut where_parts = vec![namespace_clause];
     where_parts.extend(conditions);
     let where_clause = where_parts.join(" AND ");
 
-    let query = format!("MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", where_clause);
+    let query = format!("MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata, m.namespace", where_clause);
 
     let result = conn.query(&query)?;
-    let mut results = Vec::new();
 
     for row in result {
         let row = row.row_result()?;
+        let row_namespace: String = format!("{}", row[8]);
+        let Some(i) = namespaces.iter().position(|n| *n == row_namespace) else {
+            continue;
+        };
+        let namespace = &namespaces[i];
+        let listing = &mut listings[i];
         let id: String = format!("{}", row[0]);
         let content: String = format!("{}", row[1]);
         let uid: String = format!("{}", row[2]);
@@ -1825,12 +1872,12 @@ pub(super) fn list_rows_on(
         // search path applies, so diagnostics never see superseded rows.
         if is_active_scoped_row(
             &id,
-            &namespace,
+            namespace,
             &memory_type,
             &metadata_val,
-            &by_source,
-            &active_set,
-            max_code_gen,
+            &listing.by_source,
+            &listing.active_set,
+            listing.max_code_gen,
         )
         .is_none()
         {
@@ -1857,52 +1904,62 @@ pub(super) fn list_rows_on(
         // returns None) are never deduped.
         if let Some(bare) = bare_id_of(&id) {
             let gen = split_scoped_id(&id).map(|(_, g, _)| g).unwrap_or(0);
-            match best_by_bare.get(&bare) {
+            match listing.best_by_bare.get(&bare) {
                 Some(&(existing_gen, idx)) if gen > existing_gen => {
-                    results[idx] = sr.clone();
-                    best_by_bare.insert(bare, (gen, idx));
+                    listing.results[idx] = sr.clone();
+                    listing.best_by_bare.insert(bare, (gen, idx));
                 }
                 Some(_) => {
                     // existing entry has higher or equal gen; skip.
                     continue;
                 }
                 None => {
-                    let idx = results.len();
-                    best_by_bare.insert(bare, (gen, idx));
-                    results.push(sr);
+                    let idx = listing.results.len();
+                    listing.best_by_bare.insert(bare, (gen, idx));
+                    listing.results.push(sr);
                 }
             }
         } else {
-            results.push(sr);
+            listing.results.push(sr);
         }
     }
 
-    // The filter ran before the dedup above, so a row can survive it
-    // while a newer active generation of the same bare id, the row the
-    // unfiltered list keeps, did not. Drop those rows: a filtered list
-    // is the unfiltered list's rows that match, never a shadowed one.
-    if filtered && !best_by_bare.is_empty() {
-        let shadowed = bare_ids_with_a_newer_active_twin(
-            conn,
-            &namespace,
-            &best_by_bare,
-            &by_source,
-            &active_set,
+    let mut out = Vec::with_capacity(listings.len());
+    for (namespace, listing) in namespaces.iter().zip(listings) {
+        let Listing {
+            by_source,
+            active_set,
             max_code_gen,
-        )?;
-        if !shadowed.is_empty() {
-            let drop: HashSet<usize> = shadowed
-                .iter()
-                .filter_map(|bare| best_by_bare.get(bare).map(|&(_, idx)| idx))
-                .collect();
-            results = results
-                .into_iter()
-                .enumerate()
-                .filter(|(idx, _)| !drop.contains(idx))
-                .map(|(_, row)| row)
-                .collect();
+            best_by_bare,
+            mut results,
+        } = listing;
+        // The filter ran before the dedup above, so a row can survive it
+        // while a newer active generation of the same bare id, the row the
+        // unfiltered list keeps, did not. Drop those rows: a filtered list
+        // is the unfiltered list's rows that match, never a shadowed one.
+        if filtered && !best_by_bare.is_empty() {
+            let shadowed = bare_ids_with_a_newer_active_twin(
+                conn,
+                namespace,
+                &best_by_bare,
+                &by_source,
+                &active_set,
+                max_code_gen,
+            )?;
+            if !shadowed.is_empty() {
+                let drop: HashSet<usize> = shadowed
+                    .iter()
+                    .filter_map(|bare| best_by_bare.get(bare).map(|&(_, idx)| idx))
+                    .collect();
+                results = results
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !drop.contains(idx))
+                    .map(|(_, row)| row)
+                    .collect();
+            }
         }
+        out.push(results);
     }
-
-    Ok(results)
+    Ok(out)
 }

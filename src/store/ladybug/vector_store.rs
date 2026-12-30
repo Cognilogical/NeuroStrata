@@ -1146,12 +1146,13 @@ impl VectorStore for LadybugStore {
         self.list_rows(namespace, user_id, memory_type, None).await
     }
 
-    /// One store turn and one scan per namespace, filtered to all of
-    /// `memory_types` at once, then split by type. Each type's rows are what
-    /// `list(namespace, None, Some(memory_type))` returns: a filtered scan
-    /// keeps the unfiltered scan's relative order, and `list_rows_on` drops a
-    /// row a newer active generation of the same bare id shadows, whatever
-    /// that twin's type.
+    /// One store turn and one scan for every namespace and type: the scan
+    /// costs about the same however few rows match, so one scan filtered to
+    /// all of them costs about one listing. Each pair's rows are what
+    /// `list(namespace, None, Some(memory_type))` returns: `list_rows_in`
+    /// gives each namespace its own generation filter, dedup and shadow
+    /// check, and drops a row a newer active generation of the same bare id
+    /// shadows, whatever that twin's type.
     async fn list_types_in_namespaces(
         &self,
         namespaces: &[&str],
@@ -1168,15 +1169,25 @@ impl VectorStore for LadybugStore {
                 .map(|t| format!("'{}'", escape_ladybug_string(t)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let condition = format!("m.memory_type IN [{types}]");
+            // `_quarantine` is reachable only through the explicit recovery
+            // path, as in `list_rows_where`: it gets empty listings.
+            let readable: Vec<String> = namespaces
+                .iter()
+                .filter(|n| n.as_str() != QUARANTINE_NAMESPACE)
+                .cloned()
+                .collect();
+            let mut listed = super::generations::list_rows_in(
+                conn,
+                &readable,
+                vec![format!("m.memory_type IN [{types}]")],
+            )?
+            .into_iter();
             let mut out = Vec::with_capacity(namespaces.len() * memory_types.len());
             for namespace in &namespaces {
-                // `_quarantine` is reachable only through the explicit
-                // recovery path, as in `list_rows_where`.
                 let rows = if namespace == QUARANTINE_NAMESPACE {
                     Vec::new()
                 } else {
-                    super::generations::list_rows_on(conn, namespace, vec![condition.clone()])?
+                    listed.next().unwrap_or_default()
                 };
                 let mut by_type: Vec<Vec<SearchResult>> = vec![Vec::new(); memory_types.len()];
                 for row in rows {
