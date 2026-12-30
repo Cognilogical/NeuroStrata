@@ -371,29 +371,59 @@ async fn refused_first_write_then_restart_under_chosen_model_records_identity() 
 /// parallel; a store built in that window used to write its default
 /// embedders.json into that folder, and once the folder was deleted every
 /// vector search on the store was refused (the task_claim/task_create epoch
-/// tests lost their searched fact).
-#[tokio::test]
-async fn a_test_store_built_under_a_temporary_home_still_searches_after_it_is_gone() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let home = crate::rebac::tests::HomeGuard::empty();
-    let store = LadybugStore::for_testing(dir.path().join("db"), 4).expect("open temp database");
-    store.init("probe").await.expect("init");
-    store
-        .upsert(
-            "probe",
-            "row",
-            vec![1.0, 0.0, 0.0, 0.0],
-            search_row("fact", "a searched fact", json!({})),
-        )
-        .await
-        .expect("first write records the store's embedding identity");
-    // The other test ends: its temporary home, with anything written there, is deleted.
-    drop(home);
-    let hits = store
-        .search("probe", vec![1.0, 0.0, 0.0, 0.0], 5, false, false)
-        .await
-        .expect("a vector search still runs after the temporary home is gone");
-    assert_eq!(result_ids(&hits), vec!["row".to_string()]);
+/// tests lost their searched fact). The HOME change happens only in a child
+/// run of this test, so this test changes nothing for the tests beside it.
+#[test]
+fn a_test_store_built_under_a_temporary_home_still_searches_after_it_is_gone() {
+    const CHILD: &str = "NS_TEST_TEMP_HOME_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let home = crate::util::home_dir().expect("the child's temporary home");
+        let db = tempfile::tempdir().expect("tempdir");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let store =
+                LadybugStore::for_testing(db.path().join("db"), 4).expect("open temp database");
+            store.init("probe").await.expect("init");
+            store
+                .upsert(
+                    "probe",
+                    "row",
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    search_row("fact", "a searched fact", json!({})),
+                )
+                .await
+                .expect("first write records the store's embedding identity");
+            // The test that owned the temporary home ends: its folder is deleted.
+            std::fs::remove_dir_all(&home).expect("delete the temporary home");
+            let hits = store
+                .search("probe", vec![1.0, 0.0, 0.0, 0.0], 5, false, false)
+                .await
+                .expect("a vector search still runs after the temporary home is gone");
+            assert_eq!(result_ids(&hits), vec!["row".to_string()]);
+        });
+        return;
+    }
+    let home = tempfile::tempdir().expect("temporary home");
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "store::ladybug::tests::identity::first_write::a_test_store_built_under_a_temporary_home_still_searches_after_it_is_gone",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .expect("run the child test");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("1 passed"),
+        "the child must run this test and pass: {said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// Two test databases in one folder never share an embedder config folder.

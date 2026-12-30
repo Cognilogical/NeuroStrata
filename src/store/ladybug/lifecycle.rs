@@ -64,7 +64,9 @@ impl LadybugStore {
     /// it, after which its vector searches were refused. A test that needs a
     /// particular config still passes `with_embed_config_dir`. The production
     /// constructors keep reading HOME, also in unit tests, because tests of
-    /// production paths set an isolated HOME's `embedders.json` on purpose.
+    /// production paths set an isolated HOME's `embedders.json` on purpose;
+    /// `LadybugStore::new` reaches this constructor only when
+    /// `NEUROSTRATA_TEST_DB_CONFIG` is set.
     pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {
         let local_path = local_path.into();
         #[cfg(test)]
