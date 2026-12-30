@@ -7098,14 +7098,29 @@ mod tests {
                 let spawned = spawned.clone();
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
-                        let ran = std::process::Command::new(std::env::current_exe().unwrap())
-                            .arg("--list")
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status();
-                        if ran.is_ok() {
-                            spawned.fetch_add(1, Ordering::Relaxed);
+                        let Ok(mut child) =
+                            std::process::Command::new(std::env::current_exe().unwrap())
+                                .arg("--list")
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn()
+                        else {
+                            continue;
+                        };
+                        spawned.fetch_add(1, Ordering::Relaxed);
+                        // A child that hangs is killed after 10 s, so the
+                        // test never waits on it for ever.
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while matches!(child.try_wait(), Ok(None))
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
                         }
+                        if matches!(child.try_wait(), Ok(None)) {
+                            let _ = child.kill();
+                        }
+                        let _ = child.wait();
                     }
                 })
             })

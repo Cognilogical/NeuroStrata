@@ -24,7 +24,7 @@ Running `neurostrata-mcp` with no subcommand starts the stdio MCP proxy on the s
 
 A proxy that starts while another process holds the store lock (`StartingElsewhere`) never spawns a second daemon: if the lock holder exits or releases the lock before the daemon answers, the proxy stops waiting early and reports that the lock is now free instead of waiting out the full startup budget (~600 s by default).
 
-The store lock is an operating-system lock on the open lock file. A child process forked at the moment the lock is released shares that open file until it starts its own program, so a just-released lock can read as held for that moment. A proxy that reads the lock as held then does not start a daemon. If no other process starts one, its first forwarded tool call reports that the lock is now free; start the proxy again.
+The store lock is an operating-system lock on the open lock file. A child process forked at the moment the lock is released shares that open file until it starts its own program, so a just-released lock can read as held for that moment. A proxy that reads the lock as held then does not start a daemon; if no other process starts one, start the proxy again.
 
 #### Running two instances on one host
 

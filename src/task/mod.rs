@@ -4850,7 +4850,7 @@ fn run_ac4_commit_test_hook(_namespace: &str, _task_id: &str) {}
 /// multi-threaded workers share that runtime's id, so a hook reaches only the
 /// completions of the test that set it (#1037).
 #[cfg(test)]
-type RuntimeSeamHooks = std::sync::Mutex<Vec<(tokio::runtime::Id, Ac4CommitTestHookShared)>>;
+type RuntimeSeamHooks = std::sync::Mutex<Vec<(tokio::runtime::Id, u64, Ac4CommitTestHookShared)>>;
 
 /// Removes its runtime's hook when it drops, also when the test panics.
 /// It holds the runtime id, so dropping it needs no runtime.
@@ -4859,6 +4859,7 @@ type RuntimeSeamHooks = std::sync::Mutex<Vec<(tokio::runtime::Id, Ac4CommitTestH
 struct SeamHookGuard {
     hooks: &'static RuntimeSeamHooks,
     runtime: tokio::runtime::Id,
+    install: u64,
 }
 
 #[cfg(test)]
@@ -4867,7 +4868,7 @@ impl Drop for SeamHookGuard {
         self.hooks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(owner, _)| *owner != self.runtime);
+            .retain(|(owner, install, _)| (*owner, *install) != (self.runtime, self.install));
     }
 }
 
@@ -4880,9 +4881,17 @@ fn set_runtime_seam_hook(
     let mut slots = hooks
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    slots.retain(|(owner, _)| *owner != runtime);
-    slots.push((runtime, std::sync::Arc::from(hook)));
-    SeamHookGuard { hooks, runtime }
+    // Each guard removes only the hook it installed, so dropping an older
+    // guard leaves a newer hook of the same runtime in place.
+    static INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let install = INSTALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    slots.retain(|(owner, _, _)| *owner != runtime);
+    slots.push((runtime, install, std::sync::Arc::from(hook)));
+    SeamHookGuard {
+        hooks,
+        runtime,
+        install,
+    }
 }
 
 #[cfg(test)]
@@ -4895,8 +4904,8 @@ fn run_runtime_seam_hook(hooks: &RuntimeSeamHooks, namespace: &str, id: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
-        .find(|(owner, _)| *owner == runtime)
-        .map(|(_, hook)| hook.clone());
+        .find(|(owner, _, _)| *owner == runtime)
+        .map(|(_, _, hook)| hook.clone());
     if let Some(hook) = hook {
         hook(namespace, id);
     }
@@ -34578,9 +34587,6 @@ mod tests {
         }
     }
 
-    /// #1037: a seam hook belongs to the test (runtime) that installed it. A
-    /// completion in another test's runtime must not run it: that runtime may
-    /// be current-thread, where the hook's `block_in_place` panics.
     /// #1097 review: a seam hook goes when its test ends, even when the test
     /// panics while holding it, and dropping it needs no runtime.
     #[test]
@@ -34594,7 +34600,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .iter()
-                .any(|(owner, _)| *owner == id)
+                .any(|(owner, _, _)| *owner == id)
         };
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             rt.block_on(async {
@@ -34612,8 +34618,28 @@ mod tests {
             "dropping the hook outside a runtime panics"
         );
         assert!(!held(), "the dropped hook is gone");
+
+        // A newer hook of the same runtime outlives the older guard.
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = fired.clone();
+        rt.block_on(async {
+            let older = set_complete_precheck_test_hook(Box::new(|_, _| {}));
+            let _newer = set_complete_precheck_test_hook(Box::new(move |_, _| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            drop(older);
+            run_complete_precheck_test_hook("MyProj", "t");
+        });
+        assert_eq!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "dropping the older guard removed the newer hook"
+        );
     }
 
+    /// #1037: a seam hook belongs to the test (runtime) that installed it. A
+    /// completion in another test's runtime must not run it: that runtime may
+    /// be current-thread, where the hook's `block_in_place` panics.
     #[test]
     fn completion_seam_hooks_fire_only_in_the_runtime_that_set_them() {
         let installer = tokio::runtime::Builder::new_multi_thread()
@@ -51518,7 +51544,7 @@ mod tests {
 
         let hook_store = store.clone();
         let hook_id = id.clone();
-        let precheck_hook = set_complete_precheck_test_hook(Box::new(move |_ns, _id| {
+        let _precheck_hook = set_complete_precheck_test_hook(Box::new(move |_ns, _id| {
             let store = hook_store.clone();
             let id = hook_id.clone();
             tokio::task::block_in_place(|| {
