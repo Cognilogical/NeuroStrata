@@ -107,6 +107,7 @@ function normalizeKiroTool(event) {
   const lower = rawName.toLowerCase()
   let promptSourceKey = null
   let cmdSourceKey = null
+  let pathSourceKey = null
 
   if (
     lower === 'execute_bash' ||
@@ -125,27 +126,46 @@ function normalizeKiroTool(event) {
       toolInput: { ...rawInput, ...(cmd ? { command: cmd } : {}) },
       rawInput,
       promptSourceKey,
-      cmdSourceKey
+      cmdSourceKey,
+      pathSourceKey
     }
   }
-  if (lower === 'fs_write') {
-    const fp = asString(rawInput.path) ?? asString(rawInput.file_path)
+
+  if (
+    lower === 'fs_write' ||
+    lower === 'delete_file' ||
+    lower === 'fs_append' ||
+    lower === 'str_replace' ||
+    lower === 'fs_read' ||
+    lower === 'read_file'
+  ) {
+    const pathKeys = [
+      'path',
+      'file_path',
+      'filePath',
+      'target_file',
+      'filename'
+    ]
+    for (const key of pathKeys) {
+      if (typeof rawInput[key] === 'string' && rawInput[key].length > 0) {
+        pathSourceKey = key
+        break
+      }
+    }
+    const fp = pathSourceKey ? rawInput[pathSourceKey] : undefined
+    const toolName =
+      lower === 'fs_write' || lower === 'delete_file'
+        ? 'write_file'
+        : lower === 'fs_append' || lower === 'str_replace'
+          ? 'edit_file'
+          : 'read_file'
     return {
-      toolName: 'write_file',
+      toolName,
       toolInput: { ...rawInput, ...(fp ? { path: fp } : {}) },
       rawInput,
       promptSourceKey,
-      cmdSourceKey
-    }
-  }
-  if (lower === 'fs_read') {
-    const fp = asString(rawInput.path) ?? asString(rawInput.file_path)
-    return {
-      toolName: 'read_file',
-      toolInput: { ...rawInput, ...(fp ? { path: fp } : {}) },
-      rawInput,
-      promptSourceKey,
-      cmdSourceKey
+      cmdSourceKey,
+      pathSourceKey
     }
   }
   if (
@@ -168,7 +188,8 @@ function normalizeKiroTool(event) {
       },
       rawInput,
       promptSourceKey,
-      cmdSourceKey
+      cmdSourceKey,
+      pathSourceKey
     }
   }
   return {
@@ -176,7 +197,8 @@ function normalizeKiroTool(event) {
     toolInput: { ...rawInput },
     rawInput,
     promptSourceKey,
-    cmdSourceKey
+    cmdSourceKey,
+    pathSourceKey
   }
 }
 
@@ -220,15 +242,24 @@ async function main() {
   const sessionId = sessionIdOf(event)
 
   if (lower === 'pretooluse') {
-    const { toolName, toolInput, rawInput, promptSourceKey, cmdSourceKey } =
-      normalizeKiroTool(event)
+    const {
+      toolName,
+      toolInput,
+      rawInput,
+      promptSourceKey,
+      cmdSourceKey,
+      pathSourceKey
+    } = normalizeKiroTool(event)
     const reply = await handler({
       ...event,
       hook_event_name: 'PreToolUse',
       session_id: sessionId,
       tool_name: toolName,
       tool_input: toolInput,
-      cwd: projectDir
+      cwd: projectDir,
+      // Kiro PreToolUse allow replies cannot carry additionalContext; mark
+      // recall as dropped so core delivers file-touch recall on PostToolUse.
+      recall_dropped: true
     })
     const hook = reply?.hookSpecificOutput ?? {}
     if (hook.permissionDecision === 'deny') {
@@ -241,7 +272,6 @@ async function main() {
       process.exitCode = 2
       return
     }
-    const ctx = asString(hook.additionalContext)
     const updatedInput =
       hook.updatedInput && typeof hook.updatedInput === 'object'
         ? hook.updatedInput
@@ -270,6 +300,19 @@ async function main() {
           }
           continue
         }
+        if (key === 'path') {
+          if (rawInput.path !== undefined) {
+            mapped.path = value
+          } else if (pathSourceKey) {
+            if (value !== rawInput[pathSourceKey]) {
+              mapped[pathSourceKey] = value
+            }
+            // Never emit a synthetic path key when the native key was different.
+          } else {
+            // no native path field; skip synthetic path
+          }
+          continue
+        }
         mapped[key] = value
       }
       // Exclude synthetic normalization keys that did not change / were not native.
@@ -290,17 +333,6 @@ async function main() {
       ) {
         delete mapped.command
       }
-      // For fs_write/fs_read we may have synthesized path from file_path; don't emit
-      // synthetic path if it wasn't native and wasn't changed.
-      if (
-        rawInput.path === undefined &&
-        typeof rawInput.file_path === 'string'
-      ) {
-        // path was synthesized; keep only if updatedInput explicitly changed path
-        if (!Object.prototype.hasOwnProperty.call(updatedInput, 'path')) {
-          delete mapped.path
-        }
-      }
 
       const changed =
         Object.keys(mapped).some(
@@ -315,20 +347,8 @@ async function main() {
       await writeStdout(
         `${JSON.stringify({
           hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
             permissionDecision: 'allow',
-            updatedInput: mappedUpdatedInput,
-            ...(ctx ? { additionalContext: ctx } : {})
-          }
-        })}\n`
-      )
-    } else if (ctx) {
-      await writeStdout(
-        `${JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'allow',
-            additionalContext: ctx
+            updatedInput: mappedUpdatedInput
           }
         })}\n`
       )

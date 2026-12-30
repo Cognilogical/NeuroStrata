@@ -1,7 +1,13 @@
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import neurostrataPiExtension from './pi-extension.mjs'
@@ -158,20 +164,55 @@ describe('@neurostrata/pi-plugin native extension contract', () => {
       return textRpc({ ok: true })
     })
     const dir = mkdtempSync(join(tmpdir(), 'ns-pi-'))
+    const errs = []
+    const origErr = console.error
+    console.error = (...args) => {
+      errs.push(args.join(' '))
+      return origErr(...args)
+    }
     try {
+      mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(dir, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({ namespace: 'TestNS' })
+      )
       const pi = makeFakePi()
       neurostrataPiExtension(pi, {
         namespace: 'TestNS',
         endpoint: daemon.endpoint
       })
       const res = await pi.handlers.get('agent_end')(
-        { turn_id: 'turn-1', event_id: 'evt-1' },
+        {
+          turn_id: 'turn-1',
+          event_id: 'evt-1',
+          transcript: 'TODO: follow up on Pi turn end handling'
+        },
         { cwd: dir, sessionId: 'pi-ses-stop-1' }
       )
       assert.equal(res, undefined)
-      // Handler should have been invoked as Stop (no throw) and turn boundary ran cleanly.
-      // Guard/other daemon calls may occur; the key contract is clean completion.
+
+      // (a) handler(Stop) ran -> core onTurnEnd detected deferred-work transcript.
+      assert.ok(
+        errs.some((l) => l.includes('Task intent detected')),
+        `expected Stop/onTurnEnd task-intent stderr, got: ${errs.join('\n')}`
+      )
+
+      // (b) runWorkingSetTurnBoundary persisted working set state.
+      const raw = JSON.parse(
+        readFileSync(join(dir, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      const ws = raw.working_set ?? raw.sessions?.['pi-ses-stop-1']?.working_set
+      assert.ok(ws, 'working set state must exist')
+      assert.equal(ws.active_turn_id, 'turn-1')
+      assert.ok(
+        Array.isArray(ws.recent_event_ids) &&
+          ws.recent_event_ids.some(
+            (id) => id === 'pi:stop:evt-1' || id === 'pi:stop:turn-1'
+          ),
+        `recent_event_ids must include pi:stop event id, got ${JSON.stringify(ws?.recent_event_ids)}`
+      )
     } finally {
+      console.error = origErr
       await daemon.close()
       rmSync(dir, { recursive: true, force: true })
     }

@@ -241,7 +241,6 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
       )
       assert.equal(res.code, 0)
       const out = JSON.parse(res.stdout.trim())
-      assert.equal(out.hookSpecificOutput?.hookEventName, 'PreToolUse')
       assert.equal(out.hookSpecificOutput?.permissionDecision, 'allow')
       assert.equal(
         out.hookSpecificOutput?.updatedInput?.session_id,
@@ -251,6 +250,8 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
         typeof out.hookSpecificOutput?.updatedInput?.worktree,
         'string'
       )
+      assert.equal(out.hookSpecificOutput?.hookEventName, undefined)
+      assert.equal(out.hookSpecificOutput?.additionalContext, undefined)
     } finally {
       await daemon.close()
       rmSync(dir, { recursive: true, force: true })
@@ -332,7 +333,6 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
         )
         assert.equal(res.code, 0, `${toolName} should exit 0`)
         const out = JSON.parse(res.stdout.trim())
-        assert.equal(out.hookSpecificOutput?.hookEventName, 'PreToolUse')
         assert.equal(out.hookSpecificOutput?.permissionDecision, 'allow')
         const updatedPrompt = out.hookSpecificOutput?.updatedInput?.prompt
         assert.match(
@@ -341,6 +341,8 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
           toolName
         )
         assert.match(updatedPrompt ?? '', /Inspect repo/, toolName)
+        assert.equal(out.hookSpecificOutput?.hookEventName, undefined)
+        assert.equal(out.hookSpecificOutput?.additionalContext, undefined)
       }
     } finally {
       await daemon.close()
@@ -387,18 +389,148 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
         { endpoint: daemon.endpoint, projectDir: dir, hookEvent: 'postToolUse' }
       )
       assert.equal(res.code, 0)
-      if (res.stdout.trim()) {
-        const out = JSON.parse(res.stdout.trim())
-        assert.equal(out.hookSpecificOutput?.hookEventName, 'PostToolUse')
-        assert.equal(typeof out.hookSpecificOutput?.additionalContext, 'string')
-        assert.ok(out.hookSpecificOutput.additionalContext.length > 0)
-      } else {
-        // No working-set frame produced; ensure we at least didn't emit plain text
-        assert.equal(res.stdout, '')
-      }
+      assert.ok(res.stdout.trim().length > 0)
+      const out = JSON.parse(res.stdout.trim())
+      assert.equal(out.hookSpecificOutput?.hookEventName, 'PostToolUse')
+      assert.equal(typeof out.hookSpecificOutput?.additionalContext, 'string')
+      assert.match(out.hookSpecificOutput.additionalContext, /Kiro Golden Rule/)
     } finally {
       await daemon.close()
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('PreToolUse deny guards all Kiro V3 write-family tools with normalized path', async () => {
+    const cases = [
+      {
+        toolName: 'fs_write',
+        input: { path: '/tmp/ns-kiro-fw-write.txt', content: 'x' }
+      },
+      {
+        toolName: 'fs_append',
+        input: { file_path: '/tmp/ns-kiro-fw-append.txt', content: 'x' }
+      },
+      {
+        toolName: 'str_replace',
+        input: { filePath: '/tmp/ns-kiro-fw-replace.txt', old: 'a', new: 'b' }
+      },
+      {
+        toolName: 'delete_file',
+        input: { target_file: '/tmp/ns-kiro-fw-delete.txt' }
+      }
+    ]
+    for (const c of cases) {
+      const daemon = await startMockDaemon((rpc) => {
+        if (rpc?.params?.name === 'neurostrata_guard_validate') {
+          return textRpc({
+            verdict: {
+              bucket: 'DeterministicReject',
+              reasons: ['Claim a task first'],
+              constraints: []
+            }
+          })
+        }
+        return textRpc({})
+      })
+      const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
+      try {
+        const res = await runRunner(
+          {
+            session_id: `kiro-fw-${c.toolName}`,
+            cwd: dir,
+            tool_name: c.toolName,
+            tool_input: c.input
+          },
+          {
+            endpoint: daemon.endpoint,
+            projectDir: dir,
+            hookEvent: 'preToolUse'
+          }
+        )
+        assert.equal(res.code, 2, c.toolName)
+        assert.match(res.stderr, /Claim a task first/, c.toolName)
+        const guards = daemon.calls.filter(
+          (r) => r?.params?.name === 'neurostrata_guard_validate'
+        )
+        assert.equal(guards.length, 1, `${c.toolName} guard call count`)
+        const payload = JSON.stringify(guards[0].params.arguments)
+        const expectedPath =
+          c.input.path ??
+          c.input.file_path ??
+          c.input.filePath ??
+          c.input.target_file
+        assert.ok(
+          payload.includes(expectedPath),
+          `${c.toolName} normalized path`
+        )
+      } finally {
+        await daemon.close()
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  })
+
+  test('PreToolUse allow does not leak synthetic path when only file_path is native', async () => {
+    const cases = [
+      {
+        toolName: 'fs_write',
+        input: { file_path: '/tmp/ns-kiro-leak-write.txt', content: 'x' }
+      },
+      {
+        toolName: 'str_replace',
+        input: {
+          file_path: '/tmp/ns-kiro-leak-replace.txt',
+          old: 'a',
+          new: 'b'
+        }
+      },
+      {
+        toolName: 'fs_read',
+        input: { file_path: '/tmp/ns-kiro-leak-read.txt' }
+      },
+      {
+        toolName: 'read_file',
+        input: { file_path: '/tmp/ns-kiro-leak-readfile.txt' }
+      }
+    ]
+    for (const c of cases) {
+      const daemon = await startMockDaemon((rpc) => {
+        if (rpc?.params?.name === 'neurostrata_guard_validate') {
+          return textRpc({
+            verdict: {
+              bucket: 'DeterministicAllow',
+              reasons: [],
+              constraints: []
+            }
+          })
+        }
+        return textRpc({})
+      })
+      const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
+      try {
+        const res = await runRunner(
+          {
+            session_id: `kiro-leak-${c.toolName}`,
+            cwd: dir,
+            tool_name: c.toolName,
+            tool_input: c.input
+          },
+          {
+            endpoint: daemon.endpoint,
+            projectDir: dir,
+            hookEvent: 'preToolUse'
+          }
+        )
+        assert.equal(res.code, 0, c.toolName)
+        assert.equal(
+          res.stdout,
+          '',
+          `${c.toolName} should not emit updatedInput or synthetic path`
+        )
+      } finally {
+        await daemon.close()
+        rmSync(dir, { recursive: true, force: true })
+      }
     }
   })
 
