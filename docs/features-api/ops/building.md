@@ -253,13 +253,19 @@ Cross-compilation is impractical for releases — vendored OpenSSL, `cxx-build`,
 and ONNX via `fastembed` — so each target builds on its own native runner.
 
 CI pins `Swatinem/rust-cache` (Rust dependency artifacts, not workspace crates)
-for the `build`, `test-shards`, `capability-ledger`, `remediation-evals`, and
-`test-report` jobs, and pins `actions/cache` for `~/.elan` and `proofs/.lake` in
-`test-shards` and `formal`, plus Kani install artifacts in `formal`. The Kani step
-reuses restored install artifacts when the driver/toolchain-version/wrapper are
-valid for the pinned version and only downloads/extracts on cache miss or
-invalid artifacts; it still ensures the pinned Kani Rust toolchain/component is
-present and runs the smoke/extract checks. Cache keys are scoped to
+across 7 jobs: `build`, `build-tests`, `capability-ledger`,
+`capability-ledger-mutate`, `remediation-evals`, `macos-watcher`, and
+`test-report`. The jobs share `release` (`${{ matrix.os }}-release` /
+`macos-15-release`) and `linux-test` keys and save caches on `main` only
+(`build` and `build-tests`; the other 5 set `save-if: false`). CI pins
+`actions/cache` across 3 jobs (6 steps): `~/.elan` and `proofs/.lake` in
+`lean-parity` (2) and `formal` (2), Kani install artifacts in `formal` (1), and
+the PR-only staged-quality Clippy target (`~/.cache/neurostrata/staged-quality`)
+plus Cargo registry/git caches in `staged-production` (1). The Kani step reuses
+restored install artifacts when the driver/toolchain-version/wrapper are valid
+for the pinned version and only downloads/extracts on cache miss or invalid
+artifacts; it still ensures the pinned Kani Rust toolchain/component is present
+and runs the smoke/extract checks. Cache keys are scoped to
 toolchain/lockfile/proof inputs; caches are subject to GitHub Actions' 10 GiB
 per-repository cache eviction (least-recently-used).
 

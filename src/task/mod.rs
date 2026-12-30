@@ -20,12 +20,13 @@ mod receipt_renewal;
 pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;
+mod rule_reread;
 mod ruling_text;
 pub mod session_events;
 
+pub(crate) use rule_reread::GoldenRule;
+use rule_reread::{reread_public_golden_rules, RereadRules, RuleFields};
 use ruling_text::ruling_nudge;
-#[cfg(test)]
-use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
 pub mod snapshot_readiness;
 pub mod tool_receipts;
 pub mod wiring;
@@ -232,412 +233,12 @@ fn redactions_json(found: &[&'static str]) -> Value {
         .collect::<Vec<_>>())
 }
 
-/// How many stored rules or facts a ruling nudge names.
-const RULING_RELATED_LIMIT: usize = 3;
-/// Rows read from the hybrid search in the first round. When fewer than
-/// [`RULING_RELATED_LIMIT`] of them can be named, the search runs again with
-/// four times as many, up to [`RULING_SEARCH_FETCH_MAX`].
-const RULING_SEARCH_FETCH: usize = 20;
-/// The widest search round of the ruling nudge.
-const RULING_SEARCH_FETCH_MAX: usize = 1280;
-/// How long the nudge's search may take in all; rows found by then are kept.
-const RULING_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-/// Minimum budget reserved for the post-search re-read so it is not starved.
-const RULING_REREAD_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
-/// Max note chars used for embed/lexical search input.
-const RULING_NOTE_MAX_CHARS: usize = 2000;
-/// Characters of each named memory shown in the nudge.
-const RULING_RULE_PREVIEW_CHARS: usize = 120;
-/// Candidate ids one re-read call carries: a failed chunk loses only its own
-/// previews, not every named row's.
-const RULING_REREAD_CHUNK: usize = 4;
-
-/// A stored rule or fact the ruling nudge names.
-#[derive(Debug, Clone)]
-struct RulingRelated {
-    id: String,
-    memory_type: String,
-    content: String,
-    /// Quote the whole text, never a preview: a rule, or a row that counts as
-    /// a Golden Rule, always arrives whole (rule daae1465).
-    whole: bool,
-    /// Name the row by id alone: the fresh read shows it now counts as a
-    /// Golden Rule, but the searched version would only be quoted by its
-    /// preview, so quoting it would cut a rule (rule daae1465).
-    id_only: bool,
-    /// Best vector rank any search round recorded for the row, so the final
-    /// pick keeps the closest rows by meaning across widening rounds.
-    meaning_rank: Option<usize>,
-}
-
-/// Whether the nudge quotes a named row whole. The nudge names only rules
-/// and facts ([`ruling_may_name`]): every rule is quoted whole, and so is a
-/// fact that counts as a Golden Rule ([`qualifies_as_golden_rule`]: a pinned
-/// fact, or in `global` a fact whose text starts with `RULE:`, `RULE (` or
-/// `Project Rule:`). Other facts keep the preview.
-fn ruling_quotes_whole(namespace: &str, payload: &MemoryPayload) -> bool {
-    payload.memory_type == "rule" || qualifies_as_golden_rule(namespace, payload)
-}
-
-#[cfg(test)]
-fn capped_note(note: &str) -> &str {
-    match note.char_indices().nth(RULING_NOTE_MAX_CHARS) {
-        Some((idx, _)) => &note[..idx],
-        None => note,
-    }
-}
-
-/// Bounded note for ruling search/embed: keeps the 2000-char cap but ensures a
-/// detected ruling clause is present even when it appears late in the note.
-fn capped_ruling_note(note: &str) -> String {
-    let total = note.chars().count();
-    if total <= RULING_NOTE_MAX_CHARS {
-        return note.to_string();
-    }
-    if let Some(sig) = crate::task::intent::detect_ruling_signals(note).first() {
-        let starts: Vec<usize> = note.char_indices().map(|(b, _)| b).collect();
-        let start_ci = starts.binary_search(&sig.start).unwrap_or_else(|i| i);
-        let end_ci = starts
-            .binary_search(&sig.end)
-            .unwrap_or_else(|i| i)
-            .min(total);
-        if start_ci < RULING_NOTE_MAX_CHARS && end_ci <= RULING_NOTE_MAX_CHARS {
-            return note.chars().take(RULING_NOTE_MAX_CHARS).collect();
-        }
-        let window_end = end_ci.min(total);
-        let window_start = window_end.saturating_sub(RULING_NOTE_MAX_CHARS);
-        let start_b = starts[window_start];
-        let end_b = if window_end == total {
-            note.len()
-        } else {
-            starts[window_end]
-        };
-        return note[start_b..end_b].to_string();
-    }
-    note.chars().take(RULING_NOTE_MAX_CHARS).collect()
-}
-
-/// Whether the ruling nudge may name this row: a live rule or fact, not the
-/// namespace registry, not a disputed mesh variant, not a row another
-/// instance wrote through the mesh (that row is sovereign: this node must not
-/// supersede it), not private, and not empty. The reader is a separate check
-/// ([`reader_may_see`]): like task_decisions and waiting_memories, the nudge
-/// runs as the effective caller principal, and a row that caller may not read
-/// is not named at all.
-fn ruling_may_name(row: &MemoryPayload, now: i64) -> bool {
-    matches!(row.memory_type.as_str(), "rule" | "fact")
-        && is_live_memory(row, now)
-        && !crate::registry::is_registry_row(&row.metadata)
-        && !crate::synaptic_mesh::conflict::is_conflicting(row)
-        && !crate::store::ladybug::has_foreign_mesh_origin(&row.metadata)
-        && !row
-            .metadata
-            .get("eligibility")
-            .and_then(|v| v.as_str())
-            // Trimmed: a stored ' private ' or 'PRIVATE' is the same refusal
-            // as the exact spelling, or it would slip a private row into the
-            // nudge.
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("private"))
-        && !row.content.trim().is_empty()
-}
-
 /// Whether the effective caller `principal` may read this row. `None` is an
 /// unscoped internal caller, which the task replies leave unfiltered; `Some`
 /// is a caller-facing reply, where `can_read_memory` decides, its admin
 /// bypass included.
 fn reader_may_see(principal: Option<&str>, payload: &MemoryPayload) -> bool {
     principal.is_none_or(|p| crate::rebac::can_read_memory(p, &payload.user_id, &payload.metadata))
-}
-
-/// The search deadline. The re-read's floor is reserved *inside* the total
-/// budget by [`ruling_search_deadline`], so search and re-read together never
-/// exceed [`RULING_SEARCH_TIMEOUT`].
-fn ruling_deadline() -> tokio::time::Instant {
-    tokio::time::Instant::now() + RULING_SEARCH_TIMEOUT
-}
-
-/// The search half's deadline: the total budget less the re-read's reserved
-/// floor, so the floor is part of the budget instead of an extension past it.
-/// When less than the floor remains, the search keeps what time there is (a
-/// deadline in the past would only abort it immediately); the epoch check
-/// keeps the subtraction from underflowing.
-fn ruling_search_deadline(total: tokio::time::Instant) -> tokio::time::Instant {
-    let now = tokio::time::Instant::now();
-    total
-        .checked_sub(RULING_REREAD_MIN_TIMEOUT)
-        .filter(|deadline| *deadline > now)
-        .unwrap_or_else(|| total.max(now))
-}
-
-/// One round of the hybrid search on a ruling note.
-async fn ruling_search_round(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    vector: Vec<f32>,
-    note: &str,
-    fetch: usize,
-) -> anyhow::Result<Vec<SearchResult>> {
-    if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
-        Ok(lb
-            .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
-                namespace,
-                vector,
-                limit: fetch,
-                include_tasks: false,
-                include_archived: false,
-                include_code_ast: false,
-                domains: &[],
-                query_text: Some(note),
-                exact: false,
-                search_mode: crate::traits::SearchMode::Hybrid,
-            })
-            .await?
-            .results)
-    } else {
-        // This backend has no hybrid search: the fallback is vector-only and
-        // does not apply the Ladybug hybrid/domain ranking path (F0453).
-        store.search(namespace, vector, fetch, false, false).await
-    }
-}
-
-/// The rows a ruling note may change: up to four times
-/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note.
-/// F0453 contract: when hybrid search is unavailable, this falls back to a
-/// vector-only search (no hybrid/domain ranking), so related-row ordering may
-/// differ from the Ladybug hybrid path.
-/// that [`ruling_may_name`] accepts, in the search's own order, de-duplicated
-/// across widening rounds. The surplus lets the re-read backfill rows a
-/// candidate lost after the search. A row the caller may not read is dropped
-/// here, so it never uses up a surplus slot. The search widens until it holds
-/// that many, runs out of rows (a short page or no new hits), or reaches
-/// [`RULING_SEARCH_FETCH_MAX`]; a later round's hard error keeps earlier
-/// rounds' rows, and at `deadline` it likewise keeps what it found, but
-/// with nothing found at all an error or timeout is an error.
-async fn rules_a_ruling_may_change(
-    emb: &Arc<dyn Embedder>,
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    note: &str,
-    principal: Option<&str>,
-    deadline: tokio::time::Instant,
-) -> anyhow::Result<Vec<RulingRelated>> {
-    let note = capped_ruling_note(note);
-    let emb2 = Arc::clone(emb);
-    let note_owned = note.clone();
-    let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });
-    let vector = match tokio::time::timeout_at(deadline, &mut embed_handle).await {
-        Ok(Ok(Ok(v))) => v,
-        Ok(Ok(Err(e))) => return Err(e),
-        Ok(Err(e)) => return Err(anyhow::anyhow!("embedding the note panicked: {e}")),
-        Err(_) => {
-            // Abort and reap the embed worker: after this reply reports the
-            // timeout, the cancelled task must not be polled into a retry.
-            // Local inference on a blocking thread cannot be cancelled
-            // (documented in embed.rs); reaping the async half is what abort
-            // can do.
-            embed_handle.abort();
-            let _ = embed_handle.await;
-            tracing::warn!(
-                "ruling nudge: embedding the note timed out; the embed worker was aborted"
-            );
-            anyhow::bail!("embedding the note timed out")
-        }
-    };
-    let mut fetch = RULING_SEARCH_FETCH;
-    let mut previous_hits = 0usize;
-    let mut found: Vec<RulingRelated> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    loop {
-        let store2 = Arc::clone(store);
-        let ns = namespace.to_string();
-        let note2 = note.to_string();
-        let vector2 = vector.clone();
-        let mut search_handle =
-            tokio::spawn(crate::store::ladybug::as_current_caller(async move {
-                ruling_search_round(&store2, &ns, vector2, &note2, fetch).await
-            }));
-        let round = tokio::time::timeout_at(deadline, &mut search_handle).await;
-        let hits = match round {
-            Ok(Ok(Ok(result))) => result,
-            Ok(Ok(Err(e))) => {
-                if found.is_empty() {
-                    return Err(e);
-                }
-                tracing::warn!(error = %e, "ruling nudge: later search round failed; keeping earlier rows");
-                break;
-            }
-            Ok(Err(e)) => {
-                if found.is_empty() {
-                    return Err(anyhow::anyhow!("ruling search task panicked: {e}"));
-                }
-                tracing::warn!(error = %e, "ruling nudge: later search round panicked; keeping earlier rows");
-                break;
-            }
-            Err(_) if found.is_empty() => {
-                // Abort rather than detach: a worker nobody waits for must not
-                // keep issuing store turns after the reply gave up on it.
-                search_handle.abort();
-                anyhow::bail!("the rule search timed out")
-            }
-            Err(_) => {
-                search_handle.abort();
-                break;
-            }
-        };
-        let hit_count = hits.len();
-        let now = chrono::Utc::now().timestamp();
-        // The closest rows by meaning that may be named come first, as in a
-        // search page, so the three-row nudge does not drop them by score.
-        let mut hits = hits;
-        crate::traits::put_meaning_kept_first(&mut hits, |r| {
-            ruling_may_name(&r.payload, now) && reader_may_see(principal, &r.payload)
-        });
-        // The round's kept rows lead the eligible rows; the cap waits until
-        // both are taken so a full list never drops the second one.
-        let mut eligible_in_round = 0usize;
-        for r in hits {
-            let rank = crate::traits::meaning_rank(&r.evidence);
-            if !ruling_may_name(&r.payload, now) || !reader_may_see(principal, &r.payload) {
-                continue;
-            }
-            eligible_in_round += 1;
-            if !seen.insert(r.id.clone()) {
-                // Ranks differ between rounds; keep the best one seen.
-                if let Some(prev) = found.iter_mut().find(|f| f.id == r.id) {
-                    prev.meaning_rank = match (prev.meaning_rank, rank) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
-                }
-                continue;
-            }
-            found.push(RulingRelated {
-                whole: ruling_quotes_whole(namespace, &r.payload),
-                id_only: false,
-                id: r.id,
-                memory_type: r.payload.memory_type,
-                content: r.payload.content,
-                meaning_rank: rank,
-            });
-            if found.len() >= RULING_RELATED_LIMIT * 4
-                && eligible_in_round >= crate::traits::MEANING_KEPT
-            {
-                break;
-            }
-        }
-        // A wider round that brings no new rows means the search ran out;
-        // keep accumulated rows and stop. A short page alone is not proof of
-        // exhaustion -- a backend may cap a page below the requested limit
-        // while later rows exist -- so only a round with nothing new (or the
-        // widest fetch) ends the loop.
-        if found.len() >= RULING_RELATED_LIMIT * 4
-            || hit_count <= previous_hits
-            || fetch >= RULING_SEARCH_FETCH_MAX
-        {
-            break;
-        }
-        previous_hits = hit_count;
-        fetch = (fetch * 4).min(RULING_SEARCH_FETCH_MAX);
-    }
-    Ok(found)
-}
-
-/// The search half of the ruling nudge: `None` when the note does not read as
-/// a ruling, else the rows it may change (empty when the search failed or
-/// found nothing in time, which leaves only the plain nudge).
-async fn ruling_candidates(
-    emb: &Arc<dyn Embedder>,
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    note: Option<&str>,
-    principal: Option<&str>,
-    deadline: tokio::time::Instant,
-) -> Option<Vec<RulingRelated>> {
-    let note = note.filter(|n| !crate::task::intent::detect_ruling_signals(n).is_empty())?;
-    Some(
-        match rules_a_ruling_may_change(emb, store, namespace, note, principal, deadline).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!(error = %e, "ruling nudge: rule search failed; nudge names no rule");
-                Vec::new()
-            }
-        },
-    )
-}
-
-/// Reads the candidate rows again just before the reply and keeps those that
-/// [`ruling_may_name`] still accepts, with the preview text the search saw,
-/// so a row superseded, archived, mesh-imported or made private while the
-/// update ran is not named and an edited row is never named with text its
-/// search score never saw. A row restricted to other readers while the update
-/// ran is dropped too: the check reads the fresh payload. Backfills from the
-/// surplus candidates up to [`RULING_RELATED_LIMIT`]. The ids are read in
-/// chunks, so one unreadable chunk loses only its own previews. A chunk still
-/// running at `deadline` is aborted and the remaining rows are not named.
-async fn ruling_candidates_still_nameable(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    rows: Vec<RulingRelated>,
-    principal: Option<&str>,
-    deadline: tokio::time::Instant,
-) -> Vec<RulingRelated> {
-    if rows.is_empty() {
-        return rows;
-    }
-    let mut fresh: HashMap<String, MemoryPayload> = HashMap::new();
-    for chunk in rows.chunks(RULING_REREAD_CHUNK) {
-        if tokio::time::Instant::now() >= deadline {
-            tracing::warn!(
-                "ruling nudge: re-reading the named rows timed out; the remaining rows are not named"
-            );
-            break;
-        }
-        let ids: Vec<String> = chunk.iter().map(|r| r.id.clone()).collect();
-        let store2 = Arc::clone(store);
-        let ns = namespace.to_string();
-        let mut read_handle = tokio::spawn(crate::store::ladybug::as_current_caller(async move {
-            store2.get_many(&[ns.as_str()], &ids).await
-        }));
-        match tokio::time::timeout_at(deadline, &mut read_handle).await {
-            Ok(Ok(Ok(found))) => fresh.extend(found),
-            Ok(Ok(Err(e))) => {
-                tracing::warn!(error = %e, "ruling nudge: re-reading a chunk of the named rows failed; their previews are not named")
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "ruling nudge: re-reading a chunk of the named rows panicked; their previews are not named")
-            }
-            Err(_) => {
-                read_handle.abort();
-                tracing::warn!(
-                    "ruling nudge: re-reading the named rows timed out; the remaining rows are not named"
-                );
-                break;
-            }
-        }
-    }
-    let now = chrono::Utc::now().timestamp();
-    let mut live: Vec<RulingRelated> = rows
-        .into_iter()
-        .filter_map(|mut r| {
-            let current = fresh
-                .get(&r.id)
-                .filter(|p| ruling_may_name(p, now) && reader_may_see(principal, p))?;
-            // Whether to quote whole, the type and the text all come from
-            // the version the search saw, so a whole quote is never an
-            // older text judged by a newer row. A row that only now counts
-            // as a Golden Rule (pinned since the search) would be quoted
-            // by a preview of its older text, which would cut a rule: it
-            // is named by id alone, for the agent to read whole with
-            // neurostrata_get_memory.
-            r.id_only = !r.whole && ruling_quotes_whole(namespace, current);
-            Some(r)
-        })
-        .collect();
-    // Rows from earlier rounds precede later ones; the closest rows by
-    // meaning among those still nameable go first so the cut keeps them.
-    crate::traits::put_best_ranked_first(&mut live, |r| r.meaning_rank);
-    // Keep the searched preview text; liveness is revalidated.
-    live.into_iter().take(RULING_RELATED_LIMIT).collect()
 }
 
 /// The `waiting_memories` reply field of `task_complete`: live rule and fact
@@ -875,9 +476,7 @@ fn golden_rules_dropped_notice(dropped_ids: &[String], max_bytes: usize) -> Stri
         return String::new();
     }
     let short = golden_rules_short_notice(dropped);
-    let with_ids = |ids: &str| {
-        format!("(+{dropped} more Golden Rules: ids {ids}; call neurostrata_get_snapshot)")
-    };
+    let with_ids = |ids: &str| golden_rules_ids_notice(dropped, ids);
     // The whole list first: a list that fits exactly is never shortened just
     // because a shorter prefix plus ", ..." would be longer than it.
     let full = with_ids(&dropped_ids.join(", "));
@@ -912,14 +511,21 @@ fn golden_rules_short_notice(dropped: usize) -> String {
     format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
 }
 
+/// The notice for `dropped` rules left out, listing `ids` (all of them, or a
+/// prefix ending in ", ...").
+fn golden_rules_ids_notice(dropped: usize, ids: &str) -> String {
+    format!("(+{dropped} more Golden Rules: ids {ids}; call neurostrata_get_snapshot)")
+}
+
 /// The notice naming every id left out: the room session-start packing sets
 /// aside once a rule is left out.
 fn golden_rules_full_notice(dropped_ids: &[String]) -> String {
-    format!(
-        "(+{} more Golden Rules: ids {}; call neurostrata_get_snapshot)",
-        dropped_ids.len(),
-        dropped_ids.join(", ")
-    )
+    golden_rules_ids_notice(dropped_ids.len(), &dropped_ids.join(", "))
+}
+
+/// One whole Golden Rule as the session file's `golden_rules` list shows it.
+fn golden_rule_line(memory_type: &str, id: &str, snippet: &str) -> String {
+    format!("[{memory_type}] {id}: {snippet}")
 }
 
 /// The named session-start sections within one byte budget: `handoff_note`
@@ -936,9 +542,8 @@ pub fn session_start_sections(
         .filter(|note| !note.is_empty());
     let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
     let budget = SESSION_START_SECTION_MAX_BYTES.saturating_sub(used);
-    let render = |r: &SearchResult, snippet: &str| {
-        format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet)
-    };
+    let render =
+        |r: &SearchResult, snippet: &str| golden_rule_line(&r.payload.memory_type, &r.id, snippet);
     // The notice is charged only when a rule is left out: when every rule
     // fits the whole budget, none is left out for the notice's sake.
     let (golden, dropped_ids) = pack_golden_rules(golden_rules, budget, render);
@@ -1924,17 +1529,23 @@ pub async fn collect_golden_rules_public_noting_failure(
 ) -> (Vec<SearchResult>, Option<String>) {
     let (global_rows, proj_rows, note) =
         read_golden_rule_rows_noting_failure(store, namespace, local_memories).await;
-    (golden_rules_among_public(global_rows, proj_rows), note)
+    let rules = golden_rules_among_public(namespace, global_rows, proj_rows);
+    (rules.into_iter().map(|g| g.rule).collect(), note)
 }
 
-/// Fallible public-only Golden Rules read. `local_memories` lets a caller
-/// reuse a namespace listing it already holds; a failed `global` read is
-/// returned rather than mistaken for an empty rule set.
+/// Fallible public-only Golden Rules read, each rule with the namespace it
+/// was read from. Every qualifying row is returned, a same-id or same-text
+/// row in the other namespace included: [`refresh_active_session_file`]
+/// re-reads each row in its own namespace and drops the duplicates only
+/// after that, so a duplicate whose read fails never hides one whose read
+/// works. `local_memories` lets a caller reuse a namespace listing it already
+/// holds; a failed `global` read is returned rather than mistaken for an
+/// empty rule set.
 pub(crate) async fn try_collect_golden_rules_public_with_local(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
-) -> anyhow::Result<Vec<SearchResult>> {
+) -> anyhow::Result<Vec<GoldenRule>> {
     let global_rows: Vec<SearchResult> = match local_memories {
         Some(slice) if namespace == "global" => slice.to_vec(),
         _ => store.list("global", None, None).await?,
@@ -1944,13 +1555,17 @@ pub(crate) async fn try_collect_golden_rules_public_with_local(
         Some(slice) => slice.to_vec(),
         None => store.list_pinned(namespace).await?,
     };
-    Ok(golden_rules_among_public(global_rows, proj_rows))
+    Ok(golden_rule_candidates_public(
+        namespace,
+        global_rows,
+        proj_rows,
+    ))
 }
 
 pub(crate) async fn try_collect_golden_rules_public(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> anyhow::Result<Vec<SearchResult>> {
+) -> anyhow::Result<Vec<GoldenRule>> {
     try_collect_golden_rules_public_with_local(store, namespace, None).await
 }
 
@@ -2131,33 +1746,23 @@ fn golden_rules_among(
     out
 }
 
-/// Public-only Golden Rules: unrestricted or wildcard ACL only.
+/// Public-only Golden Rules: unrestricted or wildcard ACL only, one per id
+/// (the `global` row first) and one per text. Each rule carries the namespace
+/// it was read from: `"global"` for `global_rows`, `namespace` for
+/// `proj_rows`.
 fn golden_rules_among_public(
+    namespace: &str,
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
-) -> Vec<SearchResult> {
-    let mut out: Vec<SearchResult> = Vec::new();
+) -> Vec<GoldenRule> {
+    let candidates = golden_rule_candidates_public(namespace, global_rows, proj_rows);
     let mut seen_ids: HashSet<String> = HashSet::new();
-
-    for r in global_rows {
-        if !is_active_golden_candidate(&r) || crate::rebac::is_restricted(&r.payload.metadata) {
-            continue;
-        }
-        if qualifies_as_golden_rule("global", &r.payload) && seen_ids.insert(r.id.clone()) {
-            out.push(r);
-        }
-    }
-
-    for r in proj_rows {
-        if !is_active_golden_candidate(&r) || crate::rebac::is_restricted(&r.payload.metadata) {
-            continue;
-        }
-        if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
-            out.push(r);
-        }
-    }
-
+    let mut out: Vec<GoldenRule> = candidates
+        .into_iter()
+        .filter(|g| seen_ids.insert(g.rule.id.clone()))
+        .collect();
     out.sort_by(|a, b| {
+        let (a, b) = (&a.rule, &b.rule);
         let a_pin = is_pinned_memory(&a.payload.metadata);
         let b_pin = is_pinned_memory(&b.payload.metadata);
         let a_not_guard = a.payload.memory_type != "guard_rule";
@@ -2168,8 +1773,35 @@ fn golden_rules_among_public(
             .then_with(|| natural_cmp_id(&a.id, &b.id))
     });
     let mut seen_content: HashSet<String> = HashSet::new();
-    out.retain(|r| seen_content.insert(r.payload.content.trim().to_string()));
+    out.retain(|g| seen_content.insert(g.rule.payload.content.trim().to_string()));
     out
+}
+
+/// The rows [`golden_rules_among_public`] chooses from, `global_rows` first,
+/// before it drops same-id and same-text duplicates.
+fn golden_rule_candidates_public(
+    namespace: &str,
+    global_rows: Vec<SearchResult>,
+    proj_rows: Vec<SearchResult>,
+) -> Vec<GoldenRule> {
+    let public = |r: &SearchResult| {
+        is_active_golden_candidate(r) && !crate::rebac::is_restricted(&r.payload.metadata)
+    };
+    let global = global_rows
+        .into_iter()
+        .filter(|r| public(r) && qualifies_as_golden_rule("global", &r.payload))
+        .map(|rule| GoldenRule {
+            namespace: "global".to_string(),
+            rule,
+        });
+    let project = proj_rows
+        .into_iter()
+        .filter(|r| public(r) && is_pinned_memory(&r.payload.metadata))
+        .map(|rule| GoldenRule {
+            namespace: namespace.to_string(),
+            rule,
+        });
+    global.chain(project).collect()
 }
 
 const GOLDEN_RULES_SECTION_HEADER: &str = "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):";
@@ -2881,6 +2513,15 @@ async fn add_related_rulings(
             }
         }
     }
+}
+
+/// The `claim` field of a task_claim reply: the past holders are left out
+/// ([`claim::leave_out_history`]); task_get with `include_history: true`
+/// returns them.
+fn claim_reply_view(task: Option<&Value>, now: i64) -> Value {
+    let mut view = claim::view_of(task, now);
+    claim::leave_out_history(&mut view);
+    view
 }
 
 /// Sent beside `related_rulings_already_delivered`: a context can be emptied,
@@ -3736,7 +3377,7 @@ fn persist_session_file_dropping_stale(
     persist_session_file_classified(
         project_root,
         namespace,
-        &[],
+        &RereadRules::default(),
         active_task,
         &scan,
         stale_observed_at,
@@ -3747,7 +3388,7 @@ fn persist_session_file_dropping_stale(
 fn persist_session_file_classified(
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[SearchResult],
+    rules: &RereadRules,
     active_task: Option<(&str, &MemoryPayload)>,
     scan: &SessionClaimScan,
     stale_observed_at: Option<i64>,
@@ -3786,40 +3427,74 @@ fn persist_session_file_classified(
             return;
         }
     };
-    // A proof is extra: it never replaces a session file it cannot read,
-    // which may hold state a person or a plugin can still recover. The one
-    // validated read is the state it writes from; only a missing file starts
-    // empty.
-    let mut active: Map<String, Value> = if proof.is_some() {
-        let parsed = match std::fs::read_to_string(&session_path) {
-            Ok(text) => serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .filter(|o| {
-                    o.get(SESSION_CLAIMS_KEY)
-                        .is_none_or(|m| m.is_object() || m.is_null())
-                })
-                // Checked again under the lock: another namespace's file may
-                // have landed since the folder check.
-                .filter(|o| {
-                    o.get("namespace")
-                        .is_none_or(|n| n.as_str() == Some(namespace))
-                }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Map::new()),
-            Err(_) => None,
-        };
-        let Some(parsed) = parsed else {
+    let existing = match read_session_file(&session_path) {
+        Ok(existing) => existing,
+        // A file that is there but cannot be read (a transient error) is left
+        // untouched whatever the rule read did: writing from an empty map
+        // would drop other sessions' claims, attestations and events.
+        Err(err) => {
             tracing::warn!(
                 operation = "persist_active_session",
                 path = %session_path.display(),
-                "the session file is unreadable or malformed; leaving it as it is and writing no session proof"
+                error = %err,
+                "could not read the session file; leaving it as it is"
             );
             return;
-        };
-        parsed
-    } else {
-        read_session_object(&session_path).unwrap_or_default()
+        }
     };
+    // The ownership check before the lock read the file separately; a file
+    // that names another namespace now is never written over.
+    if let Some(other) = existing
+        .as_ref()
+        .and_then(|file| file.get("namespace"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|other| !other.is_empty() && !other.eq_ignore_ascii_case(namespace))
+    {
+        tracing::warn!(
+            operation = "persist_active_session",
+            path = %session_path.display(),
+            other = %other,
+            "the session file belongs to another namespace; leaving it as it is"
+        );
+        return;
+    }
+    // A failed rule read takes the rule fields from the file (less rules a
+    // working namespace read does not return as public); when the
+    // file cannot say what it holds, they stay as they are (absent with no
+    // readable file; the source list is still left out past the daemon's
+    // share of the file) and the rest of the file is still written.
+    // A proof is extra: it never replaces a session file it cannot parse,
+    // which may hold state a person or a plugin can still recover; only a
+    // missing file starts empty.
+    if proof.is_some() {
+        let malformed = match &existing {
+            Some(file) => {
+                !file
+                    .get(SESSION_CLAIMS_KEY)
+                    .is_none_or(|m| m.is_object() || m.is_null())
+                    || !file.get("namespace").is_none_or(Value::is_string)
+            }
+            None => session_path.exists(),
+        };
+        if malformed {
+            tracing::warn!(
+                operation = "persist_active_session",
+                path = %session_path.display(),
+                "the session file is malformed; leaving it as it is and writing no session proof"
+            );
+            return;
+        }
+    }
+    let rule_fields = rules.resolve(existing.as_ref());
+    if matches!(rule_fields, RuleFields::AsTheFileHas) {
+        tracing::warn!(
+            operation = "persist_active_session",
+            path = %session_path.display(),
+            "could not re-verify Golden Rules and the session file does not say which it holds; keeping its rule fields as they are"
+        );
+    }
+    let mut active: Map<String, Value> = existing.unwrap_or_default();
 
     active.insert("namespace".to_string(), json!(namespace));
     let mut claims = take_session_claims(&mut active);
@@ -4164,7 +3839,31 @@ fn persist_session_file_classified(
 
     // Named sections within one byte budget: the handoff note first, then the
     // Golden Rules: whole rules while they fit, then the ids of the rest.
-    let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), golden_rules);
+    let plain_rules: Vec<SearchResult> = match &rule_fields {
+        RuleFields::Fresh(golden_rules) => golden_rules.iter().map(|g| g.rule.clone()).collect(),
+        RuleFields::Kept { .. } | RuleFields::AsTheFileHas => Vec::new(),
+    };
+    let (mut handoff_note, golden_strings) =
+        session_start_sections(handoff.as_deref(), &plain_rules);
+    if matches!(rule_fields, RuleFields::AsTheFileHas) {
+        // Lines the file holds without sources cannot be fitted (no entry
+        // says which rule each is), so the note takes only the room they leave.
+        let untouched: usize =
+            active
+                .get("golden_rules")
+                .and_then(Value::as_array)
+                .map_or(0, |lines| {
+                    lines
+                        .iter()
+                        .map(|line| line.as_str().map_or(0, str::len) + 1)
+                        .sum()
+                });
+        let room = SESSION_START_SECTION_MAX_BYTES.saturating_sub(untouched);
+        handoff_note = handoff_note
+            .map(|note| truncate_bytes(&note, room.saturating_sub(1)))
+            .filter(|note| !note.is_empty());
+    }
+    let handoff_bytes = handoff_note.as_ref().map_or(0, |note| note.len() + 1);
     match handoff_note {
         Some(note) => {
             active.insert("handoff_note".to_string(), json!(note));
@@ -4173,8 +3872,41 @@ fn persist_session_file_classified(
             active.remove("handoff_note");
         }
     }
-    if !proof.is_some_and(|p| p.keep_rules) {
-        active.insert("golden_rules".to_string(), json!(golden_strings));
+    match rule_fields {
+        RuleFields::Fresh(golden_rules) => {
+            match rule_reread::sources_value(&golden_rules, &golden_strings) {
+                Some(sources) => {
+                    active.insert(rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(), sources);
+                }
+                None => {
+                    // An older list would name rules these lines do not hold.
+                    active.remove(rule_reread::GOLDEN_RULE_SOURCES_KEY);
+                }
+            }
+            active.insert("golden_rules".to_string(), json!(golden_strings));
+        }
+        RuleFields::Kept {
+            mut lines,
+            mut sources,
+        } => {
+            // Kept lines were sized beside the old handoff note; beside this
+            // one, whole rules move into the count-only notice until it fits.
+            rule_reread::fit_kept_lines(
+                &mut lines,
+                &mut sources,
+                SESSION_START_SECTION_MAX_BYTES.saturating_sub(handoff_bytes),
+            );
+            active.insert("golden_rules".to_string(), Value::Array(lines));
+            // Moving lines into the notice lengthens the list: a list past
+            // the bounds is left out, as a fresh one would be.
+            let sources = Value::Array(sources);
+            if rule_reread::sources_within_bounds(&sources) {
+                active.insert(rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(), sources);
+            } else {
+                active.remove(rule_reread::GOLDEN_RULE_SOURCES_KEY);
+            }
+        }
+        RuleFields::AsTheFileHas => {}
     }
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
@@ -4277,7 +4009,7 @@ fn persist_session_file_classified(
         }
     }
 
-    if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
+    if let Ok(serialized) = rule_reread::serialize_session_file(&mut active) {
         if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
             tracing::warn!(
                 operation = "persist_active_session",
@@ -4529,7 +4261,31 @@ fn session_lock_backoff(attempt: usize) -> std::time::Duration {
 }
 
 fn session_lock_denied(what: impl Into<String>) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::PermissionDenied, what.into())
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        UnsafeSessionPath(what.into()),
+    )
+}
+
+/// A session path the safety checks refuse (a symlink, a non-regular entry).
+/// Its own type, so an OS permission error, which has the same error kind,
+/// is not taken for a refusal.
+#[derive(Debug)]
+struct UnsafeSessionPath(String);
+
+impl std::fmt::Display for UnsafeSessionPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsafeSessionPath {}
+
+/// Whether `err` is a refusal of the session path safety checks, as opposed
+/// to an error the operating system returned.
+fn is_unsafe_session_path(err: &std::io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<UnsafeSessionPath>())
 }
 
 fn session_lock_timeout(lock_path: &std::path::Path) -> std::io::Error {
@@ -5339,7 +5095,7 @@ fn session_state_is_safe(
     ns_dir: &std::path::Path,
     session_path: &std::path::Path,
 ) -> std::io::Result<()> {
-    let denied = |what: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, what);
+    let denied = session_lock_denied;
     match std::fs::symlink_metadata(ns_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(denied(format!("{} is a symlink", ns_dir.display())));
@@ -5387,24 +5143,108 @@ fn session_state_is_safe(
 /// The session file at `session_path`, parsed as a JSON object, or `None` when
 /// it is missing or unreadable.
 fn read_session_object(session_path: &std::path::Path) -> Option<Map<String, Value>> {
-    std::fs::read_to_string(session_path)
+    read_session_file(session_path).ok().flatten()
+}
+
+/// The session file as a JSON object: `Ok(None)` when it is absent or not a
+/// JSON object, `Err` when it is there but cannot be read.
+fn read_session_file(
+    session_path: &std::path::Path,
+) -> std::io::Result<Option<Map<String, Value>>> {
+    let Some(bytes) = read_session_bytes(session_path)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<Value>(&bytes)
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
+        .and_then(|v| v.as_object().cloned()))
+}
+
+/// The session file's bytes: `Ok(None)` when it is absent, `Err` when it is
+/// there but cannot be read. Every session-file read goes through here, so
+/// the test seams below reach each of them.
+pub(crate) fn read_session_bytes(
+    session_path: &std::path::Path,
+) -> std::io::Result<Option<Vec<u8>>> {
+    #[cfg(test)]
+    if FAILING_SESSION_READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|p| p == session_path)
+    {
+        return Err(std::io::Error::other("injected session-file read failure"));
+    }
+    #[cfg(test)]
+    {
+        let mut slots = FAILING_SESSION_READ_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = slots.iter().position(|(path, _)| path == session_path) {
+            if slots[at].1 == 0 {
+                slots.remove(at);
+                return Err(std::io::Error::other("injected session-file read failure"));
+            }
+            slots[at].1 -= 1;
+        }
+    }
+    match std::fs::read(session_path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Test seam: session files whose read fails as an I/O error would.
+#[cfg(test)]
+static FAILING_SESSION_READS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Test seam: session files whose read fails once, each after this many
+/// reads of it succeed. Keyed by path, so parallel tests keep their own.
+#[cfg(test)]
+static FAILING_SESSION_READ_AT: std::sync::Mutex<Vec<(std::path::PathBuf, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Arms [`FAILING_SESSION_READ_AT`] for `path`, replacing its earlier slot.
+#[cfg(test)]
+pub(crate) fn fail_session_read_at(path: &std::path::Path, after: usize) {
+    let mut slots = FAILING_SESSION_READ_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    slots.retain(|(p, _)| p != path);
+    slots.push((path.to_path_buf(), after));
+}
+
+/// Disarms `path`'s slot; true when it had already fired (the slot is gone).
+#[cfg(test)]
+pub(crate) fn session_read_failure_fired(path: &std::path::Path) -> bool {
+    let mut slots = FAILING_SESSION_READ_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let armed = slots.iter().any(|(p, _)| p == path);
+    slots.retain(|(p, _)| p != path);
+    !armed
 }
 
 /// The task id the session file at `project_root` currently names, if any,
 /// and the session id written with it.
-fn session_file_task_id(project_root: &std::path::Path) -> Option<(String, Option<String>)> {
-    let value = read_session_object(&session_events::active_session_path(project_root))?;
-    let task_id = value.get("task_id").and_then(|v| v.as_str())?.to_string();
-    Some((
-        task_id,
+/// `Err` when the file is there but cannot be read.
+fn session_file_task_id(
+    project_root: &std::path::Path,
+) -> std::io::Result<Option<(String, Option<String>)>> {
+    let Some(value) = read_session_file(&session_events::active_session_path(project_root))? else {
+        return Ok(None);
+    };
+    let Some(task_id) = value.get("task_id").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        task_id.to_string(),
         value
             .get("session_id")
             .and_then(|v| v.as_str())
             .map(String::from),
-    ))
+    )))
 }
 
 /// Whether a session file's claim is still the task row's claim: the same
@@ -5483,41 +5323,90 @@ pub(crate) fn session_root_denied(
     registry_root: Option<&std::path::Path>,
     homes: &[std::path::PathBuf],
 ) -> Option<String> {
+    session_root_denial(root, namespace, registry_root, homes).map(|denial| match denial {
+        RootDenial::Foreign(reason) | RootDenial::UnreadableSessionFile(reason) => reason,
+    })
+}
+
+/// Why [`session_root_denial`] refused a root.
+#[derive(Debug)]
+pub(crate) enum RootDenial {
+    /// The root is provably not this project's, or is unsafe to use.
+    Foreign(String),
+    /// Its session file could not be read, or its path could not be
+    /// checked, so whose it is cannot be shown.
+    UnreadableSessionFile(String),
+}
+
+/// [`session_root_denied`], telling an unreadable session file apart from
+/// a root that is not this project's.
+pub(crate) fn session_root_denial(
+    root: &std::path::Path,
+    namespace: &str,
+    registry_root: Option<&std::path::Path>,
+    homes: &[std::path::PathBuf],
+) -> Option<RootDenial> {
+    use RootDenial::Foreign;
     if is_home_without_git_with(root, homes) {
-        return Some("a home folder without a project marker".to_string());
+        return Some(Foreign(
+            "a home folder without a project marker".to_string(),
+        ));
     }
     if let Some(reason) = crate::root_marker::refuse_root_target(root) {
-        return Some(format!("a refused root target ({reason})"));
+        return Some(Foreign(format!("a refused root target ({reason})")));
     }
     let ns_dir = root.join(".NeuroStrata");
     let session_path = session_events::active_session_path(root);
-    if let Err(err) = session_state_is_safe(&ns_dir, &session_path) {
-        return Some(format!("an unsafe session path ({err})"));
+    match session_state_is_safe(&ns_dir, &session_path) {
+        Ok(()) => {}
+        // An unsafe entry is refused; a check that could not look (any I/O
+        // error, an OS permission error included) may pass on a resend, as
+        // an unreadable file does.
+        Err(err) if is_unsafe_session_path(&err) => {
+            return Some(Foreign(format!("an unsafe session path ({err})")));
+        }
+        Err(err) => {
+            return Some(RootDenial::UnreadableSessionFile(format!(
+                "a session path that could not be checked ({err})"
+            )));
+        }
     }
     let marker = match crate::root_marker::find_root_marker(root) {
         Ok(found) => found,
         Err((path, reason)) => {
-            return Some(format!(
+            return Some(Foreign(format!(
                 "an unreadable root marker {} ({reason})",
                 path.display()
-            ));
+            )));
         }
     };
     let mut marker_matches = false;
     if let Some(found) = &marker {
         if !found.config.namespace.eq_ignore_ascii_case(namespace) {
-            return Some(format!(
+            return Some(Foreign(format!(
                 "a root marker for namespace '{}'",
                 found.config.namespace
-            ));
+            )));
         }
         marker_matches = true;
     }
-    if let Some(active) = read_session_object(&session_path) {
+    // A file that is there but cannot be read now cannot show whose it is:
+    // nothing is written to it.
+    let active = match read_session_file(&session_path) {
+        Ok(active) => active,
+        Err(err) => {
+            return Some(RootDenial::UnreadableSessionFile(format!(
+                "an active_session.json that could not be read ({err})"
+            )))
+        }
+    };
+    if let Some(active) = active {
         if let Some(existing) = active.get("namespace").and_then(Value::as_str) {
             let existing = existing.trim();
             if !existing.is_empty() && !existing.eq_ignore_ascii_case(namespace) {
-                return Some(format!("an active_session.json for namespace '{existing}'"));
+                return Some(Foreign(format!(
+                    "an active_session.json for namespace '{existing}'"
+                )));
             }
         }
     }
@@ -5530,11 +5419,11 @@ pub(crate) fn session_root_denied(
                     &root_main.to_string_lossy(),
                     &reg_main.to_string_lossy(),
                 ) {
-                    return Some(format!(
+                    return Some(Foreign(format!(
                         "a different git checkout ({}) than the registry root ({})",
                         root_main.display(),
                         reg_main.display()
-                    ));
+                    )));
                 }
             }
         }
@@ -5717,81 +5606,6 @@ async fn revalidated_refresh_write(
     inactive
 }
 
-/// Re-read the Golden Rule rows just before the shared session file is
-/// saved: a rule restricted, retired or no longer qualifying since it was
-/// collected must not be written into `.NeuroStrata/active_session.json`.
-async fn revalidate_public_golden_rules(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    golden_rules: &[SearchResult],
-) -> Vec<SearchResult> {
-    if golden_rules.is_empty() {
-        return Vec::new();
-    }
-    let ids: Vec<String> = golden_rules.iter().map(|r| r.id.clone()).collect();
-    let mut kept: std::collections::HashMap<String, MemoryPayload> =
-        std::collections::HashMap::new();
-    match store.get_many(&["global"], &ids).await {
-        Ok(rows) => {
-            for (id, payload) in rows {
-                let public_active = is_active_golden_payload(&payload)
-                    && !crate::rebac::is_restricted(&payload.metadata);
-                let qualifies = is_pinned_memory(&payload.metadata)
-                    || payload.memory_type == "rule"
-                    || payload.memory_type == "guard_rule"
-                    || is_rule_prefixed_content(&payload.content);
-                if public_active && qualifies {
-                    kept.insert(id, payload);
-                }
-            }
-        }
-        Err(err) => {
-            tracing::warn!(
-                namespace = %namespace,
-                error = %err,
-                "could not re-verify Golden Rules; writing the session file without them"
-            );
-            return Vec::new();
-        }
-    }
-    if namespace != "global" {
-        match store.get_many(&[namespace], &ids).await {
-            Ok(rows) => {
-                for (id, payload) in rows {
-                    let public_active = is_active_golden_payload(&payload)
-                        && !crate::rebac::is_restricted(&payload.metadata);
-                    if !kept.contains_key(&id)
-                        && public_active
-                        && is_pinned_memory(&payload.metadata)
-                    {
-                        kept.insert(id, payload);
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    namespace = %namespace,
-                    error = %err,
-                    "could not re-verify Golden Rules; writing the session file without them"
-                );
-                return Vec::new();
-            }
-        }
-    }
-    golden_rules
-        .iter()
-        .filter_map(|r| {
-            let payload = kept.get(&r.id)?;
-            Some(SearchResult {
-                id: r.id.clone(),
-                score: r.score,
-                payload: payload.clone(),
-                evidence: None,
-            })
-        })
-        .collect()
-}
-
 /// Run [`persist_session_file_dropping_stale`] on the blocking pool: the
 /// shared lock protocol may sleep through its bounded retry window, and an
 /// async caller must not block a runtime worker. The file lock itself is
@@ -5799,14 +5613,13 @@ async fn revalidate_public_golden_rules(
 async fn persist_active_session_file_async(
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[SearchResult],
+    rules: RereadRules,
     active_task: Option<(String, MemoryPayload)>,
     scan: SessionClaimScan,
     stale_observed_at: Option<i64>,
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
-    let rules = golden_rules.to_vec();
     if let Err(err) = tokio::task::spawn_blocking(move || {
         persist_session_file_classified(
             &root,
@@ -5842,7 +5655,34 @@ pub(crate) async fn refresh_active_session_file(
     store: &Arc<dyn VectorStore>,
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[SearchResult],
+    golden_rules: &[GoldenRule],
+    claimed: Option<(&str, &MemoryPayload)>,
+    candidate: Option<&str>,
+) {
+    refresh_session_file_with_proof(
+        store,
+        project_root,
+        namespace,
+        Some(golden_rules),
+        claimed,
+        candidate,
+        None,
+    )
+    .await;
+}
+
+/// [`refresh_active_session_file`] where the Golden Rules may not have been
+/// collected: with `None` the task fields, `sessions` and attestation are
+/// written as usual, and the file's rule lines are kept (a line moves into the
+/// count-only notice only when the new handoff note leaves too little room;
+/// a file that does not say which rules it holds keeps its rule fields as
+/// they are; the source list is still left out past the daemon's share of
+/// the file).
+pub(crate) async fn refresh_active_session_file_or_keep_rules(
+    store: &Arc<dyn VectorStore>,
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: Option<&[GoldenRule]>,
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
 ) {
@@ -5902,16 +5742,15 @@ async fn write_session_proof(
     }
     // Rules that cannot be read are left as the file has them: the proof
     // is still written, and this folder's rules are not emptied.
-    let (golden, keep_rules) = match try_collect_golden_rules_public(store, namespace).await {
-        Ok(rules) => (rules, false),
+    let golden = match try_collect_golden_rules_public(store, namespace).await {
+        Ok(rules) => Some(rules),
         Err(e) => {
             tracing::warn!(namespace = %namespace, error = %e, "could not read the Golden Rules; the session proof keeps the folder's rules");
-            (Vec::new(), true)
+            None
         }
     };
     let write = ProofWrite {
         session: session.to_string(),
-        keep_rules,
     };
     for _attempt in 0..2 {
         for task_id in task_ids {
@@ -5919,7 +5758,7 @@ async fn write_session_proof(
                 store,
                 root,
                 namespace,
-                &golden,
+                golden.as_deref(),
                 None,
                 None,
                 Some((task_id, &write)),
@@ -6004,15 +5843,21 @@ async fn refresh_session_file_with_proof(
     store: &Arc<dyn VectorStore>,
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[SearchResult],
+    golden_rules: Option<&[GoldenRule]>,
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
     proof: Option<(&str, &ProofWrite)>,
 ) {
     // Re-read the Golden Rule rows just before saving: a rule restricted,
     // retired or no longer qualifying since it was collected must not be
-    // written into the shared file.
-    let golden_rules = revalidate_public_golden_rules(store, namespace, golden_rules).await;
+    // written into the shared file. A namespace whose read fails keeps the
+    // rules the file already holds for it, resolved under the file lock;
+    // `None` (the collection itself failed) keeps every rule the file holds,
+    // subject to the handoff note's room.
+    let golden_rules = match golden_rules {
+        Some(collected) => reread_public_golden_rules(store, namespace, collected).await,
+        None => RereadRules::unread(namespace),
+    };
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
@@ -6043,7 +5888,20 @@ async fn refresh_session_file_with_proof(
     // expiry and liveness checks still bound its authority. Entries whose row
     // could not be read are carried too, so persist neither drops their claim
     // nor strips their evidence on uncertain evidence.
-    let mut scan = scan_session_claims(store, namespace, project_root).await;
+    // A file that cannot be read now is not taken as one with no entries:
+    // that would strip other live sessions' attestations.
+    let mut scan = match scan_session_claims(store, namespace, project_root).await {
+        Ok(scan) => scan,
+        Err(err) => {
+            tracing::warn!(
+                operation = "refresh_active_session",
+                path = %project_root.display(),
+                error = %err,
+                "could not read the session file; leaving it as it is"
+            );
+            return;
+        }
+    };
     #[cfg(test)]
     run_stale_read_hook("after-scan");
     let _session_guard = SESSION_FILE_LOCK.lock().await;
@@ -6077,8 +5935,20 @@ async fn refresh_session_file_with_proof(
         .chain(scan.verified_live.iter().cloned())
         .chain(scan.unverified.iter().cloned())
         .collect();
-    if let Some(mut file) = read_session_object(&session_events::active_session_path(project_root))
-    {
+    // As at every read in a refresh, an I/O error leaves the file as it is.
+    let under_lock = match read_session_file(&session_events::active_session_path(project_root)) {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(
+                operation = "refresh_active_session",
+                path = %project_root.display(),
+                error = %err,
+                "could not read the session file; leaving it as it is"
+            );
+            return;
+        }
+    };
+    if let Some(mut file) = under_lock {
         let canonical_root = session_attestation_canonical_root(project_root);
         for (session, entry) in take_session_claims(&mut file) {
             if scanned.contains(session.as_str()) {
@@ -6120,7 +5990,7 @@ async fn refresh_session_file_with_proof(
             persist_active_session_file_async(
                 project_root,
                 namespace,
-                &golden_rules,
+                golden_rules,
                 Some((claimed_id.to_string(), payload)),
                 scan.clone(),
                 stale_observed_at,
@@ -6157,7 +6027,20 @@ async fn refresh_session_file_with_proof(
             .worktree
             .is_some_and(|w| !w.is_empty() && crate::paths::same_location(w, &root))
     };
-    let named = session_file_task_id(project_root);
+    // A file that cannot be read now is not taken as one that names no task:
+    // that would clear a live claim from it.
+    let named = match session_file_task_id(project_root) {
+        Ok(named) => named,
+        Err(err) => {
+            tracing::warn!(
+                operation = "refresh_active_session",
+                path = %project_root.display(),
+                error = %err,
+                "could not read the session file; leaving it as it is"
+            );
+            return;
+        }
+    };
     // The file's own task comes first: a claim in this worktree that landed
     // after the snapshot listed the tasks is newer than the snapshot's pick.
     let candidates = named
@@ -6222,7 +6105,7 @@ async fn refresh_session_file_with_proof(
     persist_active_session_file_async(
         project_root,
         namespace,
-        &golden_rules,
+        golden_rules,
         fresh,
         scan,
         stale_observed_at,
@@ -6260,38 +6143,49 @@ async fn refresh_handoff_after_note(
                 && session_root_authorized(root, namespace, registry_root.as_deref(), true)
         })
         .filter(|root| {
-            session_file_task_id(root).is_some_and(|(named, session)| {
-                named == task.id
-                    && (file_names_current_claim(session.as_deref(), task)
-                        || session
-                            .as_deref()
-                            .zip(session_hint)
-                            .is_some_and(|(file, hint)| file == hint))
-            })
+            session_file_task_id(root)
+                .ok()
+                .flatten()
+                .is_some_and(|(named, session)| {
+                    named == task.id
+                        && (file_names_current_claim(session.as_deref(), task)
+                            || session
+                                .as_deref()
+                                .zip(session_hint)
+                                .is_some_and(|(file, hint)| file == hint))
+                })
         })
         .collect();
     if roots.is_empty() {
         return;
     }
     // The file's rules are replaced with these, so a failed read must not
-    // pass for an empty list. The note is saved on the task either way, and
-    // the next claim or snapshot here writes it to the file.
+    // pass for an empty list: the file then keeps its own rules, and the
+    // note is still written.
     let golden = match try_collect_golden_rules_public(store, namespace).await {
-        Ok(golden) => golden,
+        Ok(golden) => Some(golden),
         Err(err) => {
             tracing::warn!(
                 operation = "refresh_handoff_after_note",
                 task_id = %task.id,
                 error = %err,
-                "could not read the Golden Rules; leaving the session file as it is"
+                "could not read the Golden Rules; the session file keeps its rules"
             );
-            return;
+            None
         }
     };
     for root in roots {
         // Not passed as `claimed`: the refresh re-reads under the lock which
         // task the file names, so a claim that landed meanwhile keeps its place.
-        refresh_active_session_file(store, root, namespace, &golden, None, None).await;
+        refresh_active_session_file_or_keep_rules(
+            store,
+            root,
+            namespace,
+            golden.as_deref(),
+            None,
+            None,
+        )
+        .await;
     }
 }
 
@@ -6361,21 +6255,31 @@ pub(crate) async fn refresh_session_file_after_memory_mutation(
         return;
     }
 
+    // Rules that cannot be collected are kept as the file has them, as on
+    // every other refresh path; the rest of the file is still written.
     let golden = match try_collect_golden_rules_public(store, namespace).await {
-        Ok(g) => g,
+        Ok(g) => Some(g),
         Err(err) => {
             tracing::warn!(
                 operation = "refresh_session_file_after_memory_mutation",
                 namespace = %namespace,
                 error = %err,
-                "could not read Golden Rules; leaving session file unchanged after memory mutation"
+                "could not read Golden Rules; the session file keeps its rules after memory mutation"
             );
-            return;
+            None
         }
     };
 
     for root in targets {
-        refresh_active_session_file(store, &root, namespace, &golden, None, None).await;
+        refresh_active_session_file_or_keep_rules(
+            store,
+            &root,
+            namespace,
+            golden.as_deref(),
+            None,
+            None,
+        )
+        .await;
     }
 }
 
@@ -6399,12 +6303,10 @@ struct SessionClaimScan {
 
 /// A session the caller verified as a live holder of a claim in another
 /// worktree: the persist gives it an entry here that names no task, so a
-/// report from this folder can prove the session. `keep_rules` leaves the
-/// file's Golden Rules as they are, when they could not be read.
+/// report from this folder can prove the session.
 #[derive(Default, Clone)]
 struct ProofWrite {
     session: String,
-    keep_rules: bool,
 }
 
 /// The per-session entries of the session file at `project_root` classified
@@ -6415,16 +6317,16 @@ async fn scan_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     project_root: &std::path::Path,
-) -> SessionClaimScan {
-    let Some(mut active) = read_session_object(&session_events::active_session_path(project_root))
+) -> std::io::Result<SessionClaimScan> {
+    let Some(mut active) = read_session_file(&session_events::active_session_path(project_root))?
     else {
-        return SessionClaimScan {
+        return Ok(SessionClaimScan {
             stale: Vec::new(),
             verified_live: std::collections::HashSet::new(),
             unverified: std::collections::HashSet::new(),
             proof: None,
             proof_at_scan: std::collections::HashMap::new(),
-        };
+        });
     };
     let claims = take_session_claims(&mut active);
     let canonical_root = session_attestation_canonical_root(project_root);
@@ -6440,10 +6342,10 @@ async fn scan_session_claims(
         .iter()
         .map(|(session, entry)| (session.clone(), proof_state(entry)))
         .collect();
-    SessionClaimScan {
+    Ok(SessionClaimScan {
         proof_at_scan,
         ..classify_session_claims(store, namespace, entries).await
-    }
+    })
 }
 
 /// An entry as a proof, for [`became_proof`]: its attestation when it carries
@@ -6764,7 +6666,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
             }
             session_state_is_safe(&read_ns_dir, &read_path)?;
             let _file_lock = SessionFileLock::acquire_blocking(&read_path)?;
-            let Some(mut active) = read_session_object(&read_path) else {
+            let Some(mut active) = read_session_file(&read_path)? else {
                 return Ok(None);
             };
             let top = (active.get("task_id").and_then(|v| v.as_str()) == Some(read_task.as_str()))
@@ -6795,7 +6697,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         .await
         {
             Ok(Ok(named)) => named,
-            Ok(Err(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Ok(Err(err)) if is_unsafe_session_path(&err) => {
                 tracing::warn!(
                     operation = "clear_finished_task",
                     path = %session_path.display(),
@@ -6809,7 +6711,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     operation = "clear_finished_task",
                     path = %session_path.display(),
                     error = %err,
-                    "could not lock the session file to read its claim; leaving it as it is"
+                    "could not lock or read the session file for its claim; leaving it as it is"
                 );
                 continue;
             }
@@ -6924,7 +6826,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
             // through, even between the two phases.
             session_state_is_safe(&write_ns_dir, &write_path)?;
             let _file_lock = SessionFileLock::acquire_blocking(&write_path)?;
-            let Some(mut active) = read_session_object(&write_path) else {
+            let Some(mut active) = read_session_file(&write_path)? else {
                 return Ok(());
             };
             let mut changed = false;
@@ -7012,7 +6914,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 return Ok(());
             }
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
-            if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
+            if let Ok(serialized) = rule_reread::serialize_session_file(&mut active) {
                 if let Err(err) = harness_plugins::write_atomically(&write_path, &serialized) {
                     tracing::warn!(
                         operation = "clear_finished_task",
@@ -7032,7 +6934,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     operation = "clear_finished_task",
                     path = %session_path.display(),
                     error = %err,
-                    "could not lock or write the session file to clear its claim; leaving it as it is"
+                    "could not lock or write the session file (or read it) to clear its claim; leaving it as it is"
                 );
             }
             Err(err) => {
@@ -7396,7 +7298,7 @@ async fn build_task_graph_context_with_rules(
     // to the size.
     let mut kept_hits: Vec<(bool, String)> = Vec::new();
     // The cut to five below must not drop the rows closest by meaning.
-    crate::traits::put_meaning_kept_first(&mut eligible_hits, |_| true);
+    crate::traits::put_meaning_kept_first(&mut eligible_hits);
     for r in eligible_hits {
         let snippet: String = r.payload.content.chars().take(140).collect();
         let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
@@ -10657,8 +10559,17 @@ pub async fn task_claim_with_delivery(
                                 operation = "task_claim",
                                 task_id = %id,
                                 error = %err,
-                                "could not read Golden Rules; leaving session file unchanged"
+                                "could not read Golden Rules; the session file keeps its rules"
                             );
+                            refresh_active_session_file_or_keep_rules(
+                                &store,
+                                &root,
+                                &namespace,
+                                None,
+                                Some((&id, &task.payload)),
+                                None,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -10670,7 +10581,7 @@ pub async fn task_claim_with_delivery(
                 "claimed": true,
                 "note": "already claimed by this session",
                 "task": task_summary(&id, &task.payload, false),
-                "claim": claim::view_of(task.payload.metadata.get("task"), now),
+                "claim": claim_reply_view(task.payload.metadata.get("task"), now),
             });
             // Unlike the notes, the holder may not have these yet: a
             // ruling can be tied to the task after the first claim, and a
@@ -10812,8 +10723,17 @@ pub async fn task_claim_with_delivery(
                         operation = "task_claim",
                         task_id = %id,
                         error = %err,
-                        "could not read Golden Rules; leaving session file unchanged"
+                        "could not read Golden Rules; the session file keeps its rules"
                     );
+                    refresh_active_session_file_or_keep_rules(
+                        &store,
+                        &root,
+                        &namespace,
+                        None,
+                        Some((&id, &task.payload)),
+                        None,
+                    )
+                    .await;
                 }
             }
         }
@@ -10850,7 +10770,7 @@ pub async fn task_claim_with_delivery(
         "claimed": true,
         "transition": { "from": from.as_str(), "to": "in_progress" },
         "task": task_summary(&id, &task.payload, true),
-        "claim": claim::view_of(task.payload.metadata.get("task"), now),
+        "claim": claim_reply_view(task.payload.metadata.get("task"), now),
         "subagent_prompt_injection": subagent_prompt,
     });
     drop(_claim_guard);
@@ -11753,8 +11673,17 @@ pub async fn handle_task_update(
                             operation = "task_update",
                             task_id = %id,
                             error = %err,
-                            "could not read Golden Rules; leaving session file unchanged"
+                            "could not read Golden Rules; the session file keeps its rules"
                         );
+                        refresh_active_session_file_or_keep_rules(
+                            &store,
+                            &root,
+                            &namespace,
+                            None,
+                            Some((&id, &task.payload)),
+                            Some(&id),
+                        )
+                        .await;
                     }
                 }
             }
@@ -11784,38 +11713,6 @@ pub async fn handle_task_update(
             dirty_tree_hash: binding.dirty_tree_hash,
         });
     }
-    // The ruling nudge's search runs only after the task is saved and its
-    // lock released. The search, embed and re-read run in spawned tasks so a
-    // timeout aborts the worker instead of waiting for it: the search leg is
-    // detached from the reply, the embed leg is aborted, and a slow store read
-    // keeps running at most its own call while this reply returns. Search and
-    // re-read share one total budget, with the re-read's floor reserved
-    // inside it rather than added past it.
-    let deadline = ruling_deadline();
-    // The nudge quotes stored rules and facts, so it follows the same effective
-    // principal as the rest of the task replies; an unscoped internal caller
-    // keeps its documented no-filter behavior.
-    let principal =
-        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
-    let reply_principal = crate::server::request_principal()
-        .is_some()
-        .then_some(principal.as_str());
-    let ruling_rows = match ruling_candidates(
-        &emb,
-        &store,
-        &namespace,
-        note.as_deref(),
-        reply_principal,
-        ruling_search_deadline(deadline),
-    )
-    .await
-    {
-        Some(rows) => Some(
-            ruling_candidates_still_nameable(&store, &namespace, rows, reply_principal, deadline)
-                .await,
-        ),
-        None => None,
-    };
     // Byte-compat: both legacy keys stay on the wire. The nudge is retired
     // (always null) because a legacy `queries[]` stamp can no longer certify
     // graph lookup; receipt-based advisories supersede it in `task_validate`.
@@ -11854,7 +11751,7 @@ pub async fn handle_task_update(
         "task": summary,
         "graph_queries_count": graph_queries_count,
         "graph_lookup_nudge": Value::Null,
-        "ruling_nudge": ruling_nudge(&id, note.as_deref(), ruling_rows.as_deref()),
+        "ruling_nudge": ruling_nudge(&id, note.as_deref()),
         "redactions": redactions_json(&redactions),
     }))
 }
@@ -11961,7 +11858,10 @@ pub async fn task_get_with_delivery(
     }
     let retired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
     label_history_row(&mut summary, &payload, retired);
-    let lease = claim::view_of(payload.metadata.get("task"), chrono::Utc::now().timestamp());
+    let mut lease = claim::view_of(payload.metadata.get("task"), chrono::Utc::now().timestamp());
+    if !include_history {
+        claim::leave_out_history(&mut lease);
+    }
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id, reply_principal).await;
     add_related_rulings(&mut reply, &store, &namespace, &id, reply_principal).await;
@@ -15137,11 +15037,14 @@ fn setup_plugins(
 
 /// Records the wires and triggers this build knows in the registry row's
 /// doctor_state (a locked merge, so a concurrent root or domain write is
-/// kept) and returns the ones recorded before.
+/// kept) and returns the ones recorded before, plus the reply's
+/// `setup_state`: `{"recorded": true}`, or `{"recorded": false, "error"}`
+/// when there is no registry row or it could not be read or written. A failed
+/// write still returns what the read found; nothing only for a failed read.
 async fn record_setup_doctor_state(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Value) {
     let mut fields = Map::new();
     fields.insert(
         "configured_wires".to_string(),
@@ -15151,9 +15054,23 @@ async fn record_setup_doctor_state(
         "configured_fires_on".to_string(),
         json!(crate::task::wiring::VALID_FIRES_ON),
     );
-    let previous = crate::registry::merge_doctor_state_fields(store, namespace, fields)
-        .await
-        .unwrap_or(Value::Null);
+    let (previous, setup_state) =
+        match crate::registry::merge_doctor_state_fields(store, namespace, fields).await {
+            Ok(Some(previous)) => (previous, json!({ "recorded": true })),
+            Ok(None) => (
+                Value::Null,
+                json!({
+                    "recorded": false,
+                    "error": format!("namespace '{namespace}' has no registry row"),
+                }),
+            ),
+            // A failed write still compares against the state the read
+            // found, so the delta does not list every wire as new.
+            Err(e) => (
+                e.previous.unwrap_or(Value::Null),
+                json!({ "recorded": false, "error": e.error }),
+            ),
+        };
     let strings = |key: &str| -> Vec<String> {
         previous
             .get(key)
@@ -15165,7 +15082,11 @@ async fn record_setup_doctor_state(
             })
             .unwrap_or_default()
     };
-    (strings("configured_wires"), strings("configured_fires_on"))
+    (
+        strings("configured_wires"),
+        strings("configured_fires_on"),
+        setup_state,
+    )
 }
 
 // ── the wiring panel (docs/design-wiring-panel.md) ─────────────────────────
@@ -16990,6 +16911,9 @@ pub async fn handle_task_setup(
     let hook_installed = verified["hook_installed"].as_bool().unwrap_or(false);
     let mut conflicts: Vec<Value> = Vec::new();
     let mut tasks_created: Vec<Value> = Vec::new();
+    // A failed setup step is named here and the rest still runs, so the reply
+    // reports every write that already landed instead of a bare error.
+    let mut setup_errors: Vec<Value> = Vec::new();
     let mut instructions: Vec<Value> = Vec::new();
     let mut step = 1;
 
@@ -17033,7 +16957,7 @@ pub async fn handle_task_setup(
                     "metadata_hint": "run: neurostrata-mcp hooks install --force",
                 }));
             }
-            Err(e) => return e,
+            Err(e) => setup_errors.push(json!({ "step": "legacy_hook_task", "error": e })),
         }
     }
 
@@ -17068,11 +16992,14 @@ pub async fn handle_task_setup(
                     "title": title,
                     "metadata_hint": format!("run: {}", import_cmd),
                 }));
-                instructions.push(json!({ "step": step, "kind": "action", "action": "run", "cmd": import_cmd }));
-                step += 1;
             }
-            Err(e) => return e,
+            Err(e) => setup_errors.push(json!({ "step": "beads_migration_task", "error": e })),
         }
+        // The import does not depend on the tracking task, so a failed task
+        // write still leaves the command in the instructions.
+        instructions
+            .push(json!({ "step": step, "kind": "action", "action": "run", "cmd": import_cmd }));
+        step += 1;
     }
 
     let rules = suggested_rules(&scan);
@@ -17114,6 +17041,9 @@ pub async fn handle_task_setup(
             .unwrap_or_default()
             .to_string();
         let mut similar: Vec<Value> = Vec::new();
+        // An empty `similar_existing` must not read as "no overlap" when the
+        // check itself failed, so the suggestion carries the failure.
+        let mut similarity_error: Option<String> = None;
         match emb.embed(&content).await {
             Ok(vec) => {
                 let mut fetch = initial_fetch;
@@ -17124,15 +17054,27 @@ pub async fn handle_task_setup(
                 // `similar_existing` and `conflicts`.
                 let mut seen_similar: HashSet<String> = HashSet::new();
                 loop {
-                    let hits = match store
-                        .search(&namespace, vec.clone(), fetch, false, false)
-                        .await
-                    {
-                        Ok(hits) => hits,
+                    // The outcome form reports a page cut short by the
+                    // store's scan budget, which a short page alone hides.
+                    let outcome = store
+                        .search_with_domain(crate::traits::DomainSearchRequest {
+                            namespace: &namespace,
+                            vector: vec.clone(),
+                            limit: fetch,
+                            include_tasks: false,
+                            include_archived: false,
+                            domains: &[],
+                            query_text: None,
+                            exact: true,
+                        })
+                        .await;
+                    let (hits, incomplete) = match outcome {
+                        Ok(outcome) => (outcome.results, outcome.incomplete),
                         Err(e) => {
                             // A failed wider round keeps the readable rows the
                             // earlier rounds found instead of discarding them.
                             tracing::warn!("rule similarity search failed for '{namespace}': {e}");
+                            similarity_error = Some(format!("the similarity search failed: {e}"));
                             break;
                         }
                     };
@@ -17146,9 +17088,10 @@ pub async fn handle_task_setup(
                         if !seen_similar.insert(hit.id.clone()) {
                             continue;
                         }
-                        // A Golden Rule is sent whole, never as a cut
-                        // preview (rule daae1465); other rows keep the cut.
-                        let preview: String = if qualifies_as_golden_rule(&namespace, &hit.payload)
+                        // A rule, or a row that counts as a Golden Rule, is
+                        // sent whole (rule daae1465); other rows keep the cut.
+                        let preview: String = if hit.payload.memory_type == "rule"
+                            || qualifies_as_golden_rule(&namespace, &hit.payload)
                         {
                             hit.payload.content.clone()
                         } else {
@@ -17174,10 +17117,21 @@ pub async fn handle_task_setup(
                             break;
                         }
                     }
+                    // A full page, or one the store cut short, at the bound
+                    // may hide readable rows past it: not a clean comparison.
+                    if similar.len() < TASK_SETUP_SIMILAR_LIMIT
+                        && fetch >= max_fetch
+                        && (hit_count >= fetch || incomplete)
+                    {
+                        similarity_error = Some(format!(
+                            "the similarity search hit its bound of {max_fetch} rows with fewer than {TASK_SETUP_SIMILAR_LIMIT} readable or with the store's scan cut short; rows past it were not compared"
+                        ));
+                        break;
+                    }
                     if similar.len() >= TASK_SETUP_SIMILAR_LIMIT
                         || fetch >= max_fetch
-                        || hit_count < fetch
-                        || hit_count <= previous_hits
+                        || (hit_count < fetch && !incomplete)
+                        || (hit_count <= previous_hits && !incomplete)
                     {
                         break;
                     }
@@ -17187,10 +17141,18 @@ pub async fn handle_task_setup(
             }
             Err(e) => {
                 tracing::warn!("rule similarity embed failed for '{namespace}': {e}");
+                similarity_error = Some(format!("the suggestion could not be embedded: {e}"));
             }
         }
         if let Some(obj) = r.as_object_mut() {
             obj.insert("similar_existing".to_string(), json!(similar));
+            obj.insert(
+                "similarity_checked".to_string(),
+                json!(similarity_error.is_none()),
+            );
+            if let Some(error) = similarity_error {
+                obj.insert("similarity_error".to_string(), json!(error));
+            }
         }
         enriched_rules.push(r);
     }
@@ -17242,7 +17204,7 @@ pub async fn handle_task_setup(
                     "metadata_hint": "run: the wire_gates instruction in this payload",
                 }));
             }
-            Err(e) => return e,
+            Err(e) => setup_errors.push(json!({ "step": "gate_point_task", "error": e })),
         }
     }
 
@@ -17259,7 +17221,7 @@ pub async fn handle_task_setup(
         }
     }
 
-    let (prev_wires, prev_fires) = record_setup_doctor_state(&store, &namespace).await;
+    let (prev_wires, prev_fires, setup_state) = record_setup_doctor_state(&store, &namespace).await;
     let (new_auto, new_rem, new_fires) =
         crate::task::wiring::compute_lifecycle_delta(&prev_wires, &prev_fires);
     let lifecycle_delta = json!({
@@ -17284,10 +17246,12 @@ pub async fn handle_task_setup(
         "suggested_rules_are_heuristic": true,
         "conflicts": conflicts,
         "tasks_created": tasks_created,
+        "setup_errors": setup_errors,
         "instructions": instructions,
         "wiring": wiring_block,
         "verified": verified,
         "lifecycle_delta": lifecycle_delta,
+        "setup_state": setup_state,
         "harness_plugins": harness_plugins,
         "root_marker": root_marker.to_json(&namespace, root),
         "root_hint": root_marker.message(&namespace, root),
@@ -17598,9 +17562,11 @@ pub async fn import_beads(
 
 #[cfg(test)]
 mod tests {
+    mod delivery_hook_tests;
     mod restricted_non_rule_tests;
-    mod ruling_nudge_tests;
-    mod ruling_reader_check_tests;
+    mod ruling_nudge_text_tests;
+    mod setup_reply_failure_tests;
+    mod task_setup_reader_tests;
     mod visibility_tests;
     use super::*;
 
@@ -19306,6 +19272,8 @@ mod tests {
     /// The pre-push hook's `--pushed` leg, run through Git's bash against a
     /// stub `neurostrata-mcp` that logs every call.
     mod pre_push_hook_pushed;
+    /// The Golden Rule re-read before the session file is saved.
+    mod rule_reread_tests;
 
     /// A store whose `namespace` already holds one rule, so the namespace
     /// exists for task_create's existence check.
@@ -27167,6 +27135,22 @@ mod tests {
         );
     }
 
+    /// A long note whose early sentences use curly apostrophes still keeps
+    /// its late ruling clause in the bounded related_rulings preview (kept
+    /// from the removed nudge excerpt test, #1065).
+    #[test]
+    fn truncate_ruling_preview_keeps_a_late_clause_across_curly_apostrophes() {
+        let prefix = "I haven\u{2019}t decided yet. ".repeat(200);
+        let note = format!("{prefix}Owner ruled: keep the late clause.");
+        let (preview, cut) = truncate_ruling_preview(&note, RELATED_RULINGS_TEXT_MAX_BYTES);
+        assert!(cut, "long note must be flagged as truncated");
+        assert!(
+            preview.contains("Owner ruled: keep the late clause."),
+            "bounded preview must keep the late ruling clause: {preview:?}"
+        );
+        assert!(preview.len() <= RELATED_RULINGS_TEXT_MAX_BYTES);
+    }
+
     /// A late ruling in a long note must survive the 2048-byte preview cap:
     /// the detector scans the whole note, so the excerpt keeps the matched
     /// clause instead of only the prefix.
@@ -31167,7 +31151,7 @@ mod tests {
         assert_eq!(lease["live"], true, "{read}");
         assert_eq!(lease["claimed_at"], lease["seen_at"], "{read}");
         assert!(lease["ended"].is_null(), "{read}");
-        assert_eq!(lease["history"], json!([]), "{read}");
+        assert_eq!(lease["history_count"], json!(0), "{read}");
         // The task summary is unchanged beside it.
         assert_eq!(read["task"]["status"], "in_progress", "{read}");
 
@@ -31360,11 +31344,70 @@ mod tests {
             "the reply must not disclose the holder's session id: {repeat}"
         );
         assert_eq!(repeat["claim"]["assignee"], "agent-c", "{repeat}");
+        // The past holders are left out of a claim reply, only counted.
+        assert!(repeat["claim"].get("history").is_none(), "{repeat}");
+        assert_eq!(repeat["claim"]["history_count"], json!(1), "{repeat}");
+        let all: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": id, "namespace": "MyProj", "include_history": true }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let past = all["claim"]["history"].as_array().expect("history");
+        assert_eq!(past.len(), 1, "{all}");
+        assert!(past[0]["holder"].is_object(), "{all}");
         assert!(
-            repeat["claim"]["history"][0]["holder"]
-                .get("session_id")
-                .is_none(),
-            "the reply must not disclose a history holder's session id: {repeat}"
+            past[0]["holder"].get("session_id").is_none(),
+            "the reply must not disclose a history holder's session id: {all}"
+        );
+    }
+
+    /// task_get and task_claim leave the claim's past holders out by default
+    /// and count them; task_get with include_history returns them
+    /// (neurostrata-bmdc).
+    #[tokio::test]
+    async fn claim_history_is_sent_only_on_request() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        handle_task_update(
+            json!({ "id": id, "namespace": "MyProj", "status": "open",
+                    "note": "handing back", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let fresh: Value = serde_json::from_str(&claim_as(&store, &id, "ses_b").await).unwrap();
+        assert_eq!(fresh["claimed"], json!(true), "{fresh}");
+        assert!(fresh["claim"].get("history").is_none(), "{fresh}");
+        assert_eq!(fresh["claim"]["history_count"], json!(1), "{fresh}");
+
+        let get = |include_history: bool| {
+            let store = store.clone();
+            let id = id.clone();
+            async move {
+                let reply = handle_task_get(
+                    json!({ "id": id, "namespace": "MyProj", "include_history": include_history }),
+                    store,
+                )
+                .await;
+                serde_json::from_str::<Value>(&reply).unwrap()
+            }
+        };
+        let default = get(false).await;
+        assert!(default["claim"].get("history").is_none(), "{default}");
+        assert_eq!(default["claim"]["history_count"], json!(1), "{default}");
+        let all = get(true).await;
+        assert!(all["claim"].get("history_count").is_none(), "{all}");
+        let past = all["claim"]["history"].as_array().expect("history");
+        assert_eq!(past.len(), 1, "{all}");
+        assert_eq!(past[0]["ended"]["reason"], json!("released"), "{all}");
+        assert!(past[0]["holder"].is_object(), "{all}");
+        assert!(
+            past[0]["holder"].get("session_id").is_none(),
+            "past holders stay redacted: {all}"
         );
     }
 
@@ -31510,7 +31553,14 @@ mod tests {
         let takeover = claim_as(&store, &id, "unknown").await;
         let task = stored_task(&store, &id).await;
         assert_eq!(task["session_id"], "unknown", "{takeover} {task}");
-        let read = read_task(&store, &id).await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": id, "namespace": "MyProj", "include_history": true }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
         let lease = &read["claim"];
         assert!(
             lease["holder"].get("session_id").is_none(),
@@ -32238,8 +32288,8 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            golden.iter().any(|r| r.id == "public-refresh")
-                && golden.iter().any(|r| r.id == "secret-refresh"),
+            golden.iter().any(|g| g.rule.id == "public-refresh")
+                && golden.iter().any(|g| g.rule.id == "secret-refresh"),
             "both rules must be collected before restriction: {golden:?}"
         );
 
@@ -36046,7 +36096,7 @@ mod tests {
         super::persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            &[],
+            &super::RereadRules::default(),
             None,
             &super::SessionClaimScan {
                 stale: Vec::new(),
@@ -36240,7 +36290,7 @@ mod tests {
         persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            &[],
+            &RereadRules::default(),
             Some(("t-sub", &taken)),
             &SessionClaimScan {
                 stale: Vec::new(),
@@ -43263,6 +43313,7 @@ mod tests {
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
         // set; sibling tests set it under this lock.
         let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let root = std::env::temp_dir().join(format!("ns-setup-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(root.join(".beads")).unwrap();
@@ -43380,6 +43431,7 @@ mod tests {
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
         // set; sibling tests set it under this lock.
         let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let root = std::env::temp_dir().join(format!("ns-setup-clean-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::write(root.join("package.json"), "{}").unwrap();
@@ -43415,8 +43467,10 @@ mod tests {
         );
         assert_eq!(parsed["suggested_rules"][0]["memory_type"], json!("rule"));
 
-        // A matching Golden Rule is quoted whole in `similar_existing` and
-        // `conflicts`; other rows keep the 160-character preview.
+        // A matching rule, or a row that counts as a Golden Rule, is quoted
+        // whole in `similar_existing`; its `suggested_rule_overlap`
+        // conflicts list only `rule` rows.
+        // Other rows keep the 160-character preview.
         let long_rule = format!(
             "Install from the lockfile {} and never skip the package scripts before pushing.",
             "and keep the scripts green ".repeat(10)
@@ -47500,6 +47554,7 @@ mod tests {
         // set, and sibling tests set it under this lock. Take the same lock so
         // a concurrent test cannot hand this caller another test's boundary.
         let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
         let repo = base.join("example-project");
@@ -47591,7 +47646,7 @@ mod tests {
             )
             .await;
             let root = std::path::PathBuf::from(format!("/example/new-{i}"));
-            let ((prev_wires, _), _) = tokio::join!(
+            let ((prev_wires, _, _), _) = tokio::join!(
                 record_setup_doctor_state(&store, "example-project"),
                 crate::registry::set_project_root(&store, Some(&emb), "example-project", &root),
             );
@@ -47617,7 +47672,7 @@ mod tests {
                 "round {i}: the doctor state"
             );
             // A second setup sees what the first recorded.
-            let (prev_wires, _) = record_setup_doctor_state(&store, "example-project").await;
+            let (prev_wires, _, _) = record_setup_doctor_state(&store, "example-project").await;
             assert_eq!(prev_wires, wires, "round {i}");
         }
     }
@@ -47907,7 +47962,24 @@ mod tests {
         /// Fail the next `reconcile_contains_parents` call once, then forward.
         fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool,
         fail_get_id: Option<String>,
+        /// Fail every `get_many` that reads this namespace.
+        fail_get_many_namespace: Option<String>,
+        /// A `(namespace, id, payload)` row `get_many` returns for that
+        /// namespace when asked for that id, as a store holding the same id
+        /// in two namespaces would.
+        get_many_twin: Option<(String, String, MemoryPayload)>,
         fail_namespaces: bool,
+        /// Fail every vector search.
+        fail_search: bool,
+        /// Fail every vector search asking for more rows than this.
+        fail_search_over_limit: Option<usize>,
+        /// Mark every outcome search as cut short by the scan budget.
+        report_incomplete_search: bool,
+        /// Fail an upsert whose payload records setup's doctor state (the
+        /// registry write of `record_setup_doctor_state`).
+        fail_doctor_state_upsert: bool,
+        /// Fail an upsert whose content starts with this text.
+        fail_upsert_content_prefix: Option<String>,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
@@ -47934,7 +48006,14 @@ mod tests {
                 fail_task_rows: false,
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
+                fail_get_many_namespace: None,
+                get_many_twin: None,
                 fail_namespaces: false,
+                fail_search: false,
+                fail_search_over_limit: None,
+                report_incomplete_search: false,
+                fail_doctor_state_upsert: false,
+                fail_upsert_content_prefix: None,
                 clear_on_namespaces: None,
             }
         }
@@ -47960,6 +48039,20 @@ mod tests {
             vector: Vec<f32>,
             payload: MemoryPayload,
         ) -> anyhow::Result<crate::traits::UpsertReport> {
+            if self.fail_doctor_state_upsert
+                && payload.metadata["doctor_state"]
+                    .get("configured_wires")
+                    .is_some()
+            {
+                anyhow::bail!("injected doctor state write failure");
+            }
+            if self
+                .fail_upsert_content_prefix
+                .as_deref()
+                .is_some_and(|prefix| payload.content.starts_with(prefix))
+            {
+                anyhow::bail!("injected task write failure");
+            }
             let report = self.inner.upsert(namespace, id, vector, payload).await?;
             if self.arm_list_failure_on_upsert.as_deref() == Some(id) {
                 self.list_armed
@@ -47975,9 +48068,31 @@ mod tests {
             include_tasks: bool,
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            if self.fail_search || self.fail_search_over_limit.is_some_and(|max| limit > max) {
+                anyhow::bail!("injected search failure");
+            }
             self.inner
                 .search(namespace, vector, limit, include_tasks, include_archived)
                 .await
+        }
+        async fn search_with_domain(
+            &self,
+            request: crate::traits::DomainSearchRequest<'_>,
+        ) -> anyhow::Result<crate::traits::DomainSearchOutcome> {
+            let results = self
+                .search(
+                    request.namespace,
+                    request.vector,
+                    request.limit,
+                    request.include_tasks,
+                    request.include_archived,
+                )
+                .await?;
+            Ok(crate::traits::DomainSearchOutcome {
+                results,
+                mode: crate::traits::DomainMatchMode::Vector,
+                incomplete: self.report_incomplete_search,
+            })
         }
         async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
             if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
@@ -48086,6 +48201,31 @@ mod tests {
                 anyhow::bail!("injected get failure");
             }
             self.inner.get(namespace, id).await
+        }
+        /// The trait's default row-by-row read, so `fail_get_id` still
+        /// applies, plus the two `get_many` switches.
+        async fn get_many(
+            &self,
+            namespaces: &[&str],
+            ids: &[String],
+        ) -> anyhow::Result<Vec<(String, MemoryPayload)>> {
+            let mut out = Vec::new();
+            for namespace in namespaces {
+                if self.fail_get_many_namespace.as_deref() == Some(*namespace) {
+                    anyhow::bail!("injected get_many failure");
+                }
+                if let Some((ns, id, payload)) = &self.get_many_twin {
+                    if ns == namespace && ids.contains(id) {
+                        out.push((id.clone(), payload.clone()));
+                    }
+                }
+                for id in ids {
+                    if let Some((_, payload)) = self.get(namespace, id).await? {
+                        out.push((id.clone(), payload));
+                    }
+                }
+            }
+            Ok(out)
         }
         async fn relocate(
             &self,

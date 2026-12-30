@@ -2216,6 +2216,113 @@ describe('resolveActiveTaskFromDaemon', () => {
     }
   })
 
+  it('passes query and include_prompt_injection for targeted task resolution', async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-d1',
+          session_id: 'sess-d1',
+          status: 'in_progress',
+          subagent_prompt_injection: '### Injected daemon context'
+        }
+      ]
+    })
+    try {
+      const ctx = {
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      }
+      await initialize(ctx)
+      const res = await resolveActiveTaskFromDaemon(
+        'ns',
+        'task-d1',
+        true,
+        'sess-d1'
+      )
+      assert.equal(res.taskId, 'task-d1')
+      const args = counters.taskListArgs.at(-1)
+      assert.equal(args.include_prompt_injection, true)
+      assert.equal(args.query, 'task-d1')
+
+      const res2 = await resolveActiveTaskFromDaemon(
+        'ns',
+        'task-d1',
+        false,
+        'sess-d1'
+      )
+      assert.equal(res2.taskId, 'task-d1')
+      const args2 = counters.taskListArgs.at(-1)
+      assert.equal(args2.include_prompt_injection, false)
+      assert.equal(args2.query, undefined)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('recovers the live session task when a preferred task id is stale', async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      taskListHandler: (args) => {
+        if (args.query === 'task-stale') {
+          return {
+            tasks: [],
+            golden_rules_prompt: '### Golden Rules Only'
+          }
+        }
+        return {
+          tasks: [
+            {
+              id: 'task-live',
+              session_id: 'sess-d1',
+              status: 'in_progress',
+              ...(args.include_prompt_injection
+                ? { subagent_prompt_injection: '### Live Task Block' }
+                : {})
+            }
+          ],
+          golden_rules_prompt: '### Golden Rules Only'
+        }
+      }
+    })
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const res = await resolveActiveTaskFromDaemon(
+        'ns',
+        'task-stale',
+        true,
+        'sess-d1'
+      )
+      assert.equal(res.taskId, 'task-live')
+      assert.equal(res.promptInjection, '### Live Task Block')
+      assert.equal(counters.taskListArgs.length, 3)
+      assert.equal(counters.taskListArgs[0].query, 'task-stale')
+      assert.equal(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.equal(counters.taskListArgs[1].query, undefined)
+      assert.equal(counters.taskListArgs[2].include_prompt_injection, true)
+      assert.equal(counters.taskListArgs[2].query, 'task-live')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('the pre-edit hook lists tasks without the prompt block; a subagent call still gets the block', async () => {
     const { server, url, counters } = await createMockDaemonServer()
     try {
@@ -11968,8 +12075,12 @@ describe('installer CLI hook runner contract', () => {
     'codex',
     'github-cli',
     'opencode',
-    'hermes',
-    'openclaw'
+    'openclaw',
+    'antigravity',
+    'cursor',
+    'kiro',
+    'pi',
+    'muse'
   ]
 
   const runnerMatch = readFileSync(
