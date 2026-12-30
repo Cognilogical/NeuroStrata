@@ -9330,7 +9330,7 @@ async function recordShown(
     if (reply.status === 'failed' || !reply.request) return
     const known = reply.rules.map((rule) => left.delete(keyOf(rule)))
     if (known.includes(false))
-      return giveBackRequests(namespace, session, [reply.request])
+      return giveBackRequests(namespace, session, [reply.request], wait())
     await settleRequests(namespace, session, [reply.request], wait())
   }
 }

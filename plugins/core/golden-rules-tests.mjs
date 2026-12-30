@@ -1483,6 +1483,42 @@ describe('Golden Rules asked from the daemon', () => {
         )
       })
 
+      it('a give-back at the end of the 3 s to record gets only what is left', async () => {
+        const rules = [...'abcdef'].map((id) => rule(id, 9000, id))
+        const daemon = trackedRules(rules)
+        let recordingSince
+        const slow = async (args) => {
+          if (args.forget_request && recordingSince) return null
+          if (!recordingSince) return daemon.answer(args)
+          const wait = (ms) => new Promise((done) => setTimeout(done, ms))
+          const passed = performance.now() - recordingSince
+          // The last ask answers late, with a rule that changed since.
+          if (args.trigger === 'golden_rules' && passed > 2300) {
+            await wait(Math.max(0, 2850 - passed))
+            return {
+              ...daemon.answer(args),
+              golden_rules: [{ id: 'a', text: 'changed', memory_type: 'rule' }]
+            }
+          }
+          await wait(280)
+          return daemon.answer(args)
+        }
+        await withDaemon(
+          slow,
+          async ({ core }) => {
+            core.deferHookReplyConfirmation()
+            const event = { sessionId: 's1', source: 'new' }
+            await core.addHookRules('github-cli', 'sessionStart', event, {})
+            recordingSince = performance.now()
+            await core.hookReplyWritten()
+            const took = performance.now() - recordingSince
+            core.deferHookReplyConfirmation(false)
+            assert.ok(took > 2700 && took < 3150, `took ${took} ms`)
+          },
+          { giveBack: slow }
+        )
+      })
+
       it('a start whose write fails leaves every rule owed', () =>
         withHook([RULE, rule('big', 12000)], async ({ core, daemon }) => {
           const event = { sessionId: 's1', source: 'new' }
