@@ -524,20 +524,27 @@ fn a_fallback_at_the_widening_bound_reports_an_incomplete_scan() {
             !found.iter().any(|id| id.starts_with("secret-")),
             "{found:?}"
         );
+        assert_eq!(
+            bob.mode,
+            crate::traits::DomainMatchMode::Vector,
+            "{found:?}"
+        );
+        let fallback = found
+            .iter()
+            .filter(|id| id.starts_with("beta-") || **id == "seed")
+            .count();
+        assert!(fallback >= 5, "{found:?}");
         let asked = ["alpha".to_string()];
-        if bob.mode == crate::traits::DomainMatchMode::Vector {
-            assert!(
-                crate::domain::page_fell_back(&asked, &bob.results),
-                "{found:?}"
-            );
-            let line = crate::search::append_scan_incomplete_line(
-                String::new(),
-                bob.incomplete,
-                found.len(),
-                found.len(),
-                true,
-            );
-            assert!(line.contains("search_scan: incomplete"), "{line}");
-        }
+        let fell_back = crate::domain::page_fell_back(&asked, &bob.results);
+        assert!(fell_back, "{found:?}");
+        // The reply shows a full page of five, as the search tool does.
+        let line = crate::search::append_scan_incomplete_line(
+            String::new(),
+            bob.incomplete,
+            5,
+            5,
+            fell_back,
+        );
+        assert!(line.contains("search_scan: incomplete"), "{line}");
     });
 }

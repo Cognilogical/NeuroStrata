@@ -14552,4 +14552,110 @@ mod tests {
         report.push_detail("a\u{2028}b\u{2029}c\nd".to_string());
         assert_eq!(report.details, vec!["a b c d"]);
     }
+
+    /// The briefing's hybrid search runs as the caller, so rows the caller may
+    /// not read take no rank from a readable concept. With limit 1, "orbit-a"
+    /// beats "orbit-b" (40 points ahead on text) only through the search boost
+    /// its grounding fact earns; if the search ran as admin, twelve rows only
+    /// alice may read would push that fact out of the hits and "orbit-b" would
+    /// take the slot.
+    #[tokio::test]
+    async fn briefing_search_ranks_only_rows_the_caller_may_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        let query_vec = [0.1_f32; 4];
+        // An ordinary write first records the store's embedding identity.
+        let fact = |metadata: Value| test_payload_with_type("fact", metadata);
+        for i in 0..12 {
+            // Same distance as "orbit-a", ranked ahead of it by id.
+            store
+                .upsert(
+                    ns,
+                    &format!("a-secret-{i:02}"),
+                    query_vec.to_vec(),
+                    fact(json!({ "visible_to": ["alice"], "valid_from": 0 })),
+                )
+                .await
+                .expect("seed restricted fact");
+        }
+        // The readable fact that grounds "orbit-a": it carries the search
+        // boost, at the same distance as the restricted facts and after them
+        // by id.
+        store
+            .upsert(
+                ns,
+                "b-ground-a",
+                query_vec.to_vec(),
+                fact(json!({ "concept_slug": "orbit-a", "valid_from": 0 })),
+            )
+            .await
+            .expect("seed grounding fact");
+        for i in 0..10 {
+            store
+                .upsert(
+                    ns,
+                    &format!("filler-{i:02}"),
+                    vec![0.1, 0.1, 0.1, 0.0],
+                    fact(json!({ "valid_from": 0 })),
+                )
+                .await
+                .expect("seed filler fact");
+        }
+        for (id, slug, definition, embedding) in [
+            (
+                concept_row_id(ns, "orbit-a", 1),
+                "orbit-a",
+                "Seeded definition",
+                query_vec,
+            ),
+            (
+                concept_row_id(ns, "orbit-b", 1),
+                "orbit-b",
+                "An orbit definition",
+                [-1.0, -1.0, 0.0, 0.0],
+            ),
+        ] {
+            let metadata = json!({
+                "concept": { "slug": slug, "pref_label": "Seeded Label", "definition": definition },
+                "concept_version": 1,
+                "valid_from": 0
+            });
+            let vector = embedding.map(|v| v.to_string()).join(", ");
+            let query = format!(
+                "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'seeded concept', user_id: 'alice', memory_type: 'concept', agent_name: '', location: '', location_lines: '', metadata: '{}', embedding: [{}]}})",
+                crate::store::ladybug::escape_ladybug_string(&id),
+                ns,
+                crate::store::ladybug::escape_ladybug_string(&metadata.to_string()),
+                vector,
+            );
+            store
+                .with_conn(move |conn| {
+                    conn.query(&query)?;
+                    Ok(())
+                })
+                .await
+                .expect("seed concept");
+        }
+        let briefing = execute_taxonomy(
+            &store,
+            &DummyEmbedder(4),
+            TaxonomyRequest {
+                operation: "briefing".to_string(),
+                namespace: ns.to_string(),
+                query: Some("orbit".to_string()),
+                limit: Some(1),
+                ..Default::default()
+            },
+            &sec("bob"),
+        )
+        .await
+        .expect("briefing");
+        let slugs: Vec<&str> = briefing["matched_concepts"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|c| c["slug"].as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(slugs, vec!["orbit-a"], "{briefing}");
+    }
 }
