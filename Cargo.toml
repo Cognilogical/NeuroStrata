@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/neurostrata-wasm", "crates/ontobug"]
+members = ["crates/neurostrata-core", "crates/neurostrata-wasm", "crates/ontobug"]
 
 [package]
 name = "neurostrata-mcp"
@@ -69,6 +69,7 @@ name = "lexical_test"
 path = "tests/fts/lexical_test.rs"
 
 [dependencies]
+neurostrata-core = { path = "crates/neurostrata-core" }
 tokio = { version = "1.53", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
