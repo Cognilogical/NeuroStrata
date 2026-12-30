@@ -1505,7 +1505,57 @@ function mutateCapability(root, capability) {
   return errors
 }
 
+function parseShardArg(args) {
+  const i = args.indexOf('--shard')
+  if (i === -1) return { ok: true, value: null }
+  const raw = args[i + 1]
+  if (
+    raw === undefined ||
+    raw === '' ||
+    !/^[1-9][0-9]*\/[1-9][0-9]*$/.test(raw)
+  ) {
+    return {
+      ok: false,
+      error: `invalid --shard value "${raw ?? ''}": expected <index>/<total> with 1 <= index <= total`
+    }
+  }
+  const [indexStr, totalStr] = raw.split('/')
+  const index = Number(indexStr)
+  const total = Number(totalStr)
+  if (
+    !Number.isSafeInteger(index) ||
+    !Number.isSafeInteger(total) ||
+    index < 1 ||
+    index > total
+  ) {
+    return {
+      ok: false,
+      error: `invalid --shard value "${raw}": expected <index>/<total> with 1 <= index <= total`
+    }
+  }
+  return { ok: true, value: { index, total } }
+}
+
+function selectMutateCapabilities(capabilities, shard) {
+  if (!shard) return capabilities
+  const rustCaps = []
+  const otherCaps = []
+  for (const cap of capabilities) {
+    if (cap.witness?.runner === 'rust-bin') rustCaps.push(cap)
+    else otherCaps.push(cap)
+  }
+  const ordered = rustCaps.concat(otherCaps)
+  return ordered.filter((_, idx) => idx % shard.total === shard.index - 1)
+}
+
 function cmdMutate(args) {
+  const shardRes = parseShardArg(args)
+  if (!shardRes.ok) {
+    console.error(`capability-ledger: ${shardRes.error}`)
+    usage()
+    process.exit(2)
+  }
+  const shard = shardRes.value
   const root = path.resolve(getArg(args, '--root', '.'))
   const ledgerRes = loadLedger(root)
   if (!ledgerRes.ok) {
@@ -1513,17 +1563,24 @@ function cmdMutate(args) {
     process.exit(1)
   }
   const ledger = ledgerRes.value
+  const selected = selectMutateCapabilities(ledger.capabilities, shard)
   const errors = []
-  for (const cap of ledger.capabilities) {
+  for (const cap of selected) {
     errors.push(...mutateCapability(root, cap))
   }
   if (errors.length > 0) {
     for (const e of errors) console.error(e)
     process.exit(1)
   }
-  console.log(
-    `capability-ledger: mutate ok (${ledger.capabilities.length} capability mutation(s))`
-  )
+  if (shard) {
+    console.log(
+      `capability-ledger: mutate ok (${selected.length} capability mutation(s), shard ${shard.index}/${shard.total})`
+    )
+  } else {
+    console.log(
+      `capability-ledger: mutate ok (${ledger.capabilities.length} capability mutation(s))`
+    )
+  }
 }
 
 function cmdValidate(args) {
@@ -1572,7 +1629,7 @@ function getArg(args, name, def) {
 
 function usage() {
   console.error(
-    'usage: check-capability-ledger.mjs <validate|witness|mutate> [--root <dir>] [--base <sha>] [--head <ref>]'
+    'usage: check-capability-ledger.mjs <validate|witness|mutate> [--root <dir>] [--base <sha>] [--head <ref>] [--shard <i/n>]'
   )
 }
 
