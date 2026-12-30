@@ -257,6 +257,7 @@ export function child(bin, args, { home, cwd, env = {}, log }) {
       HOME: home,
       TMPDIR: dir('tmp'),
       LANG: 'C.UTF-8',
+      ...state.extraEnv,
       ...env
     }
   })

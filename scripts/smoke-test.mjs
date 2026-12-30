@@ -62,6 +62,7 @@ import {
   clearSession,
   compactedSubagent,
   gateSession,
+  slowLookup,
   subagentSession,
   twoSessions,
   worktreeSession
@@ -476,6 +477,12 @@ for (const a of [codex, copilot])
     a,
     once(() => compactedSubagent(a)),
     [['subagent-compacted', ['kept']]]
+  )
+for (const a of [claude, codex, copilot])
+  await agentChecks(
+    a,
+    once(() => slowLookup(a)),
+    [['subagent-slow-lookup', ['kept']]]
   )
 for (const a of [codex, opencode])
   await agentChecks(
