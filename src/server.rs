@@ -3241,7 +3241,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
                         "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Accepted for symmetry with claim and update and secret-scanned like them, but it does not change completion's holder check: that check is by session alone, so any subagent of the holder session counts as the holder." },
                         "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
-                        "agent_name": { "type": "string", "description": "Optional agent name: who the completion's history entry is by, and on audit receipts. Without it the entry is by the caller's session token." },
+                        "agent_name": { "type": "string", "description": "Optional agent name: who the completion's history entry is by, and on audit receipts. Without it the entry is by `agent_id`, else the caller's session token, else `unknown`." },
                         "event_id": { "type": "string", "description": "Optional idempotency event ID for the completion receipt." },
                         "close_reason": { "type": "string", "description": "Alias for reason: why the task was closed." }
                     },

@@ -1215,17 +1215,39 @@ pub fn history_token(session: Option<&str>) -> Option<String> {
     is_session(Some(s)).then(|| opaque_session_token(s))
 }
 
-/// The `by` of a new history entry: the name passed in the same call, else
-/// the token of the caller's real session, else `"unknown"`. Never the raw
-/// session id, and never a name read from the stored claim (owner rule B).
-pub fn history_actor(name: Option<&str>, session: Option<&str>) -> String {
-    let raw = session;
-    let session = session.map(str::trim);
-    name.map(str::trim)
-        .filter(|n| !n.is_empty() && *n != ABSENT_IDENTITY_SENTINEL && Some(*n) != session)
+/// The `by` of a new history entry: the first of `names` that is a name,
+/// else the token of the real `session`, else `"unknown"`; never a raw
+/// session id. A blank value, `unknown` or `session` itself is not a name.
+/// Task tools pass only the names given in the call (owner rule B); the
+/// daemon's own entries pass [`stored_name`].
+pub fn history_actor(names: &[Option<&str>], session: Option<&str>) -> String {
+    let trimmed = session.map(str::trim);
+    names
+        .iter()
+        .flatten()
+        .map(|n| n.trim())
+        .find(|n| !n.is_empty() && *n != ABSENT_IDENTITY_SENTINEL && Some(*n) != trimmed)
         .map(String::from)
-        .or_else(|| history_token(raw))
+        .or_else(|| history_token(session))
         .unwrap_or_else(|| ABSENT_IDENTITY_SENTINEL.to_string())
+}
+
+/// The stored assignee when it is an agent's name: not blank, `unknown`, a
+/// generated session token, or the raw session id of the claim's holder or
+/// of an earlier one. Older rows stored a claimer's raw session id there,
+/// and a handover carries it to the next holder.
+pub fn stored_name(task: Option<&Value>) -> Option<String> {
+    let view = legacy_view_of(task);
+    let name = view.assignee.map(str::trim)?;
+    if name.is_empty() || name == ABSENT_IDENTITY_SENTINEL || name.starts_with("sid:") {
+        return None;
+    }
+    let a_holder = view.session_id.map(str::trim) == Some(name)
+        || task.and_then(read_claim).is_some_and(|c| {
+            c.holder.session_id.trim() == name
+                || c.history.iter().any(|h| h.holder.session_id.trim() == name)
+        });
+    (!a_holder).then(|| name.to_string())
 }
 
 /// Whether a history `entry` was written by `caller_session`: by its token,
@@ -1331,18 +1353,53 @@ mod tests {
     #[test]
     fn history_actor_is_the_name_else_the_token_else_unknown() {
         let tok = opaque_session_token("ses-1");
-        assert_eq!(history_actor(Some("agent-a"), Some("ses-1")), "agent-a");
-        assert_eq!(history_actor(None, Some("ses-1")), tok);
+        assert_eq!(history_actor(&[Some("agent-a")], Some("ses-1")), "agent-a");
+        assert_eq!(history_actor(&[], Some("ses-1")), tok);
         for not_a_name in ["", "  ", "unknown", "ses-1"] {
             assert_eq!(
-                history_actor(Some(not_a_name), Some("ses-1")),
+                history_actor(&[Some(not_a_name)], Some("ses-1")),
                 tok,
                 "{not_a_name:?}"
             );
+            // An unusable first name does not hide a valid later one.
+            assert_eq!(
+                history_actor(&[Some(not_a_name), Some("sub-1")], Some("ses-1")),
+                "sub-1",
+                "{not_a_name:?}"
+            );
         }
-        assert_eq!(history_actor(None, None), "unknown");
-        assert_eq!(history_actor(None, Some("unknown")), "unknown");
-        assert_eq!(history_actor(Some("agent-a"), None), "agent-a");
+        assert_eq!(
+            history_actor(&[None, Some("sub-1")], Some("ses-1")),
+            "sub-1"
+        );
+        assert_eq!(history_actor(&[], None), "unknown");
+        assert_eq!(history_actor(&[], Some("unknown")), "unknown");
+        assert_eq!(history_actor(&[Some("agent-a")], None), "agent-a");
+    }
+
+    #[test]
+    fn stored_name_skips_placeholders_and_holder_sessions() {
+        let row = |assignee: &str| {
+            json!({
+                "assignee": assignee,
+                "claim": {
+                    "holder": { "session_id": "ses-c" },
+                    "claimed_at": "2026-12-30T00:00:00Z",
+                    "history": [{
+                        "holder": { "session_id": "ses-a" },
+                        "ended": { "reason": "handed_over", "at": "2026-12-30T00:00:00Z" }
+                    }]
+                }
+            })
+        };
+        assert_eq!(stored_name(Some(&row("agent-a"))), Some("agent-a".into()));
+        for placeholder in ["", "unknown", "ses-a", "ses-c", "sid:0123456789abcdef"] {
+            assert_eq!(
+                stored_name(Some(&row(placeholder))),
+                None,
+                "{placeholder:?}"
+            );
+        }
     }
 
     const NOW: i64 = 1_800_000_000;
@@ -2671,8 +2728,8 @@ mod tests {
         (
             "src/task/mod.rs",
             "\"agent_id\"",
-            8,
-            "three tool schemas declare it and five paths read it (claim, update's claim, update's takeover, update's caller-context actor, completion's caller-context actor)",
+            9,
+            "three tool schemas declare it and six paths read it (claim, update's claim, update's takeover, and the caller-context actor of claim, update and completion)",
         ),
         (
             "src/task/receipt_renewal.rs",

@@ -1467,8 +1467,11 @@ fn note_ctx(task: &Task, session: &str, note: String) -> Ctx {
         reason: note,
         extraction_edge_exists: false,
         // The daemon's own entry for the holder's session: its stored name,
-        // else that session's token, never the raw id.
-        actor: claim::history_actor(task.claim_fields().assignee, Some(session)),
+        // else that session's token, never a raw session id.
+        actor: claim::history_actor(
+            &[claim::stored_name(task.payload.metadata.get("task")).as_deref()],
+            Some(session),
+        ),
         caller_session: Some(session.to_string()),
         via: None,
     }
@@ -1962,7 +1965,7 @@ async fn hand_over_session(
             continue;
         };
         let at = utc(now);
-        let token = |s: &str| claim::history_actor(None, Some(s));
+        let token = |s: &str| claim::history_actor(&[], Some(s));
         let raw_note = format!(
             "session {} replaced by {} ({reason})",
             token(old),

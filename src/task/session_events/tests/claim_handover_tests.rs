@@ -462,3 +462,118 @@ async fn takeover_notes_name_sessions_by_token() {
         "{written:?}"
     );
 }
+
+/// An older row stored the claimer's raw session id as its assignee. A
+/// handover and the daemon's later entries name the new session by token,
+/// and never copy that raw id into new history.
+#[cfg(test)]
+#[tokio::test]
+async fn a_legacy_raw_assignee_never_reaches_new_history() {
+    let f = fixture().await;
+    seed(&f.store, "t-a", ("ses-a", None), &f.root(), NOW).await;
+    let (mut task, vector) = load_task(&f.store, NS, "t-a").await.unwrap();
+    claim::set_assignee(task_obj_mut(&mut task.payload), "ses-a");
+    save_task(&f.store, NS, "t-a", vector, task.payload)
+        .await
+        .unwrap();
+    send(&f, "admin", event("end", "ses-a", &f.root()), NOW).await;
+    let mut ev = event("start", "ses-c", &f.root());
+    ev["replaces"] = json!("ses-a");
+    send(&f, "admin", ev, NOW + 5).await;
+    send(&f, "admin", event("compact", "ses-c", &f.root()), NOW + 9).await;
+
+    let task = task_of(&f.store, "t-a").await;
+    let written: Vec<&Value> = task["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h.get("session_token").is_some())
+        .collect();
+    assert!(!written.is_empty(), "{task}");
+    for entry in written {
+        assert!(!entry.to_string().contains("\"ses-a\""), "{entry}");
+        assert_ne!(entry["by"], "ses-a", "{entry}");
+    }
+    let last = task["history"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        last["by"],
+        json!(claim::opaque_session_token("ses-c")),
+        "{last}"
+    );
+}
+
+/// After a handover the stored assignee can be the earlier holder's raw
+/// session id. When that claim goes stale and is taken over, the notes name
+/// the holder by token and never copy either raw id.
+#[cfg(test)]
+#[tokio::test]
+async fn takeover_after_a_handover_names_the_holder_by_token() {
+    let f = fixture().await;
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+    let (mut task, vector) = load_task(&f.store, NS, "t-1").await.unwrap();
+    claim::set_assignee(task_obj_mut(&mut task.payload), "ses-a");
+    save_task(&f.store, NS, "t-1", vector, task.payload)
+        .await
+        .unwrap();
+    send(&f, "admin", event("end", "ses-a", &f.root()), NOW).await;
+    let mut ev = event("start", "ses-c", &f.root());
+    ev["replaces"] = json!("ses-a");
+    send(&f, "admin", ev, NOW + 5).await;
+
+    // Age the handed-over claim so the wall clock sees it stale.
+    let long_ago = utc(1_700_000_000);
+    let (mut task, vector) = load_task(&f.store, NS, "t-1").await.unwrap();
+    let mut c = claim::read_claim(&task.payload.metadata["task"]).expect("claim");
+    assert_eq!(c.holder.session_id, "ses-c");
+    c.seen_at = Some(long_ago.clone());
+    c.claimed_at = Some(long_ago.clone());
+    let obj = task_obj_mut(&mut task.payload);
+    claim::write_claim(obj, &c, Some("ses-a"));
+    obj.insert("updated_at".into(), json!(long_ago));
+    save_task(&f.store, NS, "t-1", vector, task.payload)
+        .await
+        .unwrap();
+
+    let reply = crate::task::handle_task_claim(
+        json!({ "namespace": NS, "id": "t-1", "session_id": "ses-b", "assignee": "agent-b" }),
+        f.store.clone(),
+    )
+    .await;
+    assert!(!reply.starts_with("ERROR"), "{reply}");
+    let task = task_of(&f.store, "t-1").await;
+    let history = task["history"].as_array().unwrap();
+    let took = history
+        .iter()
+        .rev()
+        .find(|h| h["note"].as_str().is_some_and(|n| n.contains("took over")))
+        .unwrap_or_else(|| panic!("no takeover: {task}"));
+    let release = history
+        .iter()
+        .rev()
+        .find(|h| {
+            h["note"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("release:"))
+        })
+        .unwrap_or_else(|| panic!("no release: {task}"));
+    let holder = claim::opaque_session_token("ses-c");
+    for entry in [release, took] {
+        for raw in ["ses-a", "ses-b", "ses-c"] {
+            assert!(
+                !entry.to_string().contains(&format!("\"{raw}")),
+                "{raw}: {entry}"
+            );
+            assert!(
+                !entry["note"].as_str().unwrap().contains(raw),
+                "{raw}: {entry}"
+            );
+        }
+        assert_eq!(
+            entry["session_token"],
+            json!(claim::opaque_session_token("ses-b")),
+            "{entry}"
+        );
+        assert_eq!(entry["by"], "agent-b", "{entry}");
+        assert!(entry["note"].as_str().unwrap().contains(&holder), "{entry}");
+    }
+}
