@@ -455,18 +455,34 @@ export const sharedChecks = {
   },
   // The parent is judged too: a subagent's hooks must not use up the rules
   // its parent is owed.
-  // Claude Code's hooks run beside ours: the subagent's rules blocks still hold
-  // each rule once. The task briefs quote rules too, in lines of another form.
+  // Claude Code's hooks run beside ours, so the subagent gets two launch briefs,
+  // each with the rules: the first rule stands there twice, a known effect. No
+  // rules block may repeat a rule, and nothing of the briefs comes again.
   'subagent-rule-both'(s, a) {
     sharedChecks['subagent-rule'](s, a)
     const { child, childAgain } = s.at
-    for (const [i, rule] of [
-      [child, s.oldRule],
-      [childAgain, s.childRule]
-    ]) {
-      const n = s.model.added(i, ` | ${ruleText(rule)}`)
-      judge(s, n === 1, `the subagent's request ${i} held the rule ${n} times`)
+    const [old, now] = [ruleText(s.oldRule), ruleText(s.childRule)]
+    judge(
+      s,
+      s.model.added(child, old) > 0,
+      'its first request held no whole rule'
+    )
+    const blocks = s.model.added(child, ` | ${old}`)
+    judge(
+      s,
+      blocks <= 1,
+      `its rules blocks held the first rule ${blocks} times`
+    )
+    for (const part of [old, '### Golden Rules']) {
+      const n = [child, childAgain].map((i) => s.model.added(i, part))
+      judge(
+        s,
+        n[0] === n[1],
+        `"${part}" came again: ${n.join(', then ')} times`
+      )
     }
+    const n = s.model.added(childAgain, now)
+    judge(s, n === 1, `the subagent held the corrected rule ${n} times`)
   },
   'subagent-rule'(s, a) {
     const { child, childAgain, parentLast } = s.at

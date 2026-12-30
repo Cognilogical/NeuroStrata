@@ -10,7 +10,8 @@ import {
   need,
   options,
   program,
-  state
+  state,
+  steadyText
 } from './context.mjs'
 import { claude, judge, runSession } from './agents.mjs'
 import {
@@ -19,6 +20,7 @@ import {
   makeProject,
   readTask,
   records,
+  saveMemory,
   sessionToken
 } from './daemon.mjs'
 import { clean, correctRule, firstAt, lateBy, noOldText } from './first.mjs'
@@ -152,6 +154,7 @@ function installedState(p, harness) {
     }
   }
   return {
+    gone: p.gone ?? [],
     bundle: read(`plugins/${harness}/dist/index.js`),
     file: read('active_session.json')
   }
@@ -193,6 +196,7 @@ export async function upgradeWhileOpen(a) {
     ]
     // An agent's session start: the older release writes the rules to the
     // session file only when one asks for the snapshot.
+    for (const p of [open, fresh]) await addRetiring(p)
     for (const p of [open, fresh])
       await state.client.call('neurostrata_get_snapshot', {
         namespace: p.ns,
@@ -202,6 +206,7 @@ export async function upgradeWhileOpen(a) {
      *  plugin must bring the new text with the next request. */
     const correct = async (p, s, index) => {
       const word = marker('liverule')
+      await retire(p)
       await correctRule(p, word, 'corrected after an upgrade')
       s.fixes.push({ at: index, word })
       return a.look(p, p.plain)
@@ -345,18 +350,47 @@ function neverWithoutRules(s, a) {
 const ruleLines = (file, words) =>
   /rule%5D/.test(file) || words.some((word) => file.includes(word))
 
+/** A second pinned rule, for `retire`. */
+async function addRetiring(p) {
+  const word = marker('rule')
+  const id = await saveMemory(state.client, p, 'rule', steadyText(word), {
+    metadata: { pinned: true }
+  })
+  p.retiring = { id, word }
+}
+
+/** Archives that rule: no write may leave it in the session file. */
+async function retire(p) {
+  if (p.gone) return
+  await state.client.call('neurostrata_archive_memory', {
+    namespace: p.ns,
+    id: p.retiring.id
+  })
+  p.gone = [p.retiring.word]
+}
+
 /** Judges the session file of an upgraded project after a write. A plugin
  *  that hooks load anew each time is current at once, so its lines go. A
- *  program that loads it once may run the older one for days: they stay as
- *  the older release wrote them, and a correction shows after its restart. */
-function rightLines(file, stay, words, when) {
+ *  program that loads it once may run the older one for days: its lines stay
+ *  and hold the current rule, the last of `words`, and none that is replaced
+ *  or retired. */
+function rightLines({ file, gone }, stay, words, when) {
   need(file, `${when} the session file is empty or gone`)
-  if (stay)
+  if (stay) {
+    const n = file.match(new RegExp(`"\\[rule\\] [^"]*${words.at(-1)}`, 'g'))
     need(
-      file.includes(words[0]),
-      `${when} the session file lost the rule an older plugin still reads`
+      n?.length === 1,
+      `${when} the session file holds the current rule ${n?.length ?? 0} times for an older plugin`
     )
-  else
+    need(
+      !words.slice(0, -1).some((word) => file.includes(word)),
+      `${when} the session file still holds a replaced rule`
+    )
+    need(
+      !gone.some((word) => file.includes(word)),
+      `${when} the session file still holds a retired rule`
+    )
+  } else
     need(
       !ruleLines(file, words),
       `${when} the session file still holds rule lines`
@@ -370,16 +404,21 @@ export const upgradeChecks = {
   'upgrade-new-rules': ({ started }, a) => neverWithoutRules(started, a),
   'upgrade-lines'({ opened, started }, a) {
     for (const s of [opened, started]) {
-      judge(s, s.before.file.includes(s.rule), 'it held no rule to begin with')
+      const both = [s.rule, s.project.retiring.word]
+      judge(
+        s,
+        both.every((word) => s.before.file.includes(word)),
+        'it did not hold both rules to begin with'
+      )
       judge(s, s.afterWrite, 'the session ended too soon')
       const words = [s.rule, ...s.fixes.map((f) => f.word)]
       rightLines(
-        s.afterClaim.file,
+        s.afterClaim,
         a.wholeList,
         words.slice(0, -1),
         'after the claim'
       )
-      rightLines(s.afterWrite.file, a.wholeList, words, 'after the next write')
+      rightLines(s.afterWrite, a.wholeList, words, 'after the next write')
     }
   },
   'upgrade-restart'({ restarted: s }) {
@@ -411,6 +450,7 @@ export async function upgradeFiles() {
     const projects = []
     for (const harness of ['hermes', 'openclaw']) {
       const p = await makeProject(state.client, `${harness}-files`, { harness })
+      await addRetiring(p)
       await state.client.call('neurostrata_get_snapshot', {
         namespace: p.ns,
         project_root: p.dir
@@ -418,7 +458,7 @@ export async function upgradeFiles() {
       const before = installedState(p, harness)
       need(before.bundle, `the older release installed no ${harness} plugin`)
       need(
-        before.file.includes(p.rule),
+        before.file.includes(p.rule) && before.file.includes(p.retiring.word),
         `the older release wrote no rule for ${harness}`
       )
       projects.push({ p, harness, before })
@@ -432,6 +472,7 @@ export async function upgradeFiles() {
     for (const { p, harness, before } of projects) {
       const word = marker('liverule')
       const words = [p.rule, word]
+      await retire(p)
       await correctRule(p, word, 'corrected after an upgrade')
       const now = installedState(p, harness)
       need(
@@ -442,7 +483,7 @@ export async function upgradeFiles() {
         isNewBundle(now.bundle),
         `after the first write the ${harness} plugin is not the new program's`
       )
-      rightLines(now.file, true, words, `${harness}: after the first write`)
+      rightLines(now, true, words, `${harness}: after the first write`)
     }
   } finally {
     await state.client.close().catch(() => {})
