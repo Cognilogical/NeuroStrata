@@ -174,12 +174,14 @@ export async function startRulesDaemon(rules) {
  * same turn unless `call(turnId)` says otherwise, so the task frame of a
  * repeated call is unchanged. `turnTakesSlot`: the host's calls are turns,
  * which record themselves in the shared working set even with nothing to show.
+ * `promptIsTurn`: each call is a prompt, which core records as the per-hook
+ * hosts' prompts, so the test of that slot is left out.
  * `waitsForStart`: the first call waits for a daemon that is not running yet.
  */
 export function wholeListHostTests(
   test,
   connect,
-  { turnTakesSlot = false, waitsForStart = false } = {}
+  { turnTakesSlot = false, promptIsTurn = false, waitsForStart = false } = {}
 ) {
   const namespace = 'rules-host'
   const sessionId = 'ses-rules-host'
@@ -384,47 +386,48 @@ export function wholeListHostTests(
     })
   })
 
-  test(
-    turnTakesSlot
-      ? 'a turn end with nothing to show records only what it did before'
-      : "an OpenCode call with nothing to show leaves another session's working set as it is",
-    async () => {
-      await withHost({}, async ({ call, root, file }) => {
-        const scope = wsScope(root, { namespace, sessionId: 'ses-claude' })
-        const owned = {
-          namespace,
-          session_id: 'ses-claude',
-          working_set: wsState(scope, {
-            roots: [wsNode('file:src/a.ts', 'file')]
-          })
-        }
-        // The first call queues its start report in the same file.
-        await call('turn-0')
-        for (const session of [
-          owned,
-          { ...owned, golden_rules: [FILE_RULE] },
-          { namespace, session_id: 'ses-claude' }
-        ]) {
-          const before = JSON.stringify(session)
-          writeFileSync(file, before)
-          const text = await call(`turn-${Object.keys(session).length}`)
-          assertRules(text)
-          assert.equal(frameOf(text), '')
-          const after = readFileSync(file, 'utf8')
-          if (!turnTakesSlot) {
-            assert.equal(after, before)
-            continue
+  if (!promptIsTurn)
+    test(
+      turnTakesSlot
+        ? 'a turn end with nothing to show records only what it did before'
+        : "an OpenCode call with nothing to show leaves another session's working set as it is",
+      async () => {
+        await withHost({}, async ({ call, root, file }) => {
+          const scope = wsScope(root, { namespace, sessionId: 'ses-claude' })
+          const owned = {
+            namespace,
+            session_id: 'ses-claude',
+            working_set: wsState(scope, {
+              roots: [wsNode('file:src/a.ts', 'file')]
+            })
           }
-          const { working_set: saved, ...rest } = JSON.parse(after)
-          const { working_set: _held, ...others } = session
-          assert.deepEqual(rest, others)
-          assert.equal(saved.session_id, sessionId)
-          assert.equal(saved.turn_seq, 1)
-          assert.deepEqual(saved.roots, [])
-        }
-      })
-    }
-  )
+          // The first call queues its start report in the same file.
+          await call('turn-0')
+          for (const session of [
+            owned,
+            { ...owned, golden_rules: [FILE_RULE] },
+            { namespace, session_id: 'ses-claude' }
+          ]) {
+            const before = JSON.stringify(session)
+            writeFileSync(file, before)
+            const text = await call(`turn-${Object.keys(session).length}`)
+            assertRules(text)
+            assert.equal(frameOf(text), '')
+            const after = readFileSync(file, 'utf8')
+            if (!turnTakesSlot) {
+              assert.equal(after, before)
+              continue
+            }
+            const { working_set: saved, ...rest } = JSON.parse(after)
+            const { working_set: _held, ...others } = session
+            assert.deepEqual(rest, others)
+            assert.equal(saved.session_id, sessionId)
+            assert.equal(saved.turn_seq, 1)
+            assert.deepEqual(saved.roots, [])
+          }
+        })
+      }
+    )
 
   const timed = async (call) => {
     const started = performance.now()
@@ -801,37 +804,19 @@ function answerReport(state, report) {
   return reply
 }
 
-/**
- * What every per-hook runner must do with the daemon's rules, each hook in a
- * process of its own. `runner(root)` is the script to run. `event(name,
- * extra)` is the hook input as the host spells it, for `SessionStart`,
- * `PostToolUse`, `PreToolUse` and, with `prompt`, `UserPromptSubmit`; `env`
- * adds to the runner's environment. `text(reply)` is what the model sees.
- * `longRule`: whether a
- * 9,000-byte rule arrives `whole` or, over the host's known limit, is `named`.
- * `launch`: the host runs a hook when a subagent starts.
- */
-export function hookRunnerRulesTests({
-  label,
+const RULE = { id: 'rule-1', text: 'claim a task first' }
+const FILE_RULE = 'a rule only the session file has'
+
+/** Runs hooks of `runner(root)`, each in its own process, against a stub daemon
+ *  that keeps the record of `trackedRules([RULE])`. `event`, `env`: see
+ *  `hookRunnerRulesTests`. `parse` reads what a hook printed. */
+export function hookRunnerHost({
   runner,
   event,
   env = () => ({}),
-  text = (reply) => reply.hookSpecificOutput?.additionalContext ?? '',
-  prompt = true,
-  preTool = true,
-  longRule = 'whole',
-  launch = false,
-  // The host starts its MCP server, and so the daemon, beside this hook.
-  waitsForStart = false,
-  // A resumed session has the text of its start hook back.
-  resumeKeepsText = true,
-  // The start asks for no rules once nothing was answered in time.
-  oneDeadline = false
+  parse = JSON.parse
 }) {
-  const RULE = { id: 'rule-1', text: 'claim a task first' }
-  const FILE_RULE = 'a rule only the session file has'
-
-  async function withHooks(run) {
+  return async function withHooks(run) {
     const state = trackedRules([RULE])
     state.log = []
     state.reports = []
@@ -953,7 +938,7 @@ export function hookRunnerRulesTests({
           child.on('close', () => {
             if (closeStdout) return done(undefined)
             try {
-              done(JSON.parse(stdout))
+              done(parse(stdout))
             } catch {
               fail(new Error(`not JSON: ${stdout}; stderr: ${stderr}`))
             }
@@ -968,6 +953,36 @@ export function hookRunnerRulesTests({
       rmSync(root, { recursive: true, force: true })
     }
   }
+}
+
+/**
+ * What every per-hook runner must do with the daemon's rules, each hook in a
+ * process of its own. `runner(root)` is the script to run. `event(name,
+ * extra)` is the hook input as the host spells it, for `SessionStart`,
+ * `PostToolUse`, `PreToolUse` and, with `prompt`, `UserPromptSubmit`; `env`
+ * adds to the runner's environment. `text(reply)` is what the model sees.
+ * `longRule`: whether a
+ * 9,000-byte rule arrives `whole` or, over the host's known limit, is `named`.
+ * `launch`: the host runs a hook when a subagent starts.
+ */
+export function hookRunnerRulesTests({
+  label,
+  runner,
+  event,
+  env = () => ({}),
+  text = (reply) => reply.hookSpecificOutput?.additionalContext ?? '',
+  prompt = true,
+  preTool = true,
+  longRule = 'whole',
+  launch = false,
+  // The host starts its MCP server, and so the daemon, beside this hook.
+  waitsForStart = false,
+  // A resumed session has the text of its start hook back.
+  resumeKeepsText = true,
+  // The start asks for no rules once nothing was answered in time.
+  oneDeadline = false
+}) {
+  const withHooks = hookRunnerHost({ runner, event, env })
 
   test(`${label}: a rule is sent once, then left out, across two hook processes`, () =>
     withHooks(async ({ state, hook }) => {

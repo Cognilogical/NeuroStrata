@@ -515,10 +515,6 @@ fn every_shipped_bundle_and_runner_counts_as_current() {
         if harness_plugins::bundle_for(harness).is_none() {
             continue;
         }
-        // These runners do not ask the daemon for the rules yet.
-        if ["antigravity", "cursor", "kiro", "muse"].contains(harness) {
-            continue;
-        }
         put_bundle(root, harness, OLD_BUNDLE);
         assert!(!current(root), "{harness}");
         assert_eq!(
@@ -529,6 +525,12 @@ fn every_shipped_bundle_and_runner_counts_as_current() {
         assert!(runner_path(root, harness).is_file(), "{harness}");
         assert!(current(root), "{harness}");
     }
+    // Pi loads its extension: an older one beside a new bundle asks for none.
+    let extension = root.join(".NeuroStrata/plugins/pi/pi-extension.mjs");
+    std::fs::write(&extension, "// old extension\n").unwrap();
+    assert!(!current(root));
+    assert_eq!(harness_plugins::refresh_old_plugins(root, now), Ok(true));
+    assert!(current(root));
 }
 
 /// The Hermes plugin lives in `.hermes`. The bundle an older release left in

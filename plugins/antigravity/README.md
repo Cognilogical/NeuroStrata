@@ -12,7 +12,8 @@ This adapter bundles `@neurostrata/plugin-core` into `dist/index.js` and ships
 `cli-hook.mjs` to translate Antigravity hook payloads and replies:
 
 - **`SessionStart`** — reports session start to the NeuroStrata daemon and
-  injects Golden Rules + handoffs via `injectSteps`.
+  injects Golden Rules + handoffs via `injectSteps`. In a project without saved
+  rules it waits up to 5 seconds for a daemon that is still starting.
 - **`PreToolUse`** — enforces Zero-Action Start (`neurostrata_guard_validate`)
   on `write_file`, `edit_file`, `run_command` (with Lean4 read-only shell
   exemption parity), stamps `session_id`/`worktree` onto `mcp_neurostrata_*`
@@ -21,7 +22,8 @@ This adapter bundles `@neurostrata/plugin-core` into `dist/index.js` and ships
 - **`PostToolUse`** — updates the NeuroStrata working set for touched files
   without mutating tool outputs (`{}`).
 - **`PreInvocation`** — injects new working-set / file-touch context via
-  `injectSteps` (debounced by working-set fingerprint).
+  `injectSteps` (debounced by working-set fingerprint), and the Golden Rules the
+  daemon says this conversation still needs: a corrected rule arrives here.
 - **`Stop`** — turn-boundary hook; reports the Stop event to core and runs the
   working-set turn boundary, then returns `{}`.
 

@@ -240,6 +240,10 @@ async function main() {
   const handler =
     plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
   const sessionId = sessionIdOf(event)
+  if (lower === 'postcompact') event.source = 'compact'
+  const start = ['agentspawn', 'sessionstart', 'postcompact'].includes(lower)
+  if (start) await mod.waitForStartingDaemon?.(HARNESS, 'SessionStart', event)
+  const startedAt = performance.now()
 
   if (lower === 'pretooluse') {
     const {
@@ -357,7 +361,7 @@ async function main() {
     return
   }
 
-  if (lower === 'agentspawn' || lower === 'sessionstart') {
+  if (start) {
     const lifecycleText =
       typeof mod.lifecycleHookStep === 'function'
         ? await mod
@@ -386,13 +390,22 @@ async function main() {
           subagent: isSubagentEvent(event)
         })) ?? ''
     }
-    const combined = [frameText, lifecycleText].filter(Boolean).join('\n\n')
+    const text = [frameText, lifecycleText].filter(Boolean).join('\n\n')
+    const combined =
+      (await mod.withHookRules?.(
+        HARNESS,
+        'SessionStart',
+        event,
+        text,
+        startedAt
+      )) ?? text
     if (combined) await writeStdout(`${combined}\n`)
     await mod.hookReplyWritten?.()
     return
   }
 
   if (lower === 'posttooluse') {
+    let text = ''
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
     if (scope) {
       const { toolName, toolInput } = normalizeKiroTool(event)
@@ -415,19 +428,22 @@ async function main() {
         advanceTurn: false,
         subagent: isSubagentEvent(event)
       })
-      const text = await mod.workingSetInjection(scope, cycle, {
-        subagent: isSubagentEvent(event)
-      })
-      if (text) {
-        await writeStdout(
-          `${JSON.stringify({
-            hookSpecificOutput: {
-              hookEventName: 'PostToolUse',
-              additionalContext: text
-            }
-          })}\n`
-        )
-      }
+      text =
+        (await mod.workingSetInjection(scope, cycle, {
+          subagent: isSubagentEvent(event)
+        })) ?? ''
+    }
+    text =
+      (await mod.withHookRules?.(HARNESS, 'PostToolUse', event, text)) ?? text
+    if (text) {
+      await writeStdout(
+        `${JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'PostToolUse',
+            additionalContext: text
+          }
+        })}\n`
+      )
     }
     await mod.hookReplyWritten?.()
     return

@@ -6782,6 +6782,9 @@ export function isSubagentEvent(event) {
         return false;
     if (asString(event.agent_id) ?? asString(event.agentId))
         return true;
+    // Muse Code.
+    if (asString(event.subagent_id) ?? asString(event.subagentId))
+        return true;
     if (event.subagent === true || event.is_subagent === true)
         return true;
     if (asString(event.parent_tool_use_id) ?? asString(event.parentToolUseId))
@@ -6794,6 +6797,8 @@ function hookAgentId(event) {
     return [
         event.agent_id,
         event.agentId,
+        event.subagent_id,
+        event.subagentId,
         event.parent_tool_use_id,
         event.parentToolUseId
     ]
@@ -7538,12 +7543,22 @@ function goldenRulesBlock(lines) {
  *  goes first. The text of Claude Code's `PreToolUse` arrives separately. */
 const COPILOT_TOOL_HOOK_LIMIT = 10_240;
 /** Where a host is known to cut a longer hook text: Claude Code takes 10,000
- *  characters, Codex about 2,500 tokens (3 bytes each here). */
+ *  characters, Codex about 2,500 tokens (3 bytes each here). Hermes 0.19.0
+ *  cuts over 10,000 characters to 1,000 (its code, and a run with 12,000).
+ *  Muse Code 1.5.5 drops a whole start text of 16,400 characters without a
+ *  message; 16,200 arrived in a run. Kiro writes a text over 3,000 characters
+ *  to a file and gives the agent its first part (its docs, no run). */
 function hookHardLimit(harness, event) {
     if (harness === 'claude')
         return 10_000;
     if (harness === 'codex')
         return 7500;
+    if (harness === 'hermes')
+        return 10_000;
+    if (harness === 'muse')
+        return 16_000;
+    if (harness === 'kiro')
+        return 3000;
     if (harness === 'github-cli' && /^posttooluse$/i.test(event))
         return COPILOT_TOOL_HOOK_LIMIT;
     return undefined;
@@ -7868,6 +7883,16 @@ export async function addHookRules(harness, name, event, reply, startedAt = perf
     if (text)
         target.additionalContext = shown + text;
     return reply;
+}
+/** `addHookRules` for a host with a reply format of its own: takes the text the
+ *  hook would show and returns it with the rules. Only for hooks whose text
+ *  the host shows; `name` is Claude Code's name for the event. */
+export async function withHookRules(harness, name, event, text, startedAt) {
+    const reply = text
+        ? { additionalContext: text }
+        : {};
+    await addHookRules(harness, name, event, reply, startedAt);
+    return reply.additionalContext ?? '';
 }
 /**
  * Asks once the reply is finished, so that the room left is known. File memory

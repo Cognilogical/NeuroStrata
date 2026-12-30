@@ -1,3 +1,5 @@
+import { trackedRules } from '../../tests/fixtures/golden-rules-daemon.mjs'
+import { adapterRulesTests } from '../../tests/fixtures/adapter-rules-tests.mjs'
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -49,6 +51,15 @@ function startMockDaemon(handler) {
 
 function textRpc(payload) {
   return { content: [{ type: 'text', text: JSON.stringify(payload) }] }
+}
+
+/** `handler` with a daemon that has this Golden Rule. */
+function servingRule(id, text, handler) {
+  const rules = trackedRules([{ id, text }])
+  return (rpc, calls) =>
+    rpc?.params?.arguments?.trigger === 'golden_rules'
+      ? textRpc(rules.answer(rpc.params.arguments))
+      : handler(rpc, calls)
 }
 
 function runRunner(event, { endpoint, projectDir }) {
@@ -164,7 +175,9 @@ describe('@neurostrata/cursor-plugin cli-hook contract', () => {
   })
 
   test('sessionStart returns additional_context with Golden Rules', async () => {
-    const daemon = await startMockDaemon(() => textRpc({ ok: true }))
+    const daemon = await startMockDaemon(
+      servingRule('c1', 'Claim before editing', () => textRpc({ ok: true }))
+    )
     const dir = mkdtempSync(join(tmpdir(), 'ns-cursor-'))
     try {
       mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
@@ -252,4 +265,26 @@ describe('@neurostrata/cursor-plugin cli-hook contract', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+})
+
+adapterRulesTests({
+  label: 'cursor',
+  runner: () => join(HERE, 'cli-hook.mjs'),
+  // Only the session hooks have a session_id.
+  event: (hook_event_name) => ({
+    hook_event_name,
+    conversation_id: 'ses-cursor',
+    ...(/^session/.test(hook_event_name) ? { session_id: 'ses-cursor' } : {}),
+    prompt: 'go on',
+    command: 'npm test',
+    file_path: 'a.txt',
+    tool_name: 'Shell',
+    tool_input: { command: 'npm test' }
+  }),
+  text: (reply) => reply.additional_context ?? '',
+  start: 'sessionStart',
+  startIsTracked: false,
+  later: ['postToolUse'],
+  silent: ['beforeSubmitPrompt', 'afterShellExecution', 'afterFileEdit'],
+  compact: 'preCompact'
 })

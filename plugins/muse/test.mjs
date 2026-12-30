@@ -1,3 +1,8 @@
+import {
+  hookRunnerHost,
+  trackedRules
+} from '../../tests/fixtures/golden-rules-daemon.mjs'
+import { adapterRulesTests } from '../../tests/fixtures/adapter-rules-tests.mjs'
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -49,6 +54,15 @@ function startMockDaemon(handler) {
 
 function textRpc(payload) {
   return { content: [{ type: 'text', text: JSON.stringify(payload) }] }
+}
+
+/** `handler` with a daemon that has this Golden Rule. */
+function servingRule(id, text, handler) {
+  const rules = trackedRules([{ id, text }])
+  return (rpc, calls) =>
+    rpc?.params?.arguments?.trigger === 'golden_rules'
+      ? textRpc(rules.answer(rpc.params.arguments))
+      : handler(rpc, calls)
 }
 
 function runRunner(event, { endpoint, projectDir }) {
@@ -143,7 +157,9 @@ describe('@neurostrata/muse-plugin cli-hook contract', () => {
   })
 
   test('SessionStart injects Golden Rules into hookSpecificOutput.additionalContext', async () => {
-    const daemon = await startMockDaemon(() => textRpc({ ok: true }))
+    const daemon = await startMockDaemon(
+      servingRule('m1', 'Muse Golden Rule', () => textRpc({ ok: true }))
+    )
     const dir = mkdtempSync(join(tmpdir(), 'ns-muse-'))
     try {
       mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
@@ -169,3 +185,48 @@ describe('@neurostrata/muse-plugin cli-hook contract', () => {
     }
   })
 })
+
+const museRules = {
+  label: 'muse',
+  runner: () => join(HERE, 'cli-hook.mjs'),
+  event: (hook_event_name) => ({
+    hook_event_name,
+    session_id: 'ses-muse',
+    source: 'startup',
+    tool_name: 'Bash',
+    tool_input: { command: 'npm test' },
+    tool_response: 'ok'
+  }),
+  text: (reply) => reply.hookSpecificOutput?.additionalContext ?? '',
+  start: 'SessionStart',
+  later: ['PostToolUse'],
+  silent: ['PreToolUse', 'Stop'],
+  launch: 'SubagentStart',
+  limit: 16_000,
+  compact: 'PreCompact'
+}
+adapterRulesTests(museRules)
+
+const { runner, event, text } = museRules
+const withHooks = hookRunnerHost({ runner, event })
+const shows = (reply) => text(reply).split('claim a task first').length - 1
+
+test('a resume brings every rule again, for its text replaces the old start', () =>
+  withHooks(async ({ hook }) => {
+    assert.equal(shows(await hook('SessionStart')), 1)
+    assert.equal(shows(await hook('SessionStart', { source: 'resume' })), 1)
+    assert.equal(shows(await hook('PostToolUse')), 0)
+  }))
+
+test("a subagent's own ids keep its rules apart, and goal-reminder gets nothing", () =>
+  withHooks(async ({ state, hook }) => {
+    const helper = { subagent_id: 'goal-reminder', child_session_id: 'child-1' }
+    assert.deepEqual(await hook('SubagentStart', helper), {})
+    assert.deepEqual(state.calls, [])
+    assert.equal(shows(await hook('SessionStart')), 1)
+    for (const child_session_id of ['child-2', 'child-3']) {
+      const agent = { subagent_id: 'worker', child_session_id }
+      assert.equal(shows(await hook('SubagentStart', agent)), 1)
+    }
+    assert.equal(shows(await hook('PostToolUse')), 0)
+  }))

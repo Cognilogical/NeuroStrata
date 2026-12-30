@@ -7116,6 +7116,9 @@ export function isSubagentEvent(event) {
         return false;
     if (asString(event.agent_id) ?? asString(event.agentId))
         return true;
+    // Muse Code.
+    if (asString(event.subagent_id) ?? asString(event.subagentId))
+        return true;
     if (event.subagent === true || event.is_subagent === true)
         return true;
     if (asString(event.parent_tool_use_id) ?? asString(event.parentToolUseId))
@@ -7128,6 +7131,8 @@ function hookAgentId(event) {
     return [
         event.agent_id,
         event.agentId,
+        event.subagent_id,
+        event.subagentId,
         event.parent_tool_use_id,
         event.parentToolUseId
     ]
@@ -7872,12 +7877,22 @@ function goldenRulesBlock(lines) {
  *  goes first. The text of Claude Code's `PreToolUse` arrives separately. */
 const COPILOT_TOOL_HOOK_LIMIT = 10_240;
 /** Where a host is known to cut a longer hook text: Claude Code takes 10,000
- *  characters, Codex about 2,500 tokens (3 bytes each here). */
+ *  characters, Codex about 2,500 tokens (3 bytes each here). Hermes 0.19.0
+ *  cuts over 10,000 characters to 1,000 (its code, and a run with 12,000).
+ *  Muse Code 1.5.5 drops a whole start text of 16,400 characters without a
+ *  message; 16,200 arrived in a run. Kiro writes a text over 3,000 characters
+ *  to a file and gives the agent its first part (its docs, no run). */
 function hookHardLimit(harness, event) {
     if (harness === 'claude')
         return 10_000;
     if (harness === 'codex')
         return 7500;
+    if (harness === 'hermes')
+        return 10_000;
+    if (harness === 'muse')
+        return 16_000;
+    if (harness === 'kiro')
+        return 3000;
     if (harness === 'github-cli' && /^posttooluse$/i.test(event))
         return COPILOT_TOOL_HOOK_LIMIT;
     return undefined;
@@ -8202,6 +8217,16 @@ export async function addHookRules(harness, name, event, reply, startedAt = perf
     if (text)
         target.additionalContext = shown + text;
     return reply;
+}
+/** `addHookRules` for a host with a reply format of its own: takes the text the
+ *  hook would show and returns it with the rules. Only for hooks whose text
+ *  the host shows; `name` is Claude Code's name for the event. */
+export async function withHookRules(harness, name, event, text, startedAt) {
+    const reply = text
+        ? { additionalContext: text }
+        : {};
+    await addHookRules(harness, name, event, reply, startedAt);
+    return reply.additionalContext ?? '';
 }
 /**
  * Asks once the reply is finished, so that the room left is known. File memory
@@ -12228,6 +12253,17 @@ function hermesWorkingSetScope(projectRoot, sessionId) {
         return null;
     }
 }
+/** The text of `pre_llm_call`, the only one Hermes gives the model: it stays in
+ *  the user message. The first turn also brings what the session start had to
+ *  say, held by the shim, and then the rules count as a start's. */
+async function hermesPromptText(payload, ids, frame) {
+    const held = payload.start_context;
+    const first = held !== undefined || hermesAsRecord(payload.event).is_first_turn === true;
+    const text = [hermesAsString(held), frame].filter(Boolean).join('\n\n');
+    return withHookRules('hermes', first ? 'SessionStart' : 'UserPromptSubmit', { ...ids, source: 'startup' }, text, 
+    // The shim ends this hook after 3 s: half of a start's own time.
+    performance.now() - 1500);
+}
 function hermesTextResult(value) {
     if (typeof value === 'string') {
         return { rawText: value.slice(0, 16384), outputIsText: true };
@@ -12293,7 +12329,6 @@ export async function runBridge(input) {
             });
             const hookOut = hermesAsRecord(reply.hookSpecificOutput);
             const context = hermesAsString(hookOut.additionalContext);
-            await hookReplyWritten();
             return {
                 ok: true,
                 result: {
@@ -12361,7 +12396,6 @@ export async function runBridge(input) {
                     }
                 };
             }
-            await hookReplyWritten();
             return {
                 ok: true,
                 result: {
@@ -12385,7 +12419,8 @@ export async function runBridge(input) {
                     subagent: isSubagentEvent(payload)
                 })) ?? undefined;
         }
-        await hookReplyWritten();
+        if (input.hook === 'pre_llm_call')
+            context = await hermesPromptText(payload, { session_id: sessionId, agent_id: agentId }, context ?? '');
         return {
             ok: true,
             result: {
@@ -12398,14 +12433,13 @@ export async function runBridge(input) {
     // after_tool: update working set and deliver newly surfaced rules/nudges.
     if (input.op === 'after_tool') {
         const scope = hermesWorkingSetScope(projectRoot, sessionId);
-        let context;
         if (scope &&
             (input.hook === 'post_tool_call' ||
                 input.hook === 'transform_tool_result')) {
             const rawToolName = hermesToolNameOf(payload);
             const toolInput = hermesAsRecord(payload.tool_input ?? payload.toolInput ?? payload.input);
             const tr = hermesTextResult(payload.tool_response);
-            const cycle = await runWorkingSetToolCycle({
+            await runWorkingSetToolCycle({
                 scope,
                 eventId: hermesAsString(payload.event_id ?? payload.eventId),
                 toolName: canonicalToolName(rawToolName),
@@ -12416,17 +12450,12 @@ export async function runBridge(input) {
                 advanceTurn: false,
                 subagent: isSubagentEvent(payload)
             });
-            context =
-                (await workingSetInjection(scope, cycle, {
-                    subagent: isSubagentEvent(payload)
-                })) ?? undefined;
+            // Hermes ignores this reply: a changed frame comes with the next prompt.
         }
-        await hookReplyWritten();
         return {
             ok: true,
             result: {
                 decision: 'allow',
-                ...(context ? { context } : {}),
                 details: { hook: input.hook }
             }
         };
@@ -12434,6 +12463,8 @@ export async function runBridge(input) {
     // Session lifecycle: delegate to canonical lifecycleHookStep + session-start working set.
     if (input.op === 'session_start') {
         const rawEvent = hermesAsRecord(payload.event);
+        // The shim holds this text for the first `pre_llm_call`, which asks for the
+        // rules. No waitForStartingDaemon: the shim ends the hook after 3 s.
         const lifecycleText = await lifecycleHookStep('SessionStart', {
             ...rawEvent,
             hook_event_name: 'SessionStart',
@@ -12451,7 +12482,6 @@ export async function runBridge(input) {
                 })) ?? '';
         }
         const combined = [frameText, lifecycleText].filter(Boolean).join('\n\n');
-        await hookReplyWritten();
         return {
             ok: true,
             result: {
@@ -12463,9 +12493,10 @@ export async function runBridge(input) {
     }
     if (input.op === 'session_end') {
         const rawEvent = hermesAsRecord(payload.event);
-        await lifecycleHookStep('SessionEnd', {
+        const name = input.hook === 'post_compaction' ? 'PreCompact' : 'SessionEnd';
+        await lifecycleHookStep(name, {
             ...rawEvent,
-            hook_event_name: 'SessionEnd',
+            hook_event_name: name,
             session_id: sessionId,
             cwd: projectRoot
         }, process.env).catch(() => '');
@@ -12510,8 +12541,10 @@ if (isBridgeMain()) {
         process.exit(1);
     }
     runBridge(parsed)
-        .then((output) => {
-        process.stdout.write(JSON.stringify(output));
+        .then(async (output) => {
+        await new Promise((done, fail) => process.stdout.write(JSON.stringify(output), (err) => err ? fail(err) : done()));
+        // Only now does the daemon count the rules as shown.
+        await hookReplyWritten();
         process.exit(0);
     })
         .catch((error) => {

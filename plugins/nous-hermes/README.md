@@ -49,10 +49,11 @@ python3 -m unittest discover -s tests -v
 
 - `pre_tool_call` — delegates to `@neurostrata/plugin-core` `handleHookEvent(PreToolUse)` against the live daemon (`neurostrata_guard_validate`, read-only shell exemption, `neurostrata_*` session/worktree stamping; blocks in `strictMode=true`, warns in `strictMode=false`). When the bridge returns `modifiedArgs`, the shim emits `{"action":"modify","args":...}`.
 - `post_tool_call` — runs `runWorkingSetToolCycle` + `workingSetInjection`
-- `pre_llm_call` — verified context-consumer hook (`{"context": ...}`) for prompt-time context injection
+- `pre_llm_call` — verified context-consumer hook (`{"context": ...}`) for prompt-time context injection. It is the only hook whose text Hermes gives the model, so it carries the Golden Rules, each once per session and again when its text changes, and, on the first turn, the handoff note of `on_session_start`. The text stays in the conversation. One hook carries 10,000 characters at most, because Hermes cuts a longer text
+- `post_compaction` — makes the rules due again; not every Hermes version has it
 - `post_llm_call` — post-LLM observer hook
 - `on_session_start` / `on_session_end` — run `lifecycleHookStep` (`neurostrata_session_report`) + session-start Golden Rules/handoffs
-- `subagent_start` / `subagent_stop` — observer hooks for subagent lifecycle; context delivery is verified via `pre_llm_call` (and session-start injection), not by assuming `subagent_start` consumes returned `context`
+- `subagent_start` / `subagent_stop` — observer hooks for subagent lifecycle; context delivery is verified via `pre_llm_call`, not by assuming `subagent_start` consumes returned `context`
 
 No in-memory authoritative state; durable state is daemon/file-backed.
 

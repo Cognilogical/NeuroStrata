@@ -24,6 +24,8 @@ _HOOK_SPECS = [
     ("post_llm_call", "after_tool", "post_llm_call", False),
     ("on_session_start", "session_start", "session_start", False),
     ("on_session_end", "session_end", "session_end", False),
+    # After a compaction the rules are due again. Not every version has it.
+    ("post_compaction", "session_end", "post_compaction", False),
     ("subagent_start", "before_tool", "subagent_start", False),
     ("subagent_stop", "after_tool", "subagent_stop", False),
 ]
@@ -112,6 +114,9 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
         return
 
     strict_mode = _config_strict_mode(ctx, config)
+    # Hermes ignores the reply of on_session_start: its text waits here for the
+    # session's first pre_llm_call.
+    held: dict[str | None, str] = {}
 
     def make_handler(hook_name: str, op: str, bridge_hook: str, is_guard: bool):
         def handler(event: dict[str, Any] | None = None, **kwargs: Any):
@@ -161,12 +166,19 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                 "projectRoot": project_root,
                 "sessionId": session_id,
             }
+            start = held.pop(session_id, None) if hook_name == "pre_llm_call" else None
+            if start is not None:
+                bridge_payload["payload"]["start_context"] = start
+            if hook_name == "on_session_start":
+                held[session_id] = ""
             result = call_bridge(
                 bridge_payload,
                 project_root,
                 config={"strictMode": strict_mode, "sessionId": session_id},
             )
             if not result.get("ok"):
+                if start is not None:
+                    held[session_id] = start
                 err = result.get("error") or {}
                 code = str(err.get("code") or result.get("code") or "BRIDGE_ERROR")
                 message = str(err.get("message") or result.get("message") or "bridge error")
@@ -188,6 +200,8 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
 
             extra: dict[str, Any] = {}
             if isinstance(bridge_result.get("context"), str) and bridge_result["context"]:
+                if hook_name == "on_session_start":
+                    held[session_id] = bridge_result["context"]
                 extra["additionalContext"] = bridge_result["context"]
                 extra["context"] = bridge_result["context"]
             if isinstance(bridge_result.get("modifiedArgs"), dict):

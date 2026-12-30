@@ -80,6 +80,18 @@ async function main() {
   }
 
   failedEventName = eventName(event)
+  // On a resume the new start text replaces the old one, so all of it is due.
+  if (failedEventName === 'SessionStart' && event.source === 'resume')
+    event.source = 'startup'
+  if (failedEventName === 'SubagentStart') {
+    // Muse's own helper, which only decides on reminders after each prompt.
+    if (event.subagent_id === 'goal-reminder') {
+      await writeStdout('{}')
+      return
+    }
+    // `subagent_id` can name a kind of agent, `child_session_id` one agent.
+    event.agent_id ??= event.child_session_id
+  }
   currentEvent = event
   const projectDir = resolveHookProjectDir(HARNESS, event)
   const namespace = usableNamespace(process.env.NEUROSTRATA_NAMESPACE)
@@ -100,6 +112,8 @@ async function main() {
   const name = failedEventName
   let out = {}
 
+  await mod.waitForStartingDaemon?.(HARNESS, name, event)
+  const startedAt = performance.now()
   const lifecycleText =
     typeof mod.lifecycleHookStep === 'function'
       ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
@@ -180,6 +194,9 @@ async function main() {
     out = {}
   }
 
+  // Muse Code is not known to show the model a PreToolUse text.
+  if (name !== 'PreToolUse')
+    await mod.addHookRules?.(HARNESS, name, event, out, startedAt)
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }

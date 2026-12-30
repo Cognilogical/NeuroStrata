@@ -109,6 +109,11 @@ function stepEventId(name, event) {
   return canonicalEventId(name, event?.eventId ?? event?.event_id ?? event?.id)
 }
 
+// The id fields core reads, from Antigravity's own names.
+function coreEvent(event) {
+  return { ...event, session_id: sessionIdOf(event) }
+}
+
 function injectStepsReply(text) {
   if (!text) return {}
   return {
@@ -277,6 +282,8 @@ async function handlePreToolUse(handler, event, projectDir) {
 }
 
 async function handleSessionStart(projectDir, event) {
+  await mod.waitForStartingDaemon?.(HARNESS, 'SessionStart', event)
+  const startedAt = performance.now()
   const sessionId = sessionIdOf(event)
   const normalizedEvent = {
     ...event,
@@ -307,7 +314,15 @@ async function handleSessionStart(projectDir, event) {
     }
   }
   const combined = [frameText, lifecycleText].filter(Boolean).join('\n\n')
-  return injectStepsReply(combined)
+  return injectStepsReply(
+    (await mod.withHookRules?.(
+      HARNESS,
+      'SessionStart',
+      coreEvent(event),
+      combined,
+      startedAt
+    )) ?? combined
+  )
 }
 
 async function handlePostToolUse(projectDir, event) {
@@ -336,6 +351,8 @@ async function handlePreInvocation(projectDir, event) {
   if (!hasWorkingSet) return {}
   const scope = workingSetScope(projectDir, event)
   if (!scope) return {}
+  // The first call of a turn is its prompt. A later one follows tool calls,
+  // whose own hook shows the model nothing.
   const invocationNum =
     typeof event?.invocationNum === 'number' ? event.invocationNum : 0
   let cycle
@@ -353,10 +370,18 @@ async function handlePreInvocation(projectDir, event) {
       stepEventId('PreInvocation', event)
     )
   }
-  const text = await mod.workingSetInjection(scope, cycle, {
-    subagent: isSubagent(event)
-  })
-  return injectStepsReply(text)
+  const text =
+    (await mod.workingSetInjection(scope, cycle, {
+      subagent: isSubagent(event)
+    })) ?? ''
+  return injectStepsReply(
+    (await mod.withHookRules?.(
+      HARNESS,
+      invocationNum === 0 ? 'UserPromptSubmit' : 'PostToolUse',
+      coreEvent(event),
+      text
+    )) ?? text
+  )
 }
 
 async function handleStop(handler, projectDir, event) {

@@ -1,3 +1,5 @@
+import { trackedRules } from '../../tests/fixtures/golden-rules-daemon.mjs'
+import { adapterRulesTests } from '../../tests/fixtures/adapter-rules-tests.mjs'
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -112,6 +114,15 @@ function runCliHook(event, { endpoint, projectDir }) {
 
 function textRpc(payload) {
   return { content: [{ type: 'text', text: JSON.stringify(payload) }] }
+}
+
+/** `handler` with a daemon that has this Golden Rule. */
+function servingRule(id, text, handler) {
+  const rules = trackedRules([{ id, text }])
+  return (rpc, calls) =>
+    rpc?.params?.arguments?.trigger === 'golden_rules'
+      ? textRpc(rules.answer(rpc.params.arguments))
+      : handler(rpc, calls)
 }
 
 describe('@neurostrata/antigravity-plugin cli-hook contract', () => {
@@ -305,15 +316,17 @@ describe('@neurostrata/antigravity-plugin cli-hook contract', () => {
   })
 
   test('SessionStart emits injectSteps systemMessage with handoffs and Golden Rules', async () => {
-    const daemon = await startMockDaemon((rpc) => {
-      if (rpc?.params?.name === 'neurostrata_session_report') {
-        return textRpc({
-          ok: true,
-          handoffs: [{ task_id: 'ns-42', note: 'Finished step 1' }]
-        })
-      }
-      return textRpc({})
-    })
+    const daemon = await startMockDaemon(
+      servingRule('r1', 'Always verify before push', (rpc) => {
+        if (rpc?.params?.name === 'neurostrata_session_report') {
+          return textRpc({
+            ok: true,
+            handoffs: [{ task_id: 'ns-42', note: 'Finished step 1' }]
+          })
+        }
+        return textRpc({})
+      })
+    )
     const dir = mkdtempSync(join(tmpdir(), 'ns-agy-test-'))
     try {
       mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
@@ -479,4 +492,25 @@ describe('@neurostrata/antigravity-plugin cli-hook contract', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+})
+
+adapterRulesTests({
+  label: 'antigravity',
+  runner: () => join(HERE, 'cli-hook.mjs'),
+  event: (name, root) => ({
+    hookEventName: name.split(' ')[0],
+    conversationId: 'ses-antigravity',
+    workspacePaths: [root],
+    ...(name.startsWith('PreInvocation')
+      ? { invocationNum: Number(name.split(' ')[1]) }
+      : {}),
+    toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } }
+  }),
+  text: (reply) =>
+    (reply.injectSteps ?? [])
+      .map((step) => step.systemMessage.systemMessage)
+      .join(''),
+  start: 'SessionStart',
+  later: ['PreInvocation 0', 'PreInvocation 3'],
+  silent: ['PreToolUse', 'PostToolUse', 'Stop']
 })

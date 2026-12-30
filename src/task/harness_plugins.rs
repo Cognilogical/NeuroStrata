@@ -1633,9 +1633,13 @@ pub(crate) fn installed_plugins_ask_daemon(root: &Path) -> Option<bool> {
         });
         let Some(bundle_ok) = bundle else { continue };
         let runner = file_passes(&dir.join("cli-hook.mjs"), |text| {
-            text.contains("addHookRules?.(")
+            text.contains("addHookRules?.(") || text.contains("withHookRules?.(")
         });
-        let ok = bundle_ok && runner != Some(false);
+        // Pi loads its extension instead of the runner.
+        let extension = file_passes(&dir.join("pi-extension.mjs"), |text| {
+            text.contains("currentRulesBlock?.(")
+        });
+        let ok = bundle_ok && runner != Some(false) && extension != Some(false);
         if entry.file_name() == "core" {
             core_ok = ok;
         } else {
@@ -4232,11 +4236,14 @@ fn wire_antigravity_hooks(
 }
 
 const CURSOR_HOOKS_REL: &str = ".cursor/hooks.json";
-const CURSOR_HOOK_EVENTS: [&str; 6] = [
+/// `preCompact` makes the rules owed again: Cursor runs no `sessionStart` after
+/// a compaction.
+const CURSOR_HOOK_EVENTS: [&str; 7] = [
     "sessionStart",
     "preToolUse",
     "postToolUse",
     "beforeSubmitPrompt",
+    "preCompact",
     "stop",
     "sessionEnd",
 ];
@@ -4374,6 +4381,16 @@ fn wire_kiro_hooks(
                 "action": {
                     "type": "command",
                     "command": format!("{cmd} --event PostToolUse")
+                },
+                "timeout": 10,
+                "enabled": true
+            },
+            {
+                "name": "neurostrata-post-compact",
+                "trigger": "PostCompact",
+                "action": {
+                    "type": "command",
+                    "command": format!("{cmd} --event PostCompact")
                 },
                 "timeout": 10,
                 "enabled": true
@@ -10718,14 +10735,20 @@ export default {};
                 serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
             assert_eq!(doc["version"], "v1");
             let hooks = doc["hooks"].as_array().unwrap();
-            assert_eq!(hooks.len(), 4);
+            assert_eq!(hooks.len(), 5);
             let triggers: Vec<&str> = hooks
                 .iter()
                 .map(|hook| hook["trigger"].as_str().unwrap())
                 .collect();
             assert_eq!(
                 triggers,
-                vec!["SessionStart", "PreToolUse", "PostToolUse", "Stop"]
+                vec![
+                    "SessionStart",
+                    "PreToolUse",
+                    "PostToolUse",
+                    "PostCompact",
+                    "Stop"
+                ]
             );
             for hook in hooks {
                 let trigger = hook["trigger"].as_str().unwrap();

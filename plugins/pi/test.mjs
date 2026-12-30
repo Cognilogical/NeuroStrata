@@ -1,3 +1,7 @@
+import {
+  trackedRules,
+  wholeListHostTests
+} from '../../tests/fixtures/golden-rules-daemon.mjs'
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -46,6 +50,23 @@ function startMockDaemon(handler) {
 
 function textRpc(payload) {
   return { content: [{ type: 'text', text: JSON.stringify(payload) }] }
+}
+
+/** The event as Pi 1.12.0 passes it: `systemPrompt` has only a getter. */
+const piPrompt = () => ({
+  prompt: 'go on',
+  get systemPrompt() {
+    return 'host text'
+  }
+})
+
+/** `handler` with a daemon that has this Golden Rule. */
+function servingRule(id, text, handler) {
+  const rules = trackedRules([{ id, text }])
+  return (rpc, calls) =>
+    rpc?.params?.arguments?.trigger === 'golden_rules'
+      ? textRpc(rules.answer(rpc.params.arguments))
+      : handler(rpc, calls)
 }
 
 function makeFakePi() {
@@ -128,28 +149,50 @@ describe('@neurostrata/pi-plugin native extension contract', () => {
     }
   })
 
-  test('session_start returns Golden Rules context', async () => {
-    const daemon = await startMockDaemon(() => textRpc({ ok: true }))
+  test('the first prompt gets the Golden Rules in systemPrompt and the start text in message', async () => {
+    const daemon = await startMockDaemon(
+      servingRule('p1', 'Pi Golden Rule', (rpc) =>
+        textRpc(
+          rpc?.params?.name === 'neurostrata_session_report'
+            ? { ok: true, handoffs: [{ task_id: 'ns-7', note: 'Carry on' }] }
+            : { ok: true }
+        )
+      )
+    )
     const dir = mkdtempSync(join(tmpdir(), 'ns-pi-'))
     try {
-      mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
-      writeFileSync(
-        join(dir, '.NeuroStrata', 'active_session.json'),
-        JSON.stringify({
-          namespace: 'TestNS',
-          golden_rules: ['[rule] p1: Pi Golden Rule']
-        })
-      )
       const pi = makeFakePi()
       neurostrataPiExtension(pi, {
         namespace: 'TestNS',
         endpoint: daemon.endpoint
       })
-      const res = await pi.handlers.get('session_start')(
-        {},
-        { cwd: dir, sessionId: 'pi-ses-3' }
+      const run = (name, event) =>
+        pi.handlers.get(name)(event, { cwd: dir, sessionId: 'pi-ses-3' })
+      const asked = () =>
+        daemon.calls
+          .splice(0)
+          .map((rpc) => rpc.params?.arguments ?? {})
+          .filter(({ trigger }) => trigger === 'golden_rules')
+      // Pi reads no reply of session_start.
+      assert.equal(await run('session_start', { reason: 'startup' }), undefined)
+      assert.deepEqual(asked(), [])
+      const first = await run('before_agent_start', piPrompt())
+      assert.match(first.systemPrompt, /^host text\n\n[^]*Pi Golden Rule/)
+      assert.equal(first.message.customType, 'neurostrata')
+      assert.match(first.message.content, /Carry on/)
+      assert.deepEqual(Object.keys(first).sort(), ['message', 'systemPrompt'])
+      const next = await run('before_agent_start', piPrompt())
+      assert.equal(next.systemPrompt, first.systemPrompt)
+      assert.doesNotMatch(next.message?.content ?? '', /Carry on/)
+      const calls = asked()
+      assert.equal(calls.length, 2)
+      assert.ok(calls.every(({ stateless }) => stateless))
+      assert.equal(
+        await run('tool_result', { toolName: 'bash', input: {} }),
+        undefined
       )
-      assert.match(res?.additionalContext ?? '', /Pi Golden Rule/)
+      await run('agent_end', {})
+      assert.deepEqual(asked(), [])
     } finally {
       await daemon.close()
       rmSync(dir, { recursive: true, force: true })
@@ -218,3 +261,19 @@ describe('@neurostrata/pi-plugin native extension contract', () => {
     }
   })
 })
+
+wholeListHostTests(
+  test,
+  ({ root, url, namespace, sessionId }) => {
+    const pi = makeFakePi()
+    neurostrataPiExtension(pi, { namespace, endpoint: url, bearerToken: 'tok' })
+    return async () => {
+      const reply = await pi.handlers.get('before_agent_start')(piPrompt(), {
+        cwd: root,
+        sessionId
+      })
+      return `${reply?.systemPrompt ?? 'host text'}\n${reply?.message?.content ?? ''}`
+    }
+  },
+  { promptIsTurn: true }
+)

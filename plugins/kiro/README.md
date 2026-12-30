@@ -34,5 +34,10 @@ normalizes to `path` for core/guard classification.
 - `PostToolUse`: emits structured JSON when non-empty:
   `{ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": ... } }`.
 - `SessionStart` / `agentSpawn`: emits Golden Rules / working-set context
-  text on stdout.
+  text on stdout. In a project without saved rules it waits up to 5 seconds
+  for a daemon that is still starting.
+- Golden Rules: each is sent once per session, and again with the next
+  `PostToolUse` when its text changes. `PostCompact` sends all of them again.
+  Kiro takes 3,000 characters from one hook: rules that don't fit come with the
+  next one, and a rule that is too long for any is named by its id.
 - `Stop`: runs Stop hook + working-set turn boundary and emits `{}`.

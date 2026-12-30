@@ -182,6 +182,7 @@ class TestShimHookRegistration(unittest.TestCase):
             "post_llm_call",
             "on_session_start",
             "on_session_end",
+            "post_compaction",
             "subagent_start",
             "subagent_stop",
         }
@@ -217,9 +218,33 @@ class TestShimHookRegistration(unittest.TestCase):
             "post_llm_call",
             "on_session_start",
             "on_session_end",
+            "post_compaction",
             "subagent_start",
             "subagent_stop",
         })
+
+
+class TestShimStartText(unittest.TestCase):
+    """Hermes ignores on_session_start's reply, so its text goes elsewhere."""
+
+    def test_first_prompt_gets_the_session_start_text_once(self):
+        hooks = {}
+        ctx = MagicMock()
+        ctx.register_hook = lambda name, callback: hooks.__setitem__(name, callback)
+        nous_hermes_shim.register(ctx, config={})
+        sent = []
+
+        def bridge(payload, *_, **__):
+            sent.append(payload)
+            return {"ok": True, "result": {"context": payload["hook"] + " text"}}
+
+        with patch.object(nous_hermes_shim, "call_bridge", side_effect=bridge):
+            hooks["on_session_start"](session_id="s1")
+            hooks["pre_llm_call"](session_id="s2")
+            hooks["pre_llm_call"](session_id="s1")
+            hooks["pre_llm_call"](session_id="s1")
+        starts = [item["payload"].get("start_context") for item in sent]
+        self.assertEqual(starts, [None, None, "session_start text", None])
 
 
 class TestShimNodeMissingBehavior(unittest.TestCase):

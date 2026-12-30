@@ -1184,6 +1184,10 @@ export declare function rulesForHook(opts: {
  * that failed is sent again with the next call, after the frame was built.
  */
 export declare function addHookRules<T extends object>(harness: string, name: string, event: Record<string, unknown>, reply: T, startedAt?: number): Promise<T>;
+/** `addHookRules` for a host with a reply format of its own: takes the text the
+ *  hook would show and returns it with the rules. Only for hooks whose text
+ *  the host shows; `name` is Claude Code's name for the event. */
+export declare function withHookRules(harness: string, name: string, event: Record<string, unknown>, text: string, startedAt?: number): Promise<string>;
 /** The Golden Rules block for a host that rebuilds its prompt on every model
  *  call: the newest whole list held once this call's own read, `onAnswer` and
  *  `work` (which must not reject) have ended. Calls count in the order they

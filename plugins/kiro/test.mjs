@@ -1,3 +1,5 @@
+import { trackedRules } from '../../tests/fixtures/golden-rules-daemon.mjs'
+import { adapterRulesTests } from '../../tests/fixtures/adapter-rules-tests.mjs'
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -49,6 +51,15 @@ function startMockDaemon(handler) {
 
 function textRpc(payload) {
   return { content: [{ type: 'text', text: JSON.stringify(payload) }] }
+}
+
+/** `handler` with a daemon that has this Golden Rule. */
+function servingRule(id, text, handler) {
+  const rules = trackedRules([{ id, text }])
+  return (rpc, calls) =>
+    rpc?.params?.arguments?.trigger === 'golden_rules'
+      ? textRpc(rules.answer(rpc.params.arguments))
+      : handler(rpc, calls)
 }
 
 function runRunner(event, { endpoint, projectDir, hookEvent, hookEventArg }) {
@@ -173,7 +184,9 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
   })
 
   test('agentSpawn emits Golden Rules on stdout', async () => {
-    const daemon = await startMockDaemon(() => textRpc({ ok: true }))
+    const daemon = await startMockDaemon(
+      servingRule('k1', 'Kiro Golden Rule', () => textRpc({ ok: true }))
+    )
     const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
     try {
       mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
@@ -197,7 +210,9 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
   })
 
   test('eventName prefers --event CLI arg over NEUROSTRATA_HOOK_EVENT env', async () => {
-    const daemon = await startMockDaemon(() => textRpc({ ok: true }))
+    const daemon = await startMockDaemon(
+      servingRule('k1', 'CLI arg wins', () => textRpc({ ok: true }))
+    )
     const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
     try {
       mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
@@ -351,23 +366,25 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
   })
 
   test('postToolUse emits structured JSON hookSpecificOutput.additionalContext when non-empty', async () => {
-    const daemon = await startMockDaemon((rpc) => {
-      if (rpc?.params?.name === 'neurostrata_session_report') {
-        return textRpc({ ok: true })
-      }
-      if (rpc?.params?.name === 'neurostrata_memories_for_file') {
-        return textRpc({
-          memories: [
-            {
-              id: 'rule-1',
-              memory_type: 'rule',
-              content: 'Always check graph before editing.'
-            }
-          ]
-        })
-      }
-      return textRpc({})
-    })
+    const daemon = await startMockDaemon(
+      servingRule('k1', 'Kiro Golden Rule', (rpc) => {
+        if (rpc?.params?.name === 'neurostrata_session_report') {
+          return textRpc({ ok: true })
+        }
+        if (rpc?.params?.name === 'neurostrata_memories_for_file') {
+          return textRpc({
+            memories: [
+              {
+                id: 'rule-1',
+                memory_type: 'rule',
+                content: 'Always check graph before editing.'
+              }
+            ]
+          })
+        }
+        return textRpc({})
+      })
+    )
     const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
     try {
       mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
@@ -535,18 +552,20 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
   })
 
   test('PascalCase --event triggers work for SessionStart/PreToolUse/PostToolUse/Stop and agentSpawn alias', async () => {
-    const daemon = await startMockDaemon((rpc) => {
-      if (rpc?.params?.name === 'neurostrata_guard_validate') {
-        return textRpc({
-          verdict: {
-            bucket: 'DeterministicAllow',
-            reasons: [],
-            constraints: []
-          }
-        })
-      }
-      return textRpc({ ok: true })
-    })
+    const daemon = await startMockDaemon(
+      servingRule('p1', 'PascalCase', (rpc) => {
+        if (rpc?.params?.name === 'neurostrata_guard_validate') {
+          return textRpc({
+            verdict: {
+              bucket: 'DeterministicAllow',
+              reasons: [],
+              constraints: []
+            }
+          })
+        }
+        return textRpc({ ok: true })
+      })
+    )
     const dir = mkdtempSync(join(tmpdir(), 'ns-kiro-'))
     try {
       mkdirSync(join(dir, '.NeuroStrata'), { recursive: true })
@@ -622,4 +641,26 @@ describe('@neurostrata/kiro-plugin cli-hook contract', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+})
+
+adapterRulesTests({
+  label: 'kiro',
+  runner: () => join(HERE, 'cli-hook.mjs'),
+  event: (hook_event_name) => ({
+    hook_event_name,
+    session_id: 'ses-kiro',
+    tool_name: 'execute_bash',
+    tool_input: { command: 'npm test' },
+    tool_response: 'ok'
+  }),
+  // A start prints plain text, a tool hook JSON.
+  parse: (stdout) =>
+    stdout.startsWith('{') ? JSON.parse(stdout) : { plain: stdout },
+  text: (reply) =>
+    reply.plain ?? reply.hookSpecificOutput?.additionalContext ?? '',
+  start: 'agentSpawn',
+  later: ['postToolUse'],
+  silent: ['stop'],
+  limit: 3000,
+  compacted: 'PostCompact'
 })
