@@ -3324,21 +3324,27 @@ function mcpErrorKind(err: unknown): McpErrorKind | undefined {
   return (err as { kind?: McpErrorKind } | null | undefined)?.kind
 }
 
-/** True when nothing listens at the address. Node gives the code on the
- *  error's cause, Bun on the error itself. */
-function isConnectionRefused(err: unknown): boolean {
-  const { code, cause } = asRecord(err)
-  return [code, asRecord(cause).code].some(
-    (c) => c === 'ECONNREFUSED' || c === 'ConnectionRefused'
-  )
-}
-
-/** How long the first model call of a session may wait for a daemon that its
- *  host is starting: 2 to 2.5 s where measured, more on a busy machine. Copilot
- *  CLI gives the whole hook 30 s. A daemon that never starts costs each
- *  session this much, once. */
-const DAEMON_START_WAIT_MS = 10_000
+/** How long a session's start may wait for a daemon that its host is starting:
+ *  2 to 2.5 s where measured. A project whose daemon never starts pays this at
+ *  every session start. */
+const DAEMON_START_WAIT_MS = 5000
 const DAEMON_START_POLL_MS = 100
+
+/** False when the connection to `endpoint` is refused: nothing listens there.
+ *  Any answer counts, and so does none in half a second. */
+async function takesConnections(endpoint: string): Promise<boolean> {
+  try {
+    const signal = AbortSignal.timeout(DAEMON_START_POLL_MS * 5)
+    await (await fetch(endpoint, { signal })).body?.cancel()
+    return true
+  } catch (err) {
+    // Node gives the code on the error's cause, Bun on the error itself.
+    const { code, cause } = asRecord(err)
+    return ![code, asRecord(cause).code].some(
+      (c) => c === 'ECONNREFUSED' || c === 'ConnectionRefused'
+    )
+  }
+}
 
 /** Waits for `work` at most `timeoutMs` (no limit when undefined); false when
  *  the time ran out first. `work` goes on in the background then. */
@@ -3364,8 +3370,6 @@ async function finishedWithin(
 }
 
 export class NeuroStrataMCPClient {
-  /** The last call found nothing listening at the endpoint. */
-  private notRunning = false
   private readonly endpoint: string
   private token: string | null
   private readonly formerBindings = new Set<string>()
@@ -3416,25 +3420,15 @@ export class NeuroStrataMCPClient {
     )
   }
 
-  /** Waits, at most until `until` (`performance.now()`), for a daemon that the
-   *  last call found not running; false at once after any other call. True once
-   *  something takes the connection: how long an answer may take is the next
-   *  call's own limit. */
-  async cameUp(until: number): Promise<boolean> {
-    if (!this.notRunning) return false
-    for (;;) {
-      const left = until - performance.now()
-      if (left <= 0) return false
-      await new Promise((resolve) =>
-        setTimeout(resolve, Math.min(DAEMON_START_POLL_MS, left))
-      )
-      try {
-        const signal = AbortSignal.timeout(DAEMON_START_POLL_MS * 5)
-        await (await fetch(this.endpoint, { signal })).body?.cancel()
-        return true
-      } catch (err) {
-        if (!isConnectionRefused(err)) return true
-      }
+  /** Waits while nothing listens at the endpoint, for at most
+   *  `DAEMON_START_WAIT_MS`. True when it had to wait and something listens
+   *  now. */
+  async waitForStart(): Promise<boolean> {
+    const until = performance.now() + DAEMON_START_WAIT_MS
+    for (let waited = false; ; waited = true) {
+      if (await takesConnections(this.endpoint)) return waited
+      if (performance.now() + DAEMON_START_POLL_MS > until) return false
+      await new Promise((resolve) => setTimeout(resolve, DAEMON_START_POLL_MS))
     }
   }
 
@@ -3781,7 +3775,6 @@ export class NeuroStrataMCPClient {
         body: JSON.stringify(body),
         signal: controller.signal
       })
-      this.notRunning = false
       if (!response.ok)
         throw mcpError(
           response.status === 401 || response.status === 403
@@ -3791,7 +3784,6 @@ export class NeuroStrataMCPClient {
         )
       return (await response.json()) as JsonRpcResponse
     } catch (err) {
-      this.notRunning = isConnectionRefused(err)
       if (err instanceof Error && err.name === 'AbortError')
         throw mcpError(
           'no_answer',
@@ -9022,9 +9014,7 @@ const HOOK_AFTER_REPLY_WAIT_MS = 500
  * says nothing. What is shown is settled
  * once the reply is written; everything else, and all of it with
  * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
- * when no ask took it: no room, no time left or an exception. With
- * `waitForStart` a daemon that is not running gets `DAEMON_START_WAIT_MS` to
- * come up, and `deadlineMs` starts over then.
+ * when no ask took it: no room, no time left or an exception.
  */
 export async function rulesForHook(opts: {
   namespace: string
@@ -9037,14 +9027,13 @@ export async function rulesForHook(opts: {
   deadlineMs?: number
   undelivered?: boolean
   start?: boolean
-  waitForStart?: boolean
   /** Runs when the read worked and nothing is owed. */
   onNone?: () => void
 }): Promise<string> {
   const { namespace, sessionId, agentId, deadlineMs, room, noHardLimit } = opts
   const hardRoom = Math.max(room, opts.hardRoom ?? 0)
   const free = Math.min(room, GOLDEN_RULES_MAX_BYTES)
-  let started = performance.now()
+  const started = performance.now()
   const session: TouchSession = sessionId
     ? touchSession(sessionId, agentId)
     : {}
@@ -9055,7 +9044,6 @@ export async function rulesForHook(opts: {
       queueGiveBacks(key, [reply.request])
   }
   let contextEmptied = opts.contextEmptied
-  let waitForStart = opts.waitForStart
   const ask = async (maxBytes?: number): Promise<GoldenRulesReply> => {
     const left =
       deadlineMs === undefined
@@ -9073,13 +9061,6 @@ export async function rulesForHook(opts: {
       deadlineMs: left
     })
     contextEmptied = false
-    if (reply.status === 'failed' && waitForStart) {
-      waitForStart = false
-      if (await mcpClient?.cameUp(performance.now() + DAEMON_START_WAIT_MS)) {
-        started = performance.now()
-        return ask(maxBytes)
-      }
-    }
     return reply
   }
   const renderLast = (reply: GoldenRulesReply) => {
@@ -9160,11 +9141,6 @@ const LAUNCH_RULES_FAILED_BLOCK = goldenRulesBlock(
   `Some or all ${GOLDEN_RULES_FAILED_LINE}\n`
 )
 
-/** The hosts seen to start their MCP server, and with it the daemon, without
- *  waiting for their session start hook, and to hold the first model call for
- *  that hook. */
-const HOOK_HOSTS_STARTING_DAEMON = new Set(['claude', 'github-cli'])
-
 /** How long the rules may hold up a hook, and all of a Codex session start. */
 const HOOK_RULES_WAIT_MS = 1500
 
@@ -9200,9 +9176,10 @@ export async function addHookRules<T extends object>(
   const target = out.hookSpecificOutput ?? out
   const shown = asString(target.additionalContext) ?? ''
   // Out of the way of the rules a launch asks for; it stays when that fails.
+  const ownFailure = LAUNCH_RULES_FAILED_BLOCK.trimEnd()
   const context =
-    kind === 'subagentstart'
-      ? shown.replace(LAUNCH_RULES_FAILED_BLOCK.trimEnd(), '').trimStart()
+    kind === 'subagentstart' && shown.includes(ownFailure)
+      ? shown.replace(ownFailure, '').trimStart()
       : shown
   const memory = replyConfirmations.find(
     (entry) => entry.memory && context.startsWith(entry.memory.text)
@@ -9232,12 +9209,6 @@ export async function addHookRules<T extends object>(
     deadlineMs: budget - (start ? performance.now() - startedAt : 0),
     undelivered: target.permissionDecision === 'deny',
     start,
-    // After a clear or compaction the MCP server runs already and starts none.
-    waitForStart:
-      start &&
-      HOOK_HOSTS_STARTING_DAEMON.has(harness) &&
-      event.source !== 'clear' &&
-      event.source !== 'compact',
     onNone: () => (none = true)
   })
   if (noRoom && start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
@@ -9282,27 +9253,19 @@ const heldRules = new Map<
 >()
 let rulesCallSeq = 0
 
-/** Until when model calls of a project wait for its daemon to come up; 0 once
- *  the daemon has answered. The host starts it once per project, so there is
- *  one wait, shared by the calls made meanwhile. */
-const startWaits = new Map<string, number>()
-
 /** The Golden Rules block for a host that rebuilds its prompt on every model
  *  call: the newest whole list held once this call's own read ends. Calls
  *  count in the order they started, so a late reply never replaces a newer
- *  one. Empty when the project has no rules. `waitForStart`: this host starts
- *  the daemon beside its first model call. */
+ *  one. Empty when the project has no rules. */
 export async function currentRulesBlock(
   namespace: string,
-  projectRoot: string,
-  waitForStart = false
+  projectRoot: string
 ): Promise<string> {
   const seq = ++rulesCallSeq
   const client = mcpClient
   const { bearerToken, tokenFile, requestTimeoutMs } = config
-  const deadline = () =>
+  const until =
     performance.now() + Math.min(GOLDEN_RULES_PROMPT_WAIT_MS, requestTimeoutMs)
-  let until = deadline()
   const ask = () =>
     fetchGoldenRules({
       namespace,
@@ -9318,15 +9281,6 @@ export async function currentRulesBlock(
       .digest('hex')
   let key = heldKey()
   let reply = await ask()
-  if (waitForStart) {
-    const waitUntil =
-      startWaits.get(projectRoot) ?? performance.now() + DAEMON_START_WAIT_MS
-    startWaits.set(projectRoot, reply.status === 'ok' ? 0 : waitUntil)
-    if (reply.status === 'failed' && (await client?.cameUp(waitUntil))) {
-      until = deadline()
-      reply = await ask()
-    }
-  }
   if (
     reply.status === 'failed' &&
     reply.reason === 'refused' &&
@@ -9365,11 +9319,10 @@ export async function currentRulesBlock(
 export async function rulesBlockAfter(
   namespace: string,
   projectRoot: string,
-  work: Promise<unknown>,
-  waitForStart = false
+  work: Promise<unknown>
 ): Promise<string> {
   const [block] = await Promise.all([
-    currentRulesBlock(namespace, projectRoot, waitForStart),
+    currentRulesBlock(namespace, projectRoot),
     work.catch(() => {})
   ])
   return block
@@ -11391,6 +11344,32 @@ export function resetAllSessionEpochs(): void {
   workingSetInjectionFingerprints.clear()
 }
 
+/** One wait per project: OpenCode starts the daemon, through its MCP server,
+ *  once per project, beside the first model call. A daemon that stops later is
+ *  not waited for. */
+const startWaits = new Map<string, Promise<void> | null>()
+
+/** The wait to share, or nothing once it is over. */
+function waitForProjectDaemon(projectRoot: string): Promise<void> | null {
+  const client = mcpClient
+  if (!client) return null
+  let wait = startWaits.get(projectRoot)
+  if (wait === undefined) {
+    wait = (async () => {
+      // A start reported meanwhile is queued; its answer names the handoffs.
+      if (await client.waitForStart())
+        await finishedWithin(
+          client.flushWatchedSessionEvents(),
+          SESSION_EVENT_TIMEOUT_MS
+        )
+    })()
+      .catch(() => {})
+      .finally(() => startWaits.set(projectRoot, null))
+    startWaits.set(projectRoot, wait)
+  }
+  return wait
+}
+
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
  * from the project root. Every event gets the daemon's Golden Rules as a block
@@ -11403,6 +11382,8 @@ export async function sessionContextHandler(
   event: any,
   config: ResolvedConfig
 ): Promise<void> {
+  const daemonStart = waitForProjectDaemon(effectiveProjectRoot(config))
+  if (daemonStart) await daemonStart
   const sessionId = asString(event?.sessionID ?? event?.session_id)
   if (sessionId) {
     const folder = effectiveProjectRoot(config)
@@ -11450,8 +11431,7 @@ export async function sessionContextHandler(
   const block = await rulesBlockAfter(
     config.namespace,
     effectiveProjectRoot(config),
-    deliverTaskFrame(event, config, sessionId),
-    true
+    deliverTaskFrame(event, config, sessionId)
   )
   try {
     if (block !== '' && !Array.isArray(event.system)) ensureContextSink(event)
@@ -13666,6 +13646,30 @@ export async function watchOpenCodeSessions(
     clearAllCompactionReports()
   }
   await openCodeReports
+}
+
+/**
+ * The first step of a session start hook in Claude Code and Copilot CLI: they
+ * start their MCP server, and with it the daemon, beside this hook and hold the
+ * first model call for it. Runs before the start report, so that its answer,
+ * the handoffs, is still shown. After a clear or compaction the MCP server runs
+ * already and starts no daemon. Copilot CLI runs Claude Code's hooks too, after
+ * its own, and calls a start `new`: one wait is enough.
+ */
+export async function waitForStartingDaemon(
+  harness: string,
+  name: string,
+  event: Record<string, unknown>
+): Promise<void> {
+  const { source } = event
+  if (
+    name.toLowerCase() !== 'sessionstart' ||
+    source === 'clear' ||
+    source === 'compact' ||
+    (harness === 'claude' && source === 'new')
+  )
+    return
+  await mcpClient?.waitForStart().catch(() => {})
 }
 
 /**

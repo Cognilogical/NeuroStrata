@@ -399,6 +399,7 @@ async function main() {
   }
   const name = eventName(event)
   let out
+  await mod.waitForStartingDaemon?.(HARNESS, name, event)
   const startedAt = performance.now()
   const lifecycleText =
     typeof mod.lifecycleHookStep === 'function'

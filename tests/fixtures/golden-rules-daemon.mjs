@@ -35,7 +35,7 @@ export function wholeListReply(rules, extra = {}) {
  *  call while `state.down` is set. While `state.stalled` is set it takes every
  *  request and never answers. */
 /** The daemon takes only POST on its MCP address. */
-function refusedGet(req, res) {
+export function refusedGet(req, res) {
   if (req.method === 'POST') return false
   res.writeHead(405)
   res.end()
@@ -84,7 +84,7 @@ export async function startRulesDaemon(rules) {
       res.end(
         JSON.stringify(
           report
-            ? sessionReportReply(report.id, { ok: true })
+            ? sessionReportReply(report.id, state.reportReply ?? { ok: true })
             : {
                 jsonrpc: '2.0',
                 id: rpc.id,
@@ -386,6 +386,24 @@ export function wholeListHostTests(
         assertRules(first)
         assertRules(second)
         assert.equal(await call(), first)
+        await daemon.stop()
+        const later = await timed(call)
+        assert.ok(later.text.includes(RULES_STALE_LINE), later.text)
+        assert.ok(later.took < 1000, `took ${later.took} ms`)
+      })
+    })
+
+    test('Golden Rules: a first call that waited shows the handoff note too', async () => {
+      await withHost(task, async ({ call, daemon, state }) => {
+        state.reportReply = {
+          ok: true,
+          handoffs: [{ task_id: 't-1', note: 'stopped at the parser' }]
+        }
+        await daemon.stop()
+        daemon.startIn(2500)
+        const first = await call()
+        assertRules(first)
+        assert.equal(occurrences(first, 'stopped at the parser'), 1, first)
       })
     })
 
@@ -394,7 +412,7 @@ export function wholeListHostTests(
         await daemon.stop()
         const first = await timed(call)
         assert.ok(first.text.includes(RULES_FAILED_LINE), first.text)
-        assert.ok(first.took > 9000 && first.took < 13000, `${first.took} ms`)
+        assert.ok(first.took > 4500 && first.took < 7000, `${first.took} ms`)
         const second = await timed(call)
         assert.ok(second.text.includes(RULES_FAILED_LINE), second.text)
         assert.ok(second.took < 1000, `took ${second.took} ms`)
@@ -736,7 +754,50 @@ export function hookRunnerRulesTests({
         assert.equal(shown.split(RULE.text).length, 2, shown)
         assert.ok(!shown.includes('could not be loaded'), shown)
         assert.ok(!text(await hook('PostToolUse')).includes(RULE.text))
-        assert.deepEqual(state.settled.length, 1)
+        assert.equal(state.settled.length, 1)
+      }))
+
+    const handoffs = [{ task_id: 't-1', note: 'stopped at the parser' }]
+    const notes = (shown) => shown.split('stopped at the parser').length - 1
+
+    test(`${label}: a session start that waited shows the rule and the handoff note, each once`, () =>
+      withHooks(async ({ state, daemon, hook }) => {
+        state.reportReply = { ok: true, handoffs }
+        await daemon.stop()
+        daemon.startIn(2500)
+        const shown = text(await hook('SessionStart'))
+        assert.equal(shown.split(RULE.text).length, 2, shown)
+        assert.equal(notes(shown), 1, shown)
+        assert.deepEqual(
+          state.reports.map((report) => report.kind),
+          ['start']
+        )
+      }))
+
+    if (preTool)
+      test(`${label}: a daemon that starts after the session start still brings the handoff note`, () =>
+        withHooks(async ({ state, daemon, hook }) => {
+          state.reportReply = { ok: true, handoffs }
+          await daemon.stop()
+          assert.equal(notes(text(await hook('SessionStart'))), 0)
+          daemon.startIn(0)
+          await new Promise((done) => setTimeout(done, 100))
+          const call = {
+            tool_name: 'mcp__neurostrata__neurostrata_get_snapshot',
+            tool_input: { namespace: 'hook-rules' }
+          }
+          assert.equal(notes(text(await hook('PreToolUse', call))), 1)
+          assert.equal(notes(text(await hook('PreToolUse', call))), 0)
+        }))
+
+    test(`${label}: a daemon that listens late and then hangs stays inside 20 s`, () =>
+      withHooks(async ({ state, daemon, hook }) => {
+        state.stalled = true
+        await daemon.stop()
+        daemon.startIn(4000)
+        const { shown, took } = await timed(hook, 'SessionStart')
+        assert.ok(shown.includes(RULES_FAILED_LINE), shown)
+        assert.ok(took < 20_000, `took ${took} ms`)
       }))
 
     test(`${label}: a daemon that never starts holds up the session start only`, () =>
@@ -744,7 +805,7 @@ export function hookRunnerRulesTests({
         await daemon.stop()
         const start = await timed(hook, 'SessionStart')
         assert.equal(start.shown.split(RULES_FAILED_LINE).length, 2)
-        assert.ok(start.took > 9000 && start.took < 14000, `${start.took} ms`)
+        assert.ok(start.took > 4500 && start.took < 8000, `${start.took} ms`)
         const names = ['PostToolUse']
         if (prompt) names.push('UserPromptSubmit')
         for (const name of names) {
@@ -757,7 +818,10 @@ export function hookRunnerRulesTests({
   test(`${label}: a session start that starts no daemon does not wait for one`, () =>
     withHooks(async ({ daemon, hook }) => {
       await daemon.stop()
+      // Copilot CLI runs Claude Code's hooks too, one after its own, and calls
+      // a start `new`: only its own runner waits.
       const sources = ['clear', 'compact']
+      if (label === 'claude') sources.push('new')
       if (!waitsForStart) sources.push('startup')
       for (const source of sources) {
         const start = await timed(hook, 'SessionStart', { source })

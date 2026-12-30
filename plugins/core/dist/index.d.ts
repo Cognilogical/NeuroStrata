@@ -367,8 +367,6 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
  */
 export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, tokenless?: boolean): boolean;
 export declare class NeuroStrataMCPClient {
-    /** The last call found nothing listening at the endpoint. */
-    private notRunning;
     private readonly endpoint;
     private token;
     private readonly formerBindings;
@@ -400,11 +398,10 @@ export declare class NeuroStrataMCPClient {
      *  the daemon and rules would count as still held. */
     replaceToken(token: string): void;
     private ownsReport;
-    /** Waits, at most until `until` (`performance.now()`), for a daemon that the
-     *  last call found not running; false at once after any other call. True once
-     *  something takes the connection: how long an answer may take is the next
-     *  call's own limit. */
-    cameUp(until: number): Promise<boolean>;
+    /** Waits while nothing listens at the endpoint, for at most
+     *  `DAEMON_START_WAIT_MS`. True when it had to wait and something listens
+     *  now. */
+    waitForStart(): Promise<boolean>;
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
     /** Flush queued reports for watched folder; false if any remain. */
@@ -1054,9 +1051,7 @@ export declare function hookRoom(harness: string, event: string): number;
  * says nothing. What is shown is settled
  * once the reply is written; everything else, and all of it with
  * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
- * when no ask took it: no room, no time left or an exception. With
- * `waitForStart` a daemon that is not running gets `DAEMON_START_WAIT_MS` to
- * come up, and `deadlineMs` starts over then.
+ * when no ask took it: no room, no time left or an exception.
  */
 export declare function rulesForHook(opts: {
     namespace: string;
@@ -1069,7 +1064,6 @@ export declare function rulesForHook(opts: {
     deadlineMs?: number;
     undelivered?: boolean;
     start?: boolean;
-    waitForStart?: boolean;
     /** Runs when the read worked and nothing is owed. */
     onNone?: () => void;
 }): Promise<string>;
@@ -1083,12 +1077,11 @@ export declare function addHookRules<T extends object>(harness: string, name: st
 /** The Golden Rules block for a host that rebuilds its prompt on every model
  *  call: the newest whole list held once this call's own read ends. Calls
  *  count in the order they started, so a late reply never replaces a newer
- *  one. Empty when the project has no rules. `waitForStart`: this host starts
- *  the daemon beside its first model call. */
-export declare function currentRulesBlock(namespace: string, projectRoot: string, waitForStart?: boolean): Promise<string>;
+ *  one. Empty when the project has no rules. */
+export declare function currentRulesBlock(namespace: string, projectRoot: string): Promise<string>;
 /** `currentRulesBlock`, asked now, once `work` has ended, well or not: the
  *  rules go above what `work` puts into the host's text. */
-export declare function rulesBlockAfter(namespace: string, projectRoot: string, work: Promise<unknown>, waitForStart?: boolean): Promise<string>;
+export declare function rulesBlockAfter(namespace: string, projectRoot: string, work: Promise<unknown>): Promise<string>;
 /** Key of one remembered memory: namespace, id and content revision. */
 declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;
 /** Records the memories a before-handler lookup delivered for `path`. An
@@ -1425,6 +1418,15 @@ export declare function openCodeSessionReport(event: unknown, folder: string, no
  * stream that ends or fails stops the reports, never the plugin.
  */
 export declare function watchOpenCodeSessions(stream: unknown, folder: string, sessionDir?: string): Promise<void>;
+/**
+ * The first step of a session start hook in Claude Code and Copilot CLI: they
+ * start their MCP server, and with it the daemon, beside this hook and hold the
+ * first model call for it. Runs before the start report, so that its answer,
+ * the handoffs, is still shown. After a clear or compaction the MCP server runs
+ * already and starts no daemon. Copilot CLI runs Claude Code's hooks too, after
+ * its own, and calls a start `new`: one wait is enough.
+ */
+export declare function waitForStartingDaemon(harness: string, name: string, event: Record<string, unknown>): Promise<void>;
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and
  * PreCompact report the handoff; SessionStart reports the start and returns

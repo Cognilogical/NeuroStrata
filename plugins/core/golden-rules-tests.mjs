@@ -35,7 +35,10 @@ import {
   under,
   writeMarker
 } from '../../tests/fixtures/root-marker-layout.mjs'
-import { trackedRules } from '../../tests/fixtures/golden-rules-daemon.mjs'
+import {
+  refusedGet,
+  trackedRules
+} from '../../tests/fixtures/golden-rules-daemon.mjs'
 import {
   sessionReportCall,
   sessionReportReply
@@ -774,6 +777,7 @@ describe('Golden Rules asked from the daemon', () => {
     const calls = []
     const state = { stallReports: false }
     const server = http.createServer((req, res) => {
+      if (refusedGet(req, res)) return
       let raw = ''
       req.on('data', (chunk) => (raw += chunk))
       req.on('end', async () => {
