@@ -7079,6 +7079,16 @@ mod tests {
         true
     }
 
+    #[test]
+    fn becomes_false_soon_retries_until_the_lock_reads_free() {
+        let mut calls = 0;
+        assert!(becomes_false_soon(|| {
+            calls += 1;
+            calls <= 2
+        }));
+        assert_eq!(calls, 3, "held twice, then free on the third read");
+    }
+
     /// A smoke test under load: probes a just-dropped lock while other
     /// threads fork children, as parallel tests do. Forks are not frequent
     /// enough to hit the release window on every run, so it shows the probe
