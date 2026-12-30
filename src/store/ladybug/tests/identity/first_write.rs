@@ -364,3 +364,21 @@ async fn refused_first_write_then_restart_under_chosen_model_records_identity() 
     let _ = std::fs::remove_dir_all(&fx.root);
     restore_model_env(previous);
 }
+
+/// A test store resolves its embedder config beside its own database, never
+/// under the home folder: tests that point HOME at a temp folder ran in
+/// parallel with stores built in that window, which then wrote their default
+/// embedders.json there and refused every search once that folder was deleted
+/// (the task_claim/task_create epoch tests lost their searched fact).
+#[test]
+fn a_test_store_keeps_its_embedder_config_beside_its_database() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("db");
+    let store = LadybugStore::for_testing(&db, 4).expect("open temp database");
+    assert!(
+        store.embed_config_dir.starts_with(dir.path()),
+        "embedder config {} is not beside the database in {}",
+        store.embed_config_dir.display(),
+        dir.path().display()
+    );
+}

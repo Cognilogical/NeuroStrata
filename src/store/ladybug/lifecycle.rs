@@ -56,7 +56,20 @@ impl LadybugStore {
     /// 15-ish test sites use temp directories; this keeps every concurrent
     /// open well under container memory ceilings and ends the open-time
     /// `Mmap for size 8796093022208 failed` flake (task neurostrata-c8te).
+    ///
+    /// In unit tests the embedder config (`embedders.json`) is read from a
+    /// folder beside the database, not from the home folder: tests that point
+    /// HOME at a temporary folder run in parallel, and a store built in that
+    /// window would keep a config folder that is deleted under it. A test
+    /// that needs a particular config still passes `with_embed_config_dir`.
     pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {
+        let local_path = local_path.into();
+        #[cfg(test)]
+        let embed_config_dir = {
+            let mut dir = local_path.clone().into_os_string();
+            dir.push(".embed-config");
+            PathBuf::from(dir)
+        };
         let max_db_size: u64 = std::env::var("NEUROSTRATA_TEST_MAX_DB_SIZE")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -72,7 +85,7 @@ impl LadybugStore {
         // Keep the test harness's explicit, small footprint: the production
         // store limits (including the 384 MiB default pool) deliberately do
         // not apply here.
-        Self::with_system_config_and_limits(
+        let store = Self::with_system_config_and_limits(
             local_path,
             dimensions,
             cfg,
@@ -80,7 +93,10 @@ impl LadybugStore {
                 buffer_pool_bytes: 0,
                 max_db_bytes: 0,
             },
-        )
+        )?;
+        #[cfg(test)]
+        let store = store.with_embed_config_dir(embed_config_dir);
+        Ok(store)
     }
 
     /// Test-only: replace a row's metadata exactly as given, bypassing the
