@@ -41,31 +41,46 @@ use super::LATCHED_CLOSE_OPEN_HINT;
 use super::STAGING_TTL_SECS;
 
 /// The embedder config folder of a `for_testing` store: `<name>.embed-config`
-/// beside the database. Built from the database's own name, so a path with a
-/// trailing separator still gets a sibling folder, not one inside the
-/// database. Refuses a database whose name would itself be such a folder.
+/// beside the database. Built from the database's canonical path (the
+/// database itself when it exists, else its canonical folder joined with its
+/// name), so every spelling of one database (a symlink, a relative path, a
+/// trailing separator) gets the same sibling folder, never one inside the
+/// database. Refuses a database whose name, as given or canonical, would
+/// itself be such a folder.
 #[cfg(test)]
 pub(in crate::store::ladybug) fn test_embed_config_dir(
     local_path: &std::path::Path,
 ) -> Result<PathBuf> {
     const SUFFIX: &str = ".embed-config";
-    let Some(name) = local_path.file_name() else {
-        anyhow::bail!(
-            "test database path {} has no file name",
-            local_path.display()
-        );
-    };
-    let lowered = name.to_string_lossy().to_ascii_lowercase();
-    if lowered.trim_end_matches(['.', ' ']).ends_with(SUFFIX) {
-        anyhow::bail!(
-            "test database path {} ends in {SUFFIX}, the name of a test store's \
-             embedder config folder; pick another name",
-            local_path.display()
-        );
+    let canonical = dunce::canonicalize(local_path)
+        .ok()
+        .or_else(|| {
+            let name = local_path.file_name()?;
+            let parent = match local_path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => std::path::Path::new("."),
+            };
+            dunce::canonicalize(parent).ok().map(|p| p.join(name))
+        })
+        .unwrap_or_else(|| local_path.to_path_buf());
+    let mut names = Vec::new();
+    for path in [local_path, canonical.as_path()] {
+        let Some(name) = path.file_name() else {
+            anyhow::bail!("test database path {} has no file name", path.display());
+        };
+        let lowered = name.to_string_lossy().to_ascii_lowercase();
+        if lowered.trim_end_matches(['.', ' ']).ends_with(SUFFIX) {
+            anyhow::bail!(
+                "test database path {} ends in {SUFFIX}, the name of a test store's \
+                 embedder config folder; pick another name",
+                path.display()
+            );
+        }
+        names.push(name.to_os_string());
     }
-    let mut dir_name = name.to_os_string();
+    let mut dir_name = names.pop().expect("the canonical name");
     dir_name.push(SUFFIX);
-    Ok(local_path.with_file_name(dir_name))
+    Ok(canonical.with_file_name(dir_name))
 }
 
 impl LadybugStore {

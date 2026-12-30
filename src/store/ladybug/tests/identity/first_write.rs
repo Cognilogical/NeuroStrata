@@ -449,8 +449,9 @@ fn two_test_stores_in_one_folder_keep_separate_embedder_configs() {
     let first = LadybugStore::for_testing(dir.path().join("a"), 4).expect("open first");
     let second = LadybugStore::for_testing(dir.path().join("b"), 4).expect("open second");
     assert_ne!(first.embed_config_dir, second.embed_config_dir);
+    let folder = crate::store::ladybug::db_alias_key(dir.path());
     for store in [&first, &second] {
-        assert!(store.embed_config_dir.starts_with(dir.path()));
+        assert!(store.embed_config_dir.starts_with(&folder));
     }
 }
 
@@ -472,8 +473,8 @@ fn a_test_store_refuses_a_database_path_that_is_a_config_folder_name() {
             .err()
             .unwrap_or_else(|| panic!("{name} must be refused"));
         assert!(
-            format!("{err:#}").contains(".embed-config"),
-            "the refusal names the suffix: {err:#}"
+            format!("{err:#}").contains("the name of a test store's embedder config folder"),
+            "the guard refused it, not the engine: {err:#}"
         );
         assert!(!path.exists(), "nothing is created at the refused {name}");
     }
@@ -487,5 +488,24 @@ fn a_trailing_separator_keeps_the_config_folder_beside_the_database() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = crate::store::ladybug::lifecycle::test_embed_config_dir(&dir.path().join("db/"))
         .expect("a plain name is accepted");
-    assert_eq!(config, dir.path().join("db.embed-config"));
+    assert_eq!(
+        config,
+        crate::store::ladybug::db_alias_key(dir.path()).join("db.embed-config")
+    );
+}
+
+/// A database opened through a symlink uses the same config folder as the
+/// database itself, so a reopen by another spelling keeps its embedder.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_database_path_shares_the_config_folder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("db");
+    drop(LadybugStore::for_testing(&db, 4).expect("open db"));
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&db, &alias).expect("symlink");
+    let direct = LadybugStore::for_testing(&db, 4).expect("reopen db");
+    let config_of_alias =
+        crate::store::ladybug::lifecycle::test_embed_config_dir(&alias).expect("alias accepted");
+    assert_eq!(config_of_alias, direct.embed_config_dir);
 }
