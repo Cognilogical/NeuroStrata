@@ -602,3 +602,12 @@ Tests in the CLI binary that mutate process environment variables share a poison
 ## Verification Note — Laya Shared Module Wiring
 
 The `src/main.rs` change in the #746 learn residual pass only wires the neutral `mod laya;` shared contract module into the crate for the judgment and learning subsystems. No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.
+
+## Verification Note — Rust Edition 2024
+
+The `src/main.rs` change in the edition migration moves the crate to Rust edition
+2024 without touching the command surface: every command, flag, default and exit
+code below is unchanged, and no output text or envelope field moved. Only source
+form changed — the Windows `MoveFileExW` `extern` block is now `unsafe extern`,
+environment mutations in the CLI tests are wrapped in `unsafe`, and the tree is
+reformatted with rustfmt's 2024 style edition.

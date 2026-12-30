@@ -41,3 +41,10 @@ No online training, no autonomous self-modification, and no unimplemented trigge
 Implementation note: `ActionApplyOutcome::Applied` stores its receipt in a `Box<ActionReceiptPayload>` to keep the outcome enum compact; the `receipt()` accessor still returns `Option<&ActionReceiptPayload>`, and the validation/revert guards are explicit boolean conditionals with unchanged behavior.
 
 Source of truth: `src/rdf/action.rs`.
+
+## Verification Note — Rust Edition 2024
+
+The workspace moved from Rust edition 2021 to edition 2024. `src/rdf/action.rs`
+differs from the previous revision by the reformat alone: the 5-stage fail-closed
+gate, the receipt layout on `ActionApplyOutcome::Applied`, the bitemporal revert
+log and the connector target binding above are unchanged.

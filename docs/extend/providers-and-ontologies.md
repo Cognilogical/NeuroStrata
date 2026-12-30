@@ -110,3 +110,11 @@ The central agentic kernel consumes the serving layer through two narrow async p
 Both ports are implemented by `LadybugStore` (the default backend); the kernel holds them as `Arc<dyn ...>` trait objects rather than reaching into the concrete store, and custom storage backends in the kernel's `VectorStore` path implement the same contracts.
 
 Both ports are documented executive-port surface (`TaskSummaryRow { id, payload }` included, spec §3.2.2 in `docs/features-api/agent-kernel-and-data-connectors.md`). `TaskStore` has no production caller in the binary yet — the daemon exposes tasks through its task tools — so its task-store round-trip tests are currently the only consumers; the port stays because it is the kernel's task-ledger contract, not test scaffolding.
+
+## Verification Note — Rust Edition 2024
+
+The workspace moved from Rust edition 2021 to edition 2024. The provider and
+kernel-port traits above (`Embedder`, `VectorStore`, `JudgmentProvider`,
+`TaskStore`, `OntologyStore`) keep their exact signatures, so out-of-tree
+implementations compile unchanged. `src/traits.rs` differs by the reformat and by
+`unsafe` blocks around the environment mutations in its inline tests.
