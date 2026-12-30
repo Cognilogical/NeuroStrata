@@ -3777,7 +3777,8 @@ fn persist_session_file_classified(
     put_session_claims(&mut active, claims);
 
     let mut handoff = None;
-    // A kept top level keeps its handoff note byte for byte.
+    // A kept top level keeps its handoff note byte for byte, while the note
+    // is no longer than the daemon writes one (see below).
     let mut kept_handoff = None;
     if let Some((tid, payload)) = active_task {
         let task_obj = payload.metadata.get("task");
@@ -3811,7 +3812,8 @@ fn persist_session_file_classified(
             (Some(incoming), Some(existing)) if incoming < existing
         );
         // The handoff belongs to the task the top level names: a top level
-        // that stays keeps its note byte for byte.
+        // that stays keeps its note byte for byte, within the daemon's size
+        // (see below).
         if demotes_newer {
             kept_handoff = active.get("handoff_note").cloned();
         } else {
@@ -3847,9 +3849,12 @@ fn persist_session_file_classified(
                     active.remove("subagent_prompt_injection");
                 }
             }
-            if let Some(ts) = incoming_ts {
-                active.insert("task_updated_at".to_string(), json!(ts));
-            }
+            // A task with no usable stamp takes the top level without the
+            // departed task's stamp.
+            match incoming_ts {
+                Some(ts) => active.insert("task_updated_at".to_string(), json!(ts)),
+                None => active.remove("task_updated_at"),
+            };
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
         }
     } else if scan.keep_top_level {
@@ -36313,6 +36318,46 @@ mod tests {
             super::session_events::session_evidenced_in_root(root.path(), "NeuroStrata", "ses-b",),
             "the sheltered entry keeps its file evidence; the authorization liveness check is what refuses a dead claim"
         );
+    }
+
+    /// A task with no usable stamp that takes the top level drops the
+    /// departed task's stamp, so it cannot outrank a later, older claim.
+    #[test]
+    fn persist_drops_the_stamp_when_an_unstamped_task_takes_the_top_level() {
+        let unstamped = MemoryPayload {
+            content: "legacy work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": { "status": "in_progress", "session_id": "ses-c" } }),
+        };
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "task_id": "neurostrata-b",
+                "session_id": "ses-b",
+                "task_updated_at": 300000,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            Some(("neurostrata-c", &unstamped)),
+            &SessionClaimScan::default(),
+            None,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        assert_eq!(stored["task_id"], json!("neurostrata-c"), "{stored}");
+        assert!(stored.get("task_updated_at").is_none(), "{stored}");
     }
 
     /// #746 P2: a late claim from an older task must not demote the folder's
