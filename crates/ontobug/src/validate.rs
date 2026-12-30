@@ -315,7 +315,8 @@ impl CompiledShapes {
 /// A data graph that is parsed once and checked against several shapes graphs.
 pub struct DataGraph {
     data: OxigraphInMemory,
-    /// The classes its nodes have, unless it also declares subclasses.
+    /// The IRI objects of its `rdf:type` triples, unless it also declares
+    /// subclasses. A blank-node class can't match a `sh:targetClass` IRI.
     classes: Option<HashSet<String>>,
 }
 
