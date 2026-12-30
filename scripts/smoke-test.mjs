@@ -2129,17 +2129,17 @@ async function longRuleSessions(a, beside) {
 const heldRight = (n, beside) => (beside ? n > 0 : n === 1)
 
 /** Copilot CLI only: more rule text at a session start than any one rule. */
-async function manyLongRules(a) {
-  const p = await caseProject(a, 'long-many')
+async function manyLongRules(a, label, sizes) {
+  const p = await caseProject(a, label)
   const texts = []
-  for (const size of [39_840, 8_960, 8_960, 8_960, 8_960]) {
+  for (const size of sizes) {
     texts.push(longRule(marker('rule'), size))
     await saveMemory(client, p, 'rule', texts.at(-1), {
       metadata: { pinned: true }
     })
   }
   const turns = [() => a.look(p, p.plain), { say: 'Done.' }]
-  const s = await runSession(a, p, turns, false, '-long-many')
+  const s = await runSession(a, p, turns, false, `-${label}`)
   return Object.assign(s, { project: p, texts })
 }
 
@@ -2155,6 +2155,7 @@ const manyChecks = {
     clean(s)
   }
 }
+manyChecks['long-rules-two'] = manyChecks['long-rules-many']
 
 /** How many lines of request `i` name the rule as not shown. */
 const namings = (s, i, { id }) =>
@@ -3835,6 +3836,7 @@ const planned = [
   ['resumed', [claude, codex, copilot]],
   ['both', [copilot]],
   ['long-many', [copilot]],
+  ['long-two', [copilot]],
   ...['long', 'long-both'].flatMap((name) => [
     [name, [copilot]],
     [`${name}-later`, [copilot]],
@@ -3989,11 +3991,15 @@ await agentChecks(
     ['both-session', ['kept']]
   ]
 )
-await agentChecks(
-  copilot,
-  once(() => manyLongRules(copilot)),
-  [['long-rules-many', ['kept']]]
-)
+for (const [name, sizes] of [
+  ['many', [39_840, 8_960, 8_960, 8_960, 8_960]],
+  ['two', [30_000, 15_000]]
+])
+  await agentChecks(
+    copilot,
+    once(() => manyLongRules(copilot, `long-${name}`, sizes)),
+    [[`long-rules-${name}`, ['kept']]]
+  )
 for (const beside of [false, true]) {
   const end = beside ? '-both' : ''
   await agentChecks(
