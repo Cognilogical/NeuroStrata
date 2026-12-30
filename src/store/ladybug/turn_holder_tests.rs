@@ -962,11 +962,6 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
         ),
         (
             "src/task/mod.rs",
-            "let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });",
-            "embedding a note",
-        ),
-        (
-            "src/task/mod.rs",
             "match tokio::time::timeout(budget, tokio::task::spawn_blocking(work)).await {",
             "the bounded blocking helper: its callers pass compute closures",
         ),
@@ -1066,14 +1061,9 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "a test completion held at the precheck seam while a supersede lands",
         ),
         (
-            "src/task/tests/ruling_nudge_tests.rs",
+            "src/task/tests/delivery_hook_tests.rs",
             "std::thread::spawn(move || {",
             "a test thread with its own runtime, to show hooks stay per runtime",
-        ),
-        (
-            "src/task/tests/ruling_nudge_tests.rs",
-            "tokio::spawn(async move {",
-            "a test double that clears its busy flag after a delay",
         ),
     ];
 
