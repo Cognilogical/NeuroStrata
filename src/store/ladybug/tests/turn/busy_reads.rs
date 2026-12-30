@@ -98,6 +98,31 @@ async fn shape_warnings_behind_a_held_turn_report_busy() {
     drop(held);
 }
 
+/// Rows that link to nothing need no store turn: their own warnings come
+/// back while another caller holds it.
+#[tokio::test]
+async fn shape_warnings_without_links_need_no_turn() {
+    let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+    let (_dir, store) = fresh_store().await;
+    let row = serde_json::json!({
+        "content": "", "user_id": "u", "location": "", "location_lines": "",
+        "memory_type": "fact", "metadata": {},
+    });
+    let row = SearchResult {
+        id: "a".to_string(),
+        score: 0.0,
+        payload: serde_json::from_value(row).unwrap(),
+        evidence: None,
+    };
+    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
+    drop(held);
+    assert!(
+        warnings.iter().any(|w| w["field"] == "content"),
+        "{warnings:?}"
+    );
+}
+
 /// The typed classification must not mistake an ordinary failure for a
 /// busy store: callers retry a busy store and not a broken one.
 #[test]

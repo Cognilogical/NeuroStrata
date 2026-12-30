@@ -107,100 +107,183 @@ async fn declared_targets_resolve_together_as_they_do_one_by_one() {
         .unwrap();
 }
 
-/// A failed lookup must not report good links as broken: only the links whose
-/// targets sit in a batch that could not be read are `unresolvable`.
+/// The link check reads no column it does not need: a store without
+/// `memory_type` still finds its links, while reading types fails.
 #[tokio::test]
-async fn a_failed_target_lookup_marks_only_its_own_links() {
+async fn the_link_check_reads_no_type_column() {
     let store = retired_test_store().await;
     store
         .with_conn(|conn| {
             for (id, metadata) in [("target", "{}"), ("source", r#"{"related_to": ["target"]}"#)] {
                 conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: 'fact', metadata: '{metadata}'}})"))?;
             }
-            Ok(())
-        })
-        .await
-        .unwrap();
-    assert!(store.dangling_edges("probe").await.unwrap().is_empty());
-
-    // Only the lookup of the targets reads this column.
-    store
-        .with_conn(|conn| {
+            conn.query("CREATE NODE TABLE IF NOT EXISTS LegacyIdAlias (id STRING, namespace STRING, canonical_id STRING, PRIMARY KEY (canonical_id))")?;
             conn.query("ALTER TABLE Memory DROP memory_type")?;
             Ok(())
         })
         .await
         .unwrap();
     let reply = store.dangling_edges("probe").await.unwrap();
-    let reasons: Vec<&str> = reply.iter().filter_map(|e| e["reason"].as_str()).collect();
-    assert_eq!(reasons, ["unresolvable"], "{reply:?}");
+    assert!(reply.is_empty(), "{reply:?}");
+    let wanted = [("probe".to_string(), "target".to_string())].into();
+    assert!(store.memory_types(wanted).await.is_err());
+}
 
-    // Past one batch, only the targets of the batch that failed are. A
-    // qualified target of another project is looked up as written.
+fn found_in_probe(ids: &[&str]) -> HashMap<String, Option<String>> {
+    ids.iter()
+        .map(|id| (id.to_string(), Some("probe".to_string())))
+        .collect()
+}
+
+/// A failed batch is read again one id at a time, so only the links whose
+/// own ids cannot be read are `unresolvable`. A qualified target found as
+/// written resolves even when the read of its bare path fails.
+#[tokio::test]
+async fn a_failed_target_lookup_marks_only_its_own_links() {
+    let store = retired_test_store().await;
     store
         .with_conn(|conn| {
+            use crate::traits::TargetResolution;
             let mut targets: Vec<String> = (0..TARGET_LOOKUP_BATCH)
                 .map(|i| format!("other::a{i:04}"))
                 .collect();
-            targets.push("other::zzz-lost".to_string());
+            targets.push("other::a0250-lost".to_string());
             let resolutions = resolve_declared_targets_with(
                 conn,
                 "probe",
+                Ok(0),
                 targets.iter().map(String::as_str),
-                // The table is broken by now: answer the other batches here.
                 |_, batch| {
-                    if batch.iter().any(|id| id.as_str() == "other::zzz-lost") {
+                    if batch.contains(&"other::a0250-lost") {
                         anyhow::bail!("this batch failed");
                     }
                     Ok(HashMap::new())
                 },
             );
             for target in &targets {
-                let failed = matches!(
-                    resolutions[target.as_str()],
-                    crate::traits::TargetResolution::Failed(_)
-                );
-                assert_eq!(failed, target == "other::zzz-lost", "{target}");
+                let failed = matches!(resolutions[target.as_str()], TargetResolution::Failed(_));
+                assert_eq!(failed, target == "other::a0250-lost", "{target}");
             }
 
-            // A qualified target found as written resolves even when the batch
-            // with its bare path failed, as its own lookup stopped at the
-            // exact id. One not found there still fails on that batch.
-            let mut targets: Vec<String> = (0..TARGET_LOOKUP_BATCH)
-                .map(|i| format!("pm{i:04}"))
-                .collect();
-            targets.extend(["probe::plain.rs", "probe::x/plain.rs"].map(str::to_string));
+            let targets = ["probe::plain.rs", "probe::x/plain.rs", "y/z.rs"];
             let resolutions = resolve_declared_targets_with(
                 conn,
                 "probe",
-                targets.iter().map(String::as_str),
+                Ok(0),
+                targets.into_iter(),
                 |_, batch| {
-                    let has = |wanted: &str| batch.iter().any(|id| id.as_str() == wanted);
-                    assert!(!(has("plain.rs") && has("probe::plain.rs")), "one batch");
-                    if has("plain.rs") {
+                    if batch.contains(&"plain.rs") {
                         anyhow::bail!("this batch failed");
                     }
-                    let mut found = HashMap::new();
-                    if has("probe::plain.rs") {
-                        found.insert(
-                            "probe::plain.rs".to_string(),
-                            LinkedNode {
-                                namespace: Some("probe".to_string()),
-                                memory_type: "file".to_string(),
-                            },
-                        );
-                    }
-                    Ok(found)
+                    Ok(found_in_probe(&["probe::plain.rs", "z.rs"])
+                        .into_iter()
+                        .filter(|(id, _)| batch.contains(&id.as_str()))
+                        .collect())
                 },
             );
             assert!(matches!(
                 &resolutions["probe::plain.rs"],
-                crate::traits::TargetResolution::Resolved(id) if id == "probe::plain.rs"
+                TargetResolution::Resolved(id) if id == "probe::plain.rs"
             ));
             assert!(matches!(
                 resolutions["probe::x/plain.rs"],
-                crate::traits::TargetResolution::Failed(_)
+                TargetResolution::Failed(_)
             ));
+            assert!(matches!(
+                &resolutions["y/z.rs"],
+                TargetResolution::Resolved(id) if id == "z.rs"
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// A qualified target found as written is not expanded into paths: a long
+/// one costs one id, not one per suffix.
+#[tokio::test]
+async fn a_qualified_target_found_as_written_reads_one_id() {
+    let store = retired_test_store().await;
+    let long = format!("probe::{}x.rs", "a/".repeat(2000));
+    store
+        .with_conn(move |conn| {
+            let read = std::cell::Cell::new(0);
+            let resolutions = resolve_declared_targets_with(
+                conn,
+                "probe",
+                Ok(3),
+                [long.as_str()].into_iter(),
+                |_, batch| {
+                    read.set(read.get() + batch.len());
+                    Ok(found_in_probe(&[long.as_str()]))
+                },
+            );
+            assert!(matches!(
+                &resolutions[long.as_str()],
+                crate::traits::TargetResolution::Resolved(id) if *id == long
+            ));
+            assert_eq!(read.get(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// When the active generation cannot be read, a target that needs it fails;
+/// one settled as written does not.
+#[tokio::test]
+async fn a_failed_generation_read_fails_only_the_targets_that_need_it() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            use crate::traits::TargetResolution;
+            let resolutions = resolve_declared_targets_with(
+                conn,
+                "probe",
+                Err("generation read failed".to_string()),
+                ["probe::kept", "other::gone", "src/a.rs", "probe::src/b.rs"].into_iter(),
+                |_, batch| {
+                    Ok(found_in_probe(&["probe::kept"])
+                        .into_iter()
+                        .filter(|(id, _)| batch.contains(&id.as_str()))
+                        .collect())
+                },
+            );
+            assert!(matches!(resolutions["probe::kept"], TargetResolution::Resolved(_)));
+            assert!(matches!(resolutions["other::gone"], TargetResolution::Missing));
+            for target in ["src/a.rs", "probe::src/b.rs"] {
+                assert!(
+                    matches!(&resolutions[target], TargetResolution::Failed(e) if e == "generation read failed"),
+                    "{target}: {:?}",
+                    resolutions[target]
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// The keyed lookup reads the table on its primary key, not with a scan.
+#[tokio::test]
+async fn link_targets_are_looked_up_on_the_primary_key() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            for i in 0..50 {
+                conn.query(&format!("CREATE (:Memory {{id: 'n{i}', namespace: 'probe', memory_type: 'fact', metadata: '{{}}'}})"))?;
+            }
+            let query = keyed_lookup_query(&["n1", "n2"], "b.namespace");
+            let mut plan = String::new();
+            for row in conn.query(&format!("EXPLAIN {query}"))? {
+                for cell in row.row_result()? {
+                    plan.push_str(&format!("{cell}\n"));
+                }
+            }
+            assert!(
+                plan.contains("QUERY_PRIMARY_KEY_LOOKUP") && !plan.contains("SCAN_NODE_TABLE"),
+                "{plan}"
+            );
             Ok(())
         })
         .await
@@ -336,4 +419,38 @@ fn a_short_id_names_one_id_as_counting_them_all_does() {
         answers.insert(counted);
     }
     assert_eq!(answers.len(), 2, "both answers occur");
+}
+
+/// Types are read past one batch: rows in the first and the last are found.
+#[tokio::test]
+async fn memory_types_are_read_past_one_batch() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            for (id, kind) in [("aaa-first", "fact"), ("zzz-last", "rule")] {
+                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: '{kind}', content: '', metadata: '{{}}', embedding: CAST([0.1, 0.1, 0.1, 0.1] AS FLOAT[4])}})"))?;
+            }
+            conn.query("CREATE NODE TABLE IF NOT EXISTS LegacyIdAlias (id STRING, namespace STRING, canonical_id STRING, PRIMARY KEY (canonical_id))")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut wanted: std::collections::BTreeSet<(String, String)> = (0..TARGET_LOOKUP_BATCH + 100)
+        .map(|i| ("probe".to_string(), format!("m{i:04}")))
+        .collect();
+    wanted.insert(("probe".to_string(), "aaa-first".to_string()));
+    wanted.insert(("probe".to_string(), "zzz-last".to_string()));
+    let types = store.memory_types(wanted).await.unwrap();
+    let expected: HashMap<(String, String), String> = [
+        (
+            ("probe".to_string(), "aaa-first".to_string()),
+            "fact".to_string(),
+        ),
+        (
+            ("probe".to_string(), "zzz-last".to_string()),
+            "rule".to_string(),
+        ),
+    ]
+    .into();
+    assert_eq!(types, expected);
 }

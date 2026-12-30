@@ -5,12 +5,12 @@ use super::escape_ladybug_string;
 use super::estimate_bulk_delete_bytes;
 use super::estimate_maintenance_wal_bytes;
 use super::exact_target_exists;
-use super::existing_nodes;
 use super::hygiene_partial_error;
 use super::hygiene_repair_chunk;
 use super::hygiene_target_resolves;
 use super::is_archived;
 use super::is_retired_at;
+use super::linked_nodes;
 use super::parse_metadata_or_warn;
 use super::plan_hygiene_row;
 use super::reject_embedded_namespace;
@@ -1273,10 +1273,15 @@ impl LadybugStore {
         &self,
         wanted: HashSet<(String, String)>,
     ) -> Result<HashMap<(String, String), String>> {
+        // Nothing to read takes no turn, so a busy store cannot hold up
+        // warnings that need no target.
+        if wanted.is_empty() {
+            return Ok(HashMap::new());
+        }
         self.with_conn(move |conn| {
             let ids: std::collections::BTreeSet<String> =
                 wanted.iter().map(|(_, id)| id.clone()).collect();
-            Ok(existing_nodes(conn, &ids)?
+            Ok(linked_nodes(conn, &ids)?
                 .into_iter()
                 .filter_map(|(id, node)| Some(((node.namespace?, id), node.memory_type)))
                 .filter(|(key, _)| wanted.contains(key))
