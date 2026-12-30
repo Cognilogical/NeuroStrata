@@ -213,6 +213,35 @@ async fn an_override_reason_is_saved_on_one_line() {
 }
 
 #[tokio::test]
+async fn a_secret_split_by_a_control_character_is_named_in_the_reply() {
+    let store = store_with_namespace("MyProj").await;
+    create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work"}),
+    )
+    .await;
+    let reply = create(
+        &store,
+        json!({
+            "namespace": "MyProj",
+            "title": "alpha work again",
+            "create_anyway": "differs; password\u{1b}= Q7vR2mL9xK4pZ8nW3tY6bH1cJ5"
+        }),
+    )
+    .await;
+    assert_eq!(reply["created"], json!(true), "{reply}");
+    let named = reply["redactions"].as_array().cloned().unwrap_or_default();
+    assert!(!named.is_empty(), "the reply names the redaction: {reply}");
+    let (_, row) = store
+        .get("MyProj", reply["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = row.metadata["task"]["history"].to_string();
+    assert!(!saved.contains("Q7vR2mL9xK4pZ8nW3tY6bH1cJ5"), "{saved}");
+}
+
+#[tokio::test]
 async fn override_attribution_normalizes_the_session() {
     let store = store_with_namespace("MyProj").await;
     for (session, title) in [(" ses-b ", "beta work"), ("   ", "alpha work")] {
