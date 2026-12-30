@@ -526,4 +526,90 @@ list_case exact 0 'retention::gate::tests::budget_verified_ok -- --exact --test-
 list_case exact-partial 1 'budget_verified_ok -- --exact --test-threads=1'
 list_case skipped 1 'budget_verified -- --skip budget_verified_ok --test-threads=1'
 
+# --check-names must resolve each (kind, target) executable once via cargo
+# --no-run --message-format=json and pass filters/--exact/--skip straight to it.
+fake_cargo_dir="$tmp/fake-cargo"
+mkdir -p "$fake_cargo_dir"
+fake_exe="$tmp/fake-test-bin.sh"
+cat > "$fake_exe" <<'SH'
+#!/usr/bin/env bash
+set -eu
+exact=0
+ignored=0
+skip=""
+filters=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --list|--test-threads=*) shift ;;
+    --exact) exact=1; shift ;;
+    --ignored) ignored=1; shift ;;
+    --skip) skip=${2:-}; shift 2 ;;
+    *) filters+=("$1"); shift ;;
+  esac
+done
+[ "$ignored" -eq 0 ] && all=("m::alpha" "m::beta") || all=()
+for t in ${all[@]+"${all[@]}"}; do
+  [ -n "$skip" ] && [[ "$t" == *"$skip"* ]] && continue
+  keep=1
+  if [ "${#filters[@]}" -gt 0 ]; then
+    keep=0
+    for f in "${filters[@]}"; do
+      if [ "$exact" -eq 1 ]; then
+        [ "$t" = "$f" ] && keep=1
+      else
+        [[ "$t" == *"$f"* ]] && keep=1
+      fi
+    done
+  fi
+  [ "$keep" -eq 1 ] && printf '%s: test\n' "$t"
+done
+printf '\n0 tests, 0 benchmarks\n'
+SH
+chmod +x "$fake_exe"
+cat > "$fake_cargo_dir/cargo" <<SH
+#!/usr/bin/env bash
+set -eu
+printf '%s\n' "\$*" >> "$tmp/fake-cargo.log"
+kind=""
+target=""
+prev=""
+for tok in "\$@"; do
+  if [ "\$prev" = "--bin" ]; then kind="bin"; target=\$tok
+  elif [ "\$prev" = "--test" ]; then kind="test"; target=\$tok
+  fi
+  prev=\$tok
+done
+if [ "\$target" = "missing_bin" ]; then
+  echo "error: no bin target named missing_bin" >&2
+  exit 101
+fi
+if [ "\$target" = "no_exe_bin" ]; then
+  printf '{"reason":"compiler-artifact","target":{"name":"other","kind":["bin"]},"executable":"/nope"}\n'
+  exit 0
+fi
+printf '{"reason":"compiler-artifact","target":{"name":"%s","kind":["%s"]},"executable":"%s"}\n' "\$target" "\$kind" "$fake_exe"
+SH
+chmod +x "$fake_cargo_dir/cargo"
+: > "$tmp/fake-cargo.log"
+jq -n '{version:1,suites:{
+  s1:{commands:["cargo test --locked --bin demo m::alpha -- --exact --test-threads=1","cargo test --locked --bin demo m:: -- --skip m::alpha --test-threads=1"],tests:["m::alpha","m::beta"]},
+  s2:{commands:["cargo test --locked --bin demo m::beta -- --test-threads=1"],tests:["m::beta"]}
+}}' > "$tmp/cache-registry.json"
+PATH="$fake_cargo_dir:$PATH" EVAL_REGISTRY="$tmp/cache-registry.json" \
+  bash "$root/scripts/remediation-eval.sh" --check-names >"$tmp/cache.out" 2>&1 \
+  || fail "cached check-names failed: $(cat "$tmp/cache.out")"
+cargo_calls=$(wc -l < "$tmp/fake-cargo.log" | tr -d ' ')
+[ "$cargo_calls" -eq 1 ] || fail "cached check-names invoked cargo $cargo_calls times, want 1: $(cat "$tmp/fake-cargo.log")"
+
+jq -n '{version:1,suites:{bad:{commands:["cargo test --locked --bin missing_bin"],tests:["m::alpha"]}}}' > "$tmp/cache-missing.json"
+if PATH="$fake_cargo_dir:$PATH" EVAL_REGISTRY="$tmp/cache-missing.json" \
+  bash "$root/scripts/remediation-eval.sh" --check-names >"$tmp/cache-missing.out" 2>&1; then
+  fail "cached check-names passed when cargo failed for missing_bin"
+fi
+jq -n '{version:1,suites:{bad:{commands:["cargo test --locked --bin no_exe_bin"],tests:["m::alpha"]}}}' > "$tmp/cache-noexe.json"
+if PATH="$fake_cargo_dir:$PATH" EVAL_REGISTRY="$tmp/cache-noexe.json" \
+  bash "$root/scripts/remediation-eval.sh" --check-names >"$tmp/cache-noexe.out" 2>&1; then
+  fail "cached check-names passed when no matching executable was emitted"
+fi
+
 echo "remediation-eval self-test: PASS"

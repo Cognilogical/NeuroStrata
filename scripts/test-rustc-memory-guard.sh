@@ -255,22 +255,51 @@ test_cargo_config_sets_two_jobs_and_wrapper() {
 }
 
 # Parse workflow step blocks (any indentation) and verify that every step containing
-# RUSTC_WRAPPER= also contains the exact non-Linux condition. Require at least one
-# such matching block per workflow.
+# RUSTC_WRAPPER= either carries the exact non-Linux matrix condition or runs inside
+# a job whose literal runs-on: is macos-* or windows-*. Require at least one valid
+# step per workflow.
+validate_wrapper_step() {
+    local block="$1" job_runs_on="$2"
+    if [[ "$block" == *"if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')"* ]]; then
+        return 0
+    fi
+    if [[ "$job_runs_on" =~ ^(macos|windows)-[A-Za-z0-9._-]+$ ]]; then
+        return 0
+    fi
+    echo "ERROR: step with RUSTC_WRAPPER missing non-Linux condition (runs-on: ${job_runs_on:-<unset>})" >&2
+    return 1
+}
+
 check_workflow_steps() {
     local workflow="$1"
-    local block="" in_block=0 found=0 line
+    local block="" in_block=0 found=0 job_runs_on="" line raw_runs
     while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^\ \ [a-zA-Z0-9_-]+:[[:space:]]*$ ]]; then
+            if (( in_block )) && [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
+                validate_wrapper_step "$block" "$job_runs_on" || return 1
+                found=1
+            fi
+            in_block=0
+            block=""
+            job_runs_on=""
+            continue
+        fi
+        if (( ! in_block )) && [[ "$line" =~ ^[[:space:]]{4}runs-on:[[:space:]]*(.+)$ ]]; then
+            raw_runs="${BASH_REMATCH[1]}"
+            raw_runs="${raw_runs%%#*}"
+            raw_runs="${raw_runs#"${raw_runs%%[![:space:]]*}"}"
+            raw_runs="${raw_runs%"${raw_runs##*[![:space:]]}"}"
+            raw_runs="${raw_runs#\'}"
+            raw_runs="${raw_runs%\'}"
+            raw_runs="${raw_runs#\"}"
+            raw_runs="${raw_runs%\"}"
+            job_runs_on="$raw_runs"
+            continue
+        fi
         if [[ "$line" =~ ^[[:space:]]*-[[:space:]]+name: ]]; then
-            if (( in_block )); then
-                if [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
-                    if [[ "$block" != *"if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')"* ]]; then
-                        echo "ERROR: step with RUSTC_WRAPPER missing non-Linux condition" >&2
-                        return 1
-                    else
-                        found=1
-                    fi
-                fi
+            if (( in_block )) && [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
+                validate_wrapper_step "$block" "$job_runs_on" || return 1
+                found=1
             fi
             in_block=1
             block="$line"
@@ -279,15 +308,9 @@ check_workflow_steps() {
         fi
     done < "$workflow"
 
-    if (( in_block )); then
-        if [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
-            if [[ "$block" != *"if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')"* ]]; then
-                echo "ERROR: step with RUSTC_WRAPPER missing non-Linux condition" >&2
-                return 1
-            else
-                found=1
-            fi
-        fi
+    if (( in_block )) && [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
+        validate_wrapper_step "$block" "$job_runs_on" || return 1
+        found=1
     fi
 
     if (( ! found )); then
@@ -313,22 +336,67 @@ test_windows_override_in_workflows_and_buildps1() {
         [ "$line_override" -lt "$line_build" ] || { echo "$file: RUSTC_WRAPPER= not before cargo build"; return 1; }
     done
 
-    # Negative proof: synthetic workflow with RUSTC_WRAPPER and non-Linux condition in
-    # different steps must be rejected by the parser.
-    local neg_workflow="$REPO_ROOT/.github/workflows/test_negative_override.yml"
-    cat > "$neg_workflow" <<'EOF'
+    # Negative proof: separated step and condition must be rejected.
+    local tmp_wf
+    tmp_wf=$(mktemp -p /var/tmp ns-wrapper-wf.XXXXXX.yml)
+    cat > "$tmp_wf" <<'EOF'
 - name: Set wrapper
   run: echo "RUSTC_WRAPPER=foo" >> $GITHUB_ENV
 - name: Windows only
   if: startsWith(matrix.os, 'windows')
   run: echo windows
 EOF
-    if check_workflow_steps "$neg_workflow"; then
-        rm -f "$neg_workflow"
+    if check_workflow_steps "$tmp_wf"; then
+        rm -f "$tmp_wf"
         echo "Negative proof failed: parser accepted separated steps" >&2
         return 1
     fi
-    rm -f "$neg_workflow"
+
+    # Negative proof: ubuntu-latest job with unconditioned RUSTC_WRAPPER= must be rejected.
+    cat > "$tmp_wf" <<'EOF'
+jobs:
+  linux-bad:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set wrapper
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+EOF
+    if check_workflow_steps "$tmp_wf"; then
+        rm -f "$tmp_wf"
+        echo "Negative proof failed: parser accepted ubuntu-latest unconditioned RUSTC_WRAPPER=" >&2
+        return 1
+    fi
+
+    # Negative proof: matrix job with unconditioned RUSTC_WRAPPER= must be rejected.
+    cat > "$tmp_wf" <<'EOF'
+jobs:
+  matrix-bad:
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Set wrapper
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+EOF
+    if check_workflow_steps "$tmp_wf"; then
+        rm -f "$tmp_wf"
+        echo "Negative proof failed: parser accepted matrix unconditioned RUSTC_WRAPPER=" >&2
+        return 1
+    fi
+
+    # Positive proof: dedicated macos-15 job may disable RUSTC_WRAPPER= without a matrix if.
+    cat > "$tmp_wf" <<'EOF'
+jobs:
+  macos-watcher:
+    runs-on: macos-15
+    steps:
+      - name: Set wrapper
+        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+EOF
+    if ! check_workflow_steps "$tmp_wf"; then
+        rm -f "$tmp_wf"
+        echo "Positive proof failed: parser rejected macos-15 RUSTC_WRAPPER=" >&2
+        return 1
+    fi
+    rm -f "$tmp_wf"
 
     buildps1="$REPO_ROOT/scripts/build.ps1"
     [ -f "$buildps1" ] || { echo "Missing $buildps1"; return 1; }

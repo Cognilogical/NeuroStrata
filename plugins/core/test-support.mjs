@@ -36,6 +36,7 @@ function createMockDaemonServer({
   ledger = null,
   oldPlanner = false,
   taskListMode = 'ok',
+  taskListHandler = null,
   conceptualBridges = null,
   goldenRulesPrompt = null
 } = {}) {
@@ -144,7 +145,16 @@ function createMockDaemonServer({
           }
           if (name === 'neurostrata_task_list') {
             counters.taskList++
-            counters.taskListArgs.push(params.arguments ?? {})
+            const args = params.arguments ?? {}
+            counters.taskListArgs.push(args)
+            if (typeof taskListHandler === 'function') {
+              respond({
+                content: [
+                  { type: 'text', text: JSON.stringify(taskListHandler(args)) }
+                ]
+              })
+              return
+            }
             if (taskListMode === 'rpc-error') {
               respond(null, { code: -32000, message: 'task_list exploded' })
               return
