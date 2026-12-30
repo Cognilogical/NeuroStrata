@@ -5,11 +5,6 @@
 use super::*;
 
 const NS: &str = "MyProj";
-const RULE_KEYS: [&str; 3] = [
-    "golden_rules",
-    "golden_rule_sources",
-    "subagent_prompt_injection",
-];
 const SID: &str = "s1";
 const CURRENT_BUNDLE: &str = "export const RULES_FROM_DAEMON = true;\n";
 /// The rules every store here holds, as an old plugin reads them.
@@ -172,14 +167,19 @@ fn put_old_fields(root: &std::path::Path) -> Value {
     file
 }
 
-/// The write left the current rules, and nothing of an older daemon's fields.
-fn assert_rules_saved(root: &std::path::Path, step: &str) {
+/// The write left the current rules, the block of `active_task` (none without
+/// one), and nothing of an older daemon's fields.
+fn assert_rules_saved(root: &std::path::Path, active_task: Option<&str>, step: &str) {
     let file = stored_session(root);
     assert_current_lines(&file, step);
-    assert_ne!(
-        file["subagent_prompt_injection"], "### an old brief",
-        "{step}"
-    );
+    let block = file
+        .get("subagent_prompt_injection")
+        .and_then(Value::as_str);
+    match active_task {
+        Some(id) => assert!(block.is_some_and(|b| b.contains(id)), "{step}: {file}"),
+        None => assert_eq!(block, None, "{step}: {file}"),
+    }
+    assert_ne!(block, Some("### an old brief"), "{step}");
     assert_other_fields(&file, step);
 }
 
@@ -237,19 +237,19 @@ fn a_write_saves_the_current_rules() {
 
         put_old_fields(root);
         claim_from(&store, &id, "s1", root).await;
-        assert_rules_saved(root, "claim");
+        assert_rules_saved(root, Some(&id), "claim");
         assert_eq!(stored_session(root)["task_id"], json!(id));
 
         put_old_fields(root);
         note_on(&store, &id, "s1", "Next: write the parser").await;
-        assert_rules_saved(root, "note");
+        assert_rules_saved(root, Some(&id), "note");
         let file = stored_session(root);
         assert_eq!(file["handoff_note"], json!("Next: write the parser"));
 
         put_old_fields(root);
         let args = json!({ "project_root": root.to_string_lossy() });
         refresh_session_file_after_memory_mutation(&store, NS, &args).await;
-        assert_rules_saved(root, "memory change");
+        assert_rules_saved(root, Some(&id), "memory change");
 
         let before = put_old_fields(root);
         let args = json!({
@@ -265,7 +265,7 @@ fn a_write_saves_the_current_rules() {
             "status": "in_progress", "worktree": root.to_string_lossy()
         });
         handle_task_update(args, emb(), store.clone()).await;
-        assert_rules_saved(root, "an update that claims");
+        assert_rules_saved(root, Some(&id), "an update that claims");
         assert_eq!(stored_session(root)["sessions"]["s1"]["task_id"], json!(id));
 
         let before = put_old_fields(root);
@@ -303,7 +303,7 @@ fn a_session_start_and_a_proof_write_save_the_rules() {
             )
             .await;
         }
-        assert_rules_saved(root, "session start");
+        assert_rules_saved(root, Some(&id), "session start");
         assert_eq!(
             stored_session(root)["sessions"]["s-new"]["task_id"],
             json!(id)
@@ -312,7 +312,7 @@ fn a_session_start_and_a_proof_write_save_the_rules() {
         let start = git_checkout();
         put_old_fields(start.path());
         assert!(write_session_proof(&store, start.path(), NS, &[id.as_str()], "s-new").await);
-        assert_rules_saved(start.path(), "proof");
+        assert_rules_saved(start.path(), None, "proof");
     });
 }
 
@@ -367,7 +367,7 @@ fn an_old_bundle_is_refreshed_in_the_same_write() {
             }
             assert!(current(root), "{step}");
             if step == "claim" {
-                assert_rules_saved(root, step);
+                assert_rules_saved(root, Some(&id), step);
             } else {
                 assert_lines_untouched(root, &before, step);
             }
@@ -421,7 +421,7 @@ fn a_failed_refresh_keeps_the_lines() {
         assert!(file.get("task_id").is_none(), "{file}");
         assert_eq!(codex(), OLD_BUNDLE, "a later write ran the refresh again");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), OLD_BUNDLE);
-        let warnings = logs.text().matches("keeps its Golden Rule lines").count();
+        let warnings = logs.text().matches("plugin was not refreshed").count();
         assert_eq!(warnings, 1, "{}", logs.text());
 
         // Ten minutes after a failure the refresh is tried again, once.
@@ -437,7 +437,7 @@ fn a_failed_refresh_keeps_the_lines() {
         put_bundle(root, "claude", CURRENT_BUNDLE);
         let args = json!({ "project_root": root.to_string_lossy() });
         refresh_session_file_after_memory_mutation(&store, NS, &args).await;
-        assert_rules_saved(root, "after a later refresh");
+        assert_rules_saved(root, None, "after a later refresh");
     });
 }
 
@@ -538,7 +538,7 @@ fn a_runner_that_cannot_be_written_keeps_the_lines() {
         let id = create_task(&store, NS, "the work", 2).await;
         claim_from(&store, &id, "s1", root).await;
         assert!(current(root));
-        assert_rules_saved(root, "claim");
+        assert_rules_saved(root, Some(&id), "claim");
 
         // A folder in the runner's place cannot be replaced. The bundle is
         // left old beside it, by this refresh and by a snapshot's.
@@ -580,7 +580,11 @@ fn a_worktree_without_a_bundle_keeps_lines_for_the_main_checkouts_old_plugin() {
 
         put_bundle(&main, "claude", CURRENT_BUNDLE);
         note_on(&store, &id, "s1", "Next: write the parser").await;
-        assert_rules_saved(&linked, "once the main checkout's plugin is current");
+        assert_rules_saved(
+            &linked,
+            Some(&id),
+            "once the main checkout's plugin is current",
+        );
         assert!(!linked.join(".NeuroStrata/plugins").exists());
     });
 }
@@ -654,9 +658,9 @@ fn a_plugin_that_may_still_run_keeps_the_lines() {
             assert_current_lines(&stored_session(&main), harness);
             age_bundle(&main, harness, 8);
             note_on(&store, &id, "s1", "Next: write the lexer").await;
-            assert_rules_saved(&main, harness);
+            assert_rules_saved(&main, Some(&id), harness);
             refresh_session_file_after_memory_mutation(&store, NS, &args).await;
-            assert_rules_saved(&linked, harness);
+            assert_rules_saved(&linked, None, harness);
         }
         // A completion decides it the same way, and leaves the lines as they are.
         put_bundle(&main, "opencode", CURRENT_BUNDLE);
@@ -668,7 +672,7 @@ fn a_plugin_that_may_still_run_keeps_the_lines() {
         assert!(file.get("task_id").is_none(), "{file}");
         assert_eq!(file["golden_rules"], before["golden_rules"]);
         assert!(
-            !logs.text().contains("Golden Rule lines"),
+            !logs.text().contains("plugin was not refreshed"),
             "{}",
             logs.text()
         );

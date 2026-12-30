@@ -5837,7 +5837,7 @@ async fn refresh_plugins_serving(root: &std::path::Path) {
     tracing::warn!(
         path = %root.display(),
         reason = %reason,
-        "an old NeuroStrata plugin was not refreshed; the session file keeps its Golden Rule lines"
+        "an old NeuroStrata plugin was not refreshed"
     );
 }
 
