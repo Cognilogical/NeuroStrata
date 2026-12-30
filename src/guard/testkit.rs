@@ -100,6 +100,11 @@ pub struct MockStore {
     /// without consulting rows; `None` computes from rows (the default). Used
     /// to model a stale or unanswerable existence probe deterministically.
     any_metadata_contains_result: Mutex<Option<Option<bool>>>,
+    /// The `exclude` list of each `list_excluding_types` call, in order, so a
+    /// handler test can check that the type filter went to the store.
+    excluding_types_calls: Mutex<Vec<Vec<String>>>,
+    /// Toggle to make `list_excluding_types` fail as a store read error would.
+    excluding_types_fails: Mutex<bool>,
 }
 
 impl MockStore {
@@ -125,6 +130,8 @@ impl MockStore {
             snapshot_fails: Mutex::new(false),
             snapshot_failures_remaining: AtomicUsize::new(0),
             any_metadata_contains_result: Mutex::new(None),
+            excluding_types_calls: Mutex::new(Vec::new()),
+            excluding_types_fails: Mutex::new(false),
         }
     }
 
@@ -217,9 +224,23 @@ impl MockStore {
         self.get_calls.load(Ordering::SeqCst)
     }
 
-    /// The number of `list` calls this store has served.
+    /// The number of whole-namespace reads (`list` and
+    /// `list_excluding_types`) this store has served.
     pub fn list_calls(&self) -> usize {
         self.list_calls.load(Ordering::SeqCst)
+    }
+
+    /// The `exclude` list of each `list_excluding_types` call so far.
+    pub(crate) fn excluding_types_calls(&self) -> Vec<Vec<String>> {
+        self.excluding_types_calls
+            .lock()
+            .expect("mock store lock")
+            .clone()
+    }
+
+    /// Configure whether `list_excluding_types` should fail.
+    pub(crate) fn set_excluding_types_fails(&self, fails: bool) {
+        *self.excluding_types_fails.lock().expect("mock store lock") = fails;
     }
 
     /// The number of `upsert` calls this store has served.
@@ -566,6 +587,62 @@ impl VectorStore for MockStore {
                     .map(|text| text.contains(needle))
                     .unwrap_or(true)
         })))
+    }
+
+    /// The trait default's filter, without going through `list`; it records
+    /// each call's `exclude` list and can fail, either by its own switch or by
+    /// a [`Self::fail_list`] failure armed for a type this read can return: one
+    /// not in `exclude`, or any type when `unless_metadata_mentions` can bring
+    /// excluded rows back. It
+    /// still counts in [`Self::list_calls`], since it reads the whole
+    /// namespace as the default's `list` call did.
+    async fn list_excluding_types(
+        &self,
+        namespace: &str,
+        exclude: &[&str],
+        unless_metadata_mentions: &[&str],
+    ) -> Result<Vec<SearchResult>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        self.excluding_types_calls
+            .lock()
+            .expect("mock store lock")
+            .push(exclude.iter().map(|t| t.to_string()).collect());
+        if *self.excluding_types_fails.lock().expect("mock store lock") {
+            anyhow::bail!("mock list_excluding_types failure");
+        }
+        if let Some((ns, listed_type, failure, left)) =
+            self.list_failure.lock().expect("mock store lock").as_mut()
+        {
+            let can_return =
+                !exclude.contains(&listed_type.as_str()) || !unless_metadata_mentions.is_empty();
+            if ns == namespace && can_return && *left > 0 {
+                *left -= 1;
+                return Err(match failure {
+                    ListFailure::Busy => {
+                        crate::store::ladybug::StoreBusy::for_tests("listing rows", false)
+                    }
+                    ListFailure::Other => anyhow::anyhow!("mock list failure"),
+                });
+            }
+        }
+        let rows = self.rows.lock().expect("mock store lock");
+        Ok(rows
+            .iter()
+            .filter(|r| r.namespace == namespace)
+            .filter(|r| {
+                if !exclude.contains(&r.payload.memory_type.as_str()) {
+                    return true;
+                }
+                let text = r.payload.metadata.to_string();
+                unless_metadata_mentions.iter().any(|n| text.contains(n))
+            })
+            .map(|r| SearchResult {
+                id: r.id.clone(),
+                score: 0.0,
+                payload: r.payload.clone(),
+                evidence: None,
+            })
+            .collect())
     }
 
     async fn list(
