@@ -456,3 +456,203 @@ fn an_override_is_never_the_handoff_or_a_ruling() {
     };
     assert_eq!(latest_task_note(&payload), None);
 }
+
+#[tokio::test]
+async fn an_override_reason_is_never_a_related_ruling() {
+    let store = store_with_namespace("MyProj").await;
+    let reader = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "beta work", "labels": ["y"]}),
+    )
+    .await;
+    let reader = reader["id"].as_str().unwrap().to_string();
+    // The reason reads as a ruling on its own; as an override it is not one.
+    let other = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work", "labels": ["y"],
+            "create_anyway": SLOW_CI_RULING}),
+    )
+    .await;
+    assert_eq!(other["created"], json!(true), "{other}");
+    let other = other["id"].as_str().unwrap().to_string();
+    add_dated_note(
+        &store,
+        &other,
+        "Owner: decided to keep the release freeze",
+        1,
+    )
+    .await;
+    let rows = store.list("MyProj", None, Some("task")).await.unwrap();
+    let rulings = assemble_related_rulings(&rows, "MyProj", &reader).unwrap();
+    let text = serde_json::to_string(&rulings).unwrap();
+    assert!(text.contains("release freeze"), "the plain ruling: {text}");
+    assert!(!text.contains("create_anyway"), "{text}");
+    assert!(!text.contains("fork CI"), "{text}");
+}
+
+/// Wraps a real store and fails the task-scope nearest lookup, as a store
+/// fault or an exceeded read budget would.
+struct LookupFailingStore {
+    inner: Arc<dyn VectorStore>,
+}
+
+impl crate::traits::AsAny for LookupFailingStore {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl VectorStore for LookupFailingStore {
+    async fn init(&self, ns: &str) -> anyhow::Result<()> {
+        self.inner.init(ns).await
+    }
+    fn task_store(&self) -> Option<&dyn crate::traits::TaskStore> {
+        self.inner.task_store()
+    }
+    async fn active_generation_snapshot(
+        &self,
+        ns: &str,
+    ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+        self.inner.active_generation_snapshot(ns).await
+    }
+    async fn upsert(
+        &self,
+        ns: &str,
+        id: &str,
+        v: Vec<f32>,
+        p: MemoryPayload,
+    ) -> anyhow::Result<crate::traits::UpsertReport> {
+        self.inner.upsert(ns, id, v, p).await
+    }
+    async fn commit_action_batch(
+        &self,
+        ns: &str,
+        batch: crate::rdf::action::ActionWriteSet,
+    ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+        self.inner.commit_action_batch(ns, batch).await
+    }
+    async fn search(
+        &self,
+        ns: &str,
+        v: Vec<f32>,
+        l: usize,
+        it: bool,
+        ia: bool,
+    ) -> anyhow::Result<Vec<SearchResult>> {
+        self.inner.search(ns, v, l, it, ia).await
+    }
+    async fn nearest_by_raw_distance(
+        &self,
+        ns: &str,
+        v: Vec<f32>,
+        q: crate::traits::RawDistanceQuery,
+    ) -> anyhow::Result<Vec<crate::traits::RawDistanceCandidate>> {
+        if matches!(q.scope, crate::traits::DedupCandidateScope::Task) {
+            anyhow::bail!("injected task lookup failure");
+        }
+        self.inner.nearest_by_raw_distance(ns, v, q).await
+    }
+    async fn find_active_exact_content(
+        &self,
+        ns: &str,
+        content: &str,
+        scope: crate::traits::DedupCandidateScope,
+    ) -> anyhow::Result<Vec<crate::traits::ExactContentCandidate>> {
+        self.inner
+            .find_active_exact_content(ns, content, scope)
+            .await
+    }
+    async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+        self.inner.delete(ns, id).await
+    }
+    async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
+        self.inner.clear_ingested(ns).await
+    }
+    async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
+        self.inner.relink_edges(ns, sk).await
+    }
+    async fn list(
+        &self,
+        ns: &str,
+        user_id: Option<&str>,
+        memory_type: Option<&str>,
+    ) -> anyhow::Result<Vec<SearchResult>> {
+        self.inner.list(ns, user_id, memory_type).await
+    }
+    async fn get(&self, ns: &str, id: &str) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+        self.inner.get(ns, id).await
+    }
+    async fn relocate(
+        &self,
+        id: &str,
+        from: &str,
+        to: &str,
+    ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+        self.inner.relocate(id, from, to).await
+    }
+    async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+        self.inner.list_namespaces().await
+    }
+    async fn export_graph(
+        &self,
+        include_retired: bool,
+        include_archived: bool,
+        project_contexts: &HashMap<String, std::path::PathBuf>,
+        anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+    ) -> anyhow::Result<Value> {
+        self.inner
+            .export_graph(
+                include_retired,
+                include_archived,
+                project_contexts,
+                anchor_override,
+            )
+            .await
+    }
+    async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+        self.inner.increment_access_count(ns, id).await
+    }
+    async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+        self.inner.export_database(dir).await
+    }
+    async fn checkpoint(&self) -> anyhow::Result<()> {
+        self.inner.checkpoint().await
+    }
+    async fn list_marked_registry_rows(
+        &self,
+        ns: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<SearchResult>> {
+        self.inner.list_marked_registry_rows(ns, limit).await
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[tokio::test]
+async fn a_failed_lookup_still_creates_once_with_the_fixed_message() {
+    let inner = store_with_namespace("MyProj").await;
+    create(
+        &inner,
+        json!({"namespace": "MyProj", "title": "alpha work"}),
+    )
+    .await;
+    let store: Arc<dyn VectorStore> = Arc::new(LookupFailingStore {
+        inner: inner.clone(),
+    });
+    let reply = create(
+        &store,
+        json!({"namespace": "MyProj", "title": "alpha work again"}),
+    )
+    .await;
+    assert_eq!(reply["created"], json!(true), "{reply}");
+    assert_eq!(
+        reply["similar_tasks_error"],
+        json!(similar_tasks::LOOKUP_FAILED),
+        "{reply}"
+    );
+    assert!(reply.get("similar_tasks").is_none(), "{reply}");
+    assert_eq!(task_count(&inner).await, 2, "exactly one new row");
+}
