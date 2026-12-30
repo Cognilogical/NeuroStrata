@@ -52,22 +52,6 @@ async fn query_as(
     with_authenticated_principal(principal, handle_sparql_query(&args, store.clone())).await
 }
 
-/// Every IRI in a SELECT result. A readable row's own metadata JSON may
-/// mention a slug as text; only IRIs count as links.
-fn result_iris(reply: &str) -> Vec<String> {
-    let reply: Value = serde_json::from_str(reply).expect("reply json");
-    let results: Value =
-        serde_json::from_str(reply["results"].as_str().expect("results")).expect("results json");
-    results["results"]["bindings"]
-        .as_array()
-        .expect("bindings")
-        .iter()
-        .flat_map(|b| b.as_object().into_iter().flat_map(|o| o.values()))
-        .filter(|t| t["type"] == "uri")
-        .filter_map(|t| t["value"].as_str().map(str::to_string))
-        .collect()
-}
-
 /// Every (subject, predicate, object) of a SELECT ?s ?p ?o result whose
 /// object is an IRI.
 fn result_links(reply: &str) -> Vec<(String, String, String)> {
@@ -232,10 +216,12 @@ async fn local_sparql_does_not_fall_back_to_an_older_readable_version() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// The SKOS taxonomy is built as the caller: no readable concept links to a
-/// restricted one, as narrower, broader, related or contrasting.
+/// No data from a restricted concept reaches a caller who may not read it:
+/// not its row, its labels or its text, and the taxonomy does not derive a
+/// narrower link from it. A readable concept's own links, written in its own
+/// metadata, still name their targets: the caller already reads that row.
 #[tokio::test]
-async fn local_sparql_taxonomy_hides_restricted_concepts() {
+async fn local_sparql_leaves_out_restricted_concept_data() {
     use crate::traits::MemoryPayload;
     let (tmp, store) = store_with_open_and_restricted("taxonomy").await;
     let concept = |slug: &str, links: Value, extra: Value| {
@@ -322,12 +308,36 @@ async fn local_sparql_taxonomy_hides_restricted_concepts() {
     let stranger = query_as("stranger", None, all, &store).await;
     assert!(stranger.contains("open-parent"), "{stranger}");
     assert!(stranger.contains("open-leaf"), "{stranger}");
-    let stranger_iris = result_iris(&stranger);
+    for hidden in [
+        "urn:neurostrata:memory:secret-child",
+        "urn:neurostrata:memory:secret-root",
+        "secret-child label",
+        "secret-child definition",
+        "secret-child concept",
+        "Secret Root label",
+        "Secret Root definition",
+        "Secret Root concept",
+    ] {
+        assert!(
+            !stranger.contains(hidden),
+            "stranger sees {hidden}: {stranger}"
+        );
+    }
+    let stranger_links = result_links(&stranger);
     assert!(
-        !stranger_iris
-            .iter()
-            .any(|iri| iri.to_lowercase().contains("secret")),
-        "{stranger_iris:?}"
+        !stranger_links.iter().any(|(s, p, o)| s
+            == "urn:neurostrata:concept:sparql-read:open-parent"
+            && p == "http://www.w3.org/2004/02/skos/core#narrower"
+            && o == "urn:neurostrata:concept:sparql-read:secret-child"),
+        "taxonomy derived a link from a restricted row: {stranger_links:?}"
+    );
+    assert!(
+        stranger_links.iter().any(
+            |(s, p, o)| s == "urn:neurostrata:concept:sparql-read:open-leaf"
+                && p == "http://www.w3.org/2004/02/skos/core#broader"
+                && o == "urn:neurostrata:concept:sparql-read:Secret_Root"
+        ),
+        "the readable row's own link stays: {stranger_links:?}"
     );
 
     let reader = query_as("owner-user", None, all, &store).await;
@@ -365,10 +375,10 @@ async fn local_sparql_taxonomy_hides_restricted_concepts() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// A readable thesis does not link to a restricted concept, even when the
-/// caller may read no concept at all.
+/// A caller who may read no concept gets none of a restricted concept's data;
+/// a readable thesis still shows the canonical concepts its own metadata names.
 #[tokio::test]
-async fn local_sparql_thesis_hides_restricted_canonical_concepts() {
+async fn local_sparql_thesis_keeps_its_own_links_without_restricted_data() {
     use crate::traits::MemoryPayload;
     let (tmp, store) = store_with_open_and_restricted("thesis").await;
     let row = |memory_type: &str, metadata: Value| MemoryPayload {
@@ -415,10 +425,23 @@ async fn local_sparql_thesis_hides_restricted_canonical_concepts() {
 
     let stranger = query_as("stranger", None, all, &store).await;
     assert!(stranger.contains("open-thesis"), "{stranger}");
-    let stranger_iris = result_iris(&stranger);
+    for hidden in [
+        "urn:neurostrata:memory:secret-only",
+        "secret-only label",
+        "secret-only definition",
+    ] {
+        assert!(
+            !stranger.contains(hidden),
+            "stranger sees {hidden}: {stranger}"
+        );
+    }
     assert!(
-        !stranger_iris.iter().any(|iri| iri.contains("secret-only")),
-        "{stranger_iris:?}"
+        result_links(&stranger)
+            .iter()
+            .any(|(s, p, o)| s == "urn:neurostrata:memory:open-thesis"
+                && p == "urn:neurostrata:ns#canonicalConcept"
+                && o == "secret-only"),
+        "the thesis's own link stays: {stranger}"
     );
 
     let reader = query_as("owner-user", None, all, &store).await;

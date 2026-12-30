@@ -307,76 +307,6 @@ pub async fn project_sparql_dataset_for_principal_async(
         None
     };
 
-    // Rows that link to concepts (a concept's broader, related and
-    // contrasts_with, a thesis's canonical concepts, and their inverses) name
-    // their targets by slug. Drop the links that point at a concept this caller
-    // may not read, as the taxonomy view does. Slugs are compared in their
-    // normalized form, since links and rows may spell them differently.
-    let concept_slug_of = |m: &crate::traits::SearchResult| -> Option<String> {
-        let raw = m
-            .payload
-            .metadata
-            .get("concept")
-            .and_then(|c| c.get("slug"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(&m.id);
-        crate::domain::normalize_domain_slug(raw)
-    };
-    let readable_concept_slugs: std::collections::HashSet<String> = kept_memories
-        .iter()
-        .filter(|m| m.payload.memory_type == "concept")
-        .filter_map(|m| concept_slug_of(m))
-        .collect();
-    let mut restricted_concept_slugs: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    let mut restricted_concept_iris: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    for m in &active_memories {
-        if m.payload.memory_type != "concept"
-            || crate::rebac::can_read_memory(principal, &m.payload.user_id, &m.payload.metadata)
-        {
-            continue;
-        }
-        if let Some(slug) = concept_slug_of(m).filter(|s| !readable_concept_slugs.contains(s)) {
-            restricted_concept_slugs.insert(slug);
-            if let Some(iri) = m
-                .payload
-                .metadata
-                .get("concept")
-                .and_then(|c| c.get("concept_iri"))
-                .and_then(|v| v.as_str())
-            {
-                restricted_concept_iris.insert(iri.trim().to_string());
-            }
-        }
-    }
-    let concept_iri_prefix = {
-        let probe = crate::rdf::projection::canonical_concept_node(namespace, "x", None);
-        probe.as_str().trim_end_matches('x').to_string()
-    };
-    let is_restricted_concept = |iri: &str| -> bool {
-        if restricted_concept_iris.contains(iri) {
-            return true;
-        }
-        // A link target is either the canonical concept IRI or the bare slug.
-        let slug = match iri.strip_prefix(concept_iri_prefix.as_str()) {
-            Some(rest) => rest,
-            None if !iri.contains(':') => iri,
-            None => return false,
-        };
-        crate::domain::normalize_domain_slug(slug)
-            .is_some_and(|s| restricted_concept_slugs.contains(&s))
-    };
-    let names_restricted_concept = |q: &oxrdf::Quad| -> bool {
-        let subject_hit = matches!(&q.subject, oxrdf::NamedOrBlankNode::NamedNode(n)
-            if is_restricted_concept(n.as_str()));
-        let object_hit = matches!(&q.object, oxrdf::Term::NamedNode(n)
-            if is_restricted_concept(n.as_str()));
-        subject_hit || object_hit
-    };
-    let filter_concept_links =
-        !restricted_concept_slugs.is_empty() || !restricted_concept_iris.is_empty();
-
     for m in kept_memories {
         let payload = m.payload.clone();
         meta_map.insert(
@@ -423,9 +353,6 @@ pub async fn project_sparql_dataset_for_principal_async(
                     &mut qs,
                 );
             }
-        }
-        if filter_concept_links {
-            qs.retain(|q| !names_restricted_concept(q));
         }
         for q in qs {
             dataset.insert(&q);
