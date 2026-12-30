@@ -25,7 +25,9 @@ cd "$ROOT" || exit 0
 
 # --rev SHA judges that commit instead of HEAD, and --ref REF names the local
 # branch being pushed (its upstream stands in for @{u}): the pre-push hook
-# passes each pushed ref, which need not be checked out (#1076).
+# passes each pushed ref, which need not be checked out (#1076). Any --rev,
+# HEAD included, is a pushed commit: without --ref it has no @{u} fallback,
+# as in `task gate --rev`.
 TIP="HEAD"
 REV_GIVEN=0
 PUSHED_REF=""
@@ -71,13 +73,14 @@ for branch in main master develop; do
 done
 if [ -z "$RANGE" ]; then
     if [ -n "$UPSTREAM" ] && git rev-parse --verify --quiet "$UPSTREAM" >/dev/null 2>&1; then
-        RANGE="$UPSTREAM..$TIP_SHA"
+        # A commit id, not the ref: the ref can move while the script runs.
+        RANGE="$(git rev-parse "$UPSTREAM^{commit}")..$TIP_SHA"
     fi
 fi
 if [ -z "$RANGE" ]; then
     for branch in main master develop; do
         if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
-            RANGE="refs/remotes/origin/$branch..$TIP_SHA"
+            RANGE="$(git rev-parse "refs/remotes/origin/$branch^{commit}")..$TIP_SHA"
             break
         fi
     done

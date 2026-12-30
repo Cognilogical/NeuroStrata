@@ -432,13 +432,21 @@ echo ran >> "$(dirname "$0")/doc-gate-calls"
 STUB
 chmod +x "$doc_repo/target/release/neurostrata-mcp"
 doc_calls="$doc_repo/target/release/doc-gate-calls"
-(cd "$doc_repo" && bash "$GATE" --rev HEAD >/dev/null 2>&1) || true
-(cd "$doc_repo" && bash "$GATE" --rev "$(git rev-parse HEAD)" >/dev/null 2>&1) || true
+for rev in HEAD "$(git -C "$doc_repo" rev-parse HEAD)"; do
+    if ! rev_doc_output=$(cd "$doc_repo" && bash "$GATE" --rev "$rev" 2>&1) \
+        || ! grep -q 'no untracked work items found' <<< "$rev_doc_output"; then
+        printf 'FAIL: --rev %s must run to the end on a clean commit\n%s\n' "$rev" "$rev_doc_output" >&2
+        exit 1
+    fi
+done
 if [ -e "$doc_calls" ]; then
     echo 'FAIL: --rev HEAD and --rev <sha> must skip the checkout doc check' >&2
     exit 1
 fi
-(cd "$doc_repo" && bash "$GATE" >/dev/null 2>&1) || true
+if ! (cd "$doc_repo" && bash "$GATE" >/dev/null 2>&1); then
+    echo 'FAIL: a clean checkout run must pass' >&2
+    exit 1
+fi
 if [ ! -e "$doc_calls" ]; then
     echo 'FAIL: a run without --rev must call the checkout doc check' >&2
     exit 1
