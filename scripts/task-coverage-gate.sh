@@ -72,15 +72,16 @@ for branch in main master develop; do
     fi
 done
 if [ -z "$RANGE" ]; then
-    if [ -n "$UPSTREAM" ] && git rev-parse --verify --quiet "$UPSTREAM" >/dev/null 2>&1; then
-        # A commit id, not the ref: the ref can move while the script runs.
-        RANGE="$(git rev-parse "$UPSTREAM^{commit}")..$TIP_SHA"
+    # A commit id, not the ref, resolved in one call: the ref can move or
+    # vanish while the script runs.
+    if [ -n "$UPSTREAM" ] && base=$(git rev-parse --verify --quiet "$UPSTREAM^{commit}" 2>/dev/null) && [ -n "$base" ]; then
+        RANGE="$base..$TIP_SHA"
     fi
 fi
 if [ -z "$RANGE" ]; then
     for branch in main master develop; do
-        if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
-            RANGE="$(git rev-parse "refs/remotes/origin/$branch^{commit}")..$TIP_SHA"
+        if base=$(git rev-parse --verify --quiet "refs/remotes/origin/$branch^{commit}" 2>/dev/null) && [ -n "$base" ]; then
+            RANGE="$base..$TIP_SHA"
             break
         fi
     done
