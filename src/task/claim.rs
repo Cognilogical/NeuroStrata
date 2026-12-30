@@ -1216,8 +1216,9 @@ pub fn history_token(session: Option<&str>) -> Option<String> {
 }
 
 /// The `by` of a new history entry: the first of `names` that is a name,
-/// else the token of the real `session`, else `"unknown"`; never a raw
-/// session id. A blank value, `unknown` or `session` itself is not a name.
+/// else the token of the real `session`, else `"unknown"`; never the
+/// caller's own raw session id. A blank value, `unknown` or `session`
+/// itself is not a name.
 /// Task tools pass only the names given in the call (owner rule B); the
 /// daemon's own entries pass [`stored_name`].
 pub fn history_actor(names: &[Option<&str>], session: Option<&str>) -> String {
@@ -1239,15 +1240,38 @@ pub fn history_actor(names: &[Option<&str>], session: Option<&str>) -> String {
 pub fn stored_name(task: Option<&Value>) -> Option<String> {
     let view = legacy_view_of(task);
     let name = view.assignee.map(str::trim)?;
-    if name.is_empty() || name == ABSENT_IDENTITY_SENTINEL || name.starts_with("sid:") {
+    if name.is_empty() || name == ABSENT_IDENTITY_SENTINEL || is_session_token(name) {
         return None;
     }
     let a_holder = view.session_id.map(str::trim) == Some(name)
         || task.and_then(read_claim).is_some_and(|c| {
             c.holder.session_id.trim() == name
                 || c.history.iter().any(|h| h.holder.session_id.trim() == name)
-        });
+        })
+        || recorded_holder_sessions(task).any(|s| s.trim() == name);
     (!a_holder).then(|| name.to_string())
+}
+
+/// Every holder session the stored claim object names, read from the raw
+/// JSON: a claim that no longer parses (newer or damaged) still tells which
+/// ids were sessions.
+fn recorded_holder_sessions(task: Option<&Value>) -> impl Iterator<Item = &str> {
+    let claim = task.and_then(|t| t.get("claim"));
+    let current = claim.and_then(|c| c.pointer("/holder/session_id"));
+    let past = claim
+        .and_then(|c| c.get("history"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|h| h.pointer("/holder/session_id"));
+    current.into_iter().chain(past).filter_map(Value::as_str)
+}
+
+/// Whether `value` has the exact shape [`opaque_session_token`] writes.
+fn is_session_token(value: &str) -> bool {
+    value
+        .strip_prefix("sid:")
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Whether a history `entry` was written by `caller_session`: by its token,
@@ -1393,6 +1417,15 @@ mod tests {
             })
         };
         assert_eq!(stored_name(Some(&row("agent-a"))), Some("agent-a".into()));
+        // A name that only starts like a token is still a name.
+        assert_eq!(
+            stored_name(Some(&row("sid:reviewer"))),
+            Some("sid:reviewer".into())
+        );
+        // A claim object that no longer parses still marks its sessions.
+        let mut damaged = row("ses-a");
+        damaged["claim"]["history"][0]["ended"]["reason"] = json!("from_the_future");
+        assert_eq!(stored_name(Some(&damaged)), None);
         for placeholder in ["", "unknown", "ses-a", "ses-c", "sid:0123456789abcdef"] {
             assert_eq!(
                 stored_name(Some(&row(placeholder))),

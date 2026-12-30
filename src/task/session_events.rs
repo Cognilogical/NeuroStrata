@@ -1467,7 +1467,7 @@ fn note_ctx(task: &Task, session: &str, note: String) -> Ctx {
         reason: note,
         extraction_edge_exists: false,
         // The daemon's own entry for the holder's session: its stored name,
-        // else that session's token, never a raw session id.
+        // else that session's token, never a holder's raw session id.
         actor: claim::history_actor(
             &[claim::stored_name(task.payload.metadata.get("task")).as_deref()],
             Some(session),
