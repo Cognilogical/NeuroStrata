@@ -1992,11 +1992,39 @@ test_ci_caches_are_pinned_and_scoped() {
     rust_cache_count=$(grep -c "$rust_cache_pin" "$workflow" || true)
     actions_cache_count=$(grep -c "$actions_cache_pin" "$workflow" || true)
 
-    # Five Rust jobs cache dependencies: build, the test shards,
-    # capability-ledger, remediation-evals, and test-report.
-    [ "$rust_cache_count" -eq 5 ] || { echo "expected 5 rust-cache pins, got $rust_cache_count" >&2; return 1; }
-    # Lean toolchain + build outputs are cached in both test-shards and formal.
-    [ "$actions_cache_count" -eq 5 ] || { echo "expected 5 actions/cache pins, got $actions_cache_count" >&2; return 1; }
+    # Seven Rust jobs pin rust-cache (shared keys, saving on main only).
+    [ "$rust_cache_count" -eq 7 ] || { echo "expected 7 rust-cache pins, got $rust_cache_count" >&2; return 1; }
+    # Six actions/cache steps: lean-parity (2), formal (3), staged-production (1).
+    [ "$actions_cache_count" -eq 6 ] || { echo "expected 6 actions/cache pins, got $actions_cache_count" >&2; return 1; }
+
+    local actual_rust_jobs expected_rust_jobs actual_actions_jobs expected_actions_jobs
+    actual_rust_jobs=$(awk -v pat="$rust_cache_pin" '
+        /^  [a-z][a-z0-9-]*:$/ { job = $1; sub(/:$/, "", job) }
+        index($0, pat) { counts[job]++ }
+        END { for (j in counts) print j ":" counts[j] }
+    ' "$workflow" | LC_ALL=C sort)
+    expected_rust_jobs=$(printf '%s\n' \
+        'build-tests:1' \
+        'build:1' \
+        'capability-ledger-mutate:1' \
+        'capability-ledger:1' \
+        'macos-watcher:1' \
+        'remediation-evals:1' \
+        'test-report:1')
+    [ "$actual_rust_jobs" = "$expected_rust_jobs" ] \
+        || { echo "unexpected rust-cache placement: $actual_rust_jobs" >&2; return 1; }
+
+    actual_actions_jobs=$(awk -v pat="$actions_cache_pin" '
+        /^  [a-z][a-z0-9-]*:$/ { job = $1; sub(/:$/, "", job) }
+        index($0, pat) { counts[job]++ }
+        END { for (j in counts) print j ":" counts[j] }
+    ' "$workflow" | LC_ALL=C sort)
+    expected_actions_jobs=$(printf '%s\n' \
+        'formal:3' \
+        'lean-parity:2' \
+        'staged-production:1')
+    [ "$actual_actions_jobs" = "$expected_actions_jobs" ] \
+        || { echo "unexpected actions/cache placement: $actual_actions_jobs" >&2; return 1; }
 
     grep -q "Cache Rust dependencies" "$workflow" || { echo "missing Rust cache step name" >&2; return 1; }
     grep -q "Cache Lean toolchain" "$workflow" || { echo "missing Lean toolchain cache step" >&2; return 1; }
@@ -2061,7 +2089,12 @@ test_ci_caches_are_pinned_and_scoped() {
     [ "$curl_line" -gt "$gate_line" ] || { echo "Kani download appears before fresh-install gate" >&2; return 1; }
 
     # Cache steps must not add continue-on-error.
-    ! awk '/name: Cache (Rust dependencies|Lean toolchain|Lean build outputs|Kani)/{found=1} found && /continue-on-error/{bad=1} found && /^      - name:/{found=0} END{exit bad?0:1}' "$workflow" || {
+    ! awk '
+        found && /^      - name:/ { found = 0 }
+        /name: Cache (Rust dependencies|Lean toolchain|Lean build outputs|Kani|staged-quality Clippy target)/ { found = 1; next }
+        found && /^[[:space:]]+continue-on-error:/ { bad = 1 }
+        END { exit bad ? 0 : 1 }
+    ' "$workflow" || {
         echo "cache step contains continue-on-error" >&2; return 1; }
 
     # Rust cache present in build/test/test-report jobs by checking job+step proximity.
@@ -2085,16 +2118,28 @@ test_ci_caches_are_pinned_and_scoped() {
     [ -n "$override_line" ] && [ -n "$test_line" ] && [ "$override_line" -lt "$test_line" ] \
         || { echo "platform test job does not disable the rustc wrapper before cargo test" >&2; return 1; }
 
-    # The macOS watcher path is gated, not report-only: kqueue/FSEvents exists
-    # on no other CI platform, so its step must not carry continue-on-error.
-    watch_step=$(printf '%s\n' "$platform_job" | awk '
+    # The macOS watcher path is a dedicated gating job, not report-only:
+    # kqueue/FSEvents exists on no other CI platform, so it must disable the
+    # Bash rustc wrapper before Cargo and must not carry continue-on-error.
+    local macos_watcher_job
+    macos_watcher_job=$(awk '
+        /^  macos-watcher:/ { found = 1 }
+        found && /^  [a-z][a-z0-9-]*:/ && !/^  macos-watcher:/ { exit }
+        found { print }
+    ' "$workflow")
+    [ -n "$macos_watcher_job" ] || { echo "could not extract macos-watcher job" >&2; return 1; }
+    printf '%s\n' "$macos_watcher_job" | grep -q 'runs-on: macos-15' \
+        || { echo "macos-watcher job does not run on macos-15" >&2; return 1; }
+    override_line=$(printf '%s\n' "$macos_watcher_job" | grep -n 'RUSTC_WRAPPER=' | head -1 | cut -d: -f1)
+    test_line=$(printf '%s\n' "$macos_watcher_job" | grep -n 'cargo test' | head -1 | cut -d: -f1)
+    [ -n "$override_line" ] && [ -n "$test_line" ] && [ "$override_line" -lt "$test_line" ] \
+        || { echo "macos-watcher job does not disable the rustc wrapper before cargo test" >&2; return 1; }
+    watch_step=$(printf '%s\n' "$macos_watcher_job" | awk '
         /Test macOS watcher path \(gating\)/ { found = 1 }
         found && /^      - / && !/Test macOS watcher path \(gating\)/ { exit }
         found { print }
     ')
     [ -n "$watch_step" ] || { echo "missing gating macOS watcher step" >&2; return 1; }
-    printf '%s\n' "$watch_step" | grep -q "if: runner.os == 'macOS'" \
-        || { echo "macOS watcher step is not macOS-scoped" >&2; return 1; }
     printf '%s\n' "$watch_step" | grep -q 'ingest_watch' \
         || { echo "macOS watcher step does not run the ingest_watch tests" >&2; return 1; }
     if printf '%s\n' "$watch_step" | grep -q 'continue-on-error'; then
