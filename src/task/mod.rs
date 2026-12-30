@@ -22537,6 +22537,101 @@ mod tests {
         );
     }
 
+    async fn labeled_task(store: &Arc<dyn VectorStore>, title: &str, labels: Value) -> String {
+        let args =
+            json!({ "namespace": "MyProj", "title": title, "priority": 2, "labels": labels });
+        let reply = handle_task_create(args, emb(), store.clone()).await;
+        let parsed: Value = serde_json::from_str(&reply)
+            .unwrap_or_else(|e| panic!("create failed: {} -- {}", reply, e));
+        parsed["id"].as_str().expect("id").to_string()
+    }
+
+    async fn labels_of(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        let (_, payload) = store.get("MyProj", id).await.unwrap().unwrap();
+        payload.metadata["task"]["labels"].clone()
+    }
+
+    /// One update adds and removes labels: the adds land first, then the
+    /// removals, and removing a label the task lacks is not an error.
+    #[tokio::test]
+    async fn task_update_adds_then_removes_labels_in_one_call() {
+        let store = store_with_namespace("MyProj").await;
+        let id = labeled_task(&store, "the work", json!(["upstream", "keep"])).await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id,
+                    "add_labels": ["review", "temp"],
+                    "remove_labels": ["upstream", "temp"] }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, &id).await, json!(["keep", "review"]));
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "remove_labels": ["never-there"] }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, &id).await, json!(["keep", "review"]));
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "remove_labels": "keep" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            reply.contains("'remove_labels' must be an array of strings"),
+            "{reply}"
+        );
+    }
+
+    /// task_list's `labels` filter keeps only tasks carrying every label
+    /// named. Before the fix the argument was not read at all and every task
+    /// came back.
+    #[tokio::test]
+    async fn task_list_filters_by_labels() {
+        let store = store_with_namespace("MyProj").await;
+        let up = labeled_task(&store, "upstream work", json!(["upstream"])).await;
+        let both = labeled_task(&store, "upstream review", json!(["upstream", "review"])).await;
+        let _other = labeled_task(&store, "local work", json!(["local"])).await;
+        let _bare = create_task(&store, "MyProj", "no labels", 2).await;
+        let ids = |reply: String| -> Vec<String> {
+            let list: Value = serde_json::from_str(&reply).expect("json reply");
+            let mut ids: Vec<String> = list["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let mut want = vec![up.clone(), both.clone()];
+        want.sort();
+        let listed = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "labels": ["upstream"], "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(listed, want);
+        let listed = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "labels": ["upstream", "review"], "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(listed, vec![both.clone()]);
+        let all = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(all.len(), 4, "{all:?}");
+    }
+
     #[tokio::test]
     async fn task_update_refuses_done_and_points_at_task_complete() {
         let store = store_with_namespace("MyProj").await;
