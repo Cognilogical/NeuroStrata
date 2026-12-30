@@ -1572,7 +1572,8 @@ pub fn stage_task_transition_at(
     let ctx = machine::Ctx {
         reason: crate::secrets::redact(note).0,
         extraction_edge_exists: false,
-        actor: actor.to_string(),
+        // The principal, unless it is the caller's own session id.
+        actor: claim::history_actor(&[Some(actor)], caller_session),
         caller_session: caller_session.map(str::to_string),
         via: Some(via.to_string()),
     };
@@ -10205,7 +10206,8 @@ pub(crate) async fn claim_into(
     let current = if real { read.clone() } else { None };
     let fields = task.claim_fields();
     let row_holder = fields.session_id.unwrap_or("").to_string();
-    // The old holder's name for a takeover note, never a session id.
+    // The old holder's name for a takeover note, never the raw id of this
+    // claim's holders or of the incoming caller.
     let stored_holder_name = claim::stored_name(row);
     // The scope the row records: the compatibility copy, else the claim's
     // own (an ended claim keeps no copy).
@@ -10397,7 +10399,7 @@ pub(crate) async fn claim_into(
                 (Some(c), true) => c.holder.session_id.clone(),
                 (None, true) => String::new(),
             };
-            // Generated notes name sessions by token, never by raw id.
+            // Generated notes name this claim's sessions by token, not raw id.
             let stale_label = claim::history_actor(&[], Some(&stale));
             let session_label = claim::history_actor(&[], Some(&session));
             // The old holder: its stored name, else its session's token.
@@ -11706,12 +11708,9 @@ pub async fn handle_task_update(
             // in_progress under the claim of whoever blocked it.
             let from_blocked = from == Status::Blocked;
             let unclaimed = claim::is_unheld(task.payload.metadata.get("task"));
-            // A stored `unknown` (the absent sentinel) or an earlier session's
-            // generated token names no one either.
-            let unassigned = task
-                .claim_fields()
-                .assignee
-                .is_none_or(|a| no_name(a) || claim::is_session_token(a.trim()));
+            // A stored `unknown` (the absent sentinel) names no one either. A
+            // stored token stays: its shape alone cannot show it was generated.
+            let unassigned = task.claim_fields().assignee.is_none_or(no_name);
             // A blocked row an older version left held is released below,
             // and the release clears its assignee: label that claim too.
             let releasing = from_blocked && !unclaimed;
@@ -49848,6 +49847,18 @@ mod tests {
             location_lines: String::new(),
             metadata: json!({ "task": { "status": "open", "history": [] } }),
         };
+        // A principal equal to the caller's own session id is not a name.
+        let by = TransitionBy {
+            actor: "ses_a",
+            via: "action:start",
+            caller_session: Some("ses_a"),
+        };
+        let (_, _, staged) =
+            stage_task_transition_at("t-1", &payload, "open", "noted", &by, 1).expect("staged");
+        assert_eq!(
+            staged.metadata["task"]["history"][0]["by"],
+            json!(claim::opaque_session_token("ses_a"))
+        );
         for session in [Some("ses_a"), None] {
             let by = TransitionBy {
                 actor: "alice",
@@ -49876,10 +49887,8 @@ mod tests {
     #[tokio::test]
     async fn a_blank_assignee_on_an_update_claim_stores_the_token() {
         // `unknown` is the absent sentinel and names no one either, passed
-        // or already stored on the row; so does an earlier session's token.
-        let earlier = claim::opaque_session_token("ses_old");
+        // or already stored on the row.
         for (stored, no_name) in [
-            (Some(earlier.as_str()), ""),
             (None, "  "),
             (None, "unknown"),
             (Some("unknown"), "unknown"),
@@ -50018,6 +50027,31 @@ mod tests {
             .filter_map(|t| t["id"].as_str())
             .collect();
         assert!(ids.contains(&other.as_str()), "{listed}");
+    }
+
+    /// An explicit assignee shaped like a session token is kept on an update
+    /// claim without a name: its shape alone cannot show it was generated.
+    #[tokio::test]
+    async fn an_explicit_token_shaped_assignee_survives_an_update_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "token-shaped name", 2).await;
+        let label = "sid:0123456789abcdef";
+        let reply = update_with(&store, &id, json!({ "assignee": label })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let task = &p.metadata["task"];
+        assert_eq!(
+            claim::legacy_view_of(Some(task)).assignee,
+            Some(label),
+            "{task}"
+        );
     }
 
     /// task_claim reads a blank assignee as none: the entry is by the
