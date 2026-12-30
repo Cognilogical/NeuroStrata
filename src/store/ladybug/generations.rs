@@ -1247,7 +1247,9 @@ impl LadybugStore {
     /// The memory type of each declared target that resolves, keyed by the
     /// target as written. Targets resolve as in the broken-link check
     /// (`dangling_edges`), so both checks judge the same row; a target that
-    /// is missing, ambiguous or cannot be read has no type here. The short-id
+    /// is missing, ambiguous or whose resolution read failed has no type
+    /// here, and a resolved target whose type cannot be read fails the call.
+    /// The short-id
     /// rule is not applied: it only keeps a link off the broken list and names
     /// no row, and a write makes no edge for it.
     ///

@@ -841,29 +841,30 @@ fn a_short_id_names_one_id_as_counting_them_all_does() {
     assert_eq!(answers.len(), 2, "both answers occur");
 }
 
-/// Types are read past one batch: rows in the first and the last are found.
+/// Types are read past one batch: more resolvable rows than one batch holds
+/// all get their type.
 #[tokio::test]
 async fn link_target_types_are_read_past_one_batch() {
     let store = retired_test_store().await;
+    let count = TARGET_LOOKUP_BATCH + 100;
     store
-        .with_conn(|conn| {
-            for (id, kind) in [("aaa-first", "fact"), ("zzz-last", "rule")] {
-                conn.query(&format!("CREATE (:Memory {{id: '{id}', namespace: 'probe', memory_type: '{kind}', content: '', metadata: '{{}}'}})"))?;
+        .with_conn(move |conn| {
+            for i in 0..count {
+                let kind = if i % 2 == 0 { "fact" } else { "rule" };
+                conn.query(&format!("CREATE (:Memory {{id: 'm{i:04}', namespace: 'probe', memory_type: '{kind}', content: '', metadata: '{{}}'}})"))?;
             }
             Ok(())
         })
         .await
         .unwrap();
-    let mut wanted: std::collections::BTreeSet<String> = (0..TARGET_LOOKUP_BATCH + 100)
-        .map(|i| format!("probe::m{i:04}"))
-        .collect();
-    wanted.insert("probe::aaa-first".to_string());
-    wanted.insert("zzz-last".to_string());
+    let wanted: std::collections::BTreeSet<String> =
+        (0..count).map(|i| format!("probe::m{i:04}")).collect();
     let types = store.link_target_types("probe", wanted).await.unwrap();
-    let expected: HashMap<String, String> = [
-        ("probe::aaa-first".to_string(), "fact".to_string()),
-        ("zzz-last".to_string(), "rule".to_string()),
-    ]
-    .into();
+    let expected: HashMap<String, String> = (0..count)
+        .map(|i| {
+            let kind = if i % 2 == 0 { "fact" } else { "rule" };
+            (format!("probe::m{i:04}"), kind.to_string())
+        })
+        .collect();
     assert_eq!(types, expected);
 }
