@@ -18513,14 +18513,21 @@ mod tests {
 
     #[tokio::test]
     async fn the_temp_store_leaves_no_folder_after_its_last_reference() {
-        let dir = std::env::temp_dir().join(format!("ns-task-{}", uuid::Uuid::new_v4()));
+        // A parent of its own, so a sibling the store wrote beside its folder
+        // (such as a config folder) shows up as a leftover too.
+        let parent = tempfile::tempdir().expect("tempdir");
+        let dir = parent.path().join("ns-task-x");
         let store = temp_store_in(dir.clone()).await;
         let other = store.clone();
         assert!(dir.exists(), "the folder is made");
         drop(store);
         assert!(dir.exists(), "a reference is still held");
         drop(other);
-        assert!(!dir.exists(), "the folder goes with the last reference");
+        let left: Vec<_> = std::fs::read_dir(parent.path())
+            .expect("read parent")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert!(left.is_empty(), "nothing is left: {left:?}");
     }
 
     fn emb() -> Arc<dyn Embedder> {
