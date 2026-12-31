@@ -202,9 +202,7 @@ pub(crate) fn put_page(task: &mut Map<String, Value>, notes: &[Value], paging: &
     let page: Vec<Value> = picked.iter().map(|&i| with_index(&notes[i], i)).collect();
     task.insert("history".to_string(), json!(page));
     task.insert("history_count".to_string(), json!(notes.len()));
-    if more {
-        if let Some(&oldest) = picked.first() {
-            task.insert("next_before".to_string(), json!(oldest));
-        }
+    if more && let Some(&oldest) = picked.first() {
+        task.insert("next_before".to_string(), json!(oldest));
     }
 }
