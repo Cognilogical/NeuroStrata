@@ -795,7 +795,8 @@ pub trait VectorStore: Send + Sync + AsAny {
     }
 
     /// Re-read one task row by exact id, in one store turn, under the same
-    /// store filters as the `Task` scope lookup. `None` when the row is
+    /// store filters as the `Task` scope lookup, except the lookup query's
+    /// done-status text match (see the providers doc). `None` when the row is
     /// missing or filtered out.
     // Called only by tests until a caller re-reads task rows.
     #[cfg_attr(not(test), allow(dead_code))]
