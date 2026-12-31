@@ -204,8 +204,7 @@ impl SemanticEvaluator {
     /// A failed read is an error, for `global` too: passing with fewer rules
     /// than exist would drop blocking rules from this evaluation. The
     /// listings are one read, so a failure is the whole read, and the message
-    /// always names this namespace's `rule` listing, the first one read, even
-    /// when the store failed on the `global` part. A read that does not cover
+    /// names every namespace the read covered. A read that does not cover
     /// every rule listing is an error too.
     pub(crate) fn candidate_rules_from(
         &self,
@@ -213,8 +212,14 @@ impl SemanticEvaluator {
         now: i64,
     ) -> Result<Vec<BehavioralRule>> {
         let own = self.namespace.as_str();
-        let mut listed = listed
-            .with_context(|| format!("could not list {} rows in '{own}'", RULE_MEMORY_TYPES[0]))?;
+        let mut listed = listed.with_context(|| {
+            let namespaces: Vec<String> = self
+                .rule_namespaces()
+                .iter()
+                .map(|n| format!("'{n}'"))
+                .collect();
+            format!("could not list rule rows in {}", namespaces.join(" and "))
+        })?;
 
         let mut rows: Vec<SearchResult> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
@@ -866,7 +871,8 @@ mod tests {
                 .await
                 .expect_err("a failed global listing must not pass with fewer rules");
             assert!(
-                format!("{err:#}").starts_with("could not list rule rows in 'guard': "),
+                format!("{err:#}")
+                    .starts_with("could not list rule rows in 'guard' and 'global': "),
                 "{err:#}"
             );
             assert_eq!(is_store_busy(&err), failure == ListFailure::Busy, "{err:#}");

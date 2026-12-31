@@ -1850,7 +1850,7 @@ pub(super) fn list_rows_in(
         });
     }
 
-    let filtered = !conditions.is_empty() || listings.iter().any(|l| l.by_type);
+    let conditioned = !conditions.is_empty();
     let scope_clauses: Vec<String> = scopes
         .iter()
         .map(|scope| {
@@ -1964,7 +1964,7 @@ pub(super) fn list_rows_in(
         // active twin shadows. Equal-generation twins resolve per dedup key
         // (first scanned wins), so twins of different types are each kept by
         // their own type's listing. A typed scope is checked type by type.
-        if filtered && !listing.best_by_bare.is_empty() {
+        if (conditioned || listing.by_type) && !listing.best_by_bare.is_empty() {
             let mut per_type: HashMap<String, HashMap<String, (u64, usize)>> = HashMap::new();
             for ((memory_type, bare), kept) in listing.best_by_bare {
                 per_type.entry(memory_type).or_default().insert(bare, kept);

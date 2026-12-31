@@ -1114,7 +1114,7 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// What `list(namespace, None, Some(memory_type))` returns for each
     /// `(namespace, memory_type)` pair, one listing per pair in the order
-    /// given (a repeated pair is listed again). A store that can reads them
+    /// given (a repeated pair is listed again). A store that can read them
     /// all in one turn, so a caller that needs several listings waits for the
     /// store once. This default lists them one at a time.
     async fn list_typed_pairs(&self, pairs: &[(&str, &str)]) -> Result<Vec<TypedListing>> {
