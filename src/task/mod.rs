@@ -46138,8 +46138,8 @@ mod tests {
     }
 
     /// R6: `handle_task_list` must recompute `subagent_prompt_injection` for
-    /// InProgress tasks whenever the cached prompt starts with the standard
-    /// header, so an archived governing rule no longer appears in the prompt.
+    /// every in-progress task it returns, so an archived governing rule no
+    /// longer appears in the prompt.
     #[tokio::test]
     async fn task_list_recomputes_prompt_when_governing_rule_is_archived() {
         let store = store_with_namespace("MyProj").await;
