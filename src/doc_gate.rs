@@ -475,19 +475,21 @@ fn write_blobs(root: &Path, blobs: &[(String, std::path::PathBuf)]) -> Option<()
     if blobs.is_empty() {
         return Some(());
     }
+    // The ids go in through a temporary file, so git can answer while it
+    // reads them without a pipe filling up on either side.
+    let mut ids = tempfile::tempfile().ok()?;
+    for (sha, _) in blobs {
+        writeln!(ids, "{sha}").ok()?;
+    }
+    std::io::Seek::rewind(&mut ids).ok()?;
     let mut child = std::process::Command::new("git")
         .args(["cat-file", "--batch"])
         .current_dir(root)
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::from(ids))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdin = child.stdin.take()?;
-    let input: String = blobs.iter().map(|(sha, _)| format!("{sha}\n")).collect();
-    // Written from a thread: git answers while it reads, and a full pipe
-    // would stop both sides.
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let mut out = std::io::BufReader::new(child.stdout.take()?);
     let mut ok = true;
     for (_, dest) in blobs {
@@ -519,9 +521,8 @@ fn write_blobs(root: &Path, blobs: &[(String, std::path::PathBuf)]) -> Option<()
     if !ok {
         let _ = child.kill();
     }
-    let wrote = writer.join().ok().map(|r| r.is_ok()).unwrap_or(false);
     let exited = child.wait().ok().map(|s| s.success()).unwrap_or(false);
-    (ok && wrote && exited).then_some(())
+    (ok && exited).then_some(())
 }
 
 /// The doc gate proper. `root` is the git repository (changed set, added
