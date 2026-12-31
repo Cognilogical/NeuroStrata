@@ -48,8 +48,11 @@ fn built_in() -> Arc<dyn Embedder> {
     vectors.insert("alpha work again".to_string(), unit([1.0, 0.1, 0.0, 0.0]));
     vectors.insert("alpha work child".to_string(), unit([1.0, 0.05, 0.0, 0.0]));
     vectors.insert("beta work".to_string(), unit([0.0, 1.0, 0.0, 0.0]));
-    // Cosine 1/sqrt(1.64) = 0.7809 to "alpha work".
-    vectors.insert("alpha work variant".to_string(), unit([1.0, 0.8, 0.0, 0.0]));
+    // Cosine 1/sqrt(1.616225) = 0.78659 to "alpha work": rounds up to 0.79.
+    vectors.insert(
+        "alpha work variant".to_string(),
+        unit([1.0, 0.785, 0.0, 0.0]),
+    );
     Arc::new(BuiltInModelEmbedder { vectors })
 }
 
@@ -358,17 +361,19 @@ async fn the_listed_similarity_is_rounded_and_a_long_title_cut_on_a_grapheme() {
     let (_, reply) = create_titled(&store, "alpha work variant").await;
     assert_eq!(
         reply["similar_tasks"][0]["similarity"],
-        json!(0.78),
+        json!(0.79),
         "{reply}"
     );
-    // 70 four-byte graphemes, 280 bytes: the listed title keeps 60 of them.
-    let long = "\u{1F44D}".repeat(70);
+    // "a" and 40 eight-byte clusters (thumbs up with a skin tone), 321 bytes:
+    // byte 240 falls inside the 30th cluster, so the title keeps 29 of them.
+    let cluster = "\u{1F44D}\u{1F3FD}";
+    let long = format!("a{}", cluster.repeat(40));
     let store = store_with_namespace("MyProj").await;
     create_titled(&store, &long).await;
     let (_, reply) = create_titled(&store, &long).await;
     assert_eq!(
         reply["similar_tasks"][0]["title"],
-        json!("\u{1F44D}".repeat(60)),
+        json!(format!("a{}", cluster.repeat(29))),
         "{reply}"
     );
 }
