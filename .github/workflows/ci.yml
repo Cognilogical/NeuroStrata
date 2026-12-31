@@ -301,6 +301,10 @@ jobs:
       # broken --locked resolution or a wasm-only test regression fails CI.
       # The root package is binary-only (no library target), so it has no
       # doctest target; the wasm package's doc tests run with its suite.
+      - name: Test neurostrata-core crate
+        shell: bash
+        run: cargo test -p neurostrata-core --locked -- --test-threads=1
+
       - name: Test wasm crate
         shell: bash
         run: cargo test -p neurostrata-wasm --locked -- --test-threads=1

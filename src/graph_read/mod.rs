@@ -1,7 +1,6 @@
 /// Deterministic graph-read capability: file-scoped memory lookups (the memory
 /// rows anchored to one file path) beside the vector store (`VectorStore`).
-pub mod memories_for_file;
-pub mod related;
+pub use neurostrata_core::graph_read::{memories_for_file, related};
 
 /// Deterministic graph-read capability: deterministic, zero-embedding lookups beside the vector store (`VectorStore`).
 pub mod hybrid;
