@@ -72,8 +72,7 @@ fn payload_of_row(row: &[lbug::Value]) -> MemoryPayload {
 
 /// The stored id a qualified id reads from when no row carries that id itself:
 /// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
-/// `legacy_alias_in_conn` is the writer's form and refuses protected rows,
-/// which a read must still find.
+/// (`legacy_alias_in_conn` refuses protected rows, which a read must find.)
 fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result<Option<String>> {
     if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
         if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
@@ -558,8 +557,7 @@ pub(super) async fn search_inner_with_prefilter(
     // filter/trim in Rust. The first window reads FETCH_MULTIPLIER * limit
     // rows; a widened scan reads larger windows, each one in full (below).
     const FETCH_MULTIPLIER: usize = 10;
-    // A widened scan reads up to this many first windows, or
-    // MIN_WIDENED_SCAN_ROWS when larger.
+    // A widened scan reads up to this many first windows (or MIN_WIDENED_SCAN_ROWS).
     const MAX_SCAN_WIDENING: usize = 4;
     let fetch_limit = limit * FETCH_MULTIPLIER;
     let (turn_namespace, turn_domain_keys, turn_query_text, turn_row_filter) = (
@@ -776,11 +774,9 @@ pub(super) async fn search_inner_with_prefilter(
             };
             let mut prefilter_clause = prefilter_scores.as_ref().map_or(String::new(), id_clause);
 
-            // Unreadable rows still fill the engine's LIMIT. A full window
-            // holding one, with fewer kept rows (every reply filter, and the
-            // asked domain when the window holds it) than the page, drops the
-            // opt-in prefilter and doubles up to `max_window`; still short
-            // there, the scan is reported incomplete.
+            // Unreadable rows still fill the engine's LIMIT: a full window with
+            // one and too few kept rows drops the opt-in prefilter and doubles
+            // up to `max_window`; still short there, it reports incomplete.
             let max_window = fetch_limit
                 .saturating_mul(MAX_SCAN_WIDENING)
                 .max(MIN_WIDENED_SCAN_ROWS);
@@ -829,12 +825,9 @@ pub(super) async fn search_inner_with_prefilter(
                 if result_count < window {
                     break (false, false, ranked);
                 }
-                // An asked-domain row the caller may not read keeps the scan
-                // widening for readable rows of that domain instead of letting
-                // other domains' rows fill the target. The page itself treats
-                // unreadable rows as absent: with no readable asked-domain row
-                // up to the bound, it falls back to other domains, and the
-                // reply says the scan was incomplete.
+                // An unreadable asked-domain row keeps the scan widening for
+                // readable rows of that domain; with none up to the bound the
+                // page falls back to other domains and reports incomplete.
                 let (mut unreadable, mut any_in_domain) = (0usize, false);
                 let (mut kept_in_domain, mut kept_any) = (0usize, 0usize);
                 for page in ranked.chunks(primary_keep_cap.max(20)) {
@@ -887,10 +880,8 @@ pub(super) async fn search_inner_with_prefilter(
             } else {
                 "ladybug_array_distance_scan"
             };
-            // `shown` holds the rows the reply keeps. `seeds` holds every row
-            // in scan order, as the page did before rows the reply drops were
-            // left out of it, and only picks the rows that seed graph
-            // expansion: a dropped direct match still leads to its links.
+            // `shown`: rows the reply keeps. `seeds`: every row in scan order,
+            // which seeds graph expansion, so a dropped match still leads on.
             let (mut shown, mut seeds) = (PrimaryPool::default(), PrimaryPool::default());
             let (mut shown_full, mut seeds_full) = (false, false);
             let pool_full = |pool: &PrimaryPool| {
@@ -904,8 +895,7 @@ pub(super) async fn search_inner_with_prefilter(
             };
             // A dropped row of an asked domain still means the filter chose the rows.
             let mut domain_row_dropped = false;
-            // Scan places before the reply's filters (all rows, asked-domain
-            // rows), so a kept row past the seed page ranks where the scan put it.
+            // Scan places before the reply's filters, so kept rows rank as scanned.
             let (mut scan_all, mut scan_domain) = (0usize, 0usize);
             let mut scan_place: HashMap<String, (usize, usize)> = HashMap::new();
 
