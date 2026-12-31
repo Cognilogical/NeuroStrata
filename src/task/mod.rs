@@ -18494,9 +18494,13 @@ mod tests {
     /// A fresh store with the global schema in place but no rows: listing on
     /// a schema-less store is an error, not an empty result.
     async fn temp_store() -> Arc<dyn VectorStore> {
-        // One folder holds the database and its config folder, and goes with
-        // the store when the last reference drops.
-        let dir = std::env::temp_dir().join(format!("ns-task-{}", uuid::Uuid::new_v4()));
+        temp_store_in(std::env::temp_dir().join(format!("ns-task-{}", uuid::Uuid::new_v4()))).await
+    }
+
+    /// [`temp_store`] in a given folder. One folder holds the database and
+    /// its config folder, and goes with the store when the last reference
+    /// drops.
+    async fn temp_store_in(dir: std::path::PathBuf) -> Arc<dyn VectorStore> {
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(dir.join("db"), 4)
@@ -18505,6 +18509,18 @@ mod tests {
         );
         store.init("global").await.expect("create the schema");
         store
+    }
+
+    #[tokio::test]
+    async fn the_temp_store_leaves_no_folder_after_its_last_reference() {
+        let dir = std::env::temp_dir().join(format!("ns-task-{}", uuid::Uuid::new_v4()));
+        let store = temp_store_in(dir.clone()).await;
+        let other = store.clone();
+        assert!(dir.exists(), "the folder is made");
+        drop(store);
+        assert!(dir.exists(), "a reference is still held");
+        drop(other);
+        assert!(!dir.exists(), "the folder goes with the last reference");
     }
 
     fn emb() -> Arc<dyn Embedder> {
