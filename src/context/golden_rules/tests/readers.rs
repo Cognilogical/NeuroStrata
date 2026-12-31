@@ -348,3 +348,30 @@ async fn golden_rules_resolution_fallbacks() {
         assert_eq!(shown(&next), strings(&["aB-1", "g-1"]), "{failing:?}");
     }
 }
+
+/// The plugins compare a brief's row with this trigger's text: a rule with a
+/// banner must read the same in both, or a subagent gets it twice.
+#[tokio::test]
+async fn a_brief_row_shows_the_text_that_the_trigger_sends() {
+    let (_tmp, store) = temp_store().await;
+    for (id, meta) in [
+        ("plain", json!({"pinned": true})),
+        (
+            "bounded",
+            json!({"pinned": true, "not_definition": BANNER_META}),
+        ),
+    ] {
+        let text = format!("Ship {id}.\nThen rest.");
+        put(&store, NS, id, "rule", &text, meta).await;
+    }
+    let reply = call(&store, &DeliveredLedger::default(), json!({})).await;
+    let section = crate::task::format_golden_rules_section(&rows(&store).await);
+    let sent = reply["golden_rules"].as_array().unwrap();
+    assert_eq!(sent.len(), 2, "{reply}");
+    for rule in sent {
+        let text = rule["text"].as_str().unwrap().replace('\n', " ");
+        let row = format!("  - [rule] `{}`: {text}", rule["id"].as_str().unwrap());
+        assert!(section.lines().any(|line| line == row), "{row}\n{section}");
+    }
+    assert_eq!(section.matches(BANNER_META).count(), 1, "{section}");
+}

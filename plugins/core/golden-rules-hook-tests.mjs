@@ -620,11 +620,15 @@ describe('Golden Rules asked from the daemon', () => {
             assert.ok(!text.includes(HEADING), text)
           }))
 
-        it('within the limit each rule comes once', () =>
-          withHook([RULE], async ({ core }) => {
-            const lines = [HEADING, plain(RULE)]
+        it('within the limit each rule comes once, also one with a banner', () => {
+          const banner = { id: 'b', text: 'NOT DEFINITION: draft\nShip it.' }
+          return withHook([RULE, banner], async ({ core }) => {
+            // The daemon writes a row on one line.
+            const row = { id: 'b', text: 'NOT DEFINITION: draft Ship it.' }
+            const lines = [HEADING, plain(RULE), plain(row)]
             assert.equal(await launch(core, lines), lines.join('\n'))
-          }))
+          })
+        })
 
         for (const [kind, rules] of [
           ['over', [current, big]],

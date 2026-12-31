@@ -1627,11 +1627,13 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     }
     let mut out = String::from(GOLDEN_RULES_SECTION_HEADER);
     for r in golden_rules {
+        let presented =
+            crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
         out.push_str(&format!(
             "\n  - [{}] `{}`: {}",
             row_type(&r.payload.memory_type, "rule"),
             r.id,
-            r.payload.content.replace('\n', " ")
+            presented.replace('\n', " ")
         ));
     }
     out
@@ -3968,14 +3970,16 @@ fn golden_prompt_lines(golden_rules: &[SearchResult]) -> Vec<String> {
 
 /// The prompt line of a retrieved memory, with `presented` as its text.
 fn hit_prompt_line(r: &SearchResult, presented: &str) -> String {
+    // A line break would start a row of its own.
+    let location = r.payload.location.replace(['\r', '\n'], " ");
     format!(
         "  - [{}] `{}` ({}): {}",
         row_type(&r.payload.memory_type, "context"),
         r.id,
-        if r.payload.location.is_empty() {
+        if location.is_empty() {
             "memory"
         } else {
-            &r.payload.location
+            &location
         },
         presented.replace('\n', " ")
     )
