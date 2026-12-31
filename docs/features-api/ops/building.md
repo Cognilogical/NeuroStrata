@@ -217,10 +217,11 @@ Published Linux binaries are built on Ubuntu 24.04 and target Ubuntu 24.04,
 Debian 13, and Rocky Linux 10: the ELF requirement ceiling is glibc 2.39
 (lowest of the three; Debian 13 ships 2.41), GLIBCXX 3.4.31, and CXXABI 1.3.15.
 Linux build jobs run `scripts/check-linux-elf-floor.py` and load-test the
-binary with podman in `ubuntu:24.04`, `debian:13`, and `rockylinux:rockylinux:10`.
+binary with podman in `docker.io/library/ubuntu:24.04`,
+`docker.io/library/debian:13`, and `docker.io/rockylinux/rockylinux:10`.
 Ubuntu 22.04, Debian 12, and Rocky Linux 9 are not supported by these builds
-(follow-up). The v1.19.1 release predates this floor and remains broken on
-Ubuntu 24.04/Debian 13.
+(follow-up). The v1.19.1 `linux-amd64` archive predates this floor and remains
+broken on Ubuntu 24.04/Debian 13; the v1.19.1 arm64 archive already runs there.
 
 Verify a downloaded release archive (and the checksum file) against the workflow
 identity that built it (ns-750):

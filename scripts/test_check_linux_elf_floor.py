@@ -10,12 +10,27 @@ from pathlib import Path
 SCRIPT = Path(__file__).with_name("check-linux-elf-floor.py")
 FIXTURES = Path(__file__).with_name("fixtures")
 
-PASS_FIXTURE = """Version needs section '.gnu.version_r' contains 3 entries:
- Addr: 0x0000000000000000  Offset: 0x0008  Link: 5 (.dynstr)
-  0x0010:   Name: GLIBC_2.39 (5)
-  0x0020:   Name: GLIBCXX_3.4.31 (6)
-  0x0030:   Name: CXXABI_1.3.15 (7)
-"""
+
+def fixture(files):
+    """Build GNU readelf-style needs output for [(file, [names]), ...]."""
+    lines = [
+        f"Version needs section '.gnu.version_r' contains {len(files)} entries:",
+        " Addr: 0x0000000000000000  Offset: 0x00000008  Link: 5 (.dynstr)",
+    ]
+    for f_index, (filename, names) in enumerate(files):
+        lines.append(
+            f"  {f_index * 16:06x}: Version: 1  File: {filename}  Cnt: {len(names)}"
+        )
+        for n_index, name in enumerate(names):
+            lines.append(
+                f"  0x{0x10 + n_index * 16:04x}:   Name: {name}  Flags: none  Version: {n_index + 2}"
+            )
+    return "\n".join(lines) + "\n"
+
+
+PASS_FIXTURE = fixture(
+    [("libc.so.6", ["GLIBC_2.39", "GLIBCXX_3.4.31", "CXXABI_1.3.15"])]
+)
 
 
 class FloorCheckerTestCase(unittest.TestCase):
@@ -30,13 +45,20 @@ class FloorCheckerTestCase(unittest.TestCase):
         self.fixture = self.root / "fixture.txt"
         self.env_log = self.root / "lc_all.txt"
 
-    def make_readelf(self, fixture_text, exit_code=0, stderr=""):
-        self.fixture.write_text(fixture_text)
+    def make_readelf(self, fixture_text, exit_code=0, stderr="", raw=False):
+        if raw:
+            self.fixture.write_bytes(fixture_text)
+        else:
+            self.fixture.write_text(fixture_text)
         script = self.bindir / "readelf"
         script.write_text(
             "#!/bin/sh\n"
             'printf "%s" "${LC_ALL:-}" > "$ENV_LOG"\n'
-            'cat "$FIXTURE"\n'
+            + (
+                'cat "$FIXTURE"\n'
+                if not raw
+                else 'cat "$FIXTURE"; printf "\\377"\n'
+            )
             + (f'printf "%s\\n" "{stderr}" >&2\n' if stderr else "")
             + f"exit {exit_code}\n"
         )
@@ -68,29 +90,34 @@ class FloorCheckerTestCase(unittest.TestCase):
         self.assertEqual(self.env_log.read_text(), "C")
 
     def test_fails_on_glibc_2_43(self):
-        self.make_readelf(
-            "Version needs section '.gnu.version_r' contains 1 entries:\n"
-            "  0x0010:   Name: GLIBC_2.43 (1)\n"
-        )
+        self.make_readelf(fixture([("libm.so.6", ["GLIBC_2.43"])]))
         result = self.run_checker()
         self.assertFailText(result, "GLIBC_2.43 exceeds ceiling GLIBC 2.39", 1)
 
     def test_compares_minor_versions_numerically(self):
         self.make_readelf(
-            "Version needs section '.gnu.version_r' contains 3 entries:\n"
-            "  0x0010:   Name: GLIBC_2.100 (1)\n"
-            "  0x0020:   Name: GLIBCXX_3.4.31 (2)\n"
-            "  0x0030:   Name: CXXABI_1.3.15 (3)\n"
+            fixture(
+                [
+                    (
+                        "libc.so.6",
+                        ["GLIBC_2.100", "GLIBCXX_3.4.31", "CXXABI_1.3.15"],
+                    )
+                ]
+            )
         )
         result = self.run_checker()
         self.assertFailText(result, "GLIBC_2.100 exceeds ceiling GLIBC 2.39", 1)
 
     def test_fails_on_newer_glibcxx_and_cxxabi(self):
         self.make_readelf(
-            "Version needs section '.gnu.version_r' contains 3 entries:\n"
-            "  0x0010:   Name: GLIBC_2.39 (1)\n"
-            "  0x0020:   Name: GLIBCXX_3.4.32 (2)\n"
-            "  0x0030:   Name: CXXABI_1.3.16 (3)\n"
+            fixture(
+                [
+                    (
+                        "libstdc++.so.6",
+                        ["GLIBC_2.39", "GLIBCXX_3.4.32", "CXXABI_1.3.16"],
+                    )
+                ]
+            )
         )
         result = self.run_checker()
         self.assertFailText(result, "GLIBCXX_3.4.32 exceeds ceiling GLIBCXX 3.4.31", 1)
@@ -100,7 +127,7 @@ class FloorCheckerTestCase(unittest.TestCase):
         self.make_readelf(
             PASS_FIXTURE
             + "Version definition section '.gnu.version_d' contains 1 entries:\n"
-            "  0x0010:   Name: GLIBC_2.43 (1)\n"
+            "  0x0010:   Name: GLIBC_2.43  Flags: none  Version: 2\n"
         )
         result = self.run_checker()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -110,9 +137,7 @@ class FloorCheckerTestCase(unittest.TestCase):
         for name in ("GLIBC_PRIVATE", "GLIBC_ABI_DT_RELR", "GLIBC_ABI_GNU2_TLS"):
             with self.subTest(name=name):
                 self.make_readelf(
-                    "Version needs section '.gnu.version_r' contains 2 entries:\n"
-                    "  0x0010:   Name: GLIBC_2.39 (1)\n"
-                    f"  0x0020:   Name: {name} (2)\n"
+                    fixture([("libc.so.6", ["GLIBC_2.39", name])])
                 )
                 result = self.run_checker()
                 self.assertFailText(
@@ -121,9 +146,7 @@ class FloorCheckerTestCase(unittest.TestCase):
 
     def test_missing_glibc_requirement_fails_closed(self):
         self.make_readelf(
-            "Version needs section '.gnu.version_r' contains 2 entries:\n"
-            "  0x0010:   Name: GLIBCXX_3.4.31 (1)\n"
-            "  0x0020:   Name: CXXABI_1.3.15 (2)\n"
+            fixture([("libstdc++.so.6", ["GLIBCXX_3.4.31", "CXXABI_1.3.15"])])
         )
         result = self.run_checker()
         self.assertFailText(result, "no numeric GLIBC_ requirement", 2)
@@ -157,10 +180,20 @@ class FloorCheckerTestCase(unittest.TestCase):
         result = self.run_checker()
         self.assertFailText(result, "readelf failed", 2)
 
+    def test_readelf_warning_fails_closed(self):
+        self.make_readelf(PASS_FIXTURE, stderr="readelf: warning: corrupt")
+        result = self.run_checker()
+        self.assertFailText(result, "readelf warning", 2)
+
+    def test_non_utf8_output_fails_closed(self):
+        self.make_readelf(b"not-utf8", raw=True)
+        result = self.run_checker()
+        self.assertFailText(result, "readelf output is not UTF-8", 2)
+
     def test_no_version_needs_section_fails_closed(self):
         self.make_readelf(
             "Version definition section '.gnu.version_d' contains 1 entries:\n"
-            "  0x0010:   Name: GLIBC_2.43 (1)\n"
+            "  0x0010:   Name: GLIBC_2.43  Flags: none  Version: 2\n"
         )
         result = self.run_checker()
         self.assertFailText(
@@ -170,11 +203,60 @@ class FloorCheckerTestCase(unittest.TestCase):
     def test_empty_version_needs_section_fails_closed(self):
         self.make_readelf(
             "Version needs section '.gnu.version_r' contains 0 entries:\n"
+            " Addr: 0x0000000000000000  Offset: 0x00000008  Link: 5 (.dynstr)\n"
         )
         result = self.run_checker()
         self.assertFailText(
             result, "empty Version needs section '.gnu.version_r'", 2
         )
+
+    def test_malformed_outputs_fail_closed(self):
+        cases = {
+            "unexpected line": (
+                fixture([("libc.so.6", ["GLIBC_2.39"])]).replace(
+                    " 0x0010:", " Name index: 9999\n 0x0010:"
+                ),
+                "unexpected line",
+            ),
+            "empty name": (
+                fixture([("libc.so.6", ["GLIBC_2.39"])]).replace(
+                    "Name: GLIBC_2.39  Flags: none",
+                    "Name:  Flags: none",
+                ),
+                "unexpected line",
+            ),
+            "count mismatch": (
+                fixture([("libc.so.6", ["GLIBC_2.39"])]).replace(
+                    "Cnt: 1", "Cnt: 2"
+                ),
+                "declared Cnt: 2",
+            ),
+            "header mismatch": (
+                fixture([("libc.so.6", ["GLIBC_2.39"])]).replace(
+                    "contains 1 entries", "contains 2 entries"
+                ),
+                "declared 2 entries",
+            ),
+            "corrupt name": (
+                fixture([("libc.so.6", ["GLIBC_2.39", "<corrupt>"])]),
+                "unrecognised version name",
+            ),
+            "bad prefixed name": (
+                fixture([("libc.so.6", ["GLIBC_2.39", "xGLIBC_9.9"])]),
+                "unrecognised version name",
+            ),
+            "name with spaces": (
+                fixture([("libc.so.6", ["GLIBC_2.39"])]).replace(
+                    "Name: GLIBC_2.39", "Name: GLIBC_2.2 2.99"
+                ),
+                "unexpected line",
+            ),
+        }
+        for label, (text, expected) in cases.items():
+            with self.subTest(case=label):
+                self.make_readelf(text)
+                result = self.run_checker()
+                self.assertFailText(result, expected, 2)
 
     def test_real_v1_19_1_fixtures(self):
         amd64 = FIXTURES / "readelf-v1.19.1-amd64.versions.txt"

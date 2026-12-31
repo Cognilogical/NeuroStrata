@@ -163,8 +163,8 @@ operation.
 - `docs/features-api/ops/smoke-test.md`: **keep `FROM
   docker.io/library/ubuntu:26.04`** in the existing upgrade smoke harness
   because it loads the old `v1.19.1` amd64 binary (`GLIBC_2.43`). Reword the
-  line "The published Linux builds need glibc 2.43" to "v1.19.1 needs glibc
-  2.43", keep the 26.04 `FROM`, and add a note that published builds after this
+  line "The published Linux builds need glibc 2.43" to "The v1.19.1
+  linux-amd64 binary needs glibc 2.43", keep the 26.04 `FROM`, and add a note that published builds after this
   fix target the 24.04 floor; update the `FROM` only once a post-fix release
   becomes the old-binary baseline.
 - `docs/releases/changelog/1.20.0.md`: add an Upgrade Note for the Linux
@@ -186,7 +186,8 @@ operation.
   `source-size-ratchet`), and required check names are unchanged.
 - [ ] Linux release/nightly builds run the ELF checker (release uses the
   `github.workflow_sha` checker checkout) and the `podman` load checks for
-  `ubuntu:24.04`, `debian:13`, and `rockylinux/rockylinux:10`, comparing exact
+  `docker.io/library/ubuntu:24.04`, `docker.io/library/debian:13`, and
+  `docker.io/rockylinux/rockylinux:10`, comparing exact
   version output.
 - [ ] `release.yml` dry-run on the PR branch (with `dry_run: true`, no `tag`)
   builds both Linux architectures, passes floor + container checks, skips

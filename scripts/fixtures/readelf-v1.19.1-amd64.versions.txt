@@ -1,55 +1,67 @@
-Version needs section '.gnu.version_r' contains 53 entries:
- Addr: 0x0000000000000000  Offset: 0x0008  Link: 5 (.dynstr)
-  0x0010:   Name: GLIBCXX_3.4 (1)
-  0x0020:   Name: GLIBCXX_3.4.9 (2)
-  0x0030:   Name: GLIBCXX_3.4.11 (3)
-  0x0040:   Name: GLIBCXX_3.4.14 (4)
-  0x0050:   Name: GLIBCXX_3.4.15 (5)
-  0x0060:   Name: GLIBCXX_3.4.17 (6)
-  0x0070:   Name: GLIBCXX_3.4.18 (7)
-  0x0080:   Name: GLIBCXX_3.4.19 (8)
-  0x0090:   Name: GLIBCXX_3.4.20 (9)
-  0x00a0:   Name: GLIBCXX_3.4.21 (10)
-  0x00b0:   Name: GLIBCXX_3.4.22 (11)
-  0x00c0:   Name: GLIBCXX_3.4.26 (12)
-  0x00d0:   Name: GLIBCXX_3.4.28 (13)
-  0x00e0:   Name: GLIBCXX_3.4.29 (14)
-  0x00f0:   Name: GLIBCXX_3.4.30 (15)
-  0x0100:   Name: GLIBCXX_3.4.31 (16)
-  0x0110:   Name: CXXABI_1.3 (17)
-  0x0120:   Name: CXXABI_1.3.3 (18)
-  0x0130:   Name: CXXABI_1.3.5 (19)
-  0x0140:   Name: CXXABI_1.3.7 (20)
-  0x0150:   Name: CXXABI_1.3.8 (21)
-  0x0160:   Name: CXXABI_1.3.9 (22)
-  0x0170:   Name: CXXABI_1.3.11 (23)
-  0x0180:   Name: CXXABI_1.3.13 (24)
-  0x0190:   Name: CXXABI_1.3.15 (25)
-  0x01a0:   Name: GLIBC_2.2.5 (26)
-  0x01b0:   Name: GLIBC_2.23 (27)
-  0x01c0:   Name: GLIBC_2.27 (28)
-  0x01d0:   Name: GLIBC_2.29 (29)
-  0x01e0:   Name: GLIBC_2.43 (30)
-  0x01f0:   Name: GLIBC_2.3 (31)
-  0x0200:   Name: GLIBC_2.3.2 (32)
-  0x0210:   Name: GLIBC_2.3.3 (33)
-  0x0220:   Name: GLIBC_2.3.4 (34)
-  0x0230:   Name: GLIBC_2.4 (35)
-  0x0240:   Name: GLIBC_2.5 (36)
-  0x0250:   Name: GLIBC_2.6 (37)
-  0x0260:   Name: GLIBC_2.7 (38)
-  0x0270:   Name: GLIBC_2.9 (39)
-  0x0280:   Name: GLIBC_2.10 (40)
-  0x0290:   Name: GLIBC_2.14 (41)
-  0x02a0:   Name: GLIBC_2.15 (42)
-  0x02b0:   Name: GLIBC_2.16 (43)
-  0x02c0:   Name: GLIBC_2.17 (44)
-  0x02d0:   Name: GLIBC_2.18 (45)
-  0x02e0:   Name: GLIBC_2.25 (46)
-  0x02f0:   Name: GLIBC_2.28 (47)
-  0x0300:   Name: GLIBC_2.30 (48)
-  0x0310:   Name: GLIBC_2.32 (49)
-  0x0320:   Name: GLIBC_2.33 (50)
-  0x0330:   Name: GLIBC_2.34 (51)
-  0x0340:   Name: GLIBC_2.38 (52)
-  0x0350:   Name: GLIBC_2.39 (53)
+Version needs section '.gnu.version_r' contains 5 entries:
+ Addr: 0x0000000000004db4  Offset: 0x00004db4  Link: 8 (.dynstr)
+  000000: Version: 1  File: libstdc++.so.6  Cnt: 25
+  0x0050:   Name: GLIBCXX_3.4  Flags: none  Version: 15
+  0x0060:   Name: GLIBCXX_3.4.9  Flags: none  Version: 25
+  0x0070:   Name: GLIBCXX_3.4.11  Flags: none  Version: 24
+  0x0080:   Name: GLIBCXX_3.4.14  Flags: none  Version: 33
+  0x0090:   Name: GLIBCXX_3.4.15  Flags: none  Version: 31
+  0x00a0:   Name: GLIBCXX_3.4.17  Flags: none  Version: 37
+  0x00b0:   Name: GLIBCXX_3.4.18  Flags: none  Version: 20
+  0x00c0:   Name: GLIBCXX_3.4.19  Flags: none  Version: 32
+  0x00d0:   Name: GLIBCXX_3.4.20  Flags: none  Version: 23
+  0x00e0:   Name: GLIBCXX_3.4.21  Flags: none  Version: 17
+  0x00f0:   Name: GLIBCXX_3.4.22  Flags: none  Version: 36
+  0x0100:   Name: GLIBCXX_3.4.26  Flags: none  Version: 26
+  0x0110:   Name: GLIBCXX_3.4.28  Flags: none  Version: 44
+  0x0120:   Name: GLIBCXX_3.4.29  Flags: none  Version: 21
+  0x0130:   Name: GLIBCXX_3.4.30  Flags: none  Version: 34
+  0x0140:   Name: GLIBCXX_3.4.31  Flags: none  Version: 19
+  0x0150:   Name: CXXABI_1.3  Flags: none  Version: 16
+  0x0160:   Name: CXXABI_1.3.3  Flags: none  Version: 28
+  0x0170:   Name: CXXABI_1.3.5  Flags: none  Version: 22
+  0x0180:   Name: CXXABI_1.3.7  Flags: none  Version: 35
+  0x0190:   Name: CXXABI_1.3.8  Flags: none  Version: 27
+  0x01a0:   Name: CXXABI_1.3.9  Flags: none  Version: 13
+  0x01b0:   Name: CXXABI_1.3.11  Flags: none  Version: 30
+  0x01c0:   Name: CXXABI_1.3.13  Flags: none  Version: 29
+  0x01d0:   Name: CXXABI_1.3.15  Flags: none  Version: 18
+  000010: Version: 1  File: libgcc_s.so.1  Cnt: 3
+  0x01e0:   Name: GCC_3.0  Flags: none  Version: 5
+  0x01f0:   Name: GCC_3.3  Flags: none  Version: 54
+  0x0200:   Name: GCC_4.2.0  Flags: none  Version: 61
+  000020: Version: 1  File: libm.so.6  Cnt: 5
+  0x0210:   Name: GLIBC_2.2.5  Flags: none  Version: 6
+  0x0220:   Name: GLIBC_2.23  Flags: none  Version: 38
+  0x0230:   Name: GLIBC_2.27  Flags: none  Version: 8
+  0x0240:   Name: GLIBC_2.29  Flags: none  Version: 7
+  0x0250:   Name: GLIBC_2.43  Flags: none  Version: 43
+  000030: Version: 1  File: libc.so.6  Cnt: 26
+  0x0260:   Name: GLIBC_2.2.5  Flags: none  Version: 3
+  0x0270:   Name: GLIBC_2.3  Flags: none  Version: 10
+  0x0280:   Name: GLIBC_2.3.2  Flags: none  Version: 39
+  0x0290:   Name: GLIBC_2.3.3  Flags: none  Version: 46
+  0x02a0:   Name: GLIBC_2.3.4  Flags: none  Version: 40
+  0x02b0:   Name: GLIBC_2.4  Flags: none  Version: 14
+  0x02c0:   Name: GLIBC_2.5  Flags: none  Version: 59
+  0x02d0:   Name: GLIBC_2.6  Flags: none  Version: 11
+  0x02e0:   Name: GLIBC_2.7  Flags: none  Version: 52
+  0x02f0:   Name: GLIBC_2.9  Flags: none  Version: 41
+  0x0300:   Name: GLIBC_2.10  Flags: none  Version: 51
+  0x0310:   Name: GLIBC_2.14  Flags: none  Version: 4
+  0x0320:   Name: GLIBC_2.15  Flags: none  Version: 49
+  0x0330:   Name: GLIBC_2.16  Flags: none  Version: 48
+  0x0340:   Name: GLIBC_2.17  Flags: none  Version: 47
+  0x0350:   Name: GLIBC_2.18  Flags: none  Version: 58
+  0x0360:   Name: GLIBC_2.25  Flags: none  Version: 50
+  0x0370:   Name: GLIBC_2.27  Flags: none  Version: 60
+  0x0380:   Name: GLIBC_2.28  Flags: none  Version: 57
+  0x0390:   Name: GLIBC_2.29  Flags: none  Version: 56
+  0x03a0:   Name: GLIBC_2.30  Flags: none  Version: 53
+  0x03b0:   Name: GLIBC_2.32  Flags: none  Version: 12
+  0x03c0:   Name: GLIBC_2.33  Flags: none  Version: 45
+  0x03d0:   Name: GLIBC_2.34  Flags: none  Version: 2
+  0x03e0:   Name: GLIBC_2.38  Flags: none  Version: 42
+  0x03f0:   Name: GLIBC_2.39  Flags: none  Version: 55
+  000040: Version: 1  File: ld-linux-x86-64.so.2  Cnt: 1
+  0x0400:   Name: GLIBC_2.3  Flags: none  Version: 9

@@ -385,7 +385,7 @@ git commit -m "ci(release): add dry-run validation and nightly publish guard"
 
 **Files:**
 - Modify: `docs/features-api/ops/building.md` (CI/release matrix ~lines 193-210, 278; add supported floor)
-- Modify: `docs/features-api/ops/smoke-test.md:77` **without changing its `FROM docker.io/library/ubuntu:26.04`**: change "The published Linux builds need glibc 2.43" to "v1.19.1 needs glibc 2.43" and add new-build floor note
+- Modify: `docs/features-api/ops/smoke-test.md:77` **without changing its `FROM docker.io/library/ubuntu:26.04`**: change "The published Linux builds need glibc 2.43" to "The v1.19.1 linux-amd64 binary needs glibc 2.43" and add new-build floor note
 - Modify: `docs/releases/changelog/1.20.0.md` (Upgrade Notes bullet for Linux floor/pinned builders)
 
 **Interfaces:**
@@ -430,7 +430,7 @@ If any measured value exceeds ceilings, stop and report the blocker rather than 
 - [ ] **Step 3: Update docs and changelog using measured evidence**
 
 - `building.md`: add supported floor (Ubuntu 24.04, Debian 13, Rocky Linux 10; 2.39 is lowest of three, Debian 13 is 2.41); pinned release/nightly runners; measured ELF maxima ≤ ceilings; Ubuntu 22.04/Debian 12/Rocky 9 unsupported/follow-up. Note floor applies to builds after this fix; v1.19.1 remains broken.
-- `smoke-test.md`: change only the lead sentence "The published Linux builds need glibc 2.43" to "v1.19.1 needs glibc 2.43"; **keep `FROM docker.io/library/ubuntu:26.04` and the old-binary harness**; add note: "The 24.04 floor applies to releases built after #1143; the v1.19.1 old-binary check above still uses 26.04 until a post-fix release becomes the old baseline."
+- `smoke-test.md`: change only the lead sentence "The published Linux builds need glibc 2.43" to "The v1.19.1 linux-amd64 binary needs glibc 2.43"; **keep `FROM docker.io/library/ubuntu:26.04` and the old-binary harness**; add note: "The 24.04 floor applies to releases built after #1143; the v1.19.1 old-binary check above still uses 26.04 until a post-fix release becomes the old baseline."
 - `1.20.0.md` Upgrade Notes: mention Linux builds target Ubuntu 24.04 floor (glibc ≤2.39, GLIBCXX ≤3.4.31, CXXABI ≤1.3.15), Ubuntu 22.04/Debian 12/Rocky 9 not supported; release/nightly builders pinned; podman container load check matrix.
 
 - [ ] **Step 4: Run final local checks and commit docs**
@@ -486,4 +486,4 @@ After merge:
 - [ ] Pre-merge release dry-run on PR branch passes both architectures and records measured maxima ≤ `GLIBC 2.39`, `GLIBCXX 3.4.31`, `CXXABI 1.3.15`; if exceeded, stopped and reported; mandatory nightly branch dry-run run URL recorded.
 - [ ] Real v1.19.1 amd64 fails checker with `GLIBC_2.43`, arm64 passes; evidence recorded using separate per-architecture directories.
 - [ ] Playbook §7.2 gap-family review is recorded on the pinned pre-merge commit before merge recommendation; findings fixed test-first in batched push or left open with reason.
-- [ ] `building.md`, `smoke-test.md` (rewords "v1.19.1 needs glibc 2.43", keeps `FROM ubuntu:26.04` harness and explains new floor), `1.20.0.md` updated; #1143 left open until a new release passes checks; older distros explicitly follow-up.
+- [ ] `building.md`, `smoke-test.md` (rewords "The v1.19.1 linux-amd64 binary needs glibc 2.43", keeps `FROM ubuntu:26.04` harness and explains new floor), `1.20.0.md` updated; #1143 left open until a new release passes checks; older distros explicitly follow-up.

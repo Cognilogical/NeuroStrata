@@ -15,11 +15,27 @@ DEFAULT_MAX_GLIBC = "2.39"
 DEFAULT_MAX_GLIBCXX = "3.4.31"
 DEFAULT_MAX_CXXABI = "1.3.15"
 
-NEEDS_HEADER_PREFIX = "Version needs section '.gnu.version_r'"
-SECTION_HEADER_PREFIX = "Version "
+NEEDS_HEADER_RE = re.compile(
+    r"^Version needs section '\.gnu\.version_r' contains ([0-9]+) entries:\s*$"
+)
+SECTION_HEADER_PREFIXES = (
+    "Version ",
+    "Dynamic section",
+)
+ADDR_RE = re.compile(
+    r"^\s+Addr:\s+0x[0-9a-fA-F]+\s+Offset:\s+0x[0-9a-fA-F]+"
+    r"\s+Link:\s+[0-9]+\s+\(\.dynstr\)\s*$"
+)
+FILE_RE = re.compile(
+    r"^\s+[0-9a-fA-F]+:\s+Version:\s+[0-9]+\s+File:\s+(\S+)\s+Cnt:\s+([0-9]+)\s*$"
+)
+NAME_RE = re.compile(
+    r"^\s+0x[0-9a-fA-F]+:\s+Name:\s+(\S+)\s+Flags:\s+\S+(?:\s+\S+)*?"
+    r"\s+Version:\s+[0-9]+\s*$"
+)
 FAMILY_PREFIXES = ("GLIBC_", "GLIBCXX_", "CXXABI_")
 NUMERIC_NAME = re.compile(r"^(GLIBC|GLIBCXX|CXXABI)_(\d+(?:\.\d+)+)$")
-NAME_RE = re.compile(r"\bName:\s*(\S+)")
+OTHER_NUMERIC_NAME = re.compile(r"^[A-Z][A-Z0-9_]*_\d+(?:\.\d+)+$")
 
 
 class FailClosed(Exception):
@@ -27,7 +43,7 @@ class FailClosed(Exception):
 
 
 def parse_version(text):
-    if not re.fullmatch(r"\d+(?:\.\d+)+", text):
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", text):
         raise FailClosed(f"invalid version ceiling: {text}")
     return tuple(int(part) for part in text.split("."))
 
@@ -37,32 +53,105 @@ def format_version(parts):
 
 
 def parse_version_info(text):
-    """Return max numeric requirements by family from .gnu.version_r Name lines."""
-    in_needs = False
+    """Parse GNU readelf --version-info needs entries and return maxima."""
     saw_needs = False
+    in_needs = False
+    expected_files = 0
+    files_seen = 0
+    saw_addr = False
+    current_file = None
+    expected_aux = 0
+    aux_seen = 0
     entries = []
+
+    def finish_file():
+        nonlocal current_file, expected_aux, aux_seen
+        if current_file is not None and aux_seen != expected_aux:
+            raise FailClosed(
+                f"readelf File {current_file} declared Cnt: {expected_aux} "
+                f"but had {aux_seen} Name entries"
+            )
+        current_file = None
+        expected_aux = 0
+        aux_seen = 0
+
+    def finish_section():
+        nonlocal in_needs, files_seen, saw_addr
+        finish_file()
+        if files_seen != expected_files:
+            raise FailClosed(
+                f"Version needs section declared {expected_files} entries "
+                f"but found {files_seen} File entries"
+            )
+        if expected_files == 0:
+            raise FailClosed("empty Version needs section '.gnu.version_r'")
+        in_needs = False
+        files_seen = 0
+        saw_addr = False
+
     for raw in text.splitlines():
         line = raw.rstrip("\r\n")
-        if line.startswith(NEEDS_HEADER_PREFIX):
-            in_needs = True
+        header = NEEDS_HEADER_RE.match(line)
+        if header:
+            if in_needs:
+                finish_section()
             saw_needs = True
-            continue
-        if in_needs and line.startswith(SECTION_HEADER_PREFIX):
-            in_needs = False
+            in_needs = True
+            expected_files = int(header.group(1))
+            files_seen = 0
+            saw_addr = False
+            current_file = None
+            expected_aux = 0
+            aux_seen = 0
             continue
         if not in_needs:
             continue
-        match = NAME_RE.search(line)
-        if match:
-            entries.append(match.group(1))
+        if line.strip() == "":
+            continue
+        if line.startswith(SECTION_HEADER_PREFIXES):
+            finish_section()
+            continue
+        if line.startswith(" Addr:"):
+            if saw_addr or files_seen:
+                raise FailClosed(f"duplicate or misplaced Addr line: {line!r}")
+            if not ADDR_RE.match(line):
+                raise FailClosed(f"malformed Addr line: {line!r}")
+            saw_addr = True
+            continue
+        file_match = FILE_RE.match(line)
+        if file_match:
+            finish_file()
+            files_seen += 1
+            current_file = file_match.group(1)
+            expected_aux = int(file_match.group(2))
+            aux_seen = 0
+            continue
+        name_match = NAME_RE.match(line)
+        if name_match:
+            if current_file is None:
+                raise FailClosed("Name line outside a File block")
+            aux_seen += 1
+            if aux_seen > expected_aux:
+                raise FailClosed(
+                    f"File {current_file} has more Name entries than Cnt: {expected_aux}"
+                )
+            entries.append(name_match.group(1))
+            continue
+        raise FailClosed(f"unexpected line in Version needs section: {line!r}")
+
+    if in_needs:
+        finish_section()
     if not saw_needs:
         raise FailClosed("no Version needs section '.gnu.version_r'")
     if not entries:
         raise FailClosed("empty Version needs section '.gnu.version_r'")
+
     maxima = {}
     for name in entries:
         if not name.startswith(FAMILY_PREFIXES):
-            continue
+            if OTHER_NUMERIC_NAME.match(name):
+                continue
+            raise FailClosed(f"unrecognised version name: {name}")
         match = NUMERIC_NAME.match(name)
         if not match:
             raise FailClosed(f"unrecognised non-numeric version name: {name}")
@@ -85,15 +174,25 @@ def read_version_info(binary):
         proc = subprocess.run(
             ["readelf", "--version-info", str(target)],
             capture_output=True,
-            text=True,
             env=env,
         )
     except FileNotFoundError:
         raise FailClosed("readelf not found")
+    except OSError as exc:
+        raise FailClosed(f"readelf could not run: {exc}")
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise FailClosed(f"readelf failed: {detail or f'exit {proc.returncode}'}")
-    return parse_version_info(proc.stdout)
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        out = proc.stdout.decode("utf-8", "replace").strip()
+        detail = err or out or f"exit {proc.returncode}"
+        raise FailClosed(f"readelf failed: {detail}")
+    warning = proc.stderr.decode("utf-8", "replace").strip()
+    if warning:
+        raise FailClosed(f"readelf warning: {warning}")
+    try:
+        stdout = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FailClosed(f"readelf output is not UTF-8: {exc}")
+    return parse_version_info(stdout)
 
 
 def main(argv=None):
