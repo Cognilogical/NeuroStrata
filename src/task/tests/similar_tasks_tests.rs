@@ -48,6 +48,8 @@ fn built_in() -> Arc<dyn Embedder> {
     vectors.insert("alpha work again".to_string(), unit([1.0, 0.1, 0.0, 0.0]));
     vectors.insert("alpha work child".to_string(), unit([1.0, 0.05, 0.0, 0.0]));
     vectors.insert("beta work".to_string(), unit([0.0, 1.0, 0.0, 0.0]));
+    // Cosine 1/sqrt(1.64) = 0.7809 to "alpha work".
+    vectors.insert("alpha work variant".to_string(), unit([1.0, 0.8, 0.0, 0.0]));
     Arc::new(BuiltInModelEmbedder { vectors })
 }
 
@@ -346,5 +348,27 @@ async fn another_model_without_context_embeds_the_title_once() {
         counting.calls.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "only the write embeds"
+    );
+}
+
+#[tokio::test]
+async fn the_listed_similarity_is_rounded_and_a_long_title_cut_on_a_grapheme() {
+    let store = store_with_namespace("MyProj").await;
+    create_titled(&store, "alpha work").await;
+    let (_, reply) = create_titled(&store, "alpha work variant").await;
+    assert_eq!(
+        reply["similar_tasks"][0]["similarity"],
+        json!(0.78),
+        "{reply}"
+    );
+    // 70 four-byte graphemes, 280 bytes: the listed title keeps 60 of them.
+    let long = "\u{1F44D}".repeat(70);
+    let store = store_with_namespace("MyProj").await;
+    create_titled(&store, &long).await;
+    let (_, reply) = create_titled(&store, &long).await;
+    assert_eq!(
+        reply["similar_tasks"][0]["title"],
+        json!("\u{1F44D}".repeat(60)),
+        "{reply}"
     );
 }
