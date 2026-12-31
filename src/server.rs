@@ -3227,6 +3227,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest." },
                         "assignee": { "type": "string", "description": "Who is working this task." },
                         "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
+                        "remove_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to remove, applied after add_labels. Removing a label the task does not carry is not an error." },
                         "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
                         "parent_id": { "type": "string", "description": "Set, change or clear (empty string) the task's parent. It must be an existing task; a replaced parent is stored as its live replacement, and a parent that is this task or one of its subtasks is refused. A move deletes only the old parent's CONTAINS edge to this task and is recorded in history." },
                         "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
@@ -3258,20 +3259,21 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_list",
-                "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves. Rows leave out the description; include_description: true returns it, or neurostrata_task_get for one task.",
+                "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done or status: done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves as history, in place of history_count. Rows leave out the description; include_description: true returns it, or neurostrata_task_get for one task.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "namespace": { "type": "string", "description": "The exact project name." },
                         "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
                         "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
+                        "labels": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Only tasks carrying every one of these labels. Null means no filter." },
                         "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
                         "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter." },
                         "include_description": { "type": "boolean", "description": "Return each task's description. Defaults to false." },
                         "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                         "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
                         "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
-                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every active task's brief comes back. The reply then also has golden_rules_read_failed: true means some Golden Rules could not be read, so the briefs may lack rules; call again." }
+                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task, which may widen over several rounds: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every in_progress task the other filters keep returns its brief. The reply then also has golden_rules_read_failed: true means some Golden Rules could not be read, so the briefs may lack rules; call again." }
                     },
                     "required": ["namespace"]
                 }
@@ -10682,7 +10684,7 @@ pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn Vector
                 });
             }
             Err(e) => {
-                return serde_json::json!({"ok":false,"error":format!("{}",e)}).to_string();
+                return crate::rdf::federation::federation_error_reply(&e).to_string();
             }
         }
     }
@@ -31001,6 +31003,124 @@ mod tests {
             "the exception for an older plugin's call: {text}"
         );
         assert!(text.contains("golden_rules_read_failed"), "{text}");
+    }
+
+    /// tools/list declares remove_labels on task_update and labels on
+    /// task_list, both as arrays of strings.
+    #[tokio::test]
+    async fn task_label_schemas_declare_remove_labels_and_labels() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        for (name, key, kind) in [
+            (
+                "neurostrata_task_update",
+                "remove_labels",
+                serde_json::json!("array"),
+            ),
+            (
+                "neurostrata_task_list",
+                "labels",
+                serde_json::json!(["array", "null"]),
+            ),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            let property = &tool["inputSchema"]["properties"][key];
+            assert_eq!(property["type"], kind, "{name}.{key}: {tool}");
+            assert_eq!(property["items"]["type"], "string", "{name}.{key}: {tool}");
+        }
+    }
+
+    /// remove_labels and the labels filter reach the task handlers through
+    /// the MCP tools/call dispatch.
+    #[tokio::test]
+    async fn task_labels_work_through_mcp_tools_call() {
+        let ns = "label-mcp-ns";
+        let (store, _) = store_with_one_rule(ns).await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let call = |name: &str, arguments: serde_json::Value| {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({ "name": name, "arguments": arguments })),
+            };
+            let (bus, _seen) = recording_bus();
+            process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                store.clone(),
+                ingests.clone(),
+                None,
+                bus,
+            )
+        };
+        let text = |response: serde_json::Value| -> String {
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("text reply: {response}"))
+                .to_string()
+        };
+        let mut ids = Vec::new();
+        for (title, labels) in [
+            ("tagged", serde_json::json!(["upstream", "temp"])),
+            ("other", serde_json::json!(["local"])),
+        ] {
+            let reply = text(
+                call(
+                    "neurostrata_task_create",
+                    serde_json::json!({ "namespace": ns, "title": title, "labels": labels }),
+                )
+                .await,
+            );
+            let parsed: serde_json::Value =
+                serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply}: {e}"));
+            ids.push(parsed["id"].as_str().expect("id").to_string());
+        }
+        let reply = text(
+            call(
+                "neurostrata_task_update",
+                serde_json::json!({ "namespace": ns, "id": ids[0], "remove_labels": ["temp"] }),
+            )
+            .await,
+        );
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, payload) = store.get(ns, &ids[0]).await.unwrap().unwrap();
+        assert_eq!(
+            payload.metadata["task"]["labels"],
+            serde_json::json!(["upstream"])
+        );
+        let reply = text(
+            call(
+                "neurostrata_task_list",
+                serde_json::json!({ "namespace": ns, "labels": ["upstream"],
+                    "include_prompt_injection": false }),
+            )
+            .await,
+        );
+        let listed: serde_json::Value =
+            serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply}: {e}"));
+        let listed: Vec<&str> = listed["tasks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(listed, vec![ids[0].as_str()], "{reply}");
     }
 
     #[tokio::test]
