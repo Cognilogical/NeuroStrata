@@ -15155,7 +15155,7 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
         }
         // Advisory surface: a busy store omits the block instead of failing the
         // gate, but the error is surfaced rather than read as "no warnings".
-        match ls.shape_warnings(&namespace).await {
+        match ls.shape_warnings_for(&namespace, &memories).await {
             Ok(sw) => {
                 if let Some(obj) = json.as_object_mut() {
                     obj.insert("shape_warnings".to_string(), serde_json::Value::Array(sw));
@@ -49373,6 +49373,138 @@ mod tests {
             "stale_memories must be labelled advisory (nonblocking): {reply}"
         );
         assert!(parsed.get("stale").is_some(), "legacy `stale` key retained");
+    }
+
+    /// task_validate reports both the broken-link check and the shape check
+    /// (which uses the rows task_validate listed): one link to nothing, one
+    /// link of the wrong role.
+    #[tokio::test]
+    async fn task_validate_reports_broken_links_and_role_mismatches() {
+        let store = store_with_namespace("LinkProj").await;
+        let row = |content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let vector = StubEmbedder.embed("link check").await.unwrap();
+        store
+            .upsert(
+                "LinkProj",
+                "plain-fact",
+                vector.clone(),
+                row("a fact", json!({})),
+            )
+            .await
+            .expect("seed the target");
+        store
+            .upsert(
+                "LinkProj",
+                "linker",
+                vector,
+                row(
+                    "a fact with links",
+                    json!({
+                        "related_to": ["no-such-memory-xyz"],
+                        "extracted_from": ["plain-fact"],
+                    }),
+                ),
+            )
+            .await
+            .expect("seed the linking row");
+
+        let reply = handle_task_validate(json!({ "namespace": "LinkProj" }), store).await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let broken = parsed["dangling_edges"]["samples"]
+            .as_array()
+            .expect("dangling_edges");
+        assert!(
+            broken.iter().any(|e| e["declaring_id"] == "linker"
+                && e["declared_target"] == "no-such-memory-xyz"
+                && e["reason"] == "missing"),
+            "{reply}"
+        );
+        let shapes = parsed["shape_warnings"].as_array().expect("shape_warnings");
+        assert!(
+            shapes
+                .iter()
+                .any(|w| w["id"] == "linker" && w["field"] == "metadata.extracted_from"),
+            "{reply}"
+        );
+    }
+
+    /// A link the shape check cannot resolve gets its own shape warning, and
+    /// task_validate keeps the rest of its shape warnings.
+    #[tokio::test]
+    async fn task_validate_keeps_shape_warnings_when_a_link_fails() {
+        let store = store_with_namespace("LinkProj").await;
+        let row = |content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let vector = StubEmbedder.embed("link check").await.unwrap();
+        store
+            .upsert(
+                "LinkProj",
+                "LinkProj::plain-fact",
+                vector.clone(),
+                row("a fact", json!({})),
+            )
+            .await
+            .expect("seed the target");
+        store
+            .upsert(
+                "LinkProj",
+                "linker",
+                vector,
+                row(
+                    "a fact with links",
+                    json!({
+                        "related_to": ["OtherProj::untyped"],
+                        "extracted_from": ["LinkProj::plain-fact"],
+                    }),
+                ),
+            )
+            .await
+            .expect("seed the linking row");
+        // A link target in another project whose type is NULL: the shape
+        // check cannot judge that link, while the list still reads.
+        crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("a ladybug store")
+            .with_conn(|conn| {
+                conn.query("CREATE (:Memory {id: 'OtherProj::untyped', namespace: 'OtherProj', metadata: '{}'})")?;
+                Ok(())
+            })
+            .await
+            .expect("seed an untyped target");
+
+        let reply = handle_task_validate(json!({ "namespace": "LinkProj" }), store).await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let shapes = parsed["shape_warnings"].as_array().expect("shape_warnings");
+        assert!(
+            shapes.iter().any(|w| w["id"] == "linker"
+                && w["field"] == "metadata.related_to"
+                && w["why"].as_str().is_some_and(|why| why
+                    .starts_with("link target type could not be read: OtherProj::untyped: "))),
+            "{reply}"
+        );
+        assert!(
+            shapes.iter().any(|w| w["id"] == "linker"
+                && w["field"] == "metadata.extracted_from"
+                && w["why"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("endpoint role mismatch"))),
+            "{reply}"
+        );
     }
 
     #[tokio::test]

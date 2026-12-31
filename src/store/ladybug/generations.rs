@@ -14,16 +14,22 @@ use super::parse_metadata_or_warn;
 use super::plan_hygiene_row;
 use super::reject_embedded_namespace;
 use super::reject_quarantine_namespace;
-use super::resolve_target_on_write;
+use super::relation_key;
+use super::resolve_declared_targets;
+use super::resolved_link_types;
+use super::short_id_names_one;
 use super::split_scoped_id;
+use super::table_exists_checked;
 use super::ActiveGenerations;
 use super::Connection;
+use super::EdgeSpec;
 use super::HashMap;
 use super::HashSet;
 use super::HygieneRow;
 use super::HygieneTarget;
 use super::HygieneWrite;
 use super::LadybugStore;
+use super::LinkTargets;
 use super::MemoryPayload;
 use super::PrefetchedView;
 use super::Result;
@@ -644,101 +650,64 @@ impl LadybugStore {
 
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
-            // Collect active memory ids + metadata.
+            // Ids of the memories that are neither archived nor retired, and the
+            // links they declare.
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' RETURN m.id, m.metadata",
                 escape_ladybug_string(&namespace)
             );
-            let res = conn.query(&query)?;
-            let mut rows: Vec<(String, String)> = Vec::new();
             let now = chrono::Utc::now().timestamp();
-            for row in res {
+            let mut known_ids = std::collections::BTreeSet::new();
+            let mut declared: Vec<(String, EdgeSpec)> = Vec::new();
+            for row in conn.query(&query)? {
                 let row = row.row_result()?;
-                let id = if let lbug::Value::String(s) = &row[0] {
-                    s.clone()
-                } else {
+                let (lbug::Value::String(id), lbug::Value::String(meta)) = (&row[0], &row[1])
+                else {
                     continue;
                 };
-                let meta = if let lbug::Value::String(s) = &row[1] {
-                    s.clone()
-                } else {
-                    continue;
-                };
-                let parsed_meta: serde_json::Value =
-                    serde_json::from_str(&meta).unwrap_or(serde_json::json!({}));
-                if is_archived(&parsed_meta) || is_retired_at(&parsed_meta, now) {
-                    continue;
-                }
-                rows.push((id, meta));
-            }
-
-            let mut known_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for (id, _) in &rows {
-                known_ids.insert(id.clone());
-            }
-
-            let mut out: Vec<serde_json::Value> = Vec::new();
-            for (declaring_id, meta_str) in &rows {
                 let meta: serde_json::Value =
-                    serde_json::from_str(meta_str).unwrap_or(serde_json::json!({}));
-                // Skip registry rows.
-                if meta.get("domain_registry").is_some() {
+                    serde_json::from_str(meta).unwrap_or(serde_json::json!({}));
+                if is_archived(&meta) || is_retired_at(&meta, now) {
                     continue;
                 }
-                let specs = edge_specs(&meta);
-                for spec in specs {
-                    let mut resolution = if spec
-                        .target_id
-                        .contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                    {
-                        match exact_target_exists(conn, &spec.target_id) {
-                            Ok(true) => {
-                                crate::traits::TargetResolution::Resolved(spec.target_id.clone())
-                            }
-                            Ok(false) => {
-                                if let Some(stripped) = spec.target_id.strip_prefix(&format!(
-                                    "{}{}",
-                                    namespace,
-                                    crate::parser::ingest::NAMESPACE_SEPARATOR
-                                )) {
-                                    resolve_target_on_write(conn, &namespace, stripped)
-                                } else {
-                                    crate::traits::TargetResolution::Missing
-                                }
-                            }
-                            Err(e) => crate::traits::TargetResolution::Failed(e.to_string()),
-                        }
-                    } else {
-                        resolve_target_on_write(conn, &namespace, &spec.target_id)
-                    };
-                    // Unambiguous prefix resolution for short (>=7 char) IDs.
-                    if matches!(resolution, crate::traits::TargetResolution::Missing)
-                        && spec.target_id.len() >= 7
-                    {
-                        let matches: Vec<String> = known_ids
-                            .iter()
-                            .filter(|id| id.starts_with(&spec.target_id))
-                            .cloned()
-                            .collect();
-                        if matches.len() == 1 {
-                            resolution =
-                                crate::traits::TargetResolution::Resolved(matches[0].clone());
-                        }
-                    }
-                    let reason = match resolution {
-                        crate::traits::TargetResolution::Missing => "missing",
-                        crate::traits::TargetResolution::Ambiguous(_) => "ambiguous",
-                        crate::traits::TargetResolution::Failed(_) => "unresolvable",
-                        crate::traits::TargetResolution::Resolved(_) => continue,
-                    };
-                    out.push(serde_json::json!({
-                        "rel_type": spec.rel_type,
-                        "declaring_id": declaring_id,
-                        "declaration_index": spec.declaration_index,
-                        "declared_target": spec.target_id,
-                        "reason": reason,
-                    }));
+                known_ids.insert(id.clone());
+                // Skip registry rows.
+                if meta.get("domain_registry").is_none() {
+                    declared.extend(edge_specs(&meta).into_iter().map(|spec| (id.clone(), spec)));
                 }
+            }
+
+            let active_gen = link_check_generation(conn, &namespace);
+            let resolutions = resolve_declared_targets(
+                conn,
+                &namespace,
+                active_gen,
+                declared.iter().map(|(_, spec)| spec.target_id.as_str()),
+            );
+            let mut out: Vec<serde_json::Value> = Vec::new();
+            for (declaring_id, spec) in &declared {
+                let target = spec.target_id.as_str();
+                let reason = match &resolutions[target] {
+                    crate::traits::TargetResolution::Resolved(_) => continue,
+                    // When ordinary resolution found nothing, a short id still counts if
+                    // it is the start of exactly one known id. Known ids are the rows
+                    // read above: string id, string metadata, not archived or retired.
+                    crate::traits::TargetResolution::Missing
+                        if short_id_names_one(&known_ids, target) =>
+                    {
+                        continue
+                    }
+                    crate::traits::TargetResolution::Missing => "missing",
+                    crate::traits::TargetResolution::Ambiguous(_) => "ambiguous",
+                    crate::traits::TargetResolution::Failed(_) => "unresolvable",
+                };
+                out.push(serde_json::json!({
+                    "rel_type": spec.rel_type,
+                    "declaring_id": declaring_id,
+                    "declaration_index": spec.declaration_index,
+                    "declared_target": target,
+                    "reason": reason,
+                }));
             }
             // Sort by (rel_type, declaring_id, declaration_index, declared_target, reason).
             out.sort_by(|a, b| {
@@ -1089,10 +1058,48 @@ impl LadybugStore {
     }
 
     /// Advisory shape warnings for every row in the namespace (F18). Never blocks.
-    pub async fn shape_warnings(&self, namespace: &str) -> Result<Vec<serde_json::Value>> {
+    #[cfg(test)]
+    pub(super) async fn shape_warnings(&self, namespace: &str) -> Result<Vec<serde_json::Value>> {
         let rows = self.list(namespace, None, None).await?;
-        let mut out = Vec::new();
+        self.shape_warnings_for(namespace, &rows).await
+    }
+
+    /// `shape_warnings` for a caller that already listed the namespace.
+    pub(crate) async fn shape_warnings_for(
+        &self,
+        namespace: &str,
+        rows: &[SearchResult],
+    ) -> Result<Vec<serde_json::Value>> {
+        // The links each row declares, read by `edge_specs` as the broken-link
+        // check reads them: the metadata key, the relation, and the target as
+        // written. A blank target, or a qualified one with an empty half, is
+        // no link to either check.
+        let links = |row: &SearchResult| {
+            edge_specs(&row.payload.metadata)
+                .into_iter()
+                .filter_map(|spec| {
+                    relation_key(spec.rel_type).map(|key| (key, spec.rel_type, spec.target_id))
+                })
+                .collect::<Vec<_>>()
+        };
+        // Each row's links are read once, in a loop that yields as the one
+        // below does, and reused there.
+        let mut row_links = Vec::with_capacity(rows.len());
         for r in rows {
+            tokio::task::yield_now().await;
+            row_links.push(links(r));
+        }
+        let targets = row_links
+            .iter()
+            .flatten()
+            .map(|(_, _, target)| target.clone())
+            .collect();
+        let LinkTargets { types, unread } = self.link_target_types(namespace, targets).await?;
+        let mut out = Vec::new();
+        for (r, links) in rows.iter().zip(row_links) {
+            // Nothing below awaits, so give other tasks on this worker a turn
+            // before each row; a yield is cheap next to the validation.
+            tokio::task::yield_now().await;
             // shacl validate
             for v in crate::rdf::validate_memory(&r.payload) {
                 out.push(serde_json::json!({
@@ -1102,57 +1109,82 @@ impl LadybugStore {
                 }));
             }
             // edge endpoint roles
-            let source_type = r.payload.memory_type.clone();
-            let meta = r.payload.metadata.clone();
-            for (key, rel_type) in [
-                ("related_to", "RELATES_TO"),
-                ("contained_by", "CONTAINS"),
-                ("governs", "GOVERNS"),
-                ("extracted_from", "EXTRACTED_FROM"),
-                ("depends_on", "DEPENDS_ON"),
-            ] {
-                if let Some(arr) = meta.get(key).and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(target) = item.as_str() {
-                            // resolve target namespace
-                            let (ns, tid) =
-                                if target.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
-                                    let pos = target
-                                        .find(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                                        .unwrap();
-                                    let ns = &target[..pos];
-                                    let id = &target
-                                        [pos + crate::parser::ingest::NAMESPACE_SEPARATOR.len()..];
-                                    (ns.to_string(), id.to_string())
-                                } else {
-                                    (namespace.to_string(), target.to_string())
-                                };
-                            // A target that does not exist contributes no
-                            // warning, but a read that failed -- a busy turn
-                            // above all -- must not be read as "no target".
-                            let Some((_, tpayload)) = self.get(&ns, &tid).await? else {
-                                continue;
-                            };
-                            let target_type = tpayload.memory_type;
-                            if !crate::rdf::shacl::endpoint_role_allowed(
-                                rel_type,
-                                &source_type,
-                                &target_type,
-                            ) {
-                                out.push(serde_json::json!({
-                                    "id": r.id,
-                                    "field": format!("metadata.{}", key),
-                                    "why": format!("endpoint role mismatch: {} (source={} target={})", rel_type, source_type, target_type),
-                                }));
-                            }
-                        }
-                    }
+            let source_type = &r.payload.memory_type;
+            for (key, rel_type, target) in links {
+                // A target that could not be resolved, or whose type could
+                // not be read, gets its own warning; the rest of the report
+                // stands.
+                if let Some(why) = unread.get(&target) {
+                    out.push(serde_json::json!({
+                        "id": r.id,
+                        "field": format!("metadata.{}", key),
+                        "why": why,
+                    }));
+                    continue;
+                }
+                // A missing or ambiguous target contributes no warning. The
+                // broken-link check reports it, except a missing short id (at
+                // least 7 bytes, the start of exactly one known id) and a
+                // link of a row it does not read: archived, retired or
+                // registry rows. This check judges every row it is given.
+                let Some(target_type) = types.get(&target) else {
+                    continue;
+                };
+                if !crate::rdf::shacl::endpoint_role_allowed(rel_type, source_type, target_type) {
+                    out.push(serde_json::json!({
+                        "id": r.id,
+                        "field": format!("metadata.{}", key),
+                        "why": format!("endpoint role mismatch: {} (source={} target={})", rel_type, source_type, target_type),
+                    }));
                 }
             }
         }
         Ok(out)
     }
 
+    /// The memory type of each declared target that resolves, keyed by the
+    /// target as written. Targets resolve by the same rules as the broken-link
+    /// check (`dangling_edges`), so against the same stored rows both checks
+    /// judge the same row. Each check reads in its own store turn, so a
+    /// generation published between two calls can change what they read. A
+    /// target that is missing or ambiguous has no type here. A target whose
+    /// resolution failed (a failed generation read included), or a resolved
+    /// target whose type cannot be read, is in `unread` with the reason. Only
+    /// the store turn itself failing fails the call. The short-id rule is not
+    /// applied: it only keeps a link off the broken list and names no row,
+    /// and a write makes no edge for it.
+    ///
+    /// Quarantine rows are never found. Nothing to read takes no turn, so
+    /// when no row of the list declares a link, a busy store cannot hold up
+    /// the warnings. One row that does link makes the read wait for the turn.
+    /// Resolution and the type read share that one turn.
+    pub(super) async fn link_target_types(
+        &self,
+        namespace: &str,
+        targets: std::collections::BTreeSet<String>,
+    ) -> Result<LinkTargets> {
+        // `#8`: quarantine has no graph to judge, as in `dangling_edges`.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(LinkTargets::default());
+        }
+        // Nothing to read takes no turn. Every target, however it is
+        // spelled, resolves as in `dangling_edges`.
+        if targets.is_empty() {
+            return Ok(LinkTargets::default());
+        }
+        let namespace = namespace.to_string();
+        self.with_conn(move |conn| {
+            let active_gen = link_check_generation(conn, &namespace);
+            let resolutions = resolve_declared_targets(
+                conn,
+                &namespace,
+                active_gen,
+                targets.iter().map(String::as_str),
+            );
+            Ok(resolved_link_types(conn, resolutions))
+        })
+        .await
+    }
     /// Advisory ontology warnings for a namespace (F21). Never blocks.
     pub async fn ontology_warnings(&self, namespace: &str) -> Vec<serde_json::Value> {
         // `#8`: quarantine rows are not tenant facts to validate.
@@ -1160,6 +1192,26 @@ impl LadybugStore {
             return Vec::new();
         }
         crate::ontology_grounding::ontology_warnings(self, namespace).await
+    }
+}
+
+/// The namespace's latest active generation, for the link checks, by the
+/// write path's rule (`active_generation_of`): a NULL or non-positive pointer
+/// is skipped, the highest valid one counts, and none reads as 0. A store with
+/// no `IngestGeneration` table reads as 0 too. Any other read failure is
+/// returned, so the targets that need the generation are reported.
+pub(super) fn link_check_generation(
+    conn: &Connection,
+    namespace: &str,
+) -> std::result::Result<u64, String> {
+    match active_generations_checked(conn, namespace) {
+        Ok(gens) => Ok(gens.into_iter().max().unwrap_or(0)),
+        // The catalog says whether the table is there, in the same turn; a
+        // failed probe keeps the read's own error.
+        Err(error) => match table_exists_checked(conn, "IngestGeneration") {
+            Ok(false) => Ok(0),
+            _ => Err(format!("{error:#}")),
+        },
     }
 }
 

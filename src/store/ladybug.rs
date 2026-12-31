@@ -403,6 +403,7 @@ mod known_ids;
 mod lexical;
 mod lifecycle;
 mod limits;
+mod link_types;
 mod meaning_ranks;
 mod migration;
 mod normative;
@@ -714,25 +715,39 @@ use self::edges::declared_target_candidates;
 pub use self::edges::edge_specs;
 use self::edges::emit_write_shape_warning;
 use self::edges::exact_target_in_namespace_exists;
+use self::edges::failed_id_ref;
 pub use self::edges::has_exact_edge_targets;
 #[cfg(test)]
 pub use self::edges::is_legacy_exact_only_vault_row;
 use self::edges::is_trusted_vault_import;
+#[cfg(test)]
+use self::edges::keyed_lookup_query;
+use self::edges::linked_nodes;
+#[cfg(test)]
+use self::edges::linked_nodes_with;
 use self::edges::metadata_claims_vault_provenance;
 #[cfg(test)]
 use self::edges::parse_edge_specs;
 use self::edges::pick_declared_target;
 use self::edges::reconcile_contains_parents_on;
 use self::edges::reconcile_declared_edges_on;
+use self::edges::relation_key;
+use self::edges::resolve_declared_targets;
+#[cfg(test)]
+use self::edges::resolve_declared_targets_with;
 use self::edges::strip_vault_provenance;
 use self::edges::write_shape_warnings;
 use self::edges::EdgeCitations;
 use self::edges::EdgeProvenanceSource;
 use self::edges::EdgeReplay;
-#[cfg(test)]
 pub use self::edges::EdgeSpec;
+#[cfg(test)]
+use self::edges::LinkedNode;
+use self::edges::LinkedNodes;
 use self::edges::ProvenancedEdge;
 use self::edges::WriteShapeWarning;
+#[cfg(test)]
+use self::edges::TARGET_LOOKUP_BATCH;
 #[cfg(test)]
 use self::edges::TOPOLOGY_KEYS;
 pub(crate) use self::edges::TRUSTED_VAULT_IMPORT_MARKER;
@@ -770,6 +785,9 @@ use self::hygiene::hygiene_repair_chunk;
 use self::hygiene::hygiene_target_resolves;
 use self::hygiene::non_quarantine_predicate;
 use self::hygiene::plan_hygiene_row;
+use self::hygiene::short_id_names_one;
+#[cfg(test)]
+use self::hygiene::short_id_names_one_by;
 use self::hygiene::HygieneRow;
 use self::hygiene::HygieneTarget;
 use self::hygiene::HygieneWrite;
@@ -788,6 +806,10 @@ pub(crate) use self::limits::READ_TURNS_BUSY_TEST_LOCK;
 pub use self::limits::WRITES_ABANDONED;
 pub use self::limits::WRITE_COLLISIONS;
 use self::limits::WRITE_COLLISION_RETRIES;
+use self::link_types::resolved_link_types;
+#[cfg(test)]
+use self::link_types::resolved_link_types_with;
+use self::link_types::LinkTargets;
 use self::migration::db_alias_state;
 use self::ontology::active_index_row;
 use self::ontology::add_managed_ontology_graph_on_conn;

@@ -32,6 +32,7 @@
       "production": [
         "src/store/ladybug/edges.rs",
         "src/store/ladybug/known_ids.rs",
+        "src/store/ladybug/link_types.rs",
         "src/store/ladybug.rs"
       ]
     },
