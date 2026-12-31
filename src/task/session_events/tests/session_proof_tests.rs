@@ -2232,27 +2232,76 @@ async fn a_snapshot_dropping_a_finished_primary_drops_its_stamp() {
 }
 
 /// A stamp left in a file with no top-level task (an older daemon's
-/// cleanup) does not keep the folder's live claim off the top level.
+/// cleanup), or with blank task and session ids, does not keep the folder's
+/// live claim off the top level.
 #[cfg(test)]
 #[tokio::test]
 async fn a_leftover_stamp_with_no_top_level_task_ranks_nothing() {
+    for blank in [None, Some(""), Some("  ")] {
+        let f = fixture().await;
+        let own = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
+        edit_session_file(f.repo.path(), |file| {
+            let top = file.as_object_mut().unwrap();
+            for key in ["task_id", "status", "session_id", "session_attestation"] {
+                top.remove(key);
+            }
+            if let Some(blank) = blank {
+                top.insert("task_id".into(), json!(blank));
+                top.insert("session_id".into(), json!(blank));
+            }
+            top.insert("task_updated_at".into(), json!(9_000_000_000_000_000_i64));
+            top.insert("handoff_note".into(), json!("a finished task's note"));
+        });
+        snapshot_in(&f, f.repo.path()).await;
+        let file = session_file(f.repo.path());
+        assert_eq!(file["task_id"], json!(own), "{blank:?}: {file}");
+        assert_ne!(
+            file["handoff_note"],
+            json!("a finished task's note"),
+            "{blank:?}: {file}"
+        );
+    }
+}
+
+/// Releasing a session's task does not promote a sibling another session
+/// has taken over since: the entry shows only this session's own claims.
+#[cfg(test)]
+#[tokio::test]
+async fn a_sibling_another_session_took_over_is_not_promoted() {
     let f = fixture().await;
-    let own = claim_from(&f, "ses-b", &f.root(), &f.root()).await;
-    edit_session_file(f.repo.path(), |file| {
-        let top = file.as_object_mut().unwrap();
-        for key in ["task_id", "status", "session_id", "session_attestation"] {
-            top.remove(key);
-        }
-        top.insert("task_updated_at".into(), json!(9_000_000_000_000_000_i64));
-        top.insert("handoff_note".into(), json!("a finished task's note"));
-    });
-    snapshot_in(&f, f.repo.path()).await;
+    let parent = claim_from(&f, "ses-a", &f.root(), &f.root()).await;
+    let sub = create_task_with(&f, json!({ "title": "a subtask", "parent_id": parent })).await;
+    let claimed = super::super::super::handle_task_claim(
+        json!({
+            "namespace": NS, "id": sub, "session_id": "ses-a",
+            "worktree": f.root(), "cwd": f.root(),
+        }),
+        f.store.clone(),
+    )
+    .await;
+    assert!(!claimed.starts_with("ERROR"), "{claimed}");
+    // ses-b takes the parent over; ses-a's entry in this folder still
+    // lists it.
+    let (mut task, vector) = load_task(&f.store, NS, &parent).await.unwrap();
+    let mut c = claim::read_claim(&task.payload.metadata["task"]).unwrap();
+    c.holder.session_id = "ses-b".into();
+    claim::write_claim(task_obj_mut(&mut task.payload), &c, None);
+    save_task(&f.store, NS, &parent, vector, task.payload)
+        .await
+        .unwrap();
+    let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+    let released = super::super::super::handle_task_update(
+        json!({ "namespace": NS, "id": sub, "status": "open", "session_id": "ses-a" }),
+        emb,
+        f.store.clone(),
+    )
+    .await;
+    assert!(!released.starts_with("ERROR"), "{released}");
     let file = session_file(f.repo.path());
-    assert_eq!(file["task_id"], json!(own), "{file}");
     assert_ne!(
-        file["handoff_note"],
-        json!("a finished task's note"),
-        "{file}"
+        file["sessions"]["ses-a"]["task_id"],
+        json!(parent),
+        "another session's claim is not promoted into ses-a's entry: {file}"
     );
 }
 

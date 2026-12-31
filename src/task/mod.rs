@@ -3792,19 +3792,26 @@ fn persist_session_file_classified(
         // behavior: the claim writes the top level.
         // A stamp left with no top-level claim (neither a task nor a
         // session named) ranks nothing.
-        let names_task = ["task_id", "session_id"]
-            .iter()
-            .any(|key| active.get(*key).and_then(Value::as_str).is_some());
+        let named = |key: &str| {
+            active
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        };
+        let names_task = named("task_id").is_some() || named("session_id").is_some();
+        // The session entry's stamp stands in only when that entry names the
+        // same task as the top level: another task's stamp ranks nothing.
         let existing_ts = active
             .get("task_updated_at")
             .and_then(|v| v.as_i64())
             .or_else(|| {
-                let sid = active.get("session_id")?.as_str()?;
-                active
-                    .get("sessions")?
-                    .get(sid)?
-                    .get("task_updated_at")?
-                    .as_i64()
+                let sid = named("session_id")?;
+                let entry = active.get("sessions")?.get(sid)?;
+                let top = named("task_id")?;
+                (entry.get("task_id").and_then(Value::as_str) == Some(top))
+                    .then(|| entry.get("task_updated_at")?.as_i64())
+                    .flatten()
             })
             .filter(|_| names_task);
         let demotes_newer = matches!(
@@ -6991,8 +6998,10 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 #[cfg(test)]
                 run_stale_read_hook("siblings");
                 match in_progress_task(store, namespace, &sibling).await {
-                    // Confirmed in progress: promotable.
-                    Ok(Some(task)) => {
+                    // Confirmed in progress and still this session's claim:
+                    // promotable. A sibling another session took over since
+                    // is not this session's to show.
+                    Ok(Some(task)) if file_names_current_claim(Some(session.as_str()), &task) => {
                         if kept.is_empty() {
                             promoted_ts = task
                                 .payload
@@ -7002,6 +7011,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                         }
                         kept.push(sibling)
                     }
+                    Ok(Some(_)) => {}
                     // Store read failed: keep the claim rather than lose a
                     // sibling to a transient error.
                     Err(()) => kept.push(sibling),
@@ -36318,6 +36328,48 @@ mod tests {
             super::session_events::session_evidenced_in_root(root.path(), "NeuroStrata", "ses-b",),
             "the sheltered entry keeps its file evidence; the authorization liveness check is what refuses a dead claim"
         );
+    }
+
+    /// A session entry's stamp ranks the top level only when the entry names
+    /// the top level's task: another task's stamp does not keep an older
+    /// claim off the top level.
+    #[test]
+    fn persist_ignores_a_session_entry_stamp_for_another_task() {
+        let older = MemoryPayload {
+            content: "other work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": { "status": "in_progress", "session_id": "ses-d", "updated_at": 200 } }),
+        };
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "task_id": "neurostrata-t2",
+                "session_id": "ses-c",
+                "sessions": {
+                    "ses-c": { "task_id": "neurostrata-t1", "task_updated_at": 300000 }
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            Some(("neurostrata-d", &older)),
+            &SessionClaimScan::default(),
+            None,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        assert_eq!(stored["task_id"], json!("neurostrata-d"), "{stored}");
     }
 
     /// A task with no usable stamp that takes the top level drops the
