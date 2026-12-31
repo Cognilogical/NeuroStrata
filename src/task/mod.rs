@@ -12101,17 +12101,19 @@ pub async fn handle_task_update(
     }
     // Reconcile containment edges whenever parent_id was supplied, even when
     // the logical parent did not change, so a retry after a failed cleanup
-    // converges by removing stale old edges.
+    // converges by removing stale old edges. A failure is reported after the
+    // session file is refreshed: the update, a claim included, is saved.
+    let mut reconcile_error = None;
     if let Some((_, new_parent, _)) = &parent_plan {
         let keep: Vec<String> = new_parent.iter().cloned().collect();
         if let Err(e) = store
             .reconcile_contains_parents(&namespace, &id, &keep)
             .await
         {
-            return format!(
-                "ERROR: task {} moved, but stale CONTAINS edges could not be reconciled: {}",
+            reconcile_error = Some(format!(
+                "ERROR: task {} moved, but stale CONTAINS edges could not be reconciled: {}. The rest of the update was saved.",
                 id, e
-            );
+            ));
         }
     }
     drop(parent_guard);
@@ -12186,6 +12188,9 @@ pub async fn handle_task_update(
         }
     } else if note.is_some() && task.status() == Status::InProgress {
         refresh_handoff_after_note(&store, &namespace, &task, &session_roots, None).await;
+    }
+    if let Some(error) = reconcile_error {
+        return error;
     }
     drop(_claim_guard);
     let event_id = arg_str(&args, "event_id")
@@ -49773,6 +49778,9 @@ mod tests {
         /// Fail the registry listing once the row with this id is upserted.
         fail_registry_after_upsert: Option<String>,
         registry_armed: std::sync::atomic::AtomicBool,
+        /// Fail the Nth registry listing (1-based).
+        fail_registry_on_call: Option<usize>,
+        registry_calls: std::sync::atomic::AtomicUsize,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
@@ -49810,6 +49818,8 @@ mod tests {
                 fail_upsert_content_prefix: None,
                 fail_registry_after_upsert: None,
                 registry_armed: std::sync::atomic::AtomicBool::new(false),
+                fail_registry_on_call: None,
+                registry_calls: std::sync::atomic::AtomicUsize::new(0),
                 clear_on_namespaces: None,
             }
         }
@@ -50076,9 +50086,14 @@ mod tests {
             namespace: &str,
             limit: usize,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            let call = self
+                .registry_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
             if self
                 .registry_armed
                 .load(std::sync::atomic::Ordering::SeqCst)
+                || self.fail_registry_on_call == Some(call)
             {
                 anyhow::bail!("injected registry read failure");
             }
@@ -50097,9 +50112,8 @@ mod tests {
     }
 
     /// #1082 follow-up: a registry read that fails after a task_update claim
-    /// was saved must not refuse a claim the caller now holds. The session
-    /// root is read before the save, so a failure refuses with nothing
-    /// committed and a success is not read again.
+    /// was saved must not refuse a claim the caller now holds. The handler
+    /// reads the session root before the save.
     #[tokio::test]
     async fn task_update_claim_is_not_refused_after_it_committed() {
         let inner = store_with_namespace("MyProj").await;
@@ -50119,6 +50133,77 @@ mod tests {
         assert!(!reply.starts_with("BLOCKED"), "status {status}: {reply}");
         assert!(!reply.starts_with("ERROR"), "status {status}: {reply}");
         assert_eq!(status, json!("in_progress"), "{reply}");
+    }
+
+    /// The session root is read before the claim is saved: when that read
+    /// fails, the update is refused and nothing is committed. The first
+    /// registry read is the claim's scope; the second is the session root.
+    #[tokio::test]
+    async fn task_update_claim_refused_before_save_commits_nothing() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "claim me", 2).await;
+        let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_registry_on_call = Some(2);
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "in_progress", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            reply.starts_with("BLOCKED (Registry Ambiguity): task_update refuses"),
+            "{reply}"
+        );
+        let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata, "{reply}");
+    }
+
+    /// A claiming update that also moves the parent, whose edge cleanup then
+    /// fails, still refreshes the session file before it reports the error,
+    /// and the error says the rest of the update was saved.
+    #[tokio::test]
+    // The process-global test lock must stay held across the whole async test.
+    #[allow(clippy::await_holding_lock)]
+    async fn task_update_claim_with_failed_parent_cleanup_still_refreshes_the_session_file() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let inner = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let p1 = create_task(&inner, "MyProj", "parent one", 2).await;
+        let p2 = create_task(&inner, "MyProj", "parent two", 2).await;
+        let child = create_child(&inner, "child work", &p1).await;
+        let fault = FaultStore {
+            fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(true),
+            ..FaultStore::new(inner.clone())
+        };
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": child, "status": "in_progress",
+                "session_id": "ses_a", "parent_id": p2,
+                "cwd": root.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(reply.starts_with("ERROR"), "{reply}");
+        assert!(
+            reply.contains("The rest of the update was saved."),
+            "{reply}"
+        );
+        let task = stored_task(&inner, &child).await;
+        assert_eq!(task["status"], json!("in_progress"), "{reply}");
+        assert_eq!(
+            task["claim"]["holder"]["session_id"],
+            json!("ses_a"),
+            "{task}"
+        );
+        let file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(child), "{file}");
     }
 
     /// Regression (pass-2 finding a): a list failure during completion must
