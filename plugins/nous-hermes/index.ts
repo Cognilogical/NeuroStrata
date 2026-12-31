@@ -17,6 +17,7 @@ import {
   runWorkingSetContextCycle,
   runWorkingSetToolCycle,
   usableNamespace,
+  waitForStartingDaemon,
   withHookRules,
   workingSetInjection
 } from '@neurostrata/plugin-core'
@@ -374,7 +375,8 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
         outputIsText: tr.outputIsText,
         isError: payload.is_error === true || payload.isError === true,
         advanceTurn: false,
-        subagent: isSubagentEvent(payload)
+        // Not recorded as shown: the next prompt does that.
+        subagent: true
       })
       // Hermes ignores this reply: a changed frame comes with the next prompt.
     }
@@ -391,7 +393,8 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
   if (input.op === 'session_start') {
     const rawEvent = hermesAsRecord(payload.event)
     // The shim holds this note for the first `pre_llm_call`, which adds the
-    // rules and the frame. No waitForStartingDaemon: the shim ends the hook after 3 s.
+    // rules and the frame.
+    await waitForStartingDaemon('hermes', 'SessionStart', rawEvent)
     const lifecycleText = await lifecycleHookStep(
       'SessionStart',
       {

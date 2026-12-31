@@ -555,9 +555,39 @@ test('call_mcp_tool: ours gets the session id inside Arguments, others stay unto
     ])
       for (const name of ['PreToolUse', 'PostToolUse'])
         assert.deepEqual(await hook(name, other), {})
+    // Only a subagent's call has an agent id: one that was made up goes.
+    const right = { id: 't-1', session_id: 'ses-antigravity' }
+    const task = (args) => call('neurostrata', 'neurostrata_task_get', args)
+    assert.deepEqual(
+      (await hook('PreToolUse', task({ ...right, agent_id: 'me' }))).overwrite,
+      { Arguments: right }
+    )
+    assert.equal((await hook('PreToolUse', task(right))).overwrite, undefined)
     const bare = call('neurostrata', 'neurostrata_task_claim')
     const { Arguments: added } = (await hook('PreToolUse', bare)).overwrite
     assert.equal(added.session_id, 'ses-antigravity')
+  }))
+
+test('a file that a tool read is in the working set of the next model call, once', () =>
+  withHooks(async ({ hook, root, sessionFile }) => {
+    writeFileSync(
+      sessionFile,
+      JSON.stringify({
+        namespace: 'hook-rules',
+        session_id: 'ses-antigravity',
+        task_id: 'task-1',
+        status: 'in_progress'
+      })
+    )
+    await hook('SessionStart')
+    await hook('PreInvocation 0')
+    const args = { Path: join(root, 'src', 'seen.rs') }
+    const read = { toolCall: { name: 'read_file', args } }
+    assert.equal(text(await hook('PostToolUse', read)), '')
+    const shown = []
+    for (const name of ['PreInvocation 1', 'PreInvocation 2'])
+      shown.push(text(await hook(name)).includes('src/seen.rs'))
+    assert.deepEqual(shown, [true, false])
   }))
 
 test('a hook of ours that fails does not deny the call of another server', () =>

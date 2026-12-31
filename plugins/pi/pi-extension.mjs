@@ -76,7 +76,7 @@ export default function neurostrataPiExtension(pi, options = {}) {
   let initializedDir = null
   const extraConfig = asRecord(options)
   // Text of a session start, which Pi takes from no reply of that event.
-  let startText = ''
+  const startTexts = new Map()
 
   async function ensureInit(projectDir) {
     if (initializedDir === projectDir) return
@@ -130,7 +130,10 @@ export default function neurostrataPiExtension(pi, options = {}) {
           })) ?? ''
       }
     }
-    startText = [frameText, lifecycleText].filter(Boolean).join('\n\n')
+    startTexts.set(
+      sessionId,
+      [frameText, lifecycleText].filter(Boolean).join('\n\n')
+    )
   })
 
   // Pi reads `message`, which stays in the conversation, and `systemPrompt`,
@@ -160,9 +163,12 @@ export default function neurostrataPiExtension(pi, options = {}) {
       frame.catch(() => {})
     )
     // Of a start that the daemon answered only now.
-    const late = await mod.lateStartHandoffs?.(sessionIdOf(event, ctx))
-    const content = [startText, late, await frame].filter(Boolean).join('\n\n')
-    startText = ''
+    const sessionId = sessionIdOf(event, ctx)
+    const late = await mod.lateStartHandoffs?.(sessionId)
+    const content = [startTexts.get(sessionId), late, await frame]
+      .filter(Boolean)
+      .join('\n\n')
+    startTexts.delete(sessionId)
     const reply = {}
     if (content)
       reply.message = { customType: 'neurostrata', content, display: false }
@@ -210,6 +216,8 @@ export default function neurostrataPiExtension(pi, options = {}) {
       typeof event.input === 'object' &&
       event.input !== null
     ) {
+      for (const key of Object.keys(event.input))
+        if (!(key in hook.updatedInput)) delete event.input[key]
       Object.assign(event.input, hook.updatedInput)
     }
     return undefined
@@ -281,6 +289,7 @@ export default function neurostrataPiExtension(pi, options = {}) {
     const projectDir = projectDirOf(event, ctx)
     await ensureInit(projectDir)
     const sessionId = sessionIdOf(event, ctx)
+    startTexts.delete(sessionId)
     if (typeof mod.lifecycleHookStep === 'function') {
       await mod
         .lifecycleHookStep(

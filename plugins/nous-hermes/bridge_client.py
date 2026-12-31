@@ -15,6 +15,8 @@ MIN_NODE_MAJOR = 22
 MIN_NODE_MINOR = 13
 GUARD_TIMEOUT_SECONDS = 5.0
 NON_GUARD_TIMEOUT_SECONDS = 3.0
+# Waits up to 5 s for a daemon that is still starting.
+START_TIMEOUT_SECONDS = 8.0
 
 _node_state_cache = None
 _node_state_cache_path = None
@@ -134,7 +136,11 @@ def call_bridge(input_data: dict, project_root: str, config: dict = None) -> dic
     nested_payload = payload.get("payload")
     if isinstance(nested_payload, dict):
         hook_event_name = nested_payload.get("hook_event_name")
-    timeout = GUARD_TIMEOUT_SECONDS if hook == "pre_tool_call" else NON_GUARD_TIMEOUT_SECONDS
+    timeout = NON_GUARD_TIMEOUT_SECONDS
+    if hook == "pre_tool_call":
+        timeout = GUARD_TIMEOUT_SECONDS
+    elif hook == "session_start":
+        timeout = START_TIMEOUT_SECONDS
 
     try:
         proc = subprocess.Popen(
@@ -152,15 +158,17 @@ def call_bridge(input_data: dict, project_root: str, config: dict = None) -> dic
         stdout, stderr = proc.communicate(input=input_json, timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
-        proc.communicate()
-        return {
-            "ok": False,
-            "error": {
-                "code": "BRIDGE_TIMEOUT",
-                "message": f"Bridge execution timed out after {timeout:.1f}s",
-                "details": {},
-            },
-        }
+        # The bridge settles the rules after its reply: a whole reply counts.
+        stdout, stderr = proc.communicate()
+        if not stdout:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "BRIDGE_TIMEOUT",
+                    "message": f"Bridge execution timed out after {timeout:.1f}s",
+                    "details": {},
+                },
+            }
 
     stderr_redacted = _bound(stderr)
 

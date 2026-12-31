@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -104,6 +105,34 @@ class TestNodeGuard(unittest.TestCase):
                             "/tmp/project",
                         )
                     self.assertEqual(mock_proc.communicate.call_args.kwargs["timeout"], 5.0)
+
+    def test_call_bridge_leaves_a_session_start_time_to_wait_for_the_daemon(self):
+        with patch.object(bridge_client, "ensure_node", return_value={"ok": True, "result": {"node_path": "node"}}):
+            with patch("subprocess.Popen") as mock_popen, patch("pathlib.Path.exists", return_value=True):
+                communicate = mock_popen.return_value.communicate
+                communicate.return_value = ('{"ok": true, "result": {}}', "")
+                payload = {"v": 1, "op": "session_start", "hook": "session_start", "payload": {}}
+                bridge_client.call_bridge(payload, "/tmp/project")
+                self.assertEqual(communicate.call_args.kwargs["timeout"], 8.0)
+
+    def test_call_bridge_uses_a_whole_reply_of_a_bridge_that_ran_out_of_time(self):
+        # The daemon already counts its rules as shown.
+        reply = {"ok": True, "result": {"context": "the rules"}}
+        for stdout, code in ((json.dumps(reply), None), ('{"ok": tr', "INVALID_JSON"), ("", "BRIDGE_TIMEOUT")):
+            with patch.object(bridge_client, "ensure_node", return_value={"ok": True, "result": {"node_path": "node"}}):
+                with patch("subprocess.Popen") as mock_popen, patch("pathlib.Path.exists", return_value=True):
+                    process = mock_popen.return_value
+                    process.communicate.side_effect = [
+                        subprocess.TimeoutExpired("node", 3.0),
+                        (stdout, ""),
+                    ]
+                    payload = {"v": 1, "op": "before_tool", "hook": "pre_llm_call", "payload": {}}
+                    result = bridge_client.call_bridge(payload, "/tmp/project")
+                    process.kill.assert_called_once()
+            if code is None:
+                self.assertEqual(result, reply)
+            else:
+                self.assertEqual(result["error"]["code"], code)
 
     def test_call_bridge_non_guard_timeout_for_on_tool_start_event_name(self):
         with patch("shutil.which", return_value="/usr/bin/node"):
@@ -322,6 +351,16 @@ class TestShimProject(unittest.TestCase):
                     root, payload = self.run_hook(hook, name, home)
                     self.assertEqual(root, base / name, hook)
                     self.assertEqual(payload["namespace"], f"ns-{name}")
+
+    def test_a_start_text_stays_in_its_project(self):
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
+            self.run_hook("on_session_start", "s", one)
+            _, payload = self.run_hook("pre_llm_call", "s", two)
+            self.assertNotIn("start_context", payload)
+            # The other project's daemon session starts, and brings its own note.
+            self.assertTrue(payload["resumed"])
+            _, payload = self.run_hook("pre_llm_call", "s", two)
+            self.assertNotIn("resumed", payload)
 
     def test_without_session_cwd_the_remembered_folder_counts(self):
         with tempfile.TemporaryDirectory() as tmp:

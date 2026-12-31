@@ -288,8 +288,8 @@ const piIn = ({ root }, extension = neurostrataPiExtension) => {
   const marker = join(root, '.NeuroStrata', 'neurostrata-plugin.json')
   const { endpoint, bearerToken } = JSON.parse(readFileSync(marker, 'utf8'))
   extension(pi, { namespace: 'hook-rules', endpoint, bearerToken })
-  return (name, event) =>
-    pi.handlers.get(name)(event, { cwd: root, sessionId: 'pi-late' })
+  return (name, event, sessionId = 'pi-late') =>
+    pi.handlers.get(name)(event, { cwd: root, sessionId })
 }
 
 test('a start answered late has its handoff note shown once, with the next prompt', () =>
@@ -370,4 +370,30 @@ test('a start report that hangs holds up one prompt at most, and its note still 
       shown += reply.message?.content ?? ''
     }
     assert.equal(shown.split('Carry on').length - 1, 1)
+  }))
+
+test('two sessions that start before either prompt each get their own note', () =>
+  withDaemon(async (host) => {
+    const { state } = host
+    const run = piIn(host)
+    for (const id of ['a', 'b']) {
+      const handoffs = [{ task_id: `t-${id}`, note: `note of ${id}` }]
+      state.reportReply = { ok: true, handoffs }
+      await run('session_start', { reason: 'startup' }, id)
+    }
+    state.reportReply = undefined
+    const notes = []
+    for (const id of ['a', 'b', 'a']) {
+      const reply = await run('before_agent_start', piPrompt(), id)
+      notes.push((reply.message?.content ?? '').match(/note of \w/g))
+    }
+    assert.deepEqual(notes, [['note of a'], ['note of b'], null])
+  }))
+
+test('tool_call takes a made-up agent_id out of a call to our tools', () =>
+  withDaemon(async (host) => {
+    const input = { id: 't-1', session_id: 'pi-late', agent_id: 'me' }
+    const toolName = 'mcp__neurostrata__neurostrata_task_get'
+    await piIn(host)('tool_call', { toolName, input })
+    assert.deepEqual(input, { id: 't-1', session_id: 'pi-late' })
   }))

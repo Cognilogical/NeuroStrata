@@ -303,15 +303,16 @@ async function handlePreToolUse(handler, event, projectDir) {
         'Blocked by NeuroStrata guard'
     }
   }
+  // Antigravity merges `overwrite` at the top level only, so `Arguments` goes
+  // whole, also when core only removed a key.
   const own = isOwnMcpCall(nativeName, nativeArgs)
-  const changed = buildOverwrite(
-    own ? asRecord(nativeArgs.Arguments) : nativeArgs,
-    hook.updatedInput,
+  const overwrite = buildOverwrite(
+    nativeArgs,
+    own && hook.updatedInput
+      ? { Arguments: hook.updatedInput }
+      : hook.updatedInput,
     promptSourceKey
   )
-  // Antigravity merges `overwrite` at the top level only.
-  const overwrite =
-    own && changed ? { Arguments: { ...coreArgs, ...changed } } : changed
   return overwrite ? { decision: 'allow', overwrite } : { decision: 'allow' }
 }
 
@@ -374,7 +375,8 @@ async function handlePostToolUse(projectDir, event) {
     outputIsText: false,
     isError: Boolean(event?.error),
     advanceTurn: false,
-    subagent: isSubagent(event)
+    // Not recorded as shown: the next PreInvocation does that.
+    subagent: true
   })
   // Never set overwriteResult (would replace the tool output); the updated
   // working-set frame is delivered cleanly on the next PreInvocation.

@@ -157,7 +157,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
     strict_mode = _config_strict_mode(ctx, config)
     # Hermes ignores the reply of on_session_start: its text waits here for the
     # session's first pre_llm_call.
-    held: dict[str | None, str] = {}
+    held: dict[str | None, tuple[str, str]] = {}
     # Sessions whose start was reported. Hermes calls no on_session_start when a
     # session is resumed, so its first prompt here reports that.
     started: dict[str, str] = {}
@@ -225,19 +225,19 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                 "sessionId": session_id,
             }
             start = held.pop(session_id, None) if hook_name == "pre_llm_call" else None
-            if start is not None:
-                bridge_payload["payload"]["start_context"] = start
+            if start is not None and start[0] == project_root:
+                bridge_payload["payload"]["start_context"] = start[1]
             resumed = (
                 hook_name == "pre_llm_call"
                 and session_id is not None
-                and session_id not in started
+                and started.get(session_id) != project_root
             )
             if resumed:
                 bridge_payload["payload"]["resumed"] = True
             if session_id and hook_name in _FOLDER_HOOKS:
                 _remember(started, session_id, project_root)
             if hook_name == "on_session_start":
-                held[session_id] = ""
+                held[session_id] = (project_root, "")
             elif hook_name == "on_session_finalize":
                 held.pop(session_id, None)
                 started.pop(session_id or "", None)
@@ -273,7 +273,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             extra: dict[str, Any] = _warn(str(warning)) if warning else {}
             if isinstance(bridge_result.get("context"), str) and bridge_result["context"]:
                 if hook_name == "on_session_start":
-                    held[session_id] = bridge_result["context"]
+                    held[session_id] = (project_root, bridge_result["context"])
                 extra["additionalContext"] = bridge_result["context"]
                 extra["context"] = bridge_result["context"]
             if isinstance(bridge_result.get("modifiedArgs"), dict):

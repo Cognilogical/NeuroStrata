@@ -38,7 +38,8 @@ python3 -m unittest discover -s tests -v
 ## Node Guard
 
 - Strict guard timeout: 5000ms
-- Non-guard timeout: 3000ms
+- Session start timeout: 8000ms. Without saved rules a start waits up to 5 seconds for a daemon that is still starting
+- Timeout of the other hooks: 3000ms. A reply that is complete by then counts, although the bridge still runs
 - Validates Node.js >= 22.13
 - Fails closed in `strictMode` with actionable "Install Node.js" message
 - Stderr bounded (no secret/PHI flooding)

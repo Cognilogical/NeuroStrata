@@ -9,5 +9,5 @@ excluding `/.cursor/hooks.json` in `.git/info/exclude`) with `sessionStart`,
 
 Golden Rules come with `sessionStart` and `postToolUse`, the two hooks whose
 `additional_context` Cursor documents. Cursor has a known bug that can drop the
-text of `sessionStart`, so the first `postToolUse` sends every rule again; after
-that only a changed rule is sent. `preCompact` makes all of them due again.
+text of `sessionStart`, so the first `postToolUse` starts sending them again,
+and later ones bring what did not fit; after that only a changed rule is sent. `preCompact` makes all of them due again.

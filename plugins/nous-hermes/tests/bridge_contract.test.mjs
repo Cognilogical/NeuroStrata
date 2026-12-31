@@ -324,15 +324,6 @@ const withHooks = hookRunnerHost({ runner, event })
  *  daemon records nothing until the session's next start. */
 function claimedWithLongRules(state) {
   state.holdsClaim = true
-  const { answer } = state
-  state.answer = (args) =>
-    state.reports.at(-1)?.kind === 'end'
-      ? {
-          ...answer({ ...args, stateless: true }),
-          give_backs_applied: true,
-          tracked: false
-        }
-      : answer(args)
   state.rules = [1, 2, 3, 4].map((k) => ({
     id: `rule-${k}`,
     text: `long ${k} ${'x'.repeat(4000)}`
@@ -357,6 +348,54 @@ test('a resumed session goes on where it was: owed and corrected rules come once
     state.rules[2] = { id: 'rule-3', text: `new 3 ${'y'.repeat(4000)}` }
     shown = text(await hook('pre_llm_call')) + text(await hook('pre_llm_call'))
     assert.equal(shown.split(state.rules[2].text).length - 1, 1)
+  }))
+
+test('a file that a tool read is in the working set of the next prompt, once', () =>
+  withHooks(async ({ hook, sessionFile }) => {
+    writeFileSync(
+      sessionFile,
+      JSON.stringify({
+        namespace: 'hook-rules',
+        session_id: 'ses-hermes',
+        task_id: 'task-1',
+        status: 'in_progress'
+      })
+    )
+    await hook('on_session_start')
+    await hook('first pre_llm_call')
+    const payload = {
+      tool_name: 'read_file',
+      tool_input: { path: 'src/seen.rs' },
+      tool_response: 'ok'
+    }
+    await hook('post_tool_call', { payload })
+    const shown = []
+    for (let k = 0; k < 2; k++)
+      shown.push(text(await hook('pre_llm_call')).includes('src/seen.rs'))
+    assert.deepEqual(shown, [true, false])
+  }))
+
+test('without saved rules a start waits for a daemon that is starting', () =>
+  withHooks(async ({ daemon, hook }) => {
+    await daemon.stop()
+    daemon.startIn(1500)
+    await hook('on_session_start')
+    assert.match(text(await hook('first pre_llm_call')), /claim a task first/)
+  }))
+
+test('with saved rules a start waits for nothing', () =>
+  withHooks(async ({ daemon, hook, sessionFile }) => {
+    const golden_rules = ['[rule] rule-1: the saved rule']
+    writeFileSync(
+      sessionFile,
+      JSON.stringify({ namespace: 'hook-rules', golden_rules })
+    )
+    await daemon.stop()
+    const began = performance.now()
+    await hook('on_session_start')
+    const took = performance.now() - began
+    assert.ok(took < 4000, `${took} ms`)
+    assert.match(text(await hook('first pre_llm_call')), /the saved rule/)
   }))
 
 test('with a claimed task, rules too long for one prompt all come with later prompts', () =>
