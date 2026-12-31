@@ -189,7 +189,8 @@ async fn changed_back_before_the_next_call(shown_by: &str) {
     assert!(texts(&back)[0].contains("text A"), "{back}");
 }
 
-/// The reply of a claim, task creation, snapshot or file touch on session `s1`.
+/// The reply of a claim, task creation, snapshot, file touch or call without
+/// `reports_resets` on session `s1`.
 #[cfg(test)]
 async fn show(
     store: &Arc<dyn VectorStore>,
@@ -203,6 +204,9 @@ async fn show(
         "claim" => claim_task(store, ledger, task, extra).await.to_string(),
         "create" => create_task(store, ledger, session).await.to_string(),
         "snapshot" => super::delivery::snapshot(store, ledger).await,
+        "trigger" => call(store, ledger, merged(tracked("no-flag"), extra))
+            .await
+            .to_string(),
         _ => touch(store, ledger, session).await.to_string(),
     }
 }
@@ -225,6 +229,11 @@ async fn a_rule_changed_back_right_after_a_snapshot_is_sent_again() {
 #[tokio::test]
 async fn a_rule_changed_back_right_after_a_file_touch_is_sent_again() {
     changed_back_before_the_next_call("touch").await;
+}
+
+#[tokio::test]
+async fn a_rule_changed_back_right_after_a_call_without_the_flag_is_sent_again() {
+    changed_back_before_the_next_call("trigger").await;
 }
 
 /// Dropping older versions costs no second copy of an unchanged rule, banner

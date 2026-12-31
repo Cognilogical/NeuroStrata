@@ -303,7 +303,9 @@ pub fn begin_recall_epoch(
             .as_deref()
             .and_then(EpochStart::parse)
             .unwrap_or(EpochStart::Resume),
-        Some(SessionEventKind::End) => return ledger.end_session(&scope),
+        Some(SessionEventKind::End) => {
+            return ledger.end_session_once(&scope, ev.event_id.as_deref())
+        }
         None => return,
     };
     // The report names no agent: its subagents' scopes start over too.

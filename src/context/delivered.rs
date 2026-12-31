@@ -305,6 +305,9 @@ struct ScopeState {
     /// after a daemon restart. Apart from `ended`, because file touch still
     /// tracks such a session: only [`DeliveredLedger::open_reporting`] reads it.
     ended_unknown: bool,
+    /// The event id of the last end that [`DeliveredLedger::end_session_once`]
+    /// applied. Kept across epochs, so a resume does not forget it.
+    last_end: Option<String>,
 }
 
 impl ScopeState {
@@ -847,6 +850,20 @@ impl DeliveredLedger {
             inner.end(&s);
         }
         inner.end(scope);
+    }
+
+    /// [`Self::end_session`] for the end report `event_id`, unless that report
+    /// was the last end applied here: a copy of it that arrives after a resume
+    /// must not end the resumed session.
+    pub fn end_session_once(&self, scope: &SessionScope, event_id: Option<&str>) {
+        let last = |inner: &Inner| inner.scopes.get(scope).and_then(|s| s.last_end.clone());
+        if event_id.is_some() && last(&self.lock()).as_deref() == event_id {
+            return;
+        }
+        self.end_session(scope);
+        if let Some(state) = self.lock().scopes.get_mut(scope) {
+            state.last_end = event_id.map(str::to_owned);
+        }
     }
 
     /// The scope a tool reply is planned in, and its epoch, from the call's

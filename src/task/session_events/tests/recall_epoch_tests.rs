@@ -301,9 +301,10 @@ async fn session_report_compact_refused_for_its_claim_still_resets() {
     }
 }
 
-/// A failed read of the namespace list or of the namespace's registry row is a
-/// passing failure: the report applies nothing and carries an `error`, so the
-/// plugin sends it again and its reset is not lost.
+/// A failed read of the namespace list (unless the report names the namespace
+/// exactly) or of the namespace's registry row is a passing failure: the report
+/// applies nothing and carries an `error`, so the plugin sends it again and its
+/// reset is not lost.
 #[tokio::test]
 async fn session_report_failed_registry_read_is_retried() {
     let f = fixture().await;
@@ -372,4 +373,82 @@ async fn session_report_with_an_exact_name_needs_no_namespace_list() {
         let healthy = handle_report(&ev, f.store.clone(), &ledger, "admin").await;
         assert_eq!(reply, healthy, "{recall_only}");
     }
+}
+
+/// An end that arrives a second time after the session resumed and works on its
+/// claim (two hooks can send the same queued report) ends nothing: the rules still come batch by
+/// batch. A new end does end it.
+#[tokio::test]
+async fn a_replayed_end_after_a_resume_leaves_the_session_open() {
+    let f = fixture().await;
+    let now = chrono::Utc::now().timestamp();
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
+    for n in 1..=2 {
+        let payload = crate::traits::MemoryPayload {
+            content: format!("rule {n} {}", "x".repeat(400)),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "pinned": true }),
+        };
+        let id = format!("rule-{n}");
+        f.store
+            .upsert(NS, &id, vec![0.5; 4], payload)
+            .await
+            .unwrap();
+    }
+    let ledger = crate::context::delivered::DeliveredLedger::default();
+    let report = |kind: &str, field: &str, value: &str| {
+        let mut ev = event(kind, "ses-a", &f.root());
+        ev[field] = json!(value);
+        ev
+    };
+    let ask = |request: &str| {
+        let args = json!({
+            "trigger": "golden_rules", "namespace": NS, "session_id": "ses-a",
+            "request_id": request, "reports_resets": true, "max_bytes": 500,
+        });
+        let (store, ledger) = (f.store.clone(), ledger.clone());
+        crate::server::with_authenticated_principal_for_test("admin", async move {
+            let reply =
+                crate::context::golden_rules::golden_rules_plan(&args, &store, &ledger, true).await;
+            serde_json::from_str::<Value>(&reply).unwrap()
+        })
+    };
+    for ev in [
+        report("start", "reason", "startup"),
+        report("end", "event_id", "end-1"),
+        report("start", "reason", "resume"),
+    ] {
+        let reply = handle_report(&ev, f.store.clone(), &ledger, "admin").await;
+        assert!(reply["skipped"].is_null(), "{reply}");
+    }
+    // The resumed session's first tool call revives its claim. Until then a
+    // copy of the end is skipped, as for a session without a claim.
+    let (root, write) = (f.root(), crate::task::claim::ReviveCall::Write);
+    let revived = crate::task::resolve::renew_seen_at(
+        &f.store,
+        NS,
+        "t-1",
+        "ses-a",
+        now + 1,
+        Some(root.as_str()),
+        write,
+    );
+    assert!(revived.await, "the claim is live again");
+    let again = report("end", "event_id", "end-1");
+    let reply = handle_report(&again, f.store.clone(), &ledger, "admin").await;
+    assert!(reply["skipped"].is_null(), "{reply}");
+    assert_eq!(reply["did"], json!([]), "a copy: {reply}");
+    for (request, id) in [("r1", "rule-1"), ("r2", "rule-2")] {
+        let reply = ask(request).await;
+        assert_eq!(reply["tracked"], json!(true), "{reply}");
+        assert_eq!(reply["golden_rules"][0]["id"], json!(id), "{reply}");
+    }
+    let end = report("end", "event_id", "end-2");
+    handle_report(&end, f.store.clone(), &ledger, "admin").await;
+    let reply = ask("r3").await;
+    assert_eq!(reply["tracked"], json!(false), "{reply}");
 }

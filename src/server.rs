@@ -3955,7 +3955,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "give_back_only": { "type": "boolean", "default": false, "description": "golden_rules only: apply settled and forget_request, then return an empty reply without reading or recording any rule." },
                         "skip": { "type": "array", "items": { "type": "string" }, "maxItems": 1024, "description": "golden_rules only (any other plan refuses it): ids of rules the caller can't show in this hook, spelled as a reply spelled them. They are left out of the selection, take no budget and are never recorded for this request; those still owed stay in not_shown (with whole_list, every skipped rule, held or not). The rest is picked as usual, so without max_bytes the first remaining rule is whole at any size. Unknown ids are ignored. Refused with whole_list and stateless: true together." },
                         "whole_list": { "type": "boolean", "default": false, "description": "golden_rules only: every rule in this one reply, whole, held or not, with whole_list: true echoed. A tracked call records them under request_id like any other reply, and may send skip: those rules stand in not_shown and are not recorded. With stateless: true (a host that rebuilds its prompt on every model call) nothing is recorded and skip is refused. max_bytes is always refused. The reply has no echo unless it was applied." },
-                        "reports_resets": { "type": "boolean", "default": false, "description": "golden_rules only: true promises that the caller reports this context's clears and compactions (neurostrata_session_report, or forget_request \"*\"). The call is then tracked for a subagent (agent_id) and for a session the daemon does not know, as after a daemon restart; and a rule changed back to an earlier text is sent again, unless both changes fell between two such calls (it can then count as held until the next reset). After the session's end was reported, nothing is left out or recorded until it starts or resumes. The reply carries tracked only when this argument is sent. Sent as true: tracked is false with stateless, without a session_id or after the session's end, and true otherwise. Sent as false: tracked is also false for a subagent and for a session the daemon was not told about." }
+                        "reports_resets": { "type": "boolean", "default": false, "description": "golden_rules only: true promises that the caller reports this context's clears and compactions (neurostrata_session_report, or forget_request \"*\"). The call is then tracked for a subagent (agent_id) and for a session the daemon does not know, as after a daemon restart; and a rule changed back to an earlier text is sent again if this context was sent the text in between. After the session's end was reported, nothing is left out or recorded until it starts or resumes. The reply carries tracked only when this argument is sent. Sent as true: tracked is false with stateless, without a session_id or after the session's end, and true otherwise. Sent as false: tracked is also false for a subagent and for a session the daemon was not told about." }
                     },
                     "required": ["namespace"]
                 }
@@ -41626,8 +41626,8 @@ mod snapshot_narrow_read_tests {
     }
 
     /// A snapshot whose Golden Rules read fails says so in its reply, and
-    /// still refreshes the shared session file: the rules an older daemon left
-    /// there and a task no longer in progress both go.
+    /// still refreshes the shared session file: a task no longer in progress
+    /// goes, and the rule lines stay as they were.
     #[tokio::test]
     async fn a_failed_golden_rules_read_still_refreshes_the_session_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -41667,7 +41667,7 @@ mod snapshot_narrow_read_tests {
             "the rest of the file is refreshed: {after}"
         );
 
-        // An old plugin still reads the lines, so a failed read leaves them.
+        // The same beside a plugin that still reads its rules from the file.
         crate::task::harness_plugins::put_unrefreshable_plugin(&root);
         std::fs::write(&session_file, serde_json::to_string(&before).unwrap()).unwrap();
         handle_get_snapshot(

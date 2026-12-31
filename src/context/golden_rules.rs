@@ -258,8 +258,7 @@ pub async fn golden_rules_plan(
     // give-backs, settlements and this reply's generation are taken under
     // the epoch's lock, so neither a compaction nor another call's "*" can
     // land between them.
-    let reporting = golden.reports_resets == Some(true);
-    let opened = if reporting {
+    let opened = if golden.reports_resets == Some(true) {
         delivered.open_reporting(&golden.args, &golden.namespace)
     } else {
         delivered.open_reply_wildcard(&golden.args, &golden.namespace)
@@ -375,14 +374,12 @@ pub async fn golden_rules_plan(
                     delivery_key(&id_of(entry), &text(entry)),
                 ]
             };
-            if reporting {
-                // Deferred rules too: file touch or a claim can have sent a
-                // version this reply has no room for. Safe before the record,
-                // whatever its outcome: in this epoch it can only send a rule
-                // again, and in a later one it does nothing.
-                let current = entries.iter().map(|e| (id_of(e), golden_rule_keys(e)));
-                delivered.drop_older_versions(&rc.scope, rc.epoch, &current.collect());
-            }
+            // Deferred rules too: file touch or a claim can have sent a
+            // version this reply has no room for. Safe before the record,
+            // whatever its outcome: in this epoch it can only send a rule
+            // again, and in a later one it does nothing.
+            let current = entries.iter().map(|e| (id_of(e), golden_rule_keys(e)));
+            delivered.drop_older_versions(&rc.scope, rc.epoch, &current.collect());
             if delivered.epoch(&rc.scope) != rc.epoch {
                 // A new context holds nothing: send as untracked, record nothing.
                 select(&|_| false)
