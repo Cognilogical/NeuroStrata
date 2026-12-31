@@ -130,6 +130,12 @@ def _allow(extra: dict[str, Any] | None = None) -> dict[str, Any]:
     return out
 
 
+def _warn(message: str) -> dict[str, Any]:
+    """Prints a warning; the fields that carry it in a reply."""
+    print(f"[neurostrata] {message}", file=sys.stderr)
+    return {"warning": message, "message": message}
+
+
 def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
     register_hook = _register_fn(ctx)
     if register_hook is None:
@@ -235,8 +241,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                 msg = f"NeuroStrata bridge error ({code}): {message}"
                 if is_guard and strict_mode:
                     return _block(msg)
-                print(f"[neurostrata] {msg}", file=sys.stderr)
-                return _allow({"warning": msg, "message": msg})
+                return _allow(_warn(msg))
 
             bridge_result = result.get("result") or {}
             decision = bridge_result.get("decision")
@@ -244,11 +249,11 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                 reason = str(bridge_result.get("message") or "Blocked by NeuroStrata guard.")
                 if is_guard and strict_mode:
                     return _block(reason)
-                msg = reason
-                print(f"[neurostrata] {msg}", file=sys.stderr)
-                return _allow({"warning": msg, "message": msg})
+                return _allow(_warn(reason))
 
-            extra: dict[str, Any] = {}
+            # Without strict mode the bridge allows what the guard denied.
+            warning = bridge_result.get("warning")
+            extra: dict[str, Any] = _warn(str(warning)) if warning else {}
             if isinstance(bridge_result.get("context"), str) and bridge_result["context"]:
                 if hook_name == "on_session_start":
                     held[session_id] = bridge_result["context"]

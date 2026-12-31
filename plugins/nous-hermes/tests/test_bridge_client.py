@@ -515,6 +515,23 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
     def tearDown(self):
         bridge_client._reset_node_cache()
 
+    def test_a_denial_that_only_warns_is_passed_on_and_printed(self):
+        nous_hermes_shim.register(self.fake_ctx, config={"strictMode": False})
+        denied = {"decision": "allow", "warning": "No active task", "message": "No active task"}
+        cases = [
+            ({}, {"action": "allow"}),
+            ({"modifiedArgs": {"a": 1}}, {"action": "modify", "args": {"a": 1}}),
+        ]
+        for more, expected in cases:
+            reply = {"ok": True, "result": {**denied, **more}}
+            err = io.StringIO()
+            with patch.object(nous_hermes_shim, "call_bridge", return_value=reply):
+                with redirect_stderr(err):
+                    out = self.registered_hooks["pre_tool_call"](tool_name="write_file")
+            shown = {"warning": "No active task", "message": "No active task"}
+            self.assertEqual(out, {**expected, **shown})
+            self.assertEqual(err.getvalue(), "[neurostrata] No active task\n")
+
     def test_namespace_falls_back_to_neurostrata_config(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
