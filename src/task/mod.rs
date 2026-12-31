@@ -34326,15 +34326,23 @@ mod tests {
         let other = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (a, b) = (fired.clone(), fired.clone());
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let precheck = std::sync::Arc::new(AtomicUsize::new(0));
+        let replay = std::sync::Arc::new(AtomicUsize::new(0));
+        let (a, b) = (precheck.clone(), replay.clone());
+        let fired = || {
+            (
+                precheck.load(Ordering::SeqCst),
+                replay.load(Ordering::SeqCst),
+            )
+        };
         let (precheck_hook, replay_hook) = installer.block_on(async {
             (
                 set_complete_precheck_test_hook(Box::new(move |_, _| {
-                    a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    a.fetch_add(1, Ordering::SeqCst);
                 })),
                 set_replay_outbox_before_lock_hook(Box::new(move |_, _| {
-                    b.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    b.fetch_add(1, Ordering::SeqCst);
                 })),
             )
         });
@@ -34342,23 +34350,18 @@ mod tests {
             run_complete_precheck_test_hook("MyProj", "t-other");
             run_replay_outbox_before_lock_hook("MyProj", "row-other");
         });
-        assert_eq!(
-            fired.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "another test's runtime ran the hooks"
-        );
+        assert_eq!(fired(), (0, 0), "another test's runtime ran the hooks");
         installer.block_on(async {
             run_complete_precheck_test_hook("MyProj", "t-own");
+            assert_eq!(fired(), (1, 0), "the precheck seam ran the wrong hook");
             run_replay_outbox_before_lock_hook("MyProj", "row-own");
+            assert_eq!(fired(), (1, 1), "the replay seam ran the wrong hook");
             drop(precheck_hook);
             drop(replay_hook);
             run_complete_precheck_test_hook("MyProj", "t-own");
+            run_replay_outbox_before_lock_hook("MyProj", "row-own");
         });
-        assert_eq!(
-            fired.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "the installing runtime runs its own hooks until it clears them"
-        );
+        assert_eq!(fired(), (1, 1), "a dropped hook still fired");
     }
 
     /// Two tests that hold hooks at the same time each keep their own: a
@@ -34402,12 +34405,16 @@ mod tests {
             )
         };
         a.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
-        assert_eq!(fired(), (1, 0), "runtime A ran a hook other than its own");
+        assert_eq!(
+            fired(),
+            (1, 0),
+            "A's hook did not fire, was replaced by B's, or B's hook fired in A"
+        );
         b.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
         assert_eq!(
             fired(),
             (1, 1),
-            "runtime B's hook did not fire, or replaced A's"
+            "runtime B did not run exactly its own hook"
         );
 
         drop(hook_a);
