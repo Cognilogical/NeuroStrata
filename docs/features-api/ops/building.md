@@ -206,12 +206,21 @@ of memory; the file's header covers that and the named-volume setup.
 | Workflow      | Trigger        | Publishes                                                                                                                                                                                                              |
 | ------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ci.yml`      | push, PR       | nothing — a `--release --locked` build on Linux and Windows (`ubuntu-latest`, `windows-latest`), plus a version assertion                                                                                              |
-| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease                                                                                                                                                                  |
-| `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64); there is no macOS x64 target (`ort` rc.13, pinned by `fastembed >= 5`, ships no prebuilt ONNX Runtime for `x86_64-apple-darwin`) |
+| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease (Linux built on `ubuntu-24.04`)                                                                                                                                  |
+| `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64); Linux amd64 built on `ubuntu-24.04`, arm64 on `ubuntu-24.04-arm`; there is no macOS x64 target (`ort` rc.13, pinned by `fastembed >= 5`, ships no prebuilt ONNX Runtime for `x86_64-apple-darwin`) |
 
 Both publishing workflows attach `SHA256SUMS`, and they target separate tags;
 the nightly archives also carry `nightly` in their filenames. Each archive and
 `SHA256SUMS` also carries a GitHub build-provenance attestation (ns-750).
+
+Published Linux binaries are built on Ubuntu 24.04 and target Ubuntu 24.04,
+Debian 13, and Rocky Linux 10: the ELF requirement ceiling is glibc 2.39
+(lowest of the three; Debian 13 ships 2.41), GLIBCXX 3.4.31, and CXXABI 1.3.15.
+Linux build jobs run `scripts/check-linux-elf-floor.py` and load-test the
+binary with podman in `ubuntu:24.04`, `debian:13`, and `rockylinux:rockylinux:10`.
+Ubuntu 22.04, Debian 12, and Rocky Linux 9 are not supported by these builds
+(follow-up). The v1.19.1 release predates this floor and remains broken on
+Ubuntu 24.04/Debian 13.
 
 Verify a downloaded release archive (and the checksum file) against the workflow
 identity that built it (ns-750):
