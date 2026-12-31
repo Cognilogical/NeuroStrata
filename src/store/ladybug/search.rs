@@ -1883,7 +1883,8 @@ pub struct HybridDomainSearchRequest<'a> {
 /// of its own yet; it lives in the metadata JSON, matched as the compact text
 /// the store writes ([`crate::task::machine::Status::metadata_text`]). A row
 /// in another layout passes here and is dropped by the status check in
-/// [`raw_distance_row_passes`].
+/// [`raw_distance_row_passes`]. The text under another key also matches;
+/// such a task is left out, which only misses a match.
 pub(super) fn task_not_done_sql() -> String {
     format!(
         "(m.metadata IS NULL OR NOT m.metadata CONTAINS '{}')",

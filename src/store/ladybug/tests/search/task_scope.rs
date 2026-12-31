@@ -704,6 +704,30 @@ async fn task_scope_short_fetch_of_only_filtered_rows_is_exhausted() {
 }
 
 #[tokio::test]
+async fn a_done_row_in_another_layout_is_dropped_after_the_query() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    put_task_row(&store, "t-spaced", v.clone(), json!({})).await;
+    store
+        .with_conn(|conn| {
+            conn.query(
+                "MATCH (m:Memory) WHERE m.id = 't-spaced' SET m.metadata = '{\"task\": {\"status\": \"done\"}}'",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("rewrite the metadata with spaces");
+    let rows = store
+        .nearest_by_raw_distance("probe", v, task_scope_query(5))
+        .await
+        .expect("task lookup answers");
+    assert!(
+        rows.is_empty(),
+        "the query's text match misses it; the row check drops it"
+    );
+}
+
+#[tokio::test]
 async fn task_rows_with_damaged_metadata_are_skipped_by_both_reads() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];
