@@ -5965,6 +5965,112 @@ mod tests {
         }
     }
 
+    /// remove_labels and the labels filter reach the task handlers through
+    /// the daemon's /mcp route.
+    #[test]
+    fn task_labels_work_through_daemon_mcp_route() {
+        // The env lock is held around the runtime, not across an await.
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-user");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(task_labels_work_through_daemon_mcp_route_body());
+    }
+
+    async fn task_labels_work_through_daemon_mcp_route_body() {
+        let root = scratch_root("p1g4-task-labels");
+        std::fs::create_dir_all(&root).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(root.join("db"), 8).expect("open LadybugStore"),
+        );
+        let ns = "labels-ns";
+        store.init(ns).await.unwrap();
+        // A namespace exists once it holds a row.
+        store
+            .upsert(
+                ns,
+                "labels-seed",
+                vec![0.125; 8],
+                MemoryPayload {
+                    content: "seed".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let state = state_with_store(&root, vec![], store.clone()).await;
+        let call = |name: &str, arguments: serde_json::Value| {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            let state = state.clone();
+            async move {
+                let reply =
+                    handle_mcp(State(state), axum::http::HeaderMap::new(), Json(body)).await;
+                let json: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(reply.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                json["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("MCP reply: {json}"))
+                    .to_string()
+            }
+        };
+        let mut ids = Vec::new();
+        for (title, labels) in [
+            ("tagged", serde_json::json!(["upstream", "temp"])),
+            ("other", serde_json::json!(["local"])),
+        ] {
+            let reply = call(
+                "neurostrata_task_create",
+                serde_json::json!({ "namespace": ns, "title": title, "labels": labels }),
+            )
+            .await;
+            let parsed: serde_json::Value =
+                serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply}: {e}"));
+            ids.push(parsed["id"].as_str().expect("id").to_string());
+        }
+        let reply = call(
+            "neurostrata_task_update",
+            serde_json::json!({ "namespace": ns, "id": ids[0], "remove_labels": ["temp"] }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, payload) = store.get(ns, &ids[0]).await.unwrap().unwrap();
+        assert_eq!(
+            payload.metadata["task"]["labels"],
+            serde_json::json!(["upstream"])
+        );
+        let reply = call(
+            "neurostrata_task_list",
+            serde_json::json!({ "namespace": ns, "labels": ["upstream"],
+                "include_prompt_injection": false }),
+        )
+        .await;
+        let listed: serde_json::Value =
+            serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply}: {e}"));
+        let listed: Vec<&str> = listed["tasks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(listed, vec![ids[0].as_str()], "{reply}");
+    }
+
     /// F0012 entry-path census: the MCP tool, HTTP `/chat/ask` and CLI chat
     /// body all resolve the same principal from the same env/config, and none
     /// of them honors a non-admin `principal: "admin"` argument.
