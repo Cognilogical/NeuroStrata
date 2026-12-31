@@ -86,7 +86,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # ubuntu-latest resolves to Ubuntu 26.04 and raises the glibc floor;
+          # pin the Linux nightly build to the supported 24.04 image.
+          - os: ubuntu-24.04
             distdir: linux
             bin: neurostrata-mcp
             archive: neurostrata-mcp-nightly-linux-amd64.tar.gz
@@ -157,6 +159,11 @@ jobs:
           mkdir -p "dist/${{ matrix.distdir }}"
           cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.distdir }}/${{ matrix.bin }}"
           ls -l "dist/${{ matrix.distdir }}/${{ matrix.bin }}"
+
+      - name: Check Linux ELF floor
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 -I scripts/check-linux-elf-floor.py --binary "dist/${{ matrix.distdir }}/${{ matrix.bin }}"
 
       - name: Smoke test
         shell: bash

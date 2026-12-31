@@ -104,7 +104,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # ubuntu-latest resolved to Ubuntu 26.04 on v1.19.1 and raised the
+          # glibc floor to 2.43; pin the Linux publishing images explicitly.
+          - os: ubuntu-24.04
             distdir: linux
             bin: neurostrata-mcp
             archive: neurostrata-mcp-linux-amd64.tar.gz
@@ -135,6 +137,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref_name }}
+
+      # Manual dispatch of an older tag rebuilds that tag's source under the
+      # current workflow. Run the ELF checker from the workflow commit so old
+      # tags do not fail on a missing script (and are gated explicitly).
+      - name: Checkout release floor checker
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+          sparse-checkout: scripts
+          sparse-checkout-cone-mode: false
 
       - name: Toolchain versions
         shell: bash
@@ -195,6 +208,11 @@ jobs:
           mkdir -p "dist/${{ matrix.distdir }}"
           cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.distdir }}/${{ matrix.bin }}"
           ls -l "dist/${{ matrix.distdir }}/${{ matrix.bin }}"
+
+      - name: Check Linux ELF floor
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 -I "$GITHUB_WORKSPACE/.release-tools/scripts/check-linux-elf-floor.py" --binary "dist/${{ matrix.distdir }}/${{ matrix.bin }}"
 
       - name: Smoke test
         shell: bash
