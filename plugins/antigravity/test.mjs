@@ -558,7 +558,11 @@ describe('@neurostrata/antigravity-plugin cli-hook contract', () => {
       )
 
       const symlinkRoot = join(dir, 'symlink-root')
-      symlinkSync(join(dir, '.NeuroStrata'), symlinkRoot, 'dir')
+      symlinkSync(
+        join(dir, '.NeuroStrata'),
+        symlinkRoot,
+        process.platform === 'win32' ? 'junction' : 'dir'
+      )
       const symlinkRunner = join(
         symlinkRoot,
         'plugins',

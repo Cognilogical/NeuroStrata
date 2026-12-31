@@ -15787,6 +15787,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
 
   it('reports lock/state failure (not validation) when persistInjectionMarks cannot run', async () => {
     const root = canonicalTempDir('ns-core-ws-mark-lock-fail-')
+    const outside = canonicalTempDir('ns-core-ws-mark-outside-')
     try {
       mkdirSync(join(root, '.git'), { recursive: true })
       const scope = wsScope(root)
@@ -15794,7 +15795,11 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       // Make the state dir unsafe (symlink outside project root) so
       // mutateSessionFileLocked refuses before running the mutator.
       rmSync(join(root, '.NeuroStrata'), { recursive: true, force: true })
-      symlinkSync('/tmp', join(root, '.NeuroStrata'))
+      symlinkSync(
+        outside,
+        join(root, '.NeuroStrata'),
+        process.platform === 'win32' ? 'junction' : 'dir'
+      )
       const warnings = []
       const origError = console.error
       console.error = (...args) => warnings.push(args.join(' '))
@@ -15817,6 +15822,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       )
     } finally {
       rmSync(root, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
       resetModuleState()
     }
   })
