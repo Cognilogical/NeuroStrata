@@ -587,7 +587,8 @@ pub const BUSY_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_sec
 /// become a refusal.
 ///
 /// Each read is retried on its own, so a busy read never repeats the reads
-/// that finished before it. The window runs from [`BusyRetry::start`], and
+/// that finished before it. A read that covers several listings in one store
+/// turn (the guard's) is repeated whole. The window runs from [`BusyRetry::start`], and
 /// the time reads spend running counts against it. After it, each read still
 /// gets its first try, and a busy one fails. So `n` reads wait at most the
 /// window plus `n - 1` read waits: the last retry belongs to the second read

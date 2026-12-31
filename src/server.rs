@@ -18366,12 +18366,11 @@ mod tests {
         );
     }
 
-    /// The task-list read and the rule reads use the call's window, not one of
-    /// their own: with the window over a busy listing rejects, with time left
-    /// the same listing is retried and the call continues, and a listing that
-    /// stays busy past the attempt limit is finite exhaustion. A fresh window
-    /// per read would ignore the passed window and let the window-zero cases
-    /// through.
+    /// The call's one read uses the call's window, not one of its own: with
+    /// the window over a busy listing rejects, with time left the read is
+    /// retried whole and the call continues, and a read that stays busy past
+    /// the attempt limit is finite exhaustion. A fresh window would ignore
+    /// the passed window and let the window-zero cases through.
     #[tokio::test]
     async fn guard_validate_gives_its_retry_window_to_the_rule_reads() {
         use crate::guard::testkit::{ListFailure, MockStore};

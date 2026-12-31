@@ -1197,30 +1197,37 @@ impl VectorStore for LadybugStore {
                 Ok((namespaces, listed))
             })
             .await?;
-        // Split the rows per pair after the turn is released, so the copies
-        // a repeated pair needs never hold up other callers.
+        // Split the rows per pair after the turn is released. Each row moves
+        // to its pair's listing; only a repeated pair copies an earlier one.
         let (namespaces, listed) = listed;
-        Ok(pairs
-            .iter()
-            .map(|(namespace, memory_type)| {
-                let rows = namespaces
+        let mut by_pair: HashMap<(String, String), Vec<SearchResult>> = HashMap::new();
+        for (namespace, rows) in namespaces.into_iter().zip(listed) {
+            for row in rows {
+                by_pair
+                    .entry((namespace.clone(), row.payload.memory_type.clone()))
+                    .or_default()
+                    .push(row);
+            }
+        }
+        let mut out: Vec<crate::traits::TypedListing> = Vec::with_capacity(pairs.len());
+        for (namespace, memory_type) in pairs {
+            let key = (namespace, memory_type);
+            let rows = match by_pair.remove(&key) {
+                Some(rows) => rows,
+                None => out
                     .iter()
-                    .position(|n| n == namespace)
-                    .map(|at| {
-                        listed[at]
-                            .iter()
-                            .filter(|r| r.payload.memory_type == *memory_type)
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                crate::traits::TypedListing {
-                    namespace: namespace.clone(),
-                    memory_type: memory_type.clone(),
-                    rows,
-                }
-            })
-            .collect())
+                    .find(|l| l.namespace == key.0 && l.memory_type == key.1)
+                    .map(|l| l.rows.clone())
+                    .unwrap_or_default(),
+            };
+            let (namespace, memory_type) = key;
+            out.push(crate::traits::TypedListing {
+                namespace,
+                memory_type,
+                rows,
+            });
+        }
+        Ok(out)
     }
 
     async fn list_pinned(&self, namespace: &str) -> Result<Vec<SearchResult>> {

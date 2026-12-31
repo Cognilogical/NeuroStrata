@@ -1978,8 +1978,10 @@ pub(super) fn list_rows_in(
         // while a newer active generation of the same bare id, the row the
         // unfiltered list keeps, did not. Drop those rows: a filtered list
         // is the unfiltered list's rows that match, never one a strictly newer
-        // active twin shadows. (Twins of equal generation are both kept by a
-        // filtered list and one of them by the unfiltered list, as before.)
+        // active twin shadows. Twins of equal generation are resolved per
+        // dedup key, which keeps the first scanned: equal-generation twins of
+        // different types are each kept by their own type's listing, while
+        // the unfiltered list keeps one of them.
         // A typed scope is checked one type at a time, as a listing of that
         // type alone would be.
         if filtered && !best_by_bare.is_empty() {

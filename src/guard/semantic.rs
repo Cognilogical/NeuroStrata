@@ -171,7 +171,7 @@ impl SemanticEvaluator {
         self.candidate_rules_from(listed, now)
     }
 
-    /// `candidate_rules_within`, for a call with no other reads to retry.
+    /// `candidate_rules_within` with a window of its own.
     pub async fn candidate_rules(&self) -> Result<Vec<BehavioralRule>> {
         self.candidate_rules_within(BusyRetry::start()).await
     }
