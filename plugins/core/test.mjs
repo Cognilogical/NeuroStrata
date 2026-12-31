@@ -14125,7 +14125,19 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       status: overBudget
     })
     assert.ok(Buffer.byteLength(rendered.text) <= 4096)
-    const m = rendered.text.match(/ \[([^\]]+)\] \| Epoch:/)
+    const epochMarker = '] | Epoch:'
+    const openMarker = ' ['
+    const epochIdx = rendered.text.indexOf(epochMarker)
+    const openIdx =
+      epochIdx >= 0 ? rendered.text.lastIndexOf(openMarker, epochIdx) : -1
+    const statusValue =
+      openIdx >= 0
+        ? rendered.text.slice(openIdx + openMarker.length, epochIdx)
+        : ''
+    const m =
+      statusValue.length > 0 && !statusValue.includes(']')
+        ? ['', statusValue]
+        : null
     assert.ok(m, `status bracket not found: ${rendered.text.slice(0, 240)}`)
     assert.ok(
       Buffer.byteLength(m[1]) <= 32,

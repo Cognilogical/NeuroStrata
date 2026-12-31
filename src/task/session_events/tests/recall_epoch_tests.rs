@@ -179,13 +179,8 @@ async fn session_report_partial_compact_clears_and_a_retry_clears_again() {
     let now = chrono::Utc::now().timestamp();
     seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
     seed(&f.store, "t-2", ("ses-a", None), &f.root(), now).await;
-    let flaky = Arc::new(FlakyStore {
-        inner: f.store.clone(),
-        fail_writes: AtomicBool::new(true),
-        fail_list: AtomicBool::new(false),
-        fail_write_id: std::sync::Mutex::new(None),
-        fail_list_global: std::sync::atomic::AtomicBool::new(false),
-    });
+    let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+    flaky.fail_writes.store(true, Ordering::SeqCst);
     let store: Arc<dyn VectorStore> = flaky.clone();
     let ledger = crate::context::delivered::DeliveredLedger::default();
     deliver_to(&ledger, "ses-a");
@@ -209,13 +204,8 @@ async fn session_report_failed_session_check_keeps_the_ledger() {
     let f = fixture().await;
     let now = chrono::Utc::now().timestamp();
     seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
-    let flaky = Arc::new(FlakyStore {
-        inner: f.store.clone(),
-        fail_writes: AtomicBool::new(false),
-        fail_list: AtomicBool::new(true),
-        fail_write_id: std::sync::Mutex::new(None),
-        fail_list_global: std::sync::atomic::AtomicBool::new(false),
-    });
+    let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+    flaky.fail_list.store(true, Ordering::SeqCst);
     let store: Arc<dyn VectorStore> = flaky.clone();
     let ledger = crate::context::delivered::DeliveredLedger::default();
     deliver_to(&ledger, "ses-a");

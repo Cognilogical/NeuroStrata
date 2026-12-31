@@ -2806,7 +2806,7 @@ pub fn mcp_tools_list_result() -> Value {
         "tools": [
             {
                 "name": "neurostrata_add_memory",
-                "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Before saving a rule or fact (other than a record of a failed attempt, or a task's lesson saved with metadata.extracted_from: [\"<task id>\"], which keeps its task link), search with its key words (neurostrata_search_memory). If a stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving a new one, unless it records a failed attempt, is the domain registry or, in a project joined to a SynapticMesh, may have come from another instance (search does not mark those): then save yours and follow the reply. A ruling recorded in a task note is the exception: save it first (with metadata.waits_on when it waits on a task) and keep it even when a reply suggests archiving it, then supersede each stored rule or fact it changes other than those rows. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
+                "description": format!("Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. {} NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Before saving a rule or fact (other than a record of a failed attempt, or a task's lesson saved with metadata.extracted_from: [\"<task id>\"], which keeps its task link), search with its key words (neurostrata_search_memory). If a stored one already says it, supersede that one (neurostrata_supersede_memory) instead of saving a new one, unless it records a failed attempt, is the domain registry or, in a project joined to a SynapticMesh, may have come from another instance (search does not mark those): then save yours and follow the reply. A ruling recorded in a task note is the exception: save it first (with metadata.waits_on when it waits on a task) and keep it even when a reply suggests archiving it, then supersede each stored rule or fact it changes other than those rows. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.", crate::task::LASTING_INSTRUCTIONS_SHORT),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3189,7 +3189,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_update",
-                "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge says how to save it and correct the rules or facts it changes from the add_memory reply.",
+                "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, blockers, or the parent. A task that was replaced refuses every update; once the request's checks that need no stored row pass (a new title is embedded first), and before the holder check, the error names its replacement: the live task that ends its replacement chain within 32 links, or the next link when none does or the chain cannot be read (update that instead), or asks to fix superseded_by when that names no task id. parent_id sets, changes or clears (empty string) the parent: it must be an existing task (a replaced parent is stored as its live replacement), and a parent that is this task or one of its subtasks is refused; a move deletes only the old parent's CONTAINS edge and is recorded in history, as a blocker change is. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge says how to save it and correct the rules or facts it changes from the add_memory reply.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -13418,6 +13418,15 @@ async fn handle_supersede_memory(
         return "ERROR [GLOBAL]: Refusing to supersede a memory in the machine-wide 'global' namespace. Rules there apply to every project on this machine. Pass allow_global=true only if you are certain, or supersede the project-local rule instead.".to_string();
     }
 
+    let mut task_locks = match crate::task::lock_task_supersede(
+        &store, namespace, id, &arguments, &principal, &emb, content,
+    )
+    .await
+    {
+        Ok(locks) => locks,
+        Err(e) => return e,
+    };
+
     let (old_id, old_vector, mut old_payload) =
         match lookup_effective_row(store.as_ref(), namespace, id).await {
             Ok(Some((effective, vector, payload))) => (effective, vector, payload),
@@ -13431,6 +13440,9 @@ async fn handle_supersede_memory(
         && !crate::rebac::can_write_memory(&principal, &old_payload.user_id, &old_payload.metadata)
     {
         return format!("No memory with id {} in namespace {}.", id, namespace);
+    }
+    if let Some(changed) = crate::task::refuse_other_row(task_locks.as_ref(), &old_id, id) {
+        return changed;
     }
     let id = old_id.as_str();
 
@@ -13494,6 +13506,11 @@ async fn handle_supersede_memory(
             "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
             id
         );
+    }
+    // Every other reason the task locks were not taken is refused above, so a
+    // live task without them became one between the two reads.
+    if old_payload.memory_type == "task" && task_locks.is_none() {
+        return crate::task::changed_while_read(id);
     }
 
     // Capture any future expiry to transfer to the replacement, keeping the
@@ -13633,7 +13650,13 @@ async fn handle_supersede_memory(
         // every carried value, because "superseded with X" while leaving a
         // stale pointer is the confident-wrong-answer failure again.
         for key in ["governs", "related_to", "contained_by"] {
-            if let Some(v) = arguments.get(key) {
+            // An explicit null parent on a task keeps the parent it has: only
+            // task_update changes a task's parent.
+            let task_parent_null = key == "contained_by" && old_payload.memory_type == "task";
+            if let Some(v) = arguments
+                .get(key)
+                .filter(|v| !(task_parent_null && v.is_null()))
+            {
                 obj.insert(key.to_string(), v.clone());
                 replaced.push(key.to_string());
             } else if key == "governs" && locations_wrote_governs {
@@ -13672,7 +13695,11 @@ async fn handle_supersede_memory(
         }
     }
 
-    let vector = match emb.embed(&content).await {
+    let embed_result = match task_locks.as_mut().and_then(|l| l.embedded.take()) {
+        Some(v) => Ok(v),
+        None => emb.embed(content).await,
+    };
+    let vector = match embed_result {
         Ok(v) => v,
         // The whole point of superseding rather than editing: the new text gets
         // its own embedding, so search stops matching the words we replaced.
@@ -13785,6 +13812,9 @@ async fn handle_supersede_memory(
             new_id, id, e
         );
     }
+    // The retirement is written: later writes to the old row are refused as
+    // replaced, so the rest of the reply needs neither lock.
+    drop(task_locks);
 
     crate::task::refresh_session_file_after_memory_mutation(&store, namespace, &arguments).await;
     // Emit site 2. After both writes, not after the first: a pulse published
@@ -16517,10 +16547,15 @@ async fn handle_guard_validate_within(
         };
         let has_any_task = memories.iter().any(|m| crate::task::gate::is_task(m));
         if has_any_task {
-            let has_in_progress = memories.iter().any(|m| {
+            // A replaced or expired row is history: its claim is no active
+            // work, so it neither passes Zero-Action nor binds the caller.
+            let listed_at = chrono::Utc::now().timestamp();
+            let in_progress = |m: &SearchResult| {
                 crate::task::gate::is_task(m)
                     && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
-            });
+                    && !crate::task::gate::is_retired(&m.payload.metadata, listed_at)
+            };
+            let has_in_progress = memories.iter().any(in_progress);
             if !has_in_progress {
                 let trace_id = format!(
                     "guard-validate-{}-{}",
@@ -16559,10 +16594,6 @@ async fn handle_guard_validate_within(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or_else(|| (!cwd.trim().is_empty()).then_some(cwd.trim()));
-            let in_progress = |m: &SearchResult| {
-                crate::task::gate::is_task(m)
-                    && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
-            };
             let named_row = arguments
                 .get("active_task_id")
                 .and_then(|v| v.as_str())
@@ -17176,6 +17207,7 @@ fn mint_followed_action_id(
 
 #[cfg(test)]
 mod tests {
+    mod task_supersede;
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     mod shell_exemption_tests;
@@ -30815,6 +30847,19 @@ mod tests {
         assert!(
             add.starts_with("Store a domain fact, knowledge-base entry"),
             "scope unchanged: {add}"
+        );
+        let first = "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight.";
+        assert!(
+            add.starts_with(&format!(
+                "{first} {}",
+                crate::task::LASTING_INSTRUCTIONS_SHORT
+            )),
+            "short form right after the first sentence: {add}"
+        );
+        assert_eq!(
+            add.matches(crate::task::LASTING_INSTRUCTIONS_SHORT).count(),
+            1,
+            "{add}"
         );
         assert!(
             add.contains("Task recognition:"),
