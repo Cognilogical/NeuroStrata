@@ -102,7 +102,14 @@ Source of truth: `src/workflow/connector.rs` and `src/workflow/machine.rs`.
 ## Verification Note — Rust Edition 2024
 
 The workspace moved from Rust edition 2021 to edition 2024. `src/workflow/connector.rs`
-and `src/workflow/machine.rs` are reformatted and have nested `if`s merged and
-other lint fixes, so the `WorkflowConnector` trait, the `WorkflowStage` transition
-table and connector resolution keep the shapes documented above. A third-party
-connector written against the earlier revision compiles unchanged.
+has nested `if`s merged into `let` chains and the tree is reformatted, so the
+`WorkflowConnector` trait, the `WorkflowStage` transition table and connector
+resolution keep the shapes documented above. `src/workflow/machine.rs` changed only
+in formatting: its sole diff is the order of names inside one `use`.
+
+`src/workflow/mod.rs` is the other visible change: commit 522dcf3c dropped the
+module's unused re-exports. `WorkflowConnector`, `GitWorkflowConnector`,
+`ManifestWorkflowConnector`, `TriggerInstallReport`, `WorkflowEdgeSpec` and
+`WorkflowTransitionOutcome` are no longer re-exported from `workflow`; read them
+from `workflow::connector` and `workflow::machine`. A third-party connector written
+against the earlier revision does not compile unchanged.

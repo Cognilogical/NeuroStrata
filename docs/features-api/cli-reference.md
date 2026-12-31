@@ -611,10 +611,11 @@ The `src/main.rs` change in the #746 learn residual pass only wires the neutral 
 
 The `src/main.rs` change in the edition migration moves the crate to Rust edition
 2024 without touching the command surface: every command, flag, default and exit
-code below is unchanged, and no output text or envelope field moved. Only source
-form changed — the Windows `MoveFileExW` `extern` block is now `unsafe extern`,
-environment mutations in the CLI tests are wrapped in `unsafe`, and the tree is
-reformatted with rustfmt's 2024 style edition.
+code in the command reference above is unchanged, and no output text or envelope
+field moved. Only source form changed — the Windows `MoveFileExW` `extern` block is
+now `unsafe extern`, environment mutations in the CLI tests are wrapped in `unsafe`,
+nested `if`s are merged into `let` chains, other lint fixes are applied, and the
+tree is reformatted with rustfmt's 2024 style edition.
 
 ## Test-Only CLI Binary Path Resolution
 
