@@ -15692,12 +15692,45 @@ if [ ${#GATE_NAMESPACES[@]} -eq 0 ]; then
     exit 1
 fi
 
+# The commits this push sends: each pushed ref is gated as its own commit, so
+# `git push origin feat` from another branch checks feat, and an uncommitted
+# edit does not count (#1076). A delete (all-zero local sha) sends nothing.
+# With no refs on stdin (the hook run by hand), the checkout is gated.
+PUSH_SHAS=()
+PUSH_LOCAL_REFS=()
+while IFS= read -r push_line; do
+    # Split from the right: git passes a source such as `HEAD@{1 second ago}`
+    # as given, spaces and all; the other three fields never hold one.
+    rest=${push_line% *}
+    rest=${rest% *}
+    local_sha=${rest##* }
+    local_ref=${rest% *}
+    [ "$local_ref" != "$rest" ] || continue
+    [ -n "$local_sha" ] || continue
+    case "$local_sha" in *[!0]*) ;; *) continue ;; esac
+    # `git push origin HEAD` names HEAD: use its branch, so --ref finds the
+    # branch's upstream.
+    if [ "$local_ref" = HEAD ]; then
+        local_ref=$(git symbolic-ref -q HEAD) || local_ref=HEAD
+    fi
+    PUSH_SHAS[${#PUSH_SHAS[@]}]="$local_sha"
+    PUSH_LOCAL_REFS[${#PUSH_LOCAL_REFS[@]}]="$local_ref"
+done <<< "$PUSH_REFS"
+# The arguments that name one pushed ref: its commit, and its branch when it
+# is a branch.
+ref_args() {
+    REF_ARGS=(--rev "${PUSH_SHAS[$1]}")
+    case "${PUSH_LOCAL_REFS[$1]}" in
+        refs/heads/?*) REF_ARGS[${#REF_ARGS[@]}]=--ref; REF_ARGS[${#REF_ARGS[@]}]="${PUSH_LOCAL_REFS[$1]}" ;;
+    esac
+}
+
 # ── NeuroStrata gate (required) ────────────────────────────────────────────
 # --strict maps an unavailable database to a blocking exit too, so a 1
 # below is always a verdict: violations, or a database that could not be
 # checked under --strict. The hook blocks on the verdict code only.
-for GATE_NAMESPACE in "${GATE_NAMESPACES[@]}"; do
-    neurostrata-mcp task gate "$GATE_NAMESPACE" --strict
+run_gate() {
+    neurostrata-mcp task gate "$@" --strict
     code=$?
     if [ $code -eq 1 ]; then
         echo "Push blocked: resolve the tasks above" >&2
@@ -15705,7 +15738,25 @@ for GATE_NAMESPACE in "${GATE_NAMESPACES[@]}"; do
     fi
     if [ $code -ne 0 ]; then
         echo "error: neurostrata-mcp task gate exited $code — the gate could NOT run for this push" >&2
+        # An older binary refuses --rev as an unknown option (exit 2).
+        [ $# -gt 1 ] && echo "(if it does not know --rev, neurostrata-mcp is too old for this hook; upgrade it)" >&2
         exit 1
+    fi
+}
+# A push of deletes only sends no commit: there is nothing to gate.
+if [ -n "$PUSH_REFS" ] && [ ${#PUSH_SHAS[@]} -eq 0 ]; then
+    exit 0
+fi
+for GATE_NAMESPACE in "${GATE_NAMESPACES[@]}"; do
+    if [ ${#PUSH_SHAS[@]} -eq 0 ]; then
+        run_gate "$GATE_NAMESPACE"
+    else
+        i=0
+        while [ $i -lt ${#PUSH_SHAS[@]} ]; do
+            ref_args $i
+            run_gate "$GATE_NAMESPACE" "${REF_ARGS[@]}"
+            i=$((i + 1))
+        done
     fi
 done
 
@@ -15722,12 +15773,29 @@ PROJECT_GATES=(
 if [ ${#PROJECT_GATES[@]} -gt 0 ]; then
     for g in "${PROJECT_GATES[@]}"; do
         [ -f "$g" ] || { echo "task-coverage-gate: guard $g missing — skipping" >&2; continue; }
-        "$g" || { echo "Push blocked: $g failed" >&2; exit 1; }
+        # The task-coverage gate judges each pushed commit; other guards run
+        # once, as they always have.
+        # A checkout whose script predates --rev would ignore it and judge
+        # the checkout: say so, and run it as it always ran.
+        if [ "$g" = ./scripts/task-coverage-gate.sh ] && [ ${#PUSH_SHAS[@]} -gt 0 ] \
+            && ! grep -q -- '--rev)' "$g"; then
+            echo "task-coverage-gate: this checkout's script predates --rev; it checks the checkout, not the pushed commits" >&2
+            "$g" || { echo "Push blocked: $g failed" >&2; exit 1; }
+        elif [ "$g" = ./scripts/task-coverage-gate.sh ] && [ ${#PUSH_SHAS[@]} -gt 0 ]; then
+            i=0
+            while [ $i -lt ${#PUSH_SHAS[@]} ]; do
+                ref_args $i
+                "$g" "${REF_ARGS[@]}" || { echo "Push blocked: $g failed" >&2; exit 1; }
+                i=$((i + 1))
+            done
+        else
+            "$g" || { echo "Push blocked: $g failed" >&2; exit 1; }
+        fi
     done
 fi
 
 exit 0   # the gate passed and all project guards passed
-# neurostrata-hook-sha256: e959754763e6e392d7ba87078c4b2bad18f9110daec0b2684c3e194088c65f5c
+# neurostrata-hook-sha256: 35921482500434d7c07a1f3e289d9f0a975b2448787a05cbbd98d033511f99c5
 "#;
 
 /// SHA-256 of the scaffolded pre-push hook body (excluding the trailing
@@ -19661,6 +19729,169 @@ mod tests {
         let doc = read();
         assert_eq!(doc["namespace"], json!("alpha"));
         assert_eq!(doc["queries"], json!([{"tool": "t", "query": "src/a.rs"}]));
+    }
+
+    /// The pre-push hook gates each pushed ref as its own commit (#1076):
+    /// `task gate` gets `--rev <sha>` and, for a branch, `--ref`; a delete is
+    /// not gated; a binary without `--rev` blocks the push with an upgrade
+    /// message.
+    #[test]
+    fn pre_push_hook_gates_each_pushed_ref() {
+        let Some(bash) = hook_bash() else {
+            eprintln!("skipped: no bash to run the hook with");
+            return;
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(tmp.path())
+            .unwrap()
+            .join("example-project");
+        std::fs::create_dir_all(&root).unwrap();
+        git_stdout_in(&root, &["init", "-q"]);
+        let hook = root.join("pre-push");
+        std::fs::write(&hook, SCAFFOLDED_PRE_PUSH_HOOK).unwrap();
+        let stub_dir = tmp.path().join("stub-bin");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let calls = tmp.path().join("calls.txt");
+        write_exec_hook(
+            &stub_dir.join("neurostrata-mcp"),
+            "#!/bin/sh\nif [ \"$1\" = namespace ]; then cat >/dev/null; echo example-project; exit 0; fi\nif [ -n \"$STUB_OLD\" ]; then echo \"error: unexpected argument '--rev' found\" >&2; exit 2; fi\necho \"$*\" >> \"$STUB_CALLS\"\nexit 0\n",
+        );
+        let run = |stdin: &str, envs: &[(&str, &str)]| -> (Option<i32>, String) {
+            let _ = std::fs::remove_file(&calls);
+            let mut dirs = vec![stub_dir.clone()];
+            if let Some(bin) = bash.parent() {
+                dirs.push(bin.to_path_buf());
+            }
+            dirs.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            let mut cmd = std::process::Command::new(&bash);
+            cmd.arg(&hook)
+                .current_dir(&root)
+                .env("PATH", std::env::join_paths(dirs).expect("join PATH"))
+                .env("STUB_CALLS", &calls)
+                .env_remove("NEUROSTRATA_SKIP_GATE")
+                .env_remove("STUB_OLD")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            for (key, value) in envs {
+                cmd.env(key, value);
+            }
+            let mut child = cmd.spawn().expect("the hook runs");
+            {
+                use std::io::Write as _;
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(stdin.as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().expect("the hook finishes");
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        let feat = "1111111111111111111111111111111111111111";
+        let tag = "2222222222222222222222222222222222222222";
+        let zero = "0000000000000000000000000000000000000000";
+        let refs = format!(
+            "refs/heads/feat {feat} refs/heads/feat {zero}\n\
+             refs/tags/v1 {tag} refs/tags/v1 {zero}\n\
+             (delete) {zero} refs/heads/old {feat}\n"
+        );
+        let (code, stderr) = run(&refs, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        let gates: Vec<&str> = made
+            .lines()
+            .filter(|l| l.starts_with("task gate"))
+            .collect();
+        assert_eq!(
+            gates,
+            vec![
+                format!("task gate example-project --rev {feat} --ref refs/heads/feat --strict"),
+                format!("task gate example-project --rev {tag} --strict"),
+            ],
+            "one gate per sent ref, a branch with its --ref, no gate for the delete: {made}"
+        );
+
+        let (code, stderr) = run(&refs, &[("STUB_OLD", "1")]);
+        assert_eq!(code, Some(1), "a binary without --rev blocks the push");
+        assert!(stderr.contains("upgrade it"), "{stderr}");
+
+        // A push of deletes only sends no commit: nothing is gated.
+        let deletes = format!("(delete) {zero} refs/heads/old {feat}\n");
+        let (code, stderr) = run(&deletes, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !made.contains("task gate"),
+            "a delete-only push gates nothing: {made}"
+        );
+
+        // git passes a source expression as given, spaces included: the
+        // record is split from the right.
+        let spaced = format!("HEAD@{{1 second ago}} {feat} refs/heads/x {zero}\n");
+        let (code, stderr) = run(&spaced, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        let gates: Vec<&str> = made
+            .lines()
+            .filter(|l| l.starts_with("task gate"))
+            .collect();
+        assert_eq!(
+            gates,
+            vec![format!("task gate example-project --rev {feat} --strict")],
+            "{made}"
+        );
+
+        // `git push origin HEAD` names HEAD: the hook uses its branch.
+        git_stdout_in(&root, &["symbolic-ref", "HEAD", "refs/heads/topic"]);
+        let head = format!("HEAD {feat} refs/heads/topic {zero}\n");
+        let (code, stderr) = run(&head, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            made.contains(&format!(
+                "task gate example-project --rev {feat} --ref refs/heads/topic --strict"
+            )),
+            "{made}"
+        );
+
+        // The task-coverage guard runs once per sent ref with that ref's args.
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        write_exec_hook(
+            &root.join("scripts").join("task-coverage-gate.sh"),
+            "#!/bin/sh\ncase \"$1\" in --rev) ;; esac\necho \"coverage $*\" >> \"$STUB_CALLS\"\nexit 0\n",
+        );
+        let (code, stderr) = run(&refs, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        let coverage: Vec<&str> = made.lines().filter(|l| l.starts_with("coverage")).collect();
+        assert_eq!(
+            coverage,
+            vec![
+                format!("coverage --rev {feat} --ref refs/heads/feat"),
+                format!("coverage --rev {tag}"),
+            ],
+            "{made}"
+        );
+
+        // A checkout whose script predates --rev: the hook says so and runs
+        // it once, as before.
+        write_exec_hook(
+            &root.join("scripts").join("task-coverage-gate.sh"),
+            "#!/bin/sh\necho \"coverage $*\" >> \"$STUB_CALLS\"\nexit 0\n",
+        );
+        let (code, stderr) = run(&refs, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stderr.contains("predates --rev"), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        let coverage: Vec<&str> = made.lines().filter(|l| l.starts_with("coverage")).collect();
+        assert_eq!(coverage, vec!["coverage "], "{made}");
     }
 
     /// The pre-push hook stays fail-closed around `namespace resolve`: with

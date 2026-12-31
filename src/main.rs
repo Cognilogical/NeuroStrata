@@ -908,6 +908,18 @@ pub(crate) enum TaskCommands {
         /// bypasses the daemon and the lock; `namespace` is ignored.
         #[arg(long)]
         self_test: bool,
+
+        /// Gate this commit instead of the checkout: the doc gate takes the
+        /// changed paths and added lines only from the committed range ending
+        /// at it, and runs its file checks on that commit's own docs/ folder.
+        /// The pre-push hook passes each pushed ref's commit (#1076).
+        #[arg(long)]
+        rev: Option<String>,
+
+        /// The local ref being pushed (`refs/heads/<branch>`): its branch
+        /// scopes the in-progress claim check and names the upstream.
+        #[arg(long = "ref", requires = "rev")]
+        git_ref: Option<String>,
     },
 
     /// The gate as an advisory report: violations, staleness, counts. Always exits 0
@@ -3556,6 +3568,39 @@ fn skip_gate_value_skips(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// The full commit id `rev` names in `root`'s repository, or None when it
+/// names no commit.
+fn resolve_commit(root: &std::path::Path, rev: &str) -> Option<String> {
+    // An option-like value is never a commit name; refused before git sees it.
+    if rev.starts_with('-') {
+        return None;
+    }
+    let spec = format!("{rev}^{{commit}}");
+    std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--verify", "--quiet", &spec])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Where `task gate --strict` looks for docs/manifest.json. With `--rev` the
+/// repository root: the hook may run from a nested folder, which has no
+/// manifest. Without it the folder the gate runs from, as before #1076.
+fn doc_gate_root(
+    rev_given: bool,
+    cwd: &std::path::Path,
+    toplevel: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    match toplevel {
+        Some(top) if rev_given => top,
+        _ => cwd.to_path_buf(),
+    }
+}
+
 /// The enclosing git work tree, or None outside one.
 fn git_toplevel() -> Option<std::path::PathBuf> {
     let out = std::process::Command::new("git")
@@ -4681,6 +4726,23 @@ async fn run_list(read: &ReadSource, namespace: &str) -> anyhow::Result<()> {
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_gate_looks_for_the_manifest_at_the_repo_root_only_with_rev() {
+        let cwd = std::path::Path::new("/repo/src");
+        let top = Some(std::path::PathBuf::from("/repo"));
+        assert_eq!(
+            doc_gate_root(true, cwd, top.clone()),
+            std::path::PathBuf::from("/repo"),
+            "with --rev a nested folder still finds the repository's manifest"
+        );
+        assert_eq!(
+            doc_gate_root(false, cwd, top),
+            cwd.to_path_buf(),
+            "without --rev the gate looks where it runs, as before"
+        );
+        assert_eq!(doc_gate_root(true, cwd, None), cwd.to_path_buf());
+    }
 
     #[test]
     fn whitespace_equivalent_versions_share_one_train_lock() {
@@ -7987,7 +8049,8 @@ mod tests {
             "(neurostrata-mcp is too old for this hook; upgrade it)",
             "GATE_NAMESPACES=(\"$FOLDER_NAMESPACE\")",
             "done <<< \"$PUSHED_NAMESPACES\"",
-            "neurostrata-mcp task gate \"$GATE_NAMESPACE\" --strict",
+            "neurostrata-mcp task gate \"$@\" --strict",
+            "run_gate \"$GATE_NAMESPACE\"",
             "code=$?",
             "if [ $code -eq 1 ]; then",
             "echo \"Push blocked: resolve the tasks above\" >&2",
@@ -8034,6 +8097,7 @@ mod tests {
                         namespace,
                         strict,
                         self_test,
+                        ..
                     },
             }) => {
                 assert_eq!(namespace, "NeuroStrata");
@@ -8058,6 +8122,7 @@ mod tests {
                         namespace,
                         strict,
                         self_test,
+                        ..
                     },
             }) => {
                 assert_eq!(namespace, "NeuroStrata");
@@ -14238,6 +14303,8 @@ async fn run() -> anyhow::Result<()> {
                     namespace,
                     strict,
                     self_test,
+                    rev,
+                    git_ref,
                 } => {
                     // Q4.3 of docs/design-wiring-panel.md: the gate self-tests
                     // itself against a synthetic in-memory fixture so it can
@@ -14285,7 +14352,32 @@ async fn run() -> anyhow::Result<()> {
                     }
 
                     let cwd = std::env::current_dir().unwrap_or_default();
-                    let scope = crate::task::gate::GateScope::capture(&cwd);
+                    let mut scope = crate::task::gate::GateScope::capture(&cwd);
+                    let pushed_branch = git_ref
+                        .as_deref()
+                        .and_then(|r| r.strip_prefix("refs/heads/"))
+                        .map(str::to_string);
+                    let gate_rev = match rev.as_deref() {
+                        None => None,
+                        Some(r) => match resolve_commit(&cwd, r) {
+                            Some(sha) => Some(crate::doc_gate::GateRev {
+                                rev: sha,
+                                branch: pushed_branch.clone(),
+                            }),
+                            None => {
+                                eprintln!(
+                                    "error: --rev {} does not name a commit here — the gate could NOT run",
+                                    r
+                                );
+                                std::process::exit(2);
+                            }
+                        },
+                    };
+                    // The pushed branch, not the checkout's, scopes the
+                    // in-progress claim check; the worktree stays the checkout.
+                    if pushed_branch.is_some() {
+                        scope.branch = pushed_branch;
+                    }
                     let outcome: Result<serde_json::Value, String> = if probe
                         == DaemonProbe::Responsive
                     {
@@ -14355,8 +14447,18 @@ async fn run() -> anyhow::Result<()> {
 
                     match outcome {
                         Ok(mut violations) => {
-                            if strict && cwd.join("docs").join("manifest.json").is_file() {
-                                let doc_report = crate::doc_gate::evaluate_doc_gate(&cwd, None);
+                            let doc_root = doc_gate_root(gate_rev.is_some(), &cwd, git_toplevel());
+                            // With --rev the pushed commit's own manifest decides,
+                            // inside the doc gate; a git failure there refuses.
+                            if strict
+                                && (gate_rev.is_some()
+                                    || doc_root.join("docs").join("manifest.json").is_file())
+                            {
+                                let doc_report = crate::doc_gate::evaluate_doc_gate_at(
+                                    &doc_root,
+                                    None,
+                                    gate_rev.as_ref(),
+                                );
                                 if !doc_report.passed {
                                     for v in &doc_report.violations {
                                         violations.push(serde_json::json!({
