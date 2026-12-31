@@ -3207,6 +3207,9 @@ pub fn mcp_tools_list_result() -> Value {
                         "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
                         "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
                         "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
+                        "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping. Recorded on the task only when this update claims it." },
+                        "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping. Recorded on the task only when this update claims it." },
+                        "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope. Recorded on the task only when this update claims it." },
                     },
                     "required": ["id", "namespace"]
                 }
@@ -3238,6 +3241,7 @@ pub fn mcp_tools_list_result() -> Value {
                     "type": "object",
                     "properties": {
                         "namespace": { "type": "string", "description": "The exact project name." },
+                        "id": { "type": "string", "description": "Exact task id match, applied before building subagent_prompt_injection blocks. Unlike query (case-insensitive substring match over id, title, and description), this keeps only the row whose id is identical." },
                         "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
                         "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
                         "labels": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Only tasks carrying every one of these labels. Null means no filter." },
@@ -3639,7 +3643,8 @@ pub fn mcp_tools_list_result() -> Value {
                         "max_solutions": { "type": "integer", "description": "Maximum number of solutions to return (default 1000)." },
                         "max_dataset_quads": { "type": "integer", "description": "Maximum dataset quads to load (default 250000)." },
                         "max_algebra_nodes": { "type": "integer", "description": "Maximum SPARQL algebra nodes (default 1000)." },
-                        "federated": { "type": "boolean", "description": "When true, execute via the federated SPARQL SERVICE gateway. Defaults to false." }
+                        "federated": { "type": "boolean", "description": "When true, execute via the federated SPARQL SERVICE gateway. Defaults to false." },
+                        "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers). Local queries return only rows this principal may read." }
                     },
                     "required": ["query"]
                 }
@@ -10572,7 +10577,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
 }
 
 pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    use crate::rdf::sparql::execute_sparql_query_with_config;
+    use crate::rdf::sparql::execute_sparql_query_as;
 
     let query = match arguments.get("query").and_then(|v| v.as_str()) {
         Some(q) => q.to_string(),
@@ -10684,13 +10689,18 @@ pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn Vector
         }
     }
 
-    let execution = execute_sparql_query_with_config(
+    // Local queries see only the rows the caller may read, as search does.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
+    let execution = execute_sparql_query_as(
         ladybug_store,
         &namespace,
         &query,
         format,
-        include_retired,
-        include_archived,
+        crate::rdf::sparql::SparqlReadScope {
+            include_retired,
+            include_archived,
+            principal: &principal,
+        },
         cfg,
     )
     .await;
@@ -23317,6 +23327,8 @@ mod tests {
     mod duplicate_candidates_tests;
     mod lookup_tests;
 
+    mod sparql_read_tests;
+
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
     /// into the response; `false` (or omission relies on the default `true`)
     /// controls their presence (Enhancement 4).
@@ -31764,6 +31776,32 @@ mod tests {
             !loc_desc.contains("Memories MUST reference"),
             "locations description must never claim memories MUST reference documents: {loc_desc:?}"
         );
+    }
+
+    /// task_update lists the claim scope arguments task_claim takes, with the
+    /// same type, and says they are recorded only when the update claims (#1063).
+    #[test]
+    fn task_update_schema_lists_the_claim_scope_arguments() {
+        let tools = mcp_tools_list_result();
+        let schema = |name: &str| {
+            tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is listed"))["inputSchema"]["properties"]
+                .clone()
+        };
+        let claim = schema("neurostrata_task_claim");
+        let update = schema("neurostrata_task_update");
+        for key in ["worktree", "branch", "project_root"] {
+            assert_eq!(update[key]["type"], claim[key]["type"], "{key}");
+            let text = update[key]["description"].as_str().unwrap_or_default();
+            assert!(
+                text.contains("Recorded on the task only when this update claims it"),
+                "{key}: {text}"
+            );
+        }
     }
 
     /// Capability F review fix: the bounded classifier must be a real MCP
