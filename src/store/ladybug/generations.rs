@@ -1,4 +1,3 @@
-use super::bare_id_of;
 use super::edge_specs;
 use super::escape_ladybug_string;
 #[cfg(test)]
@@ -30,7 +29,6 @@ use super::HygieneTarget;
 use super::HygieneWrite;
 use super::LadybugStore;
 use super::LinkTargets;
-use super::MemoryPayload;
 use super::PrefetchedView;
 use super::Result;
 use super::RowResult;
