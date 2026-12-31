@@ -1,0 +1,14 @@
+{
+  "fn:store::ladybug::generation_reads::clear_abandoned_staging": {
+    "clear_abandoned_staging": "pub(super)"
+  },
+  "fn:store::ladybug::generation_reads::ingest_pointers_of": {
+    "ingest_pointers_of": "pub(super)"
+  },
+  "fn:store::ladybug::generation_reads::previous_generations_of": {
+    "previous_generations_of": "pub(super)"
+  },
+  "fn:store::ladybug::generation_reads::staging_generations_of": {
+    "staging_generations_of": "pub(super)"
+  }
+}

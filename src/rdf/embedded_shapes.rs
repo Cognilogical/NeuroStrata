@@ -144,6 +144,50 @@ mod tests {
         }
     }
 
+    /// The skip rule reads only `sh:targetClass` IRIs. Shapes found by an
+    /// implicit class, the objects of a property, or `sh:targetWhere` must run
+    /// and answer as a full run, here as in ontobug's own test.
+    #[test]
+    fn shapes_with_other_target_kinds_are_not_skipped() {
+        use ontobug::validate::shacl_turtle;
+        let prefixes = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             @prefix ex: <http://example.org/> .\n";
+        let name = "sh:property ex:P . ex:P sh:path ex:name ; sh:minCount 1 .";
+        let cases = [
+            (
+                "implicit class",
+                format!("{prefixes}ex:S a sh:NodeShape, rdfs:Class ; {name}"),
+                "ex:a a ex:S .",
+            ),
+            (
+                "objects of",
+                format!("{prefixes}ex:S a sh:NodeShape ; sh:targetObjectsOf ex:knows ; {name}"),
+                "ex:x a ex:Robot ; ex:knows ex:a .",
+            ),
+            (
+                "where",
+                format!(
+                    "{prefixes}ex:S a sh:NodeShape ; sh:targetWhere ex:W ; {name}\n\
+                     ex:W a sh:NodeShape ; sh:class ex:Robot ."
+                ),
+                "ex:a a ex:Robot .",
+            ),
+        ];
+        for (kind, shapes, data) in &cases {
+            let data = format!("{prefixes}{data}");
+            let compiled = CompiledShapes::from_turtle(shapes).expect("shapes compile");
+            let graph = DataGraph::from_turtle(&data).expect("data parses");
+            let report = graph
+                .validate_if_targeted(&compiled, &Mode::Native)
+                .expect("validates")
+                .unwrap_or_else(|| panic!("{kind}: skipped"));
+            assert!(!report.conforms, "{kind}\n{data}");
+            let always_run = shacl_turtle(&data, shapes, &Mode::Native).expect("validates");
+            assert_eq!(report, always_run, "{kind}\n{data}");
+        }
+    }
+
     /// Once kept, the shapes are not compiled again, on this thread or any
     /// other: the cache is shared by the process, not kept per thread.
     #[test]

@@ -7,7 +7,7 @@
 
 use crate::guard::models::BehavioralRule;
 use crate::store::ladybug::BusyRetry;
-use crate::traits::{Embedder, MemoryPayload, SearchResult, VectorStore};
+use crate::traits::{Embedder, MemoryPayload, SearchResult, TypedListing, VectorStore};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -133,9 +133,13 @@ impl SemanticEvaluator {
     /// the payload, now fires. That is the enforcement the rule asked for, but
     /// a store holding such rules will see rejections it did not see before.
     ///
-    /// Cost: one listing per rule type per namespace. It grows with the number
-    /// of `rule` and `guard_rule` rows, not with the size of the namespace, and
-    /// it projects no embedding column, unlike the general `search` call this
+    /// Cost: one store turn and one scan for both namespaces and both rule
+    /// types (on `LadybugStore`, plus a shadow check per type when
+    /// generation-scoped rows are listed, as in `list`; another store may
+    /// list them one at a time).
+    /// The scan reads every row of the table, so its cost grows with the
+    /// store's size more than with the number of rules it returns. It
+    /// projects no embedding column, unlike the general `search` call this
     /// replaces, which ranks every row in the namespace by distance.
     ///
     /// The guard applies its own row filter (`is_live_rule_row`, then the
@@ -150,19 +154,24 @@ impl SemanticEvaluator {
     /// validator rejects instead of passing with fewer rules than exist.
     ///
     /// The four rule listings (one per rule type per namespace) are the
-    /// enforcement reads. Each listing is read on its own snapshot; this does
-    /// not claim a multi-query transaction, so a concurrent write may be
-    /// observed by one listing and missed by another.
+    /// enforcement reads. They are one store read (`list_typed_pairs`), so
+    /// the guard waits for the store once.
     ///
     /// A read that finds the store turn busy is retried within `retry`, the
-    /// window the caller shares with its other reads. Still busy after that
+    /// caller's window for this one read. Still busy after that
     /// is an error: the validator rejects on it.
     pub async fn candidate_rules_within(&self, retry: BusyRetry) -> Result<Vec<BehavioralRule>> {
-        let namespaces = self.rule_namespaces();
-        self.candidate_rules_by_listing(&namespaces, retry).await
+        // A rule's expiry is judged at the time the guard started reading,
+        // not after a slow or retried read.
+        let now = chrono::Utc::now().timestamp();
+        let pairs = self.rule_pairs();
+        let listed = retry
+            .read("guard rule listing", || self.store.list_typed_pairs(&pairs))
+            .await;
+        self.candidate_rules_from(listed, now)
     }
 
-    /// `candidate_rules_within`, for a call with no other reads to retry.
+    /// `candidate_rules_within` with a window of its own.
     pub async fn candidate_rules(&self) -> Result<Vec<BehavioralRule>> {
         self.candidate_rules_within(BusyRetry::start()).await
     }
@@ -177,32 +186,53 @@ impl SemanticEvaluator {
         namespaces
     }
 
-    /// Lists every rule row in `namespaces` and converts them to enforceable
-    /// candidates. Each listing is an independent store read (per-listing
-    /// snapshot semantics, no multi-query transaction).
-    async fn candidate_rules_by_listing(
+    /// The `(namespace, memory_type)` listings a caller must read for
+    /// [`Self::candidate_rules_from`]: both rule types in this namespace,
+    /// then in `global`.
+    pub(crate) fn rule_pairs(&self) -> Vec<(&str, &str)> {
+        self.rule_namespaces()
+            .into_iter()
+            .flat_map(|namespace| RULE_MEMORY_TYPES.map(|memory_type| (namespace, memory_type)))
+            .collect()
+    }
+
+    /// The enforceable candidates in `listed`, the result of one
+    /// `list_typed_pairs` read that covers [`Self::rule_pairs`]; `now`
+    /// is when that read started, for rule expiry. Listings of other pairs
+    /// are ignored, so a caller can share one read with its own listings.
+    ///
+    /// A failed read is an error, for `global` too: passing with fewer rules
+    /// than exist would drop blocking rules from this evaluation. The
+    /// listings are one read, so a failure is the whole read, and the message
+    /// names every namespace the read covered. A read that does not cover
+    /// every rule listing is an error too.
+    pub(crate) fn candidate_rules_from(
         &self,
-        namespaces: &[&str],
-        retry: BusyRetry,
+        listed: Result<Vec<TypedListing>>,
+        now: i64,
     ) -> Result<Vec<BehavioralRule>> {
-        let now = chrono::Utc::now().timestamp();
         let own = self.namespace.as_str();
+        let mut listed = listed.with_context(|| {
+            let namespaces: Vec<String> = self
+                .rule_namespaces()
+                .iter()
+                .map(|n| format!("'{n}'"))
+                .collect();
+            format!("could not list rule rows in {}", namespaces.join(" and "))
+        })?;
 
         let mut rows: Vec<SearchResult> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
-        for &namespace in namespaces {
+        for namespace in self.rule_namespaces() {
             for memory_type in RULE_MEMORY_TYPES {
-                // Any failure is an error, for `global` too: skipping it would
-                // drop that namespace's blocking rules from this evaluation.
-                let listed = retry
-                    .read("guard rule listing", || {
-                        self.store.list(namespace, None, Some(memory_type))
-                    })
-                    .await
-                    .with_context(|| {
-                        format!("could not list {memory_type} rows in '{namespace}'")
-                    })?;
-                for row in listed {
+                let Some(at) = listed
+                    .iter()
+                    .position(|l| l.namespace == namespace && l.memory_type == memory_type)
+                else {
+                    anyhow::bail!("could not list {memory_type} rows in '{namespace}': the read did not cover them");
+                };
+                // Take the rows out of the listing instead of copying them.
+                for row in std::mem::take(&mut listed[at].rows) {
                     // The replaced `search` call dropped retired, conflicting
                     // and registry rows before returning them, so `rule` rows
                     // keep that behaviour here. `guard_rule` rows were always
@@ -756,6 +786,70 @@ mod tests {
         (mock, evaluator)
     }
 
+    /// `candidate_rules_from` judges a `rule` row's expiry at the time it is
+    /// given, not at the time it runs. Its callers pass the time their read
+    /// started, so a rule that expires during a slow read still counts.
+    #[tokio::test]
+    async fn rule_expiry_is_judged_at_the_time_given() {
+        let (_mock, evaluator) = mock_with_rule().await;
+        let expires = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let mut fields = guard_fields("expiring", "docker");
+        fields["valid_to"] = json!("2030-01-01T00:00:00Z");
+        let mut row = rule_row("expiring", 0.0, "rule");
+        row.payload.metadata = fields;
+        let listed = || -> Result<Vec<TypedListing>> {
+            Ok(evaluator
+                .rule_pairs()
+                .into_iter()
+                .map(|(namespace, memory_type)| TypedListing {
+                    namespace: namespace.to_string(),
+                    memory_type: memory_type.to_string(),
+                    rows: if namespace == "guard" && memory_type == "rule" {
+                        vec![row.clone()]
+                    } else {
+                        Vec::new()
+                    },
+                })
+                .collect())
+        };
+        let ids = |rules: Vec<BehavioralRule>| -> Vec<String> {
+            rules.into_iter().map(|r| r.id).collect()
+        };
+        assert_eq!(
+            ids(evaluator
+                .candidate_rules_from(listed(), expires - 1)
+                .unwrap()),
+            ["expiring"]
+        );
+        assert!(evaluator
+            .candidate_rules_from(listed(), expires + 1)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// A read that does not return every rule listing is an error, not a
+    /// pass with fewer rules.
+    #[tokio::test]
+    async fn a_read_missing_a_rule_listing_fails_closed() {
+        let (_mock, evaluator) = mock_with_rule().await;
+        let listed = evaluator
+            .rule_pairs()
+            .into_iter()
+            .filter(|&(namespace, _)| namespace != "global")
+            .map(|(namespace, memory_type)| TypedListing {
+                namespace: namespace.to_string(),
+                memory_type: memory_type.to_string(),
+                rows: Vec::new(),
+            })
+            .collect();
+        let err = evaluator
+            .candidate_rules_from(Ok(listed), 0)
+            .expect_err("a missing global listing must not pass");
+        assert!(format!("{err:#}").contains("'global'"), "{err:#}");
+    }
+
     /// A failed `global` listing rejects like one of the guard's own
     /// namespace, busy or not: skipping it would drop global blocking rules.
     /// Only a busy one is retried.
@@ -776,17 +870,23 @@ mod tests {
                 .candidate_rules_within(retry)
                 .await
                 .expect_err("a failed global listing must not pass with fewer rules");
-            assert!(format!("{err:#}").contains("'global'"), "{err:#}");
+            assert!(
+                format!("{err:#}")
+                    .starts_with("could not list rule rows in 'guard' and 'global': "),
+                "{err:#}"
+            );
             assert_eq!(is_store_busy(&err), failure == ListFailure::Busy, "{err:#}");
-            // Two listings of `guard`, then the tries of the failing one.
-            assert_eq!(mock.list_calls() - before, 2 + tries, "{failure:?}");
+            // The listings are one read, so each try lists both of `guard`
+            // and then the failing one of `global`.
+            assert_eq!(mock.list_calls() - before, 3 * tries, "{failure:?}");
         }
     }
 
-    /// A busy last listing is retried on its own: the listings that finished
-    /// before it are not read again.
+    /// A busy last listing retries the read: the listings are one read, so
+    /// the retry lists them all again and the rules come out whole and in
+    /// order.
     #[tokio::test]
-    async fn a_busy_last_listing_is_retried_alone() {
+    async fn a_busy_last_listing_retries_the_read() {
         use crate::guard::testkit::ListFailure;
         let (mock, evaluator) = mock_with_rule().await;
         let store: Arc<dyn VectorStore> = mock.clone();
@@ -802,7 +902,7 @@ mod tests {
             .expect("the retry lists the last type");
         let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["seeded-rule", "last-rule"]);
-        assert_eq!(mock.list_calls() - before, 5, "four listings and one retry");
+        assert_eq!(mock.list_calls() - before, 8, "four listings, twice");
     }
 
     /// Retry budget for a concurrent hit-count write. The store's write-queue
