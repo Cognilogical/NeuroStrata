@@ -34353,9 +34353,17 @@ mod tests {
         assert_eq!(fired(), (0, 0), "another test's runtime ran the hooks");
         installer.block_on(async {
             run_complete_precheck_test_hook("MyProj", "t-own");
-            assert_eq!(fired(), (1, 0), "the precheck seam ran the wrong hook");
+            assert_eq!(
+                fired(),
+                (1, 0),
+                "the precheck seam did not run exactly its own hook"
+            );
             run_replay_outbox_before_lock_hook("MyProj", "row-own");
-            assert_eq!(fired(), (1, 1), "the replay seam ran the wrong hook");
+            assert_eq!(
+                fired(),
+                (1, 1),
+                "the replay seam did not run exactly its own hook"
+            );
             drop(precheck_hook);
             drop(replay_hook);
             run_complete_precheck_test_hook("MyProj", "t-own");
