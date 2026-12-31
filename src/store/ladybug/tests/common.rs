@@ -884,6 +884,7 @@ pub(in crate::store::ladybug::tests) async fn search_with_a_write_behind_it(
 
 pub(in crate::store::ladybug::tests) fn probe_search(limit: usize) -> SearchInnerRequest<'static> {
     SearchInnerRequest {
+        principal: "admin",
         namespace: "probe",
         vector: vec![1.0, 0.0, 0.0, 0.0],
         limit,
@@ -894,6 +895,9 @@ pub(in crate::store::ladybug::tests) fn probe_search(limit: usize) -> SearchInne
         query_text: None,
         exact: true,
         search_mode: crate::traits::SearchMode::Default,
+        shown: None,
+        keeps: None,
+        asked_domain_keys: None,
     }
 }
 

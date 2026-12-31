@@ -72,15 +72,131 @@ async fn mention_symbol_ids_behind_a_held_turn_report_busy() {
 async fn shape_warnings_behind_a_held_turn_report_busy() {
     let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
     let (_dir, store) = fresh_store().await;
+    // A caller that already listed the rows still reads the link targets.
+    let row = serde_json::json!({
+        "content": "a", "user_id": "u", "location": "", "location_lines": "",
+        "memory_type": "fact", "metadata": { "related_to": ["b"] },
+    });
+    let row = SearchResult {
+        id: "a".to_string(),
+        score: 0.0,
+        payload: serde_json::from_value(row).unwrap(),
+        evidence: None,
+    };
     let held = Arc::clone(&store.write_lock).lock_owned().await;
 
-    let err = match store.shape_warnings("probe").await {
-        Ok(warnings) => panic!("a held turn returned shape warnings {warnings:?}"),
-        Err(e) => e,
-    };
-
-    assert!(is_store_busy(&err), "{err:?}");
+    for reply in [
+        store.shape_warnings("probe").await,
+        store.shape_warnings_for("probe", &[row]).await,
+    ] {
+        let err = match reply {
+            Ok(warnings) => panic!("a held turn returned shape warnings {warnings:?}"),
+            Err(e) => e,
+        };
+        assert!(is_store_busy(&err), "{err:?}");
+    }
     drop(held);
+}
+
+/// A blank target, or a qualified one with an empty half, is no link to the
+/// broken-link check, so the shape check neither looks it up nor judges its
+/// role: its warnings come back while another caller holds the turn.
+#[tokio::test]
+async fn shape_warnings_skip_targets_the_broken_link_check_drops() {
+    let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+    let (_dir, store) = fresh_store().await;
+    let row = serde_json::json!({
+        "content": "a", "user_id": "u", "location": "", "location_lines": "",
+        "memory_type": "context",
+        "metadata": {
+            "governs": ["probe::", "::x", "", "  "],
+            "related_to": ["probe::", "::x", ""],
+        },
+    });
+    let row = SearchResult {
+        id: "a".to_string(),
+        score: 0.0,
+        payload: serde_json::from_value(row).unwrap(),
+        evidence: None,
+    };
+    assert!(edge_specs(&row.payload.metadata).is_empty());
+    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
+    drop(held);
+    assert!(
+        !warnings.iter().any(|w| w["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("endpoint role mismatch"))),
+        "{warnings:?}"
+    );
+}
+
+/// A list whose rows declare no links needs no store turn: its warnings come
+/// back while another caller holds it.
+#[tokio::test]
+async fn shape_warnings_without_links_need_no_turn() {
+    let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+    let (_dir, store) = fresh_store().await;
+    let row = serde_json::json!({
+        "content": "", "user_id": "u", "location": "", "location_lines": "",
+        "memory_type": "fact", "metadata": {},
+    });
+    let row = SearchResult {
+        id: "a".to_string(),
+        score: 0.0,
+        payload: serde_json::from_value(row).unwrap(),
+        evidence: None,
+    };
+    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let warnings = store.shape_warnings_for("probe", &[row]).await.unwrap();
+    drop(held);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["id"] == "a" && w["field"] == "content"),
+        "{warnings:?}"
+    );
+}
+
+/// The shape check yields to other tasks during a long list, even when no row
+/// declares a link.
+#[tokio::test]
+async fn shape_warnings_yield_during_a_long_list() {
+    let (_dir, store) = fresh_store().await;
+    let rows: Vec<SearchResult> = (0..1000)
+        .map(|i| {
+            let row = serde_json::json!({
+                "content": "a", "user_id": "u", "location": "", "location_lines": "",
+                "memory_type": "fact", "metadata": {},
+            });
+            SearchResult {
+                id: format!("r{i}"),
+                score: 0.0,
+                payload: serde_json::from_value(row).unwrap(),
+                evidence: None,
+            }
+        })
+        .collect();
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ticker = {
+        let ticks = Arc::clone(&ticks);
+        tokio::spawn(async move {
+            loop {
+                ticks.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    store.shape_warnings_for("probe", &rows).await.unwrap();
+    let seen = ticks.load(Ordering::Relaxed);
+    ticker.abort();
+    // An aggregate lower bound on yields: it shows the check yielded about
+    // once per row overall, not that the ticker ran evenly throughout.
+    assert!(
+        seen >= rows.len() / 2,
+        "the ticker ran {seen} times for {} rows",
+        rows.len()
+    );
 }
 
 /// The typed classification must not mistake an ordinary failure for a
