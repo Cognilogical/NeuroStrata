@@ -10921,6 +10921,17 @@ pub async fn task_claim_with_delivery(
     {
         Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
         Ok(ClaimOutcome::Held { wrote, scope }) => {
+            // Read before the save: a refusal after it would report BLOCKED
+            // for a claim already committed.
+            let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+            let registry_root = match registry_project_root(&store, &namespace).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return format!(
+                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                    );
+                }
+            };
             if wrote {
                 task.payload =
                     task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
@@ -10940,15 +10951,6 @@ pub async fn task_claim_with_delivery(
             // a missing/stale session-map entry (e.g. after cleanup race)
             // must be restored so this session's context lookup resolves
             // to its own task.
-            let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-            let registry_root = match registry_project_root(&store, &namespace).await {
-                Ok(r) => r,
-                Err(e) => {
-                    return format!(
-                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
-                    );
-                }
-            };
             // A repeat that names no worktree or project root keeps the claim
             // where it is recorded: its `cwd` (the proxy's folder) is where
             // the session runs, not where the task belongs.
@@ -11094,6 +11096,17 @@ pub async fn task_claim_with_delivery(
         );
         obj.insert(CLAIM_PRINCIPAL_KEY.to_string(), record);
     }
+    // Read before the save: a refusal after it would report BLOCKED for a
+    // claim already committed.
+    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+    let registry_root = match registry_project_root(&store, &namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+            );
+        }
+    };
     // Sanitize before saving: drop entries whose row visibility/retirement
     // cannot be verified.
     task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
@@ -11112,15 +11125,7 @@ pub async fn task_claim_with_delivery(
     // registry root: explicit worktree/project_root/cwd wins; otherwise use the
     // registry project_root. Never fall back to daemon_root here -- a worktree
     // caller without a registry root must not write into the daemon checkout.
-    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-    let registry_root = match registry_project_root(&store, &namespace).await {
-        Ok(r) => r,
-        Err(e) => {
-            return format!(
-                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
-            );
-        }
-    };
+    // The registry root was read before the save.
     let session_root = if let Some(ref exp) = explicit_root {
         scope
             .worktree
@@ -49775,7 +49780,8 @@ mod tests {
         fail_doctor_state_upsert: bool,
         /// Fail an upsert whose content starts with this text.
         fail_upsert_content_prefix: Option<String>,
-        /// Fail the registry listing once the row with this id is upserted.
+        /// Fail registry reads (the canonical row and the listing) once the
+        /// row with this id is upserted.
         fail_registry_after_upsert: Option<String>,
         registry_armed: std::sync::atomic::AtomicBool,
         /// Fail the Nth registry listing (1-based).
@@ -50012,6 +50018,13 @@ mod tests {
             if self.fail_get_id.as_deref() == Some(id) {
                 anyhow::bail!("injected get failure");
             }
+            if id == crate::registry::registry_row_id(namespace)
+                && self
+                    .registry_armed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("injected registry read failure");
+            }
             self.inner.get(namespace, id).await
         }
         /// The trait's default row-by-row read, so `fail_get_id` still
@@ -50135,40 +50148,99 @@ mod tests {
         assert_eq!(status, json!("in_progress"), "{reply}");
     }
 
+    fn claim_args(id: &str) -> Value {
+        json!({ "namespace": "MyProj", "id": id, "assignee": "agent", "session_id": "ses_a" })
+    }
+
+    /// task_claim reads the registry root before it saves a claim, new or
+    /// repeated: a registry read that fails after the save must not refuse a
+    /// claim the caller now holds.
+    #[tokio::test]
+    async fn task_claim_new_claim_is_not_refused_after_it_committed() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "claim me", 2).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_registry_after_upsert = Some(id.clone());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = handle_task_claim(claim_args(&id), store).await;
+        let task = stored_task(&inner, &id).await;
+        assert!(
+            !reply.starts_with("BLOCKED"),
+            "new claim, status {}: {reply}",
+            task["status"]
+        );
+        assert!(!reply.starts_with("ERROR"), "new claim: {reply}");
+        assert_eq!(task["status"], json!("in_progress"), "{reply}");
+    }
+
+    /// A repeat claim in a later second is saved again (claimed again).
+    #[tokio::test]
+    async fn task_claim_repeat_claim_is_not_refused_after_it_committed() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "claim me", 2).await;
+        let first = handle_task_claim(claim_args(&id), inner.clone()).await;
+        assert!(!first.starts_with("ERROR"), "{first}");
+        let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_registry_after_upsert = Some(id.clone());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = handle_task_claim(claim_args(&id), store).await;
+        let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
+        assert_ne!(
+            after.metadata, before.metadata,
+            "the repeat must be saved: {reply}"
+        );
+        assert!(!reply.starts_with("BLOCKED"), "repeat claim: {reply}");
+        assert!(!reply.starts_with("ERROR"), "repeat claim: {reply}");
+    }
+
     /// The session root is read before the claim is saved: when that read
     /// fails, the update is refused and nothing is committed. The first
     /// registry read is the claim's scope; the second is the session root.
     #[tokio::test]
     async fn task_update_claim_refused_before_save_commits_nothing() {
-        let inner = store_with_namespace("MyProj").await;
-        let id = create_task(&inner, "MyProj", "claim me", 2).await;
-        let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
-        let mut fault = FaultStore::new(inner.clone());
-        fault.fail_registry_on_call = Some(2);
-        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        // Registry reads, in order: the claim's scope, the registry root,
+        // then, when the caller names a folder, its task scope.
+        let root = git_checkout();
+        let cases = [
+            (2, None, "the namespace registry root"),
+            (
+                3,
+                Some(root.path().to_string_lossy().into_owned()),
+                "the task scope",
+            ),
+        ];
+        for (call, cwd, refused) in cases {
+            let inner = store_with_namespace("MyProj").await;
+            let id = create_task(&inner, "MyProj", "claim me", 2).await;
+            let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            let mut fault = FaultStore::new(inner.clone());
+            fault.fail_registry_on_call = Some(call);
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let mut args = json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress", "session_id": "ses_a"
+            });
+            if let Some(cwd) = cwd {
+                args["cwd"] = json!(cwd);
+            }
 
-        let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "status": "in_progress", "session_id": "ses_a" }),
-            emb(),
-            store.clone(),
-        )
-        .await;
-        assert!(
-            reply.starts_with("BLOCKED (Registry Ambiguity): task_update refuses"),
-            "{reply}"
-        );
-        let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
-        assert_eq!(after.metadata, before.metadata, "{reply}");
+            let reply = handle_task_update(args, emb(), store.clone()).await;
+            assert!(
+                reply.starts_with("BLOCKED (Registry Ambiguity): task_update refuses"),
+                "call {call}: {reply}"
+            );
+            assert!(reply.contains(refused), "call {call}: {reply}");
+            let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            assert_eq!(after.metadata, before.metadata, "call {call}: {reply}");
+        }
     }
 
     /// A claiming update that also moves the parent, whose edge cleanup then
     /// fails, still refreshes the session file before it reports the error,
     /// and the error says the rest of the update was saved.
     #[tokio::test]
-    // The process-global test lock must stay held across the whole async test.
-    #[allow(clippy::await_holding_lock)]
     async fn task_update_claim_with_failed_parent_cleanup_still_refreshes_the_session_file() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
         let inner = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let p1 = create_task(&inner, "MyProj", "parent one", 2).await;
