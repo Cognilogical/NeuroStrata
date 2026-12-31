@@ -25,7 +25,7 @@ on:
         type: boolean
 
 concurrency:
-  group: nightly
+  group: nightly-${{ github.ref }}-${{ inputs.dry_run && 'dry' || 'live' }}
   cancel-in-progress: false
 
 permissions:

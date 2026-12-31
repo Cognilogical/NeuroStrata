@@ -134,7 +134,13 @@ class FloorCheckerTestCase(unittest.TestCase):
         self.assertIn("linux ELF floor OK", result.stdout)
 
     def test_rejects_non_numeric_names_fail_closed(self):
-        for name in ("GLIBC_PRIVATE", "GLIBC_ABI_DT_RELR", "GLIBC_ABI_GNU2_TLS"):
+        for name in (
+            "GLIBC_PRIVATE",
+            "GLIBC_ABI_DT_RELR",
+            "GLIBC_ABI_GNU2_TLS",
+            "GLIBCXX_PRIVATE",
+            "CXXABI_TM_1",
+        ):
             with self.subTest(name=name):
                 self.make_readelf(
                     fixture([("libc.so.6", ["GLIBC_2.39", name])])
@@ -143,6 +149,14 @@ class FloorCheckerTestCase(unittest.TestCase):
                 self.assertFailText(
                     result, f"unrecognised non-numeric version name: {name}", 2
                 )
+
+    def test_custom_ceiling_and_invalid_ceiling(self):
+        self.make_readelf(PASS_FIXTURE)
+        result = self.run_checker("--max-glibc", "2.38")
+        self.assertFailText(result, "GLIBC_2.39 exceeds ceiling GLIBC 2.38", 1)
+        self.make_readelf(PASS_FIXTURE)
+        result = self.run_checker("--max-glibc", "not-a-version")
+        self.assertFailText(result, "invalid version ceiling", 2)
 
     def test_missing_glibc_requirement_fails_closed(self):
         self.make_readelf(

@@ -289,8 +289,10 @@ git commit -m "ci(release): load-test Linux artifacts in supported distributions
 ### Task 4: Add dry-run validation and nightly publish guards
 
 **Files:**
-- Modify: `.github/workflows/release.yml` `workflow_dispatch` inputs (~lines 15-20), checkout refs (~lines 35, 137, 234), tag check (~line 38), publish job (~line 222)
-- Modify: `.github/workflows/nightly.yml` `workflow_dispatch` inputs (~lines 19-20), publish job (~line 184)
+- Modify: `.github/workflows/release.yml` `workflow_dispatch` inputs (~lines 15-20), checkout refs (~lines 35, 137, 234), tag check (~line 38), publish job (~line 222), verify runner, release publish ref guard
+- Modify: `.github/workflows/nightly.yml` `workflow_dispatch` inputs (~lines 19-20), publish job (~line 184), concurrency group
+- Create: `scripts/test_release_linux_floor.py`
+- Modify: `.github/workflows/ci.yml` `scripts (ubuntu)` job to run workflow guard test
 
 **Interfaces:**
 - `release.yml` dispatch inputs: `tag` optional string, `dry_run` optional boolean default false.
@@ -333,13 +335,13 @@ In `verify` job after `Checkout` add:
           fi
 ```
 
-Change checkout `ref:` in `verify`, `build`, and `release` to:
+Change `verify` to `runs-on: ubuntu-24.04` so the release test receipt runs on the supported floor. Change `release.yml` checkout `ref:` in `verify`, `build`, and `release` to:
 
 ```yaml
           ref: ${{ inputs.dry_run && github.sha || inputs.tag || github.ref_name }}
 ```
 
-Add `if: ${{ !inputs.dry_run }}` to `Tag matches Cargo.toml` step and to the `release` job.
+Add `if: ${{ !inputs.dry_run }}` to `Tag matches Cargo.toml` step and `if: ${{ !inputs.dry_run && (github.event_name == 'push' || github.ref == 'refs/heads/main') }}` to the `release` job so branch dispatch cannot publish.
 
 - [ ] **Step 2: Add nightly dry-run and main-only publish guard**
 
@@ -361,16 +363,25 @@ On `nightly.yml` `publish` job add:
     if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
 ```
 
+Set nightly concurrency group so dry/live runs cannot cancel each other:
+
+```yaml
+concurrency:
+  group: nightly-${{ github.ref }}-${{ inputs.dry_run && 'dry' || 'live' }}
+  cancel-in-progress: false
+```
+
+Create `scripts/test_release_linux_floor.py` asserting workflow invariants (24.04 pins, ELF/podman gates, image list, dry-run/tag guards, publish ref guards, nightly concurrency) and wire it into `scripts (ubuntu)` in `ci.yml`.
+
 - [ ] **Step 3: Validate YAML and workflow expressions**
 
 Run:
 ```bash
 git diff --check
 ruby -e 'require "yaml"; YAML.load_file(".github/workflows/release.yml"); YAML.load_file(".github/workflows/nightly.yml")'
-test "$(grep -cF 'ref: ${{ inputs.dry_run && github.sha || inputs.tag || github.ref_name }}' .github/workflows/release.yml)" -eq 3
-grep -Fq "if: \${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}" .github/workflows/nightly.yml
+python3 -I scripts/test_release_linux_floor.py
 ```
-Expected: YAML parses; checkout ref expression appears exactly 3 times in `release.yml`; nightly publish guard matches; normal `push` tag path has no inputs and still checks out tag and publishes.
+Expected: YAML parses; guard test PASS; normal `push` tag path has no inputs and still checks out tag and publishes.
 
 - [ ] **Step 4: Commit**
 
@@ -467,7 +478,7 @@ After merge:
 ## Test Plan
 
 - **Unit/fixture tests:** `python3 -I scripts/test_check_linux_elf_floor.py` — ceilings pass, `GLIBC_2.43` fail, numeric `2.100` compare, `.gnu.version_d` ignore, non-numeric allowlist fail-closed, missing GLIBC fail-closed, missing binary/readelf/nonzero readelf/no Version needs section fail-closed with exact `FAIL:` text, `LC_ALL=C` passed to readelf, malformed output exit 2, real v1.19.1 fixture maxima.
-- **Workflow/static checks:** YAML parse `release.yml`/`nightly.yml`; checkout ref expression count (`==3` in release.yml); nightly publish guard grep; `bash scripts/test-rustc-memory-guard.sh`; `bash scripts/test-staged-quality.sh`; `git diff --check`; verify required check contexts unchanged.
+- **Workflow/static checks:** YAML parse `release.yml`/`nightly.yml`/`ci.yml`; `python3 -I scripts/test_release_linux_floor.py` (pins, gate steps, image list, publish guards, concurrency); `bash scripts/test-rustc-memory-guard.sh`; `bash scripts/test-staged-quality.sh`; `git diff --check`; verify required check contexts unchanged.
 - **Real asset evidence (Linux):** v1.19.1 amd64 checker exit 1 (`GLIBC_2.43`), arm64 exit 0; per-arch extraction dirs; record command/output.
 - **Release dry-run:** `gh workflow run release.yml --ref <branch> -f dry_run=true` builds both Linux architectures on pinned runners, passes ELF floor + three podman container exact-version checks, skips publish; record run URL and maxima. Also run guard-negative dispatches (`dry_run=true -f tag=v1.19.1`; `dry_run=false` no tag) and confirm they fail in verify without publishing.
 - **Nightly:** mandatory branch dry-run (`dry_run=true`) passes and skips publish; publish requires `refs/heads/main`; first post-merge main nightly checked with checker + container.
@@ -486,4 +497,5 @@ After merge:
 - [ ] Pre-merge release dry-run on PR branch passes both architectures and records measured maxima ≤ `GLIBC 2.39`, `GLIBCXX 3.4.31`, `CXXABI 1.3.15`; if exceeded, stopped and reported; mandatory nightly branch dry-run run URL recorded.
 - [ ] Real v1.19.1 amd64 fails checker with `GLIBC_2.43`, arm64 passes; evidence recorded using separate per-architecture directories.
 - [ ] Playbook §7.2 gap-family review is recorded on the pinned pre-merge commit before merge recommendation; findings fixed test-first in batched push or left open with reason.
+- [ ] `scripts/test_release_linux_floor.py` workflow guard tests pass in `scripts (ubuntu)`, enforcing 24.04 pins, ELF/podman gates, image list, dry-run/tag guards, release/nightly publish ref guards, and nightly concurrency isolation.
 - [ ] `building.md`, `smoke-test.md` (rewords "The v1.19.1 linux-amd64 binary needs glibc 2.43", keeps `FROM ubuntu:26.04` harness and explains new floor), `1.20.0.md` updated; #1143 left open until a new release passes checks; older distros explicitly follow-up.

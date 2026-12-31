@@ -36,6 +36,9 @@ NAME_RE = re.compile(
 FAMILY_PREFIXES = ("GLIBC_", "GLIBCXX_", "CXXABI_")
 NUMERIC_NAME = re.compile(r"^(GLIBC|GLIBCXX|CXXABI)_(\d+(?:\.\d+)+)$")
 OTHER_NUMERIC_NAME = re.compile(r"^[A-Z][A-Z0-9_]*_\d+(?:\.\d+)+$")
+# Non-numeric version names permitted only with evidence they exist on every
+# supported floor image. Starts empty; extend deliberately with test evidence.
+NON_NUMERIC_ALLOWLIST = frozenset()
 
 
 class FailClosed(Exception):
@@ -154,6 +157,8 @@ def parse_version_info(text):
             raise FailClosed(f"unrecognised version name: {name}")
         match = NUMERIC_NAME.match(name)
         if not match:
+            if name in NON_NUMERIC_ALLOWLIST:
+                continue
             raise FailClosed(f"unrecognised non-numeric version name: {name}")
         family, version = match.groups()
         parts = tuple(int(part) for part in version.split("."))

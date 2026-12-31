@@ -152,6 +152,16 @@ operation.
 - Add `dry_run` boolean input for safe branch/dispatch validation.
 - Guard `publish` with `if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}`
   so a branch dispatch can never replace the public nightly.
+- Give dry-run/branch nightly runs a concurrency group separate from live main
+  (`nightly-${{ github.ref }}-${{ inputs.dry_run && 'dry' || 'live' }}`) so a
+  dry run cannot cancel a pending scheduled nightly.
+- Guard `release.yml` `release` publish with
+  `if: ${{ !inputs.dry_run && (github.event_name == 'push' || github.ref == 'refs/heads/main') }}`
+  so branch dispatch cannot publish; run `verify` tests on `ubuntu-24.04` so the
+  release test receipt runs on the supported floor.
+- Add `scripts/test_release_linux_floor.py` workflow guard tests (run in
+  `scripts (ubuntu)`) asserting runner pins, ELF/container gate steps, dry-run
+  input guards, publish ref guards, and nightly concurrency group.
 - After merge, observe the first scheduled/main nightly run and check its
   downloaded asset with the floor checker.
 
@@ -196,6 +206,9 @@ operation.
   `verify` without publishing; normal tag/non-dry-run publishing remains
   documented (older-tag dispatch behavior documented, never dispatched as a
   test).
+- [ ] `scripts/test_release_linux_floor.py` workflow guard tests pass and are
+  wired into `scripts (ubuntu)`, enforcing runner pins, ELF/podman gates,
+  dry-run/publish ref guards, and nightly concurrency isolation.
 - [ ] `nightly.yml` branch dry-run is run and recorded (publish skipped);
   a separate branch dispatch cannot publish (publish requires
   `refs/heads/main`); after merge the first nightly run and its asset floor
