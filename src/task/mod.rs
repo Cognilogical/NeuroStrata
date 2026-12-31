@@ -9413,7 +9413,7 @@ pub async fn task_create_with_delivery(
     // Open the reply BEFORE the first store read: a clear or compact during
     // resolve_namespace must end this epoch, not be captured as the new one.
     // A scope folds case, so the raw name finds it.
-    let reply_scope = match delivered.open_reply(&args, &namespace) {
+    let reply_scope = match delivered.open_reply(&args, namespace) {
         Ok(v) => v,
         Err(msg) => {
             return serde_json::json!({"error":{"type":"invalid_request","message":msg},"content":[]})
@@ -10784,7 +10784,7 @@ pub async fn task_claim_with_delivery(
     // Open the reply BEFORE the first store read: a clear or compact during
     // resolve_namespace must end this epoch, not be captured as the new one.
     // A scope folds case, so the raw name finds it.
-    let reply_scope = match delivered.open_reply(&args, &namespace) {
+    let reply_scope = match delivered.open_reply(&args, namespace) {
         Ok(v) => v,
         Err(msg) => {
             return serde_json::json!({"error":{"type":"invalid_request","message":msg},"content":[]})
