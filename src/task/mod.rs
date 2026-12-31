@@ -32246,6 +32246,27 @@ mod tests {
         let token = claim::opaque_session_token("ses_a");
         assert!(note.contains(&token), "{note}");
         assert!(!note.contains("by ses_b"), "{note}");
+
+        // An old holder that recorded no session has no token: `unknown`.
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": other, "assignee": "ses_b", "session_id": "unknown" }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        age_claim(&store, &other).await;
+        claim_as(&store, &other, "ses_b").await;
+        let task = stored_task(&store, &other).await;
+        let note = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str())
+            .find(|n| n.contains("took over a stale claim"))
+            .unwrap_or_else(|| panic!("no takeover note: {task}"))
+            .to_string();
+        assert!(note.ends_with("by unknown)"), "{note}");
     }
 
     #[tokio::test]
