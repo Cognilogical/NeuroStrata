@@ -1602,6 +1602,16 @@ pub fn format_golden_rules_section_noting(
     out
 }
 
+/// A memory type as a row shows it in brackets, `missing` when it is empty: the
+/// id is read after the first `] `, so no bracket or line break may stand in it.
+fn row_type(memory_type: &str, missing: &str) -> String {
+    let shown = memory_type.replace(['[', ']', '\r', '\n'], " ");
+    match shown.trim() {
+        "" => missing.to_string(),
+        shown => shown.to_string(),
+    }
+}
+
 /// Render the Golden Rules block for `neurostrata_get_snapshot`: every rule
 /// whole, with no byte cap. The snapshot is the one complete source of rules
 /// that the session-start pointer sends agents to (rule 7760cf16).
@@ -1613,7 +1623,7 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     for r in golden_rules {
         out.push_str(&format!(
             "\n  - [{}] `{}`: {}",
-            r.payload.memory_type,
+            row_type(&r.payload.memory_type, "rule"),
             r.id,
             r.payload.content.replace('\n', " ")
         ));
@@ -3210,10 +3220,8 @@ async fn saved_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) -> Rule
         .iter()
         .map(|r| {
             let text = r.payload.content.replace('\n', " ");
-            // The plugins read the type up to the first `]`, and need one.
-            let kind = r.payload.memory_type.replace(['[', ']', '\r', '\n'], " ");
-            let kind = Some(kind.trim()).filter(|kind| !kind.is_empty());
-            json!(format!("[{}] {}: {text}", kind.unwrap_or("rule"), r.id))
+            let kind = row_type(&r.payload.memory_type, "rule");
+            json!(format!("[{kind}] {}: {text}", r.id))
         })
         .collect();
     let chosen = select_golden_rules(
@@ -3944,12 +3952,27 @@ fn golden_prompt_lines(golden_rules: &[SearchResult]) -> Vec<String> {
                 crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
             format!(
                 "  - [GOLDEN {}] `{}`: {}",
-                r.payload.memory_type,
+                row_type(&r.payload.memory_type, "rule"),
                 r.id,
                 presented.replace('\n', " ")
             )
         })
         .collect()
+}
+
+/// The prompt line of a retrieved memory, with `presented` as its text.
+fn hit_prompt_line(r: &SearchResult, presented: &str) -> String {
+    format!(
+        "  - [{}] `{}` ({}): {}",
+        row_type(&r.payload.memory_type, "context"),
+        r.id,
+        if r.payload.location.is_empty() {
+            "memory"
+        } else {
+            &r.payload.location
+        },
+        presented.replace('\n', " ")
+    )
 }
 
 /// Map task metadata into the canonical R4 `TaskContext` so
@@ -7442,17 +7465,7 @@ async fn build_task_graph_context_with_rules(
             .unwrap_or(Value::Null);
         kept_hits.push((
             is_structural_memory(&r.payload.memory_type),
-            format!(
-                "  - [{}] `{}` ({}): {}",
-                r.payload.memory_type,
-                r.id,
-                if r.payload.location.is_empty() {
-                    "memory"
-                } else {
-                    &r.payload.location
-                },
-                presented.replace('\n', " ")
-            ),
+            hit_prompt_line(&r, &presented),
         ));
         let mut entry = json!({
             "id": r.id,

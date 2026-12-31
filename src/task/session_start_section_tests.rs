@@ -27,6 +27,45 @@ fn truncate_bytes_stays_on_a_char_boundary() {
     assert_eq!(truncate_bytes("anything", 3), "");
 }
 
+/// A row is one line that names its id after the first `] `, whatever the type;
+/// an ordinary type stays as it is.
+#[test]
+fn an_odd_memory_type_keeps_its_brief_row_readable() {
+    for (kind, shown) in [
+        ("rule", "rule"),
+        ("guard_rule", "guard_rule"),
+        ("release `v2`", "release `v2`"),
+        ("", "rule"),
+        ("release [v2]", "release  v2"),
+        ("a] b", "a  b"),
+        ("a] `b", "a  `b"),
+        ("two\r\nlines", "two  lines"),
+        (" [] ", "rule"),
+    ] {
+        let mut row = rule("r-1", "Ship it.");
+        row.payload.memory_type = kind.to_string();
+        let rows = [row];
+        let section = format_golden_rules_section(&rows);
+        let line = format!("  - [{shown}] `r-1`: Ship it.");
+        assert_eq!(
+            section,
+            format!("{GOLDEN_RULES_SECTION_HEADER}\n{line}"),
+            "{kind:?}"
+        );
+        let golden = format!("  - [GOLDEN {shown}] `r-1`: Ship it.");
+        assert_eq!(golden_prompt_lines(&rows), [golden.clone()], "{kind:?}");
+        assert_eq!(task_block_entry_id(&golden), Some("r-1"), "{kind:?}");
+        let hit = hit_prompt_line(&rows[0], "Ship it.");
+        let shown = if kind.contains(char::is_alphanumeric) {
+            shown
+        } else {
+            "context"
+        };
+        assert_eq!(hit, format!("  - [{shown}] `r-1` (memory): Ship it."));
+        assert_eq!(task_block_entry_id(&hit), Some("r-1"), "{kind:?}");
+    }
+}
+
 /// A rule whose last sentence carries the point: cutting it to its first
 /// sentence would keep the wrong half.
 fn rule_with_point_last(id: &str) -> SearchResult {
