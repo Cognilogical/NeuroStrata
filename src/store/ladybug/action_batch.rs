@@ -1617,22 +1617,22 @@ impl LadybugStore {
                             if memory_type == "thesis" {
                                 active_thesis_ids.push(tid);
                             } else if memory_type == "concept"
-    && let Some(spec) =
-                                    crate::rdf::taxonomy::ConceptSpec::from_payload(&pl) {
-
-                                    if let Some(prev_id) =
-                                        seen_concept_slugs.insert(spec.slug.clone(), tid.clone())
-                                    {
-                                        return Err(ActionError::ConflictWithNewerVersion {
-                                            receipt_id: tid,
-                                            superseded_by: format!(
-                                                "duplicate_active_concept_slug:{}:{prev_id}",
-                                                spec.slug
-                                            ),
-                                        });
-                                    }
-                                    post_forest.insert(spec.slug.clone(), spec);
+                                && let Some(spec) =
+                                    crate::rdf::taxonomy::ConceptSpec::from_payload(&pl)
+                            {
+                                if let Some(prev_id) =
+                                    seen_concept_slugs.insert(spec.slug.clone(), tid.clone())
+                                {
+                                    return Err(ActionError::ConflictWithNewerVersion {
+                                        receipt_id: tid,
+                                        superseded_by: format!(
+                                            "duplicate_active_concept_slug:{}:{prev_id}",
+                                            spec.slug
+                                        ),
+                                    });
                                 }
+                                post_forest.insert(spec.slug.clone(), spec);
+                            }
                         }
                         if active_thesis_ids.len() > 1 {
                             active_thesis_ids.sort();
