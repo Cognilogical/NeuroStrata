@@ -4928,8 +4928,4 @@ mod kani_proofs {
 #[path = "formal_kernel_shell.rs"]
 mod formal_kernel_shell;
 
-// tests/lean_parity_test.rs pulls this module in through #[path] and never
-// reaches resolve_session_root, so that target sees the re-export as unused;
-// the crate itself resolves it from task::resolve_session_root_dir.
-#[allow(unused_imports)]
 pub use formal_kernel_shell::{evaluate_shell_exemption, resolve_session_root};

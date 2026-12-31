@@ -13,6 +13,10 @@
 
 #![allow(dead_code)]
 
+// This target compiles the module from its real path but never calls
+// resolve_session_root, so the kernel's re-export of it reads as unused here;
+// the binary target reaches it from task::resolve_session_root_dir.
+#[allow(unused_imports)]
 #[path = "../src/formal_kernel.rs"]
 mod formal_kernel;
 
