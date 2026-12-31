@@ -365,6 +365,20 @@ pub fn evaluate_doc_gate_at(
             };
         }
     };
+    // The doc gate applies only to a commit that carries a manifest.
+    if !copy.path().join("docs").join("manifest.json").is_file() {
+        use crate::workflow::connector::WorkflowConnector as _;
+        return DocGateReport {
+            passed: true,
+            connector_id: crate::workflow::connector::GitWorkflowConnector
+                .connector_id()
+                .to_string(),
+            checked_tiers: 0,
+            checked_rules: 0,
+            changed_paths: Vec::new(),
+            violations: Vec::new(),
+        };
+    }
     let mut report = evaluate_docs(root, copy.path(), changed_paths_override, Some(at));
     // Report paths as the repository's, not the temporary copy's.
     let copy_prefix = copy.path().to_string_lossy().to_string();
@@ -377,21 +391,10 @@ pub fn evaluate_doc_gate_at(
     report
 }
 
-/// Whether the doc gate applies: a `docs/manifest.json` in the checkout, or,
-/// for a pushed commit, in that commit.
-pub fn manifest_present(root: &Path, at: Option<&GateRev>) -> bool {
-    match at {
-        Some(at) => {
-            let spec = format!("{}:docs/manifest.json", at.rev);
-            git_stdout(root, &["cat-file", "-e", &spec]).is_some()
-        }
-        None => root.join("docs").join("manifest.json").is_file(),
-    }
-}
-
-/// A temporary folder holding `rev`'s committed `docs/` tree as plain files:
-/// regular files only (a symlink or submodule entry is left out, so nothing
-/// points outside the copy). Err names what git could not do.
+/// A temporary folder holding `rev`'s committed `docs/` tree. A file is
+/// copied as is; a symlink becomes a plain file holding its target text and a
+/// submodule an empty folder, so the layout checks still see every entry and
+/// nothing in the copy points outside it. Err names what git could not do.
 fn committed_docs_copy(root: &Path, rev: &str) -> Result<tempfile::TempDir, String> {
     let listing = git_stdout(
         root,
@@ -399,17 +402,12 @@ fn committed_docs_copy(root: &Path, rev: &str) -> Result<tempfile::TempDir, Stri
     )
     .ok_or_else(|| format!("git could not list docs/ at {rev}"))?;
     let dir = tempfile::tempdir().map_err(|e| format!("no temporary folder for docs/: {e}"))?;
+    let mut blobs: Vec<(String, std::path::PathBuf)> = Vec::new();
     for record in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         let record = String::from_utf8_lossy(record);
         let Some((meta, path)) = record.split_once('\t') else {
             return Err(format!("unreadable docs/ listing at {rev}"));
         };
-        let mut meta = meta.split(' ');
-        let (mode, kind, sha) = (meta.next(), meta.next(), meta.next());
-        if kind != Some("blob") || mode == Some("120000") {
-            continue;
-        }
-        let sha = sha.unwrap_or_default();
         let rel = Path::new(path);
         if rel
             .components()
@@ -417,15 +415,71 @@ fn committed_docs_copy(root: &Path, rev: &str) -> Result<tempfile::TempDir, Stri
         {
             return Err(format!("unsafe path '{path}' in docs/ at {rev}"));
         }
-        let content = git_stdout(root, &["cat-file", "blob", sha])
-            .ok_or_else(|| format!("git could not read '{path}' at {rev}"))?;
         let dest = dir.path().join(rel);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("copying '{path}': {e}"))?;
+        let mut meta = meta.split(' ');
+        let (_mode, kind, sha) = (meta.next(), meta.next(), meta.next());
+        match (kind, sha) {
+            (Some("blob"), Some(sha)) => blobs.push((sha.to_string(), dest)),
+            (Some("commit"), _) => {
+                std::fs::create_dir_all(&dest).map_err(|e| format!("copying '{path}': {e}"))?
+            }
+            _ => return Err(format!("unreadable docs/ entry '{path}' at {rev}")),
         }
-        std::fs::write(&dest, content).map_err(|e| format!("copying '{path}': {e}"))?;
+    }
+    // One git process reads every blob.
+    let contents = read_blobs(root, blobs.iter().map(|(sha, _)| sha.as_str()))
+        .ok_or_else(|| format!("git could not read docs/ at {rev}"))?;
+    for ((_, dest), content) in blobs.iter().zip(contents) {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("copying '{}': {e}", dest.display()))?;
+        }
+        std::fs::write(dest, content).map_err(|e| format!("copying '{}': {e}", dest.display()))?;
     }
     Ok(dir)
+}
+
+/// The contents of each blob, in order, read through one `git cat-file
+/// --batch`; None when git fails or a blob is missing.
+fn read_blobs<'a>(root: &Path, shas: impl Iterator<Item = &'a str>) -> Option<Vec<Vec<u8>>> {
+    use std::io::{BufRead, Read, Write};
+    let shas: Vec<&str> = shas.collect();
+    if shas.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut child = std::process::Command::new("git")
+        .args(["cat-file", "--batch"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let input: String = shas.iter().map(|s| format!("{s}\n")).collect();
+    // Written from a thread: git answers while it reads, and a full pipe
+    // would stop both sides.
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let mut out = std::io::BufReader::new(child.stdout.take()?);
+    let mut contents = Vec::with_capacity(shas.len());
+    for _ in &shas {
+        let mut header = String::new();
+        out.read_line(&mut header).ok()?;
+        let mut fields = header.split_whitespace();
+        let (_sha, kind, size) = (fields.next(), fields.next(), fields.next());
+        if kind != Some("blob") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let size: usize = size?.parse().ok()?;
+        let mut body = vec![0u8; size + 1];
+        out.read_exact(&mut body).ok()?;
+        body.pop();
+        contents.push(body);
+    }
+    writer.join().ok()?.ok()?;
+    child.wait().ok()?.success().then_some(contents)
 }
 
 /// The doc gate proper. `root` is the git repository (changed set, added
@@ -1283,10 +1337,95 @@ mod tests {
         assert!(!root.join("docs").join("extend").join("guide.md").exists());
         assert_eq!(kinds(&required), Vec::<String>::new());
 
-        // Whether the gate applies comes from the pushed commit's manifest.
+        // The reverse: the commit's manifest requires a file only the
+        // checkout has, so the commit is refused.
+        run_git(root, &["checkout", "-q", "-B", "lacking", &base_branch]);
+        let manifest = std::fs::read_to_string(&manifest_path).unwrap().replace(
+            r#""dir": "docs/extend", "description": "Extend tier", "required_files": []"#,
+            r#""dir": "docs/extend", "description": "Extend tier", "required_files": ["only-here.md"]"#,
+        );
+        std::fs::write(&manifest_path, manifest).unwrap();
+        run_git(root, &["commit", "-q", "-am", "requires a file it lacks"]);
+        let lacking = head_sha(root);
+        run_git(root, &["checkout", "-q", &base_branch]);
+        let only_here = root.join("docs").join("extend").join("only-here.md");
+        std::fs::write(&only_here, "# Only in the checkout\n").unwrap();
+        assert!(
+            kinds(&lacking).contains(&"missing_required_tier_file".to_string()),
+            "{:?}",
+            kinds(&lacking)
+        );
+        std::fs::remove_file(&only_here).unwrap();
+
+        // Whether the gate applies comes from the pushed commit's manifest: a
+        // commit without one is not checked, whatever the checkout holds, and
+        // a commit with one is checked though the checkout has none.
+        run_git(root, &["checkout", "-q", "-B", "no-manifest", &base_branch]);
+        run_git(root, &["rm", "-q", "docs/manifest.json"]);
+        std::fs::write(
+            root.join("src").join("server.rs"),
+            "pub trait Unchecked {}\n",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "no manifest"]);
+        let no_manifest = head_sha(root);
+        run_git(root, &["checkout", "-q", &base_branch]);
+        assert!(manifest_path.is_file());
+        assert_eq!(kinds(&no_manifest), Vec::<String>::new());
         std::fs::remove_file(&manifest_path).unwrap();
-        assert!(!manifest_present(root, None));
-        assert!(manifest_present(root, Some(&at(&required))));
+        assert!(kinds(&undocumented).contains(&"undocumented_public_identifier".to_string()));
+    }
+
+    #[test]
+    fn a_pushed_commit_keeps_symlinks_and_submodules_in_its_docs_copy() {
+        // A symlink becomes a file holding its target text, a submodule an
+        // empty folder: the layout checks still see both, and nothing in the
+        // copy points outside it.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        let link_target =
+            git_stdin_out(root, &["hash-object", "-w", "--stdin"], "../../etc/passwd");
+        let commit = head_sha(root);
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{link_target},docs/stray-link"),
+            ],
+        );
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},docs/stray-module"),
+            ],
+        );
+        run_git(root, &["commit", "-q", "-m", "link and module"]);
+        let rev = head_sha(root);
+        let copy = committed_docs_copy(root, &rev).unwrap();
+        let link = copy.path().join("docs").join("stray-link");
+        assert!(link.is_file() && !link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "../../etc/passwd");
+        assert!(copy.path().join("docs").join("stray-module").is_dir());
+        let at = GateRev { rev, branch: None };
+        let kinds: Vec<String> = evaluate_doc_gate_at(root, None, Some(&at))
+            .violations
+            .into_iter()
+            .map(|v| v.kind)
+            .collect();
+        assert!(
+            kinds.contains(&"unclassified_root_file".to_string()),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&"unclassified_docs_directory".to_string()),
+            "{kinds:?}"
+        );
     }
 
     #[test]
@@ -1573,6 +1712,26 @@ mod tests {
             "expected co-change violation, got {:?}",
             report.violations
         );
+    }
+
+    fn git_stdin_out(root: &Path, args: &[&str], input: &str) -> String {
+        use std::io::Write;
+        let mut child = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
     fn git_out(root: &Path, args: &[&str]) -> String {

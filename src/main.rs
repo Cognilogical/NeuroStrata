@@ -14313,8 +14313,11 @@ async fn run() -> anyhow::Result<()> {
                     match outcome {
                         Ok(mut violations) => {
                             let doc_root = doc_gate_root(gate_rev.is_some(), &cwd, git_toplevel());
+                            // With --rev the pushed commit's own manifest decides,
+                            // inside the doc gate; a git failure there refuses.
                             if strict
-                                && crate::doc_gate::manifest_present(&doc_root, gate_rev.as_ref())
+                                && (gate_rev.is_some()
+                                    || doc_root.join("docs").join("manifest.json").is_file())
                             {
                                 let doc_report = crate::doc_gate::evaluate_doc_gate_at(
                                     &doc_root,
