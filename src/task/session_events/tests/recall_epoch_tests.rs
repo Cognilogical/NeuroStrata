@@ -378,6 +378,7 @@ async fn session_report_with_an_exact_name_needs_no_namespace_list() {
 /// An end that arrives a second time after the session resumed and works on its
 /// claim (two hooks can send the same queued report) ends nothing: the rules still come batch by
 /// batch. A new end does end it.
+#[cfg(test)]
 #[tokio::test]
 async fn a_replayed_end_after_a_resume_leaves_the_session_open() {
     let f = fixture().await;
