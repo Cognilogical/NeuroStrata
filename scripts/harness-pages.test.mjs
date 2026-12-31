@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadRun } from './harness-pages.mjs'
+import { REFUSED_KIND } from './smoke-model.mjs'
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'harness-pages-'))
 
@@ -911,7 +912,10 @@ test('real request shapes', () => {
       ),
       `${file}: ${JSON.stringify(found)}`
     )
-    const page = render(run).get(`${harness}.md`)
+    const page = render(run).get(
+      harness === 'claude' ? 'claude-code.md' : `${harness}.md`
+    )
+    assert.ok(page, `${file}: no page rendered`)
     assert.deepEqual(privacyProblems(page, run), [])
   }
 })
@@ -1214,35 +1218,6 @@ test('publish recovers an interrupted swap and keeps unrelated folders', async (
   assert.equal(fs.readFileSync(path.join(out, 'claude.md'), 'utf8'), 'new')
   assert.ok(fs.existsSync(out + '.old-backup'))
   assert.deepEqual(fs.readdirSync(parent).sort(), ['pages', 'pages.old-backup'])
-})
-
-test('a child whose id a spawn event recorded is seen', () => {
-  const run = fakeRun({
-    scenarios: [
-      {
-        key: 'claude/plain/child',
-        requests: [
-          { body: anthropic('s', [user('Please start.')]) },
-          {
-            body: {
-              ...anthropic('s', [user('Look.')]),
-              metadata: { user_id: 'child-77' }
-            }
-          }
-        ],
-        events: [
-          {
-            name: 'subagent-spawn',
-            how: 'observed',
-            session: 'main',
-            data: { childId: 'child-77' }
-          }
-        ]
-      }
-    ]
-  })
-  const reqs = run.scenarios.get('claude/plain/child').requests
-  assert.equal(attribution(reqs[1], run), 'seen')
 })
 
 // ------------------------------------------------------------ panel round 2 fixes
@@ -1713,4 +1688,359 @@ test('a long token of many different pieces is checked quickly', () => {
   const started = Date.now()
   assert.deepEqual(privacyProblems(token, run), [])
   assert.ok(Date.now() - started < 2000)
+})
+
+// ------------------------------------------------------------ review of b57e318c
+
+test('paths after a URL host, a > or a ~ and common key shapes are refused', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    'see https://h/Users/shared/x',
+    'out >/Users/shared/x',
+    'at ~/secrets/key',
+    `token github_pat_${'A1'.repeat(10)}`,
+    'id AKIAABCDEFGHIJKLMNOP'
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+})
+
+test('a spawn event with a child id does not change attribution', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/child',
+        requests: [
+          { body: anthropic('s', [user('Please start.')]) },
+          {
+            body: {
+              ...anthropic('s', [user('Look.')]),
+              metadata: { user_id: 'child-77' }
+            }
+          }
+        ],
+        events: [
+          {
+            name: 'subagent-spawn',
+            how: 'observed',
+            session: 'main',
+            data: { childId: 'child-77' }
+          }
+        ]
+      }
+    ]
+  })
+  const reqs = run.scenarios.get('claude/plain/child').requests
+  assert.equal(attribution(reqs[1], run), 'unknown')
+})
+
+test('requests refused at the capture limit make the run partial', async () => {
+  const dir = writeRun(tmp(), {
+    capture: [
+      {
+        t: 'request',
+        id: 0,
+        model: 'claude',
+        scenario: 'claude/plain/first',
+        session: 'main',
+        route: 'messages',
+        kind: 'work',
+        headers: {},
+        bytes: 10,
+        line: 0
+      },
+      {
+        t: 'request',
+        id: 1,
+        model: 'claude',
+        scenario: 'claude/plain/first',
+        session: 'main',
+        route: 'messages',
+        kind: REFUSED_KIND,
+        headers: {},
+        bytes: 10
+      }
+    ]
+  })
+  await refuses(dir, 'refused at the capture limit')
+  const run = await loadRun(dir, { partial: true })
+  assert.match(
+    render(run).get('claude-code.md'),
+    /Partial run[\s\S]*refused at the capture limit/
+  )
+})
+
+test('a page names the checks that failed for its harness', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/first',
+        requests: [{ body: anthropic('s', [user('Please start.')]) }]
+      }
+    ]
+  })
+  run.manifest.failed_checks = ['claude rules', 'codex mid-rule']
+  const page = render(run).get('claude-code.md')
+  assert.match(page, /Checks that failed for this harness in this run: rules\./)
+  assert.doesNotMatch(page, /mid-rule/)
+  run.manifest.failed_checks = []
+  assert.match(
+    render(run).get('claude-code.md'),
+    /No check for this harness failed in this run\./
+  )
+  delete run.manifest.failed_checks
+  assert.doesNotMatch(
+    render(run).get('claude-code.md'),
+    /Checks that failed|No check for/
+  )
+})
+
+test("a harness's own reminder in a call result is not counted", () => {
+  const result = (extra) => ({
+    role: 'user',
+    content: [
+      {
+        type: 'tool_result',
+        tool_use_id: 'c1',
+        content: [{ type: 'text', text: '{"count":2}' }, ...extra]
+      }
+    ]
+  })
+  const reminder = (text) => ({
+    type: 'text',
+    text: `<system-reminder>\n${text}\n</system-reminder>`
+  })
+  const sizeWith = (extra) => {
+    const run = fakeRun({
+      scenarios: [
+        {
+          key: 'claude/plain/live',
+          requests: [{ body: anthropic('s', [result(extra)]) }],
+          calls: [{ callId: 'c1', neurostrata: true }]
+        }
+      ]
+    })
+    const r = run.scenarios.get('claude/plain/live').requests[0]
+    return pieces(r, run).find(
+      (p) => p.where === 'result:c1' && p.delivery === 'call result'
+    ).bytes
+  }
+  assert.equal(sizeWith([reminder('a long list of tools')]), sizeWith([]))
+  assert.equal(sizeWith([reminder('1 token left')]), sizeWith([]))
+})
+
+test('a NeuroStrata frame inside a harness reminder is still a piece', () => {
+  const run = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/live',
+        requests: [
+          {
+            body: anthropic('s', [
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'c1',
+                    content: [
+                      { type: 'text', text: '{"count":2}' },
+                      {
+                        type: 'text',
+                        text: `<system-reminder>\n${FRAME('keep it')}\n</system-reminder>`
+                      }
+                    ]
+                  }
+                ]
+              }
+            ])
+          }
+        ],
+        calls: [{ callId: 'c1', neurostrata: true }]
+      }
+    ]
+  })
+  const r = run.scenarios.get('claude/plain/live').requests[0]
+  assert.ok(
+    pieces(r, run).some((p) => p.kind === 'frame' && p.where === 'result:c1')
+  )
+})
+
+const reminderRun = (reminder, markers = []) => {
+  const run = fakeRun({
+    markers,
+    scenarios: [
+      {
+        key: 'claude/plain/live',
+        requests: [
+          {
+            body: anthropic('s', [
+              {
+                role: 'user',
+                content: [
+                  {
+                    type: 'tool_result',
+                    tool_use_id: 'c1',
+                    content: [
+                      { type: 'text', text: '{"count":2}' },
+                      { type: 'text', text: reminder }
+                    ]
+                  }
+                ]
+              }
+            ])
+          }
+        ],
+        calls: [{ callId: 'c1', neurostrata: true }]
+      }
+    ]
+  })
+  return pieces(run.scenarios.get('claude/plain/live').requests[0], run)
+}
+
+test('a handoff inside a harness reminder is measured without its tags', () => {
+  const handoff = '[NeuroStrata Handoffs] t-1: note'
+  const [inReminder] = reminderRun(
+    `<system-reminder>\n${handoff}\n</system-reminder>`
+  ).filter((p) => p.kind === 'handoff')
+  const plain = fakeRun({
+    scenarios: [
+      {
+        key: 'claude/plain/x',
+        requests: [{ body: anthropic('s', [user(handoff)]) }]
+      }
+    ]
+  })
+  const [bare] = pieces(
+    plain.scenarios.get('claude/plain/x').requests[0],
+    plain
+  ).filter((p) => p.kind === 'handoff')
+  assert.equal(inReminder.bytes, bare.bytes)
+})
+
+test('a loose marker inside a harness reminder is not a piece', () => {
+  const found = reminderRun(
+    '<system-reminder>\nrule0123456789ab and 1 token left\n</system-reminder>',
+    [{ kind: 'rule', value: 'rule0123456789ab' }]
+  )
+  assert.deepEqual(
+    found.filter((p) => p.delivery !== 'call result').map((p) => p.kind),
+    []
+  )
+})
+
+test('a handoff ends at a closing reminder tag', () => {
+  const handoff = '[NeuroStrata Handoffs] t-1: note'
+  const sizeOf = (text) => {
+    const run = fakeRun({
+      scenarios: [
+        {
+          key: 'claude/plain/x',
+          requests: [{ body: anthropic('s', [user(text)]) }]
+        }
+      ]
+    })
+    return pieces(run.scenarios.get('claude/plain/x').requests[0], run)
+      .filter((p) => p.kind === 'handoff')
+      .map((p) => p.bytes)
+  }
+  const bare = sizeOf(handoff)
+  assert.deepEqual(
+    sizeOf(`<system-reminder>\n${handoff}\n</system-reminder>`),
+    bare
+  )
+  assert.deepEqual(
+    sizeOf(
+      `<system-reminder>\n${handoff}\n</system-reminder>\n<system-reminder>\n1 token left\n</system-reminder>`
+    ),
+    bare
+  )
+})
+
+// ------------------------------------------------------------ full review of e6d97dfd7
+
+test('a handoff has one size whether a blank line, a closing tag or the end follows it', () => {
+  const handoff = '[NeuroStrata Handoffs] t-1: note'
+  const sizeOf = (text) => {
+    const run = fakeRun({
+      scenarios: [
+        {
+          key: 'claude/plain/x',
+          requests: [{ body: anthropic('s', [user(text)]) }]
+        }
+      ]
+    })
+    return pieces(run.scenarios.get('claude/plain/x').requests[0], run)
+      .filter((p) => p.kind === 'handoff')
+      .map((p) => p.bytes)
+  }
+  const bare = sizeOf(handoff)
+  assert.deepEqual(sizeOf(`${handoff}\n\nNext part.`), bare)
+  assert.deepEqual(
+    sizeOf(`<system-reminder>\n${handoff}\n</system-reminder>`),
+    bare
+  )
+})
+
+test('a key shape right after an underscore is refused', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    `mcp__ghp_${'A1'.repeat(10)}__read`,
+    `x_sk-${'a1'.repeat(6)}`,
+    `x_github_pat_${'A1'.repeat(10)}`,
+    'x_AKIAABCDEFGHIJKLMNOP_y',
+    `mcp__${'ab'.repeat(16)}__read`
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+})
+
+// ------------------------------------------------------------ review of a160c120
+
+test('a public URL is not a path; a home folder after a URL host is', () => {
+  const run = fakeRun({ scenarios: [] })
+  for (const text of [
+    'See https://github.com/Cognilogical/NeuroStrata for it',
+    'see https://api.github.com/users/octocat'
+  ])
+    assert.deepEqual(privacyProblems(text, run), [], text)
+  for (const text of [
+    'see https://h/Users/shared/x',
+    'see https://h/home/someone/x',
+    'see file:///Users/shared/x',
+    'see file:///home/someone/x',
+    'see file:///tmp/work/x',
+    'see https://localhost:8080/tmp/work',
+    'see http://127.0.0.1/var/log/app',
+    'see http://[::1]:8080/tmp/work',
+    'see http://LocalHost:3000/var/log/app',
+    'foo)/Users/secret/path',
+    `token gho_${'Zz'.repeat(18)}`,
+    `token ghu_${'Zz'.repeat(18)}`,
+    `token ghs_${'Zz'.repeat(18)}`,
+    `token ghr_${'Zz'.repeat(18)}`
+  ])
+    assert.ok(privacyProblems(text, run).length > 0, text)
+})
+
+test('a page reads failed checks by the check prefix run.json records', () => {
+  const run = fakeRun({
+    harness: 'opencode',
+    scenarios: [
+      {
+        key: 'opencode/code/first',
+        requests: [
+          {
+            route: 'chat',
+            body: { messages: [{ role: 'user', content: 'Please start.' }] }
+          }
+        ]
+      }
+    ]
+  })
+  const h = run.manifest.harnesses.find((x) => x.name === 'opencode')
+  h.mode = 'code'
+  h.checks = 'oc-code'
+  run.manifest.failed_checks = ['oc-code rules', 'opencode-code mid-rule']
+  const page = [...render(run).values()].join('\n')
+  assert.match(page, /Checks that failed for this harness in this run: rules\./)
+  assert.doesNotMatch(page, /mid-rule/)
 })
