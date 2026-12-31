@@ -4426,4 +4426,76 @@ ex:PersonShape a sh:NodeShape ;
             assert!(!rows.is_empty(), "projection should survive reopen");
         }
     }
+
+    /// A punned IRI — declared both `owl:Class` and `owl:ObjectProperty` — with
+    /// two `rdfs:comment` values. The class keeps the first comment and the
+    /// property's comment stays empty, because the class arm owns the comment
+    /// slot even when it is already filled and must never fall through to the
+    /// property arm. Both projections must agree.
+    #[test]
+    fn second_comment_on_a_punned_iri_does_not_fall_through_to_the_property() {
+        const IRI: &str = "http://ex.org/punned";
+        let triple = |predicate: &str, object: oxrdf::Term| oxrdf::Triple {
+            subject: oxrdf::NamedNode::new(IRI).unwrap().into(),
+            predicate: oxrdf::NamedNode::new(predicate).unwrap(),
+            object,
+        };
+        let triples = [
+            triple(RDF_TYPE, oxrdf::NamedNode::new(OWL_CLASS).unwrap().into()),
+            triple(
+                RDF_TYPE,
+                oxrdf::NamedNode::new(OWL_OBJECT_PROPERTY).unwrap().into(),
+            ),
+            // Declaration order decides which comment is "first".
+            triple(
+                RDFS_COMMENT,
+                oxrdf::Literal::new_simple_literal("first").into(),
+            ),
+            triple(
+                RDFS_COMMENT,
+                oxrdf::Literal::new_simple_literal("second").into(),
+            ),
+        ];
+
+        // Whole-registry projection, on the store's own connection.
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let graph = GraphName::NamedNode(NamedNode::new("urn:punned:whole").unwrap());
+        store.project_ontology(&graph, &triples).unwrap();
+        let rows = store
+            .cypher("MATCH (c:OntologyClass) RETURN c.comment")
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one projected class: {rows:?}");
+        assert_eq!(rows[0][0], "first");
+        let rows = store
+            .cypher("MATCH (p:OntologyProperty) RETURN p.comment")
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one projected property: {rows:?}");
+        assert_eq!(
+            rows[0][0], "",
+            "the class's second comment must be dropped, not handed to the property"
+        );
+
+        // Scoped projection, on a caller-held connection.
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let scope = NamespaceProjectionScope::new("punned");
+        let conn = store.connection().unwrap();
+        store.ensure_managed_namespace_table_on(&conn).unwrap();
+        let graph = GraphName::NamedNode(NamedNode::new("urn:punned:on").unwrap());
+        store
+            .project_ontology_on(&conn, &graph, &triples, &scope)
+            .unwrap();
+        let rows = store
+            .cypher("MATCH (c:OntologyClass) RETURN c.comment")
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one projected class: {rows:?}");
+        assert_eq!(rows[0][0], "first");
+        let rows = store
+            .cypher("MATCH (p:OntologyProperty) RETURN p.comment")
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one projected property: {rows:?}");
+        assert_eq!(
+            rows[0][0], "",
+            "the class's second comment must be dropped, not handed to the property"
+        );
+    }
 }
