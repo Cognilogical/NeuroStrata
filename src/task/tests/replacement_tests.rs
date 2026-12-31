@@ -168,8 +168,6 @@ async fn completing_a_superseded_rule_is_not_sent_to_its_replacement() {
 fn a_task_replaced_after_the_early_read_is_not_completed() {
     // The serial guard is taken outside the runtime, so no lock is held
     // across an await.
-    let _serial = complete_precheck_hook_lock();
-    let _clear = CompletePrecheckTestHookGuard;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -187,7 +185,7 @@ async fn replaced_after_the_early_read() {
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = std::sync::Mutex::new(release_rx);
     let target = id.clone();
-    set_complete_precheck_test_hook(Some(Box::new(move |ns, task_id| {
+    let _hook = set_complete_precheck_test_hook(Box::new(move |ns, task_id| {
         // Another test's completion passes through untouched.
         if ns != "MyProj" || task_id != target {
             return;
@@ -195,7 +193,7 @@ async fn replaced_after_the_early_read() {
         let _ = hit_tx.send(());
         let rx = release_rx.lock().expect("release rx lock");
         let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
-    })));
+    }));
 
     let store_c = store.clone();
     let id_c = id.clone();
