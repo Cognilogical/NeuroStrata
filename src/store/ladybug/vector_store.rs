@@ -403,7 +403,8 @@ impl VectorStore for LadybugStore {
                     &metadata_val,
                     &active,
                     now,
-                ) {
+                ) || is_done_task(&memory_type, &metadata_val)
+                {
                     continue;
                 }
 
@@ -1755,7 +1756,8 @@ fn task_row_still_eligible_in_conn(
         &metadata,
         active,
         now,
-    ) {
+    ) || is_done_task(&memory_type, &metadata)
+    {
         return Ok(None);
     }
     Ok(Some((
@@ -1774,4 +1776,25 @@ fn task_row_still_eligible_in_conn(
             metadata,
         },
     )))
+}
+
+/// The query condition that drops done task rows before a task query's
+/// LIMIT, so they never take a row of the page. A task's status has no column
+/// of its own yet; it lives in the metadata JSON, matched as the compact text
+/// the store writes ([`crate::task::machine::Status::metadata_text`]). A row
+/// in another layout passes here and is dropped by [`is_done_task`]. The text
+/// under another key also matches; such a task is left out, which only misses
+/// a match.
+fn task_not_done_sql() -> String {
+    format!(
+        "(m.metadata IS NULL OR NOT m.metadata CONTAINS '{}')",
+        escape_ladybug_string(&crate::task::machine::Status::Done.metadata_text())
+    )
+}
+
+/// Whether a row is a done task, read from its parsed status: both Task-scope
+/// reads drop it, which also catches a layout the query's text match misses.
+fn is_done_task(memory_type: &str, metadata: &Value) -> bool {
+    memory_type == "task"
+        && crate::task::gate::task_status_of(metadata) == crate::task::machine::Status::Done
 }

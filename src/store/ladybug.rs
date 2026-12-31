@@ -672,6 +672,7 @@ use self::search::is_registry_row;
 use self::search::prefilter_query;
 #[cfg(test)]
 use self::search::push_bounded_score;
+use self::search::raw_distance_row_passes;
 #[cfg(test)]
 use self::search::recheck_rows;
 use self::search::rows_by_id;
@@ -687,7 +688,6 @@ pub use self::search::TantivyLexicalRequest;
 #[cfg(test)]
 use self::search::PREFILTER_SCAN_CAP;
 use self::search::STRUCTURAL_MEMORY_TYPES;
-use self::search::{raw_distance_row_passes, task_not_done_sql};
 
 use self::normative::normative_slot_limit;
 use self::normative::reserve_normative_slots;
