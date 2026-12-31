@@ -11391,7 +11391,12 @@ export async function resolveActiveTaskFromDaemon(
   promptInjection: string | null
   promptInjectionState: PromptInjectionState
 }> {
-  return resolveActiveTaskFromDaemonInner(
+  const {
+    taskId,
+    sessionId: resolvedSessionId,
+    promptInjection,
+    promptInjectionState
+  } = await resolveActiveTaskFromDaemonInner(
     namespace,
     preferredTaskId,
     withPromptInjection,
@@ -11400,6 +11405,16 @@ export async function resolveActiveTaskFromDaemon(
     fallbackToActiveTask,
     true
   )
+  return {
+    taskId,
+    sessionId: resolvedSessionId,
+    promptInjection,
+    promptInjectionState
+  }
+}
+
+function goldenRulesOnlyQuery(): string {
+  return `__ns_rules_only_${randomUUID()}`
 }
 
 async function resolveActiveTaskFromDaemonInner(
@@ -11409,12 +11424,14 @@ async function resolveActiveTaskFromDaemonInner(
   sessionId: string | null | undefined,
   worktree: string | null | undefined,
   fallbackToActiveTask: boolean,
-  allowStaleRetry: boolean
+  allowStaleRetry: boolean,
+  overrideQuery?: string | null
 ): Promise<{
   taskId: string | null
   sessionId: string | null
   promptInjection: string | null
   promptInjectionState: PromptInjectionState
+  listStatus: 'ok' | 'unavailable' | 'malformed'
 }> {
   // Only an explicit false is the lean listing. A caller that omits the flag
   // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
@@ -11431,7 +11448,8 @@ async function resolveActiveTaskFromDaemonInner(
       taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
-      promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
+      promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested',
+      listStatus: 'unavailable'
     }
   }
   const projectRoot = worktree
@@ -11439,6 +11457,56 @@ async function resolveActiveTaskFromDaemonInner(
     : effectiveProjectRoot(config)
   const scopedTaskId =
     preferredTaskId ?? (session ? readActiveTaskId(projectRoot, session) : null)
+  if (requiresBlock && !scopedTaskId && !overrideQuery && allowStaleRetry) {
+    // No task id is known locally (unclaimed session, linked worktree, or
+    // fresh per-event hook process). Run a fast lean listing first so we
+    // never send an unscoped include_prompt_injection: true call that runs N
+    // searches across every in-progress task in the namespace.
+    const live = await resolveActiveTaskFromDaemonInner(
+      namespace,
+      null,
+      false,
+      session,
+      worktree,
+      false,
+      false
+    )
+    if (live.listStatus === 'unavailable' || live.listStatus === 'malformed') {
+      return {
+        taskId: fallbackTaskId,
+        sessionId: session,
+        promptInjection: null,
+        promptInjectionState: live.listStatus,
+        listStatus: live.listStatus
+      }
+    }
+    if (live.taskId) {
+      // Pass live.taskId as overrideQuery (keeping preferredTaskId null) so
+      // ownership rules stay identical while scoping the daemon to 1 search.
+      return resolveActiveTaskFromDaemonInner(
+        namespace,
+        null,
+        true,
+        session,
+        worktree,
+        fallbackToActiveTask,
+        false,
+        live.taskId
+      )
+    }
+    // No live task belongs to this session: fetch only golden_rules_prompt
+    // with an unmatchable nonce query so the daemon runs zero task searches.
+    return resolveActiveTaskFromDaemonInner(
+      namespace,
+      null,
+      true,
+      session,
+      worktree,
+      fallbackToActiveTask,
+      false,
+      goldenRulesOnlyQuery()
+    )
+  }
   try {
     const listArgs: Record<string, unknown> = {
       namespace,
@@ -11446,10 +11514,15 @@ async function resolveActiveTaskFromDaemonInner(
       // The daemon builds the block only when asked.
       include_prompt_injection: requiresBlock
     }
-    // Scope prompt-block generation to this session's known task so the
-    // daemon runs one search instead of N across every in-progress task.
-    if (requiresBlock && scopedTaskId) {
-      listArgs.query = scopedTaskId
+    // Always scope prompt-block generation to a single task id (or an
+    // unmatchable nonce when only Golden Rules are needed) so the daemon
+    // never runs N searches across every in-progress task.
+    const queryScope = overrideQuery ?? (requiresBlock ? scopedTaskId : null)
+    if (requiresBlock && queryScope) {
+      // Send both: new daemons apply exact `id` before block building; older
+      // daemons ignore `id` and still narrow via `query`.
+      listArgs.id = queryScope
+      listArgs.query = queryScope
     }
     const text = await mcpClient.callTool('neurostrata_task_list', listArgs)
     let body: Record<string, unknown>
@@ -11460,7 +11533,8 @@ async function resolveActiveTaskFromDaemonInner(
         taskId: fallbackTaskId,
         sessionId: session,
         promptInjection: null,
-        promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
+        promptInjectionState: requiresBlock ? 'malformed' : 'not_requested',
+        listStatus: 'malformed'
       }
     }
     const tasks = Array.isArray(body.tasks)
@@ -11473,7 +11547,8 @@ async function resolveActiveTaskFromDaemonInner(
         taskId: fallbackTaskId,
         sessionId: session,
         promptInjection: null,
-        promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
+        promptInjectionState: requiresBlock ? 'malformed' : 'not_requested',
+        listStatus: 'malformed'
       }
     }
     // The caller-visible Golden Rules, whole and without a task id or goal.
@@ -11486,14 +11561,36 @@ async function resolveActiveTaskFromDaemonInner(
       return rulesUnread ? LAUNCH_RULES_FAILED_BLOCK + (brief ?? '') : brief
     }
     const goldenRules = briefOf(body.golden_rules_prompt)
+    const queryScopeIsRealId = !!(
+      requiresBlock &&
+      queryScope &&
+      !String(queryScope).startsWith('__ns_rules_only_')
+    )
     let target: Record<string, unknown> | null = null
     let targetRank = 0
     let firstInProgress: Record<string, unknown> | null = null
     let firstTask: Record<string, unknown> | null = null
     for (const item of tasks) {
-      if (typeof item !== 'object' || item === null) continue
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+        if (requiresBlock) {
+          return {
+            taskId: fallbackTaskId,
+            sessionId: session,
+            promptInjection: null,
+            promptInjectionState: 'malformed',
+            listStatus: 'malformed'
+          }
+        }
+        continue
+      }
       const rec = item as Record<string, unknown>
       const recId = asString(rec.id)
+      if (queryScopeIsRealId && recId !== queryScope) {
+        continue
+      }
+      if (rec.corrupt_downgraded === true) {
+        continue
+      }
       const claim = asRecord(rec.claim)
       const recSession =
         asString(rec.session_id) ?? asString(claim.session_id) ?? null
@@ -11515,6 +11612,9 @@ async function resolveActiveTaskFromDaemonInner(
       ) {
         continue
       }
+      if (session && hasSessionOwner && !sameSession) {
+        continue
+      }
       if (!session && !hasSessionOwner) {
         if (!firstTask) firstTask = rec
         if (asString(rec.status) === 'in_progress' && !firstInProgress)
@@ -11526,17 +11626,20 @@ async function resolveActiveTaskFromDaemonInner(
       // the explicit preference (persisted claim state), never as a guess.
       // Without one: an explicit preference, then the worktree match.
       let rank = 0
-      if (preferredTaskId && recId === preferredTaskId)
-        rank = session && !sameSession ? 2 : 5
-      else if (
+      if (preferredTaskId && recId === preferredTaskId) {
+        rank = session && !sameSession ? 0 : 5
+      } else if (
         session &&
         sameSession &&
         recWorktree &&
         recWorktree === projectRoot
-      )
+      ) {
         rank = 4
-      else if (session && sameSession) rank = 3
-      else if (!session && recWorktree && recWorktree === projectRoot) rank = 2
+      } else if (session && sameSession) {
+        rank = 3
+      } else if (!session && recWorktree && recWorktree === projectRoot) {
+        rank = 2
+      }
       if (rank > targetRank) {
         target = rec
         targetRank = rank
@@ -11580,7 +11683,8 @@ async function resolveActiveTaskFromDaemonInner(
             ? promptInjection?.trim()
               ? 'available'
               : 'missing'
-            : 'not_requested'
+            : 'not_requested',
+        listStatus: 'ok'
       }
     }
     if (requiresBlock && scopedTaskId && allowStaleRetry) {
@@ -11616,14 +11720,16 @@ async function resolveActiveTaskFromDaemonInner(
         taskId: null,
         sessionId: session,
         promptInjection: goldenRules,
-        promptInjectionState: rulesUnread ? 'rules_unread' : 'available'
+        promptInjectionState: rulesUnread ? 'rules_unread' : 'available',
+        listStatus: 'ok'
       }
     }
     return {
       taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
-      promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
+      promptInjectionState: requiresBlock ? 'missing' : 'not_requested',
+      listStatus: 'ok'
     }
   } catch {
     // fail-soft: daemon unreachable or "Unknown tool"
@@ -11631,7 +11737,8 @@ async function resolveActiveTaskFromDaemonInner(
       taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
-      promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
+      promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested',
+      listStatus: 'unavailable'
     }
   }
 }

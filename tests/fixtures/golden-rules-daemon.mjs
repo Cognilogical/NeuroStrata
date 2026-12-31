@@ -849,7 +849,8 @@ export function hookRunnerHost({
         if (state.stalled || (report && state.stallReports)) return
         const listing = rpc.params?.name === 'neurostrata_task_list'
         if (listing && state.stallListing) return
-        if (listing && state.listingTakesMs)
+        // Only a listing with briefs searches, so only that one is slow.
+        if (listing && args.include_prompt_injection && state.listingTakesMs)
           await new Promise((done) => setTimeout(done, state.listingTakesMs))
         if (args.trigger === 'golden_rules' && state.rulesTakeMs)
           await new Promise((done) => setTimeout(done, state.rulesTakeMs))
