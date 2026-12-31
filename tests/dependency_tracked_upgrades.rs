@@ -1699,7 +1699,7 @@ const ISSUE_1068_SPEC: &str =
 #[test]
 fn issue_1068_group_a_compatible_cargo_updates_are_locked() {
     let lock = cargo_lock();
-    let targets = [
+    let single_version_targets = [
         ("fastembed", "7.8.2"),
         ("tracing", "0.1.45"),
         ("tracing-subscriber", "0.3.24"),
@@ -1708,14 +1708,12 @@ fn issue_1068_group_a_compatible_cargo_updates_are_locked() {
         ("libc", "0.2.192"),
         ("tar", "0.4.47"),
         ("notify", "9.0.1"),
-        ("rand", "0.10.5"),
-        ("thiserror", "2.0.24"),
     ];
-    for (name, target) in targets {
+    for (name, target) in single_version_targets {
         let versions = locked_versions(&lock, name);
-        assert!(
-            versions.iter().any(|version| version == target),
-            "Cargo.lock has {name} versions {versions:?}; issue #1068 Group A requires {name} {target}"
+        assert_eq!(
+            versions, [target],
+            "Cargo.lock resolves {name} at {versions:?}; issue #1068 Group A requires {name} at exactly {target} with no duplicate version"
         );
     }
 
@@ -1753,18 +1751,27 @@ fn issue_1068_group_b_rudof_family_is_at_0_3_53() {
         "shacl",
         "shex_ast",
         "shex_validation",
+        "mie",
+        "prefixmap",
+        "rbe",
+        "rudof_config",
+        "rudof_typing",
+        "rudof_viz",
+        "shape_path",
+        "rudof_rdf_sink",
+        "sparql_service",
     ] {
         let versions = locked_versions(&lock, name);
         assert_eq!(
             versions, ["0.3.53"],
-            "Cargo.lock resolves {name} at {versions:?}; issue #1068 Group B requires all five direct rudof-family crates at exactly 0.3.53"
+            "Cargo.lock resolves {name} at {versions:?}; issue #1068 Group B requires all five direct and nine transitive rudof-family crates at exactly 0.3.53"
         );
     }
 }
 
 #[test]
 fn issue_1068_group_d_plugin_node_types_are_at_26_6_12() {
-    for directory in ["plugins/claude", "plugins/hermes", "plugins/openclaw"] {
+    for directory in ["plugins/claude", "plugins/kiro", "plugins/openclaw"] {
         let lock_raw = read_relative(&format!("{directory}/package-lock.json"));
         let lock: serde_json::Value = serde_json::from_str(&lock_raw)
             .unwrap_or_else(|error| panic!("parse {directory}/package-lock.json: {error}"));
@@ -1861,6 +1868,8 @@ fn issue_1068_disposition_record_names_all_groups() {
         "Failure witnesses",
         "Follow-up tracks",
         "Branch, commit, and PR conventions",
+        "Eval and test evidence requirements",
+        "Final execution record",
     ] {
         assert!(
             document
@@ -1933,7 +1942,7 @@ fn issue_1068_disposition_record_names_all_groups() {
         );
     }
 
-    for plugin in ["plugins/claude", "plugins/hermes", "plugins/openclaw"] {
+    for plugin in ["plugins/claude", "plugins/kiro", "plugins/openclaw"] {
         let paired = tables.iter().flatten().any(|row| {
             let cells = table_cells(row);
             cells.iter().any(|cell| cell == plugin)

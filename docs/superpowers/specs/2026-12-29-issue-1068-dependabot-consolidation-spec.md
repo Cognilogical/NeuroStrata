@@ -15,7 +15,7 @@
 | Group A | **Landed** (10 crates) / **Deferred** (`zstd 0.14.6`) | Root and `ontobug` compatible patch updates land in `Cargo.lock` only; `zstd 0.14.6` stays deferred behind the `lbug 0.24.1` zstd 1.5.7 guard |
 | Group B | **Landed** | All five direct `rudof` family crates resolve at exactly `0.3.53` |
 | Group C | **Deferred** | `openssl 0.10.83` stays off; `openssl 0.10.82`, `openssl-sys 0.9.118`, `openssl-src 300.6.1+3.6.3` remain locked |
-| Group D | **Landed** | `@types/node` `26.6.12` lands in `plugins/claude`, `plugins/hermes`, and `plugins/openclaw` lockfiles only |
+| Group D | **Landed** | `@types/node` `26.6.12` in `plugins/claude` and `plugins/openclaw` lockfiles; upstream `plugins/hermes` was renamed to `plugins/kiro` and already locks `26.6.12` |
 | TypeScript 7.x divergence | **Accepted** | This tree keeps `~6.0.3` in manifests and `6.0.3` in lockfiles; no major-version manifest change is taken here |
 | #1031 tokio | **Excluded** | `tokio` 1.54.2 stays tracked in #1031 alone; this lock stays at `tokio 1.54.1` |
 
@@ -81,10 +81,10 @@ Allowed transitive family names confined to this commit: `mie`, `prefixmap`, `rb
 | Directory | Package | Manifest requirement | Locked at baseline | Target | Disposition |
 | --- | --- | --- | --- | --- | --- |
 | `plugins/claude` | `@types/node` | `^26.6.6` | `26.6.6` | `26.6.12` | **Landed** (Group D) |
-| `plugins/hermes` | `@types/node` | `^26.6.6` | `26.6.6` | `26.6.12` | **Landed** (Group D) |
+| `plugins/kiro` | `@types/node` | `^26.6.6` | `26.6.12` | `26.6.12` | **Already at target** (main) |
 | `plugins/openclaw` | `@types/node` | `^26.6.6` | `26.6.6` | `26.6.12` | **Landed** (Group D) |
 
-Group D changes only `plugins/claude/package-lock.json`, `plugins/hermes/package-lock.json`, and `plugins/openclaw/package-lock.json`: `@types/node` moves `26.6.6 -> 26.6.12`, while each `package.json` keeps `devDependencies["@types/node"] == "^26.6.6"`, each lockfile keeps `node_modules/typescript` at `6.0.3`, and plugin `dist/` stays byte-identical.
+Upstream `main` renamed `plugins/hermes` to `plugins/kiro` (and split out `plugins/nous-hermes`) while this branch was open; `plugins/kiro/package-lock.json` already locks `@types/node` `26.6.12`. On current main, Group D therefore changes only `plugins/claude/package-lock.json` and `plugins/openclaw/package-lock.json`: `@types/node` moves `26.6.6 -> 26.6.12`. Each `package.json` keeps `devDependencies["@types/node"] == "^26.6.6"`, each lockfile keeps `node_modules/typescript` at `6.0.3`, and plugin `dist/` stays byte-identical. The eval test asserts all three target directories (`plugins/claude`, `plugins/kiro`, `plugins/openclaw`) at `@types/node 26.6.12`.
 
 ---
 
@@ -144,7 +144,7 @@ Why `openssl 0.10.83` is deferred: `openssl 0.10.83` requires `openssl-sys ^0.9.
 - The decision record covers Groups A, B, C, and D, all 17 pending Cargo items (11 in Group A with 10 taken and `zstd` deferred, 5 taken in Group B, 1 deferred in Group C), the 1 pending npm item in Group D, the accepted TypeScript 7.x divergence, the 9 already-current crates, the #1031 `tokio` exclusion, exact target versions, guard invariants, disposition failure witnesses, follow-up tracks, and the eval/test evidence requirements. Main task neurostrata-frg7; follow-ups neurostrata-xvm5 and neurostrata-avze.
 - Group A lands in one `Cargo.lock`-only commit using only `cargo update -p <package> --precise <version>` for `fastembed 7.8.2`, `tracing 0.1.45`, `tracing-subscriber 0.3.24`, `chrono 0.4.46`, `tree-sitter 0.27.3`, `libc 0.2.192`, `tar 0.4.47`, `notify 9.0.1`, `rand@0.10.4 -> 0.10.5`, and `thiserror@2.0.21 -> 2.0.24` (plus resolver-required `thiserror-impl@2.0.21 -> 2.0.24`), with no unrelated spanning-range churn and no guard movement.
 - Group B lands in one `Cargo.lock`-only commit with all five direct crates at exactly `0.3.53`, changed package names confined to the family allowlist, and no unrelated lock churn.
-- Group D lands in one commit touching only the three plugin `package-lock.json` files; manifests keep `^26.6.6`, TypeScript stays `6.0.3`, and plugin `dist/` stays byte-identical.
+- Group D lands lockfile-only changes for `plugins/claude` and `plugins/openclaw` on current main (`plugins/hermes` became `plugins/kiro` upstream, already at `26.6.12`); manifests keep `^26.6.6`, TypeScript stays `6.0.3`, plugin `dist/` stays byte-identical, and the eval test asserts `plugins/claude`, `plugins/kiro`, and `plugins/openclaw`.
 - No commit changes a manifest requirement, source file, or lockfile entry outside its group; versions and checksums are never hand-edited; `tokio` and every guard invariant above stay exact.
 - Offline tests read committed `HEAD` via existing helpers and make no network or package-manager subprocess calls. Commit each lockfile change before running the eval test that judges it.
 - `eval/registry.json` contains suite `dependency-issue-1068` with the command below, the five exact test names, and `thresholds: {"ignored": 0}`; `bash scripts/remediation-eval.sh --check-names` exits 0.
@@ -162,7 +162,7 @@ Each disposition has an offline witness that fails if the state drifts, plus the
 | Group A | `issue_1068_group_a_compatible_cargo_updates_are_locked` fails if any of the ten target versions is absent, if `rand` loses `0.8.8` or `0.9.5` or keeps `0.10.4`, if `thiserror` or `thiserror-impl` loses `1.0.69` or misses `2.0.24`, or if any unexpected duplicate version appears. |
 | Group B | `issue_1068_group_b_rudof_family_is_at_0_3_53` fails if any of `rudof_rdf`, `rudof_iri`, `shacl`, `shex_ast`, or `shex_validation` is not exactly `0.3.53` (including a mixed 0.3.50/0.3.53 family). |
 | Group C | `issue_1068_guarded_upgrades_stay_deferred` fails if `openssl` moves from `0.10.82`, `openssl-sys` from `0.9.118`, or `openssl-src` from `300.6.1+3.6.3` (for example a move to `0.10.83` / `4.1.0`). |
-| Group D | `issue_1068_group_d_plugin_node_types_are_at_26_6_12` fails if any of the three plugin lockfiles lacks `node_modules/@types/node` version `26.6.12`, if its lock's `node_modules/typescript` is not `6.0.3`, or if its `package.json` devDependency `@types/node` is not `^26.6.6`. |
+| Group D | `issue_1068_group_d_plugin_node_types_are_at_26_6_12` fails if any of the three plugin lockfiles (`plugins/claude`, `plugins/kiro`, `plugins/openclaw`) lacks `node_modules/@types/node` version `26.6.12`, if its lock's `node_modules/typescript` is not `6.0.3`, or if its `package.json` devDependency `@types/node` is not `^26.6.6`. |
 | Disposition record | `issue_1068_disposition_record_names_all_groups` fails if the committed spec is missing a group heading, a disposition row, a required crate/version pairing, an already-current row, an exact guard string, or a required explanation string. |
 | `zstd` guard | `issue_1068_guarded_upgrades_stay_deferred` fails if `zstd`, `zstd-safe`, `zstd-sys`, or `lbug` moves; `python3 scripts/check-zstd-match.py --root .` fails if `zstd-sys` builds a zstd other than the `zstd 1.5.7` bundled by `lbug 0.24.1`, and `python3 -I scripts/test_check_zstd_match.py` covers that script. |
 | `#1031` `tokio` | `issue_1068_guarded_upgrades_stay_deferred` fails if `tokio` is anything other than `1.54.1`. |
@@ -215,7 +215,7 @@ Recorded at Milestone M4 (Task 5) on branch `chore/deps-1068-dependabot-consolid
 | Eval gate | `16002b9b4` | offline issue #1068 eval tests and registry entry |
 | Group A | `769d8e521` | `Cargo.lock` only: ten compatible Cargo crates at exact targets |
 | Group B | `def992540` | `Cargo.lock` only: rudof family at `0.3.53` |
-| Group D | `5ff6deeb5` | three plugin `package-lock.json` files only: `@types/node` `26.6.12` |
+| Group D | `5ff6deeb5` | plugin lockfile updates for `@types/node` `26.6.12`; after syncing main's `plugins/hermes -> plugins/kiro` rename, final delta is `plugins/claude` and `plugins/openclaw` (`plugins/kiro` already at target) |
 
 Current HEAD at finalization before this docs commit: `5ff6deeb551c08a6a91b938531eb57181449198d`; this docs commit becomes HEAD when committed.
 
@@ -223,7 +223,7 @@ Landed versions:
 
 - Group A (10 direct targets, all at exact target): `fastembed 7.8.2`, `tracing 0.1.45`, `tracing-subscriber 0.3.24`, `chrono 0.4.46`, `tree-sitter 0.27.3`, `libc 0.2.192`, `tar 0.4.47`, `notify 9.0.1`, `rand 0.10.5` (`0.8.8` and `0.9.5` kept), `thiserror 2.0.24` (`1.0.69` kept) with `thiserror-impl 2.0.24` (`1.0.69` kept). Resolver-required fallout in the same commit: `tracing-attributes 0.1.31 -> 0.1.32` and new `windows-sys 0.101.0` / `windows-link 0.101.0` entries required by `notify 9.0.1`; no other locked version moved.
 - Group B (5 direct plus 9 transitive family crates, all at `0.3.53`): `rudof_rdf`, `rudof_iri`, `shacl`, `shex_ast`, `shex_validation`; transitive family `mie`, `prefixmap`, `rbe`, `rudof_config`, `rudof_typing`, `rudof_viz`, `shape_path`, `rudof_rdf_sink`, `sparql_service`. Controller ruling: `term_size 0.3.2` removed as resolver-required fallout of `shex_ast 0.3.53`.
-- Group D: `@types/node 26.6.12` in the `plugins/claude`, `plugins/hermes`, and `plugins/openclaw` lockfiles only; manifests keep `^26.6.6` and TypeScript stays `6.0.3` in all three locks and `~6.0.3` in manifests.
+- Group D: `@types/node 26.6.12` in `plugins/claude`, `plugins/kiro` (upstream rename of `plugins/hermes`), and `plugins/openclaw`; after main sync, the branch changes `plugins/claude` and `plugins/openclaw` lockfiles while `plugins/kiro` already locks `26.6.12` on main; manifests keep `^26.6.6` and TypeScript stays `6.0.3` in all three locks and `~6.0.3` in manifests.
 
 Deferred, accepted, and excluded items as landed:
 
