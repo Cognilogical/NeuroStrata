@@ -19159,12 +19159,40 @@ mod tests {
     /// A fresh store with the global schema in place but no rows: listing on
     /// a schema-less store is an error, not an empty result.
     async fn temp_store() -> Arc<dyn VectorStore> {
-        let dir = std::env::temp_dir().join(format!("ns-task-{}", uuid::Uuid::new_v4()));
+        temp_store_in(std::env::temp_dir().join(format!("ns-task-{}", uuid::Uuid::new_v4()))).await
+    }
+
+    /// [`temp_store`] in a given folder. One folder holds the database and
+    /// its config folder, and goes with the store when the last reference
+    /// drops.
+    async fn temp_store_in(dir: std::path::PathBuf) -> Arc<dyn VectorStore> {
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing(dir.join("db"), 4)
+                .expect("open temp database")
+                .removing_dir_on_drop(dir),
         );
         store.init("global").await.expect("create the schema");
         store
+    }
+
+    #[tokio::test]
+    async fn the_temp_store_leaves_no_folder_after_its_last_reference() {
+        // A parent of its own, so a sibling the store wrote beside its folder
+        // (such as a config folder) shows up as a leftover too.
+        let parent = tempfile::tempdir().expect("tempdir");
+        let dir = parent.path().join("ns-task-x");
+        let store = temp_store_in(dir.clone()).await;
+        let other = store.clone();
+        assert!(dir.exists(), "the folder is made");
+        drop(store);
+        assert!(dir.exists(), "a reference is still held");
+        drop(other);
+        let left: Vec<_> = std::fs::read_dir(parent.path())
+            .expect("read parent")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert!(left.is_empty(), "nothing is left: {left:?}");
     }
 
     fn emb() -> Arc<dyn Embedder> {
@@ -46198,8 +46226,8 @@ mod tests {
     }
 
     /// R6: `handle_task_list` must recompute `subagent_prompt_injection` for
-    /// InProgress tasks whenever the cached prompt starts with the standard
-    /// header, so an archived governing rule no longer appears in the prompt.
+    /// every in-progress task it returns, so an archived governing rule no
+    /// longer appears in the prompt.
     #[tokio::test]
     async fn task_list_recomputes_prompt_when_governing_rule_is_archived() {
         let store = store_with_namespace("MyProj").await;
