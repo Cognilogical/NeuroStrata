@@ -1200,14 +1200,21 @@ impl LadybugStore {
                 })
                 .collect::<Vec<_>>()
         };
-        let targets = rows
+        // Each row's links are read once, in a loop that yields as the one
+        // below does, and reused there.
+        let mut row_links = Vec::with_capacity(rows.len());
+        for r in rows {
+            tokio::task::yield_now().await;
+            row_links.push(links(r));
+        }
+        let targets = row_links
             .iter()
-            .flat_map(&links)
-            .map(|(_, _, target)| target)
+            .flatten()
+            .map(|(_, _, target)| target.clone())
             .collect();
         let LinkTargets { types, unread } = self.link_target_types(namespace, targets).await?;
         let mut out = Vec::new();
-        for r in rows {
+        for (r, links) in rows.iter().zip(row_links) {
             // Nothing below awaits, so give other tasks on this worker a turn
             // before each row; a yield is cheap next to the validation.
             tokio::task::yield_now().await;
@@ -1221,7 +1228,7 @@ impl LadybugStore {
             }
             // edge endpoint roles
             let source_type = &r.payload.memory_type;
-            for (key, rel_type, target) in links(r) {
+            for (key, rel_type, target) in links {
                 // A target that could not be resolved, or whose type could
                 // not be read, gets its own warning; the rest of the report
                 // stands.
@@ -1339,8 +1346,8 @@ pub(super) struct LinkTargets {
 /// ambiguous target has neither a type nor a reason. A failed resolution, or
 /// a resolved row whose type cannot be read, is reported per target, so one
 /// failure does not hide the rest of the report. The type read stops at the
-/// first id that fails: that id carries its error, and the ids after it are
-/// reported as not read after that failure.
+/// first id that fails: that id carries its error, and the ids after it get a
+/// short reason naming that id, so the error is not repeated per link.
 pub(super) fn resolved_link_types(
     conn: &Connection,
     resolutions: HashMap<&str, crate::traits::TargetResolution>,
@@ -1373,7 +1380,7 @@ pub(super) fn resolved_link_types_with(
     let (nodes, unread) = read_types(conn, &stored);
     // The type read stops at its first failure, so a row it did not return
     // after that may never have been read.
-    let stopped = unread.iter().min().map(|(_, error)| error);
+    let stopped = unread.keys().min();
     for (target, stored) in resolved {
         let why = if let Some(node) = nodes.get(&stored) {
             match &node.memory_type {
@@ -1387,9 +1394,9 @@ pub(super) fn resolved_link_types_with(
             }
         } else if let Some(error) = unread.get(&stored) {
             format!("link target type could not be read: {target}: {error}")
-        } else if let Some(error) = stopped {
+        } else if let Some(failed_id) = stopped {
             format!(
-                "link target type could not be read: {target}: not read after an earlier failure: {error}"
+                "link target type could not be read: {target}: type read stopped at {failed_id}"
             )
         } else {
             continue;

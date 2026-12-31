@@ -1060,10 +1060,12 @@ pub(super) fn read_in_batches<T>(
 }
 
 /// The memory type of each of `ids` that exists outside quarantine, and the
-/// error for the first id that could not be read. Reading stops at that id,
-/// so a failing store costs one batch read and one single read; the ids after
-/// it are in neither map, and the caller reports them as not read after that
-/// failure.
+/// error for the first id that could not be read. Reading stops at that id;
+/// the ids after it are in neither map, and the caller reports them as not
+/// read after that failure. A failed batch is read again one id at a time up
+/// to that id, so a failure costs one batch read plus up to one single read
+/// per id of that batch: two reads when its first id fails, one per id when
+/// only its last does.
 pub(super) fn linked_nodes(conn: &Connection, ids: &BTreeSet<String>) -> LinkedNodes {
     linked_nodes_with(conn, ids, &linked_nodes_batch)
 }
@@ -1125,6 +1127,11 @@ pub(super) fn linked_nodes_with(
 /// generation and still resolves. A single lookup reads generation 0 instead
 /// and can report a wrong answer. The caller passes the namespace's active
 /// generation, or the error from reading it.
+///
+/// A target qualified with this namespace and found as written resolves to
+/// that row, while the write path binds the active generation's node for the
+/// same path first, so where both rows exist the shape check reads the row as
+/// written, not the one the stored edge points at.
 pub(super) fn resolve_declared_targets<'a>(
     conn: &Connection,
     namespace: &str,

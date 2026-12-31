@@ -365,8 +365,8 @@ async fn the_type_read_recovers_a_failed_batch_one_id_at_a_time() {
         .unwrap();
 }
 
-/// The type read stops at the first id it cannot read: a failing store costs
-/// one batch read and one single read, not one per id.
+/// The type read stops at the first id it cannot read: when every read fails,
+/// it costs one batch read and one single read, not one per id.
 #[tokio::test]
 async fn the_type_read_stops_at_the_first_unread_id() {
     let store = retired_test_store().await;
@@ -384,6 +384,43 @@ async fn the_type_read_stops_at_the_first_unread_id() {
             assert!(nodes.is_empty());
             assert_eq!(unread.len(), 1, "{unread:?}");
             assert_eq!(reads.get(), 2);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// When only the last id of a batch fails, the batch is read again one id at
+/// a time up to it: one batch read plus one single read per id.
+#[tokio::test]
+async fn a_type_read_failing_on_the_last_id_reads_each_id_once() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            let ids: std::collections::BTreeSet<String> = (0..TARGET_LOOKUP_BATCH)
+                .map(|i| format!("m{i:04}"))
+                .collect();
+            let last = ids.iter().next_back().unwrap().clone();
+            let reads = std::cell::Cell::new(0);
+            let reader = |_: &Connection, batch: &[&str]| -> Result<HashMap<String, LinkedNode>> {
+                reads.set(reads.get() + 1);
+                if batch.contains(&last.as_str()) {
+                    anyhow::bail!("the last id is broken");
+                }
+                Ok(batch
+                    .iter()
+                    .map(|id| {
+                        let node = LinkedNode {
+                            memory_type: Ok("fact".to_string()),
+                        };
+                        (id.to_string(), node)
+                    })
+                    .collect())
+            };
+            let (nodes, unread) = linked_nodes_with(conn, &ids, &reader);
+            assert_eq!(nodes.len(), TARGET_LOOKUP_BATCH - 1);
+            assert_eq!(unread.keys().collect::<Vec<_>>(), [&last], "{unread:?}");
+            assert_eq!(reads.get(), 1 + TARGET_LOOKUP_BATCH);
             Ok(())
         })
         .await
@@ -685,6 +722,61 @@ async fn the_shape_check_reads_the_row_the_link_check_resolves() {
         );
     }
     assert_eq!(types.len(), 6, "{types:?}");
+}
+
+/// A legacy alias is not a link target: a target whose canonical id is
+/// found only through the alias map is missing to the broken-link check, and
+/// the shape check reads no type for it, so it gives no endpoint warning.
+#[tokio::test]
+async fn a_target_known_only_by_its_legacy_alias_is_missing() {
+    // A store that has written once has its alias table.
+    let (_dir, store) = crate::store::ladybug::tests::common::searchable_store().await;
+    let declared = json!({ "extracted_from": ["probe::lib/x.rs"] });
+    let stored = declared.to_string();
+    store
+        .with_conn(move |conn| {
+            conn.query("CREATE (:Memory {id: 'legacy-x', namespace: 'probe', memory_type: 'fact', content: 'x', metadata: '{}'})")?;
+            conn.query("CREATE (:LegacyIdAlias {canonical_id: 'probe::lib/x.rs', id: 'legacy-x', namespace: 'probe'})")?;
+            conn.query(&format!(
+                "CREATE (:Memory {{id: 'declarer', namespace: 'probe', memory_type: 'fact', content: 'x', metadata: '{}'}})",
+                escape_ladybug_string(&stored)
+            ))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    store.invalidate_legacy_aliases();
+    assert_eq!(
+        store
+            .resolve_legacy_alias("probe", "probe::lib/x.rs")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("legacy-x"),
+        "the alias map names the row"
+    );
+    let broken = store.dangling_edges("probe").await.unwrap();
+    assert!(
+        broken
+            .iter()
+            .any(|d| d["declared_target"] == "probe::lib/x.rs" && d["reason"] == "missing"),
+        "{broken:?}"
+    );
+    let got = store
+        .link_target_types("probe", ["probe::lib/x.rs".to_string()].into())
+        .await
+        .unwrap();
+    assert!(got.types.is_empty() && got.unread.is_empty(), "{got:?}");
+    let warnings = store
+        .shape_warnings_for("probe", &[declaring_row(declared)])
+        .await
+        .unwrap();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w["field"] == "metadata.extracted_from"),
+        "{warnings:?}"
+    );
 }
 
 /// A row with no namespace, as an older binary left it, is found as the
@@ -1056,8 +1148,8 @@ async fn a_failed_target_read_is_reported_per_target() {
 }
 
 /// When the type read stops at a real read failure, every target still gets
-/// its own warning: the failing id carries its error, and each id after it is
-/// reported as not read after that failure.
+/// its own warning: the failing id carries its error, and each id after it
+/// gets a short reason naming that id instead of the error again.
 #[tokio::test]
 async fn a_stopped_type_read_warns_for_every_target() {
     let store = retired_test_store().await;
@@ -1092,16 +1184,15 @@ async fn a_stopped_type_read_warns_for_every_target() {
         "{failed}"
     );
     assert!(failed.contains("injected type read failure"), "{failed}");
-    assert!(!failed.contains("not read after"), "{failed}");
+    assert!(!failed.contains("type read stopped at"), "{failed}");
     for skipped in ["probe::b", "probe::c"] {
         let text = &got.unread[skipped];
-        assert!(
-            text.contains(&format!(
-                "link target type could not be read: {skipped}: not read after an earlier failure:"
-            )),
-            "{text}"
+        assert_eq!(
+            text,
+            &format!(
+                "link target type could not be read: {skipped}: type read stopped at probe::a"
+            )
         );
-        assert!(text.contains("injected type read failure"), "{text}");
     }
 }
 

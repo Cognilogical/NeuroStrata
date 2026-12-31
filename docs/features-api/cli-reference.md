@@ -203,6 +203,8 @@ neurostrata-mcp task gate <namespace> [--strict] [--self-test]
 
 Advisory twin of `task gate`. Prints the full JSON/human readiness report (`violations`, `stale`, `unextracted_done`, `dangling_edges`, `counts`) and always exits `0`.
 
+The link diagnostics `dangling_edges` and `shape_warnings` come only from the daemon. When no daemon is running, the command reads the database directly and prints the metadata gate report, without those two fields.
+
 ```bash
 neurostrata-mcp task validate <namespace>
 ```
