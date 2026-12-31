@@ -155,97 +155,6 @@ const RULING_MARKERS: &[&str] = &[
 /// ("no need to rerun", not "no need to worry").
 const RULING_MARKERS_NEEDING_ACTION: &[&str] = &["no need to"];
 
-/// Markers that attribute a ruling to an owner, as opposed to markers that
-/// record a decision without saying who made it ("decided", "out of scope",
-/// "won't fix") or only the absence of work ("skip the", "don't bother"). The
-/// ruling nudge cites an owner only when one is actually named (#712 P2-1).
-const RULING_OWNER_MARKERS: &[&str] = &[
-    "owner ok",
-    "owner:",
-    "owner said",
-    "owner ruled",
-    "owner wants",
-];
-
-/// Whether `marker` occurs in `text` as a standalone phrase: the character
-/// before it is not a word character (so "homeowner:" does not name an owner)
-/// and neither is the character after it (so "owner:less" does not either,
-/// P3-1).
-fn contains_marker_phrase(text: &str, marker: &str) -> bool {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut from = 0;
-    while let Some(idx) = find_ascii_ci(&text[from..], marker) {
-        let start = from + idx;
-        let end = start + marker.len();
-        let before_ok = !text[..start].chars().next_back().is_some_and(is_word);
-        let after_ok = !text[end..].chars().next().is_some_and(is_word);
-        if before_ok && after_ok {
-            return true;
-        }
-        from = end;
-    }
-    false
-}
-
-/// Whether the text attributes its ruling to an owner. Only phrases naming an
-/// owner are recognized: a ruling attributed to a person by name ("Alice
-/// ruled...") is a known false negative, not an owner citation (P3-15).
-pub fn names_an_owner(text: &str) -> bool {
-    let text = plain_apostrophes(text);
-    RULING_OWNER_MARKERS
-        .iter()
-        .any(|marker| contains_marker_phrase(&text, marker))
-}
-
-/// Whether the ruling clause (the clause carrying a ruling marker) attributes
-/// the ruling to an owner (F0443). Scans only marker-bearing clauses so an
-/// owner named elsewhere in the note does not attribute an unrelated ruling.
-pub fn names_an_owner_for_ruling(text: &str) -> bool {
-    let text = &plain_apostrophes(text);
-    for &marker in RULING_MARKERS {
-        let mut from = 0;
-        while let Some(rel) = find_ascii_ci(&text[from..], marker) {
-            let idx = from + rel;
-            from = idx + 1;
-            let end = idx + marker.len();
-            let mid_word = text[..idx]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric)
-                || (marker.ends_with(|c: char| c.is_ascii_alphanumeric())
-                    && text[end..]
-                        .chars()
-                        .next()
-                        .is_some_and(char::is_alphanumeric));
-            if mid_word {
-                continue;
-            }
-            if RULING_MARKERS_NEEDING_ACTION.contains(&marker)
-                && !starts_with_action_verb(&text[end..])
-            {
-                continue;
-            }
-            let clause_start = ruling_clause_start(text, idx);
-            let clause = text[clause_start..idx].to_lowercase();
-            let negated = clause.split_whitespace().any(|w| {
-                RULING_NEGATIONS
-                    .contains(&w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
-            });
-            if negated {
-                continue;
-            }
-            let clause_end = text[end..]
-                .find(['.', '!', '?', '\n'])
-                .map(|i| end + i + 1)
-                .unwrap_or(text.len());
-            if names_an_owner(&text[clause_start..clause_end]) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// The verbs that make a [`RULING_MARKERS_NEEDING_ACTION`] marker a ruling.
 const RULING_ACTION_VERBS: &[&str] = &[
     "wait", "rerun", "run", "re-run", "fix", "update", "check", "build", "test", "push", "rebuild",
@@ -303,24 +212,114 @@ const RULING_NEGATIONS: &[&str] = &[
     "shouldn't",
 ];
 
-/// The clause around a marker: back to the last line, sentence, comma,
-/// semicolon, colon or dash boundary.
-fn ruling_clause_start(text: &str, idx: usize) -> usize {
-    [
-        "\n",
-        ". ",
-        "? ",
-        "! ",
-        ", ",
-        "; ",
-        ": ",
-        " - ",
-        " \u{2014} ",
-    ]
-    .iter()
-    .filter_map(|sep| text[..idx].rfind(sep).map(|p| p + sep.len()))
-    .max()
-    .unwrap_or(0)
+/// The boundaries a ruling clause starts after: a line, sentence, comma,
+/// semicolon, colon or dash boundary. Each ends in whitespace, so a clause
+/// always starts at a word boundary.
+const RULING_CLAUSE_SEPARATORS: &[&str] = &[
+    "\n",
+    ". ",
+    "? ",
+    "! ",
+    ", ",
+    "; ",
+    ": ",
+    " - ",
+    " \u{2014} ",
+];
+
+/// Whether `word` is one of [`RULING_NEGATIONS`]. They are ASCII and none
+/// contains `k`, the only ASCII letter a non-ASCII character (the Kelvin
+/// sign) lowercases to alone, so an ASCII case-insensitive match is the same
+/// as lowercasing the word first.
+fn is_ruling_negation(word: &str) -> bool {
+    RULING_NEGATIONS
+        .iter()
+        .any(|n| word.eq_ignore_ascii_case(n))
+}
+
+/// Reads a note once, front to back, and answers for each marker offset
+/// asked about (in increasing order) where its clause starts and whether a
+/// negation word stands in the clause before it (#1057). Rescanning the
+/// clause for every marker took quadratic time on a note full of markers.
+struct RulingClauseScan<'a> {
+    text: &'a str,
+    /// Bytes before `pos` have been read.
+    pos: usize,
+    clause_start: usize,
+    /// Start of the latest whole word read that is a negation.
+    last_negation_start: Option<usize>,
+    /// The word being read (a run of non-whitespace): where it starts, its
+    /// first letter, digit or apostrophe, and the end of its last one, which
+    /// bound the word once surrounding punctuation is trimmed.
+    word_start: Option<usize>,
+    word_first_kept: Option<usize>,
+    word_kept_end: usize,
+}
+
+impl<'a> RulingClauseScan<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            pos: 0,
+            clause_start: 0,
+            last_negation_start: None,
+            word_start: None,
+            word_first_kept: None,
+            word_kept_end: 0,
+        }
+    }
+
+    /// The trimmed text of the word being read, if it has any.
+    fn trimmed_word(&self) -> Option<&'a str> {
+        self.word_first_kept
+            .map(|first| &self.text[first..self.word_kept_end])
+    }
+
+    /// Reads up to byte `idx`, a char boundary not before the last one asked.
+    fn read_to(&mut self, idx: usize) {
+        debug_assert!(idx >= self.pos, "RulingClauseScan reads forward only");
+        while self.pos < idx {
+            let at = self.pos;
+            let c = self.text[at..]
+                .chars()
+                .next()
+                .expect("pos is inside the text");
+            self.pos += c.len_utf8();
+            if c.is_whitespace() {
+                if let Some(start) = self.word_start.take() {
+                    if self.trimmed_word().is_some_and(is_ruling_negation) {
+                        self.last_negation_start = Some(start);
+                    }
+                }
+                self.word_first_kept = None;
+            } else {
+                self.word_start.get_or_insert(at);
+                if c.is_alphanumeric() || c == '\'' {
+                    self.word_first_kept.get_or_insert(at);
+                    self.word_kept_end = self.pos;
+                }
+            }
+            let read = &self.text[..self.pos];
+            if RULING_CLAUSE_SEPARATORS
+                .iter()
+                .any(|sep| read.ends_with(sep))
+            {
+                self.clause_start = self.pos;
+            }
+        }
+    }
+
+    /// Where the clause of a marker at `idx` starts, and whether a negation
+    /// word stands between that start and `idx`. A word cut off by the
+    /// marker counts as the part before it, as a split of the clause would.
+    fn clause_at(&mut self, idx: usize) -> (usize, bool) {
+        self.read_to(idx);
+        let start = self.clause_start;
+        let whole = self.last_negation_start.is_some_and(|s| s >= start);
+        let cut = self.word_start.is_some_and(|s| s >= start)
+            && self.trimmed_word().is_some_and(is_ruling_negation);
+        (start, whole || cut)
+    }
 }
 
 /// `text` with every apostrophe form written as ASCII `'`: text pasted from
@@ -331,10 +330,6 @@ fn plain_apostrophe(c: char) -> char {
         '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{02BC}' | '\u{FF07}' => '\'',
         c => c,
     }
-}
-
-fn plain_apostrophes(text: &str) -> String {
-    text.chars().map(plain_apostrophe).collect()
 }
 
 /// Normalized text plus, for each normalized byte offset at a char boundary,
@@ -365,6 +360,7 @@ pub fn detect_ruling_signals(text: &str) -> Vec<TaskIntentSignal> {
     let plain = plain.as_str();
     let mut out = Vec::new();
     for &marker in RULING_MARKERS {
+        let mut scan = RulingClauseScan::new(plain);
         let mut from = 0;
         while let Some(rel) = find_ascii_ci(&plain[from..], marker) {
             let idx = from + rel;
@@ -388,12 +384,7 @@ pub fn detect_ruling_signals(text: &str) -> Vec<TaskIntentSignal> {
             {
                 continue;
             }
-            let clause = plain[ruling_clause_start(plain, idx)..idx].to_lowercase();
-            let negated = clause.split_whitespace().any(|w| {
-                RULING_NEGATIONS
-                    .contains(&w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
-            });
-            if negated {
+            if scan.clause_at(idx).1 {
                 continue;
             }
             let (_, excerpt_end) = excerpt_at(plain, idx);
@@ -423,74 +414,6 @@ mod tests {
                 "gated marker {marker:?} missing from RULING_MARKERS"
             );
         }
-    }
-
-    #[test]
-    fn owner_markers_are_attributed_but_skip_markers_are_not() {
-        assert!(names_an_owner("Owner: skip the rerun"));
-        assert!(!names_an_owner("skip the rerun"));
-        assert!(!names_an_owner("don't bother"));
-    }
-
-    /// P3-1/P3-6: every owner marker is itself a ruling marker, each one
-    /// attributes a ruling, and a marker embedded in a longer word does not.
-    #[test]
-    fn owner_markers_match_whole_phrases_only() {
-        for marker in RULING_OWNER_MARKERS {
-            assert!(
-                RULING_MARKERS.contains(marker),
-                "owner marker {marker:?} missing from RULING_MARKERS"
-            );
-            assert!(names_an_owner(&format!("{marker} it")), "{marker}");
-        }
-        assert!(names_an_owner("Owner: skip the rerun"));
-        assert!(!names_an_owner("homeowner: skip the rerun"));
-        assert!(!names_an_owner("the owner:less build"));
-        // P3-15: a person named without the word "owner" is a documented
-        // false negative, not an owner citation.
-        assert!(!names_an_owner("Alice ruled: skip the rerun"));
-    }
-
-    /// #712 P2-1: a decision marker that names no owner must not attribute the
-    /// ruling to one -- the nudge would invent an owner to supersede.
-    #[test]
-    fn decision_markers_without_an_owner_do_not_attribute_one() {
-        for note in [
-            "we decided to drop it",
-            "out of scope for now",
-            "reply only",
-            "won't fix",
-            "filed #123",
-            "deferred until Friday",
-        ] {
-            assert!(!names_an_owner(note), "{note:?} names no owner");
-        }
-    }
-
-    /// #712 P2-5: the positive branch is the half the negative cases cannot pin.
-    #[test]
-    fn owner_markers_attribute_the_ruling_to_the_owner() {
-        for note in [
-            "the owner ruled: drop it",
-            "owner ok with the change",
-            "owner wants it gone",
-            "owner said to skip",
-        ] {
-            assert!(names_an_owner(note), "{note:?} names the owner");
-        }
-    }
-
-    /// F0443: owner attribution follows the ruling clause, not the whole note.
-    #[test]
-    fn names_an_owner_for_ruling_is_scoped_to_the_ruling_clause() {
-        assert!(
-            !names_an_owner_for_ruling("the owner mentioned it, but decided to rerun"),
-            "owner in a different clause must not attribute the ruling"
-        );
-        assert!(names_an_owner_for_ruling(
-            "owner: decided to skip the rerun"
-        ));
-        assert!(!names_an_owner_for_ruling("decided to rerun"));
     }
 
     #[test]
@@ -682,5 +605,189 @@ mod tests {
     fn plain_note_has_no_ruling() {
         assert!(detect_ruling_signals("3 of 5: parser done").is_empty());
         assert!(detect_ruling_signals("").is_empty());
+    }
+
+    /// Runs `work` on its own thread and says whether it finished within
+    /// `limit`, so a quadratic scan fails the test instead of hanging it. A
+    /// panic in `work` fails the test as a panic, not as a timeout.
+    fn finishes_within(limit: std::time::Duration, work: impl FnOnce() + Send + 'static) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let _ = tx.send(outcome.is_ok());
+        });
+        match rx.recv_timeout(limit) {
+            Ok(true) => true,
+            Ok(false) => panic!("the timed work panicked"),
+            Err(_) => false,
+        }
+    }
+
+    /// #1057: one-line notes of 20,000 ruling markers finish within a time
+    /// bound. Before the fix the negated note did not finish in 10 s. The
+    /// one-clause note made the old code reread the growing clause for every
+    /// marker; the many-clause note made it search the whole text before
+    /// each marker for separators that never occur.
+    #[test]
+    fn a_note_of_twenty_thousand_markers_is_scanned_in_linear_time() {
+        let limit = std::time::Duration::from_secs(3);
+        let negated = format!("not {}", "owner wants ".repeat(20_000));
+        let negated_clauses = "not decided, ".repeat(20_000);
+        for (name, note) in [("negated", negated), ("negated clauses", negated_clauses)] {
+            assert!(
+                finishes_within(limit, move || {
+                    let _ = detect_ruling_signals(&note);
+                }),
+                "detect_ruling_signals on the {name} note took over {limit:?}"
+            );
+        }
+    }
+
+    /// The clause start as the detector found it before #1057: back to the
+    /// last line, sentence, comma, semicolon, colon or dash boundary.
+    fn reference_clause_start(text: &str, idx: usize) -> usize {
+        [
+            "\n",
+            ". ",
+            "? ",
+            "! ",
+            ", ",
+            "; ",
+            ": ",
+            " - ",
+            " \u{2014} ",
+        ]
+        .iter()
+        .filter_map(|sep| text[..idx].rfind(sep).map(|p| p + sep.len()))
+        .max()
+        .unwrap_or(0)
+    }
+
+    fn reference_negated(text: &str, idx: usize) -> bool {
+        let clause = text[reference_clause_start(text, idx)..idx].to_lowercase();
+        clause.split_whitespace().any(|w| {
+            RULING_NEGATIONS.contains(&w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
+        })
+    }
+
+    fn reference_mid_word(text: &str, idx: usize, marker: &str) -> bool {
+        let end = idx + marker.len();
+        text[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+            || (marker.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && text[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric))
+    }
+
+    /// `detect_ruling_signals` as it was before #1057, kept to show the
+    /// linear scan gives the same results.
+    fn reference_detect(text: &str) -> Vec<(&'static str, String, usize, usize)> {
+        let (plain, map) = plain_apostrophes_with_map(text);
+        let plain = plain.as_str();
+        let mut out = Vec::new();
+        for &marker in RULING_MARKERS {
+            let mut from = 0;
+            while let Some(rel) = find_ascii_ci(&plain[from..], marker) {
+                let idx = from + rel;
+                from = idx + 1;
+                let end = idx + marker.len();
+                if reference_mid_word(plain, idx, marker) {
+                    continue;
+                }
+                if RULING_MARKERS_NEEDING_ACTION.contains(&marker)
+                    && !starts_with_action_verb(&plain[end..])
+                {
+                    continue;
+                }
+                if reference_negated(plain, idx) {
+                    continue;
+                }
+                let (_, excerpt_end) = excerpt_at(plain, idx);
+                let (s, e) = (map[idx], map[excerpt_end]);
+                out.push((marker, text[s..e].to_string(), s, e));
+                break;
+            }
+        }
+        out
+    }
+
+    /// #1057: the linear scan finds exactly what the old clause rescan found,
+    /// on notes built from markers, negations, clause boundaries, apostrophe
+    /// forms and punctuation in many orders.
+    #[test]
+    fn the_linear_scan_matches_the_old_detector() {
+        const PIECES: &[&str] = &[
+            "owner wants",
+            "Owner said",
+            "OWNER RULED",
+            "owner ok",
+            "owner:",
+            "homeowner:",
+            "decided",
+            "undecided",
+            "out of scope",
+            "won't fix",
+            "filed #",
+            "deferred until",
+            "don't bother",
+            "skip the",
+            "no need to",
+            "rerun",
+            "re run",
+            "worry",
+            "not",
+            "NOT",
+            "never",
+            "won\u{2019}t",
+            "can't",
+            "no",
+            "nothing",
+            " ",
+            "  ",
+            "\t",
+            "\n",
+            ". ",
+            ", ",
+            "; ",
+            ": ",
+            " - ",
+            " \u{2014} ",
+            "?",
+            "!",
+            ".",
+            "(",
+            ")",
+            "'",
+            "\u{2019}",
+            "-",
+            "x",
+            "\u{e9}",
+            "\u{212a}",
+            "said",
+            "it",
+            "x_owner ok",
+            "_owner:",
+            "owner_",
+        ];
+        let mut state: u64 = 0x1057_1057;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _ in 0..4000 {
+            let len = next() % 24;
+            let note: String = (0..len).map(|_| PIECES[next() % PIECES.len()]).collect();
+            let got: Vec<_> = detect_ruling_signals(&note)
+                .into_iter()
+                .map(|s| (s.marker, s.excerpt, s.start, s.end))
+                .collect();
+            assert_eq!(got, reference_detect(&note), "{note:?}");
+        }
     }
 }

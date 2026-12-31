@@ -27,8 +27,6 @@ pub mod session_events;
 pub(crate) use rule_reread::GoldenRule;
 use rule_reread::{reread_public_golden_rules, RereadRules, RuleFields};
 use ruling_text::ruling_nudge;
-#[cfg(test)]
-use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
 pub mod snapshot_readiness;
 pub mod tool_receipts;
 pub mod wiring;
@@ -235,412 +233,12 @@ fn redactions_json(found: &[&'static str]) -> Value {
         .collect::<Vec<_>>())
 }
 
-/// How many stored rules or facts a ruling nudge names.
-const RULING_RELATED_LIMIT: usize = 3;
-/// Rows read from the hybrid search in the first round. When fewer than
-/// [`RULING_RELATED_LIMIT`] of them can be named, the search runs again with
-/// four times as many, up to [`RULING_SEARCH_FETCH_MAX`].
-const RULING_SEARCH_FETCH: usize = 20;
-/// The widest search round of the ruling nudge.
-const RULING_SEARCH_FETCH_MAX: usize = 1280;
-/// How long the nudge's search may take in all; rows found by then are kept.
-const RULING_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-/// Minimum budget reserved for the post-search re-read so it is not starved.
-const RULING_REREAD_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
-/// Max note chars used for embed/lexical search input.
-const RULING_NOTE_MAX_CHARS: usize = 2000;
-/// Characters of each named memory shown in the nudge.
-const RULING_RULE_PREVIEW_CHARS: usize = 120;
-/// Candidate ids one re-read call carries: a failed chunk loses only its own
-/// previews, not every named row's.
-const RULING_REREAD_CHUNK: usize = 4;
-
-/// A stored rule or fact the ruling nudge names.
-#[derive(Debug, Clone)]
-struct RulingRelated {
-    id: String,
-    memory_type: String,
-    content: String,
-    /// Quote the whole text, never a preview: a rule, or a row that counts as
-    /// a Golden Rule, always arrives whole (rule daae1465).
-    whole: bool,
-    /// Name the row by id alone: the fresh read shows it now counts as a
-    /// Golden Rule, but the searched version would only be quoted by its
-    /// preview, so quoting it would cut a rule (rule daae1465).
-    id_only: bool,
-    /// Best vector rank any search round recorded for the row, so the final
-    /// pick keeps the closest rows by meaning across widening rounds.
-    meaning_rank: Option<usize>,
-}
-
-/// Whether the nudge or task_setup quotes a row whole: every `rule` row, and
-/// any active row that counts as a Golden Rule ([`qualifies_as_golden_rule`]:
-/// pinned, or in `global` a `guard_rule` or a row whose text starts with
-/// `RULE:`, `RULE (` or `Project Rule:`). Other rows keep the preview.
-fn ruling_quotes_whole(namespace: &str, payload: &MemoryPayload) -> bool {
-    payload.memory_type == "rule" || qualifies_as_golden_rule(namespace, payload)
-}
-
-#[cfg(test)]
-fn capped_note(note: &str) -> &str {
-    match note.char_indices().nth(RULING_NOTE_MAX_CHARS) {
-        Some((idx, _)) => &note[..idx],
-        None => note,
-    }
-}
-
-/// Bounded note for ruling search/embed: keeps the 2000-char cap but ensures a
-/// detected ruling clause is present even when it appears late in the note.
-fn capped_ruling_note(note: &str) -> String {
-    let total = note.chars().count();
-    if total <= RULING_NOTE_MAX_CHARS {
-        return note.to_string();
-    }
-    if let Some(sig) = crate::task::intent::detect_ruling_signals(note).first() {
-        let starts: Vec<usize> = note.char_indices().map(|(b, _)| b).collect();
-        let start_ci = starts.binary_search(&sig.start).unwrap_or_else(|i| i);
-        let end_ci = starts
-            .binary_search(&sig.end)
-            .unwrap_or_else(|i| i)
-            .min(total);
-        if start_ci < RULING_NOTE_MAX_CHARS && end_ci <= RULING_NOTE_MAX_CHARS {
-            return note.chars().take(RULING_NOTE_MAX_CHARS).collect();
-        }
-        let window_end = end_ci.min(total);
-        let window_start = window_end.saturating_sub(RULING_NOTE_MAX_CHARS);
-        let start_b = starts[window_start];
-        let end_b = if window_end == total {
-            note.len()
-        } else {
-            starts[window_end]
-        };
-        return note[start_b..end_b].to_string();
-    }
-    note.chars().take(RULING_NOTE_MAX_CHARS).collect()
-}
-
-/// Whether the ruling nudge may name this row: a live rule or fact, not the
-/// namespace registry, not a disputed mesh variant, not a row another
-/// instance wrote through the mesh (that row is sovereign: this node must not
-/// supersede it), not private, and not empty. The reader is a separate check
-/// ([`reader_may_see`]): like task_decisions and waiting_memories, the nudge
-/// runs as the effective caller principal, and a row that caller may not read
-/// is not named at all.
-fn ruling_may_name(row: &MemoryPayload, now: i64) -> bool {
-    matches!(row.memory_type.as_str(), "rule" | "fact")
-        && is_live_memory(row, now)
-        && !crate::registry::is_registry_row(&row.metadata)
-        && !crate::synaptic_mesh::conflict::is_conflicting(row)
-        && !crate::store::ladybug::has_foreign_mesh_origin(&row.metadata)
-        && !row
-            .metadata
-            .get("eligibility")
-            .and_then(|v| v.as_str())
-            // Trimmed: a stored ' private ' or 'PRIVATE' is the same refusal
-            // as the exact spelling, or it would slip a private row into the
-            // nudge.
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("private"))
-        && !row.content.trim().is_empty()
-}
-
 /// Whether the effective caller `principal` may read this row. `None` is an
 /// unscoped internal caller, which the task replies leave unfiltered; `Some`
 /// is a caller-facing reply, where `can_read_memory` decides, its admin
 /// bypass included.
 fn reader_may_see(principal: Option<&str>, payload: &MemoryPayload) -> bool {
     principal.is_none_or(|p| crate::rebac::can_read_memory(p, &payload.user_id, &payload.metadata))
-}
-
-/// The search deadline. The re-read's floor is reserved *inside* the total
-/// budget by [`ruling_search_deadline`], so search and re-read together never
-/// exceed [`RULING_SEARCH_TIMEOUT`].
-fn ruling_deadline() -> tokio::time::Instant {
-    tokio::time::Instant::now() + RULING_SEARCH_TIMEOUT
-}
-
-/// The search half's deadline: the total budget less the re-read's reserved
-/// floor, so the floor is part of the budget instead of an extension past it.
-/// When less than the floor remains, the search keeps what time there is (a
-/// deadline in the past would only abort it immediately); the epoch check
-/// keeps the subtraction from underflowing.
-fn ruling_search_deadline(total: tokio::time::Instant) -> tokio::time::Instant {
-    let now = tokio::time::Instant::now();
-    total
-        .checked_sub(RULING_REREAD_MIN_TIMEOUT)
-        .filter(|deadline| *deadline > now)
-        .unwrap_or_else(|| total.max(now))
-}
-
-/// One round of the hybrid search on a ruling note.
-async fn ruling_search_round(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    vector: Vec<f32>,
-    note: &str,
-    fetch: usize,
-) -> anyhow::Result<Vec<SearchResult>> {
-    if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
-        Ok(lb
-            .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
-                namespace,
-                vector,
-                limit: fetch,
-                include_tasks: false,
-                include_archived: false,
-                include_code_ast: false,
-                domains: &[],
-                query_text: Some(note),
-                exact: false,
-                search_mode: crate::traits::SearchMode::Hybrid,
-            })
-            .await?
-            .results)
-    } else {
-        // This backend has no hybrid search: the fallback is vector-only and
-        // does not apply the Ladybug hybrid/domain ranking path (F0453).
-        store.search(namespace, vector, fetch, false, false).await
-    }
-}
-
-/// The rows a ruling note may change: up to four times
-/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note
-/// that [`ruling_may_name`] accepts, de-duplicated across widening rounds
-/// (a round always takes its two closest rows, so the list can pass that by
-/// one); in each round the two closest nameable rows by meaning come first,
-/// the rest in the search's order. F0453: with no hybrid search this falls
-/// back to a vector-only search, so the order may differ. The surplus lets
-/// the re-read backfill rows a candidate lost after the search. A row the
-/// caller may not read is dropped here, so it never uses up a surplus slot.
-/// The search widens until it holds that many, runs out of rows (a round
-/// that returns no more hits than the one before), or reaches [`RULING_SEARCH_FETCH_MAX`]; a later
-/// round's hard error keeps earlier rounds' rows, and at `deadline` it
-/// likewise keeps what it found, but with nothing found at all an error or
-/// timeout is an error.
-async fn rules_a_ruling_may_change(
-    emb: &Arc<dyn Embedder>,
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    note: &str,
-    principal: Option<&str>,
-    deadline: tokio::time::Instant,
-) -> anyhow::Result<Vec<RulingRelated>> {
-    let note = capped_ruling_note(note);
-    let emb2 = Arc::clone(emb);
-    let note_owned = note.clone();
-    let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });
-    let vector = match tokio::time::timeout_at(deadline, &mut embed_handle).await {
-        Ok(Ok(Ok(v))) => v,
-        Ok(Ok(Err(e))) => return Err(e),
-        Ok(Err(e)) => return Err(anyhow::anyhow!("embedding the note panicked: {e}")),
-        Err(_) => {
-            // Abort and reap the embed worker: after this reply reports the
-            // timeout, the cancelled task must not be polled into a retry.
-            // Local inference on a blocking thread cannot be cancelled
-            // (documented in embed.rs); reaping the async half is what abort
-            // can do.
-            embed_handle.abort();
-            let _ = embed_handle.await;
-            tracing::warn!(
-                "ruling nudge: embedding the note timed out; the embed worker was aborted"
-            );
-            anyhow::bail!("embedding the note timed out")
-        }
-    };
-    let mut fetch = RULING_SEARCH_FETCH;
-    let mut previous_hits = 0usize;
-    let mut found: Vec<RulingRelated> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    loop {
-        let store2 = Arc::clone(store);
-        let ns = namespace.to_string();
-        let note2 = note.to_string();
-        let vector2 = vector.clone();
-        let mut search_handle =
-            tokio::spawn(crate::store::ladybug::as_current_caller(async move {
-                ruling_search_round(&store2, &ns, vector2, &note2, fetch).await
-            }));
-        let round = tokio::time::timeout_at(deadline, &mut search_handle).await;
-        let hits = match round {
-            Ok(Ok(Ok(result))) => result,
-            Ok(Ok(Err(e))) => {
-                if found.is_empty() {
-                    return Err(e);
-                }
-                tracing::warn!(error = %e, "ruling nudge: later search round failed; keeping earlier rows");
-                break;
-            }
-            Ok(Err(e)) => {
-                if found.is_empty() {
-                    return Err(anyhow::anyhow!("ruling search task panicked: {e}"));
-                }
-                tracing::warn!(error = %e, "ruling nudge: later search round panicked; keeping earlier rows");
-                break;
-            }
-            Err(_) if found.is_empty() => {
-                // Abort rather than detach: a worker nobody waits for must not
-                // keep issuing store turns after the reply gave up on it.
-                search_handle.abort();
-                anyhow::bail!("the rule search timed out")
-            }
-            Err(_) => {
-                search_handle.abort();
-                break;
-            }
-        };
-        let hit_count = hits.len();
-        let now = chrono::Utc::now().timestamp();
-        // The closest rows by meaning that may be named come first, as in a
-        // search page, so the three-row nudge does not drop them by score.
-        let mut hits = hits;
-        crate::traits::put_meaning_kept_first(&mut hits, |r| {
-            ruling_may_name(&r.payload, now) && reader_may_see(principal, &r.payload)
-        });
-        // The round's kept rows lead the eligible rows; the cap waits until
-        // both are taken so a full list never drops the second one.
-        let mut eligible_in_round = 0usize;
-        for r in hits {
-            let rank = crate::traits::meaning_rank(&r.evidence);
-            if !ruling_may_name(&r.payload, now) || !reader_may_see(principal, &r.payload) {
-                continue;
-            }
-            eligible_in_round += 1;
-            if !seen.insert(r.id.clone()) {
-                // Ranks differ between rounds; keep the best one seen.
-                if let Some(prev) = found.iter_mut().find(|f| f.id == r.id) {
-                    prev.meaning_rank = match (prev.meaning_rank, rank) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
-                }
-                continue;
-            }
-            found.push(RulingRelated {
-                whole: ruling_quotes_whole(namespace, &r.payload),
-                id_only: false,
-                id: r.id,
-                memory_type: r.payload.memory_type,
-                content: r.payload.content,
-                meaning_rank: rank,
-            });
-            if found.len() >= RULING_RELATED_LIMIT * 4
-                && eligible_in_round >= crate::traits::MEANING_KEPT
-            {
-                break;
-            }
-        }
-        // A wider round that brings no new rows means the search ran out;
-        // keep accumulated rows and stop. A short page alone is not proof of
-        // exhaustion -- a backend may cap a page below the requested limit
-        // while later rows exist -- so only a round with nothing new (or the
-        // widest fetch) ends the loop.
-        if found.len() >= RULING_RELATED_LIMIT * 4
-            || hit_count <= previous_hits
-            || fetch >= RULING_SEARCH_FETCH_MAX
-        {
-            break;
-        }
-        previous_hits = hit_count;
-        fetch = (fetch * 4).min(RULING_SEARCH_FETCH_MAX);
-    }
-    Ok(found)
-}
-
-/// The search half of the ruling nudge: `None` when the note does not read as
-/// a ruling, else the rows it may change (empty when the search failed or
-/// found nothing in time, which leaves only the plain nudge).
-async fn ruling_candidates(
-    emb: &Arc<dyn Embedder>,
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    note: Option<&str>,
-    principal: Option<&str>,
-    deadline: tokio::time::Instant,
-) -> Option<Vec<RulingRelated>> {
-    let note = note.filter(|n| !crate::task::intent::detect_ruling_signals(n).is_empty())?;
-    Some(
-        match rules_a_ruling_may_change(emb, store, namespace, note, principal, deadline).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!(error = %e, "ruling nudge: rule search failed; nudge names no rule");
-                Vec::new()
-            }
-        },
-    )
-}
-
-/// Reads the candidate rows again just before the reply and keeps those that
-/// [`ruling_may_name`] still accepts, with the preview text the search saw,
-/// so a row superseded, archived, mesh-imported or made private while the
-/// update ran is not named and an edited row is never named with text its
-/// search score never saw. A row restricted to other readers while the update
-/// ran is dropped too: the check reads the fresh payload. Backfills from the
-/// surplus candidates up to [`RULING_RELATED_LIMIT`]. The ids are read in
-/// chunks, so one unreadable chunk loses only its own previews. A chunk still
-/// running at `deadline` is aborted and the remaining rows are not named.
-async fn ruling_candidates_still_nameable(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    rows: Vec<RulingRelated>,
-    principal: Option<&str>,
-    deadline: tokio::time::Instant,
-) -> Vec<RulingRelated> {
-    if rows.is_empty() {
-        return rows;
-    }
-    let mut fresh: HashMap<String, MemoryPayload> = HashMap::new();
-    for chunk in rows.chunks(RULING_REREAD_CHUNK) {
-        if tokio::time::Instant::now() >= deadline {
-            tracing::warn!(
-                "ruling nudge: re-reading the named rows timed out; the remaining rows are not named"
-            );
-            break;
-        }
-        let ids: Vec<String> = chunk.iter().map(|r| r.id.clone()).collect();
-        let store2 = Arc::clone(store);
-        let ns = namespace.to_string();
-        let mut read_handle = tokio::spawn(crate::store::ladybug::as_current_caller(async move {
-            store2.get_many(&[ns.as_str()], &ids).await
-        }));
-        match tokio::time::timeout_at(deadline, &mut read_handle).await {
-            Ok(Ok(Ok(found))) => fresh.extend(found),
-            Ok(Ok(Err(e))) => {
-                tracing::warn!(error = %e, "ruling nudge: re-reading a chunk of the named rows failed; their previews are not named")
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "ruling nudge: re-reading a chunk of the named rows panicked; their previews are not named")
-            }
-            Err(_) => {
-                read_handle.abort();
-                tracing::warn!(
-                    "ruling nudge: re-reading the named rows timed out; the remaining rows are not named"
-                );
-                break;
-            }
-        }
-    }
-    let now = chrono::Utc::now().timestamp();
-    let mut live: Vec<RulingRelated> = rows
-        .into_iter()
-        .filter_map(|mut r| {
-            let current = fresh
-                .get(&r.id)
-                .filter(|p| ruling_may_name(p, now) && reader_may_see(principal, p))?;
-            // Whether to quote whole, the type and the text all come from
-            // the version the search saw, so a whole quote is never an
-            // older text judged by a newer row. A row that only now counts
-            // as a Golden Rule (pinned since the search) would be quoted
-            // by a preview of its older text, which would cut a rule: it
-            // is named by id alone, for the agent to read whole with
-            // neurostrata_get_memory.
-            r.id_only = !r.whole && ruling_quotes_whole(namespace, current);
-            Some(r)
-        })
-        .collect();
-    // Rows from earlier rounds precede later ones; the closest rows by
-    // meaning among those still nameable go first so the cut keeps them.
-    crate::traits::put_best_ranked_first(&mut live, |r| r.meaning_rank);
-    // Keep the searched preview text; liveness is revalidated.
-    live.into_iter().take(RULING_RELATED_LIMIT).collect()
 }
 
 /// The `waiting_memories` reply field of `task_complete`: live rule and fact
@@ -1935,18 +1533,29 @@ pub async fn collect_golden_rules_public_noting_failure(
     (rules.into_iter().map(|g| g.rule).collect(), note)
 }
 
-/// Fallible public-only Golden Rules read, each rule with the namespace it
-/// was read from. Every qualifying row is returned, a same-id or same-text
-/// row in the other namespace included: [`refresh_active_session_file`]
-/// re-reads each row in its own namespace and drops the duplicates only
-/// after that, so a duplicate whose read fails never hides one whose read
-/// works. `local_memories` lets a caller reuse a namespace listing it already
-/// holds; a failed `global` read is returned rather than mistaken for an
-/// empty rule set.
-pub(crate) async fn try_collect_golden_rules_public_with_local(
+/// Whose Golden Rules a fallible read returns.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum GoldenReader<'a> {
+    /// Unrestricted or wildcard-ACL rules only, whoever asks.
+    Public,
+    /// The rules this principal may read, as claim serves them.
+    Principal(&'a str),
+}
+
+/// The one fallible Golden Rules read, each rule with the namespace it was
+/// read from, limited to what `reader` may read. Every qualifying row is
+/// returned, a same-id or same-text row in the other namespace included:
+/// [`refresh_active_session_file`] re-reads each row in its own namespace and
+/// drops the duplicates only after that, so a duplicate whose read fails never
+/// hides one whose read works; [`golden_rules_deduped`] drops them for a
+/// caller that shows the rules now. `local_memories` lets a caller reuse a
+/// namespace listing it already holds; a failed read is returned rather than
+/// mistaken for an empty rule set.
+pub(crate) async fn try_collect_golden_rules_with_local(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
+    reader: GoldenReader<'_>,
 ) -> anyhow::Result<Vec<GoldenRule>> {
     let global_rows: Vec<SearchResult> = match local_memories {
         Some(slice) if namespace == "global" => slice.to_vec(),
@@ -1957,11 +1566,23 @@ pub(crate) async fn try_collect_golden_rules_public_with_local(
         Some(slice) => slice.to_vec(),
         None => store.list_pinned(namespace).await?,
     };
-    Ok(golden_rule_candidates_public(
+    Ok(golden_rule_candidates(
         namespace,
         global_rows,
         proj_rows,
+        reader,
     ))
+}
+
+/// Fallible public-only Golden Rules read: [`try_collect_golden_rules_with_local`]
+/// for [`GoldenReader::Public`].
+pub(crate) async fn try_collect_golden_rules_public_with_local(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> anyhow::Result<Vec<GoldenRule>> {
+    try_collect_golden_rules_with_local(store, namespace, local_memories, GoldenReader::Public)
+        .await
 }
 
 pub(crate) async fn try_collect_golden_rules_public(
@@ -1969,6 +1590,30 @@ pub(crate) async fn try_collect_golden_rules_public(
     namespace: &str,
 ) -> anyhow::Result<Vec<GoldenRule>> {
     try_collect_golden_rules_public_with_local(store, namespace, None).await
+}
+
+/// Fallible Golden Rules read for `principal`: the rules claim would serve
+/// it, in claim's order.
+pub(crate) async fn try_collect_golden_rules_for_principal(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    principal: &str,
+) -> anyhow::Result<Vec<SearchResult>> {
+    try_collect_golden_rules_shown(store, namespace, GoldenReader::Principal(principal)).await
+}
+
+/// Fallible Golden Rules read for a reply that shows them now: what `reader`
+/// may read, each id and each text once, in claim's order.
+pub(crate) async fn try_collect_golden_rules_shown(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    reader: GoldenReader<'_>,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let candidates = try_collect_golden_rules_with_local(store, namespace, None, reader).await?;
+    Ok(golden_rules_deduped(candidates)
+        .into_iter()
+        .map(|g| g.rule)
+        .collect())
 }
 
 /// Like [`collect_golden_rules`] but filters rules by read visibility for
@@ -1998,7 +1643,10 @@ pub async fn collect_golden_rules_for_principal_noting_failure(
 ) -> (Vec<SearchResult>, Option<String>) {
     let (global_rows, proj_rows, note) =
         read_golden_rule_rows_noting_failure(store, namespace, local_memories).await;
-    (golden_rules_among(global_rows, proj_rows, principal), note)
+    (
+        golden_rules_among(namespace, global_rows, proj_rows, principal),
+        note,
+    )
 }
 
 /// The rows the Golden Rule collectors choose from: `global`'s rows and the
@@ -2096,56 +1744,24 @@ fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
     ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
-/// The Golden Rules among the global rows and a project namespace's rows,
-/// pinned first, each id and each text once.
+/// The Golden Rules among the global rows and a project namespace's rows
+/// that `principal` may read, pinned first, each id and each text once.
 fn golden_rules_among(
+    namespace: &str,
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
     principal: &str,
 ) -> Vec<SearchResult> {
-    let mut out: Vec<SearchResult> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-
-    for r in global_rows {
-        if !is_active_golden_candidate(&r) {
-            continue;
-        }
-        if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
-            continue;
-        }
-        if qualifies_as_golden_rule("global", &r.payload) && seen_ids.insert(r.id.clone()) {
-            out.push(r);
-        }
-    }
-
-    for r in proj_rows {
-        if !is_active_golden_candidate(&r) {
-            continue;
-        }
-        if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
-            continue;
-        }
-        if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
-            out.push(r);
-        }
-    }
-
-    out.sort_by(|a, b| {
-        let a_pin = is_pinned_memory(&a.payload.metadata);
-        let b_pin = is_pinned_memory(&b.payload.metadata);
-        let a_not_guard = a.payload.memory_type != "guard_rule";
-        let b_not_guard = b.payload.memory_type != "guard_rule";
-        // No access_count here: every retrieval increments it, so ordering by
-        // it would reorder the same rule set between calls and invalidate the
-        // provider's prompt cache. Pin, guard, then id is stable.
-        b_pin
-            .cmp(&a_pin)
-            .then_with(|| b_not_guard.cmp(&a_not_guard))
-            .then_with(|| natural_cmp_id(&a.id, &b.id))
-    });
-    let mut seen_content: HashSet<String> = HashSet::new();
-    out.retain(|r| seen_content.insert(r.payload.content.trim().to_string()));
-    out
+    let candidates = golden_rule_candidates(
+        namespace,
+        global_rows,
+        proj_rows,
+        GoldenReader::Principal(principal),
+    );
+    golden_rules_deduped(candidates)
+        .into_iter()
+        .map(|g| g.rule)
+        .collect()
 }
 
 /// Public-only Golden Rules: unrestricted or wildcard ACL only, one per id
@@ -2157,7 +1773,18 @@ fn golden_rules_among_public(
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
 ) -> Vec<GoldenRule> {
-    let candidates = golden_rule_candidates_public(namespace, global_rows, proj_rows);
+    golden_rules_deduped(golden_rule_candidates_public(
+        namespace,
+        global_rows,
+        proj_rows,
+    ))
+}
+
+/// `candidates` one per id (the first, so the `global` row) and one per text,
+/// pinned first, then non-guard rules, then by id. No access_count here:
+/// every retrieval increments it, so ordering by it would reorder the same
+/// rule set between calls and invalidate the provider's prompt cache.
+fn golden_rules_deduped(candidates: Vec<GoldenRule>) -> Vec<GoldenRule> {
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut out: Vec<GoldenRule> = candidates
         .into_iter()
@@ -2186,19 +1813,36 @@ fn golden_rule_candidates_public(
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
 ) -> Vec<GoldenRule> {
-    let public = |r: &SearchResult| {
-        is_active_golden_candidate(r) && !crate::rebac::is_restricted(&r.payload.metadata)
+    golden_rule_candidates(namespace, global_rows, proj_rows, GoldenReader::Public)
+}
+
+/// The Golden Rule rows `reader` may read, `global_rows` first, before any
+/// same-id or same-text duplicate is dropped.
+fn golden_rule_candidates(
+    namespace: &str,
+    global_rows: Vec<SearchResult>,
+    proj_rows: Vec<SearchResult>,
+    reader: GoldenReader<'_>,
+) -> Vec<GoldenRule> {
+    let readable = |r: &SearchResult| {
+        is_active_golden_candidate(r)
+            && match reader {
+                GoldenReader::Public => !crate::rebac::is_restricted(&r.payload.metadata),
+                GoldenReader::Principal(p) => {
+                    crate::rebac::can_read_memory(p, &r.payload.user_id, &r.payload.metadata)
+                }
+            }
     };
     let global = global_rows
         .into_iter()
-        .filter(|r| public(r) && qualifies_as_golden_rule("global", &r.payload))
+        .filter(|r| readable(r) && qualifies_as_golden_rule("global", &r.payload))
         .map(|rule| GoldenRule {
             namespace: "global".to_string(),
             rule,
         });
     let project = proj_rows
         .into_iter()
-        .filter(|r| public(r) && is_pinned_memory(&r.payload.metadata))
+        .filter(|r| readable(r) && is_pinned_memory(&r.payload.metadata))
         .map(|rule| GoldenRule {
             namespace: namespace.to_string(),
             rule,
@@ -3154,6 +2798,12 @@ pub(crate) async fn task_payload_without_retired_entries(
             let mut items: Vec<(TaskBlockSection, bool, Vec<&str>)> = Vec::new();
             let mut noted = false;
             for part in &parts {
+                // The failed-search line names no memory, so there is nothing
+                // to check and it stays.
+                if part.lines == [TASK_BLOCK_SEARCH_FAILED_LINE] {
+                    items.push((part.section, false, part.lines.clone()));
+                    continue;
+                }
                 if part.is_entry {
                     if !noted {
                         items.push((part.section, false, vec![TASK_BLOCK_UNCHECKED_LINE]));
@@ -3321,6 +2971,10 @@ enum TaskBlockSection {
     Bridges,
 }
 
+/// Stands in for a task's related memories when their search failed and
+/// found none, so the block never reads as if nothing matched.
+const TASK_BLOCK_SEARCH_FAILED_LINE: &str =
+    "  - (Related memories could not be loaded: call neurostrata_search_memory)";
 /// Stands in a stored task block for the memory entries and bridges a failed
 /// read left unverified and so dropped.
 const TASK_BLOCK_UNCHECKED_LINE: &str = "  - (The memories saved with this task could not be checked and were left out; for the Golden Rules call neurostrata_get_snapshot)";
@@ -4854,50 +4508,67 @@ fn run_ac4_commit_test_hook(namespace: &str, task_id: &str) {
 #[cfg(not(test))]
 fn run_ac4_commit_test_hook(_namespace: &str, _task_id: &str) {}
 
+/// A process-global test hook that fires only on the tokio runtime that
+/// installed it. libtest runs tests in parallel, each on its own runtime;
+/// without the runtime check every other test that reaches the seam runs the
+/// hook too, and a hook that calls `block_in_place` then panics inside an
+/// unrelated current-thread test.
+#[cfg(test)]
+type ScopedTestHookSlot =
+    std::sync::OnceLock<std::sync::Mutex<Option<(tokio::runtime::Id, Ac4CommitTestHookShared)>>>;
+
+#[cfg(test)]
+fn set_scoped_test_hook(slot: &ScopedTestHookSlot, hook: Option<Ac4CommitTestHook>) {
+    let cell = slot.get_or_init(|| std::sync::Mutex::new(None));
+    *cell.lock().expect("hook lock") =
+        hook.map(|hook| (current_runtime_id(), std::sync::Arc::from(hook)));
+}
+
+#[cfg(test)]
+fn run_scoped_test_hook(slot: &ScopedTestHookSlot, namespace: &str, id: &str) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current().map(|h| h.id()) else {
+        return;
+    };
+    let hook = slot.get().and_then(|m| {
+        m.lock()
+            .expect("hook lock")
+            .as_ref()
+            .filter(|(owner, _)| *owner == runtime)
+            .map(|(_, hook)| hook.clone())
+    });
+    if let Some(hook) = hook {
+        hook(namespace, id);
+    }
+}
+
 /// F0320 test seam: fires after precheck, before taking the completion claim lock.
 #[cfg(test)]
-static COMPLETE_PRECHECK_TEST_HOOK: std::sync::OnceLock<
-    std::sync::Mutex<Option<Ac4CommitTestHookShared>>,
-> = std::sync::OnceLock::new();
+static COMPLETE_PRECHECK_TEST_HOOK: ScopedTestHookSlot = std::sync::OnceLock::new();
 
 #[cfg(test)]
 fn set_complete_precheck_test_hook(hook: Option<Ac4CommitTestHook>) {
-    let cell = COMPLETE_PRECHECK_TEST_HOOK.get_or_init(|| std::sync::Mutex::new(None));
-    *cell.lock().expect("hook lock") = hook.map(std::sync::Arc::from);
+    set_scoped_test_hook(&COMPLETE_PRECHECK_TEST_HOOK, hook);
 }
 
 #[cfg(test)]
 fn run_complete_precheck_test_hook(namespace: &str, task_id: &str) {
-    let hook = COMPLETE_PRECHECK_TEST_HOOK
-        .get()
-        .and_then(|m| m.lock().expect("hook lock").clone());
-    if let Some(hook) = hook {
-        hook(namespace, task_id);
-    }
+    run_scoped_test_hook(&COMPLETE_PRECHECK_TEST_HOOK, namespace, task_id);
 }
 
 /// #748 test seam: fires before replay takes the per-task claim lock, after
 /// it has snapshotted an outbox row. The hook may overwrite the row to
 /// simulate a concurrent re-completion.
 #[cfg(test)]
-static REPLAY_OUTBOX_BEFORE_LOCK_HOOK: std::sync::OnceLock<
-    std::sync::Mutex<Option<Ac4CommitTestHookShared>>,
-> = std::sync::OnceLock::new();
+static REPLAY_OUTBOX_BEFORE_LOCK_HOOK: ScopedTestHookSlot = std::sync::OnceLock::new();
 
 #[cfg(test)]
 fn set_replay_outbox_before_lock_hook(hook: Option<Ac4CommitTestHook>) {
-    let cell = REPLAY_OUTBOX_BEFORE_LOCK_HOOK.get_or_init(|| std::sync::Mutex::new(None));
-    *cell.lock().expect("hook lock") = hook.map(std::sync::Arc::from);
+    set_scoped_test_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOK, hook);
 }
 
 #[cfg(test)]
 fn run_replay_outbox_before_lock_hook(namespace: &str, row_id: &str) {
-    let hook = REPLAY_OUTBOX_BEFORE_LOCK_HOOK
-        .get()
-        .and_then(|m| m.lock().expect("hook lock").clone());
-    if let Some(hook) = hook {
-        hook(namespace, row_id);
-    }
+    run_scoped_test_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOK, namespace, row_id);
 }
 
 #[cfg(not(test))]
@@ -6886,7 +6557,7 @@ async fn classify_session_claims(
 /// stale-claim scan from the guarded revalidations apart.
 /// Test seam hook payload: a callback run at each labeled read site.
 #[cfg(test)]
-type StaleReadHook = Box<dyn Fn(&'static str) + Send + Sync>;
+type StaleReadHook = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
 
 #[cfg(test)]
 static STALE_READ_HOOK: std::sync::Mutex<Option<StaleReadHook>> = std::sync::Mutex::new(None);
@@ -6899,11 +6570,16 @@ pub(super) static STALE_READ_HOOK_TESTS: tokio::sync::Mutex<()> = tokio::sync::M
 
 #[cfg(test)]
 fn run_stale_read_hook(site: &'static str) {
-    if let Some(hook) = STALE_READ_HOOK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
+    run_stale_read_hook_in(&STALE_READ_HOOK, site);
+}
+
+/// Runs the hook in `slot`, released before the call: a hook that waits (for
+/// instance on `SESSION_FILE_LOCK`) must not hold every other test's read
+/// site, some of which run while holding that lock.
+#[cfg(test)]
+fn run_stale_read_hook_in(slot: &std::sync::Mutex<Option<StaleReadHook>>, site: &'static str) {
+    let hook = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(hook) = hook {
         hook(site);
     }
 }
@@ -6913,8 +6589,11 @@ fn run_stale_read_hook(site: &'static str) {
 #[cfg(test)]
 type ClearPhaseHook = Box<dyn Fn(&std::path::Path) + Send + Sync>;
 
+/// Process-global like the completion seams, so the hook keeps the runtime
+/// that installed it and fires only there (see [`ScopedTestHookSlot`]).
 #[cfg(test)]
-static CLEAR_PHASE_HOOK: std::sync::Mutex<Option<ClearPhaseHook>> = std::sync::Mutex::new(None);
+static CLEAR_PHASE_HOOK: std::sync::Mutex<Option<(tokio::runtime::Id, ClearPhaseHook)>> =
+    std::sync::Mutex::new(None);
 
 /// Held by every test that installs [`CLEAR_PHASE_HOOK`]: there is one hook
 /// for the whole test binary, so two such tests running at once would
@@ -6924,15 +6603,20 @@ static CLEAR_PHASE_HOOK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::cons
 
 #[cfg(test)]
 fn set_clear_phase_hook(hook: Option<ClearPhaseHook>) {
-    *CLEAR_PHASE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    *CLEAR_PHASE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+        hook.map(|hook| (current_runtime_id(), hook));
 }
 
 #[cfg(test)]
 fn run_clear_phase_hook(session_path: &std::path::Path) {
-    if let Some(hook) = CLEAR_PHASE_HOOK
+    let Ok(runtime) = tokio::runtime::Handle::try_current().map(|h| h.id()) else {
+        return;
+    };
+    if let Some((_, hook)) = CLEAR_PHASE_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
+        .filter(|(owner, _)| *owner == runtime)
     {
         hook(session_path);
     }
@@ -7374,7 +7058,81 @@ fn caller_session_root(args: &Value) -> Option<std::path::PathBuf> {
 }
 
 /// Same per-reply whole-memory default as file-touch (`FILE_TOUCH_MAX_CHARS`).
-const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;
+pub(crate) const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;
+
+/// Claim's reply entry for one Golden Rule: whole content, then
+/// `attach_presentation` on `snippet`. `decorate_first` is claim's path
+/// (`decorate_content` before `attach_presentation`, so a banner shows
+/// twice); `false` starts from the raw content and decorates it once.
+pub(crate) fn golden_rule_entry(r: &SearchResult, decorate_first: bool) -> Value {
+    let snippet = if decorate_first {
+        crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata)
+    } else {
+        r.payload.content.clone()
+    };
+    let mut entry = json!({
+        "id": r.id,
+        "memory_type": r.payload.memory_type,
+        "location": r.payload.location,
+        "snippet": snippet,
+        "_content_digest": content_digest(&r.payload.content),
+        "metadata": r.payload.metadata,
+    });
+    crate::rdf::provenance::attach_presentation(&mut entry, &r.payload.metadata, "snippet");
+    entry
+}
+
+/// The delivery key claim records for a Golden Rule entry.
+pub(crate) fn golden_rule_meta_key(entry: &Value) -> String {
+    let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+    crate::context::delivered::delivery_key(id, &metadata_fingerprint(entry))
+}
+
+/// Bytes of an entry's shown text: claim's Golden Rule cost.
+fn golden_snippet_bytes(entry: &Value) -> usize {
+    entry
+        .get("snippet")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .len()
+}
+
+/// Indices into the entries a selection walk was given, each in input order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct GoldenSelection {
+    pub shown: Vec<usize>,
+    pub held: Vec<usize>,
+    pub deferred: Vec<usize>,
+}
+
+/// Claim's selection walk, in order: a held entry costs nothing; an entry
+/// that would take the shown cost past `budget` is deferred and the walk
+/// goes on, so a smaller later entry may still fit. With `first_may_exceed`
+/// the first shown entry is shown whatever its cost (a rule is never cut).
+pub(crate) fn select_golden_rules(
+    entries: &[Value],
+    is_held: impl Fn(&Value) -> bool,
+    cost: impl Fn(&Value) -> usize,
+    budget: usize,
+    first_may_exceed: bool,
+) -> GoldenSelection {
+    let mut selection = GoldenSelection::default();
+    let mut used: usize = 0;
+    for (i, entry) in entries.iter().enumerate() {
+        if is_held(entry) {
+            selection.held.push(i);
+            continue;
+        }
+        let c = cost(entry);
+        if used.saturating_add(c) > budget && (!first_may_exceed || !selection.shown.is_empty()) {
+            selection.deferred.push(i);
+            continue;
+        }
+        used = used.saturating_add(c);
+        selection.shown.push(i);
+    }
+    selection
+}
 
 /// Auto-retrieve relevant governing rules, memories, code symbols, and 1-hop
 /// graph edges for a task, and format a ready-to-paste subagent prompt block.
@@ -7557,61 +7315,49 @@ async fn build_task_graph_context_with_rules(
         golden_lines.push(format!("  - {note}"));
     }
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut golden_bytes: usize = 0;
-    let mut shown_fresh: usize = 0;
     let mut held_golden_ids: Vec<String> = Vec::new();
     let mut held_golden_json: Vec<Value> = Vec::new();
     let mut omitted_golden_ids: Vec<String> = Vec::new();
 
+    // Whole, not a snippet: a session is sent a rule once, so a cut copy
+    // would be the only one it gets.
+    let golden_entries: Vec<Value> = rules
+        .golden_rules
+        .iter()
+        .map(|r| golden_rule_entry(r, true))
+        .collect();
+    // The fingerprint alone: a rule sent short is held unchanged in full,
+    // and a metadata change makes it miss.
+    let selection = select_golden_rules(
+        &golden_entries,
+        |entry| {
+            let meta_key = golden_rule_meta_key(entry);
+            delivered_scope.is_some_and(|(ledger, scope)| ledger.is_delivered(scope, &meta_key))
+        },
+        golden_snippet_bytes,
+        TASK_GOLDEN_RULE_MAX_BYTES,
+        true,
+    );
     for r in rules.golden_rules {
-        // Whole, not a snippet: a session is sent a rule once, so a cut copy
-        // would be the only one it gets.
-        let presented =
-            crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
-        let mut entry = json!({
-            "id": r.id,
-            "memory_type": r.payload.memory_type,
-            "location": r.payload.location,
-            "snippet": presented,
-            "_content_digest": content_digest(&r.payload.content),
-            "metadata": r.payload.metadata,
-        });
-        crate::rdf::provenance::attach_presentation(&mut entry, &r.payload.metadata, "snippet");
-        let final_snippet = entry
-            .get("snippet")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let rule_bytes = final_snippet.len();
-        let meta_key =
-            crate::context::delivered::delivery_key(&r.id, &metadata_fingerprint(&entry));
-        // The fingerprint alone: a rule sent short is held unchanged in full,
-        // and a metadata change makes it miss.
-        let held =
-            delivered_scope.is_some_and(|(ledger, scope)| ledger.is_delivered(scope, &meta_key));
-        if held {
-            // Already delivered in this session/epoch: keep in prompt (subagent
-            // block must stay complete) but do not consume reply budget. Omit
-            // from golden_json so mode-switch builder checks see it as not resent
-            // (F2). Stale-epoch restore / full-row resend paths merge
-            // held_golden_rules_snapshot back.
-            held_golden_ids.push(r.id.clone());
-            held_golden_json.push(entry.clone());
-            seen_ids.insert(r.id.clone());
-            continue;
-        }
-        if shown_fresh > 0 && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES {
-            // Defer whole rule: exclude from this call's delivered context, and
-            // do NOT record delivery keys so a later call can send it whole
-            // once budget is free.
-            omitted_golden_ids.push(r.id.clone());
-            seen_ids.insert(r.id.clone());
-            continue;
-        }
-        golden_bytes = golden_bytes.saturating_add(rule_bytes);
-        shown_fresh += 1;
         seen_ids.insert(r.id.clone());
-        golden_json.push(entry);
+    }
+    // Already delivered in this session/epoch: keep in prompt (subagent block
+    // must stay complete) but do not consume reply budget. Omit from
+    // golden_json so mode-switch builder checks see it as not resent (F2).
+    // Stale-epoch restore / full-row resend paths merge
+    // held_golden_rules_snapshot back.
+    for &i in &selection.held {
+        held_golden_ids.push(rules.golden_rules[i].id.clone());
+        held_golden_json.push(golden_entries[i].clone());
+    }
+    // Deferred whole: excluded from this call's delivered context, and no
+    // delivery key recorded, so a later call can send it whole once budget
+    // is free.
+    for &i in &selection.deferred {
+        omitted_golden_ids.push(rules.golden_rules[i].id.clone());
+    }
+    for &i in &selection.shown {
+        golden_json.push(golden_entries[i].clone());
     }
 
     // Hybrid seed selection (R2.1): use the hybrid search path rather than raw
@@ -7653,13 +7399,19 @@ async fn build_task_graph_context_with_rules(
             Ok(pair) => pair,
             Err(e) => {
                 // A failed wider round keeps the eligible rows the earlier
-                // rounds found instead of discarding them.
+                // rounds found instead of discarding them. With none found,
+                // the block says the search failed instead of reading as if
+                // nothing matched.
                 tracing::warn!(
                     error = %e,
                     namespace,
                     fetch,
-                    "task context search round failed; keeping earlier eligible hits"
+                    kept = eligible_hits.len(),
+                    "task context search round failed"
                 );
+                if eligible_hits.is_empty() {
+                    golden_lines.push(TASK_BLOCK_SEARCH_FAILED_LINE.to_string());
+                }
                 break;
             }
         };
@@ -7700,7 +7452,7 @@ async fn build_task_graph_context_with_rules(
     // to the size.
     let mut kept_hits: Vec<(bool, String)> = Vec::new();
     // The cut to five below must not drop the rows closest by meaning.
-    crate::traits::put_meaning_kept_first(&mut eligible_hits, |_| true);
+    crate::traits::put_meaning_kept_first(&mut eligible_hits);
     for r in eligible_hits {
         let snippet: String = r.payload.content.chars().take(140).collect();
         let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
@@ -8084,7 +7836,7 @@ async fn build_task_graph_context_with_rules(
             tracing::warn!(
                 task_id,
                 chars,
-                golden_rules = golden_lines.len(),
+                golden_rules = rules.golden_rules.len(),
                 "subagent prompt block is over its {SUBAGENT_PROMPT_TARGET_CHARS}-character target"
             );
         }
@@ -8253,6 +8005,10 @@ static TASK_CLAIM_AFTER_DECISIONS_HOOKS: std::sync::Mutex<TaskHooks> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
+static FILE_TOUCH_BEFORE_LOOKUP_HOOKS: std::sync::Mutex<TaskHooks> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
 fn current_runtime_id() -> tokio::runtime::Id {
     tokio::runtime::Handle::current().id()
 }
@@ -8325,6 +8081,19 @@ pub(crate) fn set_task_delivery_before_record_hook(
 #[cfg(test)]
 pub(crate) fn take_task_delivery_before_record_hook() -> Option<TaskHook> {
     take_task_hook(&TASK_DELIVERY_BEFORE_RECORD_HOOKS)
+}
+
+/// Runs in `file_touch_plan` just before the namespace lookup's await.
+#[cfg(test)]
+pub(crate) fn set_file_touch_before_lookup_hook(
+    f: impl FnOnce() + Send + 'static,
+) -> TaskHookGuard {
+    set_task_hook(&FILE_TOUCH_BEFORE_LOOKUP_HOOKS, Box::new(f))
+}
+
+#[cfg(test)]
+pub(crate) fn take_file_touch_before_lookup_hook() -> Option<TaskHook> {
+    take_task_hook(&FILE_TOUCH_BEFORE_LOOKUP_HOOKS)
 }
 
 #[cfg(test)]
@@ -11444,6 +11213,10 @@ pub async fn handle_task_update(
         Ok(v) => v,
         Err(e) => return e,
     };
+    let remove_labels = match string_list(&args, "remove_labels") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let blocked_by = match string_list(&args, "blocked_by") {
         Ok(v) => v,
         Err(e) => return e,
@@ -11456,10 +11229,11 @@ pub async fn handle_task_update(
         && priority.is_none()
         && assignee.is_none()
         && add_labels.is_empty()
+        && remove_labels.is_empty()
         && !has_blocked_by
         && !has_parent
     {
-        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, blocked_by, parent_id.".to_string();
+        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, remove_labels, blocked_by, parent_id.".to_string();
     }
 
     // Every field this call can write is judged before the row is loaded or
@@ -11478,6 +11252,9 @@ pub async fn handle_task_update(
         }
         if !add_labels.is_empty() {
             payload.insert("add_labels".to_string(), json!(add_labels));
+        }
+        if !remove_labels.is_empty() {
+            payload.insert("remove_labels".to_string(), json!(remove_labels));
         }
         if has_blocked_by {
             payload.insert("blocked_by".to_string(), json!(blocked_by));
@@ -11571,6 +11348,7 @@ pub async fn handle_task_update(
         || priority.is_some()
         || assignee.is_some()
         || !add_labels.is_empty()
+        || !remove_labels.is_empty()
         || has_blocked_by
         || has_parent;
     if status_change || non_status_change {
@@ -11916,7 +11694,19 @@ pub async fn handle_task_update(
         if let Some(a) = &assignee {
             claim::set_assignee(obj, a);
         }
-        if !add_labels.is_empty() {
+        // A remove alone that finds nothing to remove (no list, or none of
+        // the labels named) leaves the stored value as it was; an add
+        // replaces a value that is not a list, as before.
+        let removes_something = obj
+            .get("labels")
+            .and_then(Value::as_array)
+            .is_some_and(|ls| {
+                ls.iter().any(|l| {
+                    l.as_str()
+                        .is_some_and(|l| remove_labels.iter().any(|r| r == l))
+                })
+            });
+        if !add_labels.is_empty() || removes_something {
             let mut labels: Vec<Value> = obj
                 .get("labels")
                 .and_then(|l| l.as_array())
@@ -11927,6 +11717,11 @@ pub async fn handle_task_update(
                     labels.push(json!(label));
                 }
             }
+            // Removed after the adds; a label the task lacks is not an error.
+            labels.retain(|v| {
+                !v.as_str()
+                    .is_some_and(|l| remove_labels.iter().any(|r| r == l))
+            });
             obj.insert("labels".to_string(), Value::Array(labels));
         }
         if has_blocked_by {
@@ -12115,38 +11910,6 @@ pub async fn handle_task_update(
             dirty_tree_hash: binding.dirty_tree_hash,
         });
     }
-    // The ruling nudge's search runs only after the task is saved and its
-    // lock released. The search, embed and re-read run in spawned tasks so a
-    // timeout aborts the worker instead of waiting for it: the search leg is
-    // detached from the reply, the embed leg is aborted, and a slow store read
-    // keeps running at most its own call while this reply returns. Search and
-    // re-read share one total budget, with the re-read's floor reserved
-    // inside it rather than added past it.
-    let deadline = ruling_deadline();
-    // The nudge quotes stored rules and facts, so it follows the same effective
-    // principal as the rest of the task replies; an unscoped internal caller
-    // keeps its documented no-filter behavior.
-    let principal =
-        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
-    let reply_principal = crate::server::request_principal()
-        .is_some()
-        .then_some(principal.as_str());
-    let ruling_rows = match ruling_candidates(
-        &emb,
-        &store,
-        &namespace,
-        note.as_deref(),
-        reply_principal,
-        ruling_search_deadline(deadline),
-    )
-    .await
-    {
-        Some(rows) => Some(
-            ruling_candidates_still_nameable(&store, &namespace, rows, reply_principal, deadline)
-                .await,
-        ),
-        None => None,
-    };
     // Byte-compat: both legacy keys stay on the wire. The nudge is retired
     // (always null) because a legacy `queries[]` stamp can no longer certify
     // graph lookup; receipt-based advisories supersede it in `task_validate`.
@@ -12185,7 +11948,7 @@ pub async fn handle_task_update(
         "task": summary,
         "graph_queries_count": graph_queries_count,
         "graph_lookup_nudge": Value::Null,
-        "ruling_nudge": ruling_nudge(&id, note.as_deref(), ruling_rows.as_deref()),
+        "ruling_nudge": ruling_nudge(&id, note.as_deref()),
         "redactions": redactions_json(&redactions),
     }))
 }
@@ -12586,6 +12349,13 @@ async fn task_list_with_warnings(
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return "ERROR: 'assignee' must be a string.".to_string(),
     };
+    let label_filter = match args.get("labels") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => match string_list(&args, "labels") {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+    };
     // A blank query is no filter, as in neurostrata_context_plan.
     // Another type is refused: ignoring it would return the whole listing.
     let query = match args.get("query") {
@@ -12693,6 +12463,20 @@ async fn task_list_with_warnings(
             claim::legacy_view_of(m.payload.metadata.get("task")).assignee == Some(who.as_str())
         });
     }
+    if !label_filter.is_empty() {
+        // A task carrying every label named.
+        tasks.retain(|m| {
+            let labels = m
+                .payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("labels"))
+                .and_then(Value::as_array);
+            label_filter.iter().all(|want| {
+                labels.is_some_and(|ls| ls.iter().any(|l| l.as_str() == Some(want.as_str())))
+            })
+        });
+    }
     if !include_retired {
         tasks.retain(|m| !gate::is_retired(&m.payload.metadata, now));
     }
@@ -12775,10 +12559,9 @@ async fn task_list_with_warnings(
 
     // Enhancement 1: stateless plugins (cli-hook.mjs, resumed sessions) resolve
     // the active task's id + subagent_prompt_injection in one task_list call.
-    // For InProgress tasks: if cached subagent_prompt_injection starts with the
-    // standard header "### NeuroStrata Task & Graph Context", ALWAYS recompute
-    // via build_task_graph_context (so archived rules / new rules are reflected).
-    // If cached does NOT start with that header (synthetic test fixture), keep it.
+    // Every InProgress row's block is rebuilt via build_task_graph_context, so
+    // archived and new rules are reflected. A stored block is never passed on
+    // as is, header or not: an imported or old one may carry stale rules (g81j).
     //
     // The Golden Rules are read once for the whole listing, not once per row:
     // every block in one reply then describes the same rule snapshot, and the
@@ -12792,25 +12575,6 @@ async fn task_list_with_warnings(
     };
     for (i, m) in tasks.iter().enumerate() {
         if include_prompt_injection && gate::task_status(m) == Status::InProgress {
-            let expected_goal = format!("| Goal: {}\n", m.payload.content);
-            let cached = m
-                .payload
-                .metadata
-                .get("task")
-                .and_then(|t| t.get("subagent_prompt_injection"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty() && s.contains(&expected_goal));
-            let should_recompute = cached
-                .map(|s| s.starts_with("### NeuroStrata Task & Graph Context"))
-                .unwrap_or(true);
-            if let Some(cached_str) = cached {
-                if !should_recompute {
-                    if let Some(obj) = summaries[i].as_object_mut() {
-                        obj.insert("subagent_prompt_injection".to_string(), json!(cached_str));
-                    }
-                    continue;
-                }
-            }
             let vector = load_task(&store, &namespace, &m.id)
                 .await
                 .map(|(_task, vec)| vec)
@@ -17524,7 +17288,9 @@ pub async fn handle_task_setup(
                         }
                         // A rule, or a row that counts as a Golden Rule, is
                         // sent whole (rule daae1465); other rows keep the cut.
-                        let preview: String = if ruling_quotes_whole(&namespace, &hit.payload) {
+                        let preview: String = if hit.payload.memory_type == "rule"
+                            || qualifies_as_golden_rule(&namespace, &hit.payload)
+                        {
                             hit.payload.content.clone()
                         } else {
                             hit.payload.content.chars().take(160).collect()
@@ -17994,10 +17760,12 @@ pub async fn import_beads(
 
 #[cfg(test)]
 mod tests {
+    mod delivery_hook_tests;
     mod restricted_non_rule_tests;
-    mod ruling_nudge_tests;
-    mod ruling_reader_check_tests;
+    mod ruling_nudge_text_tests;
+    mod search_failed_tests;
     mod setup_reply_failure_tests;
+    mod task_setup_reader_tests;
     mod visibility_tests;
     use super::*;
 
@@ -22549,6 +22317,207 @@ mod tests {
         );
     }
 
+    async fn labeled_task(store: &Arc<dyn VectorStore>, title: &str, labels: Value) -> String {
+        let args =
+            json!({ "namespace": "MyProj", "title": title, "priority": 2, "labels": labels });
+        let reply = handle_task_create(args, emb(), store.clone()).await;
+        let parsed: Value = serde_json::from_str(&reply)
+            .unwrap_or_else(|e| panic!("create failed: {} -- {}", reply, e));
+        parsed["id"].as_str().expect("id").to_string()
+    }
+
+    async fn labels_of(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        let (_, payload) = store.get("MyProj", id).await.unwrap().unwrap();
+        payload.metadata["task"]["labels"].clone()
+    }
+
+    /// One update adds and removes labels: the adds land first, then the
+    /// removals, and removing a label the task lacks is not an error.
+    #[tokio::test]
+    async fn task_update_adds_then_removes_labels_in_one_call() {
+        let store = store_with_namespace("MyProj").await;
+        let id = labeled_task(&store, "the work", json!(["upstream", "keep"])).await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id,
+                    "add_labels": ["review", "temp"],
+                    "remove_labels": ["upstream", "temp"] }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, &id).await, json!(["keep", "review"]));
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "remove_labels": ["never-there"] }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, &id).await, json!(["keep", "review"]));
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "remove_labels": "keep" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            reply.contains("'remove_labels' must be an array of strings"),
+            "{reply}"
+        );
+    }
+
+    /// task_list's `labels` filter keeps only tasks carrying every label
+    /// named. Before the fix the argument was not read at all and every task
+    /// came back.
+    #[tokio::test]
+    async fn task_list_filters_by_labels() {
+        let store = store_with_namespace("MyProj").await;
+        let up = labeled_task(&store, "upstream work", json!(["upstream"])).await;
+        let both = labeled_task(&store, "upstream review", json!(["upstream", "review"])).await;
+        let _other = labeled_task(&store, "local work", json!(["local"])).await;
+        let _bare = create_task(&store, "MyProj", "no labels", 2).await;
+        let ids = |reply: String| -> Vec<String> {
+            let list: Value = serde_json::from_str(&reply).expect("json reply");
+            let mut ids: Vec<String> = list["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let mut want = vec![up.clone(), both.clone()];
+        want.sort();
+        let listed = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "labels": ["upstream"], "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(listed, want);
+        let listed = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "labels": ["upstream", "review"], "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(listed, vec![both.clone()]);
+        let all = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(all.len(), 4, "{all:?}");
+    }
+
+    /// A remove leaves a stored labels value that is not a list exactly as
+    /// it was: there is nothing to remove from, and nothing to rewrite.
+    #[tokio::test]
+    async fn task_update_remove_leaves_unreadable_labels_alone() {
+        let store = store_with_namespace("MyProj").await;
+        let id = "MyProj-lbl1";
+        let task = json!({ "status": "open", "priority": 2, "labels": "keep" });
+        upsert_task_row(&store, "MyProj", id, "legacy labels", task, json!({})).await;
+        let reply = update_with(&store, id, json!({ "remove_labels": ["missing"] })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, id).await, json!("keep"));
+    }
+
+    /// Removing labels is a field change: a session that does not hold the
+    /// task is refused and the labels stay; the holder may remove them.
+    #[tokio::test]
+    async fn a_non_holder_cannot_remove_labels() {
+        let store = store_with_namespace("MyProj").await;
+        let id = labeled_task(&store, "the work", json!(["keep"])).await;
+        claim_as(&store, &id, "ses_a").await;
+        let refused = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "remove_labels": ["keep"] }),
+        )
+        .await;
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{refused}"
+        );
+        assert_eq!(labels_of(&store, &id).await, json!(["keep"]));
+        let ok = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "remove_labels": ["keep"] }),
+        )
+        .await;
+        assert!(!ok.starts_with("ERROR"), "{ok}");
+        assert_eq!(labels_of(&store, &id).await, json!([]));
+    }
+
+    /// A secret in remove_labels is refused before anything is written. The
+    /// raw-argument scan at the top of handle_task_update refuses it first,
+    /// so this test does not prove the later field scan reads remove_labels;
+    /// that line is defense in depth.
+    #[tokio::test]
+    async fn secret_in_remove_labels_is_refused_before_any_write() {
+        let store = store_with_namespace("MyProj").await;
+        let id = labeled_task(&store, "the work", json!(["keep"])).await;
+        let (_, before) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let rows = store.list("MyProj", None, None).await.unwrap().len();
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "note": "clean note", "remove_labels": [scanner_fixture()] }),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+        assert_eq!(store.list("MyProj", None, None).await.unwrap().len(), rows);
+    }
+
+    /// A remove that removes nothing leaves the stored labels as they were:
+    /// no labels field appears on a task that had none.
+    #[tokio::test]
+    async fn task_update_remove_of_an_absent_label_keeps_the_stored_labels() {
+        let store = store_with_namespace("MyProj").await;
+        let bare = create_task(&store, "MyProj", "no labels", 2).await;
+        let before = stored_task(&store, &bare).await.get("labels").cloned();
+        let reply = update_with(&store, &bare, json!({ "remove_labels": ["missing"] })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(
+            stored_task(&store, &bare).await.get("labels").cloned(),
+            before
+        );
+        let tagged = labeled_task(&store, "tagged", json!(["keep"])).await;
+        let reply = update_with(&store, &tagged, json!({ "remove_labels": ["missing"] })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, &tagged).await, json!(["keep"]));
+    }
+
+    /// labels: null is no filter, like the other optional arguments.
+    #[tokio::test]
+    async fn task_list_treats_null_labels_as_unset() {
+        let store = store_with_namespace("MyProj").await;
+        labeled_task(&store, "upstream work", json!(["upstream"])).await;
+        create_task(&store, "MyProj", "no labels", 2).await;
+        let args = |labels: Option<Value>| {
+            let mut a = json!({ "namespace": "MyProj", "include_prompt_injection": false });
+            if let Some(l) = labels {
+                a["labels"] = l;
+            }
+            a
+        };
+        assert_eq!(
+            handle_task_list(args(Some(Value::Null)), store.clone()).await,
+            handle_task_list(args(None), store.clone()).await
+        );
+        assert_eq!(
+            handle_task_list(args(Some(json!("upstream"))), store.clone()).await,
+            "ERROR: 'labels' must be an array of strings."
+        );
+    }
+
     #[tokio::test]
     async fn task_update_refuses_done_and_points_at_task_complete() {
         let store = store_with_namespace("MyProj").await;
@@ -24831,6 +24800,10 @@ mod tests {
             metadata: json!({ "task": { "status": "open" } }),
         };
         assert_eq!(task_summary("t", &payload, true)["history"], json!([]));
+        // The history takes the count's place, as the docs say.
+        assert!(task_summary("t", &payload, true)
+            .get("history_count")
+            .is_none());
         assert_eq!(
             task_summary("t", &payload, false)["history_count"],
             json!(0)
@@ -27564,6 +27537,22 @@ mod tests {
             entry.get("title_truncated").is_none(),
             "short title must not be flagged: {entry}"
         );
+    }
+
+    /// A long note whose early sentences use curly apostrophes still keeps
+    /// its late ruling clause in the bounded related_rulings preview (kept
+    /// from the removed nudge excerpt test, #1065).
+    #[test]
+    fn truncate_ruling_preview_keeps_a_late_clause_across_curly_apostrophes() {
+        let prefix = "I haven\u{2019}t decided yet. ".repeat(200);
+        let note = format!("{prefix}Owner ruled: keep the late clause.");
+        let (preview, cut) = truncate_ruling_preview(&note, RELATED_RULINGS_TEXT_MAX_BYTES);
+        assert!(cut, "long note must be flagged as truncated");
+        assert!(
+            preview.contains("Owner ruled: keep the late clause."),
+            "bounded preview must keep the late ruling clause: {preview:?}"
+        );
+        assert!(preview.len() <= RELATED_RULINGS_TEXT_MAX_BYTES);
     }
 
     /// A late ruling in a long note must survive the 2048-byte preview cap:
@@ -33040,7 +33029,7 @@ mod tests {
         let this_test = std::thread::current().id();
         let _clear = ClearHook;
         *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Box::new(move |site: &'static str| {
+            Some(std::sync::Arc::new(move |site: &'static str| {
                 if std::thread::current().id() != this_test {
                     return;
                 }
@@ -33569,7 +33558,7 @@ mod tests {
         }
         let _clear = ScanHook;
         *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Box::new(move |site: &'static str| {
+            Some(std::sync::Arc::new(move |site: &'static str| {
                 if site != "scan" || std::thread::current().id() != this_test {
                     return;
                 }
@@ -33658,7 +33647,7 @@ mod tests {
         let this_test = std::thread::current().id();
         let _clear = ClearHook;
         *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Box::new(move |site: &'static str| {
+            Some(std::sync::Arc::new(move |site: &'static str| {
                 if std::thread::current().id() != this_test {
                     return;
                 }
@@ -34628,6 +34617,107 @@ mod tests {
     fn complete_precheck_hook_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A scoped seam stays silent on every other runtime and outside any
+    /// runtime, and still fires for its owner from the test body, a spawned
+    /// task and the blocking pool.
+    #[test]
+    fn scoped_test_hook_fires_only_on_the_runtime_that_set_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SLOT: ScopedTestHookSlot = std::sync::OnceLock::new();
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+        };
+        let (owner, other) = (runtime(), runtime());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        owner.block_on(async {
+            set_scoped_test_hook(
+                &SLOT,
+                Some(Box::new(move |_ns, _id| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })),
+            );
+        });
+
+        other.block_on(async {
+            run_scoped_test_hook(&SLOT, "ns", "id");
+            tokio::task::spawn_blocking(|| run_scoped_test_hook(&SLOT, "ns", "id"))
+                .await
+                .expect("blocking task");
+        });
+        run_scoped_test_hook(&SLOT, "ns", "id");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no bystander runs the hook"
+        );
+
+        owner.block_on(async {
+            run_scoped_test_hook(&SLOT, "ns", "id");
+            tokio::spawn(async { run_scoped_test_hook(&SLOT, "ns", "id") })
+                .await
+                .expect("spawned task");
+            tokio::task::spawn_blocking(|| run_scoped_test_hook(&SLOT, "ns", "id"))
+                .await
+                .expect("blocking task");
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "the owner runs the hook");
+        set_scoped_test_hook(&SLOT, None);
+    }
+
+    /// The stale-read slot is free while its hook runs, so a hook that waits
+    /// never holds another test's read site. A private slot keeps other
+    /// tests out of the probe.
+    #[test]
+    fn stale_read_hook_runs_with_its_slot_released() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SLOT: std::sync::Mutex<Option<StaleReadHook>> = std::sync::Mutex::new(None);
+        let free = std::sync::Arc::new(AtomicBool::new(false));
+        let seen = free.clone();
+        *SLOT.lock().unwrap() = Some(std::sync::Arc::new(move |_site: &'static str| {
+            seen.store(SLOT.try_lock().is_ok(), Ordering::SeqCst);
+        }));
+        run_stale_read_hook_in(&SLOT, "probe");
+        assert!(
+            free.load(Ordering::SeqCst),
+            "the slot is held during the hook"
+        );
+    }
+
+    /// The cleanup seam is scoped the same way: another runtime's cleanup
+    /// passes the seam without running this test's hook.
+    #[tokio::test]
+    async fn clear_phase_hook_fires_only_on_the_runtime_that_set_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _hook_tests = CLEAR_PHASE_HOOK_TESTS.lock().await;
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        set_clear_phase_hook(Some(Box::new(move |_path: &std::path::Path| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })));
+        let _guard = ClearPhaseHookGuard;
+
+        std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(async { run_clear_phase_hook(std::path::Path::new("other")) });
+        })
+        .join()
+        .expect("bystander thread");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no bystander runs the hook"
+        );
+
+        run_clear_phase_hook(std::path::Path::new("mine"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the owner runs the hook");
     }
 
     /// The write phase runs on the blocking pool: an `io::Error` there must be
@@ -45331,6 +45421,7 @@ mod tests {
                 metadata: json!({"access_count": 0}),
             };
             let eligible = golden_rules_among(
+                "global",
                 vec![SearchResult {
                     id: id.to_string(),
                     score: 0.1,
@@ -46043,6 +46134,96 @@ mod tests {
         let b = "r-99999999999999999999999999999998";
         assert_eq!(natural_cmp_id(a, b), Ordering::Greater);
         assert_ne!(natural_cmp_id("x-01", "x-1"), Ordering::Equal);
+    }
+
+    /// Entries whose `snippet` is `n` bytes, for the selection walk tests.
+    fn golden_sized(sizes: &[usize]) -> Vec<Value> {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| json!({"id": format!("g{i}"), "snippet": "x".repeat(*n)}))
+            .collect()
+    }
+
+    #[test]
+    fn select_golden_rules_skips_and_continues() {
+        let entries = golden_sized(&[4000, 4000, 1000]);
+        let sel = select_golden_rules(&entries, |_| false, golden_snippet_bytes, 6500, true);
+        assert_eq!(sel.shown, vec![0, 2]);
+        assert_eq!(sel.deferred, vec![1]);
+        assert!(sel.held.is_empty());
+    }
+
+    #[test]
+    fn select_golden_rules_oversized_first_shown_when_allowed() {
+        let entries = golden_sized(&[9000, 100]);
+        let sel = select_golden_rules(&entries, |_| false, golden_snippet_bytes, 6500, true);
+        assert_eq!(sel.shown, vec![0]);
+        assert_eq!(sel.deferred, vec![1]);
+    }
+
+    #[test]
+    fn select_golden_rules_hard_limit_defers_oversized_first() {
+        let entries = golden_sized(&[9000, 100]);
+        let sel = select_golden_rules(&entries, |_| false, golden_snippet_bytes, 6500, false);
+        assert_eq!(sel.shown, vec![1]);
+        assert_eq!(sel.deferred, vec![0]);
+    }
+
+    #[test]
+    fn select_golden_rules_held_costs_nothing() {
+        let entries = golden_sized(&[6000, 6000, 6000]);
+        let sel = select_golden_rules(
+            &entries,
+            |e| e["id"] == "g0",
+            golden_snippet_bytes,
+            6500,
+            true,
+        );
+        assert_eq!(sel.held, vec![0]);
+        assert_eq!(sel.shown, vec![1]);
+        assert_eq!(sel.deferred, vec![2]);
+    }
+
+    /// On this base claim decorates a banner rule twice (`decorate_content`,
+    /// then `attach_presentation` again); `false` decorates it once.
+    #[test]
+    fn golden_rule_entry_decorates_once() {
+        let banner = "DEPRECATED";
+        let r = SearchResult {
+            id: "g-banner".to_string(),
+            score: 1.0,
+            payload: MemoryPayload {
+                content: "Keep the rule.".to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "pinned": true,
+                    "deprecation": {"status": "deprecated", "superseded_by": "mem-9", "reason": "retired"},
+                }),
+            },
+            evidence: None,
+        };
+        let once = golden_rule_entry(&r, false);
+        let twice = golden_rule_entry(&r, true);
+        let count = |e: &Value| e["snippet"].as_str().unwrap().matches(banner).count();
+        assert_eq!(count(&once), 1, "{once}");
+        assert_eq!(count(&twice), 2, "{twice}");
+        assert!(once["snippet"]
+            .as_str()
+            .unwrap()
+            .ends_with("Keep the rule."));
+        assert_eq!(once["id"], "g-banner");
+        assert!(once.get("deprecation_banner").is_some());
+        // Decoration never reaches the key: both shapes key alike.
+        assert_eq!(golden_rule_meta_key(&once), golden_rule_meta_key(&twice));
+        assert_eq!(
+            golden_rule_meta_key(&twice),
+            crate::context::delivered::delivery_key("g-banner", &metadata_fingerprint(&twice))
+        );
     }
 
     /// F2 (#764 review): the fingerprint is the identity of a memory, not of
@@ -48384,6 +48565,8 @@ mod tests {
         /// in two namespaces would.
         get_many_twin: Option<(String, String, MemoryPayload)>,
         fail_namespaces: bool,
+        /// How many searches `fail_search` or `fail_search_over_limit` refused.
+        search_failures: std::sync::atomic::AtomicUsize,
         /// Fail every vector search.
         fail_search: bool,
         /// Fail every vector search asking for more rows than this.
@@ -48424,6 +48607,7 @@ mod tests {
                 fail_get_many_namespace: None,
                 get_many_twin: None,
                 fail_namespaces: false,
+                search_failures: std::sync::atomic::AtomicUsize::new(0),
                 fail_search: false,
                 fail_search_over_limit: None,
                 report_incomplete_search: false,
@@ -48484,6 +48668,8 @@ mod tests {
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
             if self.fail_search || self.fail_search_over_limit.is_some_and(|max| limit > max) {
+                self.search_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("injected search failure");
             }
             self.inner

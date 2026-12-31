@@ -11,8 +11,7 @@
 //! (same pattern as tests/context/model_test.rs).
 #![allow(dead_code)]
 
-#[path = "../../src/graph_read/related.rs"]
-mod related;
+use neurostrata_core::graph_read::related;
 
 use related::{
     clamp_limit, clamp_max_hops, edge_role, graph_read_related, Direction, EdgeRole, EdgeSpec,

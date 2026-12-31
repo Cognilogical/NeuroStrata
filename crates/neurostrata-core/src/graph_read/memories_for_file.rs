@@ -497,7 +497,7 @@ fn recommended_next_actions_inner(
                 "T_SEED_EDGE",
                 "neurostrata_object_view",
                 &args,
-                &[bridge_id.clone()],
+                std::slice::from_ref(bridge_id),
                 "Cross-domain conceptual bridge: inspect the target before editing.",
                 EXPECTED_SEED_EDGE,
             ));
