@@ -74,21 +74,6 @@ fn current(root: &std::path::Path) -> bool {
     harness_plugins::installed_plugins_ask_daemon(root) != Some(false)
 }
 
-fn set_bundle_time(root: &std::path::Path, harness: &str, at: std::time::SystemTime) {
-    std::fs::File::options()
-        .write(true)
-        .open(bundle_path(root, harness))
-        .unwrap()
-        .set_modified(at)
-        .unwrap();
-}
-
-/// Sets a bundle's modification time to `days` ago.
-fn age_bundle(root: &std::path::Path, harness: &str, days: u64) {
-    let age = std::time::Duration::from_secs(days * 24 * 3600);
-    set_bundle_time(root, harness, std::time::SystemTime::now() - age);
-}
-
 /// A git checkout `main` in `base` with a linked worktree `linked`.
 fn main_and_worktree(base: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let base = dunce::canonicalize(base).unwrap();
@@ -377,11 +362,11 @@ fn an_old_bundle_is_refreshed_in_the_same_write() {
 
 /// A plugin that cannot be refreshed (its bundle is a symlink, which the
 /// installer refuses) still finds its rules. The refresh runs
-/// and warns once in ten minutes, not on each write; once the bundle is
-/// current the lines go.
+/// and warns once in ten minutes, not on each write. The current rules are
+/// saved before and after the bundle is current.
 #[cfg(unix)]
 #[test]
-fn a_failed_refresh_keeps_the_lines() {
+fn a_failed_refresh_still_saves_the_rules() {
     with_store(|store, root| async move {
         let _home = crate::rebac::tests::HomeGuard::empty();
         let logs = crate::util::CapturedLogs::default();
@@ -399,7 +384,7 @@ fn a_failed_refresh_keeps_the_lines() {
         put_old_fields(root);
         claim_from(&store, &id, "s1", root).await;
         let file = stored_session(root);
-        assert_current_lines(&file, "kept");
+        assert_current_lines(&file, "saved");
         assert_other_fields(&file, "claim");
         // The brief stays the claimed task's own, never another task's.
         let brief = file["subagent_prompt_injection"].as_str();
@@ -411,13 +396,13 @@ fn a_failed_refresh_keeps_the_lines() {
 
         note_on(&store, &id, "s1", "Next: write the parser").await;
         let file = stored_session(root);
-        assert_current_lines(&file, "kept");
+        assert_current_lines(&file, "saved");
         assert_eq!(file["handoff_note"], json!("Next: write the parser"));
         complete_with(&store, &id, json!({ "session_id": SID }))
             .await
             .unwrap();
         let file = stored_session(root);
-        assert_current_lines(&file, "kept");
+        assert_current_lines(&file, "saved");
         assert!(file.get("task_id").is_none(), "{file}");
         assert_eq!(codex(), OLD_BUNDLE, "a later write ran the refresh again");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), OLD_BUNDLE);
@@ -463,7 +448,7 @@ fn an_unreadable_bundle_counts_as_old() {
         put_old_fields(root);
         let id = create_task(&store, NS, "the work", 2).await;
         claim_from(&store, &id, "s1", root).await;
-        assert_current_lines(&stored_session(root), "kept");
+        assert_current_lines(&stored_session(root), "saved");
     });
 }
 
@@ -552,10 +537,28 @@ fn a_projects_hermes_plugin_is_checked_and_refreshed() {
     assert_ne!(std::fs::read_to_string(&bridge).unwrap(), OLD_BUNDLE);
 }
 
-/// The runner is what asks for the rules, so an older one beside a current
-/// bundle is an old plugin: refreshed when it can be, else the lines stay.
+/// The Hermes plugin is looked at also when nothing else is installed here.
 #[test]
-fn a_runner_that_cannot_be_written_keeps_the_lines() {
+fn an_old_hermes_plugin_counts_without_the_plugins_folder() {
+    let _home = crate::rebac::tests::HomeGuard::empty();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    assert_eq!(harness_plugins::installed_plugins_ask_daemon(root), None);
+    let bridge = root.join(".hermes/plugins/neurostrata/dist/bridge.mjs");
+    std::fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+    std::fs::write(&bridge, OLD_BUNDLE).unwrap();
+    let asks = || harness_plugins::installed_plugins_ask_daemon(root);
+    assert_eq!(asks(), Some(false));
+    let now = std::time::Instant::now();
+    assert_eq!(harness_plugins::refresh_old_plugins(root, now), Ok(true));
+    assert_eq!(asks(), Some(true));
+}
+
+/// The runner is what asks for the rules, so an older one beside a current
+/// bundle is an old plugin, refreshed when it can be. The rules are saved
+/// either way.
+#[test]
+fn a_runner_that_cannot_be_written_still_saves_the_rules() {
     with_store(|store, root| async move {
         let _home = crate::rebac::tests::HomeGuard::empty();
         let root = root.path();
@@ -575,7 +578,7 @@ fn a_runner_that_cannot_be_written_keeps_the_lines() {
         std::fs::create_dir_all(runner_path(root, "claude")).unwrap();
         put_old_fields(root);
         note_on(&store, &id, "s1", "Next: write the parser").await;
-        assert_current_lines(&stored_session(root), "kept");
+        assert_current_lines(&stored_session(root), "saved");
         let bundle = || std::fs::read_to_string(bundle_path(root, "claude")).unwrap();
         assert_eq!(bundle(), OLD_BUNDLE);
         harness_plugins::auto_install_detected_plugins(
@@ -590,10 +593,11 @@ fn a_runner_that_cannot_be_written_keeps_the_lines() {
     });
 }
 
-/// A linked worktree without plugins is served by the main checkout's: while
-/// those are old, the worktree's lines stay, and nothing there is changed.
+/// A linked worktree without plugins is served by the main checkout's: also
+/// while those are old, the worktree gets its rules, and nothing in the main
+/// checkout is changed.
 #[test]
-fn a_worktree_without_a_bundle_keeps_lines_for_the_main_checkouts_old_plugin() {
+fn a_worktree_without_a_bundle_has_rules_for_the_main_checkouts_old_plugin() {
     with_store(|store, root| async move {
         let _home = crate::rebac::tests::HomeGuard::empty();
         let (main, linked) = main_and_worktree(root.path());
@@ -604,7 +608,7 @@ fn a_worktree_without_a_bundle_keeps_lines_for_the_main_checkouts_old_plugin() {
         claim_from(&store, &id, "s1", &linked).await;
         let file = stored_session(&linked);
         assert_eq!(file["task_id"], json!(id), "{file}");
-        assert_current_lines(&file, "kept");
+        assert_current_lines(&file, "saved");
         assert_eq!(files_under(&main.join(".NeuroStrata")), mains);
 
         put_bundle(&main, "claude", CURRENT_BUNDLE);
@@ -619,9 +623,9 @@ fn a_worktree_without_a_bundle_keeps_lines_for_the_main_checkouts_old_plugin() {
 }
 
 /// The main checkout's copy may be the one that runs, whatever the worktree
-/// has of its own: an old plugin there keeps the worktree's lines.
+/// has of its own: the worktree's file has the rules for an old plugin there.
 #[test]
-fn a_worktree_with_its_own_plugin_keeps_lines_for_the_main_checkouts_old_plugin() {
+fn a_worktree_with_its_own_plugin_has_rules_for_the_main_checkouts_old_plugin() {
     for (own, text) in [
         ("codex", CURRENT_BUNDLE),
         ("codex", OLD_BUNDLE),
@@ -636,13 +640,13 @@ fn a_worktree_with_its_own_plugin_keeps_lines_for_the_main_checkouts_old_plugin(
             put_old_fields(&linked);
             let id = create_task(&store, NS, "the work", 2).await;
             claim_from(&store, &id, "s1", &linked).await;
-            assert_current_lines(&stored_session(&linked), "kept");
+            assert_current_lines(&stored_session(&linked), "saved");
             assert!(current(&linked), "its own plugin");
             // The main checkout's plugin does not hold up a later refresh here.
             put_bundle(&linked, own, OLD_BUNDLE);
             note_on(&store, &id, "s1", "Next: write the parser").await;
             assert!(current(&linked), "its own plugin, again");
-            assert_current_lines(&stored_session(&linked), "kept");
+            assert_current_lines(&stored_session(&linked), "saved");
             assert_eq!(files_under(&main.join(".NeuroStrata")), mains);
 
             // Which checkout is the main one is remembered: with the link
@@ -659,9 +663,9 @@ fn a_worktree_with_its_own_plugin_keeps_lines_for_the_main_checkouts_old_plugin(
 }
 
 /// These harnesses load the plugin once: a running one reads the file until
-/// it is restarted, however long after the refresh that is.
+/// it is restarted, so the current rules are saved after the refresh too.
 #[test]
-fn a_plugin_that_may_still_run_keeps_the_lines() {
+fn a_plugin_that_may_still_run_finds_the_current_rules() {
     with_store(|store, root| async move {
         let _home = crate::rebac::tests::HomeGuard::empty();
         let logs = crate::util::CapturedLogs::default();
@@ -673,21 +677,10 @@ fn a_plugin_that_may_still_run_keeps_the_lines() {
             put_old_fields(&main);
             claim_from(&store, &id, "s1", &main).await;
             assert!(current(&main), "{harness}");
-            let file = stored_session(&main);
-            assert_current_lines(&file, harness);
-            assert_other_fields(&file, harness);
+            assert_rules_saved(&main, Some(&id), harness);
 
             put_old_fields(&linked);
             let args = json!({ "project_root": linked.to_string_lossy() });
-            refresh_session_file_after_memory_mutation(&store, NS, &args).await;
-            assert_current_lines(&stored_session(&linked), harness);
-
-            age_bundle(&main, harness, 6);
-            note_on(&store, &id, "s1", "Next: write the parser").await;
-            assert_current_lines(&stored_session(&main), harness);
-            age_bundle(&main, harness, 8);
-            note_on(&store, &id, "s1", "Next: write the lexer").await;
-            assert_rules_saved(&main, Some(&id), harness);
             refresh_session_file_after_memory_mutation(&store, NS, &args).await;
             assert_rules_saved(&linked, None, harness);
         }
@@ -786,8 +779,8 @@ fn another_projects_plugins_are_not_refreshed() {
     });
 }
 
-/// With no rule lines beside it the note has the section to itself; beside
-/// kept lines it always has its quarter, and never cuts them.
+/// The note gets the whole 4,096 bytes, whatever rule lines stand beside it,
+/// and never cuts them.
 #[test]
 fn the_handoff_note_gets_the_whole_section_budget() {
     with_store(|store, root| async move {
@@ -995,5 +988,112 @@ fn one_failed_session_file_read_never_clears_a_live_claim() {
             );
         }
         assert!(fired >= 3, "only {fired} reads were exercised");
+    });
+}
+
+/// One failed read keeps the lines of the rules it would have answered. A rule
+/// that the other read shows as restricted goes, whichever read failed.
+#[test]
+fn a_failed_read_still_drops_a_rule_that_became_restricted() {
+    for (failing, restricted, kept) in [(NS, "g-a", "p-1"), ("global", "p-1", "g-a")] {
+        with_store(|store, root| async move {
+            let root = root.path();
+            put_rule(&store, NS, "p-1", "pinned rule", json!({ "pinned": true })).await;
+            let args = json!({ "project_root": root.to_string_lossy() });
+            refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+            let before = stored_session(root)["golden_rules"].clone();
+            assert_eq!(before.as_array().unwrap().len(), 3, "{before}");
+
+            let (ns, secret) = if failing == NS {
+                ("global", json!({}))
+            } else {
+                (NS, json!({ "pinned": true }))
+            };
+            let mut secret = secret;
+            secret["visible_to"] = json!(["alice"]);
+            put_rule(&store, ns, restricted, "changed text", secret).await;
+            let mut faulty = FaultStore::new(store.clone());
+            if failing == NS {
+                faulty.fail_pinned_namespace = Some(NS.to_string());
+            } else {
+                faulty.fail_list_namespace = Some(failing.to_string());
+            }
+            let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+            refresh_session_file_after_memory_mutation(&faulty, NS, &args).await;
+            let mut left = before.as_array().unwrap().clone();
+            left.retain(|line| !line.as_str().unwrap().contains(restricted));
+            let file = stored_session(root);
+            assert_eq!(file["golden_rules"], json!(left), "{failing}: {file}");
+            assert!(json!(left).to_string().contains(kept), "{file}");
+        });
+    }
+}
+
+/// A change to a global rule reaches the file of the project it was made from,
+/// found by its root marker. Another project's file waits for its own write.
+#[test]
+fn a_global_change_refreshes_the_callers_project() {
+    with_store(|store, root| async move {
+        let other = git_checkout();
+        for (root, ns) in [(root.path(), NS), (other.path(), "OtherProj")] {
+            let marker = crate::root_marker::RootConfig::new(ns);
+            crate::root_marker::write_new_marker(root, &marker).unwrap();
+        }
+        put_old_fields(root.path());
+        let theirs = json!({ "namespace": "OtherProj", "golden_rules": ["[rule] g-a: old"] });
+        let their_path = session_events::active_session_path(other.path());
+        std::fs::write(&their_path, theirs.to_string()).unwrap();
+        // The proxy stamps the folder the session runs in.
+        let args = json!({ "cwd": root.path().to_string_lossy() });
+        refresh_session_file_after_memory_mutation(&store, "global", &args).await;
+        assert_rules_saved(root.path(), None, "global change");
+        assert_eq!(stored_session(other.path()), theirs);
+    });
+}
+
+/// The plugins read a line as `[<type>] <id>: <text>`: a type that is empty or
+/// holds a bracket or a line break must not hide its rule.
+#[test]
+fn an_odd_memory_type_keeps_its_rule_readable() {
+    with_store(|store, root| async move {
+        for (id, kind) in [
+            ("p-1", ""),
+            ("p-2", "release [v2]"),
+            ("p-3", "a] b"),
+            ("p-4", "two\r\nlines"),
+            ("p-5", " [] "),
+        ] {
+            let payload = MemoryPayload {
+                content: format!("text {id}"),
+                user_id: "kenton".to_string(),
+                memory_type: kind.to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "pinned": true }),
+            };
+            store.upsert(NS, id, vec![0.5; 4], payload).await.unwrap();
+        }
+        let args = json!({ "project_root": root.path().to_string_lossy() });
+        refresh_session_file_after_memory_mutation(&store, NS, &args).await;
+        let file = stored_session(root.path());
+        let lines = file["golden_rules"].as_array().unwrap();
+        // The reader's pattern in plugins/core/index.ts.
+        let reader = regex::Regex::new(r"^\[[^\]]+\] (\S+): ((?s:.+))$").unwrap();
+        for id in ["p-1", "p-2", "p-3", "p-4", "p-5"] {
+            let read = lines.iter().filter_map(|line| {
+                let line = reader.captures(line.as_str().unwrap())?;
+                (&line[1] == id).then(|| line[2].to_string())
+            });
+            assert_eq!(read.collect::<Vec<_>>(), [format!("text {id}")], "{file}");
+        }
+        assert!(!lines
+            .iter()
+            .any(|l| l.as_str().unwrap().contains(['\r', '\n'])));
+        assert!(lines.contains(&json!("[rule] p-1: text p-1")), "{file}");
+        assert!(
+            lines.contains(&json!("[release  v2] p-2: text p-2")),
+            "{file}"
+        );
     });
 }

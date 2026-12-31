@@ -3142,7 +3142,7 @@ fn persist_session_file_dropping_stale(
     persist_session_file_classified(
         project_root,
         namespace,
-        RuleLines::AsTheFileHas,
+        RuleLines::Without(HashSet::new()),
         active_task,
         &scan,
         stale_observed_at,
@@ -3153,8 +3153,10 @@ fn persist_session_file_dropping_stale(
 /// The Golden Rule lines a session-file write leaves, for a plugin that gets
 /// no answer from the daemon and for one from before the plugins asked it.
 enum RuleLines {
-    /// The rules could not be read: the lines stay as the file has them.
-    AsTheFileHas,
+    /// Not all rules could be read: the lines stay as the file has them, but
+    /// not those of these ids, rows that were read and are no longer a Golden
+    /// Rule everyone may read.
+    Without(HashSet<String>),
     /// The project's current rules.
     Current(Vec<Value>),
 }
@@ -3167,23 +3169,29 @@ const SAVED_RULES_NOTICE_MAX_IDS: usize = 20;
 /// counting the rules left out and naming the first of them. The file is
 /// shared, so a restricted rule is never among them.
 async fn saved_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) -> RuleLines {
-    let rules = match try_collect_golden_rules_shown(store, namespace, GoldenReader::Public).await {
-        Ok(rules) => rules,
-        Err(err) => {
-            tracing::warn!(
-                operation = "refresh_active_session",
-                namespace = %namespace,
-                error = %err,
-                "could not read the Golden Rules; the session file keeps the lines it has"
-            );
-            return RuleLines::AsTheFileHas;
+    let (global_rows, proj_rows, failure) =
+        read_golden_rule_rows_noting_failure(store, namespace, None).await;
+    // The failed read is already logged.
+    let read: Option<HashSet<String>> = failure.map(|_| {
+        let rows = global_rows.iter().chain(&proj_rows);
+        rows.map(|r| r.id.clone()).collect()
+    });
+    let public = golden_rule_candidates(global_rows, proj_rows, GoldenReader::Public);
+    if let Some(mut not_public) = read {
+        for rule in &public {
+            not_public.remove(&rule.id);
         }
-    };
+        return RuleLines::Without(not_public);
+    }
+    let rules = golden_rules_deduped(public);
     let whole: Vec<Value> = rules
         .iter()
         .map(|r| {
             let text = r.payload.content.replace('\n', " ");
-            json!(format!("[{}] {}: {text}", r.payload.memory_type, r.id))
+            // The plugins read the type up to the first `]`, and need one.
+            let kind = r.payload.memory_type.replace(['[', ']', '\r', '\n'], " ");
+            let kind = Some(kind.trim()).filter(|kind| !kind.is_empty());
+            json!(format!("[{}] {}: {text}", kind.unwrap_or("rule"), r.id))
         })
         .collect();
     let chosen = select_golden_rules(
@@ -3654,10 +3662,26 @@ fn persist_session_file_classified(
         active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
     }
 
-    if let RuleLines::Current(lines) = rule_lines {
-        active.insert("golden_rules".to_string(), Value::Array(lines));
-        // An older daemon's list of which rule each line was.
-        active.remove("golden_rule_sources");
+    match rule_lines {
+        RuleLines::Current(lines) => {
+            active.insert("golden_rules".to_string(), Value::Array(lines));
+            // An older daemon's list of which rule each line was.
+            active.remove("golden_rule_sources");
+        }
+        RuleLines::Without(ids) => {
+            if let Some(Value::Array(lines)) = active.get_mut("golden_rules") {
+                let before = lines.len();
+                lines.retain(|line| {
+                    let line = line.as_str().and_then(|line| line.split_once("] "));
+                    let id = line.and_then(|(_, rest)| rest.split_once(": "));
+                    !id.is_some_and(|(id, _)| ids.contains(id))
+                });
+                if lines.len() < before {
+                    // It numbers the lines, so it no longer fits them.
+                    active.remove("golden_rule_sources");
+                }
+            }
+        }
     }
     match handoff
         .map(|note| truncate_bytes(&note.replace('\n', " "), SESSION_START_SECTION_MAX_BYTES))
@@ -5934,8 +5958,28 @@ async fn refresh_handoff_after_note(
 /// again, and an expired one makes the session's end and compaction reports be
 /// refused. Resolves candidate roots like task_update:
 /// explicit root arg plus the namespace registry root, deduped, then applies
-/// the same denied/authorized guards before writing.
+/// the same denied/authorized guards before writing. A change in `global` also
+/// refreshes the project the call came from, named by its root marker; other
+/// projects' files follow with their own next write.
 pub(crate) async fn refresh_session_file_after_memory_mutation(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    arguments: &Value,
+) {
+    refresh_session_files_of(store, namespace, arguments).await;
+    if namespace == "global" {
+        let root = explicit_root_arg(arguments).map(std::path::Path::new);
+        let marker = root.and_then(|root| crate::root_marker::find_root_marker(root).ok()?);
+        if let Some(project) = marker.map(|found| found.config.namespace) {
+            if project != "global" {
+                refresh_session_files_of(store, &project, arguments).await;
+            }
+        }
+    }
+}
+
+/// [`refresh_session_file_after_memory_mutation`] for the files of `namespace`.
+async fn refresh_session_files_of(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     arguments: &Value,
@@ -19027,7 +19071,7 @@ mod tests {
     /// The pre-push hook's `--pushed` leg, run through Git's bash against a
     /// stub `neurostrata-mcp` that logs every call.
     mod pre_push_hook_pushed;
-    /// Golden Rules in the session file: none, unless an old plugin reads them.
+    /// Golden Rules in the session file: the project's current public ones.
     mod session_rules_tests;
 
     /// A store whose `namespace` already holds one rule, so the namespace
@@ -35830,7 +35874,7 @@ mod tests {
         super::persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            RuleLines::AsTheFileHas,
+            RuleLines::Without(Default::default()),
             None,
             &super::SessionClaimScan {
                 stale: Vec::new(),
@@ -35984,7 +36028,7 @@ mod tests {
         persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            RuleLines::AsTheFileHas,
+            RuleLines::Without(Default::default()),
             Some(("t-sub", &taken)),
             &SessionClaimScan {
                 stale: Vec::new(),
