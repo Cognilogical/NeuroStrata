@@ -118,6 +118,9 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
     # Hermes ignores the reply of on_session_start: its text waits here for the
     # session's first pre_llm_call.
     held: dict[str | None, str] = {}
+    # Sessions whose start was reported. Hermes calls no on_session_start when a
+    # session is resumed, so its first prompt here reports that.
+    started: set[str | None] = {None}
 
     def make_handler(hook_name: str, op: str, bridge_hook: str, is_guard: bool):
         def handler(event: dict[str, Any] | None = None, **kwargs: Any):
@@ -170,10 +173,16 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             start = held.pop(session_id, None) if hook_name == "pre_llm_call" else None
             if start is not None:
                 bridge_payload["payload"]["start_context"] = start
+            resumed = hook_name == "pre_llm_call" and session_id not in started
+            if resumed:
+                bridge_payload["payload"]["resumed"] = True
+            if hook_name in ("on_session_start", "pre_llm_call"):
+                started.add(session_id)
             if hook_name == "on_session_start":
                 held[session_id] = ""
             elif hook_name == "on_session_finalize":
                 held.pop(session_id, None)
+                started.difference_update({session_id} - {None})
             result = call_bridge(
                 bridge_payload,
                 project_root,
@@ -182,6 +191,8 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             if not result.get("ok"):
                 if start is not None:
                     held[session_id] = start
+                if resumed:
+                    started.discard(session_id)
                 err = result.get("error") or {}
                 code = str(err.get("code") or result.get("code") or "BRIDGE_ERROR")
                 message = str(err.get("message") or result.get("message") or "bridge error")

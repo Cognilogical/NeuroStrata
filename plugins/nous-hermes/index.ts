@@ -114,6 +114,16 @@ async function hermesPromptText(
   const held = payload.start_context
   const first =
     held !== undefined || hermesAsRecord(payload.event).is_first_turn === true
+  // The daemon marked a resumed session as ended, and records what it is shown
+  // only after a start. `resume` keeps what the conversation holds.
+  const note =
+    payload.resumed === true
+      ? await lifecycleHookStep('SessionStart', {
+          hook_event_name: 'SessionStart',
+          session_id: ids.session_id,
+          source: 'resume'
+        })
+      : hermesAsString(held)
   const cycle =
     scope && (await runWorkingSetContextCycle(scope, undefined, false))
   return withHookRules(
@@ -124,7 +134,7 @@ async function hermesPromptText(
     // The shim ends this hook after 3 s: half of a start's own time.
     performance.now() - 1500,
     {
-      note: hermesAsString(held),
+      note,
       frame: async (fits) =>
         scope && cycle
           ? workingSetInjection(scope, cycle, {

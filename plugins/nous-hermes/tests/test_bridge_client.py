@@ -247,6 +247,33 @@ class TestShimStartText(unittest.TestCase):
         self.assertEqual(starts, [None, None, "session_start text", None])
 
 
+class TestShimResume(unittest.TestCase):
+    """Hermes calls no on_session_start when a session goes on."""
+
+    def test_first_prompt_without_a_start_is_marked_as_resumed_once(self):
+        hooks = {}
+        ctx = MagicMock()
+        ctx.register_hook = lambda name, callback: hooks.__setitem__(name, callback)
+        nous_hermes_shim.register(ctx, config={})
+        marks = []
+        replies = [{"ok": False}] + [{"ok": True, "result": {}}] * 9
+
+        def bridge(payload, *_, **__):
+            marks.append(payload["payload"].get("resumed"))
+            return replies.pop(0)
+
+        with patch.object(nous_hermes_shim, "call_bridge", side_effect=bridge):
+            for _ in range(3):
+                hooks["pre_llm_call"](session_id="old")
+            hooks["on_session_start"](session_id="new")
+            hooks["pre_llm_call"](session_id="new")
+            hooks["on_session_finalize"](session_id="old")
+            hooks["pre_llm_call"](session_id="old")
+            hooks["pre_llm_call"]()
+        # The first call failed, so the second is marked too.
+        self.assertEqual(marks, [True, True, None, None, None, None, True, None])
+
+
 class TestShimNodeMissingBehavior(unittest.TestCase):
     """Test fail-closed for guard hooks and fail-soft for non-guard hooks."""
 

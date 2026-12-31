@@ -320,23 +320,48 @@ adapterRulesTests(hermesRules)
 const { runner, event, text } = hermesRules
 const withHooks = hookRunnerHost({ runner, event })
 
+/** Four rules too long for one prompt, and a claimed task: after an end the
+ *  daemon records nothing until the session's next start. */
+function claimedWithLongRules(state) {
+  state.holdsClaim = true
+  const { answer } = state
+  state.answer = (args) =>
+    state.reports.at(-1)?.kind === 'end'
+      ? {
+          ...answer({ ...args, stateless: true }),
+          give_backs_applied: true,
+          tracked: false
+        }
+      : answer(args)
+  state.rules = [1, 2, 3, 4].map((k) => ({
+    id: `rule-${k}`,
+    text: `long ${k} ${'x'.repeat(4000)}`
+  }))
+}
+
+test('a resumed session goes on where it was: owed and corrected rules come once', () =>
+  withHooks(async ({ state, hook }) => {
+    claimedWithLongRules(state)
+    await hook('on_session_start')
+    let shown = text(await hook('first pre_llm_call'))
+    shown += text(await hook('pre_llm_call'))
+    await hook('on_session_finalize')
+    // Hermes calls no on_session_start for `-c`; the shim marks the prompt.
+    const payload = { resumed: true, event: { is_first_turn: false } }
+    shown += text(await hook('pre_llm_call', { payload }))
+    const { kind, reason } = state.reports.at(-1)
+    assert.deepEqual([kind, reason], ['start', 'resume'])
+    for (let k = 0; k < 2; k++) shown += text(await hook('pre_llm_call'))
+    for (const rule of state.rules)
+      assert.equal(shown.split(rule.text).length - 1, 1, rule.id)
+    state.rules[2] = { id: 'rule-3', text: `new 3 ${'y'.repeat(4000)}` }
+    shown = text(await hook('pre_llm_call')) + text(await hook('pre_llm_call'))
+    assert.equal(shown.split(state.rules[2].text).length - 1, 1)
+  }))
+
 test('with a claimed task, rules too long for one prompt all come with later prompts', () =>
   withHooks(async ({ state, hook }) => {
-    // As the daemon: after an end it records nothing until the next start.
-    state.holdsClaim = true
-    const { answer } = state
-    state.answer = (args) =>
-      state.reports.at(-1)?.kind === 'end'
-        ? {
-            ...answer({ ...args, stateless: true }),
-            give_backs_applied: true,
-            tracked: false
-          }
-        : answer(args)
-    state.rules = [1, 2, 3, 4].map((k) => ({
-      id: `rule-${k}`,
-      text: `long ${k} ${'x'.repeat(4000)}`
-    }))
+    claimedWithLongRules(state)
     await hook('on_session_start')
     let shown = ''
     for (let prompt = 0; prompt < 5; prompt++) {

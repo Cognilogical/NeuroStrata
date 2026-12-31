@@ -2746,6 +2746,15 @@ const HOSTS_WITH_SILENT_HOOKS = new Set([
   'Pi'
 ])
 let noteWanted = false
+/** Event ids of starts that this process sent and left in the queue for a hook
+ *  that shows their note. */
+const startsKept = new Set<string>()
+/** Whether a note that comes now has to wait for another hook. */
+const noteWaits = (sessionId: string): boolean =>
+  startHandoffsTaken.has(sessionId) ||
+  (perEventProcess() &&
+    !noteWanted &&
+    HOSTS_WITH_SILENT_HOOKS.has(activeHarnessName ?? ''))
 
 /** In-flight start reports per session so the first context hook can wait for
  *  the start handoffs instead of polling. */
@@ -2976,11 +2985,10 @@ function rememberStartHandoffs(
   }
   if (body.kind !== 'start' || !result.ok) return true
   const text = renderHandoffs(result.handoffs)
-  const unseen =
-    perEventProcess() &&
-    !noteWanted &&
-    HOSTS_WITH_SILENT_HOOKS.has(activeHarnessName ?? '')
-  if (text && (unseen || startHandoffsTaken.has(body.session_id))) return false
+  if (text && noteWaits(body.session_id)) {
+    if (body.event_id) startsKept.add(body.event_id)
+    return false
+  }
   if (text) startHandoffsToShow.set(body.session_id, text)
   return true
 }
@@ -4019,6 +4027,10 @@ export class NeuroStrataMCPClient {
     // tokened client. Legacy no-auth entries are accepted only for no-token
     // clients (cannot bypass a real token binding).
     for (const e of [...mine, ...others]) {
+      if (startsKept.has(e.id) && noteWaits(e.body.session_id)) {
+        this.flushDue = true
+        return isOwn(e) ? 'own' : 'others'
+      }
       const failed = this.failedReports.get(e.id)
       if (failed && (!isOwn(e) || (failed.hung && !newId))) {
         this.flushDue = true
@@ -9928,9 +9940,9 @@ export async function lateStartHandoffs(
 ): Promise<string> {
   if (!sessionId || !mcpClient) return ''
   if (!mcpClient.hangs)
-    await besideSlowCall(
-      mcpClient.flushSessionEvents(effectiveProjectRoot(config), sessionId)
-    ).catch(() => {})
+    await besideSlowCall(mcpClient.flushOwnSessionEvents(sessionId)).catch(
+      () => {}
+    )
   return takeStartHandoffs(sessionId) ?? ''
 }
 
@@ -11935,6 +11947,7 @@ export function resetClientForTesting(): void {
   heldRules.clear()
   startHandoffsToShow.clear()
   startHandoffsTaken.clear()
+  startsKept.clear()
   noteWanted = false
   pendingStartReports.clear()
   startReportsStarted.clear()
@@ -14811,12 +14824,16 @@ export async function lifecycleHookStep(
 ): Promise<string> {
   try {
     const lower = name.toLowerCase()
-    if (ourCursorHookRuns(event)) {
+    const ends = lower === 'sessionend' || lower === 'precompact'
+    if (!ends && ourCursorHookRuns(event)) {
       const session = lifecycleSession(event)
       if (session) startHandoffsTaken.add(session)
       if (lower === 'sessionstart') return ''
     }
-    if (lower === 'sessionend' || lower === 'precompact') {
+    if (ends) {
+      // No later hook needs the note of a start that still waits, and the
+      // report behind it has to go out.
+      noteWanted = true
       await writeSessionHandoff({ ...event, hook_event_name: name }, env)
       return ''
     }

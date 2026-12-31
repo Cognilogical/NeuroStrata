@@ -11,6 +11,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync
 } from 'node:fs'
@@ -325,6 +326,36 @@ test('what Cursor may drop from its start comes again after the first tool call'
     }
     const next = await hook('postToolUse')
     assert.deepEqual([count(next, RULE), count(next, 'Carry on')], [0, 0])
+  }))
+
+test('a start whose note waits is sent once by each hook', () =>
+  withHooks(async ({ state, hook }) => {
+    note(state)
+    await hook('sessionStart')
+    await hook('preToolUse', {
+      tool_name: 'write_file',
+      tool_input: { file_path: 'a.txt', content: 'x' }
+    })
+    assert.deepEqual(
+      state.reports.map(({ kind }) => kind),
+      ['start', 'start']
+    )
+    assert.equal(count(await hook('postToolUse'), 'Carry on'), 1)
+  }))
+
+test('an end or compaction does not wait behind a start whose note was not shown', () =>
+  withHooks(async ({ state, hook, sessionFile }) => {
+    note(state)
+    await hook('sessionStart')
+    await hook('sessionEnd')
+    assert.equal(state.reports.at(-1).kind, 'end')
+    const { pending_events: queued } = JSON.parse(
+      readFileSync(sessionFile, 'utf8')
+    )
+    assert.deepEqual(queued ?? [], [])
+    await hook('sessionStart')
+    await hook('preCompact')
+    assert.equal(state.reports.at(-1).kind, 'compact')
   }))
 
 const CLAUDE = join(HERE, '..', 'claude', 'cli-hook.mjs')

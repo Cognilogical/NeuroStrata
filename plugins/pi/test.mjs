@@ -342,3 +342,32 @@ export const lateStartHandoffs = undefined
     const reply = await run('before_agent_start', piPrompt())
     assert.match(reply.message.content, /NeuroStrata Active Context/)
   }))
+
+test('a start report that hangs holds up one prompt at most, and its note still comes', () =>
+  withDaemon(async (host) => {
+    const { state, sessionFile } = host
+    const golden_rules = ['[rule] rule-1: the saved rule']
+    writeFileSync(
+      sessionFile,
+      JSON.stringify({ namespace: 'hook-rules', golden_rules })
+    )
+    const handoffs = [{ task_id: 't-1', note: 'Carry on' }]
+    state.reportReply = { ok: true, handoffs }
+    state.stallReports = true
+    const run = piIn(host)
+    await run('session_start', { reason: 'startup' })
+    await run('before_agent_start', piPrompt())
+    const began = performance.now()
+    const second = await run('before_agent_start', piPrompt())
+    const took = performance.now() - began
+    assert.ok(took < 700, `${took} ms`)
+    assert.match(second.systemPrompt, /claim a task first/)
+    state.stallReports = false
+    let shown = ''
+    for (let k = 0; k < 4; k++) {
+      await new Promise((done) => setTimeout(done, 500))
+      const reply = await run('before_agent_start', piPrompt())
+      shown += reply.message?.content ?? ''
+    }
+    assert.equal(shown.split('Carry on').length - 1, 1)
+  }))
