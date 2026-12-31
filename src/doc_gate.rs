@@ -344,29 +344,32 @@ pub fn evaluate_doc_gate_at(
     let Some(at) = at else {
         return evaluate_docs(root, root, changed_paths_override, None);
     };
-    let copy = match committed_docs_copy(root, &at.rev) {
-        Ok(copy) => copy,
-        Err(detail) => {
-            use crate::workflow::connector::WorkflowConnector as _;
-            return DocGateReport {
-                passed: false,
-                connector_id: crate::workflow::connector::GitWorkflowConnector
-                    .connector_id()
-                    .to_string(),
-                checked_tiers: 0,
-                checked_rules: 0,
-                changed_paths: Vec::new(),
-                violations: vec![DocViolation {
-                    rule_id: "pushed_ref".to_string(),
-                    kind: "docs_unreadable".to_string(),
-                    path: at.rev.clone(),
-                    detail,
-                }],
-            };
+    let refuse = |detail: String| {
+        use crate::workflow::connector::WorkflowConnector as _;
+        DocGateReport {
+            passed: false,
+            connector_id: crate::workflow::connector::GitWorkflowConnector
+                .connector_id()
+                .to_string(),
+            checked_tiers: 0,
+            checked_rules: 0,
+            changed_paths: Vec::new(),
+            violations: vec![DocViolation {
+                rule_id: "pushed_ref".to_string(),
+                kind: "docs_unreadable".to_string(),
+                path: at.rev.clone(),
+                detail,
+            }],
         }
     };
-    // The doc gate applies only to a commit that carries a manifest.
-    if !copy.path().join("docs").join("manifest.json").is_file() {
+    let (copy, symlinks) = match committed_docs_copy(root, &at.rev) {
+        Ok(copy) => copy,
+        Err(detail) => return refuse(detail),
+    };
+    // The doc gate applies only to a commit that carries a manifest; a
+    // symlinked manifest counts as one, and is refused below.
+    let manifest_link = symlinks.iter().any(|p| p == "docs/manifest.json");
+    if !manifest_link && !copy.path().join("docs").join("manifest.json").is_file() {
         use crate::workflow::connector::WorkflowConnector as _;
         return DocGateReport {
             passed: true,
@@ -378,6 +381,12 @@ pub fn evaluate_doc_gate_at(
             changed_paths: Vec::new(),
             violations: Vec::new(),
         };
+    }
+    if let Some(link) = symlinks.first() {
+        return refuse(format!(
+            "'{link}' at {} is a symlink; the doc check does not follow symlinks in a pushed commit: commit the file itself",
+            at.rev
+        ));
     }
     let mut report = evaluate_docs(root, copy.path(), changed_paths_override, Some(at));
     // Report paths as the repository's, not the temporary copy's.
@@ -393,10 +402,11 @@ pub fn evaluate_doc_gate_at(
 
 /// A temporary folder holding `rev`'s committed `docs/` tree. A file is
 /// copied as is and a submodule becomes an empty folder, so the layout checks
-/// still see it. A symlink refuses: following it inside a commit has many
-/// cases (folders, links out of the repository, git errors) and no docs tree
-/// uses one. Err names the refusal.
-fn committed_docs_copy(root: &Path, rev: &str) -> Result<tempfile::TempDir, String> {
+/// still see it. A symlink is not followed (following one inside a commit has
+/// many cases: folders, links out of the repository, git errors; main's docs
+/// tree has none): its path is returned so the caller can refuse it when the
+/// doc gate applies. Err names what git could not do.
+fn committed_docs_copy(root: &Path, rev: &str) -> Result<(tempfile::TempDir, Vec<String>), String> {
     let listing = git_stdout(
         root,
         &["ls-tree", "-r", "-z", "--full-tree", rev, "--", "docs"],
@@ -404,6 +414,7 @@ fn committed_docs_copy(root: &Path, rev: &str) -> Result<tempfile::TempDir, Stri
     .ok_or_else(|| format!("git could not list docs/ at {rev}"))?;
     let dir = tempfile::tempdir().map_err(|e| format!("no temporary folder for docs/: {e}"))?;
     let mut blobs: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut symlinks: Vec<String> = Vec::new();
     for record in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         let record = String::from_utf8_lossy(record);
         let Some((meta, path)) = record.split_once('\t') else {
@@ -420,11 +431,7 @@ fn committed_docs_copy(root: &Path, rev: &str) -> Result<tempfile::TempDir, Stri
         let mut meta = meta.split(' ');
         let (mode, kind, sha) = (meta.next(), meta.next(), meta.next());
         match (mode, kind, sha) {
-            (Some("120000"), _, _) => {
-                return Err(format!(
-                    "'{path}' at {rev} is a symlink; the doc check does not follow symlinks in a pushed commit: commit the file itself"
-                ))
-            }
+            (Some("120000"), _, _) => symlinks.push(path.to_string()),
             (_, Some("blob"), Some(sha)) => blobs.push((sha.to_string(), dest)),
             (_, Some("commit"), _) => {
                 std::fs::create_dir_all(&dest).map_err(|e| format!("copying '{path}': {e}"))?
@@ -433,7 +440,7 @@ fn committed_docs_copy(root: &Path, rev: &str) -> Result<tempfile::TempDir, Stri
         }
     }
     write_blobs(root, &blobs).ok_or_else(|| format!("git could not read docs/ at {rev}"))?;
-    Ok(dir)
+    Ok((dir, symlinks))
 }
 
 /// Writes each blob to its path, reading them all through one `git cat-file
@@ -1430,6 +1437,12 @@ mod tests {
         let link = head_sha(root);
         assert_eq!(kinds(&link), vec!["docs_unreadable".to_string()]);
 
+        // Without a manifest the doc gate does not apply, symlink or not.
+        run_git(root, &["rm", "-q", "docs/manifest.json"]);
+        run_git(root, &["commit", "-q", "-m", "no manifest"]);
+        let unmanaged = head_sha(root);
+        assert_eq!(kinds(&unmanaged), Vec::<String>::new());
+
         // The target doc's path holds a submodule: the doc is missing.
         run_git(root, &["checkout", "-q", &base_branch]);
         run_git(root, &["checkout", "-q", "-b", "module"]);
@@ -1463,7 +1476,7 @@ mod tests {
         run_git(root, &["commit", "-q", "-m", "module at the doc's path"]);
         let module = head_sha(root);
         run_git(root, &["checkout", "-q", "-f", &base_branch]);
-        let copy = committed_docs_copy(root, &module).unwrap();
+        let (copy, _) = committed_docs_copy(root, &module).unwrap();
         assert!(copy
             .path()
             .join("docs")
