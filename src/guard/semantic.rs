@@ -134,9 +134,9 @@ impl SemanticEvaluator {
     /// a store holding such rules will see rejections it did not see before.
     ///
     /// Cost: one store turn and one scan for both namespaces and both rule
-    /// types (on `LadybugStore`, plus a shadow-check lookup per type when
-    /// generation-scoped rows are listed; another store may list them one at
-    /// a time).
+    /// types (on `LadybugStore`, plus a shadow check per type when
+    /// generation-scoped rows are listed, as in `list`; another store may
+    /// list them one at a time).
     /// The scan reads every row of the table, so its cost grows with the
     /// store's size more than with the number of rules it returns. It
     /// projects no embedding column, unlike the general `search` call this
@@ -158,7 +158,7 @@ impl SemanticEvaluator {
     /// the guard waits for the store once.
     ///
     /// A read that finds the store turn busy is retried within `retry`, the
-    /// window the caller shares with its other reads. Still busy after that
+    /// caller's window for this one read. Still busy after that
     /// is an error: the validator rejects on it.
     pub async fn candidate_rules_within(&self, retry: BusyRetry) -> Result<Vec<BehavioralRule>> {
         // A rule's expiry is judged at the time the guard started reading,

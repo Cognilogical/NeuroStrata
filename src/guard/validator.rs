@@ -141,8 +141,9 @@ impl GuardValidator {
             .await
     }
 
-    /// [`Self::validate`] for a caller that already read the store in this
-    /// call: its rule reads share the caller's busy-retry window.
+    /// [`Self::validate`] with the caller's busy-retry window for its one rule
+    /// read. A caller that already holds the rule listings passes them to
+    /// [`Self::validate_listed`] instead of reading again.
     pub(crate) async fn validate_within(
         &self,
         action_type: &str,

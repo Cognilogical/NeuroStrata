@@ -1977,7 +1977,9 @@ pub(super) fn list_rows_in(
         // The filter ran before the dedup above, so a row can survive it
         // while a newer active generation of the same bare id, the row the
         // unfiltered list keeps, did not. Drop those rows: a filtered list
-        // is the unfiltered list's rows that match, never a shadowed one.
+        // is the unfiltered list's rows that match, never one a strictly newer
+        // active twin shadows. (Twins of equal generation are both kept by a
+        // filtered list and one of them by the unfiltered list, as before.)
         // A typed scope is checked one type at a time, as a listing of that
         // type alone would be.
         if filtered && !best_by_bare.is_empty() {

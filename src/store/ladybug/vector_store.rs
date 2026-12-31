@@ -1152,8 +1152,9 @@ impl VectorStore for LadybugStore {
     /// `list(namespace, None, Some(memory_type))` returns: `list_rows_in`
     /// gives each namespace its own generation filter and dedups and
     /// shadow-checks each type on its own, as a listing of that type alone
-    /// would (a shadow-check lookup per type, only when generation-scoped rows
-    /// were listed). A repeated pair gets its own copy of the rows.
+    /// would (a shadow check per type, only when generation-scoped rows were
+    /// listed; it may run more than one query, as in `list`). A repeated
+    /// pair gets its own copy of the rows.
     async fn list_typed_pairs(
         &self,
         pairs: &[(&str, &str)],
@@ -1165,54 +1166,61 @@ impl VectorStore for LadybugStore {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
-        self.with_conn(move |conn| {
-            // One scope per namespace, with the distinct types asked of it.
-            // `_quarantine` is reachable only through the explicit recovery
-            // path, as in `list_rows_where`: its pairs get empty listings.
-            let mut scopes: Vec<super::generations::ListScope> = Vec::new();
-            for (namespace, memory_type) in &pairs {
-                if namespace == QUARANTINE_NAMESPACE {
-                    continue;
-                }
-                let at = match scopes.iter().position(|s| s.namespace == *namespace) {
-                    Some(at) => at,
-                    None => {
-                        scopes.push(super::generations::ListScope {
-                            namespace: namespace.clone(),
-                            memory_types: Vec::new(),
-                        });
-                        scopes.len() - 1
+        let asked = pairs.clone();
+        let listed = self
+            .with_conn(move |conn| {
+                let pairs = asked;
+                // One scope per namespace, with the distinct types asked of it.
+                // `_quarantine` is reachable only through the explicit recovery
+                // path, as in `list_rows_where`: its pairs get empty listings.
+                let mut scopes: Vec<super::generations::ListScope> = Vec::new();
+                for (namespace, memory_type) in &pairs {
+                    if namespace == QUARANTINE_NAMESPACE {
+                        continue;
                     }
-                };
-                if !scopes[at].memory_types.contains(memory_type) {
-                    scopes[at].memory_types.push(memory_type.clone());
-                }
-            }
-            let listed = super::generations::list_rows_in(conn, &scopes, Vec::new())?;
-            let out = pairs
-                .iter()
-                .map(|(namespace, memory_type)| {
-                    let rows = scopes
-                        .iter()
-                        .position(|s| s.namespace == *namespace)
-                        .map(|at| {
-                            listed[at]
-                                .iter()
-                                .filter(|r| r.payload.memory_type == *memory_type)
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    crate::traits::TypedListing {
-                        namespace: namespace.clone(),
-                        memory_type: memory_type.clone(),
-                        rows,
+                    let at = match scopes.iter().position(|s| s.namespace == *namespace) {
+                        Some(at) => at,
+                        None => {
+                            scopes.push(super::generations::ListScope {
+                                namespace: namespace.clone(),
+                                memory_types: Vec::new(),
+                            });
+                            scopes.len() - 1
+                        }
+                    };
+                    if !scopes[at].memory_types.contains(memory_type) {
+                        scopes[at].memory_types.push(memory_type.clone());
                     }
-                })
-                .collect();
-            Ok(out)
-        })
-        .await
+                }
+                let listed = super::generations::list_rows_in(conn, &scopes, Vec::new())?;
+                let namespaces: Vec<String> = scopes.into_iter().map(|s| s.namespace).collect();
+                Ok((namespaces, listed))
+            })
+            .await?;
+        // Split the rows per pair after the turn is released, so the copies
+        // a repeated pair needs never hold up other callers.
+        let (namespaces, listed) = listed;
+        Ok(pairs
+            .iter()
+            .map(|(namespace, memory_type)| {
+                let rows = namespaces
+                    .iter()
+                    .position(|n| n == namespace)
+                    .map(|at| {
+                        listed[at]
+                            .iter()
+                            .filter(|r| r.payload.memory_type == *memory_type)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                crate::traits::TypedListing {
+                    namespace: namespace.clone(),
+                    memory_type: memory_type.clone(),
+                    rows,
+                }
+            })
+            .collect())
     }
 
     async fn list_pinned(&self, namespace: &str) -> Result<Vec<SearchResult>> {

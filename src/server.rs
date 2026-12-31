@@ -16372,8 +16372,9 @@ async fn handle_guard_validate(
     handle_guard_validate_within(arguments, store, embedder, bus, retry).await
 }
 
-/// [`handle_guard_validate`] with `retry` as the one window for every busy
-/// read of the call, the task list and the rules.
+/// [`handle_guard_validate`] with `retry` as the window for the call's one
+/// store read (the tasks and the rules of a mutating call, the rules of an
+/// exempt one).
 async fn handle_guard_validate_within(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -18336,6 +18337,31 @@ mod tests {
         assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
         assert!(
             reply.contains("Zero-Action Start check failed: store error: the read did not return the task listing"),
+            "{reply}"
+        );
+    }
+
+    /// A mutating call whose read fails on a rule listing, after its task
+    /// listing was read, rejects with the Zero-Action Start text: the tasks
+    /// and the rules are one read, so any part failing fails it.
+    #[tokio::test]
+    async fn guard_validate_rejects_a_write_when_a_rule_listing_fails() {
+        use crate::guard::testkit::{ListFailure, MockStore};
+        let mock = Arc::new(MockStore::new());
+        mock.fail_list("global", "guard_rule", ListFailure::Other, usize::MAX);
+        let args = serde_json::json!({
+            "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+        });
+        let reply = handle_guard_validate(
+            args,
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(
+            reply.contains("Zero-Action Start check failed: store error: mock list failure"),
             "{reply}"
         );
     }
