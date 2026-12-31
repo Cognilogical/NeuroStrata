@@ -26,8 +26,6 @@ use super::escape_ladybug_string;
 use super::exact_target_exists;
 use super::hygiene_meta_archived;
 use super::resolve_target_on_write;
-use super::short_id_names_one;
-use super::short_id_names_one_by;
 use super::Connection;
 use super::HashMap;
 use super::HashSet;
@@ -673,4 +671,33 @@ pub(super) fn plan_hygiene_row(
             dangling: dangling_changed,
         });
     }
+}
+
+/// The fewest bytes a short id needs to name a row.
+pub(super) const SHORT_ID_MIN_BYTES: usize = 7;
+
+/// The short-id rule: a short id names a row when it is at least
+/// `SHORT_ID_MIN_BYTES` long and exactly one known id starts with it.
+/// `count_starting_with` counts the known ids that start with it; a count
+/// stopped at 2 is enough. It is not called for a short id that is too short.
+pub(super) fn short_id_names_one_by(
+    short_id: &str,
+    count_starting_with: impl FnOnce(&str) -> usize,
+) -> bool {
+    short_id.len() >= SHORT_ID_MIN_BYTES && count_starting_with(short_id) == 1
+}
+
+/// `short_id_names_one_by` over a set of known ids. The ids that start with
+/// the short id sort together right after it, so two looks are enough.
+pub(super) fn short_id_names_one(
+    known_ids: &std::collections::BTreeSet<String>,
+    short_id: &str,
+) -> bool {
+    short_id_names_one_by(short_id, |short_id| {
+        known_ids
+            .range(short_id.to_string()..)
+            .take_while(|id| id.starts_with(short_id))
+            .take(2)
+            .count()
+    })
 }

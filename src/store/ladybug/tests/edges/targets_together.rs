@@ -833,12 +833,12 @@ async fn a_row_with_no_namespace_is_judged_as_get_reads_it() {
     assert_eq!(types.get("x"), Some(&alone.memory_type));
 }
 
-/// A failed type read keeps the engine's message, so a full buffer pool
-/// still gets its advice where the failure is reported, as `get` does.
+/// A failed type read keeps the engine's message, and its warning adds the
+/// advice for a full buffer pool, as `get` does.
 #[tokio::test]
 async fn a_failed_type_read_keeps_its_cause() {
     let store = retired_test_store().await;
-    let (nodes, unread) = store
+    let got = store
         .with_conn(|conn| {
             let ids: std::collections::BTreeSet<String> = ["target".to_string()].into();
             let full = |_: &Connection, _: &[&str]| -> Result<HashMap<String, LinkedNode>> {
@@ -846,14 +846,32 @@ async fn a_failed_type_read_keeps_its_cause() {
                     "Buffer manager exception: Unable to allocate memory! The buffer pool is full and no memory could be freed!"
                 )
             };
-            Ok(linked_nodes_with(conn, &ids, &full))
+            let resolutions = [(
+                "target",
+                crate::traits::TargetResolution::Resolved("target".to_string()),
+            )]
+            .into_iter()
+            .collect();
+            Ok(resolved_link_types_with(conn, resolutions, |conn, _| {
+                linked_nodes_with(conn, &ids, &full)
+            }))
         })
         .await
         .unwrap();
-    assert!(nodes.is_empty());
-    let text = &unread["target"];
+    assert!(got.types.is_empty());
+    let text = &got.unread["target"];
     assert!(text.contains("The buffer pool is full"), "{text}");
     assert!(text.contains("store.buffer_pool_bytes"), "{text}");
+}
+
+/// A short failure reason names a long id only by its first 128 bytes, cut
+/// on a char boundary, so many reasons do not each copy the whole id.
+#[test]
+fn a_short_failure_reason_bounds_the_id_it_names() {
+    assert_eq!(failed_id_ref("probe::a"), "probe::a");
+    let long = format!("{}é{}", "a".repeat(127), "z".repeat(70_000));
+    let got = failed_id_ref(&long);
+    assert_eq!(got, format!("{}...", "a".repeat(127)));
 }
 
 /// A failed resolution keeps the engine's advice too, as a failed type read
@@ -870,10 +888,12 @@ async fn a_failed_resolution_keeps_its_cause() {
             };
             let resolutions =
                 resolve_declared_targets_with(conn, "probe", Ok(0), ["probe::x"].into_iter(), full);
-            Ok(match &resolutions["probe::x"] {
-                crate::traits::TargetResolution::Failed(e) => e.clone(),
-                other => panic!("{other:?}"),
-            })
+            assert!(matches!(
+                &resolutions["probe::x"],
+                crate::traits::TargetResolution::Failed(_)
+            ));
+            let got = resolved_link_types_with(conn, resolutions, |_, _| Default::default());
+            Ok(got.unread["probe::x"].clone())
         })
         .await
         .unwrap();

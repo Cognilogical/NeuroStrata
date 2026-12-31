@@ -1,6 +1,5 @@
 use super::escape_ladybug_string;
 use super::exact_target_exists;
-use super::explain_engine_error;
 use super::is_valid_relation_name;
 use super::non_quarantine_predicate;
 use super::resolve_target_on_write;
@@ -1088,11 +1087,11 @@ pub(super) fn linked_nodes_with(
             "a batch of link target types failed, so it was read one id at a time: {error:#}"
         );
     }
-    // The engine's message stays, with the advice `explain_engine_error`
-    // adds, so a full buffer pool is still explained where it is reported.
+    // The engine's message stays whole; the reason built from it adds the
+    // buffer-pool advice (`resolved_link_types_with`).
     let unread = unread
         .into_iter()
-        .map(|(id, error)| (id, format!("{:#}", explain_engine_error(error))))
+        .map(|(id, error)| (id, format!("{error:#}")))
         .collect();
     (nodes, unread)
 }
@@ -1143,6 +1142,21 @@ pub(super) fn resolve_declared_targets<'a>(
     resolve_declared_targets_with(conn, namespace, active_gen, targets, existing_ids_batch)
 }
 
+/// The id a short failure reason names, cut to `FAILED_ID_REF_BYTES` on a
+/// char boundary: many reasons repeat it, so a long id must not multiply.
+pub(super) fn failed_id_ref(id: &str) -> std::borrow::Cow<'_, str> {
+    if id.len() <= FAILED_ID_REF_BYTES {
+        return std::borrow::Cow::Borrowed(id);
+    }
+    let mut end = FAILED_ID_REF_BYTES;
+    while !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}...", &id[..end]))
+}
+
+const FAILED_ID_REF_BYTES: usize = 128;
+
 /// `resolve_declared_targets` with the batch read as a seam, so a test can
 /// make it fail.
 pub(super) fn resolve_declared_targets_with<'a>(
@@ -1168,7 +1182,7 @@ pub(super) fn resolve_declared_targets_with<'a>(
             batch_error = error.map(|e| format!("{e:#}"));
         }
         for (id, error) in unread {
-            failed.insert(id, format!("{:#}", explain_engine_error(error)));
+            failed.insert(id, format!("{error:#}"));
         }
         found
     };
@@ -1216,7 +1230,10 @@ pub(super) fn resolve_declared_targets_with<'a>(
                         first = Some(target);
                         error.clone()
                     }
-                    Some(first) => format!("active generation read failed; see {first}"),
+                    Some(first) => format!(
+                        "active generation read failed; see {}",
+                        failed_id_ref(first)
+                    ),
                 };
                 out.insert(target, TargetResolution::Failed(reason));
             }
@@ -1299,30 +1316,4 @@ fn resolve_inferred(
     found_ids.sort();
     found_ids.dedup();
     pick_declared_target(namespace, active_gen, path, &found_ids)
-}
-
-/// The fewest bytes a short id needs to name a row.
-pub(super) const SHORT_ID_MIN_BYTES: usize = 7;
-
-/// The short-id rule: a short id names a row when it is at least
-/// `SHORT_ID_MIN_BYTES` long and exactly one known id starts with it.
-/// `count_starting_with` counts the known ids that start with it; a count
-/// stopped at 2 is enough. It is not called for a short id that is too short.
-pub(super) fn short_id_names_one_by(
-    short_id: &str,
-    count_starting_with: impl FnOnce(&str) -> usize,
-) -> bool {
-    short_id.len() >= SHORT_ID_MIN_BYTES && count_starting_with(short_id) == 1
-}
-
-/// `short_id_names_one_by` over a set of known ids. The ids that start with
-/// the short id sort together right after it, so two looks are enough.
-pub(super) fn short_id_names_one(known_ids: &BTreeSet<String>, short_id: &str) -> bool {
-    short_id_names_one_by(short_id, |short_id| {
-        known_ids
-            .range(short_id.to_string()..)
-            .take_while(|id| id.starts_with(short_id))
-            .take(2)
-            .count()
-    })
 }

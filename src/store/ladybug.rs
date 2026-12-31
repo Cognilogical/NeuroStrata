@@ -717,6 +717,7 @@ use self::edges::declared_target_candidates;
 pub use self::edges::edge_specs;
 use self::edges::emit_write_shape_warning;
 use self::edges::exact_target_in_namespace_exists;
+use self::edges::failed_id_ref;
 pub use self::edges::has_exact_edge_targets;
 #[cfg(test)]
 pub use self::edges::is_legacy_exact_only_vault_row;
@@ -736,8 +737,6 @@ use self::edges::relation_key;
 use self::edges::resolve_declared_targets;
 #[cfg(test)]
 use self::edges::resolve_declared_targets_with;
-use self::edges::short_id_names_one;
-use self::edges::short_id_names_one_by;
 use self::edges::strip_vault_provenance;
 use self::edges::write_shape_warnings;
 use self::edges::EdgeCitations;
@@ -790,6 +789,9 @@ use self::hygiene::hygiene_repair_chunk;
 use self::hygiene::hygiene_target_resolves;
 use self::hygiene::non_quarantine_predicate;
 use self::hygiene::plan_hygiene_row;
+use self::hygiene::short_id_names_one;
+#[cfg(test)]
+use self::hygiene::short_id_names_one_by;
 use self::hygiene::HygieneRow;
 use self::hygiene::HygieneTarget;
 use self::hygiene::HygieneWrite;

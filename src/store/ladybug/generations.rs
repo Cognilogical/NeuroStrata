@@ -5,6 +5,8 @@ use super::escape_ladybug_string;
 use super::estimate_bulk_delete_bytes;
 use super::estimate_maintenance_wal_bytes;
 use super::exact_target_exists;
+use super::explain_engine_error;
+use super::failed_id_ref;
 use super::hygiene_partial_error;
 use super::hygiene_repair_chunk;
 use super::hygiene_target_resolves;
@@ -1328,7 +1330,7 @@ pub(super) fn link_check_generation(
         // failed probe keeps the read's own error.
         Err(error) => match table_exists_checked(conn, "IngestGeneration") {
             Ok(false) => Ok(0),
-            _ => Err(format!("{:#}", super::explain_engine_error(error))),
+            _ => Err(format!("{error:#}")),
         },
     }
 }
@@ -1356,6 +1358,12 @@ pub(super) fn resolved_link_types(
     resolved_link_types_with(conn, resolutions, linked_nodes)
 }
 
+/// An engine error's text with the advice `explain_engine_error` adds for a
+/// full buffer pool, so the advice reaches the warning that reports it.
+fn with_engine_advice(error: &str) -> String {
+    format!("{:#}", explain_engine_error(anyhow::anyhow!("{error}")))
+}
+
 /// `resolved_link_types` with the type read as a seam.
 pub(super) fn resolved_link_types_with(
     conn: &Connection,
@@ -1370,7 +1378,10 @@ pub(super) fn resolved_link_types_with(
             crate::traits::TargetResolution::Failed(error) => {
                 out.unread.insert(
                     target.to_string(),
-                    format!("link target could not be resolved: {target}: {error}"),
+                    format!(
+                        "link target could not be resolved: {target}: {}",
+                        with_engine_advice(&error)
+                    ),
                 );
             }
             _ => {}
@@ -1394,10 +1405,14 @@ pub(super) fn resolved_link_types_with(
                 ),
             }
         } else if let Some(error) = unread.get(&stored) {
-            format!("link target type could not be read: {target}: {error}")
+            format!(
+                "link target type could not be read: {target}: {}",
+                with_engine_advice(error)
+            )
         } else if let Some(failed_id) = stopped {
             format!(
-                "link target type could not be read: {target}: type read stopped at {failed_id}"
+                "link target type could not be read: {target}: type read stopped at {}",
+                failed_id_ref(failed_id)
             )
         } else {
             continue;
