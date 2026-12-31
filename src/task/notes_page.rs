@@ -1,9 +1,12 @@
 //! The note history a task read returns, and its pages.
 //!
-//! A task's history is append-only, so a note's position (`index`, 0 = the
-//! oldest) never moves: it is the stable address a caller pages by. A read
-//! without paging arguments returns the latest notes (and the handoff note
-//! whole when it falls outside them); older notes are read a page at a time
+//! A note's position in a task's history (`index`, 0 = the first slot) never
+//! moves: entries are only appended, except that a new automatic handoff note
+//! replaces the previous one in its slot (`session_events::annotate_handoff`),
+//! so that slot keeps its index but its text, and its `at`, can be newer than
+//! the notes after it. A read without paging arguments returns the latest
+//! notes (and the latest handoff note whole when its index falls below
+//! theirs); older notes are read a page at a time
 //! with `notes_before` (by position) or `notes_query` (by text). A note is
 //! never cut: a page stops before a note that would pass the page's
 //! character budget, and a single note bigger than the budget is a page of
@@ -11,10 +14,10 @@
 
 use serde_json::{json, Map, Value};
 
-use super::session_events;
+use super::session_events::handoff_parts;
 
 /// Notes a read carries without paging arguments or `include_history`: the
-/// latest ones, where a handoff note lands.
+/// latest ones by index.
 pub(crate) const TASK_RECENT_NOTES: usize = 5;
 
 /// About how many characters of note text one page holds. A note is never
@@ -33,7 +36,7 @@ pub(crate) struct NotesPaging {
     /// Only notes with an index below this one.
     pub before: Option<usize>,
     pub limit: usize,
-    /// Lowercased: only notes whose text contains it.
+    /// Case-folded ([`fold`]): only notes whose text contains it.
     pub query: Option<String>,
 }
 
@@ -48,9 +51,10 @@ fn optional_index(args: &Value, key: &str) -> Result<Option<usize>, String> {
     }
 }
 
-/// The caller's paging arguments, `None` when it sent none. Refuses a bad
-/// value, and paging together with `include_history: true` (which already
-/// returns every note).
+/// The caller's paging arguments, `None` when it sent none. A paging argument
+/// sent as null counts as left out, as task_get's other optional arguments
+/// do. Refuses a bad value, and paging together with `include_history: true`
+/// (which already returns every note).
 pub(crate) fn parse_paging(
     args: &Value,
     include_history: bool,
@@ -69,7 +73,7 @@ pub(crate) fn parse_paging(
     };
     let query = match args.get("notes_query") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.to_lowercase()),
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(fold(s)),
         Some(_) => return Err("ERROR: 'notes_query' must be a non-empty string.".to_string()),
     };
     if before.is_none() && limit.is_none() && query.is_none() {
@@ -94,6 +98,16 @@ pub(crate) fn with_index(note: &Value, index: usize) -> Value {
     note
 }
 
+/// A context-free case fold for `notes_query`: each character lowercased on
+/// its own (so a word-final capital sigma folds as any other), and the final
+/// sigma folded to the plain one, so the same text matches in any case.
+fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == '\u{03C2}' { '\u{03C3}' } else { c })
+        .collect()
+}
+
 fn note_text(note: &Value) -> &str {
     note.get("note").and_then(Value::as_str).unwrap_or("")
 }
@@ -111,23 +125,22 @@ pub(crate) fn all_notes(notes: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Puts the default read into `task`: the latest [`TASK_RECENT_NOTES`] notes
-/// as `history` (each with its index), `history_count`, and `last_handoff`
-/// (whole, with its index) when the latest handoff note falls outside them.
+/// Puts the default read into `task`: the last [`TASK_RECENT_NOTES`] notes
+/// by index as `history` (each with its index), `history_count`, and
+/// `last_handoff` (whole, with its index) when the latest handoff note's index
+/// is below theirs. Being replaced in place, that handoff may still be newer
+/// than the notes shown; its `at` says. Only a well-formed handoff note
+/// (`handoff (<reason>, <RFC 3339 stamp>): ...`) counts, so an ordinary note
+/// that merely starts with "handoff (" neither hides nor stands in for it.
 /// Returns the index of the oldest note shown, `None` when there are none.
 pub(crate) fn put_recent(task: &mut Map<String, Value>, notes: &[Value]) -> Option<usize> {
     let start = notes.len().saturating_sub(TASK_RECENT_NOTES);
-    if start > 0 {
-        let (cut, recent) = notes.split_at(start);
-        // An older version kept the handoff in the history, where the cut
-        // would hide it.
-        let full = json!({ "history": notes });
-        let handoff = session_events::handoff_entry(&full)
-            .filter(|h| cut.contains(h) && !recent.contains(h))
-            .and_then(|h| cut.iter().rposition(|n| n == h).map(|i| with_index(h, i)));
-        if let Some(handoff) = handoff {
-            task.insert("last_handoff".to_string(), handoff);
-        }
+    let handoff = notes
+        .iter()
+        .rposition(|n| handoff_parts(note_text(n)).is_some())
+        .filter(|&i| i < start);
+    if let Some(i) = handoff {
+        task.insert("last_handoff".to_string(), with_index(&notes[i], i));
     }
     let recent: Vec<Value> = notes[start..]
         .iter()
@@ -143,8 +156,7 @@ pub(crate) fn put_recent(task: &mut Map<String, Value>, notes: &[Value]) -> Opti
 /// exist.
 pub(crate) fn older_notes_hint(older: usize, oldest_shown: usize) -> String {
     format!(
-        "{older} older notes: read them with neurostrata_task_get, notes_before: {oldest_shown} ({min}-{TASK_NOTES_MAX_LIMIT} a page), or notes_query: <text> to find one.",
-        min = TASK_NOTES_DEFAULT_LIMIT,
+        "{older} older notes: read them with neurostrata_task_get, notes_before: {oldest_shown} (notes_limit 1-{TASK_NOTES_MAX_LIMIT} a page, default {TASK_NOTES_DEFAULT_LIMIT}), or notes_query: <text> to find one."
     )
 }
 
@@ -155,7 +167,7 @@ pub(crate) fn older_notes_hint(older: usize, oldest_shown: usize) -> String {
 ///
 /// The candidates are the notes below `before` (every note when it is left
 /// out) and, with a query, only those whose text contains it
-/// (case-insensitive). The page takes the newest candidates first, up to
+/// (case-insensitive, by [`fold`]). The page takes the newest candidates first, up to
 /// `limit` notes and [`TASK_NOTES_PAGE_MAX_CHARS`] characters of note text;
 /// it stops before a note that would pass the budget, except that the first
 /// note always goes in whole, however big.
@@ -165,7 +177,7 @@ pub(crate) fn put_page(task: &mut Map<String, Value>, notes: &[Value], paging: &
         paging
             .query
             .as_deref()
-            .is_none_or(|q| note_text(&notes[i]).to_lowercase().contains(q))
+            .is_none_or(|q| fold(note_text(&notes[i])).contains(q))
     });
     let mut picked: Vec<usize> = Vec::new();
     let mut chars = 0usize;

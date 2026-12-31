@@ -944,8 +944,9 @@ fn is_ready(
 /// claims are exclusive per session -- carry only the count; task_list
 /// returns the history on request. The crash-recovery read (a fresh claim by
 /// a new session, or one taking over a stale claim) and task_get start from
-/// the whole history and cut it to the latest notes, the handoff and a
-/// pointer to older pages ([`notes_page::put_recent`]).
+/// the whole history and cut it to the latest notes and the handoff
+/// ([`notes_page::put_recent`]); a fresh claim also adds a pointer to older
+/// pages ([`fresh_claim_summary`]).
 pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Value {
     let task = payload.metadata.get("task");
     let field = |key: &str| {
@@ -2529,7 +2530,7 @@ fn claim_reply_view(task: Option<&Value>, now: i64) -> Value {
 
 /// Sent beside `related_rulings_already_delivered`: a context can be emptied,
 /// or a reply lost, without the daemon hearing of it.
-const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_task_get on its task_id and include_history: true.";
+const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_task_get on its task_id: notes_query with words you expect in it, or page back from the newest note with notes_limit and then notes_before (each page's next_before) to the note whose at matches.";
 
 /// Leaves out of a task reply (`neurostrata_task_get` or
 /// `neurostrata_task_claim`) each related ruling the session's context
@@ -11777,21 +11778,18 @@ fn label_history_row(summary: &mut Value, payload: &MemoryPayload, retired: bool
     }
 }
 
-/// Notes a `neurostrata_task_get` reply carries without `include_history`
-/// or paging arguments: the latest ones, where a handoff note lands.
-const TASK_GET_RECENT_NOTES: usize = notes_page::TASK_RECENT_NOTES;
-
 /// The task record a fresh claim returns: the latest notes with their index,
-/// `history_count`, `last_handoff` when the handoff falls outside them, and
-/// `older_notes` naming how to page back when older notes exist.
+/// `history_count`, `last_handoff` when the handoff's index is below theirs,
+/// and `older_notes` naming how to page back when older notes exist. A stored
+/// history that is not a list is returned as stored, with a count of 0.
 fn fresh_claim_summary(id: &str, payload: &MemoryPayload) -> Value {
     let mut summary = task_summary(id, payload, true);
-    let notes = summary
-        .get("history")
-        .and_then(|h| h.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let notes = summary.get("history").and_then(|h| h.as_array()).cloned();
     if let Some(obj) = summary.as_object_mut() {
+        let Some(notes) = notes else {
+            obj.insert("history_count".to_string(), json!(0));
+            return summary;
+        };
         if let Some(oldest) = notes_page::put_recent(obj, &notes).filter(|&i| i > 0) {
             obj.insert(
                 "older_notes".to_string(),
@@ -11809,7 +11807,8 @@ fn fresh_claim_summary(id: &str, payload: &MemoryPayload) -> Value {
 /// the latest notes and `history_count`; `include_history: true` returns every
 /// note; `notes_before` / `notes_limit` / `notes_query` return one page of
 /// older notes ([`notes_page::put_page`]). Every note carries its `index`.
-/// A retired or archived row is still returned, labelled as
+/// A stored history that is not a list is returned as stored, with a count
+/// of 0, as before paging. A retired or archived row is still returned, labelled as
 /// [`label_history_row`] says.
 pub async fn task_get_with_delivery(
     args: Value,
@@ -11866,19 +11865,20 @@ pub async fn task_get_with_delivery(
         Err(e) => return e,
     };
     let mut summary = task_summary(&id, &payload, true);
-    let notes = summary
-        .get("history")
-        .and_then(|h| h.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let notes = summary.get("history").and_then(|h| h.as_array()).cloned();
     if let Some(obj) = summary.as_object_mut() {
-        if include_history {
-            obj.insert("history".to_string(), json!(notes_page::all_notes(&notes)));
-            obj.insert("history_count".to_string(), json!(notes.len()));
-        } else if let Some(paging) = paging.as_ref() {
-            notes_page::put_page(obj, &notes, paging);
-        } else {
-            notes_page::put_recent(obj, &notes);
+        match (notes, paging.as_ref()) {
+            (None, _) => {
+                obj.insert("history_count".to_string(), json!(0));
+            }
+            (Some(notes), _) if include_history => {
+                obj.insert("history".to_string(), json!(notes_page::all_notes(&notes)));
+                obj.insert("history_count".to_string(), json!(notes.len()));
+            }
+            (Some(notes), Some(paging)) => notes_page::put_page(obj, &notes, paging),
+            (Some(notes), None) => {
+                notes_page::put_recent(obj, &notes);
+            }
         }
     }
     let retired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
@@ -25800,7 +25800,7 @@ mod tests {
         // The claim plus seven notes; the latest five come back, newest last.
         assert_eq!(task["history_count"], json!(8), "{reply}");
         let notes = task["history"].as_array().expect("history");
-        assert_eq!(notes.len(), TASK_GET_RECENT_NOTES, "{reply}");
+        assert_eq!(notes.len(), notes_page::TASK_RECENT_NOTES, "{reply}");
         assert_eq!(notes.last().unwrap()["note"], json!("note 6"), "{reply}");
 
         let all: Value = serde_json::from_str(
@@ -25831,7 +25831,7 @@ mod tests {
         };
         let old = "handoff (compact, 2026-12-09T10:00:00Z): status in_progress.";
         note(old.to_string()).await;
-        for n in 1..TASK_GET_RECENT_NOTES {
+        for n in 1..notes_page::TASK_RECENT_NOTES {
             note(format!("note {n}")).await;
         }
         let read = read_task(&store, &id).await;
@@ -25843,7 +25843,7 @@ mod tests {
         assert_eq!(read["task"]["last_handoff"]["note"], old, "{read}");
         assert_eq!(
             read["task"]["history"].as_array().unwrap().len(),
-            TASK_GET_RECENT_NOTES,
+            notes_page::TASK_RECENT_NOTES,
             "{read}"
         );
 
@@ -25852,7 +25852,7 @@ mod tests {
         let read = read_task(&store, &id).await;
         assert!(read["task"].get("last_handoff").is_none(), "{read}");
         assert_eq!(
-            read["task"]["history"][TASK_GET_RECENT_NOTES - 1]["note"],
+            read["task"]["history"][notes_page::TASK_RECENT_NOTES - 1]["note"],
             fresh,
             "{read}"
         );
@@ -26062,7 +26062,7 @@ mod tests {
         let again = read(main.clone()).await;
         assert!(ruling_notes(&again).is_empty(), "{again}");
         let note = again["related_rulings_already_delivered_note"].as_str();
-        assert!(note.unwrap().contains("include_history: true"), "{again}");
+        assert!(note.unwrap().contains("notes_before"), "{again}");
         let held = &again["related_rulings_already_delivered"];
         assert_eq!(held[0]["task_id"], json!(a), "{again}");
         assert_eq!(held[0]["task_status"], json!("open"), "{again}");
@@ -26156,7 +26156,7 @@ mod tests {
         assert_eq!(held[0]["task_status"], json!("open"), "{again}");
         assert!(held[0]["at"].is_string(), "{again}");
         let note = again["related_rulings_already_delivered_note"].as_str();
-        assert!(note.unwrap().contains("include_history: true"), "{again}");
+        assert!(note.unwrap().contains("notes_before"), "{again}");
     }
 
     /// A non-repeated ruling (new context) is delivered in full, including title.
@@ -26373,7 +26373,7 @@ mod tests {
             "note must not be resent: {again}"
         );
         let note = again["related_rulings_already_delivered_note"].as_str();
-        assert!(note.unwrap().contains("include_history: true"), "{again}");
+        assert!(note.unwrap().contains("notes_before"), "{again}");
 
         // A ruling tied to the task after the first claim is new to the
         // context, so it is still sent while the old one stays omitted.
@@ -31613,11 +31613,11 @@ mod tests {
     }
 
     /// Claims are exclusive per session, so the session holding a task wrote
-    /// its note history and already has it. Only task_list include_history
-    /// returns it whole; a fresh claim (the crash-recovery read) returns the
-    /// latest notes, history_count and a pointer to older pages; every other
-    /// reply carries history_count. Sizes are measured on 45 notes of about
-    /// 1 KB, which real tasks reach.
+    /// its note history and already has it. Only `include_history: true`
+    /// (task_list, task_get) returns it whole; a fresh claim (the
+    /// crash-recovery read) returns the latest notes, history_count and a
+    /// pointer to older pages; every other reply carries history_count. Sizes
+    /// are measured on 45 notes of about 1 KB, which real tasks reach.
     #[tokio::test]
     async fn task_replies_carry_the_history_only_where_the_caller_lacks_it() {
         // The size a reply had when task_summary carried the whole history.

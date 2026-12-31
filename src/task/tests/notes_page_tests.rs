@@ -90,8 +90,125 @@ async fn notes_before_pages_chain_down_to_note_zero() {
     let empty = get_json(&store, &id, json!({ "notes_before": 0 })).await;
     assert_eq!(indices(&empty["task"]), Vec::<u64>::new(), "{empty}");
     assert!(empty["task"].get("next_before").is_none(), "{empty}");
-    // Paged reads carry no last_handoff.
-    assert!(page["task"].get("last_handoff").is_none(), "{page}");
+}
+
+/// A handoff below the latest five comes back as last_handoff on a default
+/// read, but never on a page, by position or by query.
+#[tokio::test]
+async fn paged_reads_carry_no_last_handoff() {
+    let mut notes = vec![HANDOFF.to_string()];
+    notes.extend(numbered(11));
+    let (store, id) = task_with_notes(&notes).await;
+    let default = get_json(&store, &id, json!({})).await;
+    assert_eq!(
+        default["task"]["last_handoff"]["index"],
+        json!(0),
+        "{default}"
+    );
+    for extra in [
+        json!({ "notes_before": 7 }),
+        json!({ "notes_limit": 3 }),
+        json!({ "notes_query": "note 1" }),
+    ] {
+        let page = get_json(&store, &id, extra.clone()).await;
+        assert!(
+            page["task"].get("last_handoff").is_none(),
+            "{extra}: {page}"
+        );
+    }
+}
+
+const HANDOFF: &str = "handoff (compact, 2026-12-09T10:00:00Z): status in_progress.";
+
+/// Only a well-formed handoff counts: a later ordinary note that starts with
+/// "handoff (" neither hides the real one nor stands in for it, on task_get
+/// and on a fresh claim.
+#[tokio::test]
+async fn only_a_well_formed_handoff_is_last_handoff() {
+    let mut notes = vec![HANDOFF.to_string(), "handoff (old draft".to_string()];
+    notes.extend(numbered(6));
+    notes.push("handoff (draft) needs review".to_string());
+    let (store, id) = task_with_notes(&notes).await;
+    let read = get_json(&store, &id, json!({})).await;
+    assert_eq!(
+        read["task"]["last_handoff"]["note"],
+        json!(HANDOFF),
+        "{read}"
+    );
+    assert_eq!(read["task"]["last_handoff"]["index"], json!(0), "{read}");
+    let reply: Value = serde_json::from_str(&claim_as(&store, &id, "ses_b").await).unwrap();
+    assert_eq!(
+        reply["task"]["last_handoff"]["note"],
+        json!(HANDOFF),
+        "{reply}"
+    );
+
+    // A malformed note alone is no handoff.
+    let mut notes = vec!["handoff (old draft".to_string()];
+    notes.extend(numbered(6));
+    let (store, id) = task_with_notes(&notes).await;
+    let read = get_json(&store, &id, json!({})).await;
+    assert!(read["task"].get("last_handoff").is_none(), "{read}");
+}
+
+/// notes_query folds case one character at a time, so a capital sigma
+/// matches whether the stored word ends in a final or a medial sigma.
+#[tokio::test]
+async fn notes_query_folds_the_final_sigma() {
+    let notes = vec![
+        "ΟΣΑ".to_string(),
+        "ο λόγος".to_string(),
+        "unrelated".to_string(),
+    ];
+    let (store, id) = task_with_notes(&notes).await;
+    // Whole-string lowercasing would make the query "ος" and miss "ΟΣΑ".
+    let page = get_json(&store, &id, json!({ "notes_query": "ΟΣ" })).await;
+    assert_eq!(indices(&page["task"]), vec![0, 1], "{page}");
+    let page = get_json(&store, &id, json!({ "notes_query": "ΛΌΓΟΣ" })).await;
+    assert_eq!(indices(&page["task"]), vec![1], "{page}");
+    let page = get_json(&store, &id, json!({ "notes_query": "λόγοσ" })).await;
+    assert_eq!(indices(&page["task"]), vec![1], "{page}");
+}
+
+/// A paging argument sent as null counts as left out.
+#[tokio::test]
+async fn null_paging_arguments_count_as_left_out() {
+    let (store, id) = task_with_notes(&numbered(8)).await;
+    let all = get_json(
+        &store,
+        &id,
+        json!({ "include_history": true, "notes_limit": null,
+                "notes_before": null, "notes_query": null }),
+    )
+    .await;
+    assert_eq!(indices(&all["task"]), (0..8).collect::<Vec<u64>>(), "{all}");
+    let default = get_json(&store, &id, json!({ "notes_before": null })).await;
+    assert_eq!(indices(&default["task"]), vec![3, 4, 5, 6, 7], "{default}");
+}
+
+/// A stored history that is not a list is returned as stored with a count of
+/// 0, as task_get did before paging; it is not shown as an empty history.
+#[tokio::test]
+async fn a_malformed_stored_history_is_returned_as_stored() {
+    let store = store_with_namespace("MyProj").await;
+    let id = create_task(&store, "MyProj", "the work", 2).await;
+    edit_task(&store, &id, |t| {
+        t["history"] = json!({ "note": "recover me" })
+    })
+    .await;
+    for extra in [
+        json!({}),
+        json!({ "include_history": true }),
+        json!({ "notes_limit": 2 }),
+    ] {
+        let read = get_json(&store, &id, extra.clone()).await;
+        assert_eq!(
+            read["task"]["history"],
+            json!({ "note": "recover me" }),
+            "{extra}: {read}"
+        );
+        assert_eq!(read["task"]["history_count"], json!(0), "{extra}: {read}");
+    }
 }
 
 #[tokio::test]
@@ -281,7 +398,7 @@ async fn a_fresh_claim_returns_the_latest_notes_the_handoff_and_a_pointer_to_old
     assert_eq!(task["last_handoff"]["index"], json!(0), "{reply}");
     assert_eq!(
         task["older_notes"],
-        json!("7 older notes: read them with neurostrata_task_get, notes_before: 7 (5-20 a page), or notes_query: <text> to find one."),
+        json!("7 older notes: read them with neurostrata_task_get, notes_before: 7 (notes_limit 1-20 a page, default 5), or notes_query: <text> to find one."),
         "{reply}"
     );
     // The pointer works: notes_before 7 returns the page below.
