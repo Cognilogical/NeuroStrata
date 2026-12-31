@@ -12662,6 +12662,15 @@ async fn task_list_with_warnings(
         .filter(|q| !q.is_empty()),
         Some(_) => return "ERROR: 'query' must be a string.".to_string(),
     };
+    // Exact task id match. Unlike `query` (substring over id/title/description),
+    // this matches only the row whose id is identical. Applied before building
+    // `subagent_prompt_injection` blocks so an older caller's broad query cannot
+    // force block construction for unrelated in_progress rows.
+    let id_filter = match args.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => return "ERROR: 'id' must be a string.".to_string(),
+    };
     let include_description = match optional_bool(&args, "include_description") {
         Ok(v) => v.unwrap_or(false),
         Err(e) => return e,
@@ -12781,6 +12790,10 @@ async fn task_list_with_warnings(
                 && is_ready(&m.id, &m.payload, &statuses, &committed)
         });
     }
+    // Exact id before text matching and before building prompt blocks.
+    if let Some(id) = &id_filter {
+        tasks.retain(|m| m.id == *id);
+    }
     // Last, because it lowercases each remaining row's text.
     if let Some(query) = &query {
         tasks.retain(|m| {
@@ -12841,6 +12854,14 @@ async fn task_list_with_warnings(
                 obj.insert("ready".to_string(), json!(ready));
                 if !include_description {
                     obj.remove("description");
+                }
+                let corrupt_downgraded = m
+                    .payload
+                    .metadata
+                    .get("task")
+                    .is_some_and(claim::corrupt_claim_object);
+                if corrupt_downgraded {
+                    obj.insert("corrupt_downgraded".to_string(), json!(true));
                 }
             }
             label_history_row(&mut summary, &m.payload, retired);
@@ -43576,6 +43597,83 @@ mod tests {
         )
         .await;
         assert_eq!(blocked["count"], json!(0), "{blocked}");
+    }
+
+    /// Exact `id` narrows before prompt-block building; `query` keeps its
+    /// substring match for older daemons that do not send `id`.
+    #[tokio::test]
+    async fn task_list_exact_id_filters_before_prompt_injection() {
+        let store = store_with_namespace("MyProj").await;
+        let a = "MyProj-aaaa";
+        let b = "MyProj-bbbb";
+        upsert_task_row(
+            &store,
+            "MyProj",
+            a,
+            "task A",
+            json!({ "status": "in_progress", "priority": 1, "assignee": "agent-a",
+                "description": "owns the exact-id lane" }),
+            json!({}),
+        )
+        .await;
+        upsert_task_row(
+            &store,
+            "MyProj",
+            b,
+            &format!("mentions {a} in title"),
+            json!({ "status": "in_progress", "priority": 2, "assignee": "agent-b",
+                "description": format!("cross references {a} in description") }),
+            json!({}),
+        )
+        .await;
+
+        let both = listed(
+            &store,
+            json!({ "namespace": "MyProj", "status": "in_progress", "query": a }),
+        )
+        .await;
+        assert_eq!(listed_ids(&both), vec![a, b]);
+
+        let exact = listed(
+            &store,
+            json!({
+                "namespace": "MyProj",
+                "status": "in_progress",
+                "id": a,
+                "query": a,
+                "include_prompt_injection": true
+            }),
+        )
+        .await;
+        assert_eq!(listed_ids(&exact), vec![a], "{exact}");
+        assert_eq!(exact["count"], json!(1));
+        assert!(
+            exact["tasks"][0]["subagent_prompt_injection"].is_string(),
+            "exact in_progress row should carry prompt block: {exact}"
+        );
+
+        // corrupt_downgraded is surfaced on list rows when claim object is corrupt.
+        let corrupt = "MyProj-cccc";
+        upsert_task_row(
+            &store,
+            "MyProj",
+            corrupt,
+            "corrupt claim row",
+            json!({ "status": "in_progress", "priority": 3, "assignee": "agent-c",
+                "claim": "not-an-object" }),
+            json!({}),
+        )
+        .await;
+        let listed_corrupt = listed(
+            &store,
+            json!({ "namespace": "MyProj", "status": "in_progress", "id": corrupt }),
+        )
+        .await;
+        assert_eq!(listed_ids(&listed_corrupt), vec![corrupt]);
+        assert_eq!(
+            listed_corrupt["tasks"][0]["corrupt_downgraded"],
+            json!(true)
+        );
     }
 
     /// Rows from before claims were recorded have the four holder fields and
