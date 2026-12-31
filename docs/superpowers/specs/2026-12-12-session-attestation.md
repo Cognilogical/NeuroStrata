@@ -132,7 +132,7 @@ at that point; do not add it in this PR.
    directly with the raw `daemon.token` bytes (the pre-delta verifier's key,
    so this leg is the one that fails on the vulnerable code), and (b) the
    message signed with a subkey mistakenly derived from `daemon.token`. Both
-   verify false, read as `NamedButUnattested`, and anonymous End and Compact
+   verify false, read as `InvalidAttestation`, and anonymous End and Compact
    refuse while the victim claim stays `in_progress`. A positive control shows
    the operator-derived attestation verifies and authorizes End.
 9. `in_process_session_persist_creates_operator_token_when_absent`: persisting a
