@@ -12042,28 +12042,6 @@ pub async fn handle_task_update(
         }
     }
 
-    // Sanitize before saving: drop entries whose row visibility/retirement
-    // cannot be verified.
-    task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
-    if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
-        return e;
-    }
-    // Reconcile containment edges whenever parent_id was supplied, even when
-    // the logical parent did not change, so a retry after a failed cleanup
-    // converges by removing stale old edges.
-    if let Some((_, new_parent, _)) = &parent_plan {
-        let keep: Vec<String> = new_parent.iter().cloned().collect();
-        if let Err(e) = store
-            .reconcile_contains_parents(&namespace, &id, &keep)
-            .await
-        {
-            return format!(
-                "ERROR: task {} moved, but stale CONTAINS edges could not be reconciled: {}",
-                id, e
-            );
-        }
-    }
-    drop(parent_guard);
     // The session file is only refreshed for a real claim: a holder-less
     // transition, or an Open row that retained another holder's attribution,
     // must not announce this caller's task.
@@ -12081,10 +12059,11 @@ pub async fn handle_task_update(
     );
     let blocked_return =
         from == Status::Blocked && task.status() == Status::InProgress && caller_matches_holder;
-    let should_refresh = effective_session.is_some() && (new_claim || blocked_return);
-    if from == Status::InProgress && task.status() != Status::InProgress {
-        clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
-    } else if should_refresh {
+    let finished = from == Status::InProgress && task.status() != Status::InProgress;
+    let should_refresh = !finished && effective_session.is_some() && (new_claim || blocked_return);
+    // The refresh's roots are read before the save: a refusal after it would
+    // report BLOCKED for a claim already committed.
+    let refresh_roots = if should_refresh {
         let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
         let registry_root = match registry_project_root(&store, &namespace).await {
             Ok(r) => r,
@@ -12110,6 +12089,35 @@ pub async fn handle_task_update(
                 );
             }
         };
+        Some((explicit_root, registry_root, session_root))
+    } else {
+        None
+    };
+    // Sanitize before saving: drop entries whose row visibility/retirement
+    // cannot be verified.
+    task.payload = task_payload_without_retired_entries(&store, &namespace, &task.payload).await;
+    if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
+        return e;
+    }
+    // Reconcile containment edges whenever parent_id was supplied, even when
+    // the logical parent did not change, so a retry after a failed cleanup
+    // converges by removing stale old edges.
+    if let Some((_, new_parent, _)) = &parent_plan {
+        let keep: Vec<String> = new_parent.iter().cloned().collect();
+        if let Err(e) = store
+            .reconcile_contains_parents(&namespace, &id, &keep)
+            .await
+        {
+            return format!(
+                "ERROR: task {} moved, but stale CONTAINS edges could not be reconciled: {}",
+                id, e
+            );
+        }
+    }
+    drop(parent_guard);
+    if finished {
+        clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
+    } else if let Some((explicit_root, registry_root, session_root)) = refresh_roots {
         // An update that claims for another worktree is a claim route too:
         // the folder the session runs in gets its proof, as in task_claim.
         if let (true, Some(holder)) = (caller_matches_holder, effective_session.as_deref()) {
@@ -49762,6 +49770,9 @@ mod tests {
         fail_doctor_state_upsert: bool,
         /// Fail an upsert whose content starts with this text.
         fail_upsert_content_prefix: Option<String>,
+        /// Fail the registry listing once the row with this id is upserted.
+        fail_registry_after_upsert: Option<String>,
+        registry_armed: std::sync::atomic::AtomicBool,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
@@ -49797,6 +49808,8 @@ mod tests {
                 report_incomplete_search: false,
                 fail_doctor_state_upsert: false,
                 fail_upsert_content_prefix: None,
+                fail_registry_after_upsert: None,
+                registry_armed: std::sync::atomic::AtomicBool::new(false),
                 clear_on_namespaces: None,
             }
         }
@@ -49839,6 +49852,10 @@ mod tests {
             let report = self.inner.upsert(namespace, id, vector, payload).await?;
             if self.arm_list_failure_on_upsert.as_deref() == Some(id) {
                 self.list_armed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self.fail_registry_after_upsert.as_deref() == Some(id) {
+                self.registry_armed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
             Ok(report)
@@ -50059,6 +50076,12 @@ mod tests {
             namespace: &str,
             limit: usize,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            if self
+                .registry_armed
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("injected registry read failure");
+            }
             self.inner.list_marked_registry_rows(namespace, limit).await
         }
 
@@ -50071,6 +50094,31 @@ mod tests {
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
+    }
+
+    /// #1082 follow-up: a registry read that fails after a task_update claim
+    /// was saved must not refuse a claim the caller now holds. The session
+    /// root is read before the save, so a failure refuses with nothing
+    /// committed and a success is not read again.
+    #[tokio::test]
+    async fn task_update_claim_is_not_refused_after_it_committed() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "claim me", 2).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_registry_after_upsert = Some(id.clone());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "in_progress", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let (_, row) = inner.get("MyProj", &id).await.unwrap().unwrap();
+        let status = row.metadata["task"]["status"].clone();
+        assert!(!reply.starts_with("BLOCKED"), "status {status}: {reply}");
+        assert!(!reply.starts_with("ERROR"), "status {status}: {reply}");
+        assert_eq!(status, json!("in_progress"), "{reply}");
     }
 
     /// Regression (pass-2 finding a): a list failure during completion must
