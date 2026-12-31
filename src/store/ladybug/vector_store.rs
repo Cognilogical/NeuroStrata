@@ -5,12 +5,12 @@ use super::{
     guarded_checkpoint, is_archived, is_mesh_conflicting, is_retired_at, list_rows_in,
     memory_payload_from_row, parse_metadata_or_warn, raw_distance_row_passes,
     reconcile_contains_parents_on, reconcile_declared_edges_on, reject_embedded_namespace,
-    reject_quarantine_namespace, search_inner, search_lexical_paged, task_not_done_sql,
-    vector_from_value, write_timeout, write_turn_budget, ActiveGenerations, CheckpointRun,
-    DomainSearchOutcome, DomainSearchRequest, HashMap, HashSet, HybridDomainSearchRequest,
-    LadybugStore, LexicalSearchRequest, ListScope, MemoryPayload, ProvenancedEdge, RelocateOutcome,
-    RowResult, SearchInnerRequest, SearchResult, VectorStore, QUARANTINE_NAMESPACE,
-    READ_TURN_BUDGET, STRUCTURAL_MEMORY_TYPES,
+    reject_quarantine_namespace, search_inner, search_lexical_paged, vector_from_value,
+    write_timeout, write_turn_budget, ActiveGenerations, CheckpointRun, DomainSearchOutcome,
+    DomainSearchRequest, HashMap, HashSet, HybridDomainSearchRequest, LadybugStore,
+    LexicalSearchRequest, ListScope, MemoryPayload, ProvenancedEdge, RelocateOutcome, RowResult,
+    SearchInnerRequest, SearchResult, VectorStore, QUARANTINE_NAMESPACE, READ_TURN_BUDGET,
+    STRUCTURAL_MEMORY_TYPES,
 };
 use anyhow::Result;
 use serde_json::Value;
