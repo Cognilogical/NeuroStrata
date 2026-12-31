@@ -105,8 +105,7 @@ pub async fn precheck_namespace_without_writes(
     let ids: Vec<String> = memories.iter().map(|m| m.id.clone()).collect();
     let known = crate::store::ladybug::KnownIds::new(ids.iter().map(String::as_str));
     for mem in &mut memories {
-        if mem.payload.user_id == "auto-ingestor"
-            || mem.id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        if !crate::events::subscribers::post_ingest_normalize::is_normalizable_declaration_row(mem)
         {
             continue;
         }
@@ -117,7 +116,7 @@ pub async fn precheck_namespace_without_writes(
         );
     }
 
-    let summary = crate::diagnostic::classify::classify_namespace_targets(
+    let summary = crate::diagnostic::classify::classify_normalizable_namespace_targets(
         namespace,
         &memories,
         &bracketed.active_generations,
@@ -543,5 +542,39 @@ mod tests {
             .expect("an empty snapshot is an answer");
         assert!(summary.declared_targets.is_empty());
         assert!(summary.raw_declared_targets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn precheck_ignores_unnormalized_targets_on_auto_ingestor_and_qualified_rows() {
+        let mock = crate::guard::testkit::MockStore::new();
+        for (id, metadata) in [
+            ("ns::src/lib.rs", serde_json::json!({})),
+            (
+                "ns::src/main.rs",
+                serde_json::json!({ "related_to": ["src/lib.rs"] }),
+            ),
+        ] {
+            crate::traits::VectorStore::upsert(
+                &mock,
+                "ns",
+                id,
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "auto-ingestor".into(),
+                    memory_type: "file".into(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let store: &dyn crate::traits::VectorStore = &mock;
+        normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect("ingested/qualified rows are skipped by normalization and must not block AC4");
     }
 }

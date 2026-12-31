@@ -4610,7 +4610,7 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             skipped += 1;
             continue;
         };
-        let targets = crate::diagnostic::classify::classify_namespace_targets(
+        let targets = crate::diagnostic::classify::classify_normalizable_namespace_targets(
             ns,
             &memories,
             &active_generations,
@@ -16214,9 +16214,7 @@ async fn run() -> anyhow::Result<()> {
                         let mut updated = 0usize;
                         let mut skipped = 0usize;
                         for mem in &all {
-                            if mem.payload.user_id == "auto-ingestor"
-                                || mem.id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                            {
+                            if !crate::events::subscribers::post_ingest_normalize::is_normalizable_declaration_row(mem) {
                                 skipped += 1;
                                 continue;
                             }

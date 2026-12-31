@@ -148,7 +148,7 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
   const payload = hermesAsRecord(input.payload)
   const cfg = hermesAsRecord(input.config)
   const projectRoot = input.projectRoot
-  const strictMode = cfg.strictMode === true
+  const strictMode = cfg.strictMode !== false
   const sessionId =
     hermesAsString(input.sessionId) ??
     hermesAsString(payload.session_id) ??

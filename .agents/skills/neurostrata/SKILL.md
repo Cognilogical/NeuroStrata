@@ -3,7 +3,7 @@ name: neurostrata
 description: 'Manage the 3-Tier Memory Architecture (Global, Domain, Task), Central Executive Task Machine, Automatic Graph-First Exploration, and Subagent Context Propagation. Replaces legacy MEMORY.md and bd remember.'
 ---
 
-# NeuroStrata (v1.18.0 — Tri-Strata Memory, Central Executive, Enterprise Ontology & Subject-Matter Domain Expertise)
+# NeuroStrata (v1.20.0 — Tri-Strata Memory, Central Executive, Enterprise Ontology & Subject-Matter Domain Expertise)
 
 ## Overview
 

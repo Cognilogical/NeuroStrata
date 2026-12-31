@@ -59,13 +59,13 @@ def _config_strict_mode(ctx: Any, config: dict[str, Any] | None) -> bool:
     getter = getattr(ctx, "get_config", None)
     if callable(getter):
         try:
-            return bool(getter("strictMode", False))
+            return bool(getter("strictMode", True))
         except Exception:
-            return False
+            return True
     cfg = getattr(ctx, "config", None)
     if isinstance(cfg, dict):
-        return bool(cfg.get("strictMode", False))
-    return False
+        return bool(cfg.get("strictMode", True))
+    return True
 
 
 def _namespace(project_root: str) -> str | None:
@@ -202,6 +202,8 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
     for hook_name, op, bridge_hook, is_guard in _HOOK_SPECS:
         try:
             register_hook(hook_name, make_handler(hook_name, op, bridge_hook, is_guard))
-        except Exception:
-            # Fail-soft: a single bad hook registration must not crash plugin load.
-            continue
+        except Exception as exc:
+            print(
+                f"[neurostrata] failed to register hook '{hook_name}': {exc}",
+                file=sys.stderr,
+            )

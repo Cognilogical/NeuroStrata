@@ -1517,7 +1517,18 @@ impl LayaOnnxProvider {
         }
         let text = match std::fs::read_to_string(&journal_path) {
             Ok(t) => t,
-            Err(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    path = %journal_path.display(),
+                    error = %e,
+                    "failed to read interrupted Laya swap journal"
+                );
+                return Err(anyhow::anyhow!(
+                    "failed to read interrupted Laya swap journal {}: {e}",
+                    journal_path.display()
+                ));
+            }
         };
         let journal: SwapJournal = match serde_json::from_str::<SwapJournal>(&text) {
             Ok(j) if j.version == 1 => j,
@@ -3184,6 +3195,22 @@ mod tests {
             "absolute old_content must not delete outside directories"
         );
         assert!(parent.join(".bundle.swap.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recover_interrupted_swap_errors_when_journal_is_unreadable() {
+        let root = std::env::temp_dir().join(format!("ns-swap-dir-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&root);
+        let parent = root.join("bundles");
+        std::fs::create_dir_all(parent.join(".bundle.swap.json")).unwrap();
+        let target = parent.join("bundle");
+        let err = LayaOnnxProvider::recover_interrupted_swap(&target)
+            .expect_err("unreadable swap journal must return Err");
+        assert!(
+            err.to_string().to_lowercase().contains("journal"),
+            "unexpected error: {err}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
