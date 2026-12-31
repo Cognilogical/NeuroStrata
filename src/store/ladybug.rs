@@ -405,6 +405,7 @@ mod known_ids;
 mod lexical;
 mod lifecycle;
 mod limits;
+mod link_types;
 mod meaning_ranks;
 mod migration;
 mod normative;
@@ -773,10 +774,6 @@ pub(crate) use self::generations::checked_generations_by_source_of;
 pub(crate) use self::generations::is_active_scoped_row;
 #[cfg(test)]
 use self::generations::publication_phase_barrier;
-#[cfg(test)]
-use self::generations::resolved_link_types;
-#[cfg(test)]
-use self::generations::resolved_link_types_with;
 pub(crate) use self::generations::row_source_key;
 #[cfg(test)]
 use self::generations::snapshot_generation_of;
@@ -810,6 +807,10 @@ pub(crate) use self::limits::READ_TURNS_BUSY_TEST_LOCK;
 pub use self::limits::WRITES_ABANDONED;
 pub use self::limits::WRITE_COLLISIONS;
 use self::limits::WRITE_COLLISION_RETRIES;
+use self::link_types::resolved_link_types;
+#[cfg(test)]
+use self::link_types::resolved_link_types_with;
+use self::link_types::LinkTargets;
 use self::migration::db_alias_state;
 use self::ontology::active_index_row;
 use self::ontology::add_managed_ontology_graph_on_conn;
