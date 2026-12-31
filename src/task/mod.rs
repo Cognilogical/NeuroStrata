@@ -7250,9 +7250,9 @@ async fn build_task_graph_context_with_rules(
         eligible_hits = raw_hits
             .into_iter()
             .filter(|r| {
-                // Hybrid search runs its lexical legs as admin and its vector leg
-                // without an ACL, so every hit is held to the reader here before
-                // it can reach the reply, the saved block or a derived edge.
+                // This search runs as admin, so every hit is held to the reader
+                // here before it can reach the reply, the saved block or a
+                // derived edge.
                 !(r.id == task_id
                     || seen_ids.contains(&r.id)
                     || r.payload.memory_type == "task"
@@ -48085,31 +48085,20 @@ mod tests {
             &self,
             request: crate::traits::DomainSearchRequest<'_>,
         ) -> anyhow::Result<crate::traits::DomainSearchOutcome> {
-            let results = self
-                .search(
-                    request.namespace,
-                    request.vector,
-                    request.limit,
-                    request.include_tasks,
-                    request.include_archived,
-                )
-                .await?
-                .into_iter()
-                // The contract: rows the principal may not read never reach
-                // the page.
-                .filter(|r| {
-                    crate::rebac::can_read_memory(
-                        request.principal,
-                        &r.payload.user_id,
-                        &r.payload.metadata,
-                    )
-                })
-                .collect();
+            if self.fail_search
+                || self
+                    .fail_search_over_limit
+                    .is_some_and(|max| request.limit > max)
+            {
+                anyhow::bail!("injected search failure");
+            }
+            // The inner store applies the reader check before it cuts the
+            // page, as the contract asks; only the fault flags are added here.
+            let inner = self.inner.search_with_domain(request).await?;
             Ok(crate::traits::DomainSearchOutcome {
-                results,
-                mode: crate::traits::DomainMatchMode::Vector,
-                incomplete: self.report_incomplete_search,
-                window_filled: self.report_window_filled,
+                incomplete: inner.incomplete || self.report_incomplete_search,
+                window_filled: inner.window_filled || self.report_window_filled,
+                ..inner
             })
         }
         async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {

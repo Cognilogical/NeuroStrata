@@ -472,6 +472,15 @@ fn rules_behind_a_full_pool_of_dropped_facts_still_fill_the_page() {
             .filter(|id| id.starts_with("rule-"))
             .collect();
         assert_eq!(rules.len(), 5, "{:?}", ids(&outcome));
+        assert_eq!(outcome.results.len(), 5, "{:?}", ids(&outcome));
+        assert!(
+            outcome
+                .results
+                .iter()
+                .all(|r| r.payload.memory_type == "rule"),
+            "{:?}",
+            ids(&outcome)
+        );
         assert!(
             !ids(&outcome).iter().any(|id| id.starts_with("secret-")),
             "{:?}",

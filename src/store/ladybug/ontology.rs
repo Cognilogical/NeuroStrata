@@ -817,7 +817,7 @@ struct StoredCatalogEntry {
 }
 
 /// Shared active-row filter for the ontology index: archived, retired
-/// (`valid_to`), and mesh-conflicting rows never load. Sorted callers use the
+/// (`valid_to`), mesh-conflicting and reader-restricted rows never load. Sorted callers use the
 /// returned `(valid_from, id)` prefix.
 pub(super) fn active_index_row(
     id: String,
@@ -825,6 +825,11 @@ pub(super) fn active_index_row(
     now_ts: i64,
 ) -> Option<(i64, String, MemoryPayload)> {
     if crate::registry::index_row_is_inactive(&payload.metadata, now_ts) {
+        return None;
+    }
+    // The index serves every caller, so a row only some callers may read
+    // (`visible_to`, a non-public `access_policy`) stays out of it.
+    if !crate::rdf::taxonomy::is_public_access_policy(&payload.metadata) {
         return None;
     }
     let valid_from = payload

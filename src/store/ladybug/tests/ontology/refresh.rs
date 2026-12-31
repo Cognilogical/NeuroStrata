@@ -573,3 +573,23 @@ async fn refresh_ontology_keeps_cached_index_on_ambiguous_registry_rows() {
         "ambiguous registry rows must keep the seeded domain tree"
     );
 }
+
+/// The ontology index serves every caller, so a row only some callers may
+/// read never loads into it; a public row does.
+#[test]
+fn the_index_filter_drops_rows_only_some_callers_may_read() {
+    let row = |metadata: serde_json::Value| MemoryPayload {
+        content: "ontology".to_string(),
+        user_id: "alice".to_string(),
+        memory_type: "ontology".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata,
+    };
+    let now = 1_730_000_000;
+    let restricted = row(serde_json::json!({ "visible_to": ["alice"], "valid_from": 0 }));
+    let public = row(serde_json::json!({ "valid_from": 0 }));
+    assert!(crate::store::ladybug::active_index_row("r".into(), restricted, now).is_none());
+    assert!(crate::store::ladybug::active_index_row("p".into(), public, now).is_some());
+}
