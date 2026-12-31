@@ -1885,22 +1885,15 @@ pub(super) fn list_rows_in(
 
     for row in result {
         let row = row.row_result()?;
-        let row_namespace: String = format!("{}", row[8]);
+        let text = |index: usize| format!("{}", row[index]);
+        let row_namespace = text(8);
         let Some(i) = scopes.iter().position(|s| s.namespace == row_namespace) else {
             continue;
         };
         let namespace = &scopes[i].namespace;
         let listing = &mut listings[i];
-        let id: String = format!("{}", row[0]);
-        let content: String = format!("{}", row[1]);
-        let uid: String = format!("{}", row[2]);
-        let memory_type: String = format!("{}", row[3]);
-        let agent_name: String = format!("{}", row[4]);
-        let location: String = format!("{}", row[5]);
-        let location_lines: String = format!("{}", row[6]);
-        let metadata_str: String = format!("{}", row[7]);
-
-        let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
+        let (id, memory_type) = (text(0), text(3));
+        let metadata_val: Value = parse_metadata_or_warn(&text(7), "metadata");
 
         // Wave 2.1 row filter: same generation-scoped reachability the
         // search path applies, so diagnostics never see superseded rows.
@@ -1927,12 +1920,12 @@ pub(super) fn list_rows_in(
             id: id.clone(),
             score: 0.0,
             payload: MemoryPayload {
-                content,
-                user_id: uid,
+                content: text(1),
+                user_id: text(2),
                 memory_type,
-                agent_name: Some(agent_name),
-                location,
-                location_lines,
+                agent_name: Some(text(4)),
+                location: text(5),
+                location_lines: text(6),
                 metadata: metadata_val,
             },
             evidence: None,
@@ -1949,10 +1942,8 @@ pub(super) fn list_rows_in(
                     listing.results[idx] = sr.clone();
                     listing.best_by_bare.insert(key, (gen, idx));
                 }
-                Some(_) => {
-                    // existing entry has higher or equal gen; skip.
-                    continue;
-                }
+                // The kept entry has a higher or equal generation.
+                Some(_) => continue,
                 None => {
                     let idx = listing.results.len();
                     listing.best_by_bare.insert(key, (gen, idx));
@@ -1966,27 +1957,16 @@ pub(super) fn list_rows_in(
 
     let mut out = Vec::with_capacity(listings.len());
     for (scope, listing) in scopes.iter().zip(listings) {
-        let Listing {
-            by_source,
-            active_set,
-            max_code_gen,
-            best_by_bare,
-            mut results,
-            ..
-        } = listing;
-        // The filter ran before the dedup above, so a row can survive it
-        // while a newer active generation of the same bare id, the row the
-        // unfiltered list keeps, did not. Drop those rows: a filtered list
-        // is the unfiltered list's rows that match, never one a strictly newer
-        // active twin shadows. Twins of equal generation are resolved per
-        // dedup key, which keeps the first scanned: equal-generation twins of
-        // different types are each kept by their own type's listing, while
-        // the unfiltered list keeps one of them.
-        // A typed scope is checked one type at a time, as a listing of that
-        // type alone would be.
-        if filtered && !best_by_bare.is_empty() {
+        let mut results = listing.results;
+        // The filter ran before the dedup above, so a row can survive it while
+        // a newer active twin, the row the unfiltered list keeps, did not.
+        // Drop those rows: a filtered list never holds a row a strictly newer
+        // active twin shadows. Equal-generation twins resolve per dedup key
+        // (first scanned wins), so twins of different types are each kept by
+        // their own type's listing. A typed scope is checked type by type.
+        if filtered && !listing.best_by_bare.is_empty() {
             let mut per_type: HashMap<String, HashMap<String, (u64, usize)>> = HashMap::new();
-            for ((memory_type, bare), kept) in best_by_bare {
+            for ((memory_type, bare), kept) in listing.best_by_bare {
                 per_type.entry(memory_type).or_default().insert(bare, kept);
             }
             let mut drop: HashSet<usize> = HashSet::new();
@@ -1995,9 +1975,9 @@ pub(super) fn list_rows_in(
                     conn,
                     &scope.namespace,
                     kept,
-                    &by_source,
-                    &active_set,
-                    max_code_gen,
+                    &listing.by_source,
+                    &listing.active_set,
+                    listing.max_code_gen,
                 )?;
                 drop.extend(
                     shadowed
