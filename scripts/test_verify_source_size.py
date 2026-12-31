@@ -1021,7 +1021,6 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
             "capability-ledger": 1,
             "capability-ledger-mutate": 1,
             "remediation-evals": 1,
-            "macos-watcher": 1,
             "test-report": 1,
         }
         self.assertEqual(

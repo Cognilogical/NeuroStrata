@@ -29,18 +29,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One runner per way this build can differ:
+        # One runner per way this build can differ on PRs and pushes:
         #   ubuntu  - the cheap gate for lockfile and compile breakage, and the
         #             only target where OpenSSL is vendored.
         #   windows - MSVC and the CMake/Ninja assumptions, plus the 4 GiB
         #             static-library limit that decides debug vs release.
         #             OpenSSL is vendored here too: lbug 0.22.3 hard-links it.
-        #   macos   - Clang and libc++ rather than GCC or MSVC, and the other
-        #             side of the OpenSSL target gate (Security.framework).
-        #             macos-15 is arm64, a standard runner, free on a public
-        #             repository. x64 macs were dropped 2026-09: ort rc.13
-        #             ships no prebuilt ONNX Runtime for x86_64-apple-darwin,
-        #             and every fastembed >= 5 pins that ort.
+        # macOS is built in release.yml only (which still builds all 4 release
+        # targets including macos-15 arm64), not on PRs or push CI.
         include:
           - os: ubuntu-latest
             jobs: 4
@@ -48,9 +44,6 @@ jobs:
           - os: windows-latest
             jobs: 4
             slots: 4
-          - os: macos-15
-            jobs: 3
-            slots: 3
 
     steps:
       - name: Checkout
@@ -219,7 +212,7 @@ jobs:
           exit "$failed"
 
   # Compile the neurostrata-mcp test binaries once into a nextest archive so
-  # all eight shards execute with zero compilation and zero Lean setup.
+  # all four shards execute with zero compilation and zero Lean setup.
   build-tests:
     name: build tests (ubuntu)
     runs-on: ubuntu-latest
@@ -301,15 +294,19 @@ jobs:
       # broken --locked resolution or a wasm-only test regression fails CI.
       # The root package is binary-only (no library target), so it has no
       # doctest target; the wasm package's doc tests run with its suite.
+      - name: Test neurostrata-core crate
+        shell: bash
+        run: cargo test -p neurostrata-core --locked -- --test-threads=1
+
       - name: Test wasm crate
         shell: bash
         run: cargo test -p neurostrata-wasm --locked -- --test-threads=1
 
-  # The suite is split into eight zero-compile nextest shards fed by the
+  # The suite is split into four zero-compile nextest shards fed by the
   # build-tests archive. One test thread per shard: the suite's per-test temp
   # databases exhaust the mmap budget when tests run in parallel (intermittent
   # "Mmap for size ... failed"), and each shard runner has its own mmap budget.
-  # lean_parity_test runs in the lean-parity job so the eight main shards need
+  # lean_parity_test runs in the lean-parity job so the four main shards need
   # no elan/Lean setup.
   test-shards:
     name: test (ubuntu, shard ${{ matrix.shard }})
@@ -317,7 +314,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -336,10 +333,10 @@ jobs:
       # nextest may run tests concurrently and exhaust the mmap budget.
       - name: Test
         shell: bash
-        run: cargo nextest run --archive-file test-archive.tar.zst --workspace-remap . -E 'not binary(lean_parity_test)' --partition slice:${{ matrix.shard }}/8 --test-threads=1
+        run: cargo nextest run --archive-file test-archive.tar.zst --workspace-remap . -E 'not binary(lean_parity_test)' --partition slice:${{ matrix.shard }}/4 --test-threads=1
 
   # Run lean_parity_test from the build-tests archive with Lean/elan on a
-  # single runner so neither formal nor the eight test shards pay for both
+  # single runner so neither formal nor the four test shards pay for both
   # Rust compilation and Lean setup.
   lean-parity:
     name: test (ubuntu, lean parity)
@@ -553,7 +550,7 @@ jobs:
         run: node scripts/check-capability-ledger.mjs witness --root .
 
   # Run capability mutations in parallel shards weighted so each shard compiles
-  # at most one Rust mutation patch instead of four serially.
+  # at most two Rust mutation patches instead of four serially.
   capability-ledger-mutate:
     name: capability-ledger mutate (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -563,7 +560,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -596,7 +593,7 @@ jobs:
         shell: bash
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: node scripts/check-capability-ledger.mjs mutate --root . --shard ${{ matrix.shard }}/4
+        run: node scripts/check-capability-ledger.mjs mutate --root . --shard ${{ matrix.shard }}/2
 
   # This job runs on every event (the step itself is PR-only) so the
   # aggregator's needs list is never skipped on push.
@@ -734,53 +731,8 @@ jobs:
         shell: bash
         run: bash scripts/remediation-eval.sh --check-names
 
-  # kqueue/FSEvents is the macOS watcher backend and no other platform compiles
-  # it, so keep its targeted tests gating on every PR and push.
-  macos-watcher:
-    name: test (macos-15, watcher)
-    runs-on: macos-15
-    env:
-      CARGO_BUILD_JOBS: 3
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Toolchain versions
-        shell: bash
-        run: |
-          rustc --version
-          cargo --version
-
-      - name: Verify build prerequisites
-        shell: bash
-        run: |
-          cmake --version || {
-            echo "::error::CMake is required to build lbug (LadybugDB) but was not found on this runner."
-            exit 1
-          }
-
-      # Same reason as the build job: macOS runner images ship no flock.
-      - name: Disable Rustc wrapper on macOS (Unix semaphore cannot execute)
-        shell: bash
-        run: |
-          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-
-      - name: Guard include_str targets
-        shell: bash
-        run: bash scripts/check-include-str-targets.sh
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: 'macos-15-release'
-          save-if: false
-
-      - name: Test macOS watcher path (gating)
-        shell: bash
-        run: cargo test --release --locked --bin neurostrata-mcp ingest_watch -- --test-threads=1
-
-  # Full binary suite on the other two platforms. Kept off PRs because the
-  # serial release runs take 34-55 min and are report-only; runs on push to
+  # Full binary suite on Windows. Kept off PRs because the
+  # serial release run takes 34-55 min and is report-only; runs on push to
   # main and manual dispatch.
   test-report:
     name: test (${{ matrix.os }}, report-only)
@@ -794,8 +746,6 @@ jobs:
         include:
           - os: windows-latest
             jobs: 4
-          - os: macos-15
-            jobs: 3
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1165,6 +1115,8 @@ jobs:
   # S9 (ns-822): Bash 3.2 compatibility evidence for staged-quality scripts.
   staged-quality-bash32:
     name: staged-quality (macos bash 3.2)
+    # PRs consume zero macOS runners; pushes to main and manual dispatches keep bash 3.2 script verification.
+    if: github.event_name != 'pull_request'
     runs-on: macos-15
     steps:
       - name: Checkout

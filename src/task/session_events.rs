@@ -67,6 +67,12 @@ pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
 /// the plugin send the report again.
 pub const SESSION_FILE_UNREADABLE: &str = "active_session.json could not be read";
 
+/// Why an `end` or `compact` was skipped when the store failed while checking
+/// that its session may change the claims: nothing is applied, not even the
+/// recall-epoch reset, and the reply's `error` makes the plugin send the
+/// report again.
+pub const SESSION_UNCHECKED: &str = "session could not be checked";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEventKind {
     Start,
@@ -509,8 +515,8 @@ async fn session_authorized_for_mutation(
         return Ok(false);
     }
     // Propagate scan failures so the caller returns a retryable store error
-    // (an `error` reply, which the plugin keeps) instead of a `skipped` reply
-    // that would discard the report.
+    // (`skipped: SESSION_UNCHECKED` with an `error`, which the plugin keeps)
+    // instead of a plain `skipped` reply that would discard the report.
     let rows = in_progress_tasks(store, namespace, now).await?;
     // The folder is already authorized for the namespace. Require that the
     // named session actually holds an in-progress claim in this namespace so
@@ -600,7 +606,9 @@ pub(crate) async fn handle_session_event_at(
             Ok(true) => {}
             Ok(false) => return reply(vec![], Some("session not evidenced in reporting folder")),
             Err(e) => {
-                let mut out = reply(vec![], None);
+                // Skipped, so handle_report leaves the recall epoch alone: a
+                // report whose check failed has not passed it.
+                let mut out = reply(vec![], Some(SESSION_UNCHECKED));
                 out["ok"] = json!(false);
                 out["error"] = json!(e);
                 return out;

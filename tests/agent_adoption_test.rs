@@ -6,8 +6,7 @@
 
 #[path = "../src/task/graph_advisories.rs"]
 mod graph_advisories;
-#[path = "../src/graph_read/memories_for_file.rs"]
-mod memories_for_file;
+use neurostrata_core::graph_read::memories_for_file;
 #[path = "../src/task/routing.rs"]
 mod routing;
 #[path = "../src/task/snapshot_readiness.rs"]

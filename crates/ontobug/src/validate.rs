@@ -4,17 +4,20 @@
 //! validation report into plain strings so callers need not depend on rudof's types.
 
 use crate::error::{Error, Result};
+use oxrdf::vocab::{rdf, rdfs};
 use oxrdf::{NamedOrBlankNode, Term};
 use oxrdfio::{RdfFormat, RdfParser};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 // The rudof SHACL engine types; underlying rudof::ir::IRSchema etc.
 use rudof_iri::IriS;
+use rudof_rdf::rdf_core::term::Object;
 pub use rudof_rdf::rdf_core::RDFFormat;
 use rudof_rdf::rdf_impl::{OxigraphInMemory, ReaderMode};
 use shacl::ir::IRSchema;
 use shacl::rdf::ShaclParser;
+use shacl::types::Target;
 use shacl::validator::engine::{Engine, NativeEngine, SparqlEngine};
 use shacl::validator::processor::ShaclProcessor;
 use shacl::validator::report::ValidationReport;
@@ -121,8 +124,31 @@ fn short(iri: &str) -> String {
 
 /// Parse RDF content into an Oxigraph in-memory graph.
 fn graph(data: &str, format: &RDFFormat) -> Result<OxigraphInMemory> {
-    OxigraphInMemory::from_str(data, format, None, &ReaderMode::Strict)
-        .map_err(|e| Error::Validation(format!("data graph: {e}")))
+    let data = OxigraphInMemory::from_str(data, format, None, &ReaderMode::Strict)
+        .map_err(|e| Error::Validation(format!("data graph: {e}")))?;
+    #[cfg(feature = "compile-counter")]
+    DATA_PARSED.with(|count| count.set(count.get() + 1));
+    Ok(data)
+}
+
+#[cfg(feature = "compile-counter")]
+thread_local! {
+    static SHAPES_COMPILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DATA_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Data graphs this thread has parsed so far; failed attempts do not count.
+#[cfg(feature = "compile-counter")]
+pub fn data_graphs_parsed_on_this_thread() -> usize {
+    DATA_PARSED.with(std::cell::Cell::get)
+}
+
+/// Shapes graphs this thread has compiled so far; failed attempts do not
+/// count. Per thread, so tests that run at the same time do not count each
+/// other's work.
+#[cfg(feature = "compile-counter")]
+pub fn shapes_compiled_on_this_thread() -> usize {
+    SHAPES_COMPILED.with(std::cell::Cell::get)
 }
 
 /// Parses a SHACL shapes graph and compiles it.
@@ -132,7 +158,10 @@ pub fn shacl_schema(shapes: &str, format: &RDFFormat) -> Result<IRSchema> {
     let ast = ShaclParser::new(graph)
         .parse()
         .map_err(|e| Error::Shapes(e.to_string()))?;
-    IRSchema::try_from(ast).map_err(|e| Error::Shapes(e.to_string()))
+    let schema = IRSchema::try_from(ast).map_err(|e| Error::Shapes(e.to_string()))?;
+    #[cfg(feature = "compile-counter")]
+    SHAPES_COMPILED.with(|count| count.set(count.get() + 1));
+    Ok(schema)
 }
 
 struct Processor {
@@ -152,15 +181,17 @@ impl ShaclProcessor<OxigraphInMemory> for Processor {
     }
 }
 
+fn check(data: OxigraphInMemory, schema: &IRSchema, mode: &Mode) -> Result<Report> {
+    let report = Processor { data }
+        .validate(schema, mode, &ShaclConfig::default())
+        .map_err(|e| Error::Validation(e.to_string()))?;
+    Ok(Report::from_rudof(&report))
+}
+
 /// Validates N-Triples data against N-Triples (or Turtle) shapes.
 pub fn shacl(data: &str, shapes: &str, shapes_format: &RDFFormat, mode: &Mode) -> Result<Report> {
     let schema = shacl_schema(shapes, shapes_format)?;
-    let report = Processor {
-        data: graph(data, &RDFFormat::NTriples)?,
-    }
-    .validate(&schema, mode, &ShaclConfig::default())
-    .map_err(|e| Error::Validation(e.to_string()))?;
-    Ok(Report::from_rudof(&report))
+    check(graph(data, &RDFFormat::NTriples)?, &schema, mode)
 }
 
 /// Parses and compiles a ShEx schema (ShExC).
@@ -252,12 +283,92 @@ pub struct ExtractedShaclProperty {
 /// Validate data as Turtle against shapes as Turtle.
 pub fn shacl_turtle(data_ttl: &str, shapes_ttl: &str, mode: &Mode) -> Result<Report> {
     let schema = shacl_schema(shapes_ttl, &RDFFormat::Turtle)?;
-    let report = Processor {
-        data: graph(data_ttl, &RDFFormat::Turtle)?,
+    check(graph(data_ttl, &RDFFormat::Turtle)?, &schema, mode)
+}
+
+/// A shapes graph that is parsed and compiled once and used for many checks.
+/// Compiling costs far more than checking one small data graph.
+pub struct CompiledShapes {
+    schema: IRSchema,
+    /// The classes the shapes are for, when classes are all they target.
+    target_classes: Option<HashSet<String>>,
+}
+
+impl CompiledShapes {
+    pub fn from_turtle(shapes_ttl: &str) -> Result<Self> {
+        let schema = shacl_schema(shapes_ttl, &RDFFormat::Turtle)?;
+        let target_classes = schema
+            .iter_with_targets()
+            .flat_map(|(_, shape)| shape.targets())
+            .map(|target| match target {
+                Target::Class(Object::Iri(class)) => Some(class.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+        Ok(Self {
+            schema,
+            target_classes,
+        })
     }
-    .validate(&schema, mode, &ShaclConfig::default())
-    .map_err(|e| Error::Validation(e.to_string()))?;
-    Ok(Report::from_rudof(&report))
+}
+
+/// A data graph that is parsed once and checked against several shapes graphs.
+pub struct DataGraph {
+    data: OxigraphInMemory,
+    /// The IRI objects of its `rdf:type` triples, unless it also declares
+    /// subclasses. A blank-node class can't match a `sh:targetClass` IRI.
+    classes: Option<HashSet<String>>,
+}
+
+impl DataGraph {
+    pub fn from_turtle(data_ttl: &str) -> Result<Self> {
+        let data = graph(data_ttl, &RDFFormat::Turtle)?;
+        let mut classes = Some(HashSet::new());
+        for quad in data.quads() {
+            if quad.predicate.as_ref() == rdfs::SUB_CLASS_OF {
+                classes = None;
+                break;
+            }
+            if let (true, Term::NamedNode(class), Some(classes)) = (
+                quad.predicate.as_ref() == rdf::TYPE,
+                quad.object,
+                classes.as_mut(),
+            ) {
+                classes.insert(class.into_string());
+            }
+        }
+        Ok(Self { data, classes })
+    }
+
+    /// Whether the shapes may have something to check here. No only when no
+    /// node is of a class they target; unsure counts as yes.
+    pub fn may_be_targeted_by(&self, shapes: &CompiledShapes) -> bool {
+        match (&self.classes, &shapes.target_classes) {
+            (Some(classes), Some(targets)) => !classes.is_disjoint(targets),
+            _ => true,
+        }
+    }
+
+    pub fn validate(&self, shapes: &CompiledShapes, mode: &Mode) -> Result<Report> {
+        Ok(self.validate_if_targeted(shapes, mode)?.unwrap_or(Report {
+            conforms: true,
+            results: Vec::new(),
+        }))
+    }
+
+    /// As `validate`, but `None` when the shapes were skipped because nothing
+    /// here can be targeted by them. Lets callers and tests see the skip.
+    pub fn validate_if_targeted(
+        &self,
+        shapes: &CompiledShapes,
+        mode: &Mode,
+    ) -> Result<Option<Report>> {
+        if !self.may_be_targeted_by(shapes) {
+            return Ok(None);
+        }
+        // A clone shares the parsed triples.
+        check(self.data.clone(), &shapes.schema, mode).map(Some)
+    }
 }
 
 /// One RDF triple from a parsed Turtle document.
@@ -487,13 +598,13 @@ pub fn extract_shacl_shapes(ttl: &str) -> Result<Vec<ExtractedShaclShape>> {
                     if constr_val.starts_with("_:") {
                         let resolved = resolve_rdf_list(
                             &by_subj,
-                            &constr_val,
+                            constr_val,
                             "http://www.w3.org/1999/02/22-rdf-syntax-ns#first",
                             "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest",
                         );
                         constraint.in_values = resolved;
                     } else {
-                        constraint.in_values = parse_shacl_in_values(&constr_val);
+                        constraint.in_values = parse_shacl_in_values(constr_val);
                     }
                 } else if p == sh_message {
                     constraint.message = Some(constr_val.clone());
@@ -572,5 +683,119 @@ mod tests {
         let prop = &shapes[0].property_constraints[0];
         assert_eq!(prop.path, format!("{EX}age"));
         assert_eq!(prop.min_count, Some(2));
+    }
+
+    /// Skipping shapes that target no class in the data must never change an
+    /// answer: also for a class reached through a subclass, and for shapes
+    /// that find their nodes another way.
+    #[test]
+    fn compiled_shapes_answer_the_same_when_nothing_is_targeted() {
+        let prefixes = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             @prefix ex: <http://example.org/> .\n";
+        // Named, because an unnamed property gets a new id on every parse.
+        let name = "sh:property ex:P . ex:P sh:path ex:name ; sh:minCount 1 .";
+        let shapes = [
+            format!("{prefixes}ex:S a sh:NodeShape ; sh:targetClass ex:Person ; {name}"),
+            format!("{prefixes}ex:S a sh:NodeShape ; sh:targetNode ex:a ; {name}"),
+            format!("{prefixes}ex:S a sh:NodeShape ; sh:targetSubjectsOf ex:age ; {name}"),
+            format!("{prefixes}ex:S a sh:PropertyShape ; sh:path ex:name ; sh:minCount 1 ."),
+            format!(
+                "{prefixes}ex:S a sh:NodeShape ; sh:targetClass ex:Person ; \
+                 sh:targetNode ex:a ; {name}"
+            ),
+        ];
+        let data = [
+            "ex:a a ex:Person .",
+            "ex:a a ex:Robot ; ex:age 3 .",
+            "ex:a a ex:Student . ex:Student rdfs:subClassOf ex:Person .",
+        ];
+        let mut conforming = Vec::new();
+        let mut skipped = Vec::new();
+        for shapes in &shapes {
+            let compiled = CompiledShapes::from_turtle(shapes).expect("shapes compile");
+            for data in data {
+                let data = format!("{prefixes}{data}");
+                let always_run = shacl_turtle(&data, shapes, &Mode::Native).expect("validates");
+                let graph = DataGraph::from_turtle(&data).expect("data parses");
+                let report = graph.validate(&compiled, &Mode::Native).expect("validates");
+                assert_eq!(report, always_run, "{shapes}\n{data}");
+                conforming.push(report.conforms);
+                let checked = graph
+                    .validate_if_targeted(&compiled, &Mode::Native)
+                    .expect("validates");
+                skipped.push(checked.is_none());
+            }
+        }
+        let expected = [
+            [false, true, false],
+            [false, false, false],
+            [true, false, true],
+            [true, true, true],
+            [false, false, false],
+        ];
+        assert_eq!(conforming, expected.concat());
+        // Skipped: a class target with no node of that class, and shapes with
+        // no target at all. Never when the data declares a subclass, and never
+        // when a class target sits beside a target of another kind.
+        let expected_skips = [
+            [false, true, false],
+            [false, false, false],
+            [false, false, false],
+            [true, true, false],
+            [false, false, false],
+        ];
+        assert_eq!(skipped, expected_skips.concat());
+    }
+
+    const NT_SHAPES: &str = "\
+        <http://example.org/S> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#NodeShape> .\n\
+        <http://example.org/S> <http://www.w3.org/ns/shacl#targetClass> <http://example.org/Person> .\n\
+        <http://example.org/S> <http://www.w3.org/ns/shacl#property> <http://example.org/P> .\n\
+        <http://example.org/P> <http://www.w3.org/ns/shacl#path> <http://example.org/name> .\n\
+        <http://example.org/P> <http://www.w3.org/ns/shacl#minCount> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
+    const NT_PERSON: &str =
+        "<http://example.org/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/Person> .\n";
+    const NT_NAME: &str = "<http://example.org/a> <http://example.org/name> \"Ada\" .\n";
+
+    /// `shacl` as it was before `check` was split out: the always-run
+    /// reference for N-Triples data.
+    fn shacl_reference(data: &str, shapes: &str, shapes_format: &RDFFormat) -> Result<Report> {
+        let schema = shacl_schema(shapes, shapes_format)?;
+        let report = Processor {
+            data: graph(data, &RDFFormat::NTriples)?,
+        }
+        .validate(&schema, &Mode::Native, &ShaclConfig::default())
+        .map_err(|e| Error::Validation(e.to_string()))?;
+        Ok(Report::from_rudof(&report))
+    }
+
+    /// The N-Triples entry point answers as the reference does: for data that
+    /// conforms, data that does not, and data or shapes that do not parse.
+    #[test]
+    fn shacl_on_n_triples_answers_as_the_reference_does() {
+        let conforming = format!("{NT_PERSON}{NT_NAME}");
+        // Expected: Some((conforms, results)) for a report, None for an error.
+        let cases = [
+            (conforming.as_str(), NT_SHAPES, Some((true, 0))),
+            (NT_PERSON, NT_SHAPES, Some((false, 1))),
+            ("not n-triples", NT_SHAPES, None),
+            (NT_PERSON, "not n-triples", None),
+        ];
+        for (data, shapes, expected) in cases {
+            let answer = shacl(data, shapes, &RDFFormat::NTriples, &Mode::Native);
+            let reference = shacl_reference(data, shapes, &RDFFormat::NTriples);
+            match (&answer, &reference, expected) {
+                (Ok(answer), Ok(reference), Some((conforms, results))) => {
+                    assert_eq!(answer.conforms, conforms, "{data}");
+                    assert_eq!(answer.results.len(), results, "{answer:?}");
+                    assert_eq!(answer, reference, "{data}");
+                }
+                (Err(answer), Err(reference), None) => {
+                    assert_eq!(answer.to_string(), reference.to_string(), "{data}");
+                }
+                _ => panic!("{data}\n{shapes}\n{answer:?}\n{reference:?}"),
+            }
+        }
     }
 }
