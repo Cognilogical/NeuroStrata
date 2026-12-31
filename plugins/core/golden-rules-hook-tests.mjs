@@ -478,6 +478,151 @@ describe('Golden Rules asked from the daemon', () => {
         assert.deepEqual(daemon.calls, [])
       }))
 
+    describe('what a launch brief over the limit still shows', () => {
+      const golden = ({ id, text }) => `  - [GOLDEN rule] \`${id}\`: ${text}`
+      const fact = (id, size) => `  - [fact] \`${id}\`: ${'w'.repeat(size)}`
+      const AGENT = { session_id: 's1', agent_id: 'a1' }
+      const HEAD = '### Task\n- Task ID: `t-1`'
+      const FAILED = blockOf(`Some or all ${LINE}`)
+      const launch = async (core, lines, event = AGENT) => {
+        const reply = { additionalContext: lines.join('\n') }
+        await core.addHookRules('claude', 'SubagentStart', event, reply)
+        const text = reply.additionalContext
+        assert.ok(text.length <= 10_000, `${text.length} characters`)
+        return text
+      }
+      const leftOut = (text) =>
+        /left out for length; [^\n]*: ([^\n]*)\)/.exec(text)?.[1].split(', ') ??
+        []
+      /** A session file with an old rule, and a daemon that gives no rules. */
+      const withSaved = async (answer, run) => {
+        const projectDir = canonicalTempDir('ns-rules-brief-')
+        mkdirSync(join(projectDir, '.git'))
+        mkdirSync(join(projectDir, '.NeuroStrata'))
+        writeFileSync(
+          join(projectDir, '.NeuroStrata', 'active_session.json'),
+          JSON.stringify({
+            namespace: NS,
+            golden_rules: ['[rule] a: old text']
+          })
+        )
+        try {
+          await withDaemon(answer, run, { projectDir })
+        } finally {
+          rmSync(projectDir, { recursive: true, force: true })
+        }
+      }
+      const current = { id: 'a', text: 'new text' }
+      const restricted = { id: 'r', text: 'restricted text' }
+
+      for (const [kind, rows] of [
+        ['over the limit', [fact('m1', 6000), fact('m2', 6000)]],
+        ['within the limit', [fact('m1', 600)]]
+      ])
+        it(`without an answer a brief ${kind} shows its own rules, not the saved copy`, () =>
+          withSaved(
+            () => null,
+            async ({ core }) => {
+              const lines = [
+                HEAD,
+                ...[current, restricted].map(golden),
+                ...rows
+              ]
+              const text = await launch(core, lines)
+              assert.ok(!text.includes('old text'), text.slice(0, 600))
+              assert.ok(text.includes(golden(current)))
+              assert.ok(text.includes(golden(restricted)))
+              assert.ok(text.includes(rows[0]))
+              if (rows.length === 1) assert.ok(text.endsWith(lines.join('\n')))
+              else assert.deepEqual(leftOut(text), ['m2'])
+            }
+          ))
+
+      it('without an answer the saved copy shows when the brief holds no rule', () =>
+        withSaved(
+          () => null,
+          async ({ core }) => {
+            const rows = [fact('m1', 6000), fact('m2', 6000)]
+            const text = await launch(core, [HEAD, ...rows])
+            assert.match(text, /may be out of date[^]*old text/)
+            assert.ok(text.includes(rows[0]))
+            assert.deepEqual(leftOut(text), ['m2'])
+          }
+        ))
+
+      it('a failed call keeps the failed-read line and names the rule without room', () =>
+        withSaved(
+          () => ({ http: 503 }),
+          async ({ core }) => {
+            const rules = [rule('big', 12_000), current]
+            const text = await launch(core, [
+              FAILED + HEAD,
+              ...rules.map(golden),
+              fact('m1', 500)
+            ])
+            assert.equal(text.split(FAILED).length, 2)
+            assert.ok(text.includes(golden(current)))
+            assert.ok(text.includes(fact('m1', 500)))
+            assert.deepEqual(leftOut(text), ['big'])
+          }
+        ))
+
+      it('one oversized rule or memory row does not hide the smaller ones behind it', () =>
+        withHook([RULE], async ({ core, daemon }) => {
+          const small = [rule('s1', 50, 'a'), rule('s2', 50, 'b')].map(golden)
+          const text = await launch(
+            core,
+            [
+              HEAD,
+              golden(rule('big', 12_000)),
+              ...small,
+              fact('m1', 12_000),
+              fact('m2', 50)
+            ],
+            { session_id: 's1' }
+          )
+          assert.ok(text.includes(small.join('\n')), text)
+          assert.ok(text.includes(fact('m2', 50)))
+          assert.deepEqual(leftOut(text), ['big', 'm1'])
+          assert.deepEqual(daemon.calls, [])
+        }))
+
+      it('memory rows fill the room after a retry brought the rules', () =>
+        withHook([RULE], async ({ core }) => {
+          const rows = [fact('m1', 12_000), fact('m2', 3000), fact('m3', 3000)]
+          const text = await launch(core, [
+            FAILED + HEAD,
+            golden({ ...RULE, text: 'an older text' }),
+            ...rows
+          ])
+          assert.equal(text.split(RULE.text).length, 2)
+          assert.ok(!text.includes('an older text'))
+          assert.ok(!text.includes(FAILED))
+          assert.ok(text.includes(rows.slice(1).join('\n')), text.slice(0, 900))
+          assert.deepEqual(leftOut(text), ['m1'])
+        }))
+
+      it('rules that no call could bring are named when the brief leaves no room to ask', () =>
+        withHook([RULE], async ({ core, daemon }) => {
+          const lines = [golden(rule('big', 5000)), fact('m1', 5000)]
+          const text = await launch(core, [HEAD + 'h'.repeat(9850), ...lines])
+          assert.deepEqual(daemon.calls, [])
+          assert.deepEqual(leftOut(text), ['big', 'm1'])
+        }))
+
+      it('a brief whose other lines are too long still shows its rules', () =>
+        withHook([], async ({ core }) => {
+          const text = await launch(
+            core,
+            [HEAD + 'h'.repeat(12_000), golden(current), fact('m1', 50)],
+            { session_id: 's1' }
+          )
+          assert.match(text, /too long for this hook[^\n]*\(t-1\)/)
+          assert.ok(text.includes(golden(current)))
+          assert.ok(text.includes(fact('m1', 50)))
+        }))
+    })
+
     it('a late handoff note goes with the reason of a denied call, which the model sees', async () => {
       const projectDir = canonicalTempDir('ns-rules-denied-')
       mkdirSync(join(projectDir, '.git'))

@@ -7897,6 +7897,8 @@ export async function rulesForHook(opts) {
             return render(reply, hardRoom) ?? later;
         if (text === '')
             opts.onNone?.();
+        if (text !== null)
+            opts.onAnswer?.();
         await settleLater(reply);
         return text ?? '';
     };
@@ -7959,9 +7961,9 @@ export async function addHookRules(harness, name, event, reply, startedAt = perf
         : null;
     if (brief)
         launch.additionalContext = brief.text;
-    await addOwedRules(harness, name, event, reply, startedAt, written);
+    const answered = await addOwedRules(harness, name, event, reply, startedAt, written);
     if (brief)
-        launch.additionalContext = brief.fill(launch.additionalContext ?? '');
+        launch.additionalContext = brief.fill(launch.additionalContext ?? '', answered);
     if (limit > 0 && session)
         await mcpClient
             ?.startAnswered?.(session, Math.max(0, until - performance.now()))
@@ -7999,43 +8001,60 @@ function namedRows(rows) {
     const ids = rows.map((row) => BRIEF_ROW_ID.exec(row)?.[1]).filter(Boolean);
     return `  - (${rows.length} left out for length; read them with neurostrata_get_memory: ${ids.join(', ')})`;
 }
+const isGoldenRow = (line) => line.startsWith('  - [GOLDEN ');
 /** A launch brief too long for its hook: `text` without its rows, only naming
- *  them, and `fill`, which puts back as many as fit below the rules. The Golden
- *  Rules among them come from the daemon, so they go back only when the reply
- *  says that it gave none or the hook does not ask (`asks`), and then first. */
+ *  them, and `fill`, which puts back each row that fits, in order. With
+ *  `answered` the Golden Rules came from a recorded call, and what it left out
+ *  stays owed to the next hook, so only memory rows go back. Otherwise the
+ *  brief is this launch's only source of rules, and a launch that did not ask
+ *  has no later hook for them: its own go back first, skipping one that does
+ *  not fit. */
 function shortBrief(brief, fits, asks) {
-    const lines = brief.split('\n');
+    // `addOwedRules` takes this header off once the rules are there.
+    const failure = LAUNCH_RULES_FAILED_BLOCK.trimEnd();
+    const header = brief.includes(failure) ? LAUNCH_RULES_FAILED_BLOCK : '';
+    let lines = (header ? brief.replace(failure, '').trimStart() : brief).split('\n');
     const isRow = (line) => BRIEF_RULE_LINE.test(line);
-    const isGolden = (line) => line.startsWith('  - [GOLDEN ');
-    const golden = lines.filter(isGolden);
-    const memories = lines.filter((line) => isRow(line) && !isGolden(line));
-    const rows = asks ? memories : [...golden, ...memories];
-    const at = lines.findIndex(isRow);
-    const bare = (named) => lines
-        .flatMap((line, k) => k === at ? named.filter(Boolean) : isRow(line) ? [] : [line])
-        .join('\n');
-    let text = bare([namedRows(rows)]);
-    if (at < 0 || !fits(text)) {
-        const task = BRIEF_TASK_ID.exec(brief)?.[1] ?? 'the active task';
-        text = `NeuroStrata: the task context is too long for this hook. Read it with neurostrata_task_get (${task}) first.`;
-        return { text, fill: (shown) => shown };
-    }
-    const fill = (shown) => {
-        const start = shown.lastIndexOf(text);
-        if (start < 0)
-            return shown;
-        const all = shown.includes(GOLDEN_RULES_FAILED_LINE)
-            ? [...golden, ...memories]
-            : rows;
-        for (let n = all.length; n > 0; n--) {
-            const more = bare([...all.slice(0, n), namedRows(all.slice(n))]);
-            const whole = shown.slice(0, start) + more + shown.slice(start + text.length);
-            if (fits(whole))
-                return whole;
-        }
-        return shown;
+    const golden = lines.filter(isGoldenRow);
+    let memories = lines.filter((line) => isRow(line) && !isGoldenRow(line));
+    let at = lines.findIndex(isRow);
+    const bare = (rows, kept = new Set()) => {
+        const named = namedRows(rows.filter((row) => !kept.has(row)));
+        return lines
+            .flatMap((line, k) => {
+            if (k !== at)
+                return isRow(line) ? [] : [line];
+            return [...rows.filter((row) => kept.has(row)), named].filter(Boolean);
+        })
+            .join('\n');
     };
-    return { text, fill };
+    // With the names of the rules, in case no call brings them.
+    const tooLong = () => !fits(header + bare([...golden, ...memories]));
+    if (at < 0 || tooLong()) {
+        const task = BRIEF_TASK_ID.exec(brief)?.[1] ?? 'the active task';
+        lines = [
+            `NeuroStrata: the task context is too long for this hook. Read it with neurostrata_task_get (${task}) first.`,
+            ''
+        ];
+        at = 1;
+        if (tooLong())
+            memories = [];
+    }
+    const text = bare(asks ? memories : [...golden, ...memories]);
+    const fill = (shown, answered) => {
+        const rows = answered ? memories : [...golden, ...memories];
+        // Its own rules replace what a call without an answer put above: the saved
+        // copy, a failure line or names.
+        const above = answered || golden.length === 0
+            ? shown.slice(0, shown.length - text.length)
+            : header;
+        const kept = new Set();
+        for (const row of rows)
+            if (!fits(above + bare(rows, kept.add(row))))
+                kept.delete(row);
+        return above + bare(rows, kept);
+    };
+    return { text: header + text, fill };
 }
 /** The handoff note that a start sent from the queue brought, for a hook that
  *  shows it; given once. */
@@ -8083,7 +8102,7 @@ export async function withHookRules(harness, name, event, text, startedAt, more 
  * Asks once the reply is finished, so that the room left is known. File memory
  * gives way to a rule that fits only without it. `startedAt`
  * (`performance.now()`) is when a session start began: its report and its rules
- * share one deadline. Changes `reply`.
+ * share one deadline. Changes `reply`; true when the daemon's answer is in it.
  */
 async function addOwedRules(harness, name, event, reply, startedAt, written) {
     const { limit, size } = hookMeasure(harness, name, written);
@@ -8100,7 +8119,7 @@ async function addOwedRules(harness, name, event, reply, startedAt, written) {
         (!sessionId && kind !== 'sessionstart') ||
         (!agentId && (kind === 'subagentstart' || isSubagentEvent(event))) ||
         (kind === 'posttooluse' && ourCopilotHookRan('postToolUse', event)))
-        return;
+        return false;
     const out = reply;
     const target = out.hookSpecificOutput ?? out;
     const shown = asString(target.additionalContext) ?? '';
@@ -8121,6 +8140,7 @@ async function addOwedRules(harness, name, event, reply, startedAt, written) {
     const caller = sessionId ? callerSession(sessionId, agentId) : undefined;
     const budget = start && harness !== 'codex' ? 2 * HOOK_RULES_WAIT_MS : HOOK_RULES_WAIT_MS;
     let none = false;
+    let answered = false;
     const text = await rulesForHook({
         namespace: config.namespace,
         sessionId: caller?.sessionId,
@@ -8134,10 +8154,13 @@ async function addOwedRules(harness, name, event, reply, startedAt, written) {
         deadlineMs: Math.max(mcpClient?.answeredBeside ? HOOK_AFTER_REPLY_WAIT_MS : 0, budget - (start ? performance.now() - startedAt : 0)),
         undelivered: target.permissionDecision === 'deny',
         start,
-        saved: start || kind === 'subagentstart',
+        // The rules of a launch brief are newer than the saved copy.
+        saved: start ||
+            (kind === 'subagentstart' && !shown.split('\n').some(isGoldenRow)),
         // A brief that the host cuts holds no rule for sure.
         brief: kind === 'subagentstart' && room >= 0 ? context : undefined,
-        onNone: () => (none = true)
+        onNone: () => (none = true),
+        onAnswer: () => (answered = true)
     });
     if (noRoom && start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
         target.additionalContext = HOOK_RULES_LATER_LINE + context;
@@ -8153,7 +8176,7 @@ async function addOwedRules(harness, name, event, reply, startedAt, written) {
     if (text === '' ||
         (text === RULES_FAILED_BLOCK &&
             (context !== shown || kind === 'pretooluse' || kind === 'posttooluse')))
-        return;
+        return answered;
     // A block without a rule line only names rules, so the brief's line stays if
     // there is room for both.
     const noRule = !text.includes('\n  - ');
@@ -8161,7 +8184,7 @@ async function addOwedRules(harness, name, event, reply, startedAt, written) {
     if (memory?.memory && size(text) > room) {
         // It gives way to a rule, not to the name of one: a later hook names it.
         if (noRule && text !== RULES_FAILED_BLOCK)
-            return;
+            return answered;
         rest = context.slice(memory.memory.text.length).trimStart();
         if (out.systemMessage === memory.memory.text)
             delete out.systemMessage;
@@ -8171,6 +8194,7 @@ async function addOwedRules(harness, name, event, reply, startedAt, written) {
         kind === 'userpromptsubmit' &&
         size(PROMPT_RULES_FAILED_BLOCK + rest) <= limit;
     target.additionalContext = (later ? PROMPT_RULES_FAILED_BLOCK : text) + rest;
+    return answered;
 }
 /** How long a model call waits for its rules. A daemon that takes the
  *  connection and never answers costs every call this much. */
@@ -12036,9 +12060,9 @@ function startsEmpty(event) {
         isClaudeHookInCopilot(event));
 }
 /**
- * The first step of a session start hook in Claude Code, Codex and Copilot CLI:
- * they start their MCP server, and with it the daemon, beside this hook and
- * hold the first model call for it. Runs before the start report, so that its
+ * The first step of a session start in every hook runner that can wait: hosts
+ * start their MCP server, and with it the daemon, beside this hook and hold
+ * the first model call for it. Runs before the start report, so that its
  * answer, the handoffs, is still shown. After a clear or compaction the MCP
  * server runs already and starts no daemon. Copilot CLI runs Claude Code's
  * hooks too, after its own: when our Copilot hook waited, that is enough.

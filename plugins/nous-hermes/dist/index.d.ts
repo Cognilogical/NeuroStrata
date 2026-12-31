@@ -1520,6 +1520,8 @@ export declare function rulesForHook(opts: {
     saved?: boolean;
     /** Runs when the read worked and there is nothing to add. */
     onNone?: () => void;
+    /** The text is the daemon's answer, not a failure or only names. */
+    onAnswer?: () => void;
 }): Promise<string>;
 /**
  * Puts the owed Golden Rules above the text of a finished hook reply, and below
@@ -1904,9 +1906,9 @@ export declare function ourCursorHookRuns(event: Record<string, unknown>): boole
  *  calls a start `new` and sends no timestamp. */
 export declare function isClaudeHookInCopilot(event: Record<string, unknown>): boolean;
 /**
- * The first step of a session start hook in Claude Code, Codex and Copilot CLI:
- * they start their MCP server, and with it the daemon, beside this hook and
- * hold the first model call for it. Runs before the start report, so that its
+ * The first step of a session start in every hook runner that can wait: hosts
+ * start their MCP server, and with it the daemon, beside this hook and hold
+ * the first model call for it. Runs before the start report, so that its
  * answer, the handoffs, is still shown. After a clear or compaction the MCP
  * server runs already and starts no daemon. Copilot CLI runs Claude Code's
  * hooks too, after its own: when our Copilot hook waited, that is enough.
