@@ -51,8 +51,8 @@
     "generations": {
       "test": "src/store/ladybug/tests/generations",
       "production": [
+        "src/store/ladybug/generation_reads.rs",
         "src/store/ladybug/generations.rs",
-        "src/store/ladybug/scoped_list.rs",
         "src/store/ladybug/vector_store/generation.rs",
         "src/store/ladybug/migration/publication.rs",
         "src/store/ladybug/vector_store.rs"

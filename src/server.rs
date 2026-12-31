@@ -1218,11 +1218,17 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 } else {
                                     caller_root
                                 };
-                                crate::task::record_tool_receipt_renewing_in(
+                                let session_folder = args_ref
+                                    .and_then(|a| a.get("cwd"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                crate::task::record_tool_receipt_renewing_from(
                                     &store,
                                     fields,
                                     caller_root,
                                     renewal_folder,
+                                    session_folder,
                                 )
                                 .await;
                             }
@@ -16825,13 +16831,13 @@ async fn handle_guard_validate_within(
                     now,
                     crate::task::claim::ReviveCall::Write,
                 ) {
-                    crate::task::resolve::renew_seen_at(
+                    crate::task::resolve::renew_seen_at_signing(
                         &store,
                         &namespace,
                         &row.id,
                         session_id,
                         now,
-                        caller_worktree,
+                        [caller_worktree, Some(cwd.trim()).filter(|c| !c.is_empty())],
                         crate::task::claim::ReviveCall::Write,
                     )
                     .await;

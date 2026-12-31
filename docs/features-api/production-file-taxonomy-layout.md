@@ -95,10 +95,11 @@ Order of adoption for the store:
 
 Until step 3 reaches an area, new production code for it goes in the flat `<area>.rs` file, or in
 `<area>/<topic>.rs` where that folder already exists.
-Flat topic files that already sit beside their area file: `known_ids.rs` and `link_types.rs` (`edges`),
-`scoped_list.rs` (`generations`), and `meaning_ranks.rs` (`search`, above). `link_types.rs` (the link checks'
-type read) and `scoped_list.rs` (generation-filtered row listings) moved out of `generations.rs` when that file
-reached its line budget.
+Flat topic files that already sit beside their area file: `known_ids.rs` and `link_types.rs` (`edges`) and
+`meaning_ranks.rs` (`search`, above). `link_types.rs`, the link checks' type read, moved out of
+`generations.rs` when that file reached its line budget.
+`generation_reads.rs` (`generations`) holds the generation tests' helpers for the generation tables:
+reads, and the cleanup of abandoned staging markers. It moved out of `generations.rs` for the same reason.
 
 Run one test area (after the test move):
 

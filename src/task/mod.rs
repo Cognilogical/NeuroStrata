@@ -20,6 +20,8 @@ pub mod push_namespaces;
 pub mod receipt;
 mod receipt_renewal;
 mod replacement;
+pub use receipt_renewal::record_tool_receipt_renewing_from;
+#[cfg(test)]
 pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;

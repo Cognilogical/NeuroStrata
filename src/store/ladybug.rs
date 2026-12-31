@@ -394,6 +394,7 @@ pub(crate) fn checkpoint_unflushed_note(store: &dyn crate::traits::VectorStore) 
 mod edges;
 mod export;
 mod files;
+mod generation_reads;
 mod generations;
 mod graph_read;
 mod identity;
@@ -410,7 +411,6 @@ mod normative;
 mod ontology;
 mod records;
 mod rows;
-mod scoped_list;
 mod search;
 #[cfg(test)]
 mod test_support;
@@ -768,15 +768,16 @@ pub(crate) use self::generations::active_generations_by_source_of;
 use self::generations::active_generations_checked;
 use self::generations::active_generations_of;
 use self::generations::all_active_generations;
-use self::generations::bare_ids_with_a_newer_active_twin;
 pub(crate) use self::generations::checked_generations_by_source_of;
 pub(crate) use self::generations::is_active_scoped_row;
+use self::generations::list_rows_in;
 #[cfg(test)]
 use self::generations::publication_phase_barrier;
 pub(crate) use self::generations::row_source_key;
 #[cfg(test)]
 use self::generations::snapshot_generation_of;
 pub use self::generations::GenerationScope;
+use self::generations::ListScope;
 use self::generations::NORMATIVE_RELEVANCE_FLOOR;
 #[cfg(test)]
 use self::graph_read::links_by_key;
@@ -842,8 +843,6 @@ pub(crate) use self::records::parse_valid_to_value;
 use self::records::stored_registry_row_in_conn;
 use self::records::table_exists_checked;
 use self::records::vector_from_value;
-use self::scoped_list::list_rows_in;
-use self::scoped_list::ListScope;
 #[cfg(test)]
 use self::test_support::FormScanClock;
 #[cfg(test)]
@@ -858,6 +857,15 @@ use self::vector_store::legacy_row_still_present;
 use self::vector_store::materialize_stub_file_node;
 use self::vector_store::retire_replaced_stubs;
 use self::vector_store::zero_vector_str;
+
+#[cfg(test)]
+use self::generation_reads::clear_abandoned_staging;
+#[cfg(test)]
+use self::generation_reads::ingest_pointers_of;
+#[cfg(test)]
+use self::generation_reads::previous_generations_of;
+#[cfg(test)]
+use self::generation_reads::staging_generations_of;
 
 /// Test-only instrumentation at the real managed-projection helper: how many
 /// graphs a namespace projected, and in what order. Keyed by the projection

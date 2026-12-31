@@ -30,6 +30,7 @@ use super::HygieneTarget;
 use super::HygieneWrite;
 use super::LadybugStore;
 use super::LinkTargets;
+use super::MemoryPayload;
 use super::PrefetchedView;
 use super::Result;
 use super::RowResult;
@@ -41,6 +42,15 @@ use super::QUARANTINE_NAMESPACE;
 use super::READ_TURN_BUDGET;
 #[cfg(test)]
 use super::STAGING_TTL_SECS;
+
+#[cfg(test)]
+use super::clear_abandoned_staging;
+#[cfg(test)]
+use super::ingest_pointers_of;
+#[cfg(test)]
+use super::previous_generations_of;
+#[cfg(test)]
+use super::staging_generations_of;
 
 impl ActiveGenerations {
     #[cfg(test)]
@@ -787,6 +797,24 @@ impl LadybugStore {
         self.list_rows_where(namespace, conditions).await
     }
 
+    /// The body of `list_rows`: the rows of `namespace` that match every one
+    /// of `conditions` (Cypher predicates over `m`, values already escaped),
+    /// through the same generation and dedup rules as `list`. One scan with a
+    /// filter returns rows in the same relative order as the unfiltered scan.
+    pub(super) async fn list_rows_where(
+        &self,
+        namespace: &str,
+        conditions: Vec<String>,
+    ) -> Result<Vec<SearchResult>> {
+        let namespace = namespace.to_string();
+        // `_quarantine` is reachable only through the explicit recovery path.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(Vec::new());
+        }
+        self.with_conn(move |conn| list_rows_on(conn, &namespace, conditions))
+            .await
+    }
+
     /// Repairs row shape and dangling refs.
     ///
     /// Two passes, so that no turn is long and no write rests on a stale read:
@@ -1443,7 +1471,7 @@ pub(super) fn all_active_generations(
 /// ones, so the twins are keyed lookups of `kept x newer active generations`,
 /// not a second scan. Without pointers every scoped row is reachable, so the
 /// scoped ids are read (ids only).
-pub(super) fn bare_ids_with_a_newer_active_twin(
+fn bare_ids_with_a_newer_active_twin(
     conn: &Connection,
     namespace: &str,
     kept: &HashMap<String, (u64, usize)>,
@@ -1542,39 +1570,6 @@ pub(crate) fn checked_generations_by_source_of(
     Ok((by_source, active_set, max_non_doc))
 }
 
-#[cfg(test)]
-fn clear_abandoned_staging(conn: &Connection, namespace: &str, now: i64) -> Result<()> {
-    let cutoff = now.saturating_sub(STAGING_TTL_SECS);
-    let query = format!(
-        "MATCH (s:StagingGeneration) WHERE s.namespace = '{}' AND s.created_at < {cutoff} DELETE s",
-        escape_ladybug_string(namespace)
-    );
-    conn.query(&query)?;
-    Ok(())
-}
-
-/// Published source pointers: `(source_key, active_generation,
-/// previous_generation)`. `previous_generation` is 0 for a store upgraded from
-/// before the column existed, or for a source that has published once.
-#[cfg(test)]
-fn ingest_pointers_of(conn: &Connection, namespace: &str) -> Result<Vec<(String, u64, u64)>> {
-    let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 RETURN g.source_key, g.active_generation, g.previous_generation",
-        escape_ladybug_string(namespace)
-    );
-    let mut out = Vec::new();
-    for row in conn.query(&query)? {
-        let row = row.row_result()?;
-        let source = format!("{}", row[0]);
-        let active = format!("{}", row[1]).parse::<i64>().unwrap_or(0).max(0) as u64;
-        let previous = format!("{}", row[2]).parse::<i64>().unwrap_or(0).max(0) as u64;
-        if active > 0 {
-            out.push((source, active, previous));
-        }
-    }
-    Ok(out)
-}
-
 /// Row filter for generation-scoped reads (`search_inner`, `list`, SPARQL
 /// projection). Returns `Some(full_id)` when the row is reachable and `None`
 /// when it belongs to a superseded generation or another namespace.
@@ -1658,28 +1653,6 @@ fn is_active_scoped_row_with_source(
     }
 }
 
-/// Each source's recorded previous generation (the rollback target).
-#[cfg(test)]
-fn previous_generations_of(
-    conn: &Connection,
-    namespace: &str,
-) -> Result<std::collections::HashSet<u64>> {
-    let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' RETURN g.previous_generation",
-        escape_ladybug_string(namespace)
-    );
-    let mut gens = std::collections::HashSet::new();
-    for row in conn.query(&query)? {
-        let row = row.row_result()?;
-        if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
-            if g > 0 {
-                gens.insert(g as u64);
-            }
-        }
-    }
-    Ok(gens)
-}
-
 /// Test-only publication barrier used by the process-crash fixture.
 ///
 /// When the parent arms a phase and a generation, the matching call writes a
@@ -1736,49 +1709,6 @@ pub(super) fn snapshot_generation_of(value: &lbug::Value, namespace: &str) -> Re
     })
 }
 
-#[cfg(test)]
-fn staging_generations_at(
-    conn: &Connection,
-    namespace: &str,
-    now: i64,
-) -> Result<std::collections::HashSet<u64>> {
-    let query = format!(
-        "MATCH (s:StagingGeneration) WHERE s.namespace = '{}' RETURN s.generation, s.base_generation, s.created_at",
-        escape_ladybug_string(namespace)
-    );
-    let mut gens = std::collections::HashSet::new();
-    for row in conn.query(&query)? {
-        let row = row.row_result()?;
-        let created_at = format!("{}", row[2]).parse::<i64>().unwrap_or(0);
-        if now.saturating_sub(created_at) > STAGING_TTL_SECS {
-            continue;
-        }
-        for index in [0usize, 1usize] {
-            if let Ok(g) = format!("{}", row[index]).parse::<i64>() {
-                if g > 0 {
-                    gens.insert(g as u64);
-                }
-            }
-        }
-    }
-    Ok(gens)
-}
-
-/// The generations an ingest has allocated but not published or aborted.
-///
-/// One `StagingGeneration` row per in-flight ingest, so overlapping ingests of
-/// one source are both protected (a scalar on the pointer row would lose the
-/// older one). Publish/abort delete only their own generation's row. A staged
-/// generation is not superseded, so retention must never prune it: the ingest
-/// would publish a pointer onto deleted rows.
-#[cfg(test)]
-fn staging_generations_of(
-    conn: &Connection,
-    namespace: &str,
-) -> Result<std::collections::HashSet<u64>> {
-    staging_generations_at(conn, namespace, chrono::Utc::now().timestamp())
-}
-
 /// The generation currently active for one source (`0` = none published).
 pub(super) fn active_generation_of_source(
     conn: &Connection,
@@ -1811,4 +1741,223 @@ pub(super) fn active_generation_of_source(
             0
         }
     }
+}
+
+/// The body of [`LadybugStore::list_rows_where`] on a connection the caller
+/// already holds. The caller keeps `_quarantine` out.
+pub(super) fn list_rows_on(
+    conn: &Connection,
+    namespace: &str,
+    conditions: Vec<String>,
+) -> Result<Vec<SearchResult>> {
+    let scope = ListScope {
+        namespace: namespace.to_string(),
+        memory_types: Vec::new(),
+    };
+    Ok(list_rows_in(conn, &[scope], conditions)?
+        .pop()
+        .unwrap_or_default())
+}
+
+/// One namespace of a [`list_rows_in`] read, limited to `memory_types`
+/// (every type when empty).
+pub(super) struct ListScope {
+    pub(super) namespace: String,
+    pub(super) memory_types: Vec<String>,
+}
+
+/// Several namespaces' rows in one scan: element `i` holds the rows of
+/// `scopes[i]` that `list_rows_on` would return. A scan costs about the same
+/// however few rows match, so one scan for all of them is cheaper than one
+/// per namespace. Each namespace's rows keep the scan's relative order and go
+/// through that namespace's own generation filter, dedup and shadow check.
+///
+/// A scope limited to types is deduped and shadow-checked per type, exactly
+/// as one `list_rows_on` call per type would be, so its rows of each type are
+/// what `list(namespace, None, Some(memory_type))` returns. The shadow check
+/// reads the namespace's generation-scoped ids, as `list_rows_on` does, only
+/// when generation-scoped rows were listed. The caller keeps `_quarantine`
+/// out.
+pub(super) fn list_rows_in(
+    conn: &Connection,
+    scopes: &[ListScope],
+    conditions: Vec<String>,
+) -> Result<Vec<Vec<SearchResult>>> {
+    struct Listing {
+        by_source: HashMap<String, i64>,
+        active_set: HashSet<i64>,
+        max_code_gen: Option<i64>,
+        by_type: bool,
+        // Keyed by bare id, or by type and bare id for a typed scope.
+        best_by_bare: HashMap<(String, String), (u64, usize)>,
+        results: Vec<SearchResult>,
+    }
+    if scopes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // The active generations for each namespace, resolved per source so a
+    // row is validated against the source that owns it (not just any
+    // active generation in the namespace). Read once per listing.
+    let mut listings = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        let (by_source, active_set, max_code_gen) =
+            checked_generations_by_source_of(conn, &scope.namespace)?;
+        listings.push(Listing {
+            by_source,
+            active_set,
+            max_code_gen,
+            by_type: !scope.memory_types.is_empty(),
+            best_by_bare: HashMap::new(),
+            results: Vec::new(),
+        });
+    }
+
+    let conditioned = !conditions.is_empty();
+    let scope_clauses: Vec<String> = scopes
+        .iter()
+        .map(|scope| {
+            let mut clause = format!(
+                "m.namespace = '{}'",
+                escape_ladybug_string(&scope.namespace)
+            );
+            if !scope.memory_types.is_empty() {
+                let types = scope
+                    .memory_types
+                    .iter()
+                    .map(|t| format!("'{}'", escape_ladybug_string(t)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                clause.push_str(&format!(" AND m.memory_type IN [{types}]"));
+            }
+            clause
+        })
+        .collect();
+    let scope_clause = if scope_clauses.len() == 1 {
+        scope_clauses[0].clone()
+    } else {
+        format!("(({}))", scope_clauses.join(") OR ("))
+    };
+    let mut where_parts = vec![scope_clause];
+    where_parts.extend(conditions);
+    let where_clause = where_parts.join(" AND ");
+
+    let query = format!("MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata, m.namespace", where_clause);
+
+    let result = conn.query(&query)?;
+
+    for row in result {
+        let row = row.row_result()?;
+        let text = |index: usize| format!("{}", row[index]);
+        let row_namespace = text(8);
+        let Some(i) = scopes.iter().position(|s| s.namespace == row_namespace) else {
+            continue;
+        };
+        let namespace = &scopes[i].namespace;
+        let listing = &mut listings[i];
+        let (id, memory_type) = (text(0), text(3));
+        let metadata_val: Value = parse_metadata_or_warn(&text(7), "metadata");
+
+        // Wave 2.1 row filter: same generation-scoped reachability the
+        // search path applies, so diagnostics never see superseded rows.
+        if is_active_scoped_row(
+            &id,
+            namespace,
+            &memory_type,
+            &metadata_val,
+            &listing.by_source,
+            &listing.active_set,
+            listing.max_code_gen,
+        )
+        .is_none()
+        {
+            continue;
+        }
+
+        let dedup_type = if listing.by_type {
+            memory_type.clone()
+        } else {
+            String::new()
+        };
+        let sr = SearchResult {
+            id: id.clone(),
+            score: 0.0,
+            payload: MemoryPayload {
+                content: text(1),
+                user_id: text(2),
+                memory_type,
+                agent_name: Some(text(4)),
+                location: text(5),
+                location_lines: text(6),
+                metadata: metadata_val,
+            },
+            evidence: None,
+        };
+
+        // Dedup by bare_id across generations: keep the highest
+        // generation for each logical id. Unscoped rows (bare_id_of
+        // returns None) are never deduped.
+        if let Some(bare) = bare_id_of(&id) {
+            let gen = split_scoped_id(&id).map(|(_, g, _)| g).unwrap_or(0);
+            let key = (dedup_type, bare);
+            match listing.best_by_bare.get(&key) {
+                Some(&(existing_gen, idx)) if gen > existing_gen => {
+                    listing.results[idx] = sr.clone();
+                    listing.best_by_bare.insert(key, (gen, idx));
+                }
+                // The kept entry has a higher or equal generation.
+                Some(_) => continue,
+                None => {
+                    let idx = listing.results.len();
+                    listing.best_by_bare.insert(key, (gen, idx));
+                    listing.results.push(sr);
+                }
+            }
+        } else {
+            listing.results.push(sr);
+        }
+    }
+
+    let mut out = Vec::with_capacity(listings.len());
+    for (scope, listing) in scopes.iter().zip(listings) {
+        let mut results = listing.results;
+        // The filter ran before the dedup above, so a row can survive it while
+        // a newer active twin, the row the unfiltered list keeps, did not.
+        // Drop those rows: a filtered list never holds a row a strictly newer
+        // active twin shadows. Equal-generation twins resolve per dedup key
+        // (first scanned wins), so twins of different types are each kept by
+        // their own type's listing. A typed scope is checked type by type.
+        if (conditioned || listing.by_type) && !listing.best_by_bare.is_empty() {
+            let mut per_type: HashMap<String, HashMap<String, (u64, usize)>> = HashMap::new();
+            for ((memory_type, bare), kept) in listing.best_by_bare {
+                per_type.entry(memory_type).or_default().insert(bare, kept);
+            }
+            let mut drop: HashSet<usize> = HashSet::new();
+            for kept in per_type.values() {
+                let shadowed = bare_ids_with_a_newer_active_twin(
+                    conn,
+                    &scope.namespace,
+                    kept,
+                    &listing.by_source,
+                    &listing.active_set,
+                    listing.max_code_gen,
+                )?;
+                drop.extend(
+                    shadowed
+                        .iter()
+                        .filter_map(|bare| kept.get(bare).map(|&(_, idx)| idx)),
+                );
+            }
+            if !drop.is_empty() {
+                results = results
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !drop.contains(idx))
+                    .map(|(_, row)| row)
+                    .collect();
+            }
+        }
+        out.push(results);
+    }
+    Ok(out)
 }
