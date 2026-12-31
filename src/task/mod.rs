@@ -46254,9 +46254,9 @@ mod tests {
         assert!(block.contains(golden), "{block}");
     }
 
-    /// R6: `handle_task_list` must recompute `subagent_prompt_injection` for
-    /// every in-progress task it returns, so an archived governing rule no
-    /// longer appears in the prompt.
+    /// R6: when a listing includes prompt blocks, `handle_task_list` must
+    /// recompute `subagent_prompt_injection` for every in-progress task it
+    /// returns, so an archived governing rule no longer appears in the prompt.
     #[tokio::test]
     async fn task_list_recomputes_prompt_when_governing_rule_is_archived() {
         let store = store_with_namespace("MyProj").await;
