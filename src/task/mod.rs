@@ -2798,6 +2798,12 @@ pub(crate) async fn task_payload_without_retired_entries(
             let mut items: Vec<(TaskBlockSection, bool, Vec<&str>)> = Vec::new();
             let mut noted = false;
             for part in &parts {
+                // The failed-search line names no memory, so there is nothing
+                // to check and it stays.
+                if part.lines == [TASK_BLOCK_SEARCH_FAILED_LINE] {
+                    items.push((part.section, false, part.lines.clone()));
+                    continue;
+                }
                 if part.is_entry {
                     if !noted {
                         items.push((part.section, false, vec![TASK_BLOCK_UNCHECKED_LINE]));
@@ -2965,6 +2971,10 @@ enum TaskBlockSection {
     Bridges,
 }
 
+/// Stands in for a task's related memories when their search failed and
+/// found none, so the block never reads as if nothing matched.
+const TASK_BLOCK_SEARCH_FAILED_LINE: &str =
+    "  - (Related memories could not be loaded: call neurostrata_search_memory)";
 /// Stands in a stored task block for the memory entries and bridges a failed
 /// read left unverified and so dropped.
 const TASK_BLOCK_UNCHECKED_LINE: &str = "  - (The memories saved with this task could not be checked and were left out; for the Golden Rules call neurostrata_get_snapshot)";
@@ -7389,13 +7399,19 @@ async fn build_task_graph_context_with_rules(
             Ok(pair) => pair,
             Err(e) => {
                 // A failed wider round keeps the eligible rows the earlier
-                // rounds found instead of discarding them.
+                // rounds found instead of discarding them. With none found,
+                // the block says the search failed instead of reading as if
+                // nothing matched.
                 tracing::warn!(
                     error = %e,
                     namespace,
                     fetch,
-                    "task context search round failed; keeping earlier eligible hits"
+                    kept = eligible_hits.len(),
+                    "task context search round failed"
                 );
+                if eligible_hits.is_empty() {
+                    golden_lines.push(TASK_BLOCK_SEARCH_FAILED_LINE.to_string());
+                }
                 break;
             }
         };
@@ -7820,7 +7836,7 @@ async fn build_task_graph_context_with_rules(
             tracing::warn!(
                 task_id,
                 chars,
-                golden_rules = golden_lines.len(),
+                golden_rules = rules.golden_rules.len(),
                 "subagent prompt block is over its {SUBAGENT_PROMPT_TARGET_CHARS}-character target"
             );
         }
@@ -17747,6 +17763,7 @@ mod tests {
     mod delivery_hook_tests;
     mod restricted_non_rule_tests;
     mod ruling_nudge_text_tests;
+    mod search_failed_tests;
     mod setup_reply_failure_tests;
     mod task_setup_reader_tests;
     mod visibility_tests;
@@ -48548,6 +48565,8 @@ mod tests {
         /// in two namespaces would.
         get_many_twin: Option<(String, String, MemoryPayload)>,
         fail_namespaces: bool,
+        /// How many searches `fail_search` or `fail_search_over_limit` refused.
+        search_failures: std::sync::atomic::AtomicUsize,
         /// Fail every vector search.
         fail_search: bool,
         /// Fail every vector search asking for more rows than this.
@@ -48588,6 +48607,7 @@ mod tests {
                 fail_get_many_namespace: None,
                 get_many_twin: None,
                 fail_namespaces: false,
+                search_failures: std::sync::atomic::AtomicUsize::new(0),
                 fail_search: false,
                 fail_search_over_limit: None,
                 report_incomplete_search: false,
@@ -48648,6 +48668,8 @@ mod tests {
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
             if self.fail_search || self.fail_search_over_limit.is_some_and(|max| limit > max) {
+                self.search_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("injected search failure");
             }
             self.inner
