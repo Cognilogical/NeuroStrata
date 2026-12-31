@@ -513,11 +513,48 @@ pub fn is_legacy_taxonomy_row_id(id: &str) -> bool {
     false
 }
 
+/// Whether a page fell back from the asked domains: it shows a row of none
+/// of them. A store that chose no rows by domain but shows only rows of the
+/// asked domains did not fall back.
+pub fn page_fell_back(asked: &[String], rows: &[crate::traits::SearchResult]) -> bool {
+    // A domain that did not normalize asked for nothing to fall back from.
+    !asked.is_empty()
+        && rows.iter().any(|r| {
+            !domain_keys(&r.payload.metadata)
+                .iter()
+                .any(|k| asked.contains(k))
+        })
+}
+
 // The module sits above the public handlers it exercises; moving them above
 // it would churn far more than this lint is worth.
 #[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_page_falls_back_only_when_it_shows_a_row_of_another_domain() {
+        let row = |domain: &str| crate::traits::SearchResult {
+            id: domain.to_string(),
+            score: 0.0,
+            payload: crate::traits::MemoryPayload {
+                content: String::new(),
+                user_id: String::new(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({ "domain": domain }),
+            },
+            evidence: None,
+        };
+        let asked = vec!["release-flow".to_string()];
+        let own = vec![row("release-flow"), row("release-flow")];
+        assert!(!page_fell_back(&asked, &own));
+        let mixed = vec![row("release-flow"), row("billing")];
+        assert!(page_fell_back(&asked, &mixed));
+        assert!(!page_fell_back(&[], &mixed));
+    }
+
     use super::*;
 
     #[test]
@@ -2249,4 +2286,48 @@ pub fn canonical_entity_slug(raw: &str) -> String {
         }
     }
     out
+}
+
+/// The filters a search reply applies to the store's rows: facets, node sets
+/// and the [`crate::search::SearchFilters`]. The handler drops rows with
+/// it, and the store counts with it the rows a scan widened past unreadable
+/// rows has kept, so both agree on what the reply can show.
+#[derive(Debug, Clone, Default)]
+pub struct ReplyFilters {
+    pub facets: Vec<String>,
+    pub node_sets: Vec<String>,
+    /// Every listed node set must match, not just one.
+    pub node_sets_all: bool,
+    pub filters: crate::search::SearchFilters,
+    /// `domain_expansion: false`: when the domain filter chose the rows, the
+    /// reply keeps only rows of the asked domains, not of their child domains.
+    pub asked_domains_only: bool,
+}
+
+impl ReplyFilters {
+    pub fn keeps(&self, memory_type: &str, metadata: &Value, location: &str) -> bool {
+        if !self.facets.is_empty() {
+            let facets = compute_facets(memory_type, metadata);
+            if !self.facets.iter().all(|f| facets.contains(f)) {
+                return false;
+            }
+        }
+        if !self.node_sets.is_empty() {
+            let sets: Vec<&str> = match metadata.get("node_set") {
+                Some(Value::String(s)) => vec![s.as_str()],
+                Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            let has = |f: &String| sets.contains(&f.as_str());
+            let keep = if self.node_sets_all {
+                self.node_sets.iter().all(has)
+            } else {
+                self.node_sets.iter().any(has)
+            };
+            if !keep {
+                return false;
+            }
+        }
+        crate::search::passes_filters(memory_type, metadata, location, &self.filters)
+    }
 }

@@ -203,6 +203,7 @@ async fn data_bearing_initless_vector_paths_refuse_and_unbound_recycle_passes() 
         .with_serving_descriptor(Some(serving_descriptor_for("GTEBaseENV15")));
     let err = chat
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace: "probe",
             vector: vec![0.1, 0.2, 0.3, 0.4],
             limit: 5,
