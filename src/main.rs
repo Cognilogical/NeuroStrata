@@ -7058,8 +7058,143 @@ mod tests {
 
         drop(held);
         assert!(
-            !daemon_holds_lock(&db),
+            becomes_false_soon(|| daemon_holds_lock(&db)),
             "the lock is free once its holder is gone"
+        );
+    }
+
+    /// A child process that another test forks shares this process's open
+    /// files until it runs `exec`, and a `flock` lives on the open file, so a
+    /// dropped lock can look held for that moment (#1037). `take_daemon_lock`
+    /// and the shutdown wait loop retry; one-shot probes such as `status` do
+    /// not. A test that checks "free" right after a drop waits up to 5 s.
+    fn becomes_false_soon(mut still_held: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while still_held() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+
+    #[test]
+    fn becomes_false_soon_retries_until_the_lock_reads_free() {
+        let mut calls = 0;
+        assert!(becomes_false_soon(|| {
+            calls += 1;
+            calls <= 2
+        }));
+        assert_eq!(calls, 3, "held twice, then free on the third read");
+    }
+
+    /// A smoke test under load: probes a just-dropped lock while other
+    /// threads fork children, as parallel tests do. Forks are not frequent
+    /// enough to hit the release window on every run, so it shows the probe
+    /// copes with that load, not that each retry is needed.
+    #[test]
+    fn a_dropped_lock_reads_free_while_other_tests_spawn_children() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        /// Stops the spawners even if the test panics part way.
+        struct StopOnDrop(std::sync::Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let spawned = std::sync::Arc::new(AtomicUsize::new(0));
+        // Children that could not be killed or reaped in time.
+        let unreaped = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop_guard = StopOnDrop(stop.clone());
+        let spawners: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                let spawned = spawned.clone();
+                let unreaped = unreaped.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Ok(mut child) =
+                            std::process::Command::new(std::env::current_exe().unwrap())
+                                .arg("--list")
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn()
+                        else {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
+                        };
+                        spawned.fetch_add(1, Ordering::Relaxed);
+                        // A child that hangs is killed after 10 s, so the
+                        // test never waits on it for ever.
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while matches!(child.try_wait(), Ok(None))
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        if matches!(child.try_wait(), Ok(None)) {
+                            let _ = child.kill();
+                            // Reap the killed child, but never wait on it
+                            // for more than another 5 s.
+                            let reap_by =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            while matches!(child.try_wait(), Ok(None))
+                                && std::time::Instant::now() < reap_by
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        }
+                        if !matches!(child.try_wait(), Ok(Some(_))) {
+                            unreaped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        // Probe only once children are being spawned.
+        let warmup = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while spawned.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < warmup {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(spawned.load(Ordering::Relaxed) > 0, "no child was spawned");
+        // Probe at least 200 times, then until 8 more children have started
+        // or 30 s have passed; at least one must start while the probes run.
+        // The first lock that stays held ends the probes.
+        let spawned_before_probes = spawned.load(Ordering::Relaxed);
+        let probe_until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut probes = 0;
+        let mut stuck = false;
+        while probes < 200
+            || (spawned.load(Ordering::Relaxed) - spawned_before_probes < 8
+                && std::time::Instant::now() < probe_until)
+        {
+            probes += 1;
+            let root = std::env::temp_dir().join(format!("ns-spawn-lock-{}", uuid::Uuid::new_v4()));
+            let db = root.join("ladybug.db");
+            drop(take_daemon_lock(&db).expect("take the lock"));
+            stuck = !becomes_false_soon(|| daemon_holds_lock(&db));
+            let _ = std::fs::remove_dir_all(&root);
+            if stuck {
+                break;
+            }
+        }
+        let spawned_during_probes = spawned.load(Ordering::Relaxed) - spawned_before_probes;
+        drop(stop_guard);
+        for spawner in spawners {
+            spawner.join().unwrap();
+        }
+        assert!(!stuck, "a dropped lock stayed held");
+        assert!(
+            spawned_during_probes > 0,
+            "no child was spawned while the probes ran"
+        );
+        assert_eq!(
+            unreaped.load(Ordering::Relaxed),
+            0,
+            "a child was not killed and reaped"
         );
     }
 
@@ -7209,7 +7344,7 @@ mod tests {
         assert!(take_daemon_lock(&db).is_err(), "a daemon is refused");
         drop(command);
         assert!(
-            !proxy_should_wait_for_daemon(Some(&db_str)),
+            becomes_false_soon(|| proxy_should_wait_for_daemon(Some(&db_str))),
             "free again once the command ends"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -7270,7 +7405,7 @@ mod tests {
             "the file outlives its holder"
         );
         assert!(
-            !proxy_should_wait_for_daemon(Some(db_str)),
+            becomes_false_soon(|| proxy_should_wait_for_daemon(Some(db_str))),
             "a stale file must not be mistaken for a live daemon"
         );
 
@@ -10775,9 +10910,9 @@ mod tests {
             "the fixture's database bytes are not an openable store"
         );
         assert!(
-            try_take_store_lock(&target)
+            becomes_false_soon(|| try_take_store_lock(&target)
                 .expect("the lock file can be probed")
-                .is_some(),
+                .is_none()),
             "the target lock is released once the restore finishes, even on failure"
         );
 
