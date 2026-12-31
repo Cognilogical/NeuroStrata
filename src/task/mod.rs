@@ -15204,6 +15204,11 @@ while IFS= read -r push_line; do
     [ "$local_ref" != "$rest" ] || continue
     [ -n "$local_sha" ] || continue
     case "$local_sha" in *[!0]*) ;; *) continue ;; esac
+    # `git push origin HEAD` names HEAD: use its branch, so --ref finds the
+    # branch's upstream.
+    if [ "$local_ref" = HEAD ]; then
+        local_ref=$(git symbolic-ref -q HEAD) || local_ref=HEAD
+    fi
     PUSH_SHAS[${#PUSH_SHAS[@]}]="$local_sha"
     PUSH_LOCAL_REFS[${#PUSH_LOCAL_REFS[@]}]="$local_ref"
 done <<< "$PUSH_REFS"
@@ -15266,7 +15271,13 @@ if [ ${#PROJECT_GATES[@]} -gt 0 ]; then
         [ -f "$g" ] || { echo "task-coverage-gate: guard $g missing — skipping" >&2; continue; }
         # The task-coverage gate judges each pushed commit; other guards run
         # once, as they always have.
-        if [ "$g" = ./scripts/task-coverage-gate.sh ] && [ ${#PUSH_SHAS[@]} -gt 0 ]; then
+        # A checkout whose script predates --rev would ignore it and judge
+        # the checkout: say so, and run it as it always ran.
+        if [ "$g" = ./scripts/task-coverage-gate.sh ] && [ ${#PUSH_SHAS[@]} -gt 0 ] \
+            && ! grep -q -- '--rev)' "$g"; then
+            echo "task-coverage-gate: this checkout's script predates --rev; it checks the checkout, not the pushed commits" >&2
+            "$g" || { echo "Push blocked: $g failed" >&2; exit 1; }
+        elif [ "$g" = ./scripts/task-coverage-gate.sh ] && [ ${#PUSH_SHAS[@]} -gt 0 ]; then
             i=0
             while [ $i -lt ${#PUSH_SHAS[@]} ]; do
                 ref_args $i
@@ -15280,7 +15291,7 @@ if [ ${#PROJECT_GATES[@]} -gt 0 ]; then
 fi
 
 exit 0   # the gate passed and all project guards passed
-# neurostrata-hook-sha256: 9f693dfb479ee84e7b49a057139d028c9149837a7b50e21e42c086b77f2019cc
+# neurostrata-hook-sha256: 35921482500434d7c07a1f3e289d9f0a975b2448787a05cbbd98d033511f99c5
 "#;
 
 /// SHA-256 of the scaffolded pre-push hook body (excluding the trailing
@@ -19331,11 +19342,24 @@ mod tests {
             "{made}"
         );
 
+        // `git push origin HEAD` names HEAD: the hook uses its branch.
+        git_stdout_in(&root, &["symbolic-ref", "HEAD", "refs/heads/topic"]);
+        let head = format!("HEAD {feat} refs/heads/topic {zero}\n");
+        let (code, stderr) = run(&head, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            made.contains(&format!(
+                "task gate example-project --rev {feat} --ref refs/heads/topic --strict"
+            )),
+            "{made}"
+        );
+
         // The task-coverage guard runs once per sent ref with that ref's args.
         std::fs::create_dir_all(root.join("scripts")).unwrap();
         write_exec_hook(
             &root.join("scripts").join("task-coverage-gate.sh"),
-            "#!/bin/sh\necho \"coverage $*\" >> \"$STUB_CALLS\"\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in --rev) ;; esac\necho \"coverage $*\" >> \"$STUB_CALLS\"\nexit 0\n",
         );
         let (code, stderr) = run(&refs, &[]);
         assert_eq!(code, Some(0), "{stderr}");
@@ -19349,6 +19373,19 @@ mod tests {
             ],
             "{made}"
         );
+
+        // A checkout whose script predates --rev: the hook says so and runs
+        // it once, as before.
+        write_exec_hook(
+            &root.join("scripts").join("task-coverage-gate.sh"),
+            "#!/bin/sh\necho \"coverage $*\" >> \"$STUB_CALLS\"\nexit 0\n",
+        );
+        let (code, stderr) = run(&refs, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stderr.contains("predates --rev"), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        let coverage: Vec<&str> = made.lines().filter(|l| l.starts_with("coverage")).collect();
+        assert_eq!(coverage, vec!["coverage "], "{made}");
     }
 
     /// The pre-push hook stays fail-closed around `namespace resolve`: with

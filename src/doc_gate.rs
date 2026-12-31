@@ -239,14 +239,16 @@ impl GateRev {
 }
 
 /// The added lines of a watched file within `range` (from [`GateRev::range`])
-/// only; the whole file at `rev` when the range shows nothing readable for it.
+/// only; the whole file at `rev` when git cannot show that diff.
 fn committed_added_lines(root: &Path, rel_path: &str, at: &GateRev, range: Option<&str>) -> String {
     if let Some(range) = range {
         let source = rename_source(root, range, rel_path);
+        // --text: a file git takes for binary still shows its added lines.
         let mut args = vec![
             "--literal-pathspecs",
             "diff",
             "--no-color",
+            "--text",
             "-U0",
             "-M",
             range,
@@ -362,16 +364,9 @@ pub fn evaluate_doc_gate_at(
             }],
         }
     };
-    let (copy, symlinks) = match committed_docs_copy(root, &at.rev) {
-        Ok(copy) => copy,
-        Err(detail) => return refuse(detail),
-    };
-    // The doc gate applies only to a commit that carries a manifest; a
-    // symlinked manifest counts as one, and is refused below.
-    let manifest_link = symlinks.iter().any(|p| p == "docs/manifest.json");
-    if !manifest_link && !copy.path().join("docs").join("manifest.json").is_file() {
+    let not_applicable = || {
         use crate::workflow::connector::WorkflowConnector as _;
-        return DocGateReport {
+        DocGateReport {
             passed: true,
             connector_id: crate::workflow::connector::GitWorkflowConnector
                 .connector_id()
@@ -380,7 +375,16 @@ pub fn evaluate_doc_gate_at(
             checked_rules: 0,
             changed_paths: Vec::new(),
             violations: Vec::new(),
-        };
+        }
+    };
+    // The doc gate applies only to a commit that carries a manifest.
+    let (copy, symlinks) = match committed_docs_copy(root, &at.rev) {
+        Ok(Some(copy)) => copy,
+        Ok(None) => return not_applicable(),
+        Err(detail) => return refuse(detail),
+    };
+    if symlinks.is_empty() && !copy.path().join("docs").join("manifest.json").is_file() {
+        return not_applicable();
     }
     if let Some(link) = symlinks.first() {
         return refuse(format!(
@@ -406,12 +410,29 @@ pub fn evaluate_doc_gate_at(
 /// many cases: folders, links out of the repository, git errors; main's docs
 /// tree has none): its path is returned so the caller can refuse it when the
 /// doc gate applies. Err names what git could not do.
-fn committed_docs_copy(root: &Path, rev: &str) -> Result<(tempfile::TempDir, Vec<String>), String> {
+fn committed_docs_copy(
+    root: &Path,
+    rev: &str,
+) -> Result<Option<(tempfile::TempDir, Vec<String>)>, String> {
     let listing = git_stdout(
         root,
         &["ls-tree", "-r", "-z", "--full-tree", rev, "--", "docs"],
     )
     .ok_or_else(|| format!("git could not list docs/ at {rev}"))?;
+    // The doc gate applies only to a commit with a manifest (a symlinked one,
+    // or `docs` itself a symlink, counts and is refused by the caller): skip
+    // the copy for any other commit.
+    let has_manifest = listing
+        .split(|b| *b == 0)
+        .filter_map(|r| {
+            String::from_utf8_lossy(r)
+                .split_once('\t')
+                .map(|(_, p)| p.to_string())
+        })
+        .any(|p| p == "docs/manifest.json" || p == "docs");
+    if !has_manifest {
+        return Ok(None);
+    }
     let dir = tempfile::tempdir().map_err(|e| format!("no temporary folder for docs/: {e}"))?;
     let mut blobs: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut symlinks: Vec<String> = Vec::new();
@@ -439,8 +460,8 @@ fn committed_docs_copy(root: &Path, rev: &str) -> Result<(tempfile::TempDir, Vec
             _ => return Err(format!("unreadable docs/ entry '{path}' at {rev}")),
         }
     }
-    write_blobs(root, &blobs).ok_or_else(|| format!("git could not read docs/ at {rev}"))?;
-    Ok((dir, symlinks))
+    write_blobs(root, &blobs).ok_or_else(|| format!("could not copy docs/ at {rev}"))?;
+    Ok(Some((dir, symlinks)))
 }
 
 /// Writes each blob to its path, reading them all through one `git cat-file
@@ -1396,7 +1417,9 @@ mod tests {
 
     #[test]
     fn a_pushed_commit_with_a_docs_symlink_is_refused_and_a_submodule_kept() {
-        // A symlink under docs/ refuses the push; a submodule is an empty
+        // With a manifest, a symlink under docs/ (or docs itself a symlink)
+        // refuses the push; without one the gate does not apply. A submodule
+        // is an empty
         // folder the layout checks still see, and it is not a file, so it
         // cannot stand in for a required doc.
         let tmp_dir = tempfile::tempdir().unwrap();
@@ -1437,11 +1460,30 @@ mod tests {
         let link = head_sha(root);
         assert_eq!(kinds(&link), vec!["docs_unreadable".to_string()]);
 
-        // Without a manifest the doc gate does not apply, symlink or not.
+        // Without a manifest the doc gate does not apply, symlink or not,
+        // and its docs are not even read.
         run_git(root, &["rm", "-q", "docs/manifest.json"]);
         run_git(root, &["commit", "-q", "-m", "no manifest"]);
         let unmanaged = head_sha(root);
         assert_eq!(kinds(&unmanaged), Vec::<String>::new());
+        // docs itself a symlink: refused, not skipped as manifest-free.
+        run_git(root, &["checkout", "-q", &base_branch]);
+        run_git(root, &["checkout", "-q", "-b", "docs-link"]);
+        run_git(root, &["rm", "-q", "-r", "--cached", "docs"]);
+        let sha = git_stdin_out(root, &["hash-object", "-w", "--stdin"], "elsewhere");
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{sha},docs"),
+            ],
+        );
+        run_git(root, &["commit", "-q", "-m", "docs is a link"]);
+        let docs_link = head_sha(root);
+        run_git(root, &["checkout", "-q", "-f", &base_branch]);
+        assert_eq!(kinds(&docs_link), vec!["docs_unreadable".to_string()]);
 
         // The target doc's path holds a submodule: the doc is missing.
         run_git(root, &["checkout", "-q", &base_branch]);
@@ -1476,7 +1518,7 @@ mod tests {
         run_git(root, &["commit", "-q", "-m", "module at the doc's path"]);
         let module = head_sha(root);
         run_git(root, &["checkout", "-q", "-f", &base_branch]);
-        let (copy, _) = committed_docs_copy(root, &module).unwrap();
+        let (copy, _) = committed_docs_copy(root, &module).unwrap().unwrap();
         assert!(copy
             .path()
             .join("docs")
@@ -1492,6 +1534,23 @@ mod tests {
             found.contains(&"missing_required_tier_file".to_string()),
             "{found:?}"
         );
+
+        // The manifest-free commit's docs are never read: it still passes
+        // with one of its doc blobs gone.
+        let blob = git_out(
+            root,
+            &[
+                "rev-parse",
+                &format!("{unmanaged}:docs/vision/target_doc.md"),
+            ],
+        );
+        let object = root
+            .join(".git")
+            .join("objects")
+            .join(&blob[..2])
+            .join(&blob[2..]);
+        std::fs::rename(&object, object.with_extension("gone")).unwrap();
+        assert_eq!(kinds(&unmanaged), Vec::<String>::new());
     }
 
     #[test]
