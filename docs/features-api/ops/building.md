@@ -78,9 +78,11 @@ empty `RUSTC_WRAPPER`, unset it, because the empty value disables the wrapper an
 drops the cap. `scripts/build.sh` still clears the wrapper on macOS, so builds
 through that script are bounded only by `jobs = 2`.
 
-Windows cannot run the Bash wrapper. The CI jobs clear `RUSTC_WRAPPER` to an empty
-value on both Windows and macOS, which overrides the config wrapper and disables
-it; `jobs = 2` still applies. `scripts/build.ps1` passes
+Windows cannot run the Bash wrapper. PR/push CI (`ci.yml`) builds Linux and
+Windows, while `release.yml` builds all 4 targets including macOS arm64. The
+CI jobs clear `RUSTC_WRAPPER` to an empty value on Windows and macOS, which
+overrides the config wrapper and disables it; `jobs = 2` still applies.
+`scripts/build.ps1` passes
 `--config "build.rustc-wrapper=''"` to Cargo instead, because assigning `''` to
 `$env:RUSTC_WRAPPER` deletes the variable in Windows PowerShell 5.1 and Cargo
 then runs the config wrapper. Direct Cargo users on Windows must disable the
@@ -187,9 +189,10 @@ Tested here:
 | Ninja     | 1.11.1, 1.13.2                      | —     |
 | Clang     | Apple clang, macOS 15 arm64 and x64 | —     |
 
-The Good column is what CI builds on every push and pull request, across four
-runners. The Bad column comes from local machines — CI has never been handed a
-GCC 12 or an MSVC 14.37 to fail on.
+The Good column is what CI builds on every push and pull request. The `ci.yml`
+`build` matrix runs 2 runners (`ubuntu-latest` and `windows-latest`); macOS
+arm64 is built in `release.yml` only. The Bad column comes from local machines
+— CI has never been handed a GCC 12 or an MSVC 14.37 to fail on.
 
 The container route needs none of this on the host: `Dockerfile.build` pins
 Debian trixie (GCC 14, CMake 3.31) and proves `<format>` at image build time. If
@@ -200,11 +203,11 @@ of memory; the file's header covers that and the named-volume setup.
 
 ## CI
 
-| Workflow      | Trigger        | Publishes                                                                                                                                                                                                                             |
-| ------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci.yml`      | push, PR       | nothing — a `--release --locked` build on linux, windows, and macOS arm64, plus a version assertion (there is no macOS x64 runner: `ort` rc.13, pinned by `fastembed >= 5`, ships no prebuilt ONNX Runtime for `x86_64-apple-darwin`) |
-| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease                                                                                                                                                                                 |
-| `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64)                                                                                                                                                  |
+| Workflow      | Trigger        | Publishes                                                                                                                                                                                                              |
+| ------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ci.yml`      | push, PR       | nothing — a `--release --locked` build on Linux and Windows (`ubuntu-latest`, `windows-latest`), plus a version assertion                                                                                              |
+| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease                                                                                                                                                                  |
+| `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64); there is no macOS x64 target (`ort` rc.13, pinned by `fastembed >= 5`, ships no prebuilt ONNX Runtime for `x86_64-apple-darwin`) |
 
 Both publishing workflows attach `SHA256SUMS`, and they target separate tags;
 the nightly archives also carry `nightly` in their filenames. Each archive and
@@ -253,11 +256,11 @@ Cross-compilation is impractical for releases — vendored OpenSSL, `cxx-build`,
 and ONNX via `fastembed` — so each target builds on its own native runner.
 
 CI pins `Swatinem/rust-cache` (Rust dependency artifacts, not workspace crates)
-across 7 jobs: `build`, `build-tests`, `capability-ledger`,
-`capability-ledger-mutate`, `remediation-evals`, `macos-watcher`, and
-`test-report`. The jobs share `release` (`${{ matrix.os }}-release` /
-`macos-15-release`) and `linux-test` keys and save caches on `main` only
-(`build` and `build-tests`; the other 5 set `save-if: false`). CI pins
+across 6 jobs: `build`, `build-tests`, `capability-ledger`,
+`capability-ledger-mutate`, `remediation-evals`, and `test-report`. The jobs
+share `release` (`${{ matrix.os }}-release`) and `linux-test` keys and save
+caches on `main` only (`build` and `build-tests`; the other 4 set
+`save-if: false`). CI pins
 `actions/cache` across 3 jobs (6 steps): `~/.elan` and `proofs/.lake` in
 `lean-parity` (2) and `formal` (2), Kani install artifacts in `formal` (1), and
 the PR-only staged-quality Clippy target (`~/.cache/neurostrata/staged-quality`)
@@ -269,10 +272,13 @@ and runs the smoke/extract checks. Cache keys are scoped to
 toolchain/lockfile/proof inputs; caches are subject to GitHub Actions' 10 GiB
 per-repository cache eviction (least-recently-used).
 
-Observed cold-run timings on GitHub-hosted runners (no cache hit): macOS arm64
-~20 min, linux ~18-24 min, windows ~61 min. The four run concurrently, so a full
-CI cycle is bounded by Windows. Warm-cache runs should be materially faster, but
-cold timings remain the reference for cache misses and eviction.
+Observed cold-run timings on GitHub-hosted runners (no cache hit): Linux
+~18-24 min, Windows ~61 min, and macOS arm64 ~20 min. In `ci.yml`, the 2 build
+runners (Linux and Windows) run concurrently, so a full CI build cycle is
+bounded by Windows. `release.yml` builds 4 targets (Linux amd64, Linux arm64,
+macOS arm64, Windows amd64), including macOS arm64 at ~20 min. Warm-cache runs
+should be materially faster, but cold timings remain the reference for cache
+misses and eviction.
 
 ---
 

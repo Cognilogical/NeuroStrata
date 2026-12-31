@@ -345,13 +345,13 @@ else
     pass "ci.yml: verification loop entry present in test: job"
   fi
 
-  # Invariants: rust-cache count = 7 (per job), actions/cache count = 6 (per job), continue-on-error count = 1
+  # Invariants: rust-cache count = 6 (per job), actions/cache count = 6 (per job), continue-on-error count = 1
   rust_cache_pin='Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
   rust_cache_count=$(grep -c "$rust_cache_pin" "$WORKFLOW" || true)
-  if [ "$rust_cache_count" -ne 7 ]; then
-    fail "ci.yml: expected 7 rust-cache pins, got $rust_cache_count"
+  if [ "$rust_cache_count" -ne 6 ]; then
+    fail "ci.yml: expected 6 rust-cache pins, got $rust_cache_count"
   else
-    pass "ci.yml: rust-cache pin count = 7"
+    pass "ci.yml: rust-cache pin count = 6"
   fi
   actual_rust_jobs=$(awk -v pat="$rust_cache_pin" '
     /^  [a-z][a-z0-9-]*:$/ { job = $1; sub(/:$/, "", job) }
@@ -363,13 +363,12 @@ else
     'build:1' \
     'capability-ledger-mutate:1' \
     'capability-ledger:1' \
-    'macos-watcher:1' \
     'remediation-evals:1' \
     'test-report:1')
   if [ "$actual_rust_jobs" != "$expected_rust_jobs" ]; then
     fail "ci.yml: unexpected rust-cache placement: $actual_rust_jobs"
   else
-    pass "ci.yml: rust-cache placement matches expected 7 jobs"
+    pass "ci.yml: rust-cache placement matches expected 6 jobs"
   fi
 
   actions_cache_pin='actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
