@@ -2,16 +2,16 @@ Version needs section '.gnu.version_r' contains 5 entries:
  Addr: 0x0000000000009000  Offset: 0x00009000  Link: 6 (.dynstr)
   000000: Version: 1  File: ld-linux-aarch64.so.1  Cnt: 1
   0x0010:   Name: GLIBC_2.17  Flags: none  Version: 45
-  000010: Version: 1  File: libgcc_s.so.1  Cnt: 3
+  0x0020: Version: 1  File: libgcc_s.so.1  Cnt: 3
   0x0030:   Name: GCC_4.2.0  Flags: none  Version: 41
   0x0040:   Name: GCC_3.3  Flags: none  Version: 21
   0x0050:   Name: GCC_3.0  Flags: none  Version: 16
-  000020: Version: 1  File: libm.so.6  Cnt: 4
+  0x0060: Version: 1  File: libm.so.6  Cnt: 4
   0x0070:   Name: GLIBC_2.27  Flags: none  Version: 27
   0x0080:   Name: GLIBC_2.17  Flags: none  Version: 12
   0x0090:   Name: GLIBC_2.23  Flags: none  Version: 10
   0x00a0:   Name: GLIBC_2.29  Flags: none  Version: 8
-  000030: Version: 1  File: libstdc++.so.6  Cnt: 25
+  0x00b0: Version: 1  File: libstdc++.so.6  Cnt: 25
   0x00c0:   Name: GLIBCXX_3.4.20  Flags: none  Version: 46
   0x00d0:   Name: CXXABI_1.3.8  Flags: none  Version: 44
   0x00e0:   Name: GLIBCXX_3.4.30  Flags: none  Version: 42
@@ -37,7 +37,7 @@ Version needs section '.gnu.version_r' contains 5 entries:
   0x0220:   Name: CXXABI_1.3  Flags: none  Version: 6
   0x0230:   Name: GLIBCXX_3.4.21  Flags: none  Version: 4
   0x0240:   Name: GLIBCXX_3.4.11  Flags: none  Version: 3
-  000040: Version: 1  File: libc.so.6  Cnt: 12
+  0x0250: Version: 1  File: libc.so.6  Cnt: 12
   0x0260:   Name: GLIBC_2.29  Flags: none  Version: 43
   0x0270:   Name: GLIBC_2.18  Flags: none  Version: 39
   0x0280:   Name: GLIBC_2.27  Flags: none  Version: 36

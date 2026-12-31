@@ -27,7 +27,7 @@ ADDR_RE = re.compile(
     r"\s+Link:\s+[0-9]+\s+\(\.dynstr\)\s*$"
 )
 FILE_RE = re.compile(
-    r"^\s+[0-9a-fA-F]+:\s+Version:\s+[0-9]+\s+File:\s+(\S+)\s+Cnt:\s+([0-9]+)\s*$"
+    r"^\s+(?:0x)?[0-9a-fA-F]+:\s+Version:\s+[0-9]+\s+File:\s+(\S+)\s+Cnt:\s+([0-9]+)\s*$"
 )
 NAME_RE = re.compile(
     r"^\s+0x[0-9a-fA-F]+:\s+Name:\s+(\S+)\s+Flags:\s+\S+(?:\s+\S+)*?"
