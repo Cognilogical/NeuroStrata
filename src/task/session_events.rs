@@ -2034,9 +2034,9 @@ async fn hand_over_session(
         }
         did.did.push(entry);
         // Another principal's handover moves the claim but writes no session
-        // file for it, in the start folder or the claim's own: any write or
-        // refresh there would sign an entry for `new` that names the claim,
-        // whoever wrote it.
+        // file for it, in the start folder or the claim's own: a claim write,
+        // or a refresh in the folder the claim is recorded for, would sign an
+        // entry for `new` that names the claim.
         if !may_sign {
             if recorded {
                 tracing::warn!(
