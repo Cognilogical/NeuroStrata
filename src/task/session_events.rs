@@ -2072,11 +2072,12 @@ async fn hand_over_session(
             entry["signed"] = json!(false);
         }
         did.did.push(entry);
-        // Another principal's handover moves the claim but writes no session
-        // file for it, in the start folder or the claim's own: a claim write
-        // would sign an entry for `new` that names the claim, and a refresh in
-        // the folder the claim is recorded for can (when the file already
-        // names it for `new`, or the refresh picks that task).
+        // A handover by a principal that may not sign for the claim moves it
+        // but writes no session file for it, in the start folder or the
+        // claim's own: a claim write would sign an entry for `new` that names
+        // the claim, and a refresh in the folder the claim is recorded for can
+        // (when the file already names it for `new`, or the refresh picks that
+        // task).
         if !may_sign {
             if recorded {
                 tracing::warn!(

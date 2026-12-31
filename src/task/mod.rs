@@ -31030,6 +31030,33 @@ mod tests {
             assert_eq!(stored_task(&store, &id).await["status"], next);
         }
     }
+    /// Resuming a blocked row whose older claim went stale releases it; a
+    /// blank `assignee` on that call keeps the caller's token as the label.
+    #[tokio::test]
+    async fn a_blank_assignee_on_a_releasing_resume_stores_the_token() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("blocked");
+            t["claim"]["seen_at"] = stamp_secs_ago(gate::STALE_AFTER_SECS + 60);
+        })
+        .await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "assignee": "", "note": "go on" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(
+            task["assignee"],
+            json!(claim::opaque_session_token("ses_b")),
+            "{task}"
+        );
+    }
     /// Defines three actions on the store: `pause` blocks a task, `start`
     /// moves it to in progress and `release` moves it back to open.
     async fn define_task_actions(store: &Arc<dyn VectorStore>) {
@@ -32272,6 +32299,58 @@ mod tests {
         let ended = &task["claim"]["ended"];
         assert_eq!(ended["reason"], "stale", "{task}");
         assert_eq!(ended["by"]["session_id"], "unknown", "{task}");
+    }
+
+    /// A stored assignee that is the incoming caller's own raw session id is
+    /// not printed in the takeover note: the old holder is named by its token,
+    /// or `unknown` when it recorded no session.
+    #[tokio::test]
+    async fn a_takeover_note_never_prints_the_callers_own_raw_id() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "ses_b", "session_id": "ses_a" }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(stored_task(&store, &id).await["assignee"], "ses_b");
+        age_claim(&store, &id).await;
+        claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        let note = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str())
+            .find(|n| n.contains("took over a stale claim"))
+            .unwrap_or_else(|| panic!("no takeover note: {task}"))
+            .to_string();
+        let token = claim::opaque_session_token("ses_a");
+        assert!(note.contains(&token), "{note}");
+        assert!(!note.contains("ses_b"), "{note}");
+
+        // An old holder that recorded no session has no token: `unknown`.
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": other, "assignee": "ses_b", "session_id": "unknown" }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        age_claim(&store, &other).await;
+        claim_as(&store, &other, "ses_b").await;
+        let task = stored_task(&store, &other).await;
+        let note = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str())
+            .find(|n| n.contains("took over a stale claim"))
+            .unwrap_or_else(|| panic!("no takeover note: {task}"))
+            .to_string();
+        assert!(note.ends_with("by unknown)"), "{note}");
+        assert!(!note.contains("ses_b"), "{note}");
     }
 
     #[tokio::test]
@@ -46320,9 +46399,9 @@ mod tests {
         assert!(block.contains(golden), "{block}");
     }
 
-    /// R6: `handle_task_list` must recompute `subagent_prompt_injection` for
-    /// every in-progress task it returns, so an archived governing rule no
-    /// longer appears in the prompt.
+    /// R6: when a listing includes prompt blocks, `handle_task_list` must
+    /// recompute `subagent_prompt_injection` for every in-progress task it
+    /// returns, so an archived governing rule no longer appears in the prompt.
     #[tokio::test]
     async fn task_list_recomputes_prompt_when_governing_rule_is_archived() {
         let store = store_with_namespace("MyProj").await;

@@ -3192,7 +3192,7 @@ pub fn mcp_tools_list_result() -> Value {
                     "properties": {
                         "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
                         "namespace": { "type": "string", "description": "The exact project name." },
-                        "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
+                        "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name). When the call stores an assignee equal to the caller's own session id, it is stored as that session's token." },
                         "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
                         "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
                         "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason and the confirmed claim. Defaults to false." },
@@ -3225,7 +3225,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "status": { "type": "string", "enum": ["open", "in_progress", "blocked"], "description": "New state. 'done' is deliberately absent: it is reachable only through neurostrata_task_complete." },
                         "note": { "type": "string", "description": "Why, in one line. Required for blocked; appended to the task's history in every case." },
                         "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest." },
-                        "assignee": { "type": "string", "description": "Who is working this task." },
+                        "assignee": { "type": "string", "description": "Who is working this task. When the call stores an assignee equal to the caller's own session id, it is stored as that session's token." },
                         "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
                         "remove_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to remove, applied after add_labels. Removing a label the task does not carry is not an error." },
                         "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
