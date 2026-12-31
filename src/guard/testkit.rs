@@ -44,6 +44,9 @@ pub struct MockStore {
     rows: Mutex<Vec<Row>>,
     /// Toggle to make search/search_with_domain return an error.
     search_fails: Mutex<bool>,
+    /// Toggle to make `search_with_domain` leave `principal` unread, like a
+    /// store that does not check the reader.
+    search_ignores_reader: Mutex<bool>,
     /// Toggle to make `get` return an error.
     get_fails: Mutex<bool>,
     /// `get_many` fails when asked for exactly these namespaces, in order.
@@ -112,6 +115,7 @@ impl MockStore {
         Self {
             rows: Mutex::new(Vec::new()),
             search_fails: Mutex::new(false),
+            search_ignores_reader: Mutex::new(false),
             get_fails: Mutex::new(false),
             get_many_fails_for: Mutex::new(None),
             list_failure: Mutex::new(None),
@@ -300,6 +304,11 @@ impl MockStore {
         ));
     }
 
+    /// Configure whether `search_with_domain` leaves `principal` unread.
+    pub(crate) fn set_search_ignores_reader(&self, ignores: bool) {
+        *self.search_ignores_reader.lock().expect("mock store lock") = ignores;
+    }
+
     /// Configure whether `search` and `search_with_domain` should fail.
     /// Used by tests to exercise error paths.
     pub(crate) fn set_search_fails(&self, fails: bool) {
@@ -389,6 +398,45 @@ impl VectorStore for MockStore {
             .collect())
     }
 
+    /// Rows whose content holds a query word, as a lexical index would find
+    /// them; `set_search_ignores_reader` hands them back unchecked too.
+    async fn search_lexical(
+        &self,
+        request: crate::traits::LexicalSearchRequest<'_>,
+    ) -> Result<crate::traits::LexicalSearchOutcome> {
+        let words: Vec<String> = request
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let ignores_reader = *self.search_ignores_reader.lock().expect("mock store lock");
+        let rows = self.rows.lock().expect("mock store lock");
+        let results: Vec<SearchResult> = rows
+            .iter()
+            .filter(|r| r.namespace == request.namespace)
+            .filter(|r| {
+                let content = r.payload.content.to_lowercase();
+                words.iter().any(|w| content.contains(w.as_str()))
+            })
+            .filter(|r| {
+                ignores_reader
+                    || crate::rebac::can_read_memory(
+                        request.principal,
+                        &r.payload.user_id,
+                        &r.payload.metadata,
+                    )
+            })
+            .take(request.limit)
+            .map(|r| SearchResult {
+                id: r.id.clone(),
+                score: 0.0,
+                payload: r.payload.clone(),
+                evidence: None,
+            })
+            .collect();
+        Ok(crate::traits::LexicalSearchOutcome::new(results, false))
+    }
+
     async fn search_with_domain(
         &self,
         request: DomainSearchRequest<'_>,
@@ -397,6 +445,7 @@ impl VectorStore for MockStore {
             namespace,
             domains,
             limit,
+            principal,
             ..
         } = request;
         if *self.search_fails.lock().expect("mock store lock") {
@@ -415,7 +464,17 @@ impl VectorStore for MockStore {
         let mut all_primaries = Vec::new();
         let mut filtered_primaries = Vec::new();
 
-        for r in rows.iter().filter(|r| r.namespace == namespace) {
+        // Like a real store, rows the principal may not read take no slot.
+        let ignores_reader = *self.search_ignores_reader.lock().expect("mock store lock");
+        let readable = |r: &&Row| {
+            ignores_reader
+                || crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+        };
+        for r in rows
+            .iter()
+            .filter(|r| r.namespace == namespace)
+            .filter(readable)
+        {
             // Domain filter check: happens BEFORE we consider the row for the filtered set.
             // The domain_keys set is already normalized (lowercase-kebab).
             let domain_match = if domain_keys.is_empty() {
@@ -480,6 +539,7 @@ impl VectorStore for MockStore {
             results: chosen_primaries,
             mode,
             incomplete: false,
+            window_filled: false,
         })
     }
 

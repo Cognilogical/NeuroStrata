@@ -134,6 +134,9 @@
         "src/store/ladybug/meaning_ranks.rs",
         "src/store/ladybug/normative.rs",
         "src/store/ladybug/search.rs",
+        "src/store/ladybug/search/expansion.rs",
+        "src/store/ladybug/search/hybrid.rs",
+        "src/store/ladybug/search/rows.rs",
         "src/store/ladybug/vector_store.rs"
       ],
       "sibling_modules": ["valid_to_tests"]

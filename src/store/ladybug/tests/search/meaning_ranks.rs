@@ -276,6 +276,7 @@ async fn hybrid_search_keeps_the_closest_rule_by_meaning() {
         .unwrap();
     let page = store
         .search_hybrid_with_domain(HybridDomainSearchRequest {
+            principal: "admin",
             namespace: "mt",
             vector: vec![1.0, 0.0, 0.0, 0.0],
             limit: 5,
@@ -286,6 +287,8 @@ async fn hybrid_search_keeps_the_closest_rule_by_meaning() {
             query_text: Some("deploy pipeline checklist"),
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
+            shown: None,
+            keeps: None,
         })
         .await
         .unwrap()
