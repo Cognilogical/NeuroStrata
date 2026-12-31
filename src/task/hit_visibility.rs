@@ -307,9 +307,13 @@ mod tests {
         .await;
         drop(guard);
         let text = String::from_utf8_lossy(&logs.lock().expect("log lock")).to_string();
+        let line = text
+            .lines()
+            .find(|l| l.contains("evidence visibility lookup failed"))
+            .unwrap_or_else(|| panic!("no warning logged: {text}"));
         assert!(
-            text.contains("evidence visibility lookup failed") && text.contains("VisNs"),
-            "no warning logged: {text}"
+            line.contains(" WARN ") && line.contains("VisNs"),
+            "not a warning naming the namespace: {line}"
         );
         for (label, visibility) in [
             ("bob", RuleHitVisibility::Principal("bob")),
