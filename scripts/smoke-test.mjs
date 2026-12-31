@@ -31,7 +31,7 @@ import {
   state,
   stopAll
 } from './smoke/context.mjs'
-import { scenarioKey } from './smoke-manifest.mjs'
+import { harnessRecord, scenarioKey } from './smoke-manifest.mjs'
 import {
   claude,
   codex,
@@ -291,12 +291,7 @@ const userName = () => {
 manifest.start({
   newVersion: state.newVersion,
   oldVersion: state.oldVersion,
-  harnesses: state.agents.map((a) => ({
-    name: (a.sameInstallAs ?? a).name,
-    package: a.pkg.slice(0, a.pkg.lastIndexOf('@')),
-    version: a.pkg.slice(a.pkg.lastIndexOf('@') + 1),
-    mode: a.sameInstallAs ? 'code' : 'plain'
-  })),
+  harnesses: state.agents.map(harnessRecord),
   planned,
   privateNames: [userName(), path.basename(os.homedir()), path.basename(root)],
   options: { skip: [...options.skip].sort() }
@@ -606,7 +601,10 @@ await check('plan', [], MINUTE, () => {
 // A planned session that never started (a check it needs failed) is skipped.
 for (const { key } of planned)
   if (!manifest.data.outcomes[key]) manifest.ran(key, 'skipped')
-finish('complete')
+finish(
+  'complete',
+  [...results].filter(([, r]) => r === 'FAIL').map(([name]) => name)
+)
 const count = (r) => [...results.values()].filter((x) => x === r).length
 console.log(
   `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped in ${Math.round((Date.now() - began) / 1000)}s`

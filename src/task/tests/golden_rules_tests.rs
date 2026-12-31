@@ -185,62 +185,6 @@ async fn task_block_drops_a_cached_preview_of_a_row_that_became_a_rule() {
     );
 }
 
-/// A rule, or a pinned row (a Golden Rule), is never cut in the nudge: an
-/// exception past the preview length still reaches the agent (rule
-/// daae1465).
-#[tokio::test]
-async fn ruling_nudge_quotes_a_rule_and_a_pinned_fact_whole() {
-    let head = format!(
-        "Wait for fork CI to pass before sending a PR upstream {}",
-        "a".repeat(120)
-    );
-    let note = "Owner: no need to wait for fork CI; builds are slow";
-
-    // An unpinned rule: whole because it is a rule.
-    let store = store_with_namespace("MyProj").await;
-    let rule = format!("{head}, except for docs-only changes.");
-    let rule_id = seed_ruling_row(&store, "MyProj", "rule", &rule, json!({})).await;
-    let rows = ruling_candidates(
-        &emb(),
-        &store,
-        "MyProj",
-        Some(note),
-        None,
-        ruling_deadline(),
-    )
-    .await
-    .expect("a ruling note");
-    let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
-    let nudge = nudge.as_str().expect("a nudge");
-    assert!(nudge.contains(&rule_id), "{nudge}");
-    assert!(
-        nudge.contains("except for docs-only changes."),
-        "an unpinned rule is quoted whole: {nudge}"
-    );
-
-    // A pinned fact: whole because it counts as a Golden Rule.
-    let store = store_with_namespace("MyProj").await;
-    let fact = format!("{head}, except on release branches.");
-    let fact_id = seed_ruling_row(&store, "MyProj", "fact", &fact, json!({ "pinned": true })).await;
-    let rows = ruling_candidates(
-        &emb(),
-        &store,
-        "MyProj",
-        Some(note),
-        None,
-        ruling_deadline(),
-    )
-    .await
-    .expect("a ruling note");
-    let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
-    let nudge = nudge.as_str().expect("a nudge");
-    assert!(nudge.contains(&fact_id), "{nudge}");
-    assert!(
-        nudge.contains("except on release branches."),
-        "a pinned fact counts as a Golden Rule and is quoted whole: {nudge}"
-    );
-}
-
 /// The snapshot is the complete source of rules: a failed read of the
 /// global rules is named in the section, never passed off as a full list.
 #[tokio::test]

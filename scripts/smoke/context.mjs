@@ -224,10 +224,11 @@ export const logs = dir('logs')
 // For scripts/harness-pages.mjs: what ran, and every request, call and event.
 export const capture = new CaptureLog(logs)
 export const manifest = new RunManifest(logs)
-export const finish = (state) =>
+export const finish = (state, failedChecks) =>
   manifest.end(state, {
     captureIncomplete: capture.incomplete,
-    captureLines: capture.lines
+    captureLines: capture.lines,
+    failedChecks
   })
 const models = options.cache ?? dir('models')
 

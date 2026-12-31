@@ -136,9 +136,11 @@ tmp_out=""
 lock_fd=""
 lock_dir=""
 lock_owned=0
+exe_cache=""
 cleanup() {
   [ -z "$log" ] || rm -f -- "$log"
   [ -z "$tmp_out" ] || rm -f -- "$tmp_out"
+  [ -z "$exe_cache" ] || rm -f -- "$exe_cache"
   rm -f -- "$reg_snapshot"
   [ -z "$lock_fd" ] || { exec {lock_fd}>&- 2>/dev/null || true; }
   if [ "$lock_owned" = 1 ] && [ -n "$lock_dir" ]; then
@@ -149,10 +151,94 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 2' TERM
 
+resolve_test_executable() {
+  local kind=$1 target=$2 cache_key cached json_out exe
+  cache_key="${kind}:${target}"
+  if [ -n "$exe_cache" ] && [ -f "$exe_cache" ]; then
+    cached=$(awk -F '\t' -v k="$cache_key" '$1 == k { print $2; exit }' "$exe_cache")
+    if [ -n "$cached" ]; then
+      printf '%s\n' "$cached"
+      return 0
+    fi
+  fi
+  if ! json_out=$(cd "$root" && cargo test --locked --no-run --message-format=json "--$kind" "$target"); then
+    echo "listing build failed for: --$kind $target" >&2
+    return 1
+  fi
+  exe=$(printf '%s\n' "$json_out" | jq -r --arg t "$target" --arg k "$kind" \
+    'select(.reason == "compiler-artifact" and .executable != null and .target.name == $t and ((.target.kind | type) == "array") and ((.target.kind | index($k)) != null)) | .executable' | tail -n 1)
+  if [ -z "$exe" ]; then
+    echo "no executable found for: --$kind $target" >&2
+    return 1
+  fi
+  if [ -n "$exe_cache" ]; then
+    printf '%s\t%s\n' "$cache_key" "$exe" >> "$exe_cache"
+  fi
+  printf '%s\n' "$exe"
+}
+
 # Names one registry command would run (second argument empty) or has marked
 # ignored (`--ignored`), from libtest's own listing under the command's filters.
+# Simple `cargo test --locked (--bin|--test) <target> ...` commands reuse a
+# single compiled binary per (kind, target) during check_all_names.
 listed_names() {
-  local cmd=$1 extra=$2 sep=" --" output
+  local cmd=$1 extra=$2 sep=" --" output bs="\\"
+  if [ -n "$exe_cache" ]; then
+    case "$cmd" in
+      *';'*|*'&'*|*'|'*|*'$'*|*'`'*|*'('*|*')'*|*'<'*|*'>'*|*'*'*|*'?'*|*"'"*|*'"'*|*"$bs"*) ;;
+      *)
+        local -a parts=() filters=() post_dash=()
+        local idx=3 seen_dash=0 kind="" target="" exe="" tok
+        read -r -a parts <<< "$cmd"
+        if [ "${#parts[@]}" -ge 5 ] \
+          && [ "${parts[0]}" = "cargo" ] \
+          && [ "${parts[1]}" = "test" ] \
+          && [ "${parts[2]}" = "--locked" ]; then
+          while [ "$idx" -lt "${#parts[@]}" ]; do
+            tok=${parts[$idx]}
+            if [ "$seen_dash" -eq 1 ]; then
+              post_dash+=("$tok")
+            elif [ "$tok" = "--" ]; then
+              seen_dash=1
+            elif [ "$tok" = "--bin" ] || [ "$tok" = "--test" ]; then
+              if [ -n "$kind" ] || [ $((idx + 1)) -ge "${#parts[@]}" ]; then
+                kind=""
+                break
+              fi
+              kind=${tok#--}
+              idx=$((idx + 1))
+              target=${parts[$idx]}
+              case "$target" in
+                ''|-*) kind=""; break ;;
+              esac
+            elif [[ "$tok" == -* ]]; then
+              kind=""
+              break
+            else
+              filters+=("$tok")
+            fi
+            idx=$((idx + 1))
+          done
+          if [ -n "$kind" ] && [ -n "$target" ]; then
+            if ! exe=$(resolve_test_executable "$kind" "$target"); then
+              return 1
+            fi
+            local -a list_args=()
+            [ "${#filters[@]}" -eq 0 ] || list_args+=("${filters[@]}")
+            [ "${#post_dash[@]}" -eq 0 ] || list_args+=("${post_dash[@]}")
+            list_args+=(--list)
+            [ -z "$extra" ] || list_args+=("$extra")
+            if ! output=$(cd "$root" && "$exe" "${list_args[@]}"); then
+              echo "listing failed for: $cmd" >&2
+              return 1
+            fi
+            sed -n 's/: test$//p' <<<"$output" | LC_ALL=C sort -u
+            return 0
+          fi
+        fi
+        ;;
+    esac
+  fi
   case " $cmd " in *" -- "*) sep="" ;; esac
   if ! output=$(cd "$root" && bash -c "$cmd$sep --list $extra"); then
     echo "listing failed for: $cmd" >&2
@@ -163,6 +249,7 @@ listed_names() {
 
 check_all_names() {
   local bad=0 name cmd all ignored runnable union
+  exe_cache=$(mktemp)
   # Every read below is a process substitution, whose failure is not seen: a
   # registry of the wrong shape would be checked as if it named nothing.
   if ! jq -e '(.suites | type) == "object" and (.suites | length) > 0
@@ -170,6 +257,8 @@ check_all_names() {
         (.commands | type) == "array" and (.commands | length) > 0
         and (.tests | type) == "array"
         and all(.commands[], .tests[]; type == "string"))' "$reg_snapshot" >/dev/null; then
+    rm -f -- "$exe_cache"
+    exe_cache=""
     echo "check-names: the registry has no suites, or a suite without command and test name lists" >&2
     return 1
   fi
@@ -198,6 +287,8 @@ check_all_names() {
       fi
     done < <(jq -r --arg s "$name" '.suites[$s].tests[]' "$reg_snapshot")
   done < <(jq -r '.suites | keys[]' "$reg_snapshot")
+  rm -f -- "$exe_cache"
+  exe_cache=""
   [ "$bad" -eq 0 ] || return 1
   echo "check-names: every expected test is listed and not ignored"
 }
