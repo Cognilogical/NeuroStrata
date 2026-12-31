@@ -243,11 +243,14 @@ impl GateRev {
 fn committed_added_lines(root: &Path, rel_path: &str, at: &GateRev, range: Option<&str>) -> String {
     if let Some(range) = range {
         let source = rename_source(root, range, rel_path);
-        // --text: a file git takes for binary still shows its added lines.
+        // --text: a file git takes for binary still shows its added lines;
+        // no external diff tool or textconv filter may rewrite them.
         let mut args = vec![
             "--literal-pathspecs",
             "diff",
             "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
             "--text",
             "-U0",
             "-M",
@@ -422,14 +425,14 @@ fn committed_docs_copy(
     // The doc gate applies only to a commit with a manifest (a symlinked one,
     // or `docs` itself a symlink, counts and is refused by the caller): skip
     // the copy for any other commit.
-    let has_manifest = listing
-        .split(|b| *b == 0)
-        .filter_map(|r| {
-            String::from_utf8_lossy(r)
-                .split_once('\t')
-                .map(|(_, p)| p.to_string())
-        })
-        .any(|p| p == "docs/manifest.json" || p == "docs");
+    let has_manifest = listing.split(|b| *b == 0).any(|r| {
+        let r = String::from_utf8_lossy(r);
+        match r.split_once('\t') {
+            Some((_, "docs/manifest.json")) => true,
+            Some((meta, "docs")) => meta.starts_with("120000 "),
+            _ => false,
+        }
+    });
     if !has_manifest {
         return Ok(None);
     }
@@ -1584,6 +1587,43 @@ mod tests {
                 .violations
                 .iter()
                 .any(|v| v.kind == "docs_unreadable"),
+            "{:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_pushed_commit_reads_added_lines_of_a_file_git_takes_for_binary() {
+        // .gitattributes marks the watched file binary: without --text the
+        // diff shows no added lines and the new trait would go unchecked.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        std::fs::write(root.join(".gitattributes"), "src/server.rs binary\n").unwrap();
+        run_git(root, &["add", ".gitattributes"]);
+        run_git(root, &["commit", "-q", "-m", "binary attribute"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(
+            root.join("src").join("server.rs"),
+            "pub trait HiddenInBinary {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface, v2.",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "trait"]);
+        let at = GateRev {
+            rev: head_sha(root),
+            branch: None,
+        };
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "undocumented_public_identifier"),
             "{:?}",
             report.violations
         );
