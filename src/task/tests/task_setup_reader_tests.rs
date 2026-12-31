@@ -150,7 +150,7 @@ async fn task_setup_finds_readable_hits_past_twelve_unreadable_ones() {
     let store = store_with_namespace("webproj").await;
     let q = StubEmbedder.embed(JS_SUGGESTED_RULE).await.unwrap();
     // Fifteen rows the caller may not read, each an exact vector match for
-    // the suggestion, so one round of twelve is entirely unreadable.
+    // the suggestion; the store leaves them out before it cuts the page.
     for i in 0..15 {
         store
             .upsert(
@@ -165,8 +165,8 @@ async fn task_setup_finds_readable_hits_past_twelve_unreadable_ones() {
             .await
             .expect("seed restricted rule");
     }
-    // Four readable Golden Rules far outside a page of exact matches, so only
-    // a widened round reaches them.
+    // Four readable Golden Rules behind the exact matches; the store-side
+    // reader check lets the first round reach them.
     let mut readable: Vec<(String, String)> = Vec::new();
     for i in 0..4u32 {
         let content = format!(
