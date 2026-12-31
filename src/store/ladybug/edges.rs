@@ -8,6 +8,7 @@ use crate::parser::ingest::is_unpinned_own_target;
 use anyhow::Result;
 use lbug::Connection;
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One shape warning produced during vocabulary validation of a write.
 #[derive(Debug, Clone)]
@@ -27,6 +28,26 @@ pub(super) const TOPOLOGY_KEYS: [&str; 5] = [
     "credential_boundary",
     "reason",
 ];
+
+/// The metadata keys that declare edges, in declaration order: the key, the
+/// relation it makes, and whether the edge points from the row at the target.
+pub(super) const RELATION_KEYS: [(&str, &str, bool); 5] = [
+    ("related_to", "RELATES_TO", true),
+    ("contained_by", "CONTAINS", false),
+    ("governs", "GOVERNS", true),
+    // Vocabulary v10: a memory extracted from a completed task declares it,
+    // and the edge points memory -> task (self_to_target).
+    ("extracted_from", "EXTRACTED_FROM", true),
+    ("depends_on", "DEPENDS_ON", true),
+];
+
+/// The metadata key that declares `rel_type`.
+pub(super) fn relation_key(rel_type: &str) -> Option<&'static str> {
+    RELATION_KEYS
+        .iter()
+        .find(|(_, rel, _)| *rel == rel_type)
+        .map(|(key, _, _)| *key)
+}
 
 /// Validates a memory payload's metadata shape and extracts edge specs.
 /// Returns the valid edge specs and any shape warnings (never rejects the write).
@@ -61,15 +82,7 @@ pub(super) fn parse_edge_specs(
     }
 
     // (C) relation keys in existing order
-    for (key, rel_type, points_at_target) in [
-        ("related_to", "RELATES_TO", true),
-        ("contained_by", "CONTAINS", false),
-        ("governs", "GOVERNS", true),
-        // Vocabulary v10: a memory extracted from a completed task declares it,
-        // and the edge points memory -> task (self_to_target).
-        ("extracted_from", "EXTRACTED_FROM", true),
-        ("depends_on", "DEPENDS_ON", true),
-    ] {
+    for (key, rel_type, points_at_target) in RELATION_KEYS {
         match payload.metadata.get(key) {
             None => { /* absent: ok */ }
             Some(Value::Array(arr)) if arr.is_empty() => { /* empty: ok */ }
@@ -926,4 +939,381 @@ pub(super) fn bump_access_count(metadata: &str) -> String {
         );
     }
     value.to_string()
+}
+
+/// The most ids one keyed lookup names.
+pub(super) const TARGET_LOOKUP_BATCH: usize = 500;
+
+/// A row as far as the shape check judges a link to it: its memory type,
+/// or, for a type that is not a string (such as NULL), the value it holds.
+pub(super) struct LinkedNode {
+    pub(super) memory_type: std::result::Result<String, String>,
+}
+
+/// A row's namespace. `None` for a row with no namespace: it matches no
+/// namespace, not even the empty one, as `b.namespace = ''` would not.
+fn namespace_cell(value: &lbug::Value) -> Option<String> {
+    match value {
+        lbug::Value::String(namespace) => Some(namespace.clone()),
+        _ => None,
+    }
+}
+
+/// The query that reads `returns` for each of `ids` that exists outside
+/// quarantine. UNWIND names the ids, and each is matched on `b.id`, the
+/// primary key.
+pub(super) fn keyed_lookup_query(ids: &[&str], returns: &str) -> String {
+    let quoted: Vec<String> = ids
+        .iter()
+        .map(|id| format!("'{}'", escape_ladybug_string(id)))
+        .collect();
+    format!(
+        "UNWIND [{}] AS wanted MATCH (b:Memory) WHERE b.id = wanted AND {} RETURN b.id, {returns}",
+        quoted.join(", "),
+        non_quarantine_predicate("b")
+    )
+}
+
+fn keyed_lookup(conn: &Connection, ids: &[&str], returns: &str) -> Result<Vec<Vec<lbug::Value>>> {
+    let mut rows = Vec::new();
+    for row in conn.query(&keyed_lookup_query(ids, returns))? {
+        rows.push(row.row_result()?);
+    }
+    Ok(rows)
+}
+
+/// Which of `ids` exist, with their namespace. A link check reads no other
+/// column.
+fn existing_ids_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, Option<String>>> {
+    Ok(keyed_lookup(conn, ids, "b.namespace")?
+        .into_iter()
+        .map(|row| (format!("{}", row[0]), namespace_cell(&row[1])))
+        .collect())
+}
+
+/// Which of `ids` exist, with their memory type. A row whose type is not a
+/// string, such as NULL, is no read failure: it is returned as such, so the
+/// read goes on and the caller reports that one row.
+fn linked_nodes_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, LinkedNode>> {
+    Ok(keyed_lookup(conn, ids, "b.memory_type")?
+        .into_iter()
+        .map(|row| {
+            let memory_type = match &row[1] {
+                lbug::Value::String(memory_type) => Ok(memory_type.clone()),
+                other => Err(format!("{other:?}")),
+            };
+            (format!("{}", row[0]), LinkedNode { memory_type })
+        })
+        .collect())
+}
+
+/// What `read_in_batches` read: the rows found, the error for each id not
+/// read, and the error of the first failed batch of more than one id.
+pub(super) type BatchReads<T> = (
+    HashMap<String, T>,
+    HashMap<String, anyhow::Error>,
+    Option<anyhow::Error>,
+);
+
+/// Reads `ids` in batches of `TARGET_LOOKUP_BATCH`. A failed batch of more
+/// than one id is read again one id at a time; a failed batch of one id is
+/// not retried. With `keep_going` false it stops at the first id not read.
+pub(super) fn read_in_batches<T>(
+    conn: &Connection,
+    ids: &[&str],
+    read_batch: &impl Fn(&Connection, &[&str]) -> Result<HashMap<String, T>>,
+    keep_going: bool,
+) -> BatchReads<T> {
+    let mut found = HashMap::new();
+    let mut unread = HashMap::new();
+    let mut batch_error = None;
+    for batch in ids.chunks(TARGET_LOOKUP_BATCH) {
+        let error = match read_batch(conn, batch) {
+            Ok(rows) => {
+                found.extend(rows);
+                continue;
+            }
+            Err(error) => error,
+        };
+        if batch.len() == 1 {
+            unread.insert(batch[0].to_string(), error);
+        } else {
+            batch_error.get_or_insert(error);
+            for id in batch {
+                match read_batch(conn, std::slice::from_ref(id)) {
+                    Ok(rows) => found.extend(rows),
+                    Err(error) => {
+                        unread.insert(id.to_string(), error);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !keep_going && !unread.is_empty() {
+            break;
+        }
+    }
+    (found, unread, batch_error)
+}
+
+/// The memory type of each of `ids` that exists outside quarantine, and the
+/// error for the first id that could not be read. Reading stops at that id;
+/// the ids after it are in neither map, and the caller reports them as not
+/// read after that failure. A failed batch of several ids is read again one
+/// id at a time up to that id, so a failure costs one batch read plus up to
+/// one single read per id of that batch: two reads when its first id fails,
+/// one per id when only its last does. A failed batch of one id is final: one
+/// read.
+pub(super) fn linked_nodes(conn: &Connection, ids: &BTreeSet<String>) -> LinkedNodes {
+    linked_nodes_with(conn, ids, &linked_nodes_batch)
+}
+
+/// What the type read found: the rows read, and the error for the id where
+/// reading stopped. The ids after it are not read and appear in neither map.
+pub(super) type LinkedNodes = (HashMap<String, LinkedNode>, HashMap<String, String>);
+
+/// `linked_nodes` with the batch read as a seam.
+pub(super) fn linked_nodes_with(
+    conn: &Connection,
+    ids: &BTreeSet<String>,
+    read_batch: &impl Fn(&Connection, &[&str]) -> Result<HashMap<String, LinkedNode>>,
+) -> LinkedNodes {
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (nodes, unread, batch_error) = read_in_batches(conn, &ids, read_batch, false);
+    if let Some(error) = batch_error {
+        tracing::warn!(
+            "a batch of link target types failed, so it was read one id at a time: {error:#}"
+        );
+    }
+    // The engine's message stays whole; the reason built from it adds the
+    // buffer-pool advice (`resolved_link_types_with`).
+    let unread = unread
+        .into_iter()
+        .map(|(id, error)| (id, format!("{error:#}")))
+        .collect();
+    (nodes, unread)
+}
+
+/// What each declared target of a namespace resolves to, for a check that reads
+/// every declaration at once. The rules are those of the single lookups: a
+/// qualified target counts as written; one qualified with this namespace that
+/// is not found counts as its path here, and one qualified with another
+/// namespace that is not found is missing; any other follows
+/// `resolve_target_on_write`. A qualified target found as written
+/// was already a key lookup; resolving a path scanned the table once per
+/// target. This looks every id up by key, the qualified targets first, so only
+/// the ones not found have their paths expanded. Paths are expanded and read
+/// about one batch at a time. A chunk holds about one batch of candidates plus
+/// the full expansion of its last target, so a single very deep path can
+/// exceed it.
+///
+/// Each id of a failed batch of more than one id is retried once on its own;
+/// a failed batch of one id is final. Qualified answers,
+/// ids found and ids that still failed are kept for the whole call and reused
+/// by later chunks. Ids found missing are not kept, to bound memory, so a
+/// later chunk may read one again; a target judged missing earlier stays
+/// missing even if that later read finds the id. A failed id fails only the
+/// targets judged after its failure that need it, with its error. As with
+/// the single lookup, a target fails when any of its candidate reads fails,
+/// even if a higher-priority candidate was found.
+///
+/// A target fails when one of its ids has failed by the time it is judged, or
+/// when it needs the active generation and that cannot be read. Every
+/// unqualified target needs it: a generation-scoped row outranks the row
+/// stored under the path as written (`pick_declared_target`), so without the
+/// generation no answer is safe. A qualified target found as written needs no
+/// generation and still resolves. A single lookup reads generation 0 instead
+/// and can report a wrong answer. The caller passes the namespace's active
+/// generation, or the error from reading it.
+///
+/// A target qualified with this namespace and found as written resolves to
+/// that row, while the write path, for an ordinary declaration (not an
+/// exact-target or pinned one), binds the active generation's node for the
+/// same path first, so where both rows exist the shape check reads the row as
+/// written, not the one the stored edge points at.
+pub(super) fn resolve_declared_targets<'a>(
+    conn: &Connection,
+    namespace: &str,
+    active_gen: std::result::Result<u64, String>,
+    targets: impl Iterator<Item = &'a str>,
+) -> HashMap<&'a str, crate::traits::TargetResolution> {
+    resolve_declared_targets_with(conn, namespace, active_gen, targets, existing_ids_batch)
+}
+
+/// The id a short failure reason names, cut to `FAILED_ID_REF_BYTES` on a
+/// char boundary: many reasons repeat it, so a long id must not multiply.
+pub(super) fn failed_id_ref(id: &str) -> std::borrow::Cow<'_, str> {
+    if id.len() <= FAILED_ID_REF_BYTES {
+        return std::borrow::Cow::Borrowed(id);
+    }
+    let mut end = FAILED_ID_REF_BYTES;
+    while !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}...", &id[..end]))
+}
+
+const FAILED_ID_REF_BYTES: usize = 128;
+
+/// `resolve_declared_targets` with the batch read as a seam, so a test can
+/// make it fail.
+pub(super) fn resolve_declared_targets_with<'a>(
+    conn: &Connection,
+    namespace: &str,
+    active_gen: std::result::Result<u64, String>,
+    targets: impl Iterator<Item = &'a str>,
+    read_batch: impl Fn(&Connection, &[&str]) -> Result<HashMap<String, Option<String>>>,
+) -> HashMap<&'a str, crate::traits::TargetResolution> {
+    use crate::traits::TargetResolution;
+    let separator = crate::parser::ingest::NAMESPACE_SEPARATOR;
+    let own_prefix = format!("{namespace}{separator}");
+    let targets: BTreeSet<&str> = targets.collect();
+    let mut out = HashMap::new();
+    // Every id that could not be read on its own, with its error. Once an id
+    // is found or has failed on its own, it is not read again in this call;
+    // an id found missing may be read again by a later chunk.
+    let mut failed: BTreeMap<String, String> = BTreeMap::new();
+    let mut batch_error: Option<String> = None;
+    let mut read = |ids: &[&str], failed: &mut BTreeMap<String, String>| {
+        let (found, unread, error) = read_in_batches(conn, ids, &read_batch, true);
+        if batch_error.is_none() {
+            batch_error = error.map(|e| format!("{e:#}"));
+        }
+        for (id, error) in unread {
+            failed.insert(id, format!("{error:#}"));
+        }
+        found
+    };
+
+    // Qualified targets, looked up as written. Their answers, every id found
+    // and every id that failed are reused by the path chunks below; an id
+    // found missing in one chunk may be read again in a later one.
+    let qualified: BTreeSet<&str> = targets
+        .iter()
+        .copied()
+        .filter(|target| target.contains(separator))
+        .collect();
+    let mut found = read(&qualified.iter().copied().collect::<Vec<_>>(), &mut failed);
+    // The rest, with the path each resolves as.
+    let mut inferred: Vec<(&str, &str)> = Vec::new();
+    for target in targets {
+        if !target.contains(separator) {
+            inferred.push((target, target));
+        } else if let Some(error) = failed.get(target) {
+            out.insert(target, TargetResolution::Failed(error.clone()));
+        } else if found.contains_key(target) {
+            out.insert(target, TargetResolution::Resolved(target.to_string()));
+        } else if let Some(path) = target.strip_prefix(&own_prefix) {
+            inferred.push((target, path));
+        } else {
+            out.insert(target, TargetResolution::Missing);
+        }
+    }
+    let active_gen = match active_gen {
+        Ok(active_gen) => active_gen,
+        // Without the generation, no target left to infer can be settled: a
+        // generation-scoped row would outrank the path as written.
+        Err(error) => {
+            if !inferred.is_empty() {
+                tracing::warn!(
+                    "link check could not read the active generation of {namespace}: {error}"
+                );
+            }
+            // The first target carries the full error; the rest name it, so
+            // one failed read is not repeated for every link.
+            let mut first: Option<&str> = None;
+            for (target, _) in inferred.drain(..) {
+                let reason = match first {
+                    None => {
+                        first = Some(target);
+                        error.clone()
+                    }
+                    Some(first) => format!(
+                        "active generation read failed; see {}",
+                        failed_id_ref(first)
+                    ),
+                };
+                out.insert(target, TargetResolution::Failed(reason));
+            }
+            // Nothing is left to resolve with it.
+            0
+        }
+    };
+
+    let mut chunk: Vec<(&str, &str, Vec<String>)> = Vec::new();
+    let mut chunk_ids = 0;
+    let mut inferred = inferred.into_iter().peekable();
+    while let Some((target, path)) = inferred.next() {
+        let candidates = declared_target_candidates(namespace, active_gen, path);
+        chunk_ids += 1 + candidates.len();
+        chunk.push((target, path, candidates));
+        if chunk_ids < TARGET_LOOKUP_BATCH && inferred.peek().is_some() {
+            continue;
+        }
+        let ids: BTreeSet<&str> = chunk
+            .iter()
+            .flat_map(|(_, path, candidates)| {
+                std::iter::once(*path).chain(candidates.iter().map(String::as_str))
+            })
+            .collect();
+        let wanted: Vec<&str> = ids
+            .into_iter()
+            .filter(|id| {
+                !qualified.contains(id) && !found.contains_key(*id) && !failed.contains_key(*id)
+            })
+            .collect();
+        let more = read(&wanted, &mut failed);
+        found.extend(more);
+        for (target, path, candidates) in chunk.drain(..) {
+            let resolution =
+                resolve_inferred(namespace, active_gen, path, candidates, &found, &failed);
+            out.insert(target, resolution);
+        }
+        chunk_ids = 0;
+    }
+    if let Some(error) = batch_error {
+        tracing::warn!(
+            "link check of {namespace}: a batch read failed, so its ids were read one at a time: {error}"
+        );
+    }
+    if let Some((id, error)) = failed.iter().next() {
+        tracing::warn!(
+            "link check of {namespace} could not read {} link target ids, for example {id}: {error}",
+            failed.len()
+        );
+    }
+    out
+}
+
+/// What one unqualified path resolves to, from the ids read so far.
+fn resolve_inferred(
+    namespace: &str,
+    active_gen: u64,
+    path: &str,
+    candidates: Vec<String>,
+    found: &HashMap<String, Option<String>>,
+    unread: &BTreeMap<String, String>,
+) -> crate::traits::TargetResolution {
+    use crate::traits::TargetResolution;
+    let mut asked = std::iter::once(path).chain(candidates.iter().map(String::as_str));
+    if let Some(error) = asked.find_map(|id| unread.get(id)) {
+        return TargetResolution::Failed(error.clone());
+    }
+    // The exact id counts in any namespace, an inferred one only in this one.
+    let mut found_ids: Vec<String> = candidates
+        .into_iter()
+        .filter(|id| {
+            found
+                .get(id.as_str())
+                .is_some_and(|node_namespace| node_namespace.as_deref() == Some(namespace))
+        })
+        .collect();
+    if found.contains_key(path) {
+        found_ids.push(path.to_string());
+    }
+    found_ids.sort();
+    found_ids.dedup();
+    pick_declared_target(namespace, active_gen, path, &found_ids)
 }

@@ -39,6 +39,8 @@ use super::Result;
 use super::RowResult;
 use super::StoreLimits;
 use super::SystemConfig;
+#[cfg(test)]
+use super::TestCleanupDir;
 use super::WalSide;
 use super::ALIAS_MIGRATION_STATE_TABLE;
 use super::LATCHED_CLOSE_OPEN_HINT;
@@ -406,6 +408,14 @@ impl LadybugStore {
     /// opens as degraded provenance.
     pub fn opened_via_recovery(&self) -> bool {
         !self.open_provenance.is_verified()
+    }
+
+    /// Test-only: remove `dir` (the folder holding this store's database and
+    /// its `.embed-config` folder) when the store is dropped.
+    #[cfg(test)]
+    pub(crate) fn removing_dir_on_drop(mut self, dir: PathBuf) -> Self {
+        self.test_cleanup_dir = Some(TestCleanupDir(dir));
+        self
     }
 
     /// Override the directory the configured embedding model is resolved

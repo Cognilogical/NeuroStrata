@@ -9141,16 +9141,17 @@ pub async fn task_create_with_delivery(
             return "ERROR: 'title' is required.".to_string();
         }
     };
-    let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    // Before the first store read that feeds the reply, so a clear or compact
-    // during it ends this epoch. A scope folds case, so the raw name finds it.
-    let reply_scope = match delivered.open_reply(&args, &namespace) {
+    // Open the reply BEFORE the first store read: a clear or compact during
+    // resolve_namespace must end this epoch, not be captured as the new one.
+    // A scope folds case, so the raw name finds it.
+    let reply_scope = match delivered.open_reply(&args, namespace) {
         Ok(v) => v,
         Err(msg) => {
             return serde_json::json!({"error":{"type":"invalid_request","message":msg},"content":[]})
                 .to_string()
         }
     };
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
     if let Some(parent) = &parent_id {
         if let Err(e) = crate::domain::validate_id_for_namespace(parent, &namespace) {
             return e.to_string();
@@ -10537,16 +10538,17 @@ pub async fn task_claim_with_delivery(
     if let Some(rejection) = scan_raw_task_args(&args, "task_claim") {
         return rejection;
     }
-    let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    // Before the first store read that feeds the reply, so a clear or compact
-    // during it ends this epoch. A scope folds case, so the raw name finds it.
-    let reply_scope = match delivered.open_reply(&args, &namespace) {
+    // Open the reply BEFORE the first store read: a clear or compact during
+    // resolve_namespace must end this epoch, not be captured as the new one.
+    // A scope folds case, so the raw name finds it.
+    let reply_scope = match delivered.open_reply(&args, namespace) {
         Ok(v) => v,
         Err(msg) => {
             return serde_json::json!({"error":{"type":"invalid_request","message":msg},"content":[]})
                 .to_string()
         }
     };
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
     let principal =
         crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
     // Decisions and rulings follow the same effective principal; unscoped
@@ -14823,7 +14825,7 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
         }
         // Advisory surface: a busy store omits the block instead of failing the
         // gate, but the error is surfaced rather than read as "no warnings".
-        match ls.shape_warnings(&namespace).await {
+        match ls.shape_warnings_for(&namespace, &memories).await {
             Ok(sw) => {
                 if let Some(obj) = json.as_object_mut() {
                     obj.insert("shape_warnings".to_string(), serde_json::Value::Array(sw));
@@ -18827,12 +18829,40 @@ mod tests {
     /// A fresh store with the global schema in place but no rows: listing on
     /// a schema-less store is an error, not an empty result.
     async fn temp_store() -> Arc<dyn VectorStore> {
-        let dir = std::env::temp_dir().join(format!("ns-task-{}", uuid::Uuid::new_v4()));
+        temp_store_in(std::env::temp_dir().join(format!("ns-task-{}", uuid::Uuid::new_v4()))).await
+    }
+
+    /// [`temp_store`] in a given folder. One folder holds the database and
+    /// its config folder, and goes with the store when the last reference
+    /// drops.
+    async fn temp_store_in(dir: std::path::PathBuf) -> Arc<dyn VectorStore> {
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
         let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+            crate::store::ladybug::LadybugStore::for_testing(dir.join("db"), 4)
+                .expect("open temp database")
+                .removing_dir_on_drop(dir),
         );
         store.init("global").await.expect("create the schema");
         store
+    }
+
+    #[tokio::test]
+    async fn the_temp_store_leaves_no_folder_after_its_last_reference() {
+        // A parent of its own, so a sibling the store wrote beside its folder
+        // (such as a config folder) shows up as a leftover too.
+        let parent = tempfile::tempdir().expect("tempdir");
+        let dir = parent.path().join("ns-task-x");
+        let store = temp_store_in(dir.clone()).await;
+        let other = store.clone();
+        assert!(dir.exists(), "the folder is made");
+        drop(store);
+        assert!(dir.exists(), "a reference is still held");
+        drop(other);
+        let left: Vec<_> = std::fs::read_dir(parent.path())
+            .expect("read parent")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert!(left.is_empty(), "nothing is left: {left:?}");
     }
 
     fn emb() -> Arc<dyn Embedder> {
@@ -45704,8 +45734,8 @@ mod tests {
     }
 
     /// R6: `handle_task_list` must recompute `subagent_prompt_injection` for
-    /// InProgress tasks whenever the cached prompt starts with the standard
-    /// header, so an archived governing rule no longer appears in the prompt.
+    /// every in-progress task it returns, so an archived governing rule no
+    /// longer appears in the prompt.
     #[tokio::test]
     async fn task_list_recomputes_prompt_when_governing_rule_is_archived() {
         let store = store_with_namespace("MyProj").await;
@@ -48177,14 +48207,36 @@ mod tests {
 
         // A clear while a create or claim looks up its namespace: the reply
         // goes to the old context, so the new one still gets everything.
+        // One clear, on each namespace read in turn, so a later read cannot
+        // hide an early one: create reads twice (the lookup and the existence
+        // check), claim once.
         for claim in [None, Some(id)] {
-            let clearing: Arc<dyn VectorStore> = Arc::new(FaultStore {
-                clear_on_namespaces: Some((ledger.clone(), scope.clone())),
-                ..FaultStore::new(store.clone())
-            });
-            once_call(&clearing, &ledger, claim, main.clone()).await;
-            let reply = once_call(&store, &ledger, None, main.clone()).await;
-            assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
+            let calls: &[usize] = if claim.is_some() { &[1] } else { &[1, 2] };
+            for &call in calls {
+                let clearing: Arc<dyn VectorStore> = Arc::new(FaultStore {
+                    clear_on_namespaces: Some((ledger.clone(), scope.clone())),
+                    clear_on_namespaces_call: call,
+                    ..FaultStore::new(store.clone())
+                });
+                if let Some(id) = claim {
+                    // A fresh claim, which builds its context: a repeat claim
+                    // by the holder sends none and would prove nothing.
+                    release_for_real_claim(&store, id).await;
+                }
+                let first = once_call(&clearing, &ledger, claim, main.clone()).await;
+                if claim.is_some() {
+                    assert!(
+                        first["auto_retrieved_context"].is_object(),
+                        "a fresh claim: {first}"
+                    );
+                }
+                let reply = once_call(&store, &ledger, None, main.clone()).await;
+                assert_eq!(
+                    sent_and_held(&reply),
+                    (BOTH.to_vec(), vec![]),
+                    "claim {claim:?}, clear on listing {call}"
+                );
+            }
         }
     }
 
@@ -48852,6 +48904,138 @@ mod tests {
         assert!(parsed.get("stale").is_some(), "legacy `stale` key retained");
     }
 
+    /// task_validate reports both the broken-link check and the shape check
+    /// (which uses the rows task_validate listed): one link to nothing, one
+    /// link of the wrong role.
+    #[tokio::test]
+    async fn task_validate_reports_broken_links_and_role_mismatches() {
+        let store = store_with_namespace("LinkProj").await;
+        let row = |content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let vector = StubEmbedder.embed("link check").await.unwrap();
+        store
+            .upsert(
+                "LinkProj",
+                "plain-fact",
+                vector.clone(),
+                row("a fact", json!({})),
+            )
+            .await
+            .expect("seed the target");
+        store
+            .upsert(
+                "LinkProj",
+                "linker",
+                vector,
+                row(
+                    "a fact with links",
+                    json!({
+                        "related_to": ["no-such-memory-xyz"],
+                        "extracted_from": ["plain-fact"],
+                    }),
+                ),
+            )
+            .await
+            .expect("seed the linking row");
+
+        let reply = handle_task_validate(json!({ "namespace": "LinkProj" }), store).await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let broken = parsed["dangling_edges"]["samples"]
+            .as_array()
+            .expect("dangling_edges");
+        assert!(
+            broken.iter().any(|e| e["declaring_id"] == "linker"
+                && e["declared_target"] == "no-such-memory-xyz"
+                && e["reason"] == "missing"),
+            "{reply}"
+        );
+        let shapes = parsed["shape_warnings"].as_array().expect("shape_warnings");
+        assert!(
+            shapes
+                .iter()
+                .any(|w| w["id"] == "linker" && w["field"] == "metadata.extracted_from"),
+            "{reply}"
+        );
+    }
+
+    /// A link the shape check cannot resolve gets its own shape warning, and
+    /// task_validate keeps the rest of its shape warnings.
+    #[tokio::test]
+    async fn task_validate_keeps_shape_warnings_when_a_link_fails() {
+        let store = store_with_namespace("LinkProj").await;
+        let row = |content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let vector = StubEmbedder.embed("link check").await.unwrap();
+        store
+            .upsert(
+                "LinkProj",
+                "LinkProj::plain-fact",
+                vector.clone(),
+                row("a fact", json!({})),
+            )
+            .await
+            .expect("seed the target");
+        store
+            .upsert(
+                "LinkProj",
+                "linker",
+                vector,
+                row(
+                    "a fact with links",
+                    json!({
+                        "related_to": ["OtherProj::untyped"],
+                        "extracted_from": ["LinkProj::plain-fact"],
+                    }),
+                ),
+            )
+            .await
+            .expect("seed the linking row");
+        // A link target in another project whose type is NULL: the shape
+        // check cannot judge that link, while the list still reads.
+        crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("a ladybug store")
+            .with_conn(|conn| {
+                conn.query("CREATE (:Memory {id: 'OtherProj::untyped', namespace: 'OtherProj', metadata: '{}'})")?;
+                Ok(())
+            })
+            .await
+            .expect("seed an untyped target");
+
+        let reply = handle_task_validate(json!({ "namespace": "LinkProj" }), store).await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let shapes = parsed["shape_warnings"].as_array().expect("shape_warnings");
+        assert!(
+            shapes.iter().any(|w| w["id"] == "linker"
+                && w["field"] == "metadata.related_to"
+                && w["why"].as_str().is_some_and(|why| why
+                    .starts_with("link target type could not be read: OtherProj::untyped: "))),
+            "{reply}"
+        );
+        assert!(
+            shapes.iter().any(|w| w["id"] == "linker"
+                && w["field"] == "metadata.extracted_from"
+                && w["why"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("endpoint role mismatch"))),
+            "{reply}"
+        );
+    }
+
     #[tokio::test]
     async fn task_view_governing_memories_emit_deprecation_presentation() {
         let store = store_with_namespace("MyProj").await;
@@ -49358,11 +49542,14 @@ mod tests {
         fail_doctor_state_upsert: bool,
         /// Fail an upsert whose content starts with this text.
         fail_upsert_content_prefix: Option<String>,
-        /// Clears this session's context while the namespaces are read.
+        /// Clears this session's context once, during the Nth namespace
+        /// listing (`clear_on_namespaces_call`, 1 = the first).
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
             crate::context::delivered::SessionScope,
         )>,
+        clear_on_namespaces_call: usize,
+        namespace_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl FaultStore {
@@ -49396,6 +49583,8 @@ mod tests {
                 fail_doctor_state_upsert: false,
                 fail_upsert_content_prefix: None,
                 clear_on_namespaces: None,
+                clear_on_namespaces_call: 1,
+                namespace_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -49629,8 +49818,14 @@ mod tests {
             if self.fail_namespaces {
                 anyhow::bail!("injected namespace list failure");
             }
+            let call = self
+                .namespace_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
             if let Some((ledger, scope)) = &self.clear_on_namespaces {
-                ledger.begin_session_epoch(scope, crate::context::delivered::EpochStart::Clear);
+                if call == self.clear_on_namespaces_call {
+                    ledger.begin_session_epoch(scope, crate::context::delivered::EpochStart::Clear);
+                }
             }
             self.inner.list_namespaces().await
         }
