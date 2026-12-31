@@ -677,3 +677,33 @@ async fn a_refusal_names_the_final_live_task_in_the_chain() {
         "{to_rule}"
     );
 }
+
+/// A failed read in the replacement chain is said in the refusal: the next
+/// link is named, and the reply says the rest of the chain could not be read.
+#[tokio::test]
+async fn a_failed_read_in_the_chain_is_said_in_the_refusal() {
+    let inner = store_with_namespace("MyProj").await;
+    let now = chrono::Utc::now().timestamp();
+    let a = create_task(&inner, "MyProj", "first", 2).await;
+    let b = create_task(&inner, "MyProj", "second", 2).await;
+    let c = create_task(&inner, "MyProj", "third", 2).await;
+    for (id, next) in [(&a, &b), (&b, &c)] {
+        let (vector, mut row) = inner.get("MyProj", id).await.unwrap().unwrap();
+        row.metadata["valid_to"] = json!(now - 60);
+        row.metadata["superseded_by"] = json!(next);
+        inner.upsert("MyProj", id, vector, row).await.unwrap();
+    }
+    let faulty: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        fail_get_id: Some(c.clone()),
+        ..FaultStore::new(inner.clone())
+    });
+    let (_, row_a) = inner.get("MyProj", &a).await.unwrap().unwrap();
+    let refused =
+        replacement::refuse_write_to_replaced(&faulty, "MyProj", &a, &row_a, now, "Update")
+            .await
+            .expect("a replaced row is refused");
+    assert!(
+        refused.contains(&format!("Update {b} instead")) && refused.contains("could not be read"),
+        "{refused}"
+    );
+}
