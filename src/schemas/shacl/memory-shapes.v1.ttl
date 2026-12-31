@@ -136,6 +136,9 @@ ns:ProcedureShape a sh:NodeShape ;
         sh:path ns:trigger ;
         sh:minCount 1 ;
         sh:message "trigger is required for a procedure" ;
+    ] ;
+    sh:property [
+        sh:path ns:trigger ;
         sh:or (
             [ sh:in ( "session-start" "before-edit" "after-mutation" ) ]
             [ sh:pattern "^every-n-sessions:\\d+$" ]

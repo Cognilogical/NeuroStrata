@@ -1,5 +1,5 @@
 // The smoke run's manifest, run.json: which scenarios were planned and which
-// ran, for scripts/harness-pages.mjs. It holds no check verdicts.
+// ran, for scripts/harness-pages.mjs, and the names of the checks that failed.
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -21,6 +21,19 @@ export function markerKind(value) {
     new RegExp(`^${prefix}[0-9a-f]{12}$`).test(value)
   )
   return found ? found[1] : null
+}
+
+/** One harness in run.json. `checks` is the prefix of its check lines
+ *  (`opencode-code rules`), which the page script reads to name failures. */
+export function harnessRecord(agent) {
+  const at = agent.pkg.lastIndexOf('@')
+  return {
+    name: (agent.sameInstallAs ?? agent).name,
+    package: agent.pkg.slice(0, at),
+    version: agent.pkg.slice(at + 1),
+    mode: agent.sameInstallAs ? 'code' : 'plain',
+    checks: agent.name
+  }
 }
 
 /** `${harness}/${mode}/${scenario}`: the scenario is a session label without
@@ -71,12 +84,13 @@ export class RunManifest {
     this.data.markers.push({ kind, value })
     this.save()
   }
-  end(state, { captureIncomplete = false, captureLines } = {}) {
+  end(state, { captureIncomplete = false, captureLines, failedChecks } = {}) {
     if (!this.data) return
     // An interruption stands even if the normal finish runs after it.
     if (this.data.state !== 'interrupted') this.data.state = state
     this.data.capture_incomplete ||= captureIncomplete
     if (captureLines !== undefined) this.data.capture_lines = captureLines
+    if (failedChecks) this.data.failed_checks = failedChecks
     this.save()
   }
   /** Through a temporary file and a rename, so a reader never sees half. */

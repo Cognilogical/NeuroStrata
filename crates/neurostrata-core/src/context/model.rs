@@ -45,8 +45,6 @@ macro_rules! state_enum {
 
         impl $name {
             /// Every state of this dimension, in declaration order.
-            /// Test-only (tests/context compiles `model.rs` via `#[path]`).
-            #[cfg(test)]
             pub const ALL: &'static [$name] = &[ $( $name::$variant, )+ ];
 
             /// The canonical token for this state.
@@ -168,30 +166,35 @@ state_enum! {
     }
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for SourceCurrency {
     fn default() -> Self {
         SourceCurrency::Unknown
     }
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for SemanticValidation {
     fn default() -> Self {
         SemanticValidation::Unreviewed
     }
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for Coverage {
     fn default() -> Self {
         Coverage::Unavailable
     }
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for DecisionLifecycle {
     fn default() -> Self {
         DecisionLifecycle::Proposed
     }
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for Degradation {
     fn default() -> Self {
         Degradation::Unavailable
@@ -239,6 +242,7 @@ pub struct EgressPolicy {
     pub reason: Option<String>,
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for EgressPolicy {
     fn default() -> Self {
         Self::allow()
@@ -419,9 +423,6 @@ impl AsRef<ContextPlan> for ContextPlan {
 }
 
 /// Result of a qualified lookup, distinguishing denial from not-found.
-/// Test-only: the `tests/privacy` crate compiles `model.rs` via `#[path]`
-/// and exercises the vocabulary; production never branches on it.
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LookupStatus {
     Found,
