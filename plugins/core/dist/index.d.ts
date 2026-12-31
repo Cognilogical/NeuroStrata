@@ -1142,8 +1142,9 @@ export declare function fetchGoldenRules(opts: {
 export declare function renderGoldenRules(reply: GoldenRulesReply, room: number, stale?: boolean, size?: (text: string) => number): string | null;
 /** How much text one reply to `event` normally carries to the model, as
  *  `hookTextSize` counts it; 0 when the host shows the model none. Infinity at
- *  Copilot CLI's session start. Only in OpenCode's hook runner, where no limit
- *  was measured, may one longer rule go over it. */
+ *  Copilot CLI's session start. Without a `hookHardLimit` (OpenCode's hook
+ *  runner, Cursor and Antigravity among others) one longer rule may go over
+ *  it. */
 export declare function hookRoom(harness: string, event: string): number;
 /**
  * The Golden Rules block a hook adds to its reply; empty when this context

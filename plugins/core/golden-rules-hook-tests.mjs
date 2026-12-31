@@ -536,11 +536,12 @@ describe('Golden Rules asked from the daemon', () => {
       const AGENT = { session_id: 's1', agent_id: 'a1' }
       const HEAD = '### Task\n- Task ID: `t-1`'
       const FAILED = blockOf(`Some or all ${LINE}`)
-      const launch = async (core, lines, event = AGENT) => {
+      const launch = async (core, lines, event = AGENT, harness = 'claude') => {
         const reply = { additionalContext: lines.join('\n') }
-        await core.addHookRules('claude', 'SubagentStart', event, reply)
+        await core.addHookRules(harness, 'SubagentStart', event, reply)
         const text = reply.additionalContext
-        assert.ok(text.length <= 10_000, `${text.length} characters`)
+        const size = harness === 'codex' ? Buffer.byteLength(text) : text.length
+        assert.ok(size <= (harness === 'codex' ? 7500 : 10_000), `${size}`)
         return text
       }
       const leftOut = (text) =>
@@ -601,6 +602,88 @@ describe('Golden Rules asked from the daemon', () => {
             assert.deepEqual(leftOut(text), ['m2'])
           }
         ))
+
+      describe('in a brief without a task, whose rules carry no mark', () => {
+        // As `format_golden_rules_section` in src/task/mod.rs writes them.
+        const HEADING = '### Golden Rules (Global & Pinned — ALWAYS ENFORCED):'
+        const plain = ({ id, text }) => `  - [rule] \`${id}\`: ${text}`
+        const big = rule('big', 12_000)
+
+        it('over the limit each rule comes once', () =>
+          withHook([RULE, big], async ({ core, daemon }) => {
+            const text = await launch(core, [
+              HEADING,
+              ...daemon.rules.map(plain)
+            ])
+            assert.equal(text.split(RULE.text).length, 2, text)
+            assert.equal(text.split('big').length, 2, text)
+            assert.ok(!text.includes(HEADING), text)
+          }))
+
+        it('within the limit each rule comes once', () =>
+          withHook([RULE], async ({ core }) => {
+            const lines = [HEADING, plain(RULE)]
+            assert.equal(await launch(core, lines), lines.join('\n'))
+          }))
+
+        for (const [kind, rules] of [
+          ['over', [current, big]],
+          ['within', [current]]
+        ])
+          it(`${kind} the limit an outage shows its rules, not the saved copy`, () =>
+            withSaved(
+              () => null,
+              async ({ core }) => {
+                const text = await launch(core, [HEADING, ...rules.map(plain)])
+                assert.ok(!text.includes('old text'), text.slice(0, 600))
+                assert.equal(text.split(plain(current)).length, 2)
+                assert.ok(text.includes(HEADING))
+                assert.deepEqual(leftOut(text), rules.length > 1 ? ['big'] : [])
+              }
+            ))
+      })
+
+      for (const harness of ['claude', 'codex'])
+        for (const [how, event, answer] of [
+          ['that does not ask', { session_id: 's1' }],
+          ['without an answer', AGENT, () => null]
+        ])
+          it(`300 rules in a launch ${how}: whole ones first, then ids, then a count: ${harness}`, () => {
+            const uuid = (k) =>
+              `${String(k).padStart(8, '0')}-0000-4000-8000-000000000000`
+            const rules = Array.from({ length: 300 }, (_, k) =>
+              rule(uuid(k), k === 0 ? 12_000 : k < 40 ? 100 : 5000)
+            )
+            const run = async ({ core }) => {
+              const lines = [HEAD, ...rules.map(golden), fact('m1', 500)]
+              const text = await launch(core, lines, event, harness)
+              const whole = rules.filter((each) => text.includes(golden(each)))
+              assert.equal(whole.length, 39)
+              assert.match(text, /\((26\d) left out for length/)
+              const ids = leftOut(text)
+              const more = Number(/^(\d+) more \(/.exec(ids.pop())?.[1])
+              assert.ok(ids.length > 5, text.slice(-900))
+              assert.equal(ids[0], uuid(0))
+              assert.equal(more + ids.length + whole.length, 301)
+            }
+            return answer ? withSaved(answer, run) : withHook([], run)
+          })
+
+      it('an id longer than the hook is counted, and the others are named', () =>
+        withHook([], async ({ core }) => {
+          const rules = [rule('i'.repeat(11_000), 10), rule('big', 12_000)]
+          const lines = [HEAD, ...rules.map(golden)]
+          const text = await launch(core, lines, { session_id: 's1' })
+          assert.equal(leftOut(text)[0], 'big')
+          assert.match(leftOut(text)[1], /^1 more/)
+        }))
+
+      it('a left-out row is named by its id, also when its type has backticks', () =>
+        withHook([], async ({ core }) => {
+          const row = `  - [GOLDEN release \`v2\`] \`rule-123\`: ${'w'.repeat(11_000)}`
+          const text = await launch(core, [HEAD, row], { session_id: 's1' })
+          assert.deepEqual(leftOut(text), ['rule-123'])
+        }))
 
       it('a failed call keeps the failed-read line and names the rule without room', () =>
         withSaved(

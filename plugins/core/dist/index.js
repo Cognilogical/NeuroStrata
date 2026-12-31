@@ -7645,8 +7645,9 @@ const hookTextSize = (harness, text) => harness === 'codex' || harness === 'muse
     : text.length;
 /** How much text one reply to `event` normally carries to the model, as
  *  `hookTextSize` counts it; 0 when the host shows the model none. Infinity at
- *  Copilot CLI's session start. Only in OpenCode's hook runner, where no limit
- *  was measured, may one longer rule go over it. */
+ *  Copilot CLI's session start. Without a `hookHardLimit` (OpenCode's hook
+ *  runner, Cursor and Antigravity among others) one longer rule may go over
+ *  it. */
 export function hookRoom(harness, event) {
     // Copilot's own preToolUse reply carries a decision only.
     if (!HOOKS_WITH_TEXT.test(event) ||
@@ -7992,67 +7993,106 @@ function namedHandoffs(note) {
     const tasks = [...note.matchAll(/^- (\S+?)(?=:| \()/gm)].map(([, id]) => id);
     return `${SESSION_HANDOFFS_OPEN} too long for this hook; read them with neurostrata_task_get: ${tasks.join(', ')}`;
 }
-const BRIEF_ROW_ID = /`([^`]+)`/;
+const BRIEF_ROW_ID = /\] `([^`]+)`/;
 const BRIEF_TASK_ID = /Task ID: `([^`]+)`/;
-/** The line that names the rows of a launch brief without room. */
-function namedRows(rows) {
+/** So many ids need room before a brief keeps its other lines. */
+const BRIEF_MIN_NAMES = 20;
+/** The line for the rows of a launch brief without room: the ids of `named`,
+ *  and how many others there are. */
+function namedRows(rows, named) {
     if (rows.length === 0)
         return '';
-    const ids = rows.map((row) => BRIEF_ROW_ID.exec(row)?.[1]).filter(Boolean);
+    const ids = rows
+        .filter((row) => named.has(row))
+        .map((row) => BRIEF_ROW_ID.exec(row)?.[1])
+        .filter(Boolean);
+    const more = rows.length - ids.length;
+    if (more > 0)
+        ids.push(`${more} more (neurostrata_get_snapshot shows every Golden Rule)`);
     return `  - (${rows.length} left out for length; read them with neurostrata_get_memory: ${ids.join(', ')})`;
 }
-const isGoldenRow = (line) => line.startsWith('  - [GOLDEN ');
+const BRIEF_RULES_HEADING = '### Golden Rules';
+/** The Golden Rules of a launch brief: marked rows in the brief of a task, the
+ *  rows under a heading of their own in one without a task. */
+function goldenRows(brief) {
+    let section = false;
+    return new Set(brief.split('\n').filter((line) => {
+        if (line.startsWith('### '))
+            section = line.startsWith(BRIEF_RULES_HEADING);
+        return (line.startsWith('  - [GOLDEN ') ||
+            (section && BRIEF_RULE_LINE.test(line)));
+    }));
+}
 /** A launch brief too long for its hook: `text` without its rows, only naming
  *  them, and `fill`, which puts back each row that fits, in order. With
  *  `answered` the Golden Rules came from a recorded call, and what it left out
  *  stays owed to the next hook, so only memory rows go back. Otherwise the
  *  brief is this launch's only source of rules, and a launch that did not ask
- *  has no later hook for them: its own go back first, skipping one that does
- *  not fit. */
+ *  has no later hook for them: its own go back first, before any names, skipping
+ *  one that does not fit. */
 function shortBrief(brief, fits, asks) {
     // `addOwedRules` takes this header off once the rules are there.
     const failure = LAUNCH_RULES_FAILED_BLOCK.trimEnd();
     const header = brief.includes(failure) ? LAUNCH_RULES_FAILED_BLOCK : '';
     let lines = (header ? brief.replace(failure, '').trimStart() : brief).split('\n');
     const isRow = (line) => BRIEF_RULE_LINE.test(line);
-    const golden = lines.filter(isGoldenRow);
-    let memories = lines.filter((line) => isRow(line) && !isGoldenRow(line));
+    const rules = goldenRows(brief);
+    const golden = lines.filter((line) => rules.has(line));
+    const memories = lines.filter((line) => isRow(line) && !rules.has(line));
     let at = lines.findIndex(isRow);
-    const bare = (rows, kept = new Set()) => {
-        const named = namedRows(rows.filter((row) => !kept.has(row)));
-        return lines
-            .flatMap((line, k) => {
-            if (k !== at)
-                return isRow(line) ? [] : [line];
-            return [...rows.filter((row) => kept.has(row)), named].filter(Boolean);
-        })
-            .join('\n');
+    const none = new Set();
+    const bare = (rows, kept, named) => {
+        const others = (part) => part.filter((line) => !isRow(line) &&
+            (rows.length > 0 || !line.startsWith(BRIEF_RULES_HEADING)));
+        const left = rows.filter((row) => !kept.has(row));
+        return [
+            ...others(lines.slice(0, at)),
+            ...rows.filter((row) => kept.has(row)),
+            ...[namedRows(left, named)].filter(Boolean),
+            ...others(lines.slice(at))
+        ].join('\n');
     };
-    // With the names of the rules, in case no call brings them.
-    const tooLong = () => !fits(header + bare([...golden, ...memories]));
-    if (at < 0 || tooLong()) {
+    /** The rows that the line for the left-out ones has room to name. */
+    const nameable = (above, rows, kept) => {
+        const named = new Set(rows);
+        if (fits(above + bare(rows, kept, named)))
+            return named;
+        named.clear();
+        for (const row of rows)
+            if (!fits(above + bare(rows, kept, named.add(row))))
+                named.delete(row);
+        return named;
+    };
+    const all = [...golden, ...memories];
+    const some = new Set(all.slice(0, BRIEF_MIN_NAMES));
+    if (at < 0 || !fits(header + bare(all, none, some))) {
         const task = BRIEF_TASK_ID.exec(brief)?.[1] ?? 'the active task';
         lines = [
             `NeuroStrata: the task context is too long for this hook. Read it with neurostrata_task_get (${task}) first.`,
             ''
         ];
         at = 1;
-        if (tooLong())
-            memories = [];
     }
-    const text = bare(asks ? memories : [...golden, ...memories]);
+    const first = asks ? memories : all;
+    const text = bare(first, none, nameable(header, first, none));
     const fill = (shown, answered) => {
-        const rows = answered ? memories : [...golden, ...memories];
+        const rows = answered ? memories : all;
         // Its own rules replace what a call without an answer put above: the saved
         // copy, a failure line or names.
         const above = answered || golden.length === 0
             ? shown.slice(0, shown.length - text.length)
             : header;
         const kept = new Set();
-        for (const row of rows)
-            if (!fits(above + bare(rows, kept.add(row))))
-                kept.delete(row);
-        return above + bare(rows, kept);
+        const putBack = (group, named) => {
+            for (const row of group)
+                if (!fits(above + bare(rows, kept.add(row), named)))
+                    kept.delete(row);
+        };
+        if (!answered)
+            putBack(golden, none);
+        const named = nameable(above, rows, kept);
+        putBack(memories, named);
+        return above + bare(rows, kept, named);
     };
     return { text: header + text, fill };
 }
@@ -8155,8 +8195,7 @@ async function addOwedRules(harness, name, event, reply, startedAt, written) {
         undelivered: target.permissionDecision === 'deny',
         start,
         // The rules of a launch brief are newer than the saved copy.
-        saved: start ||
-            (kind === 'subagentstart' && !shown.split('\n').some(isGoldenRow)),
+        saved: start || (kind === 'subagentstart' && goldenRows(shown).size === 0),
         // A brief that the host cuts holds no rule for sure.
         brief: kind === 'subagentstart' && room >= 0 ? context : undefined,
         onNone: () => (none = true),
