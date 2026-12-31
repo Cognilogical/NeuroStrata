@@ -9906,14 +9906,17 @@ export async function rulesForHook(opts: {
 
 const BRIEF_RULE_LINE = /^ {2}- \[/m
 /** Whether a launch brief holds a rule whole, as it is now: the daemon writes
- *  each on one line, with line breaks as spaces. */
+ *  each on one line, with line breaks as spaces, and the brief's end arrives
+ *  trimmed. */
 function rulesInBrief(brief: string): (rule: GoldenRule) => boolean {
   const lines = brief
     .split(/\r?\n/)
     .filter((line) => BRIEF_RULE_LINE.test(line))
   return ({ id, text }) =>
     lines.some((line) =>
-      line.endsWith(`] \`${id}\`: ${text.replace(/\n/g, ' ')}`)
+      line
+        .trimEnd()
+        .endsWith(`] \`${id}\`: ${text.replace(/\n/g, ' ')}`.trimEnd())
     )
 }
 

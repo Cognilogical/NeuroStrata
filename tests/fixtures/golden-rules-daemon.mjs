@@ -1997,6 +1997,21 @@ export function hookRunnerRulesTests({
         }
       }))
 
+  if (launch && resumeKeepsText)
+    test(`${label}: a brief's last rule that ends with a line break comes once`, () =>
+      withHooks(async ({ state, hook }) => {
+        state.rules = [RULE, { id: 'rule-2', text: 'never push \n' }]
+        const rows = state.rules.map(
+          ({ id, text }) => `  - [rule] \`${id}\`: ${text.replace(/\n/g, ' ')}`
+        )
+        const brief = ['### Golden Rules:', ...rows].join('\n')
+        state.listing = { tasks: [], golden_rules_prompt: brief }
+        const agent = { agent_id: 'agent-1' }
+        assert.equal(text(await hook('SubagentStart', agent)), brief.trimEnd())
+        const later = text(await hook('PostToolUse', agent))
+        assert.ok(!later.includes(RULES_OPEN), later)
+      }))
+
   // Copilot CLI's own subagent start names no agent, so it asks for no rules.
   for (const mark of launch && resumeKeepsText ? ['GOLDEN rule', 'rule'] : [])
     test(`${label}: a subagent gets each rule once, in its brief or beside it: [${mark}]`, () =>

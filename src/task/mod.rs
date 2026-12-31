@@ -1618,6 +1618,13 @@ fn row_type(memory_type: &str, missing: &str) -> String {
     }
 }
 
+/// A Golden Rule's text on one line, with its banner: the same in a brief, in
+/// the session file and, but for the line breaks, from the golden_rules trigger.
+fn golden_row_text(r: &SearchResult) -> String {
+    crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata)
+        .replace('\n', " ")
+}
+
 /// Render the Golden Rules block for `neurostrata_get_snapshot`: every rule
 /// whole, with no byte cap. The snapshot is the one complete source of rules
 /// that the session-start pointer sends agents to (rule 7760cf16).
@@ -1627,13 +1634,11 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     }
     let mut out = String::from(GOLDEN_RULES_SECTION_HEADER);
     for r in golden_rules {
-        let presented =
-            crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
         out.push_str(&format!(
             "\n  - [{}] `{}`: {}",
             row_type(&r.payload.memory_type, "rule"),
             r.id,
-            presented.replace('\n', " ")
+            golden_row_text(r)
         ));
     }
     out
@@ -3227,9 +3232,8 @@ async fn saved_rule_lines(store: &Arc<dyn VectorStore>, namespace: &str) -> Rule
     let whole: Vec<Value> = rules
         .iter()
         .map(|r| {
-            let text = r.payload.content.replace('\n', " ");
             let kind = row_type(&r.payload.memory_type, "rule");
-            json!(format!("[{kind}] {}: {text}", r.id))
+            json!(format!("[{kind}] {}: {}", r.id, golden_row_text(r)))
         })
         .collect();
     let chosen = select_golden_rules(
@@ -3956,13 +3960,11 @@ fn golden_prompt_lines(golden_rules: &[SearchResult]) -> Vec<String> {
     golden_rules
         .iter()
         .map(|r| {
-            let presented =
-                crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
             format!(
                 "  - [GOLDEN {}] `{}`: {}",
                 row_type(&r.payload.memory_type, "rule"),
                 r.id,
-                presented.replace('\n', " ")
+                golden_row_text(r)
             )
         })
         .collect()

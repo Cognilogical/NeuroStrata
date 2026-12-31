@@ -992,17 +992,24 @@ fn one_failed_session_file_read_never_clears_a_live_claim() {
 }
 
 /// One failed read keeps the lines of the rules it would have answered. A rule
-/// that the other read shows as restricted goes, whichever read failed.
+/// that the other read shows as restricted goes, whichever read failed, also
+/// one whose line begins with a banner.
 #[test]
 fn a_failed_read_still_drops_a_rule_that_became_restricted() {
     for (failing, restricted, kept) in [(NS, "g-a", "p-1"), ("global", "p-1", "g-a")] {
         with_store(|store, root| async move {
             let root = root.path();
-            put_rule(&store, NS, "p-1", "pinned rule", json!({ "pinned": true })).await;
+            let bounded = json!({ "pinned": true, "not_definition": "a draft: v1] x" });
+            put_rule(&store, NS, "p-1", "pinned rule", bounded).await;
             let args = json!({ "project_root": root.to_string_lossy() });
             refresh_session_file_after_memory_mutation(&store, NS, &args).await;
             let before = stored_session(root)["golden_rules"].clone();
             assert_eq!(before.as_array().unwrap().len(), 3, "{before}");
+            let line = "[rule] p-1: NOT DEFINITION: a draft: v1] x ALWAYS: pinned rule";
+            assert!(
+                before.as_array().unwrap().contains(&json!(line)),
+                "{before}"
+            );
 
             let (ns, secret) = if failing == NS {
                 ("global", json!({}))
