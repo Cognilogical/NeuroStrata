@@ -1865,6 +1865,13 @@ export declare function findReplacedSession(event: Record<string, unknown>, env:
     map: string;
 } | undefined;
 /**
+ * Reports a compaction that no hook is told of: Antigravity only adds a line of
+ * the type CHECKPOINT to the file at `transcriptPath`. Reads what was added
+ * since the last hook, whose end the session file keeps. True when a new one
+ * was found. A file that can't be read means none; never throws.
+ */
+export declare function reportNewCheckpoint(event: Record<string, unknown>): Promise<boolean>;
+/**
  * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
  * handoff note on the session's tasks, and on `end` to end its claims. A
  * Claude `/clear` end first records itself under its Claude process, so the

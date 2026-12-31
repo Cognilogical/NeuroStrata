@@ -31,13 +31,29 @@ _HOOK_SPECS = [
     ("subagent_stop", "after_tool", "subagent_stop", False),
 ]
 
+_FOLDER_HOOKS = ("on_session_start", "pre_llm_call")
 
-def _project_root(event: dict[str, Any]) -> str:
+
+def _folder(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return os.path.realpath(os.path.abspath(value))
+    return None
+
+
+def _event_folder(event: dict[str, Any]) -> str | None:
     for key in ("project_root", "projectRoot", "cwd", "working_dir", "workingDir"):
-        value = event.get(key)
-        if isinstance(value, str) and value.strip():
-            return os.path.realpath(os.path.abspath(value))
-    return os.path.realpath(os.getcwd())
+        folder = _folder(event.get(key))
+        if folder:
+            return folder
+    return None
+
+
+def _session_cwd(ctx: Any) -> str | None:
+    """The session's project, where Hermes has `session_cwd` (1.1.2)."""
+    try:
+        return _folder(ctx.session_cwd())
+    except Exception:
+        return None
 
 
 def _session_id(event: dict[str, Any]) -> str | None:
@@ -72,11 +88,16 @@ def _config_strict_mode(ctx: Any, config: dict[str, Any] | None) -> bool:
 
 
 def _namespace(project_root: str) -> str | None:
+    plugin = Path(__file__).resolve().parent
+    root = Path(project_root).resolve()
     candidates = [
         Path(project_root) / ".hermes" / "plugins" / "neurostrata" / "neurostrata.json",
         Path(project_root) / ".NeuroStrata" / "config.json",
-        Path(__file__).parent / "neurostrata.json",
     ]
+    # A copy in a project's .hermes says nothing about another project.
+    in_project = plugin.parts[-3:] == (".hermes", "plugins", "neurostrata")
+    if not in_project or plugin.parents[2] in (root, *root.parents):
+        candidates.append(plugin / "neurostrata.json")
     for cfg in candidates:
         try:
             data = json.loads(cfg.read_text("utf-8"))
@@ -121,6 +142,20 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
     # Sessions whose start was reported. Hermes calls no on_session_start when a
     # session is resumed, so its first prompt here reports that.
     started: set[str | None] = {None}
+    # The project of each session. One Hermes program runs the sessions of
+    # several projects, its own folder is none of them, and session_cwd() gives
+    # the project in the hooks of _FOLDER_HOOKS but not in on_session_finalize.
+    folders: dict[str, str] = {}
+
+    def project_root_of(hook_name: str, event: dict[str, Any]) -> str:
+        session_id = _session_id(event) or ""
+        known = folders.get(session_id)
+        named = _event_folder(event)
+        if named is None and (known is None or hook_name in _FOLDER_HOOKS):
+            named = _session_cwd(ctx)
+        if named and session_id and hook_name in _FOLDER_HOOKS:
+            folders[session_id] = named
+        return named or known or os.path.realpath(os.getcwd())
 
     def make_handler(hook_name: str, op: str, bridge_hook: str, is_guard: bool):
         def handler(event: dict[str, Any] | None = None, **kwargs: Any):
@@ -131,7 +166,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             payload.update(kwargs)
             payload.setdefault("hook_event_name", hook_name)
             payload.setdefault("hookEventName", hook_name)
-            project_root = _project_root(payload)
+            project_root = project_root_of(hook_name, payload)
             session_id = _session_id(payload)
             agent_id = _agent_id(payload)
             tool_name = (
@@ -183,6 +218,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             elif hook_name == "on_session_finalize":
                 held.pop(session_id, None)
                 started.difference_update({session_id} - {None})
+                folders.pop(session_id or "", None)
             result = call_bridge(
                 bridge_payload,
                 project_root,

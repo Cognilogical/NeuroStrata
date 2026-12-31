@@ -9510,25 +9510,27 @@ const COPILOT_TOOL_HOOK_LIMIT = 10_240
 /** Where a host is known to cut a longer hook text: Claude Code takes 10,000
  *  characters, Codex about 2,500 tokens (3 bytes each here). Hermes 0.19.0
  *  cuts over 10,000 characters to 1,000 (its code, and a run with 12,000).
- *  Muse Code 1.5.5 drops a whole start text of 16,400 characters without a
- *  message; 16,200 arrived in a run. Kiro saves the output to a file when the hook
+ *  Muse Code 1.5.5 drops the text without a message when the hook writes more
+ *  than 16,384 bytes (runs of its three hooks with text). Kiro saves the output to a file when the hook
  *  writes more than 3,000 characters, and gives the agent its first part (its
  *  docs, no run). */
 function hookHardLimit(harness: string, event: string): number | undefined {
   if (harness === 'claude') return 10_000
   if (harness === 'codex') return 7500
   if (harness === 'hermes') return 10_000
-  if (harness === 'muse') return 16_000
+  if (harness === 'muse') return 16_384
   if (harness === 'kiro') return 3000
   if (harness === 'github-cli' && /^posttooluse$/i.test(event))
     return COPILOT_TOOL_HOOK_LIMIT
   return undefined
 }
 
-/** The size of `text` in the unit of `harness`'s limit: bytes for Codex,
- *  characters (UTF-16 units) for the others. */
+/** The size of `text` in the unit of `harness`'s limit: bytes for Codex and
+ *  Muse Code, characters (UTF-16 units) for the others. */
 const hookTextSize = (harness: string, text: string): number =>
-  harness === 'codex' ? Buffer.byteLength(text) : text.length
+  harness === 'codex' || harness === 'muse'
+    ? Buffer.byteLength(text)
+    : text.length
 
 /** How much text one reply to `event` normally carries to the model, as
  *  `hookTextSize` counts it; 0 when the host shows the model none. Infinity at
@@ -9559,10 +9561,10 @@ function hookMeasure(
   const limit = hookRoom(harness, name)
   if (!written || limit === 0)
     return { limit, size: (text) => hookTextSize(harness, text) }
-  const around = written('').length
+  const around = hookTextSize(harness, written(''))
   return {
     limit: limit - around,
-    size: (text) => written(text).length - around
+    size: (text) => hookTextSize(harness, written(text)) - around
   }
 }
 
@@ -9933,6 +9935,54 @@ function namedHandoffs(note: string): string {
   return `${SESSION_HANDOFFS_OPEN} too long for this hook; read them with neurostrata_task_get: ${tasks.join(', ')}`
 }
 
+const BRIEF_ROW_ID = /`([^`]+)`/
+const BRIEF_TASK_ID = /Task ID: `([^`]+)`/
+/** The line that names the rows of a launch brief without room. */
+function namedRows(rows: string[]): string {
+  if (rows.length === 0) return ''
+  const ids = rows.map((row) => BRIEF_ROW_ID.exec(row)?.[1]).filter(Boolean)
+  return `  - (${rows.length} left out for length; read them with neurostrata_get_memory: ${ids.join(', ')})`
+}
+
+/** A launch brief too long for its hook: `text` without its rows, only naming
+ *  them, and `fill`, which puts back as many as fit below the rules. The Golden
+ *  Rules among them come from the daemon, so they go back only when the reply
+ *  says that it gave none. */
+function shortBrief(brief: string, fits: (text: string) => boolean) {
+  const lines = brief.split('\n')
+  const isRow = (line: string) => BRIEF_RULE_LINE.test(line)
+  const isGolden = (line: string) => line.startsWith('  - [GOLDEN ')
+  const rows = lines.filter((line) => isRow(line) && !isGolden(line))
+  const at = lines.findIndex(isRow)
+  const bare = (named: string[]) =>
+    lines
+      .flatMap((line, k) =>
+        k === at ? named.filter(Boolean) : isRow(line) ? [] : [line]
+      )
+      .join('\n')
+  let text = bare([namedRows(rows)])
+  if (at < 0 || !fits(text)) {
+    const task = BRIEF_TASK_ID.exec(brief)?.[1] ?? 'the active task'
+    text = `NeuroStrata: the task context is too long for this hook. Read it with neurostrata_task_get (${task}) first.`
+    return { text, fill: (shown: string) => shown }
+  }
+  const fill = (shown: string): string => {
+    const start = shown.lastIndexOf(text)
+    if (start < 0) return shown
+    const all = shown.includes(GOLDEN_RULES_FAILED_LINE)
+      ? [...lines.filter(isGolden), ...rows]
+      : rows
+    for (let n = all.length; n > 0; n--) {
+      const more = bare([...all.slice(0, n), namedRows(all.slice(n))])
+      const whole =
+        shown.slice(0, start) + more + shown.slice(start + text.length)
+      if (fits(whole)) return whole
+    }
+    return shown
+  }
+  return { text, fill }
+}
+
 /** The handoff note that a start sent from the queue brought, for a hook that
  *  shows it; given once. */
 export async function lateStartHandoffs(
@@ -9967,6 +10017,9 @@ export async function withHookRules(
   const { limit, size } = hookMeasure(harness, name, more.written)
   const cuts = hookHardLimit(harness, name) !== undefined
   const fits = (each: string) => !cuts || size(each) <= limit
+  const brief =
+    /^subagentstart$/i.test(name) && !fits(text) ? shortBrief(text, fits) : null
+  if (brief) text = brief.text
   const session = lifecycleSession(event)
   noteWanted = limit > 0 && !!session && !isSubagentEvent(event)
   const late = noteWanted ? await lateStartHandoffs(session) : ''
@@ -9980,6 +10033,7 @@ export async function withHookRules(
     : {}
   await addHookRules(harness, name, event, reply, startedAt, more.written)
   let shown = reply.additionalContext ?? ''
+  if (brief) shown = brief.fill(shown)
   if (held !== note) {
     const at = shown.lastIndexOf(held)
     const whole = shown.slice(0, at) + note + shown.slice(at + held.length)
@@ -14444,11 +14498,58 @@ function readLifecycleState(root: string): Record<string, unknown> | null {
   return state
 }
 
+/** How much of a transcript one hook reads at most. */
+const CHECKPOINT_READ_MAX_BYTES = 8 * 1024 * 1024
+
+/**
+ * Reports a compaction that no hook is told of: Antigravity only adds a line of
+ * the type CHECKPOINT to the file at `transcriptPath`. Reads what was added
+ * since the last hook, whose end the session file keeps. True when a new one
+ * was found. A file that can't be read means none; never throws.
+ */
+export async function reportNewCheckpoint(
+  event: Record<string, unknown>
+): Promise<boolean> {
+  let found = false
+  try {
+    const session = lifecycleSession(event)
+    const path = asString(event.transcriptPath)
+    if (!session || !path || !statSync(path).isFile()) return false
+    const root = effectiveProjectRoot(config)
+    const ends = asRecord(readLifecycleState(root)?.transcript_ends)
+    const seen = Number(asRecord(ends[session]).end ?? 0)
+    const fd = openSync(path, constants.O_RDONLY | SESSION_LOCK_NO_BLOCK)
+    let from: number
+    let added: Buffer
+    try {
+      const { size } = fstatSync(fd)
+      from = Math.max(seen <= size ? seen : 0, size - CHECKPOINT_READ_MAX_BYTES)
+      added = Buffer.alloc(size - from)
+      added = added.subarray(0, readSync(fd, added, 0, added.length, from))
+    } finally {
+      closeSync(fd)
+    }
+    // A line that is still being written is for the next hook.
+    const whole = added.lastIndexOf(10) + 1
+    for (const line of added.toString('utf8', 0, whole).split('\n'))
+      if (!found && line.includes('"CHECKPOINT"'))
+        try {
+          found = JSON.parse(line).type === 'CHECKPOINT'
+        } catch {}
+    if (found) await lifecycleHookStep('PreCompact', event)
+    if (from + whole !== seen)
+      writeLifecycleEntry(root, 'transcript_ends', session, {
+        end: from + whole
+      })
+  } catch {}
+  return found
+}
+
 function writeLifecycleEntry(
   root: string,
   map: string,
   key: string,
-  entry: EndingSession | null
+  entry: EndingSession | { end: number } | null
 ): void {
   mutateSessionFileLocked(root, sessionStatePath(root), (current) => {
     const state = current ?? {}

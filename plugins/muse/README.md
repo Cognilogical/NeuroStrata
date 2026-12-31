@@ -9,6 +9,8 @@ protocol, preserving any user hooks and excluding `/.muse/hooks.json` in
 
 Golden Rules come with `SessionStart`, `PostToolUse` and `SubagentStart`: each
 once per session or subagent, again after a resume or a compaction, and again
-when its text changes. Muse drops a start text of about 16,400 characters
-without a message, so one hook carries 16,000 at most. Muse's own helper
+when its text changes. Muse drops the text without a message when a hook writes
+more than 16,384 bytes, JSON included, so no hook writes more. The rules go
+first. A subagent's brief that is too long keeps the rows that fit and names the
+others by id. Muse's own helper
 `goal-reminder` gets no text.

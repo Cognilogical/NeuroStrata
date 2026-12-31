@@ -127,6 +127,17 @@ function injectStepsReply(text) {
   }
 }
 
+// Antigravity calls the tools of a large MCP server through this one tool.
+const MCP_CALL = 'call_mcp_tool'
+
+function isOwnMcpCall(name, args) {
+  return (
+    name === MCP_CALL &&
+    args.ServerName === 'neurostrata' &&
+    /^neurostrata_\w+$/.test(args.ToolName)
+  )
+}
+
 // Normalize Antigravity's tool names and PascalCase args to the canonical
 // shapes core and the daemon's Lean4 shell-exemption kernel expect, while
 // recording how any injected/stamped keys map back into Antigravity's
@@ -145,6 +156,16 @@ function normalizeAntigravityToolCall(event) {
   let coreToolName = nativeName
   let promptSourceKey = null
 
+  if (isOwnMcpCall(nativeName, nativeArgs)) {
+    coreToolName = nativeArgs.ToolName
+    return {
+      nativeName,
+      nativeArgs,
+      coreToolName,
+      coreArgs: { ...asRecord(nativeArgs.Arguments) },
+      promptSourceKey
+    }
+  }
   if (nativeName === 'run_command') {
     coreToolName = 'bash'
     const cmd =
@@ -248,8 +269,10 @@ export function buildOverwrite(nativeArgs, updatedInput, promptSourceKey) {
 }
 
 async function handlePreToolUse(handler, event, projectDir) {
-  const { nativeArgs, coreToolName, coreArgs, promptSourceKey } =
+  const { nativeName, nativeArgs, coreToolName, coreArgs, promptSourceKey } =
     normalizeAntigravityToolCall(event)
+  // Another server's: `{}` leaves it to Antigravity's own permissions.
+  if (coreToolName === MCP_CALL) return {}
   const sessionId = sessionIdOf(event)
   const normalized = {
     hook_event_name: 'PreToolUse',
@@ -273,11 +296,15 @@ async function handlePreToolUse(handler, event, projectDir) {
         'Blocked by NeuroStrata guard'
     }
   }
-  const overwrite = buildOverwrite(
-    nativeArgs,
+  const own = isOwnMcpCall(nativeName, nativeArgs)
+  const changed = buildOverwrite(
+    own ? asRecord(nativeArgs.Arguments) : nativeArgs,
     hook.updatedInput,
     promptSourceKey
   )
+  // Antigravity merges `overwrite` at the top level only.
+  const overwrite =
+    own && changed ? { Arguments: { ...coreArgs, ...changed } } : changed
   return overwrite ? { decision: 'allow', overwrite } : { decision: 'allow' }
 }
 
@@ -330,6 +357,7 @@ async function handlePostToolUse(projectDir, event) {
   const scope = workingSetScope(projectDir, event)
   if (!scope) return {}
   const { coreToolName, coreArgs } = normalizeAntigravityToolCall(event)
+  if (coreToolName === MCP_CALL) return {}
   await mod.runWorkingSetToolCycle({
     scope,
     turnId: asString(event?.turnId ?? event?.turn_id),
@@ -351,6 +379,7 @@ async function handlePreInvocation(projectDir, event) {
   if (!hasWorkingSet) return {}
   const scope = workingSetScope(projectDir, event)
   if (!scope) return {}
+  const compacted = await mod.reportNewCheckpoint?.(coreEvent(event))
   // The first call of a turn is its prompt. A later one follows tool calls,
   // whose own hook shows the model nothing.
   const invocationNum =
@@ -372,6 +401,7 @@ async function handlePreInvocation(projectDir, event) {
   }
   const text =
     (await mod.workingSetInjection(scope, cycle, {
+      sessionStart: compacted,
       subagent: isSubagent(event)
     })) ?? ''
   return injectStepsReply(

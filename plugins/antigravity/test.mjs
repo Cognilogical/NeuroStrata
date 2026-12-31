@@ -1,10 +1,14 @@
-import { trackedRules } from '../../tests/fixtures/golden-rules-daemon.mjs'
+import {
+  hookRunnerHost,
+  trackedRules
+} from '../../tests/fixtures/golden-rules-daemon.mjs'
 import { adapterRulesTests } from '../../tests/fixtures/adapter-rules-tests.mjs'
 import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { spawn } from 'node:child_process'
 import {
+  appendFileSync,
   copyFileSync,
   mkdirSync,
   mkdtempSync,
@@ -494,7 +498,7 @@ describe('@neurostrata/antigravity-plugin cli-hook contract', () => {
   })
 })
 
-adapterRulesTests({
+const agyRules = {
   label: 'antigravity',
   runner: () => join(HERE, 'cli-hook.mjs'),
   event: (name, root) => ({
@@ -519,4 +523,70 @@ adapterRulesTests({
       args: { namespace: 'hook-rules' }
     }
   }
-})
+}
+adapterRulesTests(agyRules)
+
+const { runner, event, text } = agyRules
+const withHooks = hookRunnerHost({ runner, event })
+
+test('call_mcp_tool: ours gets the session id inside Arguments, others stay untouched', () =>
+  withHooks(async ({ hook }) => {
+    const call = (ServerName, ToolName, Arguments) => ({
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: { ServerName, ToolName, Arguments }
+      }
+    })
+    const Arguments = { id: 't-1', session_id: 'made-up-id', assignee: 'me' }
+    const claim = call('neurostrata', 'neurostrata_task_claim', Arguments)
+    const { decision, overwrite } = await hook('PreToolUse', claim)
+    assert.equal(decision, 'allow')
+    assert.deepEqual(Object.keys(overwrite), ['Arguments'])
+    assert.equal(overwrite.Arguments.session_id, 'ses-antigravity')
+    assert.equal(overwrite.Arguments.id, 't-1')
+    assert.equal(overwrite.Arguments.assignee, 'me')
+    for (const other of [
+      call('files', 'write_file', { path: 'a.txt', content: 'x' }),
+      call('files', 'neurostrata_task_claim', Arguments),
+      call('neurostrata', 'other', {})
+    ])
+      for (const name of ['PreToolUse', 'PostToolUse'])
+        assert.deepEqual(await hook(name, other), {})
+  }))
+
+test('a CHECKPOINT in the transcript brings every rule again, once each', () =>
+  withHooks(async ({ state, hook, root }) => {
+    const transcriptPath = join(root, 'transcript_full.jsonl')
+    const add = (...rows) =>
+      appendFileSync(
+        transcriptPath,
+        rows.map((row) => `${JSON.stringify(row)}\n`).join('')
+      )
+    const shows = async (extra = { transcriptPath }) =>
+      text(await hook('PreInvocation 3', extra)).split('claim a task first')
+        .length - 1
+    const compactions = () =>
+      state.reports.filter(({ kind }) => kind === 'compact').length
+    // No file yet, a folder, and text that only looks like a checkpoint.
+    assert.equal(await shows(), 1)
+    assert.equal(await shows({ transcriptPath: root }), 0)
+    add({ type: 'USER', content: '{"type":"CHECKPOINT"}' })
+    add({ type: 'TOOL', args: { type: 'CHECKPOINT' } })
+    assert.equal(await shows(), 0)
+    assert.equal(compactions(), 0)
+    for (let k = 1; k <= 2; k++) {
+      add({ type: 'CHECKPOINT', k }, { type: 'USER', content: 'on' })
+      assert.deepEqual([await shows(), await shows()], [1, 0])
+      assert.equal(compactions(), k)
+    }
+    // A line that is still being written counts when it is complete.
+    appendFileSync(transcriptPath, '{"type":"CHECK')
+    assert.equal(await shows(), 0)
+    appendFileSync(transcriptPath, 'POINT"}\n')
+    assert.deepEqual([await shows(), await shows()], [1, 0])
+    // Far back in a long file, and in one that began anew.
+    add({ type: 'CHECKPOINT' }, { type: 'TOOL', out: 'x'.repeat(3e6) })
+    assert.deepEqual([await shows(), await shows()], [1, 0])
+    writeFileSync(transcriptPath, '{"type":"CHECKPOINT"}\n')
+    assert.deepEqual([await shows(), await shows()], [1, 0])
+  }))

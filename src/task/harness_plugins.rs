@@ -4165,8 +4165,8 @@ fn install_nous_hermes_plugin(
 }
 
 const ANTIGRAVITY_HOOKS_REL: &str = ".agents/hooks.json";
-const ANTIGRAVITY_PRE_TOOL_MATCHER: &str = "read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|invoke_subagent|mcp_t3-code_delegate_task|mcp_neurostrata_.*";
-const ANTIGRAVITY_POST_TOOL_MATCHER: &str = "read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|mcp_neurostrata_.*";
+const ANTIGRAVITY_PRE_TOOL_MATCHER: &str = "read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|invoke_subagent|mcp_t3-code_delegate_task|call_mcp_tool|mcp_neurostrata_.*";
+const ANTIGRAVITY_POST_TOOL_MATCHER: &str = "read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|call_mcp_tool|mcp_neurostrata_.*";
 
 fn wire_antigravity_hooks(
     project_root: &Path,
@@ -10649,7 +10649,11 @@ export default {};
         assert_eq!(hooks_doc["my-lint"], user_hook, "user hooks preserved");
         assert!(hooks_doc["neurostrata"]["SessionStart"].is_array());
         assert!(hooks_doc["neurostrata"]["PreToolUse"].is_array());
-        assert!(hooks_doc["neurostrata"]["PostToolUse"].is_array());
+        for event in ["PreToolUse", "PostToolUse"] {
+            // Antigravity calls a large server's tools through this one tool.
+            let matcher = &hooks_doc["neurostrata"][event][0]["matcher"];
+            assert!(matcher.as_str().unwrap().contains("|call_mcp_tool|"));
+        }
         assert!(hooks_doc["neurostrata"]["PreInvocation"].is_array());
         assert!(hooks_doc["neurostrata"]["Stop"].is_array());
 

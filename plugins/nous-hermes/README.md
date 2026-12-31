@@ -45,6 +45,10 @@ python3 -m unittest discover -s tests -v
 - Argv-only subprocess (no shell), bounded timeout, kill on timeout
 - `projectRoot` canonicalized to absolute path
 
+One Hermes program can run the sessions of several projects, and its own folder is none of them. The shim takes the project from the event, then from `ctx.session_cwd()` in `on_session_start` and `pre_llm_call`, and remembers it for the session's other hooks. Without `session_cwd()` it is the folder Hermes was started in. A `NEUROSTRATA_NAMESPACE` in the environment of that program counts for every project that names no namespace itself.
+
+Over ACP, Hermes may send no `on_session_finalize` when the client goes away; the task's claim then lasts until the daemon's own timeout. The program also keeps our MCP server running, so a new session does not start a daemon that was stopped.
+
 ## Hook Mapping
 
 - `pre_tool_call` — delegates to `@neurostrata/plugin-core` `handleHookEvent(PreToolUse)` against the live daemon (`neurostrata_guard_validate`, read-only shell exemption, `neurostrata_*` session/worktree stamping; blocks in `strictMode=true`, warns in `strictMode=false`). When the bridge returns `modifiedArgs`, the shim emits `{"action":"modify","args":...}`.

@@ -119,6 +119,18 @@ async function main() {
       ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
       : ''
 
+  // Muse Code's limit counts all that is written.
+  const withText = (text) => ({
+    hookSpecificOutput: {
+      hookEventName: name,
+      ...(text ? { additionalContext: text } : {})
+    }
+  })
+  const written = (text) =>
+    JSON.stringify({
+      hookSpecificOutput: { hookEventName: name, additionalContext: text }
+    })
+  // Muse Code is not known to show the model a PreToolUse text.
   if (name === 'PreToolUse') {
     out = await handler(event)
   } else if (name === 'SessionStart') {
@@ -138,21 +150,20 @@ async function main() {
             fits
           })
         : ''
-    const more = { note: lifecycleText, frame }
+    const more = { note: lifecycleText, frame, written }
     const text =
       (await mod.withHookRules?.(HARNESS, name, event, '', startedAt, more)) ??
       [await frame(), lifecycleText].filter(Boolean).join('\n')
-    out = { hookSpecificOutput: { hookEventName: name } }
-    if (text) out.hookSpecificOutput.additionalContext = text
+    out = withText(text)
   } else if (name === 'PostToolUse') {
-    const output = { hookSpecificOutput: { hookEventName: name } }
+    let cycle
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
     if (scope) {
       const rawText =
         typeof event.tool_response === 'string'
           ? event.tool_response.slice(0, 16384)
           : null
-      const cycle = await mod.runWorkingSetToolCycle({
+      cycle = await mod.runWorkingSetToolCycle({
         scope,
         turnId: asString(event.turn_id ?? event.turnId),
         eventId: canonicalEventId(
@@ -165,14 +176,22 @@ async function main() {
         outputIsText: rawText !== null,
         isError: event.is_error === true || Boolean(event.error),
         advanceTurn: false,
-        subagent: isSubagentEvent(event)
+        // `frame` records it, if there is room.
+        subagent: true
       })
-      const text = await mod.workingSetInjection(scope, cycle, {
-        subagent: isSubagentEvent(event)
-      })
-      if (text) output.hookSpecificOutput.additionalContext = text
     }
-    out = output
+    const frame = async (fits) =>
+      cycle
+        ? mod.workingSetInjection(scope, cycle, {
+            subagent: isSubagentEvent(event),
+            fits
+          })
+        : ''
+    const more = { frame, written }
+    out = withText(
+      (await mod.withHookRules?.(HARNESS, name, event, '', startedAt, more)) ??
+        (await frame())
+    )
   } else if (name === 'Stop') {
     await handler({
       ...event,
@@ -191,14 +210,17 @@ async function main() {
     }
     out = {}
   } else if (name === 'SubagentStart') {
-    out = await handler(event)
+    const brief =
+      (await handler(event))?.hookSpecificOutput?.additionalContext ?? ''
+    out = withText(
+      (await mod.withHookRules?.(HARNESS, name, event, brief, startedAt, {
+        written
+      })) ?? brief
+    )
   } else {
     out = {}
   }
 
-  // Muse Code is not known to show the model a PreToolUse text.
-  if (name !== 'PreToolUse' && name !== 'SessionStart')
-    await mod.addHookRules?.(HARNESS, name, event, out, startedAt)
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }

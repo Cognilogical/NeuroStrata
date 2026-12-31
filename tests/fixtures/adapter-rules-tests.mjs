@@ -17,8 +17,8 @@ const count = (text, part) => text.split(part).length - 1
  * model sees. `later` are the hooks after the start that show text, `silent`
  * those that show none, `launch` the one at a subagent's start.
  * `startIsTracked`: false where the host may drop the start's text, so that the
- * next hook sends the rules once more. `limit`: the most characters the host
- * takes from one hook. `compact`: the event before a compaction, for a host that
+ * next hook sends the rules once more. `limit`: the most the host takes
+ * from one hook, as `measure` counts a reply. `compact`: the event before a compaction, for a host that
  * runs no start after it. `compacted`: the one after it, which shows text.
  * `reportsAt`: the event that reports the start, if it isn't `start`.
  * `ownTool`: hook input for a call to a NeuroStrata tool.
@@ -36,6 +36,7 @@ export function adapterRulesTests({
   startIsTracked = true,
   launch,
   limit,
+  measure = (reply) => reply.stdout?.length ?? text(reply).length,
   compact,
   compacted,
   reportsAt = start,
@@ -146,8 +147,8 @@ export function adapterRulesTests({
         for (const name of [start, later[0], later[0], later[0]]) {
           const reply = await hook(name)
           replies.push(text(reply))
-          const size = reply.stdout?.length ?? text(reply).length
-          assert.ok(size <= limit, `${size} characters`)
+          const size = measure(reply)
+          assert.ok(size <= limit, `${size} of ${limit}`)
         }
         assert.ok(!fits.every((one) => replies[0].includes(one.text)))
         for (const one of fits)

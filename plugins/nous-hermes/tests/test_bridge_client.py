@@ -1,4 +1,6 @@
 import io
+import json
+import os
 import sys
 import tempfile
 import unittest
@@ -272,6 +274,66 @@ class TestShimResume(unittest.TestCase):
             hooks["pre_llm_call"]()
         # The first call failed, so the second is marked too.
         self.assertEqual(marks, [True, True, None, None, None, None, True, None])
+
+
+class TestShimProject(unittest.TestCase):
+    """Hermes 1.1.2 runs all sessions in one program with a folder of its own."""
+
+    def setUp(self):
+        self.hooks = {}
+        self.sent = []
+        self.ctx = MagicMock()
+        self.ctx.register_hook = lambda name, cb: self.hooks.__setitem__(name, cb)
+        nous_hermes_shim.register(self.ctx, config={})
+
+    def run_hook(self, name, session, folder, **event):
+        def bridge(payload, project_root, **_):
+            self.sent.append((payload, project_root))
+            return {"ok": True, "result": {"context": f"note of {session}"}}
+
+        self.ctx.session_cwd = lambda: folder
+        with patch.object(nous_hermes_shim, "call_bridge", side_effect=bridge):
+            self.hooks[name](session_id=session, **event)
+        payload, root = self.sent[-1]
+        self.assertEqual(payload["projectRoot"], root)
+        return Path(root), payload["payload"]
+
+    def test_two_sessions_in_two_projects_keep_apart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            home = str(base / "home")
+            for name in ("one", "two", "home"):
+                (base / name / ".NeuroStrata").mkdir(parents=True)
+                config = json.dumps({"namespace": f"ns-{name}"})
+                (base / name / ".NeuroStrata" / "config.json").write_text(config)
+            for hook in ("on_session_start", "pre_llm_call"):
+                for name in ("one", "two"):
+                    root, payload = self.run_hook(hook, name, str(base / name))
+                    self.assertEqual(root, base / name)
+                    self.assertEqual(payload["namespace"], f"ns-{name}")
+                    if hook == "pre_llm_call":
+                        self.assertEqual(payload["start_context"], f"note of {name}")
+            for hook in ("pre_tool_call", "post_compaction", "on_session_finalize"):
+                for name in ("one", "two"):
+                    root, payload = self.run_hook(hook, name, home)
+                    self.assertEqual(root, base / name, hook)
+                    self.assertEqual(payload["namespace"], f"ns-{name}")
+
+    def test_an_event_names_the_folder_first_and_the_program_last(self):
+        root, _ = self.run_hook("pre_llm_call", "s", "/other", cwd=os.getcwd())
+        self.assertEqual(root, Path(os.getcwd()).resolve())
+        root, _ = self.run_hook("pre_llm_call", "t", None)
+        self.assertEqual(root, Path(os.getcwd()).resolve())
+
+    def test_no_namespace_comes_from_another_projects_copy_of_the_plugin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / "one" / ".hermes" / "plugins" / "neurostrata"
+            plugin.mkdir(parents=True)
+            (plugin / "neurostrata.json").write_text('{"namespace": "other"}')
+            with patch.object(nous_hermes_shim, "__file__", str(plugin / "x.py")):
+                self.assertIsNone(nous_hermes_shim._namespace(str(Path(tmp) / "two")))
+                inside = str(Path(tmp) / "one" / "src")
+                self.assertEqual(nous_hermes_shim._namespace(inside), "other")
 
 
 class TestShimNodeMissingBehavior(unittest.TestCase):

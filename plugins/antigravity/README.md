@@ -16,14 +16,20 @@ This adapter bundles `@neurostrata/plugin-core` into `dist/index.js` and ships
   rules it waits up to 5 seconds for a daemon that is still starting.
 - **`PreToolUse`** — enforces Zero-Action Start (`neurostrata_guard_validate`)
   on `write_file`, `edit_file`, `run_command` (with Lean4 read-only shell
-  exemption parity), stamps `session_id`/`worktree` onto `mcp_neurostrata_*`
-  calls via `overwrite`, and injects `subagent_prompt_injection` into
+  exemption parity), stamps `session_id`/`worktree` onto our own MCP calls via
+  `overwrite` (`mcp_neurostrata_*`, or `call_mcp_tool` with the server name
+  `neurostrata`, there inside `Arguments`; the call of any other server gets
+  `{}`), and injects `subagent_prompt_injection` into
   `invoke_subagent` (`Prompt`) and `mcp_t3-code_delegate_task` (`task`).
 - **`PostToolUse`** — updates the NeuroStrata working set for touched files
   without mutating tool outputs (`{}`).
 - **`PreInvocation`** — injects new working-set / file-touch context via
   `injectSteps` (debounced by working-set fingerprint), and the Golden Rules the
   daemon says this conversation still needs: a corrected rule arrives here.
+  Antigravity tells no hook about a compaction. It adds a `CHECKPOINT` line to
+  the file at `transcriptPath`, so this hook reads what was added there since the
+  last time, 8 MB at most. After a new checkpoint all rules and the working set
+  come again. A file that can't be read counts as no compaction.
 - **`Stop`** — turn-boundary hook; reports the Stop event to core and runs the
   working-set turn boundary, then returns `{}`.
 
