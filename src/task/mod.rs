@@ -30997,7 +30997,7 @@ mod tests {
         assert_eq!(entry["via"], "action:pause", "{entry}");
         assert_eq!(
             entry["session_token"],
-            json!(crate::task::claim::history_token(Some("ses_a"))),
+            json!(crate::task::claim::opaque_session_token("ses_a")),
             "{entry}"
         );
         assert!(entry.get("session").is_none(), "{entry}");
