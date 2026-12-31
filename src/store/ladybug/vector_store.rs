@@ -1146,66 +1146,69 @@ impl VectorStore for LadybugStore {
         self.list_rows(namespace, user_id, memory_type, None).await
     }
 
-    /// One store turn and one scan for every namespace and type: the scan
-    /// costs about the same however few rows match, so one scan filtered to
-    /// all of them costs about one listing. Each pair's rows are what
+    /// One store turn and one scan for every pair: the scan costs about the
+    /// same however few rows match, so one scan filtered to all the pairs
+    /// costs about one listing. Each pair's rows are what
     /// `list(namespace, None, Some(memory_type))` returns: `list_rows_in`
-    /// gives each namespace its own generation filter, dedup and shadow
-    /// check, and drops a row a newer active generation of the same bare id
-    /// shadows, whatever that twin's type.
-    async fn list_types_in_namespaces(
+    /// gives each namespace its own generation filter and dedups and
+    /// shadow-checks each type on its own, as a listing of that type alone
+    /// would. A repeated pair gets its own copy of the rows.
+    async fn list_typed_pairs(
         &self,
-        namespaces: &[&str],
-        memory_types: &[&str],
+        pairs: &[(&str, &str)],
     ) -> Result<Vec<crate::traits::TypedListing>> {
-        let namespaces: Vec<String> = namespaces.iter().map(|n| n.to_string()).collect();
-        let memory_types: Vec<String> = memory_types.iter().map(|t| t.to_string()).collect();
-        if memory_types.is_empty() {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect();
+        if pairs.is_empty() {
             return Ok(Vec::new());
         }
         self.with_conn(move |conn| {
-            let types = memory_types
-                .iter()
-                .map(|t| format!("'{}'", escape_ladybug_string(t)))
-                .collect::<Vec<_>>()
-                .join(", ");
+            // One scope per namespace, with the distinct types asked of it.
             // `_quarantine` is reachable only through the explicit recovery
-            // path, as in `list_rows_where`: it gets empty listings.
-            let readable: Vec<String> = namespaces
-                .iter()
-                .filter(|n| n.as_str() != QUARANTINE_NAMESPACE)
-                .cloned()
-                .collect();
-            let mut listed = super::generations::list_rows_in(
-                conn,
-                &readable,
-                vec![format!("m.memory_type IN [{types}]")],
-            )?
-            .into_iter();
-            let mut out = Vec::with_capacity(namespaces.len() * memory_types.len());
-            for namespace in &namespaces {
-                let rows = if namespace == QUARANTINE_NAMESPACE {
-                    Vec::new()
-                } else {
-                    listed.next().unwrap_or_default()
-                };
-                let mut by_type: Vec<Vec<SearchResult>> = vec![Vec::new(); memory_types.len()];
-                for row in rows {
-                    if let Some(i) = memory_types
-                        .iter()
-                        .position(|t| *t == row.payload.memory_type)
-                    {
-                        by_type[i].push(row);
-                    }
+            // path, as in `list_rows_where`: its pairs get empty listings.
+            let mut scopes: Vec<super::generations::ListScope> = Vec::new();
+            for (namespace, memory_type) in &pairs {
+                if namespace == QUARANTINE_NAMESPACE {
+                    continue;
                 }
-                for (memory_type, rows) in memory_types.iter().zip(by_type) {
-                    out.push(crate::traits::TypedListing {
+                let at = match scopes.iter().position(|s| s.namespace == *namespace) {
+                    Some(at) => at,
+                    None => {
+                        scopes.push(super::generations::ListScope {
+                            namespace: namespace.clone(),
+                            memory_types: Vec::new(),
+                        });
+                        scopes.len() - 1
+                    }
+                };
+                if !scopes[at].memory_types.contains(memory_type) {
+                    scopes[at].memory_types.push(memory_type.clone());
+                }
+            }
+            let listed = super::generations::list_rows_in(conn, &scopes, Vec::new())?;
+            let out = pairs
+                .iter()
+                .map(|(namespace, memory_type)| {
+                    let rows = scopes
+                        .iter()
+                        .position(|s| s.namespace == *namespace)
+                        .map(|at| {
+                            listed[at]
+                                .iter()
+                                .filter(|r| r.payload.memory_type == *memory_type)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    crate::traits::TypedListing {
                         namespace: namespace.clone(),
                         memory_type: memory_type.clone(),
                         rows,
-                    });
-                }
-            }
+                    }
+                })
+                .collect();
             Ok(out)
         })
         .await

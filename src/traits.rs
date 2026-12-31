@@ -203,7 +203,7 @@ pub struct SearchResult {
     pub evidence: Option<Vec<SearchEvidence>>,
 }
 
-/// One listing from [`VectorStore::list_types_in_namespaces`]: the rows
+/// One listing from [`VectorStore::list_typed_pairs`]: the rows
 /// `list(namespace, None, Some(memory_type))` would return.
 #[derive(Debug, Clone)]
 pub struct TypedListing {
@@ -1112,26 +1112,20 @@ pub trait VectorStore: Send + Sync + AsAny {
         memory_type: Option<&str>,
     ) -> Result<Vec<SearchResult>>;
 
-    /// What `list(namespace, None, Some(memory_type))` returns, for every
-    /// namespace in `namespaces` and type in `memory_types`, namespace-major
-    /// in the order given. A store that can reads them all in one turn, so a
-    /// caller that needs several listings waits for the store once. This
-    /// default lists them one at a time.
-    async fn list_types_in_namespaces(
-        &self,
-        namespaces: &[&str],
-        memory_types: &[&str],
-    ) -> Result<Vec<TypedListing>> {
-        let mut out = Vec::with_capacity(namespaces.len() * memory_types.len());
-        for &namespace in namespaces {
-            for &memory_type in memory_types {
-                let rows = self.list(namespace, None, Some(memory_type)).await?;
-                out.push(TypedListing {
-                    namespace: namespace.to_string(),
-                    memory_type: memory_type.to_string(),
-                    rows,
-                });
-            }
+    /// What `list(namespace, None, Some(memory_type))` returns for each
+    /// `(namespace, memory_type)` pair, one listing per pair in the order
+    /// given (a repeated pair is listed again). A store that can reads them
+    /// all in one turn, so a caller that needs several listings waits for the
+    /// store once. This default lists them one at a time.
+    async fn list_typed_pairs(&self, pairs: &[(&str, &str)]) -> Result<Vec<TypedListing>> {
+        let mut out = Vec::with_capacity(pairs.len());
+        for &(namespace, memory_type) in pairs {
+            let rows = self.list(namespace, None, Some(memory_type)).await?;
+            out.push(TypedListing {
+                namespace: namespace.to_string(),
+                memory_type: memory_type.to_string(),
+                rows,
+            });
         }
         Ok(out)
     }

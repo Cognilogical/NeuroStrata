@@ -1787,61 +1787,95 @@ pub(super) fn list_rows_on(
     namespace: &str,
     conditions: Vec<String>,
 ) -> Result<Vec<SearchResult>> {
-    Ok(list_rows_in(conn, &[namespace.to_string()], conditions)?
+    let scope = ListScope {
+        namespace: namespace.to_string(),
+        memory_types: Vec::new(),
+    };
+    Ok(list_rows_in(conn, &[scope], conditions)?
         .pop()
         .unwrap_or_default())
 }
 
-/// [`list_rows_on`] for several namespaces in one scan: element `i` is what
-/// `list_rows_on(conn, &namespaces[i], conditions)` returns. A scan costs
-/// about the same however few rows match, so one scan for all of them is
-/// cheaper than one per namespace. Each namespace's rows keep the scan's
-/// relative order and go through that namespace's own generation filter,
-/// dedup and shadow check. The caller keeps `_quarantine` out.
+/// One namespace of a [`list_rows_in`] read, limited to `memory_types`
+/// (every type when empty).
+pub(super) struct ListScope {
+    pub(super) namespace: String,
+    pub(super) memory_types: Vec<String>,
+}
+
+/// Several namespaces' rows in one scan: element `i` holds the rows of
+/// `scopes[i]` that `list_rows_on` would return. A scan costs about the same
+/// however few rows match, so one scan for all of them is cheaper than one
+/// per namespace. Each namespace's rows keep the scan's relative order and go
+/// through that namespace's own generation filter, dedup and shadow check.
+///
+/// A scope limited to types is deduped and shadow-checked per type, exactly
+/// as one `list_rows_on` call per type would be, so its rows of each type are
+/// what `list(namespace, None, Some(memory_type))` returns. The shadow check
+/// reads the namespace's generation-scoped ids, as `list_rows_on` does, only
+/// when generation-scoped rows were listed. The caller keeps `_quarantine`
+/// out.
 pub(super) fn list_rows_in(
     conn: &Connection,
-    namespaces: &[String],
+    scopes: &[ListScope],
     conditions: Vec<String>,
 ) -> Result<Vec<Vec<SearchResult>>> {
     struct Listing {
         by_source: HashMap<String, i64>,
         active_set: HashSet<i64>,
         max_code_gen: Option<i64>,
-        best_by_bare: HashMap<String, (u64, usize)>,
+        by_type: bool,
+        // Keyed by bare id, or by type and bare id for a typed scope.
+        best_by_bare: HashMap<(String, String), (u64, usize)>,
         results: Vec<SearchResult>,
     }
-    if namespaces.is_empty() {
+    if scopes.is_empty() {
         return Ok(Vec::new());
     }
 
     // The active generations for each namespace, resolved per source so a
     // row is validated against the source that owns it (not just any
     // active generation in the namespace). Read once per listing.
-    let mut listings = Vec::with_capacity(namespaces.len());
-    for namespace in namespaces {
+    let mut listings = Vec::with_capacity(scopes.len());
+    for scope in scopes {
         let (by_source, active_set, max_code_gen) =
-            checked_generations_by_source_of(conn, namespace)?;
+            checked_generations_by_source_of(conn, &scope.namespace)?;
         listings.push(Listing {
             by_source,
             active_set,
             max_code_gen,
+            by_type: !scope.memory_types.is_empty(),
             best_by_bare: HashMap::new(),
             results: Vec::new(),
         });
     }
 
-    let filtered = !conditions.is_empty();
-    let namespace_clause = if namespaces.len() == 1 {
-        format!("m.namespace = '{}'", escape_ladybug_string(&namespaces[0]))
+    let filtered = !conditions.is_empty() || listings.iter().any(|l| l.by_type);
+    let scope_clauses: Vec<String> = scopes
+        .iter()
+        .map(|scope| {
+            let mut clause = format!(
+                "m.namespace = '{}'",
+                escape_ladybug_string(&scope.namespace)
+            );
+            if !scope.memory_types.is_empty() {
+                let types = scope
+                    .memory_types
+                    .iter()
+                    .map(|t| format!("'{}'", escape_ladybug_string(t)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                clause.push_str(&format!(" AND m.memory_type IN [{types}]"));
+            }
+            clause
+        })
+        .collect();
+    let scope_clause = if scope_clauses.len() == 1 {
+        scope_clauses[0].clone()
     } else {
-        let list = namespaces
-            .iter()
-            .map(|n| format!("'{}'", escape_ladybug_string(n)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("m.namespace IN [{list}]")
+        format!("(({}))", scope_clauses.join(") OR ("))
     };
-    let mut where_parts = vec![namespace_clause];
+    let mut where_parts = vec![scope_clause];
     where_parts.extend(conditions);
     let where_clause = where_parts.join(" AND ");
 
@@ -1852,10 +1886,10 @@ pub(super) fn list_rows_in(
     for row in result {
         let row = row.row_result()?;
         let row_namespace: String = format!("{}", row[8]);
-        let Some(i) = namespaces.iter().position(|n| *n == row_namespace) else {
+        let Some(i) = scopes.iter().position(|s| s.namespace == row_namespace) else {
             continue;
         };
-        let namespace = &namespaces[i];
+        let namespace = &scopes[i].namespace;
         let listing = &mut listings[i];
         let id: String = format!("{}", row[0]);
         let content: String = format!("{}", row[1]);
@@ -1884,6 +1918,11 @@ pub(super) fn list_rows_in(
             continue;
         }
 
+        let dedup_type = if listing.by_type {
+            memory_type.clone()
+        } else {
+            String::new()
+        };
         let sr = SearchResult {
             id: id.clone(),
             score: 0.0,
@@ -1904,10 +1943,11 @@ pub(super) fn list_rows_in(
         // returns None) are never deduped.
         if let Some(bare) = bare_id_of(&id) {
             let gen = split_scoped_id(&id).map(|(_, g, _)| g).unwrap_or(0);
-            match listing.best_by_bare.get(&bare) {
+            let key = (dedup_type, bare);
+            match listing.best_by_bare.get(&key) {
                 Some(&(existing_gen, idx)) if gen > existing_gen => {
                     listing.results[idx] = sr.clone();
-                    listing.best_by_bare.insert(bare, (gen, idx));
+                    listing.best_by_bare.insert(key, (gen, idx));
                 }
                 Some(_) => {
                     // existing entry has higher or equal gen; skip.
@@ -1915,7 +1955,7 @@ pub(super) fn list_rows_in(
                 }
                 None => {
                     let idx = listing.results.len();
-                    listing.best_by_bare.insert(bare, (gen, idx));
+                    listing.best_by_bare.insert(key, (gen, idx));
                     listing.results.push(sr);
                 }
             }
@@ -1925,32 +1965,43 @@ pub(super) fn list_rows_in(
     }
 
     let mut out = Vec::with_capacity(listings.len());
-    for (namespace, listing) in namespaces.iter().zip(listings) {
+    for (scope, listing) in scopes.iter().zip(listings) {
         let Listing {
             by_source,
             active_set,
             max_code_gen,
             best_by_bare,
             mut results,
+            ..
         } = listing;
         // The filter ran before the dedup above, so a row can survive it
         // while a newer active generation of the same bare id, the row the
         // unfiltered list keeps, did not. Drop those rows: a filtered list
         // is the unfiltered list's rows that match, never a shadowed one.
+        // A typed scope is checked one type at a time, as a listing of that
+        // type alone would be.
         if filtered && !best_by_bare.is_empty() {
-            let shadowed = bare_ids_with_a_newer_active_twin(
-                conn,
-                namespace,
-                &best_by_bare,
-                &by_source,
-                &active_set,
-                max_code_gen,
-            )?;
-            if !shadowed.is_empty() {
-                let drop: HashSet<usize> = shadowed
-                    .iter()
-                    .filter_map(|bare| best_by_bare.get(bare).map(|&(_, idx)| idx))
-                    .collect();
+            let mut per_type: HashMap<String, HashMap<String, (u64, usize)>> = HashMap::new();
+            for ((memory_type, bare), kept) in best_by_bare {
+                per_type.entry(memory_type).or_default().insert(bare, kept);
+            }
+            let mut drop: HashSet<usize> = HashSet::new();
+            for kept in per_type.values() {
+                let shadowed = bare_ids_with_a_newer_active_twin(
+                    conn,
+                    &scope.namespace,
+                    kept,
+                    &by_source,
+                    &active_set,
+                    max_code_gen,
+                )?;
+                drop.extend(
+                    shadowed
+                        .iter()
+                        .filter_map(|bare| kept.get(bare).map(|&(_, idx)| idx)),
+                );
+            }
+            if !drop.is_empty() {
                 results = results
                     .into_iter()
                     .enumerate()

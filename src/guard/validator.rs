@@ -163,10 +163,9 @@ impl GuardValidator {
     }
 
     /// [`Self::validate`] on rules the caller already listed: `listed` is one
-    /// `list_types_in_namespaces` read that covers this validator's rule
-    /// namespaces and both rule types (see [`Self::rule_namespaces`]), so a
-    /// caller that reads other types in the same turn waits for the store
-    /// once.
+    /// `list_typed_pairs` read that covers [`Self::rule_pairs`], started at
+    /// `read_at` (Unix seconds, for rule expiry), so a caller that reads
+    /// other listings in the same turn waits for the store once.
     pub(crate) async fn validate_listed(
         &self,
         action_type: &str,
@@ -174,20 +173,22 @@ impl GuardValidator {
         cwd: &str,
         use_sandbox: bool,
         listed: anyhow::Result<Vec<crate::traits::TypedListing>>,
+        read_at: i64,
     ) -> (ValidateVerdict, Vec<String>) {
         info!(
             "Validating action: {} in namespace: {}",
             action_type, self.namespace
         );
-        let candidates = self.semantic.candidate_rules_from(listed);
+        let candidates = self.semantic.candidate_rules_from(listed, read_at);
         self.validate_candidates(action_type, payload, cwd, use_sandbox, candidates)
             .await
     }
 
-    /// The namespaces whose rules this validator enforces, for a caller that
-    /// lists them itself before [`Self::validate_listed`].
-    pub(crate) fn rule_namespaces(&self) -> Vec<&str> {
-        self.semantic.rule_namespaces()
+    /// The `(namespace, memory_type)` listings this validator's rules come
+    /// from, for a caller that lists them itself before
+    /// [`Self::validate_listed`].
+    pub(crate) fn rule_pairs(&self) -> Vec<(&str, &str)> {
+        self.semantic.rule_pairs()
     }
 
     async fn validate_candidates(

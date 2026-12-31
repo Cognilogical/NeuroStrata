@@ -16423,7 +16423,7 @@ async fn handle_guard_validate_within(
     // A mutating call lists its tasks and the rules in one store read, and
     // the rule check below reuses those rule listings: one wait for the store
     // instead of one per listing.
-    let mut prelisted: Option<Vec<crate::traits::TypedListing>> = None;
+    let mut prelisted: Option<(Vec<crate::traits::TypedListing>, i64)> = None;
     if mutating {
         // Determine whether this namespace is task-enabled. Only task rows
         // matter here, so the type filter goes into the query: listing the
@@ -16431,14 +16431,26 @@ async fn handle_guard_validate_within(
         // on each mutating call grew the daemon by hundreds of MB and made
         // the pre-edit hook time out. A busy turn that dispatched nothing is
         // retried a few times first, so a short wait is not a refusal.
-        let rule_namespaces = validator.rule_namespaces();
-        let mut memory_types = vec!["task"];
-        memory_types.extend(crate::guard::semantic::RULE_MEMORY_TYPES);
+        let read_at = chrono::Utc::now().timestamp();
+        let mut pairs = vec![(namespace.as_str(), "task")];
+        pairs.extend(validator.rule_pairs());
         let listed = retry
             .read("guard task and rule listing", || {
-                store.list_types_in_namespaces(&rule_namespaces, &memory_types)
+                store.list_typed_pairs(&pairs)
             })
-            .await;
+            .await
+            .and_then(|listings| {
+                // A read that left out the task listing must not pass as a
+                // namespace with no tasks.
+                if listings
+                    .iter()
+                    .any(|l| l.namespace == namespace && l.memory_type == "task")
+                {
+                    Ok(listings)
+                } else {
+                    Err(anyhow::anyhow!("the read did not return the task listing"))
+                }
+            });
         let listings = match listed {
             Ok(listings) => listings,
             Err(e) => {
@@ -16471,7 +16483,7 @@ async fn handle_guard_validate_within(
             .iter()
             .find(|l| l.namespace == namespace && l.memory_type == "task")
             .map(|l| l.rows.as_slice())
-            .unwrap_or(&[]);
+            .expect("the read was checked to return the task listing");
         let has_any_task = memories.iter().any(|m| crate::task::gate::is_task(m));
         if has_any_task {
             let has_in_progress = memories.iter().any(|m| {
@@ -16639,7 +16651,7 @@ async fn handle_guard_validate_within(
                 );
             }
         }
-        prelisted = Some(listings);
+        prelisted = Some((listings, read_at));
     }
 
     let trace_id = format!(
@@ -16648,9 +16660,16 @@ async fn handle_guard_validate_within(
         chrono::Utc::now().timestamp_millis()
     );
     let (verdict, rule_ids_triggered) = match prelisted {
-        Some(listings) => {
+        Some((listings, read_at)) => {
             validator
-                .validate_listed(action_type, payload, cwd, use_sandbox, Ok(listings))
+                .validate_listed(
+                    action_type,
+                    payload,
+                    cwd,
+                    use_sandbox,
+                    Ok(listings),
+                    read_at,
+                )
                 .await
         }
         None => {
@@ -18278,6 +18297,49 @@ mod tests {
         assert!(reply.contains("global-rule"), "{reply}");
     }
 
+    /// A read that comes back without the caller's task listing rejects a
+    /// mutating call, as a failed read does: it must not pass as a namespace
+    /// with no tasks, which would skip Zero-Action Start.
+    #[tokio::test]
+    async fn guard_validate_rejects_a_read_without_the_task_listing() {
+        use crate::guard::testkit::MockStore;
+        let mock = Arc::new(MockStore::new());
+        let mut task = payload("open task");
+        task.memory_type = "task".to_string();
+        task.metadata = serde_json::json!({ "task": { "status": "open" } });
+        mock.upsert("probe", "task-1", vec![0.0; 4], task)
+            .await
+            .expect("seed the task");
+        let args = serde_json::json!({
+            "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+        });
+        let with_tasks = handle_guard_validate(
+            args.clone(),
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert!(
+            with_tasks.contains("no claimed (in_progress) task"),
+            "{with_tasks}"
+        );
+
+        mock.omit_typed_pair("probe", "task");
+        let reply = handle_guard_validate(
+            args,
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(
+            reply.contains("Zero-Action Start check failed: store error: the read did not return the task listing"),
+            "{reply}"
+        );
+    }
+
     /// The task-list read and the rule reads use the call's window, not one of
     /// their own: with the window over a busy listing rejects, with time left
     /// the same listing is retried and the call continues, and a listing that
@@ -18289,12 +18351,13 @@ mod tests {
         use crate::guard::testkit::{ListFailure, MockStore};
 
         // Task-list read (mutating call): the tasks and the rules are one
-        // read, listed probe then global, each task, rule, guard_rule. Window
-        // 0 => busy rejects on the first attempt (the probe task listing);
-        // wide window => that busy attempt + one successful retry of all six
-        // listings, and rule validation reuses them, for seven calls total. A
-        // fresh window per read would retry despite the passed zero window.
-        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 1usize), (3600, false, 7)]
+        // read of five listings, the probe tasks first, then rule and
+        // guard_rule in probe and in global. Window 0 => busy rejects on the
+        // first attempt (the probe task listing); wide window => that busy
+        // attempt + one successful retry of all five listings, and rule
+        // validation reuses them, for six calls total. A fresh window per
+        // read would retry despite the passed zero window.
+        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 1usize), (3600, false, 6)]
         {
             let mock = Arc::new(MockStore::new());
             mock.fail_list("probe", "task", ListFailure::Busy, 1);

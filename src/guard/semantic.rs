@@ -35,7 +35,7 @@ use std::sync::Arc;
 /// The memory-type families the guard treats as rules. `guard_rule` is what
 /// `add_constraint` writes; `rule` is the vocabulary's generic rule type, so
 /// rules seeded through the normal memory surface stay visible to the guard.
-pub(crate) const RULE_MEMORY_TYPES: [&str; 2] = ["rule", "guard_rule"];
+const RULE_MEMORY_TYPES: [&str; 2] = ["rule", "guard_rule"];
 
 /// The most rules one evaluation will enforce.
 ///
@@ -133,10 +133,11 @@ impl SemanticEvaluator {
     /// the payload, now fires. That is the enforcement the rule asked for, but
     /// a store holding such rules will see rejections it did not see before.
     ///
-    /// Cost: one store turn, with one scan per namespace filtered to both rule
-    /// types. It grows with the number of `rule` and `guard_rule` rows, not
-    /// with the size of the namespace, and
-    /// it projects no embedding column, unlike the general `search` call this
+    /// Cost: one store turn and one scan for both namespaces and both rule
+    /// types (on `LadybugStore`; another store may list them one at a time).
+    /// The scan reads every row of the table, so its cost grows with the
+    /// store's size more than with the number of rules it returns. It
+    /// projects no embedding column, unlike the general `search` call this
     /// replaces, which ranks every row in the namespace by distance.
     ///
     /// The guard applies its own row filter (`is_live_rule_row`, then the
@@ -151,21 +152,21 @@ impl SemanticEvaluator {
     /// validator rejects instead of passing with fewer rules than exist.
     ///
     /// The four rule listings (one per rule type per namespace) are the
-    /// enforcement reads. They are one store read: the store lists every
-    /// namespace and type in one turn, so the guard waits for the store once.
+    /// enforcement reads. They are one store read (`list_typed_pairs`), so
+    /// the guard waits for the store once.
     ///
     /// A read that finds the store turn busy is retried within `retry`, the
     /// window the caller shares with its other reads. Still busy after that
     /// is an error: the validator rejects on it.
     pub async fn candidate_rules_within(&self, retry: BusyRetry) -> Result<Vec<BehavioralRule>> {
-        let namespaces = self.rule_namespaces();
+        // A rule's expiry is judged at the time the guard started reading,
+        // not after a slow or retried read.
+        let now = chrono::Utc::now().timestamp();
+        let pairs = self.rule_pairs();
         let listed = retry
-            .read("guard rule listing", || {
-                self.store
-                    .list_types_in_namespaces(&namespaces, &RULE_MEMORY_TYPES)
-            })
+            .read("guard rule listing", || self.store.list_typed_pairs(&pairs))
             .await;
-        self.candidate_rules_from(listed)
+        self.candidate_rules_from(listed, now)
     }
 
     /// `candidate_rules_within`, for a call with no other reads to retry.
@@ -173,9 +174,8 @@ impl SemanticEvaluator {
         self.candidate_rules_within(BusyRetry::start()).await
     }
 
-    /// This namespace, then `global` (once, when they are the same): the
-    /// namespaces a caller must list for [`Self::candidate_rules_from`].
-    pub(crate) fn rule_namespaces(&self) -> Vec<&str> {
+    /// This namespace, then `global` (once, when they are the same).
+    fn rule_namespaces(&self) -> Vec<&str> {
         let own = self.namespace.as_str();
         let mut namespaces = vec![own];
         if own != "global" {
@@ -184,20 +184,32 @@ impl SemanticEvaluator {
         namespaces
     }
 
+    /// The `(namespace, memory_type)` listings a caller must read for
+    /// [`Self::candidate_rules_from`]: both rule types in this namespace,
+    /// then in `global`.
+    pub(crate) fn rule_pairs(&self) -> Vec<(&str, &str)> {
+        self.rule_namespaces()
+            .into_iter()
+            .flat_map(|namespace| RULE_MEMORY_TYPES.map(|memory_type| (namespace, memory_type)))
+            .collect()
+    }
+
     /// The enforceable candidates in `listed`, the result of one
-    /// `list_types_in_namespaces` read that covers [`Self::rule_namespaces`]
-    /// and both rule types. Listings of other types or namespaces are
-    /// ignored, so a caller can share one read with its own listings.
+    /// `list_typed_pairs` read that covers [`Self::rule_pairs`]; `now`
+    /// is when that read started, for rule expiry. Listings of other pairs
+    /// are ignored, so a caller can share one read with its own listings.
     ///
     /// A failed read is an error, for `global` too: passing with fewer rules
-    /// than exist would drop blocking rules from this evaluation. The listings
-    /// were one read, so a failure is the whole read; the message names the
-    /// first listing, as when each listing was read on its own.
+    /// than exist would drop blocking rules from this evaluation. The
+    /// listings are one read, so a failure is the whole read, and the message
+    /// always names this namespace's `rule` listing, the first one read, even
+    /// when the store failed on the `global` part. A read that does not cover
+    /// every rule listing is an error too.
     pub(crate) fn candidate_rules_from(
         &self,
         listed: Result<Vec<TypedListing>>,
+        now: i64,
     ) -> Result<Vec<BehavioralRule>> {
-        let now = chrono::Utc::now().timestamp();
         let own = self.namespace.as_str();
         let listed = listed
             .with_context(|| format!("could not list {} rows in '{own}'", RULE_MEMORY_TYPES[0]))?;
@@ -764,6 +776,70 @@ mod tests {
         seed(&store, "guard", "seeded-rule", "rule", fields).await;
         let evaluator = SemanticEvaluator::new(store, Arc::new(StubEmbedder), "guard");
         (mock, evaluator)
+    }
+
+    /// A `rule` row's expiry is judged at the time passed in, the time the
+    /// read started, not when the rows are converted: a rule that expires
+    /// while a slow or retried read runs still counts for that call.
+    #[tokio::test]
+    async fn rule_expiry_is_judged_when_the_read_started() {
+        let (_mock, evaluator) = mock_with_rule().await;
+        let expires = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let mut fields = guard_fields("expiring", "docker");
+        fields["valid_to"] = json!("2030-01-01T00:00:00Z");
+        let mut row = rule_row("expiring", 0.0, "rule");
+        row.payload.metadata = fields;
+        let listed = || -> Result<Vec<TypedListing>> {
+            Ok(evaluator
+                .rule_pairs()
+                .into_iter()
+                .map(|(namespace, memory_type)| TypedListing {
+                    namespace: namespace.to_string(),
+                    memory_type: memory_type.to_string(),
+                    rows: if namespace == "guard" && memory_type == "rule" {
+                        vec![row.clone()]
+                    } else {
+                        Vec::new()
+                    },
+                })
+                .collect())
+        };
+        let ids = |rules: Vec<BehavioralRule>| -> Vec<String> {
+            rules.into_iter().map(|r| r.id).collect()
+        };
+        assert_eq!(
+            ids(evaluator
+                .candidate_rules_from(listed(), expires - 1)
+                .unwrap()),
+            ["expiring"]
+        );
+        assert!(evaluator
+            .candidate_rules_from(listed(), expires + 1)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// A read that does not return every rule listing is an error, not a
+    /// pass with fewer rules.
+    #[tokio::test]
+    async fn a_read_missing_a_rule_listing_fails_closed() {
+        let (_mock, evaluator) = mock_with_rule().await;
+        let listed = evaluator
+            .rule_pairs()
+            .into_iter()
+            .filter(|&(namespace, _)| namespace != "global")
+            .map(|(namespace, memory_type)| TypedListing {
+                namespace: namespace.to_string(),
+                memory_type: memory_type.to_string(),
+                rows: Vec::new(),
+            })
+            .collect();
+        let err = evaluator
+            .candidate_rules_from(Ok(listed), 0)
+            .expect_err("a missing global listing must not pass");
+        assert!(format!("{err:#}").contains("'global'"), "{err:#}");
     }
 
     /// A failed `global` listing rejects like one of the guard's own

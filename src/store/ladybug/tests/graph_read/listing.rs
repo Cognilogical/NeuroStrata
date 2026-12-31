@@ -263,11 +263,16 @@ async fn list_pinned_keeps_every_pinned_row_and_drops_rows_that_never_mention_pi
     );
 }
 
-/// One read of several namespaces and types returns, for each pair, what
-/// `list(namespace, None, Some(memory_type))` returns, in the same order, in
-/// one read turn; a type no row has gives an empty listing.
+/// One read of several `(namespace, memory_type)` pairs returns, for each
+/// pair, the rows `list(namespace, None, Some(memory_type))` returns, in one
+/// read turn. Generation-scoped rows exercise the dedup and shadow check
+/// across types: a newer twin of another requested type, a newer twin of a
+/// type not requested, twins of equal generation, and the same bare id in
+/// both namespaces. A repeated pair gets the rows again; a type no row has
+/// gives an empty listing. Row order within a scan is not stable, so rows
+/// are compared as sets.
 #[tokio::test]
-async fn list_types_in_namespaces_matches_one_listing_per_pair() {
+async fn list_typed_pairs_matches_one_listing_per_pair() {
     let store = retired_test_store().await;
     for (namespace, id, memory_type, metadata) in [
         (
@@ -291,9 +296,17 @@ async fn list_types_in_namespaces_matches_one_listing_per_pair() {
             "task",
             json!({ "task": { "status": "in_progress" } }),
         ),
+        ("probe", "probe::1::x", "rule", json!({})),
+        ("probe", "probe::2::x", "guard_rule", json!({})),
+        ("probe", "probe::1::y", "rule", json!({})),
+        ("probe", "probe::2::y", "fact", json!({})),
+        ("probe", "probe::1::z", "rule", json!({})),
+        ("probe", "probe::01::z", "guard_rule", json!({})),
         ("global", "r-7", "rule", json!({})),
         ("global", "g-8", "guard_rule", json!({})),
         ("global", "f-9", "fact", json!({})),
+        ("global", "global::3::x", "rule", json!({})),
+        ("global", "global::1::x", "guard_rule", json!({})),
     ] {
         store
             .upsert(
@@ -305,25 +318,27 @@ async fn list_types_in_namespaces_matches_one_listing_per_pair() {
             .await
             .unwrap();
     }
-    let ids =
-        |rows: &[SearchResult]| -> Vec<String> { rows.iter().map(|r| r.id.clone()).collect() };
-    let namespaces = ["probe", "global"];
-    let types = ["task", "rule", "guard_rule", "it's"];
+    let ids = |rows: &[SearchResult]| -> Vec<String> {
+        let mut ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    let pairs = [
+        ("probe", "task"),
+        ("probe", "rule"),
+        ("probe", "guard_rule"),
+        ("global", "rule"),
+        ("global", "guard_rule"),
+        ("probe", "rule"),
+        ("probe", "it's"),
+    ];
 
     let before = store.read_attempts_for_tests();
-    let listed = store
-        .list_types_in_namespaces(&namespaces, &types)
-        .await
-        .unwrap();
+    let listed = store.list_typed_pairs(&pairs).await.unwrap();
     assert_eq!(store.read_attempts_for_tests() - before, 1, "one read turn");
 
-    let mut pairs = Vec::new();
-    for namespace in namespaces {
-        for memory_type in types {
-            pairs.push((namespace, memory_type));
-        }
-    }
     assert_eq!(listed.len(), pairs.len());
+    let mut scoped_seen = 0;
     for (listing, (namespace, memory_type)) in listed.iter().zip(pairs) {
         assert_eq!(
             (listing.namespace.as_str(), listing.memory_type.as_str()),
@@ -336,14 +351,13 @@ async fn list_types_in_namespaces_matches_one_listing_per_pair() {
         assert_eq!(
             ids(&listing.rows),
             ids(&one),
-            "{namespace}/{memory_type}: same rows in the same order"
+            "{namespace}/{memory_type}: the same rows"
         );
+        scoped_seen += listing.rows.iter().filter(|r| r.id.contains("::")).count();
     }
-    assert_eq!(ids(&listed[0].rows).len(), 2, "both probe tasks");
-    assert!(listed[3].rows.is_empty() && listed[7].rows.is_empty());
-    assert!(store
-        .list_types_in_namespaces(&namespaces, &[])
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(scoped_seen > 0, "the scoped rows took part");
+    assert_eq!(ids(&listed[0].rows), ["t-1", "t-6"]);
+    assert_eq!(ids(&listed[1].rows), ids(&listed[5].rows), "a repeat");
+    assert!(listed[6].rows.is_empty());
+    assert!(store.list_typed_pairs(&[]).await.unwrap().is_empty());
 }
