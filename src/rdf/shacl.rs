@@ -1,62 +1,23 @@
 use crate::traits::MemoryPayload;
 use serde_json::Value;
-use std::sync::OnceLock;
 
 use crate::rdf::provenance::validate_epistemic_metadata;
 
-static EMBEDDED_SHAPES: &[(&str, &str)] = &[
-    (
-        "memory-shapes.v1.ttl",
-        include_str!("../schemas/shacl/memory-shapes.v1.ttl"),
-    ),
-    ("fact.ttl", include_str!("../schemas/shacl/fact.ttl")),
-    ("rule.ttl", include_str!("../schemas/shacl/rule.ttl")),
-    (
-        "attempt-shapes.v1.ttl",
-        include_str!("../schemas/shacl/attempt-shapes.v1.ttl"),
-    ),
-    (
-        "edge-shapes.v1.ttl",
-        include_str!("../schemas/shacl/edge-shapes.v1.ttl"),
-    ),
-    (
-        "topology-shapes.v1.ttl",
-        include_str!("../schemas/shacl/topology-shapes.v1.ttl"),
-    ),
-    (
-        "mesh-record-shapes.v1.ttl",
-        include_str!("../schemas/shacl/mesh-record-shapes.v1.ttl"),
-    ),
-    (
-        "multimodal-shapes.v1.ttl",
-        include_str!("../schemas/shacl/multimodal-shapes.v1.ttl"),
-    ),
-];
+use super::embedded_shapes::check_embedded_shapes;
+pub use super::embedded_shapes::{embedded_ttl_shapes, parse_embedded_shapes};
 
-pub fn embedded_ttl_shapes() -> &'static [(&'static str, &'static str)] {
-    EMBEDDED_SHAPES
-}
-
-static EMBEDDED_SHAPE_COUNT: OnceLock<usize> = OnceLock::new();
-
-pub fn parse_embedded_shapes() -> usize {
-    *EMBEDDED_SHAPE_COUNT.get_or_init(|| {
-        let mut count = 0usize;
-        for (name, content) in embedded_ttl_shapes() {
-            // Validate the Turtle shapes graph with rudof's SHACL parser.
-            // A failure here means the shipped schemas drifted from strict
-            // W3C SHACL-Core compliance.
-            let schema_ok =
-                ontobug::validate::shacl_schema(content, &ontobug::validate::RDFFormat::Turtle)
-                    .is_ok();
-            if schema_ok {
-                count += 1;
-            } else {
-                tracing::warn!(shape = %name, "embedded SHACL shape failed to parse");
-            }
-        }
-        count
-    })
+/// Violations of each embedded shapes graph for one Turtle data graph, in
+/// order. A skipped shapes graph answers none, as a full run of it would.
+pub(super) fn validate_against_embedded_shapes(
+    data_ttl: &str,
+) -> Vec<(&'static str, Result<Vec<ShaclViolation>, String>)> {
+    check_embedded_shapes(data_ttl)
+        .into_iter()
+        .map(|(name, checked)| {
+            let violations = checked.map(|report| report.map(violations_from_report));
+            (name, violations.map(Option::unwrap_or_default))
+        })
+        .collect()
 }
 
 /// Validate RDF data against SHACL shapes using ontobug/rudof.
@@ -77,7 +38,11 @@ pub fn validate_rdf_with_ontobug(
         )
         .map_err(|_| anyhow::anyhow!(turtle_err))?,
     };
-    Ok(report
+    Ok(violations_from_report(report))
+}
+
+fn violations_from_report(report: ontobug::validate::Report) -> Vec<ShaclViolation> {
+    report
         .results
         .into_iter()
         .map(|finding| ShaclViolation {
@@ -92,7 +57,7 @@ pub fn validate_rdf_with_ontobug(
                 .message
                 .unwrap_or_else(|| format!("{} ({})", finding.component, finding.severity)),
         })
-        .collect())
+        .collect()
 }
 
 /// Validate RDF data against a ShExC schema using ontobug/rudof.
@@ -864,6 +829,13 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
     triples.join("\n") + "\n"
 }
 pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
+    let mut out = memory_rule_violations(payload);
+    merge_embedded_shape_violations(&mut out, payload);
+    out
+}
+
+/// The hand-written checks of `validate_memory`, before the embedded shapes.
+pub(super) fn memory_rule_violations(payload: &MemoryPayload) -> Vec<ShaclViolation> {
     // Embedded .ttl SHACL schemas must parse cleanly. A decode error here
     // means the shipped schemas drifted — surface it as a violation instead
     // of silently validating against nothing.
@@ -1371,27 +1343,26 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
         });
     }
 
-    // W3C SHACL (embedded shapes) over projected Turtle. Fail closed on runtime error.
-    // Embedded shapes are compile-time constants; TTL is cached once per process.
-    // Validation still runs per call because ontobug parses shapes from TTL input.
-    // Runs for every metadata value: non-object metadata is projected as
-    // `ns:metadataRaw`, so a bare string/array cannot skip validation (#672 P2-7).
-    {
-        let data_ttl = project_memory_payload_to_turtle(payload);
-        for (name, shape_ttl) in embedded_ttl_shapes() {
-            match validate_rdf_with_ontobug(&data_ttl, shape_ttl) {
-                Ok(violations) => merge_w3c_violations(&mut out, violations),
-                Err(e) => {
-                    out.push(ShaclViolation {
-                        field: "shacl.runtime".to_string(),
-                        why: format!("W3C SHACL validation failed for {name}: {e}"),
-                    });
-                }
+    out
+}
+
+/// W3C SHACL (embedded shapes) over projected Turtle. Fail closed on runtime error.
+/// The embedded shapes are compiled once per process, the data once per call.
+/// Metadata that is neither null nor an object is projected as
+/// `ns:metadataRaw`, so it does not skip this pass (#672 P2-7).
+fn merge_embedded_shape_violations(out: &mut Vec<ShaclViolation>, payload: &MemoryPayload) {
+    let data_ttl = project_memory_payload_to_turtle(payload);
+    for (name, checked) in validate_against_embedded_shapes(&data_ttl) {
+        match checked {
+            Ok(violations) => merge_w3c_violations(out, violations),
+            Err(e) => {
+                out.push(ShaclViolation {
+                    field: "shacl.runtime".to_string(),
+                    why: format!("W3C SHACL validation failed for {name}: {e}"),
+                });
             }
         }
     }
-
-    out
 }
 
 const ARTIFACT_TYPES: [&str; 6] = [
@@ -1466,14 +1437,6 @@ pub fn infer_shape(payload: &crate::traits::MemoryPayload) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn parse_embedded_shapes_returns_count() {
-        assert!(
-            parse_embedded_shapes() > 0,
-            "embedded SHACL .ttl shapes must parse"
-        );
-    }
 
     #[test]
     fn ontobug_validation_accepts_turtle_without_prefix_directives() {
@@ -1739,12 +1702,6 @@ mod tests {
             location_lines: "".to_string(),
             metadata,
         }
-    }
-
-    #[test]
-    fn embedded_shape_inventory_is_exactly_eight() {
-        assert_eq!(embedded_ttl_shapes().len(), 8);
-        assert_eq!(parse_embedded_shapes(), 8);
     }
 
     #[test]
