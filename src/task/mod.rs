@@ -32220,7 +32220,8 @@ mod tests {
     }
 
     /// A stored assignee that is the incoming caller's own raw session id is
-    /// not printed in the takeover note: the old holder is named by its token.
+    /// not printed in the takeover note: the old holder is named by its token,
+    /// or `unknown` when it recorded no session.
     #[tokio::test]
     async fn a_takeover_note_never_prints_the_callers_own_raw_id() {
         let store = store_with_namespace("MyProj").await;
