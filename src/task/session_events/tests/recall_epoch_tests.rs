@@ -200,3 +200,57 @@ async fn session_report_partial_compact_clears_and_a_retry_clears_again() {
     assert!(reply["error"].is_null(), "{reply}");
     assert!(!is_delivered_to(&ledger, "ses-a"), "cleared on the retry");
 }
+
+/// An end or compaction whose session check fails on the store is skipped
+/// with a retriable error and leaves the delivery record alone: it did not
+/// pass the daemon's checks, so it resets nothing.
+#[tokio::test]
+async fn session_report_failed_session_check_keeps_the_ledger() {
+    let f = fixture().await;
+    let now = chrono::Utc::now().timestamp();
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
+    let flaky = Arc::new(FlakyStore {
+        inner: f.store.clone(),
+        fail_writes: AtomicBool::new(false),
+        fail_list: AtomicBool::new(true),
+        fail_write_id: std::sync::Mutex::new(None),
+        fail_list_global: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store: Arc<dyn VectorStore> = flaky.clone();
+    let ledger = crate::context::delivered::DeliveredLedger::default();
+    deliver_to(&ledger, "ses-a");
+    let epoch = ledger.epoch(&report_scope("ses-a"));
+    for kind in ["end", "compact"] {
+        let reply = handle_report(
+            &event(kind, "ses-a", &f.root()),
+            store.clone(),
+            &ledger,
+            "admin",
+        )
+        .await;
+        assert_eq!(
+            reply["skipped"],
+            json!(SESSION_UNCHECKED),
+            "{kind}: {reply}"
+        );
+        assert!(reply["error"].is_string(), "{kind}: {reply}");
+        assert_eq!(reply["ok"], json!(false), "{kind}: {reply}");
+        assert!(is_delivered_to(&ledger, "ses-a"), "{kind}: ledger changed");
+        // An end would move the epoch without touching the keys.
+        assert_eq!(
+            ledger.epoch(&report_scope("ses-a")),
+            epoch,
+            "{kind}: epoch moved"
+        );
+    }
+    // Once the store answers, the retried compaction applies and clears it.
+    flaky.fail_list.store(false, Ordering::SeqCst);
+    let mut ev = event("compact", "ses-a", &f.root());
+    ev["reason"] = json!("manual");
+    let reply = handle_report(&ev, store, &ledger, "admin").await;
+    assert!(
+        reply["skipped"].is_null() && reply["error"].is_null(),
+        "{reply}"
+    );
+    assert!(!is_delivered_to(&ledger, "ses-a"), "the retry resets");
+}

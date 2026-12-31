@@ -1533,18 +1533,29 @@ pub async fn collect_golden_rules_public_noting_failure(
     (rules.into_iter().map(|g| g.rule).collect(), note)
 }
 
-/// Fallible public-only Golden Rules read, each rule with the namespace it
-/// was read from. Every qualifying row is returned, a same-id or same-text
-/// row in the other namespace included: [`refresh_active_session_file`]
-/// re-reads each row in its own namespace and drops the duplicates only
-/// after that, so a duplicate whose read fails never hides one whose read
-/// works. `local_memories` lets a caller reuse a namespace listing it already
-/// holds; a failed `global` read is returned rather than mistaken for an
-/// empty rule set.
-pub(crate) async fn try_collect_golden_rules_public_with_local(
+/// Whose Golden Rules a fallible read returns.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum GoldenReader<'a> {
+    /// Unrestricted or wildcard-ACL rules only, whoever asks.
+    Public,
+    /// The rules this principal may read, as claim serves them.
+    Principal(&'a str),
+}
+
+/// The one fallible Golden Rules read, each rule with the namespace it was
+/// read from, limited to what `reader` may read. Every qualifying row is
+/// returned, a same-id or same-text row in the other namespace included:
+/// [`refresh_active_session_file`] re-reads each row in its own namespace and
+/// drops the duplicates only after that, so a duplicate whose read fails never
+/// hides one whose read works; [`golden_rules_deduped`] drops them for a
+/// caller that shows the rules now. `local_memories` lets a caller reuse a
+/// namespace listing it already holds; a failed read is returned rather than
+/// mistaken for an empty rule set.
+pub(crate) async fn try_collect_golden_rules_with_local(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
+    reader: GoldenReader<'_>,
 ) -> anyhow::Result<Vec<GoldenRule>> {
     let global_rows: Vec<SearchResult> = match local_memories {
         Some(slice) if namespace == "global" => slice.to_vec(),
@@ -1555,11 +1566,23 @@ pub(crate) async fn try_collect_golden_rules_public_with_local(
         Some(slice) => slice.to_vec(),
         None => store.list_pinned(namespace).await?,
     };
-    Ok(golden_rule_candidates_public(
+    Ok(golden_rule_candidates(
         namespace,
         global_rows,
         proj_rows,
+        reader,
     ))
+}
+
+/// Fallible public-only Golden Rules read: [`try_collect_golden_rules_with_local`]
+/// for [`GoldenReader::Public`].
+pub(crate) async fn try_collect_golden_rules_public_with_local(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> anyhow::Result<Vec<GoldenRule>> {
+    try_collect_golden_rules_with_local(store, namespace, local_memories, GoldenReader::Public)
+        .await
 }
 
 pub(crate) async fn try_collect_golden_rules_public(
@@ -1567,6 +1590,30 @@ pub(crate) async fn try_collect_golden_rules_public(
     namespace: &str,
 ) -> anyhow::Result<Vec<GoldenRule>> {
     try_collect_golden_rules_public_with_local(store, namespace, None).await
+}
+
+/// Fallible Golden Rules read for `principal`: the rules claim would serve
+/// it, in claim's order.
+pub(crate) async fn try_collect_golden_rules_for_principal(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    principal: &str,
+) -> anyhow::Result<Vec<SearchResult>> {
+    try_collect_golden_rules_shown(store, namespace, GoldenReader::Principal(principal)).await
+}
+
+/// Fallible Golden Rules read for a reply that shows them now: what `reader`
+/// may read, each id and each text once, in claim's order.
+pub(crate) async fn try_collect_golden_rules_shown(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    reader: GoldenReader<'_>,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let candidates = try_collect_golden_rules_with_local(store, namespace, None, reader).await?;
+    Ok(golden_rules_deduped(candidates)
+        .into_iter()
+        .map(|g| g.rule)
+        .collect())
 }
 
 /// Like [`collect_golden_rules`] but filters rules by read visibility for
@@ -1596,7 +1643,10 @@ pub async fn collect_golden_rules_for_principal_noting_failure(
 ) -> (Vec<SearchResult>, Option<String>) {
     let (global_rows, proj_rows, note) =
         read_golden_rule_rows_noting_failure(store, namespace, local_memories).await;
-    (golden_rules_among(global_rows, proj_rows, principal), note)
+    (
+        golden_rules_among(namespace, global_rows, proj_rows, principal),
+        note,
+    )
 }
 
 /// The rows the Golden Rule collectors choose from: `global`'s rows and the
@@ -1694,56 +1744,24 @@ fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
     ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
-/// The Golden Rules among the global rows and a project namespace's rows,
-/// pinned first, each id and each text once.
+/// The Golden Rules among the global rows and a project namespace's rows
+/// that `principal` may read, pinned first, each id and each text once.
 fn golden_rules_among(
+    namespace: &str,
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
     principal: &str,
 ) -> Vec<SearchResult> {
-    let mut out: Vec<SearchResult> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-
-    for r in global_rows {
-        if !is_active_golden_candidate(&r) {
-            continue;
-        }
-        if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
-            continue;
-        }
-        if qualifies_as_golden_rule("global", &r.payload) && seen_ids.insert(r.id.clone()) {
-            out.push(r);
-        }
-    }
-
-    for r in proj_rows {
-        if !is_active_golden_candidate(&r) {
-            continue;
-        }
-        if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
-            continue;
-        }
-        if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
-            out.push(r);
-        }
-    }
-
-    out.sort_by(|a, b| {
-        let a_pin = is_pinned_memory(&a.payload.metadata);
-        let b_pin = is_pinned_memory(&b.payload.metadata);
-        let a_not_guard = a.payload.memory_type != "guard_rule";
-        let b_not_guard = b.payload.memory_type != "guard_rule";
-        // No access_count here: every retrieval increments it, so ordering by
-        // it would reorder the same rule set between calls and invalidate the
-        // provider's prompt cache. Pin, guard, then id is stable.
-        b_pin
-            .cmp(&a_pin)
-            .then_with(|| b_not_guard.cmp(&a_not_guard))
-            .then_with(|| natural_cmp_id(&a.id, &b.id))
-    });
-    let mut seen_content: HashSet<String> = HashSet::new();
-    out.retain(|r| seen_content.insert(r.payload.content.trim().to_string()));
-    out
+    let candidates = golden_rule_candidates(
+        namespace,
+        global_rows,
+        proj_rows,
+        GoldenReader::Principal(principal),
+    );
+    golden_rules_deduped(candidates)
+        .into_iter()
+        .map(|g| g.rule)
+        .collect()
 }
 
 /// Public-only Golden Rules: unrestricted or wildcard ACL only, one per id
@@ -1755,7 +1773,18 @@ fn golden_rules_among_public(
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
 ) -> Vec<GoldenRule> {
-    let candidates = golden_rule_candidates_public(namespace, global_rows, proj_rows);
+    golden_rules_deduped(golden_rule_candidates_public(
+        namespace,
+        global_rows,
+        proj_rows,
+    ))
+}
+
+/// `candidates` one per id (the first, so the `global` row) and one per text,
+/// pinned first, then non-guard rules, then by id. No access_count here:
+/// every retrieval increments it, so ordering by it would reorder the same
+/// rule set between calls and invalidate the provider's prompt cache.
+fn golden_rules_deduped(candidates: Vec<GoldenRule>) -> Vec<GoldenRule> {
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut out: Vec<GoldenRule> = candidates
         .into_iter()
@@ -1784,19 +1813,36 @@ fn golden_rule_candidates_public(
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
 ) -> Vec<GoldenRule> {
-    let public = |r: &SearchResult| {
-        is_active_golden_candidate(r) && !crate::rebac::is_restricted(&r.payload.metadata)
+    golden_rule_candidates(namespace, global_rows, proj_rows, GoldenReader::Public)
+}
+
+/// The Golden Rule rows `reader` may read, `global_rows` first, before any
+/// same-id or same-text duplicate is dropped.
+fn golden_rule_candidates(
+    namespace: &str,
+    global_rows: Vec<SearchResult>,
+    proj_rows: Vec<SearchResult>,
+    reader: GoldenReader<'_>,
+) -> Vec<GoldenRule> {
+    let readable = |r: &SearchResult| {
+        is_active_golden_candidate(r)
+            && match reader {
+                GoldenReader::Public => !crate::rebac::is_restricted(&r.payload.metadata),
+                GoldenReader::Principal(p) => {
+                    crate::rebac::can_read_memory(p, &r.payload.user_id, &r.payload.metadata)
+                }
+            }
     };
     let global = global_rows
         .into_iter()
-        .filter(|r| public(r) && qualifies_as_golden_rule("global", &r.payload))
+        .filter(|r| readable(r) && qualifies_as_golden_rule("global", &r.payload))
         .map(|rule| GoldenRule {
             namespace: "global".to_string(),
             rule,
         });
     let project = proj_rows
         .into_iter()
-        .filter(|r| public(r) && is_pinned_memory(&r.payload.metadata))
+        .filter(|r| readable(r) && is_pinned_memory(&r.payload.metadata))
         .map(|rule| GoldenRule {
             namespace: namespace.to_string(),
             rule,
@@ -7002,7 +7048,81 @@ fn caller_session_root(args: &Value) -> Option<std::path::PathBuf> {
 }
 
 /// Same per-reply whole-memory default as file-touch (`FILE_TOUCH_MAX_CHARS`).
-const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;
+pub(crate) const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;
+
+/// Claim's reply entry for one Golden Rule: whole content, then
+/// `attach_presentation` on `snippet`. `decorate_first` is claim's path
+/// (`decorate_content` before `attach_presentation`, so a banner shows
+/// twice); `false` starts from the raw content and decorates it once.
+pub(crate) fn golden_rule_entry(r: &SearchResult, decorate_first: bool) -> Value {
+    let snippet = if decorate_first {
+        crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata)
+    } else {
+        r.payload.content.clone()
+    };
+    let mut entry = json!({
+        "id": r.id,
+        "memory_type": r.payload.memory_type,
+        "location": r.payload.location,
+        "snippet": snippet,
+        "_content_digest": content_digest(&r.payload.content),
+        "metadata": r.payload.metadata,
+    });
+    crate::rdf::provenance::attach_presentation(&mut entry, &r.payload.metadata, "snippet");
+    entry
+}
+
+/// The delivery key claim records for a Golden Rule entry.
+pub(crate) fn golden_rule_meta_key(entry: &Value) -> String {
+    let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+    crate::context::delivered::delivery_key(id, &metadata_fingerprint(entry))
+}
+
+/// Bytes of an entry's shown text: claim's Golden Rule cost.
+fn golden_snippet_bytes(entry: &Value) -> usize {
+    entry
+        .get("snippet")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .len()
+}
+
+/// Indices into the entries a selection walk was given, each in input order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct GoldenSelection {
+    pub shown: Vec<usize>,
+    pub held: Vec<usize>,
+    pub deferred: Vec<usize>,
+}
+
+/// Claim's selection walk, in order: a held entry costs nothing; an entry
+/// that would take the shown cost past `budget` is deferred and the walk
+/// goes on, so a smaller later entry may still fit. With `first_may_exceed`
+/// the first shown entry is shown whatever its cost (a rule is never cut).
+pub(crate) fn select_golden_rules(
+    entries: &[Value],
+    is_held: impl Fn(&Value) -> bool,
+    cost: impl Fn(&Value) -> usize,
+    budget: usize,
+    first_may_exceed: bool,
+) -> GoldenSelection {
+    let mut selection = GoldenSelection::default();
+    let mut used: usize = 0;
+    for (i, entry) in entries.iter().enumerate() {
+        if is_held(entry) {
+            selection.held.push(i);
+            continue;
+        }
+        let c = cost(entry);
+        if used.saturating_add(c) > budget && (!first_may_exceed || !selection.shown.is_empty()) {
+            selection.deferred.push(i);
+            continue;
+        }
+        used = used.saturating_add(c);
+        selection.shown.push(i);
+    }
+    selection
+}
 
 /// Auto-retrieve relevant governing rules, memories, code symbols, and 1-hop
 /// graph edges for a task, and format a ready-to-paste subagent prompt block.
@@ -7185,61 +7305,49 @@ async fn build_task_graph_context_with_rules(
         golden_lines.push(format!("  - {note}"));
     }
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut golden_bytes: usize = 0;
-    let mut shown_fresh: usize = 0;
     let mut held_golden_ids: Vec<String> = Vec::new();
     let mut held_golden_json: Vec<Value> = Vec::new();
     let mut omitted_golden_ids: Vec<String> = Vec::new();
 
+    // Whole, not a snippet: a session is sent a rule once, so a cut copy
+    // would be the only one it gets.
+    let golden_entries: Vec<Value> = rules
+        .golden_rules
+        .iter()
+        .map(|r| golden_rule_entry(r, true))
+        .collect();
+    // The fingerprint alone: a rule sent short is held unchanged in full,
+    // and a metadata change makes it miss.
+    let selection = select_golden_rules(
+        &golden_entries,
+        |entry| {
+            let meta_key = golden_rule_meta_key(entry);
+            delivered_scope.is_some_and(|(ledger, scope)| ledger.is_delivered(scope, &meta_key))
+        },
+        golden_snippet_bytes,
+        TASK_GOLDEN_RULE_MAX_BYTES,
+        true,
+    );
     for r in rules.golden_rules {
-        // Whole, not a snippet: a session is sent a rule once, so a cut copy
-        // would be the only one it gets.
-        let presented =
-            crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
-        let mut entry = json!({
-            "id": r.id,
-            "memory_type": r.payload.memory_type,
-            "location": r.payload.location,
-            "snippet": presented,
-            "_content_digest": content_digest(&r.payload.content),
-            "metadata": r.payload.metadata,
-        });
-        crate::rdf::provenance::attach_presentation(&mut entry, &r.payload.metadata, "snippet");
-        let final_snippet = entry
-            .get("snippet")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let rule_bytes = final_snippet.len();
-        let meta_key =
-            crate::context::delivered::delivery_key(&r.id, &metadata_fingerprint(&entry));
-        // The fingerprint alone: a rule sent short is held unchanged in full,
-        // and a metadata change makes it miss.
-        let held =
-            delivered_scope.is_some_and(|(ledger, scope)| ledger.is_delivered(scope, &meta_key));
-        if held {
-            // Already delivered in this session/epoch: keep in prompt (subagent
-            // block must stay complete) but do not consume reply budget. Omit
-            // from golden_json so mode-switch builder checks see it as not resent
-            // (F2). Stale-epoch restore / full-row resend paths merge
-            // held_golden_rules_snapshot back.
-            held_golden_ids.push(r.id.clone());
-            held_golden_json.push(entry.clone());
-            seen_ids.insert(r.id.clone());
-            continue;
-        }
-        if shown_fresh > 0 && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES {
-            // Defer whole rule: exclude from this call's delivered context, and
-            // do NOT record delivery keys so a later call can send it whole
-            // once budget is free.
-            omitted_golden_ids.push(r.id.clone());
-            seen_ids.insert(r.id.clone());
-            continue;
-        }
-        golden_bytes = golden_bytes.saturating_add(rule_bytes);
-        shown_fresh += 1;
         seen_ids.insert(r.id.clone());
-        golden_json.push(entry);
+    }
+    // Already delivered in this session/epoch: keep in prompt (subagent block
+    // must stay complete) but do not consume reply budget. Omit from
+    // golden_json so mode-switch builder checks see it as not resent (F2).
+    // Stale-epoch restore / full-row resend paths merge
+    // held_golden_rules_snapshot back.
+    for &i in &selection.held {
+        held_golden_ids.push(rules.golden_rules[i].id.clone());
+        held_golden_json.push(golden_entries[i].clone());
+    }
+    // Deferred whole: excluded from this call's delivered context, and no
+    // delivery key recorded, so a later call can send it whole once budget
+    // is free.
+    for &i in &selection.deferred {
+        omitted_golden_ids.push(rules.golden_rules[i].id.clone());
+    }
+    for &i in &selection.shown {
+        golden_json.push(golden_entries[i].clone());
     }
 
     // Hybrid seed selection (R2.1): use the hybrid search path rather than raw
@@ -7881,6 +7989,10 @@ static TASK_CLAIM_AFTER_DECISIONS_HOOKS: std::sync::Mutex<TaskHooks> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
+static FILE_TOUCH_BEFORE_LOOKUP_HOOKS: std::sync::Mutex<TaskHooks> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
 fn current_runtime_id() -> tokio::runtime::Id {
     tokio::runtime::Handle::current().id()
 }
@@ -7953,6 +8065,19 @@ pub(crate) fn set_task_delivery_before_record_hook(
 #[cfg(test)]
 pub(crate) fn take_task_delivery_before_record_hook() -> Option<TaskHook> {
     take_task_hook(&TASK_DELIVERY_BEFORE_RECORD_HOOKS)
+}
+
+/// Runs in `file_touch_plan` just before the namespace lookup's await.
+#[cfg(test)]
+pub(crate) fn set_file_touch_before_lookup_hook(
+    f: impl FnOnce() + Send + 'static,
+) -> TaskHookGuard {
+    set_task_hook(&FILE_TOUCH_BEFORE_LOOKUP_HOOKS, Box::new(f))
+}
+
+#[cfg(test)]
+pub(crate) fn take_file_touch_before_lookup_hook() -> Option<TaskHook> {
+    take_task_hook(&FILE_TOUCH_BEFORE_LOOKUP_HOOKS)
 }
 
 #[cfg(test)]
@@ -11072,6 +11197,10 @@ pub async fn handle_task_update(
         Ok(v) => v,
         Err(e) => return e,
     };
+    let remove_labels = match string_list(&args, "remove_labels") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let blocked_by = match string_list(&args, "blocked_by") {
         Ok(v) => v,
         Err(e) => return e,
@@ -11084,10 +11213,11 @@ pub async fn handle_task_update(
         && priority.is_none()
         && assignee.is_none()
         && add_labels.is_empty()
+        && remove_labels.is_empty()
         && !has_blocked_by
         && !has_parent
     {
-        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, blocked_by, parent_id.".to_string();
+        return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, remove_labels, blocked_by, parent_id.".to_string();
     }
 
     // Every field this call can write is judged before the row is loaded or
@@ -11106,6 +11236,9 @@ pub async fn handle_task_update(
         }
         if !add_labels.is_empty() {
             payload.insert("add_labels".to_string(), json!(add_labels));
+        }
+        if !remove_labels.is_empty() {
+            payload.insert("remove_labels".to_string(), json!(remove_labels));
         }
         if has_blocked_by {
             payload.insert("blocked_by".to_string(), json!(blocked_by));
@@ -11199,6 +11332,7 @@ pub async fn handle_task_update(
         || priority.is_some()
         || assignee.is_some()
         || !add_labels.is_empty()
+        || !remove_labels.is_empty()
         || has_blocked_by
         || has_parent;
     if status_change || non_status_change {
@@ -11544,7 +11678,19 @@ pub async fn handle_task_update(
         if let Some(a) = &assignee {
             claim::set_assignee(obj, a);
         }
-        if !add_labels.is_empty() {
+        // A remove alone that finds nothing to remove (no list, or none of
+        // the labels named) leaves the stored value as it was; an add
+        // replaces a value that is not a list, as before.
+        let removes_something = obj
+            .get("labels")
+            .and_then(Value::as_array)
+            .is_some_and(|ls| {
+                ls.iter().any(|l| {
+                    l.as_str()
+                        .is_some_and(|l| remove_labels.iter().any(|r| r == l))
+                })
+            });
+        if !add_labels.is_empty() || removes_something {
             let mut labels: Vec<Value> = obj
                 .get("labels")
                 .and_then(|l| l.as_array())
@@ -11555,6 +11701,11 @@ pub async fn handle_task_update(
                     labels.push(json!(label));
                 }
             }
+            // Removed after the adds; a label the task lacks is not an error.
+            labels.retain(|v| {
+                !v.as_str()
+                    .is_some_and(|l| remove_labels.iter().any(|r| r == l))
+            });
             obj.insert("labels".to_string(), Value::Array(labels));
         }
         if has_blocked_by {
@@ -12182,6 +12333,13 @@ async fn task_list_with_warnings(
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return "ERROR: 'assignee' must be a string.".to_string(),
     };
+    let label_filter = match args.get("labels") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => match string_list(&args, "labels") {
+            Ok(v) => v,
+            Err(e) => return e,
+        },
+    };
     // A blank query is no filter, as in neurostrata_context_plan.
     // Another type is refused: ignoring it would return the whole listing.
     let query = match args.get("query") {
@@ -12289,6 +12447,20 @@ async fn task_list_with_warnings(
             claim::legacy_view_of(m.payload.metadata.get("task")).assignee == Some(who.as_str())
         });
     }
+    if !label_filter.is_empty() {
+        // A task carrying every label named.
+        tasks.retain(|m| {
+            let labels = m
+                .payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("labels"))
+                .and_then(Value::as_array);
+            label_filter.iter().all(|want| {
+                labels.is_some_and(|ls| ls.iter().any(|l| l.as_str() == Some(want.as_str())))
+            })
+        });
+    }
     if !include_retired {
         tasks.retain(|m| !gate::is_retired(&m.payload.metadata, now));
     }
@@ -12371,10 +12543,9 @@ async fn task_list_with_warnings(
 
     // Enhancement 1: stateless plugins (cli-hook.mjs, resumed sessions) resolve
     // the active task's id + subagent_prompt_injection in one task_list call.
-    // For InProgress tasks: if cached subagent_prompt_injection starts with the
-    // standard header "### NeuroStrata Task & Graph Context", ALWAYS recompute
-    // via build_task_graph_context (so archived rules / new rules are reflected).
-    // If cached does NOT start with that header (synthetic test fixture), keep it.
+    // Every InProgress row's block is rebuilt via build_task_graph_context, so
+    // archived and new rules are reflected. A stored block is never passed on
+    // as is, header or not: an imported or old one may carry stale rules (g81j).
     //
     // The Golden Rules are read once for the whole listing, not once per row:
     // every block in one reply then describes the same rule snapshot, and the
@@ -12388,25 +12559,6 @@ async fn task_list_with_warnings(
     };
     for (i, m) in tasks.iter().enumerate() {
         if include_prompt_injection && gate::task_status(m) == Status::InProgress {
-            let expected_goal = format!("| Goal: {}\n", m.payload.content);
-            let cached = m
-                .payload
-                .metadata
-                .get("task")
-                .and_then(|t| t.get("subagent_prompt_injection"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty() && s.contains(&expected_goal));
-            let should_recompute = cached
-                .map(|s| s.starts_with("### NeuroStrata Task & Graph Context"))
-                .unwrap_or(true);
-            if let Some(cached_str) = cached {
-                if !should_recompute {
-                    if let Some(obj) = summaries[i].as_object_mut() {
-                        obj.insert("subagent_prompt_injection".to_string(), json!(cached_str));
-                    }
-                    continue;
-                }
-            }
             let vector = load_task(&store, &namespace, &m.id)
                 .await
                 .map(|(_task, vec)| vec)
@@ -22148,6 +22300,207 @@ mod tests {
         );
     }
 
+    async fn labeled_task(store: &Arc<dyn VectorStore>, title: &str, labels: Value) -> String {
+        let args =
+            json!({ "namespace": "MyProj", "title": title, "priority": 2, "labels": labels });
+        let reply = handle_task_create(args, emb(), store.clone()).await;
+        let parsed: Value = serde_json::from_str(&reply)
+            .unwrap_or_else(|e| panic!("create failed: {} -- {}", reply, e));
+        parsed["id"].as_str().expect("id").to_string()
+    }
+
+    async fn labels_of(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        let (_, payload) = store.get("MyProj", id).await.unwrap().unwrap();
+        payload.metadata["task"]["labels"].clone()
+    }
+
+    /// One update adds and removes labels: the adds land first, then the
+    /// removals, and removing a label the task lacks is not an error.
+    #[tokio::test]
+    async fn task_update_adds_then_removes_labels_in_one_call() {
+        let store = store_with_namespace("MyProj").await;
+        let id = labeled_task(&store, "the work", json!(["upstream", "keep"])).await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id,
+                    "add_labels": ["review", "temp"],
+                    "remove_labels": ["upstream", "temp"] }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, &id).await, json!(["keep", "review"]));
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "remove_labels": ["never-there"] }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, &id).await, json!(["keep", "review"]));
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "remove_labels": "keep" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            reply.contains("'remove_labels' must be an array of strings"),
+            "{reply}"
+        );
+    }
+
+    /// task_list's `labels` filter keeps only tasks carrying every label
+    /// named. Before the fix the argument was not read at all and every task
+    /// came back.
+    #[tokio::test]
+    async fn task_list_filters_by_labels() {
+        let store = store_with_namespace("MyProj").await;
+        let up = labeled_task(&store, "upstream work", json!(["upstream"])).await;
+        let both = labeled_task(&store, "upstream review", json!(["upstream", "review"])).await;
+        let _other = labeled_task(&store, "local work", json!(["local"])).await;
+        let _bare = create_task(&store, "MyProj", "no labels", 2).await;
+        let ids = |reply: String| -> Vec<String> {
+            let list: Value = serde_json::from_str(&reply).expect("json reply");
+            let mut ids: Vec<String> = list["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let mut want = vec![up.clone(), both.clone()];
+        want.sort();
+        let listed = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "labels": ["upstream"], "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(listed, want);
+        let listed = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "labels": ["upstream", "review"], "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(listed, vec![both.clone()]);
+        let all = ids(handle_task_list(
+            json!({ "namespace": "MyProj", "include_prompt_injection": false }),
+            store.clone(),
+        )
+        .await);
+        assert_eq!(all.len(), 4, "{all:?}");
+    }
+
+    /// A remove leaves a stored labels value that is not a list exactly as
+    /// it was: there is nothing to remove from, and nothing to rewrite.
+    #[tokio::test]
+    async fn task_update_remove_leaves_unreadable_labels_alone() {
+        let store = store_with_namespace("MyProj").await;
+        let id = "MyProj-lbl1";
+        let task = json!({ "status": "open", "priority": 2, "labels": "keep" });
+        upsert_task_row(&store, "MyProj", id, "legacy labels", task, json!({})).await;
+        let reply = update_with(&store, id, json!({ "remove_labels": ["missing"] })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, id).await, json!("keep"));
+    }
+
+    /// Removing labels is a field change: a session that does not hold the
+    /// task is refused and the labels stay; the holder may remove them.
+    #[tokio::test]
+    async fn a_non_holder_cannot_remove_labels() {
+        let store = store_with_namespace("MyProj").await;
+        let id = labeled_task(&store, "the work", json!(["keep"])).await;
+        claim_as(&store, &id, "ses_a").await;
+        let refused = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "remove_labels": ["keep"] }),
+        )
+        .await;
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{refused}"
+        );
+        assert_eq!(labels_of(&store, &id).await, json!(["keep"]));
+        let ok = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "remove_labels": ["keep"] }),
+        )
+        .await;
+        assert!(!ok.starts_with("ERROR"), "{ok}");
+        assert_eq!(labels_of(&store, &id).await, json!([]));
+    }
+
+    /// A secret in remove_labels is refused before anything is written. The
+    /// raw-argument scan at the top of handle_task_update refuses it first,
+    /// so this test does not prove the later field scan reads remove_labels;
+    /// that line is defense in depth.
+    #[tokio::test]
+    async fn secret_in_remove_labels_is_refused_before_any_write() {
+        let store = store_with_namespace("MyProj").await;
+        let id = labeled_task(&store, "the work", json!(["keep"])).await;
+        let (_, before) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let rows = store.list("MyProj", None, None).await.unwrap().len();
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "note": "clean note", "remove_labels": [scanner_fixture()] }),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(after.metadata, before.metadata);
+        assert_eq!(store.list("MyProj", None, None).await.unwrap().len(), rows);
+    }
+
+    /// A remove that removes nothing leaves the stored labels as they were:
+    /// no labels field appears on a task that had none.
+    #[tokio::test]
+    async fn task_update_remove_of_an_absent_label_keeps_the_stored_labels() {
+        let store = store_with_namespace("MyProj").await;
+        let bare = create_task(&store, "MyProj", "no labels", 2).await;
+        let before = stored_task(&store, &bare).await.get("labels").cloned();
+        let reply = update_with(&store, &bare, json!({ "remove_labels": ["missing"] })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(
+            stored_task(&store, &bare).await.get("labels").cloned(),
+            before
+        );
+        let tagged = labeled_task(&store, "tagged", json!(["keep"])).await;
+        let reply = update_with(&store, &tagged, json!({ "remove_labels": ["missing"] })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(labels_of(&store, &tagged).await, json!(["keep"]));
+    }
+
+    /// labels: null is no filter, like the other optional arguments.
+    #[tokio::test]
+    async fn task_list_treats_null_labels_as_unset() {
+        let store = store_with_namespace("MyProj").await;
+        labeled_task(&store, "upstream work", json!(["upstream"])).await;
+        create_task(&store, "MyProj", "no labels", 2).await;
+        let args = |labels: Option<Value>| {
+            let mut a = json!({ "namespace": "MyProj", "include_prompt_injection": false });
+            if let Some(l) = labels {
+                a["labels"] = l;
+            }
+            a
+        };
+        assert_eq!(
+            handle_task_list(args(Some(Value::Null)), store.clone()).await,
+            handle_task_list(args(None), store.clone()).await
+        );
+        assert_eq!(
+            handle_task_list(args(Some(json!("upstream"))), store.clone()).await,
+            "ERROR: 'labels' must be an array of strings."
+        );
+    }
+
     #[tokio::test]
     async fn task_update_refuses_done_and_points_at_task_complete() {
         let store = store_with_namespace("MyProj").await;
@@ -24430,6 +24783,10 @@ mod tests {
             metadata: json!({ "task": { "status": "open" } }),
         };
         assert_eq!(task_summary("t", &payload, true)["history"], json!([]));
+        // The history takes the count's place, as the docs say.
+        assert!(task_summary("t", &payload, true)
+            .get("history_count")
+            .is_none());
         assert_eq!(
             task_summary("t", &payload, false)["history_count"],
             json!(0)
@@ -45047,6 +45404,7 @@ mod tests {
                 metadata: json!({"access_count": 0}),
             };
             let eligible = golden_rules_among(
+                "global",
                 vec![SearchResult {
                     id: id.to_string(),
                     score: 0.1,
@@ -45759,6 +46117,96 @@ mod tests {
         let b = "r-99999999999999999999999999999998";
         assert_eq!(natural_cmp_id(a, b), Ordering::Greater);
         assert_ne!(natural_cmp_id("x-01", "x-1"), Ordering::Equal);
+    }
+
+    /// Entries whose `snippet` is `n` bytes, for the selection walk tests.
+    fn golden_sized(sizes: &[usize]) -> Vec<Value> {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| json!({"id": format!("g{i}"), "snippet": "x".repeat(*n)}))
+            .collect()
+    }
+
+    #[test]
+    fn select_golden_rules_skips_and_continues() {
+        let entries = golden_sized(&[4000, 4000, 1000]);
+        let sel = select_golden_rules(&entries, |_| false, golden_snippet_bytes, 6500, true);
+        assert_eq!(sel.shown, vec![0, 2]);
+        assert_eq!(sel.deferred, vec![1]);
+        assert!(sel.held.is_empty());
+    }
+
+    #[test]
+    fn select_golden_rules_oversized_first_shown_when_allowed() {
+        let entries = golden_sized(&[9000, 100]);
+        let sel = select_golden_rules(&entries, |_| false, golden_snippet_bytes, 6500, true);
+        assert_eq!(sel.shown, vec![0]);
+        assert_eq!(sel.deferred, vec![1]);
+    }
+
+    #[test]
+    fn select_golden_rules_hard_limit_defers_oversized_first() {
+        let entries = golden_sized(&[9000, 100]);
+        let sel = select_golden_rules(&entries, |_| false, golden_snippet_bytes, 6500, false);
+        assert_eq!(sel.shown, vec![1]);
+        assert_eq!(sel.deferred, vec![0]);
+    }
+
+    #[test]
+    fn select_golden_rules_held_costs_nothing() {
+        let entries = golden_sized(&[6000, 6000, 6000]);
+        let sel = select_golden_rules(
+            &entries,
+            |e| e["id"] == "g0",
+            golden_snippet_bytes,
+            6500,
+            true,
+        );
+        assert_eq!(sel.held, vec![0]);
+        assert_eq!(sel.shown, vec![1]);
+        assert_eq!(sel.deferred, vec![2]);
+    }
+
+    /// On this base claim decorates a banner rule twice (`decorate_content`,
+    /// then `attach_presentation` again); `false` decorates it once.
+    #[test]
+    fn golden_rule_entry_decorates_once() {
+        let banner = "DEPRECATED";
+        let r = SearchResult {
+            id: "g-banner".to_string(),
+            score: 1.0,
+            payload: MemoryPayload {
+                content: "Keep the rule.".to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "pinned": true,
+                    "deprecation": {"status": "deprecated", "superseded_by": "mem-9", "reason": "retired"},
+                }),
+            },
+            evidence: None,
+        };
+        let once = golden_rule_entry(&r, false);
+        let twice = golden_rule_entry(&r, true);
+        let count = |e: &Value| e["snippet"].as_str().unwrap().matches(banner).count();
+        assert_eq!(count(&once), 1, "{once}");
+        assert_eq!(count(&twice), 2, "{twice}");
+        assert!(once["snippet"]
+            .as_str()
+            .unwrap()
+            .ends_with("Keep the rule."));
+        assert_eq!(once["id"], "g-banner");
+        assert!(once.get("deprecation_banner").is_some());
+        // Decoration never reaches the key: both shapes key alike.
+        assert_eq!(golden_rule_meta_key(&once), golden_rule_meta_key(&twice));
+        assert_eq!(
+            golden_rule_meta_key(&twice),
+            crate::context::delivered::delivery_key("g-banner", &metadata_fingerprint(&twice))
+        );
     }
 
     /// F2 (#764 review): the fingerprint is the identity of a memory, not of
