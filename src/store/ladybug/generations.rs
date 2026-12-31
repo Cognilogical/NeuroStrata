@@ -50,8 +50,6 @@ use super::ingest_pointers_of;
 #[cfg(test)]
 use super::previous_generations_of;
 #[cfg(test)]
-use super::staging_generations_at;
-#[cfg(test)]
 use super::staging_generations_of;
 
 impl ActiveGenerations {
