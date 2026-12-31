@@ -7,8 +7,7 @@
 
 #![allow(dead_code)]
 
-#[path = "../../src/context/model.rs"]
-mod model;
+use neurostrata_core::context::model;
 
 use model::{
     CONTEXT_PLAN_SCHEMA_VERSION, ContextItem, ContextPlan, ContextRequest, Coverage,

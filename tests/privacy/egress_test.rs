@@ -1,9 +1,6 @@
 #![allow(dead_code)]
 
-#[path = "../../src/context/model.rs"]
-mod model;
-#[path = "../../src/context/source.rs"]
-mod source;
+use neurostrata_core::context::{model, source};
 #[path = "../../src/task/tool_receipts.rs"]
 mod tool_receipts;
 // The REAL production shareable-type predicate (crate-free module also used by

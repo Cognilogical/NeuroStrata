@@ -445,6 +445,8 @@ pub mod rdf {
     }
 }
 
+#[path = "../src/rdf/embedded_shapes.rs"]
+mod embedded_shapes;
 #[path = "../src/multimodal/mod.rs"]
 pub mod multimodal;
 #[path = "../src/rebac.rs"]

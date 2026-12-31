@@ -5,9 +5,7 @@
 //! same pattern `tests/ingest/staged_publication_test.rs` uses for the id/hash
 //! helpers.
 
-#[allow(dead_code)]
-#[path = "../../src/graph_read/memories_for_file.rs"]
-mod memories_for_file;
+use neurostrata_core::graph_read::memories_for_file;
 
 use memories_for_file::{
     DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES, GraphMatchKind, MAX_LIMIT, MemoryHit, NOT_SHOWN_NOTE,

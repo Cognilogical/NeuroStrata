@@ -2,10 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
 
-#[path = "../../../src/fts/mod.rs"]
-pub mod fts;
-#[path = "../../../src/graph_read/related.rs"]
-pub mod related;
+pub use neurostrata_core::fts;
+pub use neurostrata_core::graph_read::related;
 
 // §5.2 Snapshot schema
 #[derive(Debug, Clone, Serialize, Deserialize)]
