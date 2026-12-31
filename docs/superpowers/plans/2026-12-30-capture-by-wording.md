@@ -17,7 +17,6 @@
 - Existing guidance stays. "When a user tells the agent" in AGENTS.md and section 4 "Memory, Knowledge Base" in the template are unchanged.
 - No hook, daemon call, detector, new MCP tool or installer change. The `neurostrata_supersede_memory` description is unchanged.
 - Repository text says "the user", never "the owner".
-- Builds and tests run only through `bash C:/dev/projects/NeuroStrata-builds/run-locked-test.sh <repo> ignored <log> --bin neurostrata-mcp -- <filters>`; never run `scripts/check-staged-quality.sh`.
 - Upstream: issue first (## Problem / ## Proposed fix / ## Acceptance criteria), then a PR from main with `Closes #N` and ### Problem / ### Changes / ### Verification.
 
 ## Review Focus
@@ -26,7 +25,7 @@
 - **The snapshot's first line** stays "Zero-Action Start: claim or create a task before editing." (existing tests around `src/task/mod.rs:42836,42942`). Task 1 asserts it.
 - **Misplaced text:** text that appears once but in the wrong place. Tasks 1 and 2 assert adjacency to named anchors, not only counts.
 - **Hand edits forking the wording:** Task 2's drift test fails if AGENTS.md or SKILL.md stop matching the constant.
-- **Installs that copy the skill:** the Claude Code and OpenCode skill copies are refreshed by the existing installer. Task 3's smoke test confirms each harness gets the new text.
+- **Installs that copy the skill:** the Claude Code and OpenCode skill copies are refreshed by the existing installer. The installed copies are written from the embedded `SKILL.md`; Task 3's smoke test shows the harnesses start and run on the new build.
 
 ---
 
@@ -70,7 +69,7 @@ fn snapshot_prefix_carries_the_lasting_instructions_line_once() {
 
 - [ ] **Step 2: Run them to verify they fail**
 
-Run: `bash C:/dev/projects/NeuroStrata-builds/run-locked-test.sh C:/dev/projects/NeuroStrata-kzui ignored C:/dev/projects/NeuroStrata-builds/logs/kzui-t1.log --bin neurostrata-mcp -- lasting_instructions memory_writing_tools_ask_for_one_topic_without_status`
+Run: `cargo test --locked --bin neurostrata-mcp -- lasting_instructions memory_writing_tools_ask_for_one_topic_without_status`
 Expected: compile error, `LASTING_INSTRUCTIONS_SHORT` not found.
 
 - [ ] **Step 3: Implement**
@@ -136,7 +135,7 @@ fn authored_files_carry_the_lasting_instructions_paragraph_after_their_anchor() 
 
 - [ ] **Step 2: Run them to verify they fail**
 
-Run: `bash C:/dev/projects/NeuroStrata-builds/run-locked-test.sh C:/dev/projects/NeuroStrata-kzui ignored C:/dev/projects/NeuroStrata-builds/logs/kzui-t2.log --bin neurostrata-mcp -- lasting_instructions_paragraph`
+Run: `cargo test --locked --bin neurostrata-mcp -- lasting_instructions_paragraph`
 Expected: compile error, `LASTING_INSTRUCTIONS_PARAGRAPH` not found.
 
 - [ ] **Step 3: Implement**
@@ -157,6 +156,6 @@ git commit -m "docs(agents): template, AGENTS.md and skill ask agents to save th
 ### Task 3: Verify, smoke test and hand off
 
 - [ ] **Step 1:** Run the full suite on the box on the branch head (`--no-fail-fast`). Rerun any failures alone, and write the box receipt.
-- [ ] **Step 2:** Harness smoke test in Claude Code and OpenCode on a fresh install from this build. Check that the installed skill copy and the snapshot each carry the new text, and that `tools/list` shows the short form in add_memory.
+- [ ] **Step 2:** Harness smoke test in Claude Code and OpenCode on a fresh install from this build. Sessions start and run on the new build; the wording itself is checked by Tasks 1 and 2's tests.
 - [ ] **Step 3:** Open a fork PR from main. Wait for fork CI (Windows and macOS ignored) and Codex. Run the pre-upstream panel (`panel.sh prepare <pr> --intent <file>`, then `review`, then `finalize`), and fix each finding with a test.
 - [ ] **Step 4:** Draft the issue and the PR body on a private page. Lead with the behavior change, and frame it as stating the tool's own intent. Send the orchestrator the branch, the exact commit, the fork PR, the draft links and the question.

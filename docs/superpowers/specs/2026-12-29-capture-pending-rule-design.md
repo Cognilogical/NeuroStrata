@@ -63,9 +63,9 @@ Short form, word for word on the compact surfaces:
 | --- | --- | --- |
 | `neurostrata_add_memory` description (`src/server.rs`) | every agent that sees the tool | The short form, right after the first sentence. |
 | Snapshot digest (`snapshot_prefix`, `src/task/mod.rs`) | sessions that call `neurostrata_get_snapshot` | The short form, as its own line after "General-Purpose Project Memory". |
-| Installed AGENTS.md template (`agents_template`, `src/task/mod.rs`) | new installs only (bootstrap does not overwrite AGENTS.md) | The paragraph, as a bullet in section 4. |
+| Installed AGENTS.md template (`agents_template`, `src/task/mod.rs`) | new installs through `neurostrata_bootstrap` only (it does not overwrite AGENTS.md; `neurostrata_task_setup` does not write the template) | The paragraph, as a bullet in section 4. |
 | `AGENTS.md`, section 3 | agents in this repository | The paragraph, as a new bullet after the paragraph with "When a user tells the agent", which stays. |
-| `.agents/skills/neurostrata/SKILL.md`, section 4 | agents that load the skill (copied into the project's `.agents/skills` on install, and into Claude Code's, OpenCode's and fx's skill folders when those harnesses are found) | The paragraph, as a bullet after "Pointer-Wiki Engrams & Anchors". |
+| `.agents/skills/neurostrata/SKILL.md`, section 4 | agents that load the skill (copied into the project's `.agents/skills` on install, and into Claude Code's and OpenCode's skill folders when those harnesses are found, and fx's when it is found and `~/.fx` exists) | The paragraph, as a bullet after "Pointer-Wiki Engrams & Anchors". |
 
 The two texts live in two Rust constants. The tool description, digest and
 template are built from them; the two hand-written files are checked against
@@ -80,6 +80,7 @@ them by a test.
 | A subagent sees the digest | The wording limits saving to instructions the user gives directly; a subagent gets them from another agent. | Guard: wording |
 | An instruction matches a stored rule or fact | Unchanged: the existing `add_memory` reply (saved, refused, nearest similar rows and its advice) governs; this change adds nothing about it. | No change |
 | A store or OS error on the save | The existing tool reply reports it; nothing new. | No change |
+| An instruction for every project | Left to the agent's existing namespace rules (the skill: `global` only when the user asks). | No change |
 | Awaits | None added. | Cause removed |
 | The skill copy in an install | Copied by the existing installer, unchanged by this design (content compare, warnings on a failed write); an older binary can restore the older text, as for any skill change. | No change |
 | Wording drifts between surfaces | A test fails unless each surface holds its text exactly once. | Guard: drift test |
@@ -98,9 +99,10 @@ them by a test.
   and asserts each holds `- ` plus the paragraph exactly once, as one line,
   on the first non-blank line after its named anchor ("When a user tells the agent"
   paragraph; the "Pointer-Wiki Engrams & Anchors" bullet).
-- Harness smoke test in Claude Code and OpenCode, two of the three harnesses
-  that get their own copy of the skill; fx's copy comes from the same embedded
-  constant through the same writer, so it is not smoke-tested separately.
+- Harness smoke test in Claude Code and OpenCode: sessions start and run on
+  the new build. It does not check the wording itself; the tests above do,
+  and each installed skill copy is written from the embedded `SKILL.md` the
+  drift test checks.
 
 ## Constraints
 
