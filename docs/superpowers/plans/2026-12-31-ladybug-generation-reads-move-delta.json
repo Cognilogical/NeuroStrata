@@ -1,0 +1,91 @@
+{
+  "additions": [
+    {
+      "key": "mod:store::ladybug::generation_reads",
+      "hash": "e55cffc81a5ad8cfe85239d944a3ae9513645a9eed79bc884f51b80b2760fc46"
+    },
+    {
+      "key": "use:store::ladybug::generation_reads::import#1",
+      "hash": "ab629d729797da40bfb8684568c083a9fd0e2d40d2e46647b68c33c84072d955"
+    },
+    {
+      "key": "use:store::ladybug::generation_reads::import#2",
+      "hash": "c703fc6102f9d194de18e0c00d365839772def2fdc34527399c206d2cce82080"
+    },
+    {
+      "key": "use:store::ladybug::generation_reads::import#3",
+      "hash": "e219317ff49c95feea6e361ff187259d63f78236e960efcd56be68a60cd88526"
+    },
+    {
+      "key": "use:store::ladybug::generation_reads::import#4",
+      "hash": "1d233fd62217d9cd2494cdf8a9e797810b5ecf435c088cbaa7aee6c8278bd148"
+    },
+    {
+      "key": "use:store::ladybug::generation_reads::import#5",
+      "hash": "871ff8e160567252240b34e00baeadce063f3dfc2fcdb58d066580ad923de024"
+    },
+    {
+      "key": "use:store::ladybug::generations::import#43",
+      "hash": "81620ed15de2cbbac5d95f587a5f449b6ec4f3439e9ecb9db36cd2d4277def13"
+    },
+    {
+      "key": "use:store::ladybug::generations::import#44",
+      "hash": "c79e4d2ff377e6ea8580222d56f6c1635337898e9cae0ac13e5705de0d673ae1"
+    },
+    {
+      "key": "use:store::ladybug::generations::import#45",
+      "hash": "501e285559e9fac119ea5c1fea1c9c9608ecd997963bc43ccea449737604929d"
+    },
+    {
+      "key": "use:store::ladybug::generations::import#46",
+      "hash": "080437ef44ff8ecefafb67f337afb572efc8d012f573e2d5ec47d6595987528c"
+    },
+    {
+      "key": "use:store::ladybug::import#318",
+      "hash": "d275d4ba54c71ea12e5b9ffbd18e8510cf02e4fb976d6f19e51cb558224048e0"
+    },
+    {
+      "key": "use:store::ladybug::import#319",
+      "hash": "1c784279969aba3c30608be9f4c2645009f26e4d1648c887b6565069cf728042"
+    },
+    {
+      "key": "use:store::ladybug::import#320",
+      "hash": "23d0f55bafc6deb048810f5fceda2c5df2b302d36e061c9e1dbf6f18e1c26c8c"
+    },
+    {
+      "key": "use:store::ladybug::import#321",
+      "hash": "a7d6cbedce2cfa6591b68c7d6c59d6616afb2fdc765d9d105f2d6f198dbfe216"
+    }
+  ],
+  "changes": [
+    {
+      "from_key": "fn:store::ladybug::generations::clear_abandoned_staging",
+      "to_key": "fn:store::ladybug::generation_reads::clear_abandoned_staging",
+      "from_hash": "1d2804f7727a6c1b570f2af008f7e1d37e59a2091984904f859141fd2406f8f4",
+      "to_hash": "645f040ee4a3cc80fd32f5637cbe19e5fd3af56b72fe2138b18c95824dc89b5f",
+      "reason": "visibility only: pub(super) so generations.rs, whose tests call it, can still reach it"
+    },
+    {
+      "from_key": "fn:store::ladybug::generations::ingest_pointers_of",
+      "to_key": "fn:store::ladybug::generation_reads::ingest_pointers_of",
+      "from_hash": "fb42e821077179dacc66b42f1b5bf5c98689ecf7b7c64f05e7053a8d5c7688de",
+      "to_hash": "f65bbad89a8e1096947e88e35ca63e09c8ef041c432101ba3ab4eaec179a76f4",
+      "reason": "visibility only: pub(super) so generations.rs, whose tests call it, can still reach it; rustfmt wraps the longer signature"
+    },
+    {
+      "from_key": "fn:store::ladybug::generations::previous_generations_of",
+      "to_key": "fn:store::ladybug::generation_reads::previous_generations_of",
+      "from_hash": "5cdf01b31fe460a05521ddb91ac9d9f9cfea889243822de4a1a578f5961df409",
+      "to_hash": "cf88f9352e328bd6e44997ae1d411f7d93997c2b6dd09e0f0dbb690938e4c390",
+      "reason": "visibility only: pub(super) so generations.rs, whose tests call it, can still reach it"
+    },
+    {
+      "from_key": "fn:store::ladybug::generations::staging_generations_of",
+      "to_key": "fn:store::ladybug::generation_reads::staging_generations_of",
+      "from_hash": "6983d72b68a40e9817bd726d92ad60f367dd1d6183d1aff06d65b03a7bde946f",
+      "to_hash": "720492b583dcd49fb20e34a82d0f26bfe484f2653d00c0ae891f4e65e9c8048e",
+      "reason": "visibility only: pub(super) so generations.rs, whose tests call it, can still reach it"
+    }
+  ],
+  "removals": []
+}

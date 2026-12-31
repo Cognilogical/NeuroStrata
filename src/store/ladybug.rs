@@ -394,6 +394,7 @@ pub(crate) fn checkpoint_unflushed_note(store: &dyn crate::traits::VectorStore) 
 mod edges;
 mod export;
 mod files;
+mod generation_reads;
 mod generations;
 mod graph_read;
 mod identity;
@@ -856,6 +857,15 @@ use self::vector_store::legacy_row_still_present;
 use self::vector_store::materialize_stub_file_node;
 use self::vector_store::retire_replaced_stubs;
 use self::vector_store::zero_vector_str;
+
+#[cfg(test)]
+use self::generation_reads::clear_abandoned_staging;
+#[cfg(test)]
+use self::generation_reads::ingest_pointers_of;
+#[cfg(test)]
+use self::generation_reads::previous_generations_of;
+#[cfg(test)]
+use self::generation_reads::staging_generations_of;
 
 /// Test-only instrumentation at the real managed-projection helper: how many
 /// graphs a namespace projected, and in what order. Keyed by the projection
