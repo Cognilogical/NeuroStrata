@@ -661,6 +661,7 @@ use self::search::SearchInnerRequest;
 pub use self::search::SearchPage;
 pub use self::search::SearchVisibility;
 pub use self::search::TantivyLexicalRequest;
+pub(crate) use self::search::dedup_excluded_memory_types;
 #[cfg(test)]
 use self::search::dot_product;
 #[cfg(test)]

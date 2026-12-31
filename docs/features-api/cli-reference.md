@@ -611,3 +611,7 @@ code below is unchanged, and no output text or envelope field moved. Only source
 form changed — the Windows `MoveFileExW` `extern` block is now `unsafe extern`,
 environment mutations in the CLI tests are wrapped in `unsafe`, and the tree is
 reformatted with rustfmt's 2024 style edition.
+
+## Test-Only CLI Binary Path Resolution
+
+The `t4_cli_binary` test helper in `src/main.rs` checks `NEXTEST_BIN_EXE_neurostrata-mcp` and `CARGO_BIN_EXE_neurostrata-mcp` first and then resolves `<profile>/neurostrata-mcp` from either `<profile>/deps/<bin>` or Cargo's `<profile>/build/<pkg>/<hash>/out/<bin>` layout (including extracted nextest archives). No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.

@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { markerKind } from './smoke-manifest.mjs'
+import { REFUSED_KIND } from './smoke-model.mjs'
 
 const MAX_LINE = 5 * 1024 * 1024
 const MAX_FILE = 250 * 1024 * 1024
@@ -50,7 +51,7 @@ const KINDS = [
   'other',
   'count_tokens',
   'unserved',
-  'refused'
+  REFUSED_KIND
 ]
 
 /** Loads the run in `dir` (the folder holding run.json, or one whose logs/
@@ -228,6 +229,16 @@ export async function loadRun(dir, { partial = false } = {}) {
       bucket(scenarioOf.get(line.model), line).results.push(line)
     }
   }
+  // The model refuses requests past its capture limit, so later ones are
+  // missing from the page.
+  const refused = planned.flatMap((p) =>
+    scenarios.get(p.key).requests.filter((r) => r.kind === REFUSED_KIND)
+  ).length
+  if (refused) {
+    const lost = `${refused} request${refused === 1 ? ' was' : 's were'} refused at the capture limit`
+    if (!partial) throw new Refused(`${dir}: ${lost}`)
+    problems.push(lost)
+  }
   // Every session that ran must show at least one request with a body.
   for (const p of planned)
     if (
@@ -245,7 +256,7 @@ export async function loadRun(dir, { partial = false } = {}) {
 
 /** A request the model answered, with its body: what a page shows. */
 const isServed = (r) =>
-  !!r.body && !['count_tokens', 'unserved', 'refused'].includes(r.kind)
+  !!r.body && !['count_tokens', 'unserved', REFUSED_KIND].includes(r.kind)
 
 const API = { messages: 'anthropic', responses: 'responses', chat: 'chat' }
 const TITLES = {
@@ -361,18 +372,12 @@ export function firstDifference(prev, cur, placeholders, api = 'anthropic') {
   }
 }
 
-/** Whose request this is: `own` (the session's), `seen` (a child whose id
- *  the run recorded), `inferred` (a Codex request without the parent's
- *  prompt, the rule the existing check uses) or `unknown`. */
+/** Whose request this is: `own` (the session's), `inferred` (a Codex
+ *  request without the parent's prompt, the rule the existing check uses)
+ *  or `unknown`. */
 export function attribution(request, run) {
   if (!request.body || request.session === 'unknown') return 'unknown'
   const scenario = run.scenarios.get(request.scenario)
-  const childIds = (scenario?.events ?? [])
-    .filter((e) => e.name === 'subagent-spawn' && e.data?.childId)
-    .map((e) => e.data.childId)
-  const text =
-    JSON.stringify(request.body) + JSON.stringify(request.headers ?? {})
-  if (childIds.some((id) => text.includes(id))) return 'seen'
   // Only a session that spawns a subagent has requests that are not its
   // own; elsewhere (a compaction drops the first prompt) all are.
   const spawns =
@@ -422,11 +427,12 @@ export function pieces(request, run, prev) {
     const m = markers.find((v) => text.includes(v))
     return (m && markerKind(m)) ?? 'result'
   }
-  const scan = (text, where, part) => {
+  const scan = (text, where, part, framesOnly = false) => {
     let rest = text
     const frames = [
       /\[NeuroStrata Active Context\][\s\S]*?\[NeuroStrata End Active Context\]/g,
-      /\[NeuroStrata Handoffs?\][\s\S]*?(?:\n\n|$)/g
+      // A handoff ends at a blank line, the end, or a harness's closing tag.
+      /\[NeuroStrata Handoffs?\][\s\S]*?(?=\n\n|\n?<\/system-reminder>|$)/g
     ]
     for (const [i, pattern] of frames.entries())
       for (const m of rest.matchAll(pattern)) {
@@ -440,6 +446,8 @@ export function pieces(request, run, prev) {
         })
         rest = rest.replace(m[0], '')
       }
+    // A loose marker would take the size of the whole text around it.
+    if (framesOnly) return
     const looseSig = (kind) =>
       markers
         .filter((v) => rest.includes(v) && (markerKind(v) ?? 'task') === kind)
@@ -466,7 +474,26 @@ export function pieces(request, run, prev) {
     if (isOwnCall(v)) return
     const id = callIdOf(v)
     if (id && !v.name && ours.has(id)) {
-      const text = JSON.stringify(v.content ?? v.output ?? '')
+      // Claude Code appends its own <system-reminder> to a tool result, with
+      // content that changes from run to run. It is left out of the result's
+      // size, but a NeuroStrata hook's text inside it is still scanned.
+      const content = v.content ?? v.output ?? ''
+      const isReminder = (c) =>
+        c?.type === 'text' && /^\s*<system-reminder>/.test(c.text)
+      const own = Array.isArray(content)
+        ? content.filter((c) => !isReminder(c))
+        : content
+      if (Array.isArray(content))
+        for (const c of content.filter(isReminder))
+          scan(
+            c.text
+              .replace(/^\s*<system-reminder>\s*/, '')
+              .replace(/\s*<\/system-reminder>\s*$/, ''),
+            `result:${id}`,
+            part,
+            true
+          )
+      const text = JSON.stringify(own)
       found.push({
         kind: kindIn(text),
         where: `result:${id}`,
@@ -557,6 +584,21 @@ export function render(run) {
       'Generated by `scripts/harness-pages.mjs` from one smoke run against a scripted model. Sizes are in bytes after run-specific values (markers, ids, paths, times) are replaced by placeholders such as `rule#1`. No request text is copied here.',
       ''
     ]
+    // A failed check does not drop requests, so it does not make the run
+    // partial; the page says which checks failed for this harness.
+    if (Array.isArray(m.failed_checks)) {
+      // Older runs did not record the prefix; theirs followed this form.
+      const label = h.checks ?? (h.mode === 'code' ? `${h.name}-code` : h.name)
+      const mine = m.failed_checks
+        .filter((c) => c.startsWith(`${label} `))
+        .map((c) => esc(c.slice(label.length + 1).split(':')[0]))
+      out.push(
+        mine.length
+          ? `Checks that failed for this harness in this run: ${mine.join(', ')}.`
+          : 'No check for this harness failed in this run.',
+        ''
+      )
+    }
     const reasons = run.problems ?? []
     if (reasons.length || run.missing.length || run.skipped.length) {
       out.push('> **Partial run.**')
@@ -627,7 +669,7 @@ export function render(run) {
       out.push('|---|---|---|---|---|---|---|---|')
       rows.forEach(({ r, who }, i) => {
         const api = API[r.route] ?? 'anthropic'
-        const compared = who === 'own' || who === 'seen'
+        const compared = who === 'own'
         const sessionKey = `${r.session}`
         const prev = compared ? last.get(sessionKey) : undefined
         const found = pieces(r, run, prev)
@@ -715,7 +757,10 @@ export function render(run) {
       out.push('#### Other requests', '')
       const other = {}
       for (const r of s.requests)
-        if (['count_tokens', 'unserved', 'refused'].includes(r.kind) || !r.body)
+        if (
+          ['count_tokens', 'unserved', REFUSED_KIND].includes(r.kind) ||
+          !r.body
+        )
           other[r.kind === 'unserved' ? 'other' : r.kind] =
             (other[r.kind === 'unserved' ? 'other' : r.kind] ?? 0) + 1
       const list = Object.entries(other).map(([k, n]) => `- ${k}: ${n}`)
@@ -758,11 +803,16 @@ export function privacyProblems(text, run) {
   const hashes = new Set(run?.manifest?.private_names_sha256 ?? [])
   const lengths = run?.manifest?.private_name_lengths ?? []
   const checks = [
-    [/(?:^|[\s(`'"=:|,[])\/[\w.@~-]+(?:\/[\w.@~-]+)+/, 'an absolute Unix path'],
+    [
+      // Only the local host name matches in any case: public URL paths such
+      // as /users/<name> on an API host stay allowed.
+      /(?:^|[\s()`'"=:|,[>])~?\/[\w.@~-]+(?:\/[\w.@~-]+)+|\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127(?:\.\d+){3}|\[::1\])?(?::\d+)?\/[\w.@~-]+\/[\w.@~-]+|\/\/[^\s/]+\/(?:Users|home|root)\/[\w.@~-]+/,
+      'an absolute Unix path'
+    ],
     [/\b[A-Za-z]:\\|\\\\[\w.-]+/, 'a Windows path'],
     [/\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i, 'a URL with credentials'],
     [
-      /\bsk-[A-Za-z0-9_-]{6,}|\bghp_[A-Za-z0-9]{6,}|\b[0-9a-fA-F]{32,}\b|[A-Za-z0-9+/]{40,}={0,2}/,
+      /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{6,}|github_pat_\w{6,}|(?:AKIA[0-9A-Z]{16}|[0-9a-fA-F]{32,})(?![A-Za-z0-9]))|[A-Za-z0-9+/]{40,}={0,2}/,
       'something shaped like a key'
     ]
   ]

@@ -240,6 +240,13 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Optimize third-party dependencies during test builds (cached once per lockfile;
+# workspace members stay opt-level = 0 for fast incremental compiles) so CPU-heavy
+# tests (lbug, tantivy, regex, sha2, oxrdf) run substantially faster.
+[profile.test.package."*"]
+debug = false
+opt-level = 2
+
 # Tracked-upgrade eval contract: offline drift gate for the four deferred or
 # already-landed upgrade decisions recorded under #339.
 [[test]]
