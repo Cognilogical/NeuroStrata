@@ -58,9 +58,11 @@ The five direct dependencies of `crates/ontobug` move together in one lockfile-o
 | --- | --- | --- | --- | --- | --- |
 | `rudof_rdf` | `crates/ontobug/Cargo.toml` | `0.3.21` | `0.3.42` | `0.3.53` | **Landed** (Group B) |
 | `rudof_iri` | `crates/ontobug/Cargo.toml` | `0.3.21` | `0.3.44` | `0.3.53` | **Landed** (Group B) |
-| `shacl` | `crates/ontobug/Cargo.toml` | `0.3.21` | `0.3.42` | `0.3.53` | **Landed** (Group B) |
+| `shacl` | `crates/ontobug/Cargo.toml` | `0.3.42` | `0.3.42` | `0.3.53` | **Landed** (Group B) |
 | `shex_ast` | `crates/ontobug/Cargo.toml` | `0.3.21` | `0.3.42` | `0.3.53` | **Landed** (Group B) |
 | `shex_validation` | `crates/ontobug/Cargo.toml` | `0.3.21` | `0.3.42` | `0.3.53` | **Landed** (Group B) |
+
+Upstream `main` raised the `shacl` manifest floor from `0.3.21` to `0.3.42` mid-PR; `^0.3.42` admits `0.3.53` and the locked version is unchanged.
 
 Allowed transitive family names confined to this commit: `mie`, `prefixmap`, `rbe`, `rudof_config`, `rudof_typing`, `rudof_viz`, `shape_path`, `rudof_rdf_sink`, and `sparql_service`. If `0.3.53` cannot resolve for any direct crate, stop and report the resolver error; do not manufacture a mixed family.
 

@@ -12,6 +12,8 @@
 
 **Baseline:** `cognilogical/main` at `59da7ae5aa9693311d25f3b19df312537b44a1c8`.
 
+**Post-main-sync note (2026-12-31):** upstream renamed `plugins/hermes` to `plugins/kiro` and split out `plugins/nous-hermes`; `plugins/kiro/package-lock.json` already locks `@types/node` `26.6.12`. Group D's branch delta is therefore `plugins/claude` and `plugins/openclaw`; references to `plugins/hermes` below are historical plan text.
+
 **Worktree and branch:** `/Users/neo/Build/ns-1068-dependabot-plan` on `chore/deps-1068-dependabot-consolidation` (already created from baseline; local branch follows `<type>/<scope>-<issue>-<slug>`).
 
 ## Branch, commit, and PR conventions
