@@ -23,6 +23,9 @@ jobs:
   build:
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: ${{ matrix.jobs }}
+      NEUROSTRATA_RUSTC_SLOTS: ${{ matrix.slots }}
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +41,16 @@ jobs:
         #             repository. x64 macs were dropped 2026-09: ort rc.13
         #             ships no prebuilt ONNX Runtime for x86_64-apple-darwin,
         #             and every fastembed >= 5 pins that ort.
-        os: [ubuntu-latest, windows-latest, macos-15]
+        include:
+          - os: ubuntu-latest
+            jobs: 4
+            slots: 4
+          - os: windows-latest
+            jobs: 4
+            slots: 4
+          - os: macos-15
+            jobs: 3
+            slots: 3
 
     steps:
       - name: Checkout
@@ -90,6 +102,9 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: '${{ matrix.os }}-release'
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # src/task/harness_plugins.rs embeds plugins/opencode/dist/index.js with
       # include_str!, and the dist/ bundle is tracked in the repo, so the
@@ -152,9 +167,12 @@ jobs:
     if: always()
     needs:
       [
+        build-tests,
         test-shards,
+        lean-parity,
         formal,
         capability-ledger,
+        capability-ledger-mutate,
         staged-production,
         remediation-evals,
         scripts,
@@ -167,9 +185,12 @@ jobs:
         env:
           # Job ids contain dashes, so their results are read with bracket
           # syntax: needs.test-shards would parse as a subtraction.
+          BUILD_TESTS: ${{ needs['build-tests'].result }}
           TEST_SHARDS: ${{ needs['test-shards'].result }}
+          LEAN_PARITY: ${{ needs['lean-parity'].result }}
           FORMAL: ${{ needs.formal.result }}
           CAPABILITY_LEDGER: ${{ needs['capability-ledger'].result }}
+          CAPABILITY_LEDGER_MUTATE: ${{ needs['capability-ledger-mutate'].result }}
           STAGED_PRODUCTION: ${{ needs['staged-production'].result }}
           REMEDIATION_EVALS: ${{ needs['remediation-evals'].result }}
           SCRIPTS: ${{ needs.scripts.result }}
@@ -178,9 +199,12 @@ jobs:
           set -euo pipefail
           failed=0
           for entry in \
+            "build-tests=$BUILD_TESTS" \
             "test-shards=$TEST_SHARDS" \
+            "lean-parity=$LEAN_PARITY" \
             "formal=$FORMAL" \
             "capability-ledger=$CAPABILITY_LEDGER" \
+            "capability-ledger-mutate=$CAPABILITY_LEDGER_MUTATE" \
             "staged-production=$STAGED_PRODUCTION" \
             "remediation-evals=$REMEDIATION_EVALS" \
             "scripts=$SCRIPTS" \
@@ -194,16 +218,14 @@ jobs:
           done
           exit "$failed"
 
-  # The suite is split into nextest partitions across four runners. One test
-  # thread per shard: the suite's per-test temp databases exhaust the mmap
-  # budget when tests run in parallel (intermittent "Mmap for size ... failed"),
-  # and each shard runner has its own mmap budget.
-  test-shards:
-    name: test (ubuntu, shard ${{ matrix.shard }})
+  # Compile the neurostrata-mcp test binaries once into a nextest archive so
+  # all eight shards execute with zero compilation and zero Lean setup.
+  build-tests:
+    name: build tests (ubuntu)
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        shard: [1, 2, 3, 4]
+    env:
+      CARGO_BUILD_JOBS: 4
+      NEUROSTRATA_RUSTC_SLOTS: 4
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -222,10 +244,6 @@ jobs:
             exit 1
           }
 
-      # The tracked plugin bundles now provide the include_str! target on a
-      # fresh checkout, so no plugin build is needed here (see the build job
-      # for the rationale).
-
       # Diagnostic only, as in the build job: fails in seconds, before
       # cargo compiles, if any include_str! target is missing from the
       # checkout. A local pass is not acceptance; only a fresh-checkout
@@ -236,9 +254,115 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: 'linux-test'
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # The Lean parity test builds proofs/ via lake, so every shard needs
-      # elan and the cached proof outputs, not only the formal job.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: nextest@0.9.154
+
+      - name: Archive test binaries
+        shell: bash
+        run: cargo nextest archive --locked -p neurostrata-mcp --archive-file test-archive.tar.zst
+
+      # Test-identity evidence for each store slice: its receipt diffs these
+      # lists against the parent commit's artifact (M3 plan D7). Listing from
+      # the archive avoids recompiling the binary or invalidating build.rs.
+      - name: List test identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest list --archive-file test-archive.tar.zst --workspace-remap . > nextest-list.txt
+          cargo nextest list --archive-file test-archive.tar.zst --workspace-remap . --run-ignored ignored-only > nextest-ignored-list.txt
+
+      - name: Upload test lists
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-test-lists
+          path: |
+            nextest-list.txt
+            nextest-ignored-list.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload test archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-archive
+          path: test-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      # The wasm crate is path-locked to the same workspace but builds its own
+      # dep set (wasm-bindgen, tracing); run its unit tests explicitly so a
+      # broken --locked resolution or a wasm-only test regression fails CI.
+      # The root package is binary-only (no library target), so it has no
+      # doctest target; the wasm package's doc tests run with its suite.
+      - name: Test neurostrata-core crate
+        shell: bash
+        run: cargo test -p neurostrata-core --locked -- --test-threads=1
+
+      - name: Test wasm crate
+        shell: bash
+        run: cargo test -p neurostrata-wasm --locked -- --test-threads=1
+
+  # The suite is split into eight zero-compile nextest shards fed by the
+  # build-tests archive. One test thread per shard: the suite's per-test temp
+  # databases exhaust the mmap budget when tests run in parallel (intermittent
+  # "Mmap for size ... failed"), and each shard runner has its own mmap budget.
+  # lean_parity_test runs in the lean-parity job so the eight main shards need
+  # no elan/Lean setup.
+  test-shards:
+    name: test (ubuntu, shard ${{ matrix.shard }})
+    needs: [build-tests]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: nextest@0.9.154
+
+      - name: Download test archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive
+
+      # --test-threads=1 is deliberate (see the job comment above): without it
+      # nextest may run tests concurrently and exhaust the mmap budget.
+      - name: Test
+        shell: bash
+        run: cargo nextest run --archive-file test-archive.tar.zst --workspace-remap . -E 'not binary(lean_parity_test)' --partition slice:${{ matrix.shard }}/8 --test-threads=1
+
+  # Run lean_parity_test from the build-tests archive with Lean/elan on a
+  # single runner so neither formal nor the eight test shards pay for both
+  # Rust compilation and Lean setup.
+  lean-parity:
+    name: test (ubuntu, lean parity)
+    needs: [build-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: nextest@0.9.154
+
+      - name: Download test archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-archive
+
       - name: Cache Lean toolchain
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -254,14 +378,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json') }}-
 
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
-        with:
-          tool: nextest@0.9.154
-
-      # elan is fetched by commit, not by "master": the install script is
-      # what decides which toolchain gets downloaded onto the runner, so it
-      # is verified before it runs.
+      # elan is fetched by commit, not by "master": pinned identically to the
+      # formal job so toolchain downloads stay checksum-verified.
       #   leanprover/elan v4.2.4 = commit 227caca133724d5516bee25c2aeb3e609478f2d8
       #   elan-init.sh sha256 = a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53
       - name: Install Lean 4 toolchain (elan)
@@ -277,42 +395,9 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/lake" --dir proofs build
 
-      # --test-threads=1 is deliberate (see the job comment above): without it
-      # nextest may run tests concurrently and exhaust the mmap budget.
-      - name: Test
+      - name: Lean parity test
         shell: bash
-        run: cargo nextest run --locked -p neurostrata-mcp --partition slice:${{ matrix.shard }}/4 --test-threads=1
-
-      # Test-identity evidence for each store slice: its receipt diffs these
-      # lists against the parent commit's artifact (M3 plan D7).
-      - name: List test identities
-        if: matrix.shard == 1
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo nextest list --locked -p neurostrata-mcp > nextest-list.txt
-          cargo nextest list --locked -p neurostrata-mcp --run-ignored ignored-only > nextest-ignored-list.txt
-
-      - name: Upload test lists
-        if: matrix.shard == 1
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nextest-test-lists
-          path: |
-            nextest-list.txt
-            nextest-ignored-list.txt
-          if-no-files-found: error
-          retention-days: 30
-
-      # The wasm crate is path-locked to the same workspace but builds its own
-      # dep set (wasm-bindgen, tracing); run its unit tests explicitly so a
-      # broken --locked resolution or a wasm-only test regression fails CI.
-      # The root package is binary-only (no library target), so it has no
-      # doctest target; the wasm package's doc tests run with its suite.
-      - name: Test wasm crate
-        if: matrix.shard == 1
-        shell: bash
-        run: cargo test -p neurostrata-wasm --locked -- --test-threads=1
+        run: cargo nextest run --archive-file test-archive.tar.zst --workspace-remap . -E 'binary(lean_parity_test)' --test-threads=1
 
   # Lean and Kani proofs, independent of the Rust test suite.
   formal:
@@ -414,12 +499,14 @@ jobs:
         shell: bash
         run: NEUROSTRATA_REQUIRE_KANI=1 bash scripts/kani-mutation-check.sh
 
-  # The witness and mutation runs compile the crate in disposable worktrees;
-  # one job keeps them sharing this runner's target directory instead of
-  # paying for a fresh compile per capability.
+  # Validate and run capability witnesses here; mutations fan out across
+  # capability-ledger-mutate so Rust patch compiles run in parallel.
   capability-ledger:
     name: capability-ledger
     runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: 4
+      NEUROSTRATA_RUSTC_SLOTS: 4
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -448,6 +535,9 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: 'linux-test'
+          save-if: false
 
       # The release-note diff needs the PR base object, which a default
       # shallow checkout does not carry; fetch just that commit.
@@ -466,20 +556,18 @@ jobs:
         shell: bash
         run: node scripts/check-capability-ledger.mjs witness --root .
 
-      # The mutation worktrees are detached checkouts at HEAD, so pointing
-      # cargo at this job's target reuses the dependencies the witness step
-      # already built instead of compiling them once per capability.
-      - name: Capability mutation
-        shell: bash
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: node scripts/check-capability-ledger.mjs mutate --root .
-
-  # This job runs on every event (the step itself is PR-only) so the
-  # aggregator's needs list is never skipped on push.
-  staged-production:
-    name: staged-production
+  # Run capability mutations in parallel shards weighted so each shard compiles
+  # at most one Rust mutation patch instead of four serially.
+  capability-ledger-mutate:
+    name: capability-ledger mutate (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: 4
+      NEUROSTRATA_RUSTC_SLOTS: 4
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -497,6 +585,61 @@ jobs:
             echo "::error::CMake is required to build lbug (LadybugDB) but was not found on this runner."
             exit 1
           }
+
+      - name: Guard include_str targets
+        shell: bash
+        run: bash scripts/check-include-str-targets.sh
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: 'linux-test'
+          save-if: false
+
+      - name: Capability mutation
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: node scripts/check-capability-ledger.mjs mutate --root . --shard ${{ matrix.shard }}/4
+
+  # This job runs on every event (the step itself is PR-only) so the
+  # aggregator's needs list is never skipped on push.
+  staged-production:
+    name: staged-production
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: 4
+      NEUROSTRATA_RUSTC_SLOTS: 4
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain versions
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Verify build prerequisites
+        shell: bash
+        run: |
+          cmake --version || {
+            echo "::error::CMake is required to build lbug (LadybugDB) but was not found on this runner."
+            exit 1
+          }
+
+      - name: Cache staged-quality Clippy target
+        if: github.event_name == 'pull_request'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/neurostrata/staged-quality
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          # ns-842 V5: restore-keys must be literal prefixes of key.
+          key: ${{ runner.os }}-staged-clippy-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-staged-clippy-${{ hashFiles('rust-toolchain.toml') }}-
 
       # The production-only gate re-runs Clippy over the PR's changed Rust and
       # Cargo files against the PR base, so a warning that only appears in
@@ -523,6 +666,7 @@ jobs:
             cd "$orig"
             git worktree remove --force "$tmp/wt" >/dev/null 2>&1 || true
             rm -rf "$tmp"
+            rm -rf "$HOME/.cache/neurostrata/staged-quality"/*/tree
           }
           trap cleanup EXIT
           git worktree add --detach "$tmp/wt" "$base_sha"
@@ -539,6 +683,9 @@ jobs:
   remediation-evals:
     name: remediation-evals
     runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: 4
+      NEUROSTRATA_RUSTC_SLOTS: 4
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -567,6 +714,9 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: 'linux-test'
+          save-if: false
 
       # The self-test runs the binary tests; the Rust cache above keeps this
       # job from recompiling the tree from scratch.
@@ -588,19 +738,68 @@ jobs:
         shell: bash
         run: bash scripts/remediation-eval.sh --check-names
 
-  # Full binary suite on the other two platforms. The suite stays report-only:
-  # a platform regression shows up on the PR without blocking the merge on a
-  # runner this project cannot reproduce locally, and the ubuntu test job above
-  # is the gate. The macOS watcher path is the exception: kqueue/FSEvents only
-  # exists there, so it gets a gating step of its own -- otherwise a platform
-  # regression in it could never fail the build.
+  # kqueue/FSEvents is the macOS watcher backend and no other platform compiles
+  # it, so keep its targeted tests gating on every PR and push.
+  macos-watcher:
+    name: test (macos-15, watcher)
+    runs-on: macos-15
+    env:
+      CARGO_BUILD_JOBS: 3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain versions
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Verify build prerequisites
+        shell: bash
+        run: |
+          cmake --version || {
+            echo "::error::CMake is required to build lbug (LadybugDB) but was not found on this runner."
+            exit 1
+          }
+
+      # Same reason as the build job: macOS runner images ship no flock.
+      - name: Disable Rustc wrapper on macOS (Unix semaphore cannot execute)
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+
+      - name: Guard include_str targets
+        shell: bash
+        run: bash scripts/check-include-str-targets.sh
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: 'macos-15-release'
+          save-if: false
+
+      - name: Test macOS watcher path (gating)
+        shell: bash
+        run: cargo test --release --locked --bin neurostrata-mcp ingest_watch -- --test-threads=1
+
+  # Full binary suite on the other two platforms. Kept off PRs because the
+  # serial release runs take 34-55 min and are report-only; runs on push to
+  # main and manual dispatch.
   test-report:
     name: test (${{ matrix.os }}, report-only)
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: ${{ matrix.jobs }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        include:
+          - os: windows-latest
+            jobs: 4
+          - os: macos-15
+            jobs: 3
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -645,27 +844,21 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: '${{ matrix.os }}-release'
+          save-if: false
 
       # Release profile: the Windows debug static library exceeds the 4 GiB
       # limit this project already works around in the build job.
       #
       # Report-only is a step-level continue-on-error: a job-level one is not
       # a GitHub Actions feature, and without this a platform failure would
-      # turn the check red on every PR even though the ubuntu gate decides.
+      # turn the check red on every push even though the ubuntu gate decides.
       - name: Test (report-only)
         id: platform_tests
         continue-on-error: true
         shell: bash
         run: cargo test --release --locked --bin neurostrata-mcp -- --test-threads=1
-
-      # kqueue/FSEvents is the macOS watcher backend and no other platform
-      # compiles it, so its tests must be able to fail the build: the
-      # report-only suite above cannot. The test binary is already built, so
-      # this runs only the ingest_watch module's tests.
-      - name: Test macOS watcher path (gating)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: cargo test --release --locked --bin neurostrata-mcp ingest_watch -- --test-threads=1
 
       - name: Report platform test outcome
         if: steps.platform_tests.outcome == 'failure'
@@ -1058,8 +1251,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install cargo-audit
-        shell: bash
-        run: cargo install cargo-audit --version 0.22.1 --locked
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: cargo-audit@0.22.1
 
       # cargo-audit reads the project configuration from .cargo/audit.toml,
       # which is why this runs from the repository root.
