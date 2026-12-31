@@ -1,7 +1,8 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    read_sidecar, restore_model_env, serving_descriptor_dims, serving_descriptor_for,
-    store_state_fixture, store_state_payload, without_model_env, write_embedders_config,
+    read_sidecar, restore_model_env, result_ids, search_row, serving_descriptor_dims,
+    serving_descriptor_for, store_state_fixture, store_state_payload, without_model_env,
+    write_embedders_config,
 };
 use serde_json::json;
 
@@ -363,4 +364,206 @@ async fn refused_first_write_then_restart_under_chosen_model_records_identity() 
     drop(restarted);
     let _ = std::fs::remove_dir_all(&fx.root);
     restore_model_env(previous);
+}
+
+/// A `for_testing` store resolves its embedder config beside its own
+/// database, not from HOME. Tests that point HOME at a temporary folder run in
+/// parallel; a store built in that window used to write its default
+/// embedders.json into that folder, and once the folder was deleted every
+/// vector search on the store was refused (the task_claim/task_create epoch
+/// tests lost their searched fact). The HOME change happens only in a child
+/// run of this test, so this test changes nothing for the tests beside it.
+#[test]
+fn a_test_store_built_under_a_temporary_home_still_searches_after_it_is_gone() {
+    const CHILD: &str = "NS_TEST_TEMP_HOME_CHILD";
+    const MARKER: &str = "ns-test-temporary-home";
+    if let Some(owned) = std::env::var_os(CHILD) {
+        // Only a home the parent created and marked is ever touched.
+        let home = crate::util::home_dir().expect("the child's temporary home");
+        assert_eq!(
+            home,
+            std::path::PathBuf::from(&owned),
+            "HOME is the parent's temporary home"
+        );
+        assert!(
+            home.join(MARKER).is_file(),
+            "the parent marked its temporary home"
+        );
+        let db = tempfile::tempdir().expect("tempdir");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let store =
+                LadybugStore::for_testing(db.path().join("db"), 4).expect("open temp database");
+            store.init("probe").await.expect("init");
+            store
+                .upsert(
+                    "probe",
+                    "row",
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    search_row("fact", "a searched fact", json!({})),
+                )
+                .await
+                .expect("first write records the store's embedding identity");
+            // The test that owned the temporary home ends: its config is deleted.
+            match std::fs::remove_dir_all(home.join(".config")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("delete the temporary config: {e}"),
+            }
+            let hits = store
+                .search("probe", vec![1.0, 0.0, 0.0, 0.0], 5, false, false)
+                .await
+                .expect("a vector search still runs after the temporary home is gone");
+            assert_eq!(result_ids(&hits), vec!["row".to_string()]);
+        });
+        return;
+    }
+    let home = tempfile::tempdir().expect("temporary home");
+    std::fs::write(home.path().join(MARKER), b"").expect("mark the temporary home");
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "store::ladybug::tests::identity::first_write::a_test_store_built_under_a_temporary_home_still_searches_after_it_is_gone",
+            "--test-threads=1",
+        ])
+        .env(CHILD, home.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .expect("run the child test");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("1 passed"),
+        "the child must run this test and pass: {said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Two test databases in one folder get different default embedder config
+/// folders (a test may still pass one folder to both with
+/// `with_embed_config_dir`).
+#[test]
+fn two_test_stores_in_one_folder_keep_separate_embedder_configs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = LadybugStore::for_testing(dir.path().join("a"), 4).expect("open first");
+    let second = LadybugStore::for_testing(dir.path().join("b"), 4).expect("open second");
+    assert_ne!(first.embed_config_dir, second.embed_config_dir);
+    let folder = crate::store::ladybug::db_alias_key(dir.path());
+    for store in [&first, &second] {
+        assert!(store.embed_config_dir.starts_with(&folder));
+    }
+}
+
+/// A test database path that ends in `.embed-config` would be another test
+/// store's config folder, so the test constructor refuses it before opening.
+#[test]
+fn a_test_store_refuses_a_database_path_that_is_a_config_folder_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // A trailing separator, another letter case and a trailing dot (Windows
+    // drops it) all still name a config folder.
+    for name in [
+        "a.embed-config",
+        "b.embed-config/",
+        "c.EMBED-Config",
+        "d.embed-config.",
+    ] {
+        let path = dir.path().join(name);
+        let err = LadybugStore::for_testing(&path, 4)
+            .err()
+            .unwrap_or_else(|| panic!("{name} must be refused"));
+        assert!(
+            format!("{err:#}").contains("the name of a test store's embedder config folder"),
+            "the guard refused it, not the engine: {err:#}"
+        );
+        assert!(!path.exists(), "nothing is created at the refused {name}");
+    }
+}
+
+/// A database path with a trailing separator gets its config folder beside
+/// the database, not inside it. (The engine itself refuses such a path, so
+/// this checks the folder rule directly.)
+#[test]
+fn a_trailing_separator_keeps_the_config_folder_beside_the_database() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = crate::store::ladybug::lifecycle::test_embed_config_dir(&dir.path().join("db/"))
+        .expect("a plain name is accepted");
+    assert_eq!(
+        config,
+        crate::store::ladybug::db_alias_key(dir.path()).join("db.embed-config")
+    );
+}
+
+/// A database opened through a symlink uses the same config folder as the
+/// database itself, so a reopen by another spelling keeps its embedder.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_database_path_shares_the_config_folder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("db");
+    drop(LadybugStore::for_testing(&db, 4).expect("open db"));
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&db, &alias).expect("symlink");
+    let direct = LadybugStore::for_testing(&db, 4).expect("reopen db");
+    let config_of_alias =
+        crate::store::ladybug::lifecycle::test_embed_config_dir(&alias).expect("alias accepted");
+    assert_eq!(config_of_alias, direct.embed_config_dir);
+}
+
+/// A symlink whose target is named like a config folder is refused too: the
+/// guard checks the canonical name, not only the spelling given.
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_config_folder_name_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("x.embed-config");
+    std::fs::create_dir(&target).expect("target folder");
+    let alias = dir.path().join("plain");
+    std::os::unix::fs::symlink(&target, &alias).expect("symlink");
+    let err = crate::store::ladybug::lifecycle::test_embed_config_dir(&alias)
+        .expect_err("an alias of a config folder name must be refused");
+    assert!(
+        format!("{err:#}").contains("the name of a test store's embedder config folder"),
+        "the guard refused it: {err:#}"
+    );
+}
+
+/// A config folder that already exists as a symlink (say to another store's
+/// folder) is refused. (Links inside a real folder, and a folder a test sets
+/// with `with_embed_config_dir`, are not checked.)
+#[cfg(unix)]
+#[test]
+fn a_symlinked_config_folder_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let other = dir.path().join("b.embed-config");
+    std::fs::create_dir(&other).expect("other store's folder");
+    std::os::unix::fs::symlink(&other, dir.path().join("a.embed-config")).expect("symlink");
+    let err = crate::store::ladybug::lifecycle::test_embed_config_dir(&dir.path().join("a"))
+        .expect_err("a symlinked config folder must be refused");
+    assert!(format!("{err:#}").contains("is a symlink"), "{err:#}");
+}
+
+/// A config folder the filesystem cannot check (here a name too long for it)
+/// is refused, not taken as free.
+#[cfg(unix)]
+#[test]
+fn a_config_folder_that_cannot_be_checked_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let err =
+        crate::store::ladybug::lifecycle::test_embed_config_dir(&dir.path().join("n".repeat(250)))
+            .expect_err("an unusable config folder name must be refused");
+    assert!(format!("{err:#}").contains("cannot be checked"), "{err:#}");
+}
+
+/// A config path that already exists as a regular file is refused: the store
+/// could not keep its embedder config there.
+#[test]
+fn a_config_path_that_is_a_file_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("db.embed-config"), b"").expect("file");
+    let err = crate::store::ladybug::lifecycle::test_embed_config_dir(&dir.path().join("db"))
+        .expect_err("a file at the config path must be refused");
+    assert!(format!("{err:#}").contains("is not a folder"), "{err:#}");
 }

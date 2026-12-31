@@ -434,6 +434,51 @@ struct Inner {
 }
 
 impl Inner {
+    /// See [`DeliveredLedger::settle`].
+    fn settle(&mut self, scope: &SessionScope, request: &str) {
+        if let Some(state) = self.scopes.get_mut(scope) {
+            if let Some(record) = state.requests.get_mut(request) {
+                if let Request::Recorded(_, pending) = &mut record.what {
+                    *pending = false;
+                }
+            }
+        }
+    }
+
+    /// See [`DeliveredLedger::forget_all`].
+    fn forget_all(&mut self, scope: &SessionScope) {
+        if let Some(state) = self.scopes.get_mut(scope) {
+            state.delivered.clear();
+            // A given-up request has delivered nothing; its mark stays, so
+            // that request still records nothing if it arrives late.
+            state
+                .requests
+                .retain(|_, record| matches!(record.what, Request::GivenUp));
+            state.forget_generation = state.forget_generation.wrapping_add(1);
+        }
+    }
+
+    /// See [`DeliveredLedger::forget_request`].
+    fn forget_request(&mut self, scope: &SessionScope, request: &str) {
+        let max_requests = self.max_requests;
+        let state = self.touch(scope);
+        let held = state
+            .requests
+            .get(request)
+            .and_then(|record| match &record.what {
+                Request::Recorded(keys, _) => Some(keys.clone()),
+                Request::GivenUp => None,
+            });
+        match held {
+            Some(keys) => {
+                state.give_back(request, &keys);
+                state.remember(request, Request::GivenUp, max_requests);
+            }
+            None if state.requests.contains_key(request) => {}
+            None => state.remember(request, Request::GivenUp, max_requests),
+        }
+    }
+
     /// Marks `scope` most recently used, evicting the oldest scopes past the
     /// cap when it is new, and returns its state.
     fn touch(&mut self, scope: &SessionScope) -> &mut ScopeState {
@@ -607,8 +652,43 @@ impl DeliveredLedger {
     /// Startup, Clear and Compact open a new epoch and empty the set;
     /// Resume keeps both, except that a scope's first call opens one.
     /// Epochs are unique across the ledger. Returns the epoch.
+    #[cfg(test)]
     pub fn begin_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         self.lock().begin(scope, start)
+    }
+
+    /// A file touch's controls and its open, under one lock: the
+    /// settlements first, before opening prunes a pending record past its
+    /// settle window (a scope with no epoch has nothing to settle); then,
+    /// when `open`, the epoch (kept, or the session's first opened); then
+    /// the give-backs (`"*"` forgets everything), after the reset that
+    /// opens a first epoch so it cannot wipe them; then the scope's
+    /// wildcard generation. Another call's `forget_request: "*"` can then
+    /// land only before all of it or after the generation is read, where it
+    /// refuses the touch's record; the touch's own `"*"` is already counted.
+    pub fn open_touch(
+        &self,
+        scope: &SessionScope,
+        given_back: &[&str],
+        settled: &[&str],
+        open: bool,
+    ) -> Option<(u64, u64)> {
+        let mut inner = self.lock();
+        for request in settled {
+            inner.settle(scope, request);
+        }
+        let epoch = open.then(|| inner.begin(scope, EpochStart::Resume));
+        for request in given_back {
+            if *request == "*" {
+                inner.forget_all(scope);
+            } else {
+                inner.forget_request(scope, request);
+            }
+        }
+        epoch.map(|epoch| {
+            let generation = inner.scopes.get(scope).map_or(0, |s| s.forget_generation);
+            (epoch, generation)
+        })
     }
 
     /// [`Self::begin_epoch`] for `scope` and every other scope of its
@@ -677,6 +757,26 @@ impl DeliveredLedger {
         args: &serde_json::Value,
         namespace: &str,
     ) -> Result<Option<ReplyContext>, String> {
+        self.open(args, namespace, false)
+    }
+
+    /// [`Self::open_reply`] where `forget_request: "*"` is file touch's
+    /// wildcard recovery ([`Self::forget_all`]), not a literal request id.
+    /// The `golden_rules` trigger opens its replies this way.
+    pub fn open_reply_wildcard(
+        &self,
+        args: &serde_json::Value,
+        namespace: &str,
+    ) -> Result<Option<ReplyContext>, String> {
+        self.open(args, namespace, true)
+    }
+
+    fn open(
+        &self,
+        args: &serde_json::Value,
+        namespace: &str,
+        wildcard: bool,
+    ) -> Result<Option<ReplyContext>, String> {
         use crate::task::{arg_str, caller_session_id};
         let pending = args.get("pending").and_then(serde_json::Value::as_bool) == Some(true);
         let request = arg_str(args, "request_id")
@@ -706,49 +806,45 @@ impl DeliveredLedger {
             return Ok(None);
         }
         let scope = SessionScope::new(namespace, &session, None);
-        // One lock for both: a clear between the check and the epoch would
-        // hand this reply the new context's epoch. (#758)
-        let epoch = {
+        // One lock for the check, the epoch, the give-backs, the
+        // settlements and the generation: a clear between the check and the
+        // epoch would hand this reply the new context's epoch (#758), and a
+        // compaction or another call's wildcard between the epoch and the
+        // give-backs or the generation would let them reach the new context
+        // or let this reply adopt that wildcard.
+        let strings = |key: &str| -> Vec<String> {
+            match args.get(key) {
+                Some(serde_json::Value::String(r)) => vec![r.trim().to_string()],
+                Some(serde_json::Value::Array(rs)) => rs
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|r| r.trim().to_string())
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let (epoch, generation) = {
             let mut inner = self.lock();
             if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
                 return Ok(None);
             }
-            inner.begin(&scope, EpochStart::Resume)
+            let epoch = inner.begin(&scope, EpochStart::Resume);
+            for r in strings("forget_request").iter().filter(|r| !r.is_empty()) {
+                if wildcard && r == "*" {
+                    inner.forget_all(&scope);
+                } else {
+                    inner.forget_request(&scope, r);
+                }
+            }
+            // Same forms as forget_request: a bare string or an array. A
+            // string settled silently doing nothing would leave a pending
+            // request held until it expires.
+            for r in strings("settled") {
+                inner.settle(&scope, &r);
+            }
+            let generation = inner.scopes.get(&scope).map_or(0, |s| s.forget_generation);
+            (epoch, generation)
         };
-        match args.get("forget_request") {
-            Some(serde_json::Value::String(r)) if !r.trim().is_empty() => {
-                self.forget_request(&scope, r.trim())
-            }
-            Some(serde_json::Value::Array(rs)) => {
-                for r in rs
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|r| !r.is_empty())
-                {
-                    self.forget_request(&scope, r);
-                }
-            }
-            _ => {}
-        }
-        // Same forms as forget_request: a bare string or an array. A string
-        // settled silently doing nothing would leave a pending request held
-        // until it expires.
-        match args.get("settled") {
-            Some(serde_json::Value::String(r)) => self.settle(&scope, r.trim()),
-            Some(serde_json::Value::Array(settled)) => {
-                for r in settled
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|r| !r.is_empty())
-                {
-                    self.settle(&scope, r);
-                }
-            }
-            _ => {}
-        }
-        let generation = self.forget_generation(&scope);
         Ok(Some(ReplyContext {
             scope,
             epoch,
@@ -765,6 +861,7 @@ impl DeliveredLedger {
     /// The scope's wildcard-recovery generation: a reply captures it before
     /// planning and passes it to [`Self::record_with_generation`], so a
     /// `forget_all` that lands while it is in flight refuses its record.
+    #[cfg(test)]
     pub fn forget_generation(&self, scope: &SessionScope) -> u64 {
         self.lock()
             .scopes
@@ -800,14 +897,9 @@ impl DeliveredLedger {
     }
 
     /// The guard allowed a pending request: its keys now count.
+    #[cfg(test)]
     pub fn settle(&self, scope: &SessionScope, request: &str) {
-        if let Some(state) = self.lock().scopes.get_mut(scope) {
-            if let Some(record) = state.requests.get_mut(request) {
-                if let Request::Recorded(_, pending) = &mut record.what {
-                    *pending = false;
-                }
-            }
-        }
+        self.lock().settle(scope, request);
     }
 
     /// Records `keys` as sent.
@@ -893,36 +985,17 @@ impl DeliveredLedger {
     /// `forget_request: "*"` recovery path when a caller lost a request id):
     /// the next touch sends its memories again. Keeps the epoch and lifecycle
     /// state.
+    #[cfg(test)]
     pub fn forget_all(&self, scope: &SessionScope) {
-        if let Some(state) = self.lock().scopes.get_mut(scope) {
-            state.delivered.clear();
-            state.requests.clear();
-            state.forget_generation = state.forget_generation.wrapping_add(1);
-        }
+        self.lock().forget_all(scope);
     }
 
     /// The caller gave up waiting for `request`, or the agent never got its
     /// reply (the guard denied the call): forget what it recorded, or, when
     /// it has not finished yet, make it record nothing.
+    #[cfg(test)]
     pub fn forget_request(&self, scope: &SessionScope, request: &str) {
-        let mut inner = self.lock();
-        let max_requests = inner.max_requests;
-        let state = inner.touch(scope);
-        let held = state
-            .requests
-            .get(request)
-            .and_then(|record| match &record.what {
-                Request::Recorded(keys, _) => Some(keys.clone()),
-                Request::GivenUp => None,
-            });
-        match held {
-            Some(keys) => {
-                state.give_back(request, &keys);
-                state.remember(request, Request::GivenUp, max_requests);
-            }
-            None if state.requests.contains_key(request) => {}
-            None => state.remember(request, Request::GivenUp, max_requests),
-        }
+        self.lock().forget_request(scope, request);
     }
 }
 
@@ -2091,6 +2164,160 @@ mod tests {
             !l.is_delivered(&s, "p#b"),
             "a forgotten pending request records nothing when settled"
         );
+    }
+
+    /// A file touch's controls and open share one lock: its own `"*"` and
+    /// settlements are applied and counted in the generation it returns, so
+    /// its record lands; another call's `"*"` after the open refuses it.
+    #[test]
+    fn open_touch_counts_its_own_wildcard_and_refuses_a_later_one() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        let _ = l.record(&s, Some(e), Some("r1"), false, &keys("m#a"));
+        let _ = l.record(&s, Some(e), Some("p1"), true, &keys("p#b"));
+        assert_eq!(l.open_touch(&s, &[], &[], false), None, "nothing opened");
+        let (epoch, generation) = l.open_touch(&s, &["*"], &["p1"], true).expect("opened");
+        assert_eq!(epoch, e, "the epoch is kept");
+        assert!(!l.is_delivered(&s, "m#a"), "its own wildcard applied");
+        assert!(
+            !l.is_delivered(&s, "p#b"),
+            "the wildcard clears p1 after it settled"
+        );
+        assert_eq!(
+            l.record_with_generation(
+                &s,
+                Some(epoch),
+                Some(generation),
+                Some("t1"),
+                false,
+                &keys("m#c")
+            ),
+            RecordOutcome::Recorded,
+            "its own wildcard is already counted"
+        );
+        let (epoch, generation) = l.open_touch(&s, &[], &[], true).expect("opened");
+        l.forget_all(&s);
+        assert_eq!(
+            l.record_with_generation(
+                &s,
+                Some(epoch),
+                Some(generation),
+                Some("t2"),
+                false,
+                &keys("m#d")
+            ),
+            RecordOutcome::StaleGeneration
+        );
+    }
+
+    /// A settlement that comes after its record's settle window, on the
+    /// session's next touch, still counts: it is applied before opening the
+    /// epoch prunes pending records.
+    #[test]
+    fn open_touch_settles_a_late_record_before_pruning() {
+        let l = DeliveredLedger::with_timing(
+            8,
+            SESSION_IDLE_EXPIRY,
+            Duration::from_millis(20),
+            REQUEST_RETENTION,
+        );
+        let s = scope("s1", None);
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        let _ = l.record(&s, Some(e), Some("p1"), true, &keys("m#a"));
+        age_request(&l, &s, "p1", Duration::from_millis(40));
+        let _ = l.open_touch(&s, &[], &["p1"], true).expect("opened");
+        assert!(l.is_delivered(&s, "m#a"), "the late settlement counted");
+        let _ = l.open_touch(&s, &["p1"], &[], true).expect("opened");
+        assert!(
+            !l.is_delivered(&s, "m#a"),
+            "a give-back still takes it back"
+        );
+    }
+
+    /// A session's first call may be a give-back alone (its reply never
+    /// arrived): opening the epoch must not wipe that mark, or the delayed
+    /// request would still record and suppress what it never delivered.
+    #[test]
+    fn open_touch_keeps_a_first_give_back() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let (epoch, generation) = l.open_touch(&s, &["r1"], &[], true).expect("opened");
+        let (late, late_generation) = l.open_touch(&s, &[], &[], true).expect("opened");
+        assert_eq!(late, epoch, "the first epoch is kept");
+        assert_eq!(
+            l.record_with_generation(
+                &s,
+                Some(late),
+                Some(late_generation),
+                Some("r1"),
+                false,
+                &keys("m#a")
+            ),
+            RecordOutcome::GivenUp
+        );
+        assert!(!l.is_delivered(&s, "m#a"));
+        assert_eq!(generation, late_generation);
+    }
+
+    /// A wildcard keeps a named give-back, in one list in either order or in
+    /// separate calls: the named request stays given up, so its late record
+    /// is refused, on file touch's open and on the golden_rules trigger's.
+    #[test]
+    fn a_wildcard_keeps_a_named_give_back_in_either_order() {
+        for order in [["r1", "*"], ["*", "r1"]] {
+            let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+            l.open_touch(&s, &["r1"], &[], true).expect("opened");
+            l.open_touch(&s, &["*"], &[], true).expect("opened");
+            let (epoch, generation) = l.open_touch(&s, &[], &[], true).expect("opened");
+            assert_eq!(
+                l.record_with_generation(
+                    &s,
+                    Some(epoch),
+                    Some(generation),
+                    Some("r1"),
+                    false,
+                    &keys("m#a")
+                ),
+                RecordOutcome::GivenUp,
+                "separate calls"
+            );
+
+            let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+            let (epoch, generation) = l.open_touch(&s, &order, &[], true).expect("opened");
+            assert_eq!(
+                l.record_with_generation(
+                    &s,
+                    Some(epoch),
+                    Some(generation),
+                    Some("r1"),
+                    false,
+                    &keys("m#a")
+                ),
+                RecordOutcome::GivenUp,
+                "file touch, {order:?}"
+            );
+            assert!(!l.is_delivered(&s, "m#a"));
+
+            let l = DeliveredLedger::new(8);
+            l.begin_session_epoch(&s, EpochStart::Startup);
+            let args = serde_json::json!({"session_id": "s1", "forget_request": order});
+            let rc = l
+                .open_reply_wildcard(&args, "ns")
+                .expect("valid")
+                .expect("tracked");
+            assert_eq!(
+                l.record_with_generation(
+                    &s,
+                    Some(rc.epoch),
+                    Some(rc.generation),
+                    Some("r1"),
+                    false,
+                    &keys("m#a")
+                ),
+                RecordOutcome::GivenUp,
+                "golden_rules, {order:?}"
+            );
+            assert!(!l.is_delivered(&s, "m#a"));
+        }
     }
 
     /// A wildcard recovery that lands while a request is still being planned

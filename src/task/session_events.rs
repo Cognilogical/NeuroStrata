@@ -67,6 +67,12 @@ pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
 /// the plugin send the report again.
 pub const SESSION_FILE_UNREADABLE: &str = "active_session.json could not be read";
 
+/// Why an `end` or `compact` was skipped when the store failed while checking
+/// that its session may change the claims: nothing is applied, not even the
+/// recall-epoch reset, and the reply's `error` makes the plugin send the
+/// report again.
+pub const SESSION_UNCHECKED: &str = "session could not be checked";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEventKind {
     Start,
@@ -509,8 +515,8 @@ async fn session_authorized_for_mutation(
         return Ok(false);
     }
     // Propagate scan failures so the caller returns a retryable store error
-    // (an `error` reply, which the plugin keeps) instead of a `skipped` reply
-    // that would discard the report.
+    // (`skipped: SESSION_UNCHECKED` with an `error`, which the plugin keeps)
+    // instead of a plain `skipped` reply that would discard the report.
     let rows = in_progress_tasks(store, namespace, now).await?;
     // The folder is already authorized for the namespace. Require that the
     // named session actually holds an in-progress claim in this namespace so
@@ -600,7 +606,9 @@ pub(crate) async fn handle_session_event_at(
             Ok(true) => {}
             Ok(false) => return reply(vec![], Some("session not evidenced in reporting folder")),
             Err(e) => {
-                let mut out = reply(vec![], None);
+                // Skipped, so handle_report leaves the recall epoch alone: a
+                // report whose check failed has not passed it.
+                let mut out = reply(vec![], Some(SESSION_UNCHECKED));
                 out["ok"] = json!(false);
                 out["error"] = json!(e);
                 return out;
@@ -1872,7 +1880,9 @@ fn live_claim_wedges_start(task: &Task, root_str: &str) -> bool {
 /// no folder recorded), for the session-file refresh: a claim in another
 /// folder belongs in that folder's file, not this one. Also returns those
 /// other folders, once each, whose session files may still name `old`.
-/// The folder is the moved claim's own. Subagents'
+/// The folder is the moved claim's own. A claim the reporter may not sign
+/// for moves too but is in neither list, so no session file is written
+/// for it. Subagents'
 /// claims move first, so the session's own claims carry the latest update,
 /// the order the session file and the resolver both rank by.
 #[allow(clippy::too_many_arguments)]
@@ -1971,12 +1981,38 @@ async fn hand_over_session(
         let folder = claim::scope_of(Some(&task_value(&task)))
             .1
             .filter(|w| !w.is_empty());
+        // The new session's proof in the start folder follows the repeat
+        // claim's rule: only the principal the old claim was taken under (or
+        // an admin/owner) may have a folder signed for the new session id.
+        // A claim with no principal recorded for its cycle (taken by an older
+        // daemon) is signed only for an anonymous reporter, as before: with no principals configured every
+        // call is `anonymous`. A named principal needs a recorded match.
+        let prior = super::claim_principal(&task.payload).map(str::to_string);
+        let recorded = prior.is_some();
+        let may_sign = super::is_admin_or_owner(principal)
+            || match prior.as_deref() {
+                Some(p) => p == principal,
+                None => principal == "anonymous",
+            };
         claim::hand_over(&mut c, to, &at, note.clone());
         let mut noted = annotate(&task, &note_ctx(&task, new, note));
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);
-        // The claim now runs under the start report's principal.
-        let record = super::claim_principal_record(principal, &task_value(&noted));
-        task_obj_mut(&mut noted.payload).insert(super::CLAIM_PRINCIPAL_KEY.to_string(), record);
+        // The claim now runs under the start report's principal when that
+        // principal may sign for it. Otherwise the old claim's principal (if
+        // any) carries over to the new cycle, so a later repeat claim by the
+        // reporter adds no proof to a new `cwd` folder either. With none, an
+        // older record is removed, so it cannot match the new cycle.
+        let carried = if may_sign {
+            Some(principal.to_string())
+        } else {
+            prior
+        };
+        if let Some(carried) = carried {
+            let record = super::claim_principal_record(&carried, &task_value(&noted));
+            task_obj_mut(&mut noted.payload).insert(super::CLAIM_PRINCIPAL_KEY.to_string(), record);
+        } else {
+            task_obj_mut(&mut noted.payload).remove(super::CLAIM_PRINCIPAL_KEY);
+        }
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
         if let Err(e) = save_task(store, namespace, &task.id, vector, task.payload.clone()).await {
@@ -1989,6 +2025,24 @@ async fn hand_over_session(
         }
         did.did
             .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
+        // Another principal's handover moves the claim but writes no session
+        // file for it, in the start folder or the claim's own: any write or
+        // refresh there would sign an entry for `new` that names the claim,
+        // whoever wrote it.
+        if !may_sign {
+            if recorded {
+                tracing::warn!(
+                    task_id = %task.id,
+                    "handover by another principal than the claim's: no session file written"
+                );
+            } else {
+                tracing::warn!(
+                    task_id = %task.id,
+                    "handover of a claim with no recorded principal by a named principal: no session file written"
+                );
+            }
+            continue;
+        }
         if let Some(w) = folder.filter(|w| !crate::paths::same_location(w, &root_str)) {
             moved_elsewhere.push(task.id.clone());
             if !elsewhere.iter().any(|e| crate::paths::same_location(e, &w)) {

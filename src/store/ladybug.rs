@@ -660,6 +660,7 @@ use self::lexical::RevalidateRequest;
 use self::lexical::LEXICAL_ROWS_PER_TURN;
 #[cfg(test)]
 use self::lexical::MAX_LEXICAL_SCAN_ROWS;
+pub(crate) use self::search::dedup_excluded_memory_types;
 #[cfg(test)]
 use self::search::dot_product;
 #[cfg(test)]

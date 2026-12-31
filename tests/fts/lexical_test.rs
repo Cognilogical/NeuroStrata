@@ -7,8 +7,7 @@
 
 #![allow(dead_code)]
 
-#[path = "../../src/fts/mod.rs"]
-mod fts;
+use neurostrata_core::fts;
 
 use fts::{Field, LexicalDoc, LexicalIndex, SearchOptions};
 

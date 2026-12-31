@@ -1299,14 +1299,16 @@ pub(crate) mod git_test_support {
     ///   `git-grandchild.pid` next to the pid file), which is how the
     ///   timeout test proves the kill reaches the whole tree.
     /// - `.termtrap-git` simulates a git process holding a lock file: it
-    ///   creates `$target/.git/index.lock`, traps SIGTERM to remove it (after
-    ///   a short 20ms delay, like a real git finishing its current syscall)
-    ///   and exit, and sleeps. Proves timeout sends SIGTERM before the forced
-    ///   kill (#489) and that the 100ms grace period outlasts a realistic
-    ///   short cleanup: a TERM-killed shim runs its handler and removes the
-    ///   lock, while an immediate SIGKILL would skip the handler and leave
-    ///   the lock behind. The delay stays well inside the grace so cleanup
-    ///   is deterministic instead of racing the forced kill.
+    ///   traps SIGTERM to remove `$target/.git/index.lock`, then creates that
+    ///   lock and sleeps. Proves timeout sends SIGTERM before the forced kill
+    ///   (#489): a TERM-killed shim runs its handler and removes the lock,
+    ///   while an immediate SIGKILL would skip the handler and leave the lock
+    ///   behind. If the lock cannot be created the shim exits at once, so git
+    ///   never times out and the test fails at its "timed out after 1s"
+    ///   check instead of passing with no lock. The trap is set before the
+    ///   lock exists, and the handler `exec`s `rm` directly with no delay and
+    ///   no extra fork, to keep cleanup well inside the 100ms grace on a
+    ///   loaded CI runner (#1037).
     pub(crate) struct GitShim {
         dir: PathBuf,
     }
@@ -1361,9 +1363,9 @@ pub(crate) mod git_test_support {
                  \texec sleep 60\n\
                  fi\n\
                  if [ -f \"$target/.termtrap-git\" ]; then\n\
-                 \tmkdir -p \"$target/.git\"\n\
-                 \tprintf 'locked\\n' > \"$target/.git/index.lock\"\n\
-                 \ttrap 'sleep 0.02; rm -f \"$target/.git/index.lock\"; exit 0' TERM\n\
+                 \ttrap 'exec rm -f \"$target/.git/index.lock\"' TERM\n\
+                 \tmkdir -p \"$target/.git\" || exit 1\n\
+                 \tprintf 'locked\\n' > \"$target/.git/index.lock\" || exit 1\n\
                  \tprintf '%s\\n' \"$$\" > '{pid}'\n\
                  \tsleep 60 &\n\
                  \twait\n\
@@ -1986,6 +1988,14 @@ mod tests {
         use super::git_test_support::{assert_reaped, read_pid, EnvRestore, GitShim};
         use std::time::Duration;
 
+        // The shim's cleanup is one exec, so this test alone no longer shows
+        // the grace outlasts a real git's cleanup; keep a floor on it.
+        const {
+            assert!(
+                GIT_TERM_GRACE_MS >= 50,
+                "git needs time to remove its lock files after SIGTERM (#489)"
+            );
+        }
         let _env = crate::daemon::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
