@@ -155,8 +155,9 @@ async fn null_paging_arguments_count_as_left_out() {
     assert_eq!(indices(&default["task"]), vec![3, 4, 5, 6, 7], "{default}");
 }
 
-/// A stored history that is not a list is returned as stored with a count of
-/// 0, as task_get did before paging; it is not shown as an empty history.
+/// A stored non-null history that is not a list is returned as stored with a
+/// count of 0, as task_get did before paging; it is not shown as an empty
+/// history. (A null one reads as an empty list: see the next test.)
 #[tokio::test]
 async fn a_malformed_stored_history_is_returned_as_stored() {
     let store = store_with_namespace("MyProj").await;
