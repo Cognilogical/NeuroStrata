@@ -95,8 +95,9 @@ Order of adoption for the store:
 
 Until step 3 reaches an area, new production code for it goes in the flat `<area>.rs` file, or in
 `<area>/<topic>.rs` where that folder already exists.
-One exception: the link checks' type read (`link_types.rs`, area `edges`) is a flat sibling file,
-moved out of `generations.rs` when that file reached its line budget.
+Flat topic files that already sit beside their area file: `known_ids.rs` and `link_types.rs` (`edges`) and
+`meaning_ranks.rs` (`search`, above). `link_types.rs`, the link checks' type read, moved out of
+`generations.rs` when that file reached its line budget.
 
 Run one test area (after the test move):
 

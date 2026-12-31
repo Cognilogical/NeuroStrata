@@ -23,8 +23,9 @@ pub(super) struct LinkTargets {
 /// a resolved row whose type cannot be read, is reported per target, so one
 /// failure does not hide the rest of the report. The type read stops at the
 /// first id that fails: that id carries its full error, and each id after it
-/// gets a short reason naming that id. Every link that declares the failed id
-/// still shows its full error.
+/// gets a short reason naming the first declared target, in sort order, that
+/// resolved to the failed id (cut to 128 bytes). Every link that declares the
+/// failed id still shows its full error.
 pub(super) fn resolved_link_types(
     conn: &Connection,
     resolutions: HashMap<&str, crate::traits::TargetResolution>,
