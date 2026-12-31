@@ -78,7 +78,7 @@ them by a test.
 | Round trip | No new value is written or read; memories use the existing add_memory and supersede shapes. | Nothing new to round-trip |
 | An install with an older AGENTS.md | Bootstrap leaves it; the tool description carries the short form, and the digest does for sessions that call `neurostrata_get_snapshot`. | Guard: the tool description, plus the digest for snapshot callers |
 | A subagent sees the digest | The wording limits saving to instructions the user gives directly; a subagent gets them from another agent. | Guard: wording |
-| An instruction matches a stored rule or fact | Unchanged: the existing `add_memory` reply (saved, refused, nearest similar rows and its advice) governs; this change adds nothing about it. | No change |
+| An instruction matches a stored rule or fact | Unchanged: the add_memory description's search-first sentence (upstream #1106) and the existing reply (saved, refused, nearest similar rows and its advice) govern; this change adds nothing about it. | No change |
 | A store or OS error on the save | The existing tool reply reports it; nothing new. | No change |
 | An instruction for every project | Left to the agent's existing namespace rules (the skill: `global` only when the user asks). | No change |
 | Awaits | None added. | Cause removed |
