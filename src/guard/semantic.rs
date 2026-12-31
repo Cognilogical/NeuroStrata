@@ -134,7 +134,9 @@ impl SemanticEvaluator {
     /// a store holding such rules will see rejections it did not see before.
     ///
     /// Cost: one store turn and one scan for both namespaces and both rule
-    /// types (on `LadybugStore`; another store may list them one at a time).
+    /// types (on `LadybugStore`, plus a shadow-check lookup per type when
+    /// generation-scoped rows are listed; another store may list them one at
+    /// a time).
     /// The scan reads every row of the table, so its cost grows with the
     /// store's size more than with the number of rules it returns. It
     /// projects no embedding column, unlike the general `search` call this
@@ -778,11 +780,11 @@ mod tests {
         (mock, evaluator)
     }
 
-    /// A `rule` row's expiry is judged at the time passed in, the time the
-    /// read started, not when the rows are converted: a rule that expires
-    /// while a slow or retried read runs still counts for that call.
+    /// `candidate_rules_from` judges a `rule` row's expiry at the time it is
+    /// given, not at the time it runs. Its callers pass the time their read
+    /// started, so a rule that expires during a slow read still counts.
     #[tokio::test]
-    async fn rule_expiry_is_judged_when_the_read_started() {
+    async fn rule_expiry_is_judged_at_the_time_given() {
         let (_mock, evaluator) = mock_with_rule().await;
         let expires = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
             .unwrap()

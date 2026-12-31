@@ -301,6 +301,8 @@ async fn list_typed_pairs_matches_one_listing_per_pair() {
         ("probe", "probe::1::y", "rule", json!({})),
         ("probe", "probe::2::y", "fact", json!({})),
         ("probe", "probe::1::z", "rule", json!({})),
+        ("probe", "probe::1::w", "rule", json!({})),
+        ("probe", "probe::2::w", "rule", json!({})),
         ("probe", "probe::01::z", "guard_rule", json!({})),
         ("global", "r-7", "rule", json!({})),
         ("global", "g-8", "guard_rule", json!({})),
@@ -357,7 +359,75 @@ async fn list_typed_pairs_matches_one_listing_per_pair() {
     }
     assert!(scoped_seen > 0, "the scoped rows took part");
     assert_eq!(ids(&listed[0].rows), ["t-1", "t-6"]);
+    let probe_rules = ids(&listed[1].rows);
+    assert!(
+        probe_rules.contains(&"probe::2::w".to_string())
+            && !probe_rules.contains(&"probe::1::w".to_string()),
+        "the newer twin of the same type replaces the older: {probe_rules:?}"
+    );
     assert_eq!(ids(&listed[1].rows), ids(&listed[5].rows), "a repeat");
     assert!(listed[6].rows.is_empty());
     assert!(store.list_typed_pairs(&[]).await.unwrap().is_empty());
+}
+
+/// Each namespace's rows are judged by that namespace's own active
+/// generations: `probe` publishes generation 2 and `global` generation 1, so
+/// one read lists `probe`'s generation 2 rows and `global`'s generation 1
+/// rows, exactly as `list` does in each namespace.
+#[tokio::test]
+async fn list_typed_pairs_judges_each_namespace_by_its_own_generations() {
+    let store = retired_test_store().await;
+    let seed = |namespace: &'static str, generation: u64, path: &'static str| {
+        let store = &store;
+        async move {
+            let mut row = retired_test_payload("file", "auto-ingestor", json!({}));
+            row.location = path.to_string();
+            store
+                .upsert(
+                    namespace,
+                    &format!("{namespace}::{generation}::{path}"),
+                    vec![0.0; 4],
+                    row,
+                )
+                .await
+                .unwrap();
+        }
+    };
+    seed("probe", 1, "src/a.rs").await;
+    store
+        .publish_generation("probe", "source-a", 1)
+        .await
+        .unwrap();
+    seed("probe", 2, "src/a.rs").await;
+    seed("probe", 2, "src/b.rs").await;
+    store
+        .publish_generation("probe", "source-a", 2)
+        .await
+        .unwrap();
+    seed("global", 1, "src/g.rs").await;
+    store
+        .publish_generation("global", "source-a", 1)
+        .await
+        .unwrap();
+    seed("global", 2, "src/g.rs").await;
+
+    let ids = |rows: &[SearchResult]| -> Vec<String> {
+        let mut ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    let pairs = [("probe", "file"), ("global", "file")];
+    let listed = store.list_typed_pairs(&pairs).await.unwrap();
+    for (listing, (namespace, memory_type)) in listed.iter().zip(pairs) {
+        let one = store
+            .list(namespace, None, Some(memory_type))
+            .await
+            .unwrap();
+        assert_eq!(ids(&listing.rows), ids(&one), "{namespace}");
+    }
+    assert_eq!(
+        ids(&listed[0].rows),
+        ["probe::2::src/a.rs", "probe::2::src/b.rs"]
+    );
+    assert_eq!(ids(&listed[1].rows), ["global::1::src/g.rs"]);
 }

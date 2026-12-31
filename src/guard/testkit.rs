@@ -287,8 +287,6 @@ impl MockStore {
             .clone()
     }
 
-    /// Make the next `times` listings of `memory_type` in `namespace` fail.
-    /// An empty `memory_type` fails the untyped listings (all types).
     /// Make `list_typed_pairs` leave the `(namespace, memory_type)` listing
     /// out of its answer.
     pub(crate) fn omit_typed_pair(&self, namespace: &str, memory_type: &str) {
@@ -296,6 +294,8 @@ impl MockStore {
             Some((namespace.to_string(), memory_type.to_string()));
     }
 
+    /// Make the next `times` listings of `memory_type` in `namespace` fail.
+    /// An empty `memory_type` fails the untyped listings (all types).
     pub(crate) fn fail_list(
         &self,
         namespace: &str,

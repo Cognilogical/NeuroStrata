@@ -1152,7 +1152,8 @@ impl VectorStore for LadybugStore {
     /// `list(namespace, None, Some(memory_type))` returns: `list_rows_in`
     /// gives each namespace its own generation filter and dedups and
     /// shadow-checks each type on its own, as a listing of that type alone
-    /// would. A repeated pair gets its own copy of the rows.
+    /// would (a shadow-check lookup per type, only when generation-scoped rows
+    /// were listed). A repeated pair gets its own copy of the rows.
     async fn list_typed_pairs(
         &self,
         pairs: &[(&str, &str)],
