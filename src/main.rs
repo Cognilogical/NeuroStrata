@@ -7162,10 +7162,11 @@ mod tests {
         assert!(spawned.load(Ordering::Relaxed) > 0, "no child was spawned");
         // Probe at least 200 times, then until 8 more children have started
         // or 30 s have passed; at least one must start while the probes run.
+        // The first lock that stays held ends the probes.
         let spawned_before_probes = spawned.load(Ordering::Relaxed);
         let probe_until = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut probes = 0;
-        let mut stuck = 0;
+        let mut stuck = false;
         while probes < 200
             || (spawned.load(Ordering::Relaxed) - spawned_before_probes < 8
                 && std::time::Instant::now() < probe_until)
@@ -7174,16 +7175,18 @@ mod tests {
             let root = std::env::temp_dir().join(format!("ns-spawn-lock-{}", uuid::Uuid::new_v4()));
             let db = root.join("ladybug.db");
             drop(take_daemon_lock(&db).expect("take the lock"));
-            if !becomes_false_soon(|| daemon_holds_lock(&db)) {
-                stuck += 1;
-            }
+            stuck = !becomes_false_soon(|| daemon_holds_lock(&db));
             let _ = std::fs::remove_dir_all(&root);
+            if stuck {
+                break;
+            }
         }
         let spawned_during_probes = spawned.load(Ordering::Relaxed) - spawned_before_probes;
         drop(stop_guard);
         for spawner in spawners {
             spawner.join().unwrap();
         }
+        assert!(!stuck, "a dropped lock stayed held");
         assert!(
             spawned_during_probes > 0,
             "no child was spawned while the probes ran"
@@ -7193,7 +7196,6 @@ mod tests {
             0,
             "a child was not killed and reaped"
         );
-        assert_eq!(stuck, 0, "a dropped lock stayed held");
     }
 
     #[test]

@@ -34395,25 +34395,27 @@ mod tests {
                 }),
             )
         });
-        a.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
-        b.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
-        assert_eq!(
+        let fired = || {
             (
                 fired_a.load(Ordering::SeqCst),
-                fired_b.load(Ordering::SeqCst)
-            ),
+                fired_b.load(Ordering::SeqCst),
+            )
+        };
+        a.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
+        assert_eq!(fired(), (1, 0), "runtime A ran a hook other than its own");
+        b.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
+        assert_eq!(
+            fired(),
             (1, 1),
-            "each runtime runs only its own hook, and neither replaced the other"
+            "runtime B's hook did not fire, or replaced A's"
         );
 
         drop(hook_a);
         a.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
+        assert_eq!(fired(), (1, 1), "A's dropped hook still fired");
         b.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
         assert_eq!(
-            (
-                fired_a.load(Ordering::SeqCst),
-                fired_b.load(Ordering::SeqCst)
-            ),
+            fired(),
             (1, 2),
             "dropping one guard removed the other runtime's hook"
         );
