@@ -281,15 +281,16 @@ async fn a_failed_generation_read_fails_only_the_targets_that_need_it() {
                 resolutions["probe::kept"]
             );
             assert!(matches!(resolutions["other::gone"], TargetResolution::Missing));
-            for target in [
-                "src/a.rs",
-                "probe::src/b.rs",
-                "kept-bare",
-                "probe::src/c.rs",
-                "x",
-            ] {
+            // The first target, in sorted order, carries the error; the rest
+            // name it instead of repeating it.
+            assert!(
+                matches!(&resolutions["kept-bare"], TargetResolution::Failed(e) if e == "generation read failed"),
+                "{:?}",
+                resolutions["kept-bare"]
+            );
+            for target in ["probe::src/b.rs", "probe::src/c.rs", "src/a.rs", "x"] {
                 assert!(
-                    matches!(&resolutions[target], TargetResolution::Failed(e) if e == "generation read failed"),
+                    matches!(&resolutions[target], TargetResolution::Failed(e) if e == "active generation read failed; see kept-bare"),
                     "{target}: {:?}",
                     resolutions[target]
                 );
@@ -853,6 +854,31 @@ async fn a_failed_type_read_keeps_its_cause() {
     let text = &unread["target"];
     assert!(text.contains("The buffer pool is full"), "{text}");
     assert!(text.contains("store.buffer_pool_bytes"), "{text}");
+}
+
+/// A failed resolution keeps the engine's advice too, as a failed type read
+/// does: a full buffer pool met while resolving still names the setting.
+#[tokio::test]
+async fn a_failed_resolution_keeps_its_cause() {
+    let store = retired_test_store().await;
+    let reason = store
+        .with_conn(|conn| {
+            let full = |_: &Connection, _: &[&str]| -> Result<HashMap<String, Option<String>>> {
+                anyhow::bail!(
+                    "Buffer manager exception: Unable to allocate memory! The buffer pool is full and no memory could be freed!"
+                )
+            };
+            let resolutions =
+                resolve_declared_targets_with(conn, "probe", Ok(0), ["probe::x"].into_iter(), full);
+            Ok(match &resolutions["probe::x"] {
+                crate::traits::TargetResolution::Failed(e) => e.clone(),
+                other => panic!("{other:?}"),
+            })
+        })
+        .await
+        .unwrap();
+    assert!(reason.contains("The buffer pool is full"), "{reason}");
+    assert!(reason.contains("store.buffer_pool_bytes"), "{reason}");
 }
 
 /// On a store whose generation read fails, the broken-link check reports

@@ -1328,7 +1328,7 @@ pub(super) fn link_check_generation(
         // failed probe keeps the read's own error.
         Err(error) => match table_exists_checked(conn, "IngestGeneration") {
             Ok(false) => Ok(0),
-            _ => Err(error.to_string()),
+            _ => Err(format!("{:#}", super::explain_engine_error(error))),
         },
     }
 }

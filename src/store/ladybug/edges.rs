@@ -1130,7 +1130,8 @@ pub(super) fn linked_nodes_with(
 /// generation, or the error from reading it.
 ///
 /// A target qualified with this namespace and found as written resolves to
-/// that row, while the write path binds the active generation's node for the
+/// that row, while the write path, for an ordinary declaration (not an
+/// exact-target or pinned one), binds the active generation's node for the
 /// same path first, so where both rows exist the shape check reads the row as
 /// written, not the one the stored edge points at.
 pub(super) fn resolve_declared_targets<'a>(
@@ -1167,7 +1168,7 @@ pub(super) fn resolve_declared_targets_with<'a>(
             batch_error = error.map(|e| format!("{e:#}"));
         }
         for (id, error) in unread {
-            failed.insert(id, format!("{error:#}"));
+            failed.insert(id, format!("{:#}", explain_engine_error(error)));
         }
         found
     };
@@ -1206,8 +1207,18 @@ pub(super) fn resolve_declared_targets_with<'a>(
                     "link check could not read the active generation of {namespace}: {error}"
                 );
             }
+            // The first target carries the full error; the rest name it, so
+            // one failed read is not repeated for every link.
+            let mut first: Option<&str> = None;
             for (target, _) in inferred.drain(..) {
-                out.insert(target, TargetResolution::Failed(error.clone()));
+                let reason = match first {
+                    None => {
+                        first = Some(target);
+                        error.clone()
+                    }
+                    Some(first) => format!("active generation read failed; see {first}"),
+                };
+                out.insert(target, TargetResolution::Failed(reason));
             }
             // Nothing is left to resolve with it.
             0
