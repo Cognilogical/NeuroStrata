@@ -30988,6 +30988,19 @@ mod tests {
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "blocked", "{task}");
         assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        // The handler carries the call's session into the entry as a token.
+        let entry = task["history"]
+            .as_array()
+            .and_then(|h| h.last())
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(entry["via"], "action:pause", "{entry}");
+        assert_eq!(
+            entry["session_token"],
+            json!(crate::task::claim::history_token(Some("ses_a"))),
+            "{entry}"
+        );
+        assert!(entry.get("session").is_none(), "{entry}");
     }
 
     /// Task undo is a new step (issue #827): it restores status through the
