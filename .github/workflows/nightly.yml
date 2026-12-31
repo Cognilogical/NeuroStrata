@@ -17,6 +17,12 @@ on:
     # everyone else's on-the-hour crons.
     - cron: '17 6 * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and run nightly checks without publishing'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: nightly
@@ -221,6 +227,7 @@ jobs:
   publish:
     name: Publish nightly
     needs: [guard, build]
+    if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
