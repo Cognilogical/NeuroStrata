@@ -213,20 +213,21 @@ impl SemanticEvaluator {
         now: i64,
     ) -> Result<Vec<BehavioralRule>> {
         let own = self.namespace.as_str();
-        let listed = listed
+        let mut listed = listed
             .with_context(|| format!("could not list {} rows in '{own}'", RULE_MEMORY_TYPES[0]))?;
 
         let mut rows: Vec<SearchResult> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
         for namespace in self.rule_namespaces() {
             for memory_type in RULE_MEMORY_TYPES {
-                let Some(listing) = listed
+                let Some(at) = listed
                     .iter()
-                    .find(|l| l.namespace == namespace && l.memory_type == memory_type)
+                    .position(|l| l.namespace == namespace && l.memory_type == memory_type)
                 else {
                     anyhow::bail!("could not list {memory_type} rows in '{namespace}': the read did not cover them");
                 };
-                for row in &listing.rows {
+                // Take the rows out of the listing instead of copying them.
+                for row in std::mem::take(&mut listed[at].rows) {
                     // The replaced `search` call dropped retired, conflicting
                     // and registry rows before returning them, so `rule` rows
                     // keep that behaviour here. `guard_rule` rows were always
@@ -237,7 +238,7 @@ impl SemanticEvaluator {
                         continue;
                     }
                     if seen_ids.insert(row.id.clone()) {
-                        rows.push(row.clone());
+                        rows.push(row);
                     }
                 }
             }
