@@ -11816,16 +11816,7 @@ pub async fn handle_task_update(
             // row that already carries another holder's branch/worktree
             // attribution is left to the bare move below.
             let legacy_unscoped = from == Status::Open
-                && task.payload.metadata.get("task").is_some_and(|t| {
-                    t.get("claim").is_none()
-                        && (t
-                            .get("branch")
-                            .and_then(Value::as_str)
-                            .is_none_or(|s| s.trim().is_empty())
-                            || t.get("worktree")
-                                .and_then(Value::as_str)
-                                .is_none_or(|s| s.trim().is_empty()))
-                });
+                && claim::is_legacy_unscoped(task.payload.metadata.get("task"));
             if claiming
                 && caller_session.is_some()
                 && (from_blocked || unclaimed || legacy_unscoped)

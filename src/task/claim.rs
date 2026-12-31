@@ -532,6 +532,18 @@ pub fn is_unheld(task: Option<&Value>) -> bool {
         || read_claim(t).is_some_and(|c| !c.legacy && c.ended.is_some())
 }
 
+/// Whether `task` is a legacy row (no `claim` object) missing either
+/// compatibility scope field (`branch` or `worktree`, absent or blank).
+/// Moving such an `Open` row to `InProgress` takes a claim so the strict
+/// push gate can scope it (#1088).
+pub fn is_legacy_unscoped(task: Option<&Value>) -> bool {
+    let Some(t) = task else {
+        return false;
+    };
+    let view = legacy_view(t);
+    t.get("claim").is_none_or(Value::is_null) && (is_blank(view.branch) || is_blank(view.worktree))
+}
+
 /// Sets `assignee` alone: an assignment that does not change who holds the
 /// claim (a compatibility copy, not part of `claim`).
 pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {
@@ -3558,5 +3570,29 @@ mod tests {
         );
         assert_eq!(history[0]["ended"]["by"]["agent_id"], "sub-2");
         assert_eq!(history[0]["ended"]["reason"], "handed_over");
+    }
+
+    #[test]
+    fn is_legacy_unscoped_checks_absent_claim_and_blank_scope_fields() {
+        assert!(!is_legacy_unscoped(None));
+        assert!(is_legacy_unscoped(Some(&json!({"session_id": "s1"}))));
+        assert!(is_legacy_unscoped(Some(&json!({
+            "claim": null,
+            "branch": "main",
+            "worktree": "   "
+        }))));
+        assert!(is_legacy_unscoped(Some(&json!({
+            "branch": "",
+            "worktree": "/wt"
+        }))));
+        assert!(!is_legacy_unscoped(Some(&json!({
+            "branch": "main",
+            "worktree": "/wt"
+        }))));
+        assert!(!is_legacy_unscoped(Some(&json!({
+            "claim": { "holder": { "session_id": "s1" } },
+            "branch": "",
+            "worktree": ""
+        }))));
     }
 }

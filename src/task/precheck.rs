@@ -560,10 +560,18 @@ mod tests {
     #[tokio::test]
     async fn precheck_ignores_unnormalized_targets_on_auto_ingestor_and_qualified_rows() {
         let mock = crate::guard::testkit::MockStore::new();
-        for (id, metadata) in [
-            ("ns::src/lib.rs", serde_json::json!({})),
+        for (id, user_id, metadata) in [
+            ("ns::src/lib.rs", "auto-ingestor", serde_json::json!({})),
+            // Bare id with auto-ingestor user_id: only the user_id arm skips it.
+            (
+                "ingested-bare-doc",
+                "auto-ingestor",
+                serde_json::json!({ "related_to": ["src/lib.rs"] }),
+            ),
+            // Qualified id with non-ingestor user_id: only the `::` arm skips it.
             (
                 "ns::src/main.rs",
+                "alice",
                 serde_json::json!({ "related_to": ["src/lib.rs"] }),
             ),
         ] {
@@ -574,7 +582,7 @@ mod tests {
                 vec![0.0; 4],
                 crate::traits::MemoryPayload {
                     content: String::new(),
-                    user_id: "auto-ingestor".into(),
+                    user_id: user_id.into(),
                     memory_type: "file".into(),
                     agent_name: None,
                     location: String::new(),
