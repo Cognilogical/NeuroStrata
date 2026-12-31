@@ -100,11 +100,10 @@ pub(crate) async fn find(
             return SimilarTasks::Failed(LOOKUP_FAILED);
         }
     };
-    let readable = rows.into_iter().filter(|row| {
-        row.id != new_id
-            && crate::rebac::can_read_memory(principal, &row.payload.user_id, &row.payload.metadata)
+    let readable = pool(rows, new_id).into_iter().filter(|row| {
+        crate::rebac::can_read_memory(principal, &row.payload.user_id, &row.payload.metadata)
     });
-    let picked = pick_similar(query_norm, readable.take(SIMILAR_TASK_POOL).collect());
+    let picked = pick_similar(query_norm, readable.collect());
     if picked.is_empty() {
         return SimilarTasks::None;
     }
@@ -123,6 +122,15 @@ pub(crate) async fn find(
             })
             .collect(),
     )
+}
+
+/// The rows the lookup considers: the nearest [`SIMILAR_TASK_POOL`] other
+/// than the task just written, before the read check.
+fn pool(rows: Vec<RawDistanceCandidate>, new_id: &str) -> Vec<RawDistanceCandidate> {
+    rows.into_iter()
+        .filter(|row| row.id != new_id)
+        .take(SIMILAR_TASK_POOL)
+        .collect()
 }
 
 /// Cosine between the query and a candidate, from the Euclidean distance and
@@ -188,6 +196,26 @@ mod tests {
             },
             stored_norm: norm,
         }
+    }
+
+    #[test]
+    fn the_pool_is_ten_rows_without_the_new_task() {
+        let rows = (0..12)
+            .map(|i| candidate(&format!("t-{i:02}"), 0.0, Some(1.0)))
+            .collect();
+        let ids: Vec<String> = pool(rows, "t-03").into_iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), SIMILAR_TASK_POOL);
+        assert!(!ids.contains(&"t-03".to_string()));
+        assert_eq!(ids.last().map(String::as_str), Some("t-10"));
+        let rows = (0..12)
+            .map(|i| candidate(&format!("t-{i:02}"), 0.0, Some(1.0)))
+            .collect();
+        let ids: Vec<String> = pool(rows, "t-99").into_iter().map(|r| r.id).collect();
+        assert_eq!(
+            ids.last().map(String::as_str),
+            Some("t-09"),
+            "a new task outside the page"
+        );
     }
 
     #[test]

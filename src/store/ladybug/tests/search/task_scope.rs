@@ -175,6 +175,36 @@ async fn task_scope_sql_cut_before_filters_not_exhausted() {
 }
 
 #[tokio::test]
+async fn task_scope_drops_done_rows_before_the_sql_cut() {
+    let store = retired_test_store().await;
+    let near = vec![1.0, 0.0, 0.0, 0.0];
+    // limit 11 -> SQL fetches 110 rows. 120 done rows sit nearer than the one
+    // open task; only a query that drops them leaves room for it.
+    for i in 0..120 {
+        put_task_row(
+            &store,
+            &format!("t-done-{i:03}"),
+            near.clone(),
+            json!({"task": {"status": "done"}}),
+        )
+        .await;
+    }
+    put_task_row(
+        &store,
+        "t-open",
+        vec![0.9, 0.1, 0.0, 0.0],
+        json!({"task": {"status": "open"}}),
+    )
+    .await;
+    let rows = store
+        .nearest_by_raw_distance("probe", near, task_scope_query(11))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-open"]);
+}
+
+#[tokio::test]
 async fn task_row_still_eligible_applies_store_filters() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];

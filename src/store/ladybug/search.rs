@@ -1878,14 +1878,12 @@ pub struct HybridDomainSearchRequest<'a> {
     pub search_mode: crate::traits::SearchMode,
 }
 
-/// Memory types written with a zero vector. They describe where something
-/// lives, or record that a machine operation happened, not what it says, so
-/// they carry no meaning for a similarity search: directory ingestion's nodes,
-/// and the thalamic bus's sentinel and audit rows.
 /// The query condition that drops done task rows before a task query's
 /// LIMIT, so they never take a row of the page. A task's status has no column
-/// of its own yet; it lives in the metadata JSON, matched as text by
-/// [`crate::task::machine::Status::metadata_text`].
+/// of its own yet; it lives in the metadata JSON, matched as the compact text
+/// the store writes ([`crate::task::machine::Status::metadata_text`]). A row
+/// in another layout passes here and is dropped by the status check in
+/// [`raw_distance_row_passes`].
 pub(super) fn task_not_done_sql() -> String {
     format!(
         "(m.metadata IS NULL OR NOT m.metadata CONTAINS '{}')",
@@ -1893,6 +1891,10 @@ pub(super) fn task_not_done_sql() -> String {
     )
 }
 
+/// Memory types written with a zero vector. They describe where something
+/// lives, or record that a machine operation happened, not what it says, so
+/// they carry no meaning for a similarity search: directory ingestion's nodes,
+/// and the thalamic bus's sentinel and audit rows.
 pub(super) const STRUCTURAL_MEMORY_TYPES: [&str; 10] = [
     "directory",
     "file",

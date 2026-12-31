@@ -621,9 +621,7 @@ pub enum DedupCandidateScope {
     Procedure {
         trigger: String,
     },
-    /// Live task rows (`memory_type = 'task'`).
-    // Built only by tests until a caller uses the Task scope.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Live task rows (`memory_type = 'task'`) that are not done.
     Task,
 }
 

@@ -9526,17 +9526,30 @@ pub async fn task_create_with_delivery(
     {
         Ok((id, mut payload)) => {
             // The task is written first: the lookup only lists similar work
-            // and never stops the create.
-            let vector = emb.embed(&payload.content).await.unwrap_or_default();
-            let similar = similar_tasks::find(
-                store.as_ref(),
-                emb.as_ref(),
-                &namespace,
-                &id,
-                &vector,
-                &principal,
-            )
-            .await;
+            // and never stops the create. The title is embedded again only
+            // when the context or the lookup will use it.
+            let lookup_runs = similar_tasks::cutoff_applies_to(&emb.embedding_descriptor());
+            let vector = if include_context || lookup_runs {
+                emb.embed(&payload.content).await.unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "task_create: could not embed the title again");
+                    Vec::new()
+                })
+            } else {
+                Vec::new()
+            };
+            let similar = if lookup_runs {
+                similar_tasks::find(
+                    store.as_ref(),
+                    emb.as_ref(),
+                    &namespace,
+                    &id,
+                    &vector,
+                    &principal,
+                )
+                .await
+            } else {
+                similar_tasks::SimilarTasks::Failed(similar_tasks::MODEL_UNSUPPORTED)
+            };
             if !include_context {
                 let mut reply = json!({
                     "id": id,
@@ -49730,6 +49743,8 @@ mod tests {
     /// `fail_namespaces` is set. Everything else delegates.
     struct FaultStore {
         inner: Arc<dyn VectorStore>,
+        /// Fail the raw-distance lookup with this text.
+        fail_raw_distance: Option<String>,
         arm_list_failure_on_upsert: Option<String>,
         arm_list_failure_after_commit: bool,
         list_armed: std::sync::atomic::AtomicBool,
@@ -49790,6 +49805,7 @@ mod tests {
         fn new(inner: Arc<dyn VectorStore>) -> Self {
             FaultStore {
                 inner,
+                fail_raw_distance: None,
                 arm_list_failure_on_upsert: None,
                 arm_list_failure_after_commit: false,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
@@ -49823,6 +49839,19 @@ mod tests {
     impl VectorStore for FaultStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn nearest_by_raw_distance(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            query: crate::traits::RawDistanceQuery,
+        ) -> anyhow::Result<Vec<crate::traits::RawDistanceCandidate>> {
+            if let Some(message) = &self.fail_raw_distance {
+                anyhow::bail!("{message}");
+            }
+            self.inner
+                .nearest_by_raw_distance(namespace, vector, query)
+                .await
         }
         async fn active_generation_snapshot(
             &self,

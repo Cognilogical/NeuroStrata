@@ -40,8 +40,8 @@ fn unit(v: [f32; 4]) -> Vec<f32> {
     v.iter().map(|x| x / n).collect()
 }
 
-/// "alpha work" and its near copies point the same way; "beta work" is
-/// orthogonal to them.
+/// "alpha work" and its near copies point nearly the same way; "beta work" is
+/// orthogonal to "alpha work" and far below the cutoff from its copies.
 fn built_in() -> Arc<dyn Embedder> {
     let mut vectors = HashMap::new();
     vectors.insert("alpha work".to_string(), unit([1.0, 0.0, 0.0, 0.0]));
@@ -275,4 +275,76 @@ async fn an_empty_title_vector_gives_the_fixed_message() {
             "{vector:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_failed_lookup_creates_the_task_with_the_fixed_message() {
+    let inner = store_with_namespace("MyProj").await;
+    create_titled(&inner, "alpha work").await;
+    let failing: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        fail_raw_distance: Some("read timeout sentinel".to_string()),
+        ..FaultStore::new(inner.clone())
+    });
+    for include_context in [true, false] {
+        let reply = create(
+            &failing,
+            json!({"namespace": "MyProj", "title": "alpha work again", "include_context": include_context}),
+        )
+        .await;
+        let id = reply["id"].as_str().unwrap_or_else(|| panic!("{reply}"));
+        assert!(inner.get("MyProj", id).await.unwrap().is_some(), "stored");
+        assert_eq!(
+            reply["similar_tasks_error"],
+            json!(similar_tasks::LOOKUP_FAILED),
+            "{reply}"
+        );
+        assert!(reply.get("similar_tasks").is_none(), "{reply}");
+        assert!(!reply.to_string().contains("sentinel"), "{reply}");
+    }
+}
+
+/// Counts the embed calls of the model it wraps.
+struct CountingEmbedder {
+    inner: Arc<dyn Embedder>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Embedder for CountingEmbedder {
+    async fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.embed(text).await
+    }
+    fn dimensions(&self) -> usize {
+        self.inner.dimensions()
+    }
+    fn embedding_descriptor(&self) -> crate::traits::EmbeddingDescriptor {
+        self.inner.embedding_descriptor()
+    }
+}
+
+#[tokio::test]
+async fn another_model_without_context_embeds_the_title_once() {
+    let store = store_with_namespace("MyProj").await;
+    let counting = Arc::new(CountingEmbedder {
+        inner: emb(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let reply = handle_task_create(
+        json!({"namespace": "MyProj", "title": "alpha work", "include_context": false}),
+        counting.clone(),
+        store.clone(),
+    )
+    .await;
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert!(reply["id"].is_string(), "{reply}");
+    assert_eq!(
+        reply["similar_tasks_error"],
+        json!(similar_tasks::MODEL_UNSUPPORTED)
+    );
+    assert_eq!(
+        counting.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the write embeds"
+    );
 }
