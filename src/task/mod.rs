@@ -32219,6 +32219,35 @@ mod tests {
         assert_eq!(ended["by"]["session_id"], "unknown", "{task}");
     }
 
+    /// A stored assignee that is the incoming caller's own raw session id is
+    /// not printed in the takeover note: the old holder is named by its token.
+    #[tokio::test]
+    async fn a_takeover_note_never_prints_the_callers_own_raw_id() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "ses_b", "session_id": "ses_a" }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(stored_task(&store, &id).await["assignee"], "ses_b");
+        age_claim(&store, &id).await;
+        claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        let note = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str())
+            .find(|n| n.contains("took over a stale claim"))
+            .unwrap_or_else(|| panic!("no takeover note: {task}"))
+            .to_string();
+        let token = claim::opaque_session_token("ses_a");
+        assert!(note.contains(&token), "{note}");
+        assert!(!note.contains("by ses_b"), "{note}");
+    }
+
     #[tokio::test]
     async fn task_update_to_in_progress_writes_a_claim() {
         let store = store_with_namespace("MyProj").await;
