@@ -81,6 +81,8 @@ pub struct PerfReceipt {
     pub rss_after_mb: f64,
     pub peak_rss_mb: f64,
     pub rss_delta_mb: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedder_id: Option<String>,
     pub suites: Vec<SuiteReceipt>,
     pub comparison: Option<BaselineComparison>,
 }
@@ -299,39 +301,50 @@ fn suites_to_run(suite: BenchSuite) -> Vec<BenchSuite> {
     }
 }
 
-async fn run_ingest_suite(iterations: usize) -> SuiteReceipt {
+async fn run_ingest_suite(iterations: usize) -> anyhow::Result<SuiteReceipt> {
     use crate::parser::ingest::ingest_directory;
     use crate::parser::schema::ParserSchema;
 
-    let schema = ParserSchema::load(include_str!("schema.json")).expect("schema");
+    let schema = ParserSchema::load(include_str!("schema.json")).context("load parser schema")?;
     let dims = 64usize;
     let mut samples = Vec::new();
     let items_per_iter = 3usize;
     for _ in 0..iterations.max(1) {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = tempfile::tempdir().context("create ingest benchmark tempdir")?;
         let dir = tmp.path().join("src");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.rs"), "pub fn foo() { let x = 1; }\n").unwrap();
-        std::fs::write(dir.join("b.rs"), "pub struct Bar { pub y: i32 }\n").unwrap();
-        std::fs::write(dir.join("c.md"), "# Title\n\nSome docs.\n").unwrap();
+        std::fs::create_dir_all(&dir).context("create ingest benchmark src dir")?;
+        std::fs::write(dir.join("a.rs"), "pub fn foo() { let x = 1; }\n")
+            .context("write ingest fixture a.rs")?;
+        std::fs::write(dir.join("b.rs"), "pub struct Bar { pub y: i32 }\n")
+            .context("write ingest fixture b.rs")?;
+        std::fs::write(dir.join("c.md"), "# Title\n\nSome docs.\n")
+            .context("write ingest fixture c.md")?;
         let store_path = tmp.path().join("store");
-        let store =
-            crate::store::ladybug::LadybugStore::for_testing(&store_path, dims).expect("store");
+        let store = crate::store::ladybug::LadybugStore::for_testing(&store_path, dims)
+            .context("open ingest benchmark store")?;
         let store: std::sync::Arc<dyn crate::traits::VectorStore> = std::sync::Arc::new(store);
-        store.init("bench").await.expect("init bench namespace");
+        store
+            .init("bench")
+            .await
+            .context("init ingest benchmark namespace")?;
         let embedder: std::sync::Arc<dyn crate::traits::Embedder> =
             std::sync::Arc::new(BenchEmbedder::new(dims));
         let start = Instant::now();
         ingest_directory(&dir, &schema, embedder, store, "bench", None, &[])
             .await
-            .expect("ingest benchmark directory");
+            .context("ingest benchmark directory")?;
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         samples.push(ms);
     }
-    compute_suite_receipt("ingest", iterations.max(1), items_per_iter, &samples)
+    Ok(compute_suite_receipt(
+        "ingest",
+        iterations.max(1),
+        items_per_iter,
+        &samples,
+    ))
 }
 
-async fn run_embed_suite(iterations: usize) -> SuiteReceipt {
+async fn run_embed_suite(iterations: usize) -> anyhow::Result<SuiteReceipt> {
     let embedder = BenchEmbedder::new(64);
     let texts: Vec<String> = (0..32)
         .map(|i| format!("function number {} does work", i))
@@ -339,11 +352,19 @@ async fn run_embed_suite(iterations: usize) -> SuiteReceipt {
     let mut samples = Vec::new();
     for _ in 0..iterations.max(1) {
         let start = Instant::now();
-        let _ = embedder.embed_batch(&texts).await;
+        embedder
+            .embed_batch(&texts)
+            .await
+            .context("embed benchmark failed")?;
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         samples.push(ms);
     }
-    compute_suite_receipt("embed", iterations.max(1), 32, &samples)
+    Ok(compute_suite_receipt(
+        "embed",
+        iterations.max(1),
+        32,
+        &samples,
+    ))
 }
 
 async fn run_lexical_suite(iterations: usize) -> SuiteReceipt {
@@ -362,22 +383,22 @@ async fn run_lexical_suite(iterations: usize) -> SuiteReceipt {
     compute_suite_receipt("lexical", iterations.max(1), items, &samples)
 }
 
-async fn run_sparql_suite(iterations: usize) -> SuiteReceipt {
+async fn run_sparql_suite(iterations: usize) -> anyhow::Result<SuiteReceipt> {
     use crate::rdf::sparql::{execute_sparql_query_with_config, get_sparql_config};
     use sparesults::QueryResultsFormat;
 
     let dims = 8usize;
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = tempfile::tempdir().context("create sparql benchmark tempdir")?;
     let store = crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("store"), dims)
-        .expect("store");
+        .context("open sparql benchmark store")?;
     crate::traits::VectorStore::init(&store, "bench")
         .await
-        .expect("init sparql bench namespace");
+        .context("init sparql benchmark namespace")?;
     let config = get_sparql_config();
     let mut samples = Vec::new();
     for _ in 0..iterations.max(1) {
         let start = Instant::now();
-        let _ = execute_sparql_query_with_config(
+        execute_sparql_query_with_config(
             &store,
             "bench",
             "SELECT ?s WHERE { ?s ?p ?o }",
@@ -386,45 +407,66 @@ async fn run_sparql_suite(iterations: usize) -> SuiteReceipt {
             false,
             config.clone(),
         )
-        .await;
+        .await
+        .map_err(|e| anyhow::anyhow!("sparql benchmark failed: {e}"))?;
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         samples.push(ms);
     }
-    compute_suite_receipt("sparql", iterations.max(1), 1, &samples)
+    Ok(compute_suite_receipt(
+        "sparql",
+        iterations.max(1),
+        1,
+        &samples,
+    ))
 }
 
-async fn run_gate_suite(iterations: usize) -> SuiteReceipt {
+async fn run_gate_suite(iterations: usize) -> anyhow::Result<SuiteReceipt> {
     use crate::task::gate;
     use std::sync::Arc;
 
     let dims = 8usize;
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = tempfile::tempdir().context("create gate benchmark tempdir")?;
     let store = crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("store"), dims)
-        .expect("store");
+        .context("open gate benchmark store")?;
     let store: Arc<dyn crate::traits::VectorStore> = Arc::new(store);
-    let _ = store.init("bench").await;
+    store
+        .init("bench")
+        .await
+        .context("init gate benchmark namespace")?;
     let mut samples = Vec::new();
     for _ in 0..iterations.max(1) {
         let start = Instant::now();
-        let _ = gate::run(&store, "bench").await;
+        gate::run(&store, "bench")
+            .await
+            .map_err(|e| anyhow::anyhow!("gate benchmark failed: {e}"))?;
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         samples.push(ms);
     }
-    compute_suite_receipt("gate", iterations.max(1), 1, &samples)
+    Ok(compute_suite_receipt(
+        "gate",
+        iterations.max(1),
+        1,
+        &samples,
+    ))
 }
 
 pub async fn run_benchmarks(cfg: &BenchConfig) -> anyhow::Result<PerfReceipt> {
     let rss_before = crate::procmem::sample();
     let iterations = cfg.iterations.max(1);
+    let requested_suites = suites_to_run(cfg.suite);
+    let embedder_id = requested_suites
+        .iter()
+        .any(|s| matches!(s, BenchSuite::Embed | BenchSuite::Ingest))
+        .then(|| "bench-cpu-hash-trigram".to_string());
 
     let mut suites = Vec::new();
-    for s in suites_to_run(cfg.suite) {
+    for s in requested_suites {
         let sr = match s {
-            BenchSuite::Ingest => run_ingest_suite(iterations).await,
-            BenchSuite::Embed => run_embed_suite(iterations).await,
+            BenchSuite::Ingest => run_ingest_suite(iterations).await?,
+            BenchSuite::Embed => run_embed_suite(iterations).await?,
             BenchSuite::Lexical => run_lexical_suite(iterations).await,
-            BenchSuite::Sparql => run_sparql_suite(iterations).await,
-            BenchSuite::Gate => run_gate_suite(iterations).await,
+            BenchSuite::Sparql => run_sparql_suite(iterations).await?,
+            BenchSuite::Gate => run_gate_suite(iterations).await?,
             BenchSuite::All => unreachable!(),
         };
         suites.push(sr);
@@ -449,6 +491,7 @@ pub async fn run_benchmarks(cfg: &BenchConfig) -> anyhow::Result<PerfReceipt> {
         rss_after_mb: mb(rss_after.rss_bytes),
         peak_rss_mb: mb(rss_after.peak_bytes),
         rss_delta_mb: mb(rss_after.rss_bytes) - mb(rss_before.rss_bytes),
+        embedder_id,
         suites,
         comparison: None,
     };
@@ -532,6 +575,7 @@ mod tests {
             rss_after_mb: 0.0,
             peak_rss_mb: 0.0,
             rss_delta_mb: 0.0,
+            embedder_id: None,
             suites: vec![SuiteReceipt {
                 name: "ingest".into(),
                 iterations: 1,
@@ -595,6 +639,7 @@ mod tests {
             rss_after_mb: 0.0,
             peak_rss_mb: 0.0,
             rss_delta_mb: 0.0,
+            embedder_id: None,
             suites: vec![SuiteReceipt {
                 name: "ingest".into(),
                 iterations: 1,
@@ -630,6 +675,7 @@ mod tests {
             rss_after_mb: 0.0,
             peak_rss_mb: 0.0,
             rss_delta_mb: 0.0,
+            embedder_id: None,
             suites: vec![],
             comparison: None,
         };
@@ -717,6 +763,7 @@ mod tests {
             rss_after_mb: 0.0,
             peak_rss_mb: 0.0,
             rss_delta_mb: 0.0,
+            embedder_id: None,
             suites: vec![SuiteReceipt {
                 name: "ingest".into(),
                 iterations: 1,

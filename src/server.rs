@@ -1092,6 +1092,26 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                         }
                     }
 
+                    if !is_error
+                        && error_response.is_none()
+                        && !matches!(
+                            name,
+                            "neurostrata_list_namespaces"
+                                | "neurostrata_add_memory"
+                                | "neurostrata_get_memory"
+                                | "neurostrata_get_snapshot"
+                                | "neurostrata_search_memory"
+                                | "neurostrata_rebuild_lexical_index"
+                                | "neurostrata_rebuild_communities"
+                                | "neurostrata_find_duplicate_candidates"
+                                | "neurostrata_supersede_memory"
+                                | "neurostrata_task_complete"
+                                | "neurostrata_session_report"
+                        )
+                    {
+                        is_error = tool_reply_indicates_error(&result_text);
+                    }
+
                     // Spec §6 R6: record ONE post-dispatch receipt for every
                     // in-scope graph/ontology tool, derived from the REAL
                     // outcome the handler just returned — never a hardcoded
@@ -1356,6 +1376,41 @@ async fn _with_watch_inner(call: McpCall) -> Value {
         ))
         .unwrap_or_else(|_| serde_json::json!({})),
     }
+}
+
+/// Shared fallback MCP error classifier for tool handlers that still return
+/// `String` rather than `Result<String, String>`. Matches structured JSON
+/// error envelopes (`"ok": false`, `"status": "failed"|"error"`, or a
+/// non-null top-level `"error"` when `"ok"` is not `true`) and plain-text
+/// error prefixes emitted by task/memory/mesh handlers.
+fn tool_reply_indicates_error(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            if map.get("ok").and_then(Value::as_bool) == Some(false) {
+                return true;
+            }
+            if matches!(
+                map.get("status").and_then(Value::as_str),
+                Some("failed") | Some("error")
+            ) {
+                return true;
+            }
+            if map.get("ok").and_then(Value::as_bool) != Some(true)
+                && map.get("error").is_some_and(|e| !e.is_null())
+            {
+                return true;
+            }
+            return false;
+        }
+    }
+    trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("ERROR [")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("Error ")
+        || trimmed.starts_with("BLOCKED (")
+        || trimmed.starts_with("Failed to ")
+        || trimmed.starts_with("error:")
 }
 
 /// Pointer-read operations whose caller-facing output exposes data-pointer
@@ -13266,12 +13321,9 @@ pub(crate) async fn handle_export_wasm_snapshot(
         }
     }
     serde_json::json!({
-        "ok": true,
-        "namespace": namespace,
-        "doc_count": 0,
-        "edge_count": 0,
-        "docs": [],
-        "edges": [],
+        "ok": false,
+        "unsupported": true,
+        "error": "export_wasm_snapshot requires LadybugStore backend",
     })
     .to_string()
 }
@@ -18410,6 +18462,87 @@ mod tests {
             assert!(
                 ok_resp["result"].get("isError").is_none(),
                 "successful search must omit isError: {ok_resp}"
+            );
+        }
+
+        #[tokio::test]
+        async fn tools_call_remaining_handlers_set_is_error_on_failure_and_omit_on_success() {
+            let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let bus = Arc::new(ThalamicBus::new(16));
+
+            let tax_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_taxonomy",
+                serde_json::json!({}),
+            )
+            .await;
+            assert_eq!(
+                tax_resp["result"]["isError"], true,
+                "taxonomy error must set isError: {tax_resp}"
+            );
+
+            let wasm_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_export_wasm_snapshot",
+                serde_json::json!({"namespace": "ns"}),
+            )
+            .await;
+            assert_eq!(
+                wasm_resp["result"]["isError"], true,
+                "unsupported export_wasm_snapshot must set isError: {wasm_resp}"
+            );
+            assert!(
+                text_of(&wasm_resp).contains("\"unsupported\":true"),
+                "unsupported flag must be returned: {wasm_resp}"
+            );
+
+            let distill_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_distill",
+                serde_json::json!({"namespace": "ns", "session_dir": "does-not-exist-xyz"}),
+            )
+            .await;
+            assert_eq!(
+                distill_resp["result"]["isError"], true,
+                "distill missing explicit session_dir must set isError: {distill_resp}"
+            );
+
+            let task_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_task_get",
+                serde_json::json!({"namespace": "ns"}),
+            )
+            .await;
+            assert_eq!(
+                task_resp["result"]["isError"], true,
+                "task_get missing id must set isError: {task_resp}"
+            );
+
+            let ok_resp = call(
+                store,
+                ingests,
+                bus,
+                None,
+                "neurostrata_storage_status",
+                serde_json::json!({}),
+            )
+            .await;
+            assert!(
+                ok_resp["result"].get("isError").is_none(),
+                "successful storage_status must omit isError: {ok_resp}"
             );
         }
 
@@ -36819,6 +36952,10 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
     let namespace = crate::server::resolve_namespace(&store, &namespace_raw).await;
 
     // J22 path containment.
+    let explicit_session_dir = arguments
+        .get("session_dir")
+        .and_then(|v| v.as_str())
+        .is_some();
     let session_dir = arguments
         .get("session_dir")
         .and_then(|v| v.as_str())
@@ -36870,8 +37007,11 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
             .filter(|p| p.is_file())
             .collect(),
         Err(e) => {
-            tracing::warn!("handle_distill read_dir failed for {}: {e}", path.display());
-            Vec::new()
+            if !explicit_session_dir && e.kind() == std::io::ErrorKind::NotFound {
+                Vec::new()
+            } else {
+                return format!("ERROR: failed to read session_dir '{}': {}", session_dir, e);
+            }
         }
     };
     files.sort();
@@ -36880,8 +37020,11 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
         let content = match std::fs::read_to_string(&file) {
             Ok(c) => c,
             Err(e) => {
-                tracing::warn!("handle_distill failed to read {}: {e}", file.display());
-                continue;
+                return format!(
+                    "ERROR: failed to read session log '{}': {}",
+                    file.display(),
+                    e
+                );
             }
         };
         for (line_no, line) in content.lines().enumerate() {
