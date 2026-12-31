@@ -298,6 +298,9 @@ async fn task_setup_deduplicates_readable_hits_across_widening_rounds() {
 
     let store: Arc<dyn VectorStore> = Arc::new(FaultStore {
         report_window_filled: true,
+        // Rounds of 12 and 48 rows run; the round of 192 fails, so the reply
+        // shows the second round ran and re-read the first round's rows.
+        fail_search_over_limit: Some(48),
         ..FaultStore::new(base)
     });
     let bob = setup_reply_for_reader(&store, &root, "bob").await;
@@ -308,6 +311,17 @@ async fn task_setup_deduplicates_readable_hits_across_widening_rounds() {
     );
 
     let (similar, conflicts) = suggested_rule_page(&bob);
+    let suggestion = bob["suggested_rules"]
+        .as_array()
+        .expect("suggested rules")
+        .iter()
+        .find(|r| r["content"].as_str() == Some(JS_SUGGESTED_RULE))
+        .expect("the suggestion");
+    let error = suggestion["similarity_error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("injected search failure"),
+        "a third round ran: {bob}"
+    );
     assert_eq!(
         similar.len(),
         2,
