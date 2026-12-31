@@ -96,6 +96,54 @@ async fn a_failed_write_is_not_acknowledged_and_a_replay_is_harmless() {
     assert_eq!(task_of(&f.store, "t-1").await, before);
 }
 
+/// A handover whose save fails for one claim lists that claim under the
+/// error only: no `handed_over` entry for it, and its holder stays put,
+/// while the claim that saved is listed and moved.
+#[tokio::test]
+async fn a_failed_handover_save_gets_no_handed_over_entry() {
+    let f = fixture().await;
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+    seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
+    let flaky = Arc::new(FlakyStore {
+        inner: f.store.clone(),
+        fail_writes: AtomicBool::new(false),
+        fail_list: AtomicBool::new(false),
+        fail_write_id: std::sync::Mutex::new(None),
+        fail_list_global: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store: Arc<dyn VectorStore> = flaky.clone();
+    let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
+    let reply = handle_session_event_at(end, store.clone(), "admin", NOW + 5).await;
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+
+    *flaky.fail_write_id.lock().unwrap() = Some("t-2".to_string());
+    let mut start = event("start", "ses-c", &f.root());
+    start["replaces"] = json!("ses-a");
+    let start = SessionEvent::from_json(&start);
+    let reply = handle_session_event_at(start.clone(), store.clone(), "admin", NOW + 6).await;
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("t-2"), "{reply}");
+    let did = reply["did"].as_array().unwrap();
+    assert!(!did.iter().any(|e| e["task_id"] == "t-2"), "{reply}");
+    let saved: Vec<_> = did.iter().filter(|e| e["task_id"] == "t-1").collect();
+    assert_eq!(saved.len(), 1, "{reply}");
+    assert_eq!(saved[0]["action"], "handed_over", "{reply}");
+    assert!(saved[0].get("signed").is_none(), "{reply}");
+    assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
+    assert_eq!(claim_of(&f.store, "t-2").await.holder.session_id, "ses-a");
+
+    // The replay moves the claim that failed, and lists it once.
+    *flaky.fail_write_id.lock().unwrap() = None;
+    let reply = handle_session_event_at(start, store, "admin", NOW + 7).await;
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    let did = reply["did"].as_array().unwrap();
+    let moved: Vec<_> = did.iter().filter(|e| e["task_id"] == "t-2").collect();
+    assert_eq!(moved.len(), 1, "{reply}");
+    assert_eq!(moved[0]["action"], "handed_over", "{reply}");
+    assert!(!did.iter().any(|e| e["task_id"] == "t-1"), "{reply}");
+    assert_eq!(claim_of(&f.store, "t-2").await.holder.session_id, "ses-c");
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn a_clear_hands_over_a_subagent_claim_with_no_folder_recorded() {
