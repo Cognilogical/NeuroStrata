@@ -346,9 +346,12 @@ fn obligation_carried(metadata: &Value, memories: &[SearchResult], now: i64) -> 
 }
 
 pub fn task_status(result: &SearchResult) -> Status {
-    result
-        .payload
-        .metadata
+    task_status_of(&result.payload.metadata)
+}
+
+/// A task row's status from its metadata: absent or unknown reads as open.
+pub fn task_status_of(metadata: &Value) -> Status {
+    metadata
         .get("task")
         .and_then(|t| t.get("status"))
         .and_then(|s| s.as_str())
