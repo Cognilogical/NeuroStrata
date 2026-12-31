@@ -1,5 +1,9 @@
 [workspace]
 members = ["crates/neurostrata-core", "crates/neurostrata-wasm", "crates/ontobug"]
+# Edition 2024 makes resolver 3 the default, which silently changes feature
+# unification for this workspace. Pin 2 so the migration is a syntax/lint
+# change only and dependency feature sets stay what they were.
+resolver = "2"
 
 [package]
 name = "neurostrata-mcp"
