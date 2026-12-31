@@ -116,5 +116,4 @@ Both ports are documented executive-port surface (`TaskSummaryRow { id, payload 
 The workspace moved from Rust edition 2021 to edition 2024. The provider and
 kernel-port traits above (`Embedder`, `VectorStore`, `JudgmentProvider`,
 `TaskStore`, `OntologyStore`) keep their exact signatures, so out-of-tree
-implementations compile unchanged. `src/traits.rs` differs by the reformat and by
-`unsafe` blocks around the environment mutations in its inline tests.
+implementations compile unchanged. `src/traits.rs` differs by the reformat alone.

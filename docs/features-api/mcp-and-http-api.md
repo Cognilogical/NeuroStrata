@@ -274,9 +274,9 @@ The exact-copy reuse link now compare-and-swaps on the reused row's content and 
 
 The workspace moved from Rust edition 2021 to edition 2024. The tool surface in
 this document is unchanged: no tool name, argument, reply field, gate outcome or
-HTTP route moved. The change is visible only in source form — every
+HTTP route moved. The source changed: every
 `std::env::set_var` / `remove_var` call site sits inside an `unsafe` block, the
 handful of returned `impl Trait` values carry explicit `use<..>` capture bounds,
-identifiers that collided with the newly reserved `gen` keyword were renamed, and
-the tree is formatted with rustfmt's 2024 style edition. `src/server.rs` and
-`src/daemon.rs` differ from the previous revision by those edits alone.
+identifiers that collided with the newly reserved `gen` keyword were renamed,
+nested `if`s were merged into `let` chains and other lint fixes applied, and the
+tree is formatted with rustfmt's 2024 style edition.

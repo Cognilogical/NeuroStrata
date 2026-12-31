@@ -102,7 +102,7 @@ Source of truth: `src/workflow/connector.rs` and `src/workflow/machine.rs`.
 ## Verification Note — Rust Edition 2024
 
 The workspace moved from Rust edition 2021 to edition 2024. `src/workflow/connector.rs`
-and `src/workflow/machine.rs` differ from the previous revision by the reformat
-alone, so the `WorkflowConnector` trait, the `WorkflowStage` transition table and
-connector resolution keep the shapes documented above. A third-party connector
-written against the earlier revision compiles unchanged.
+and `src/workflow/machine.rs` are reformatted and have nested `if`s merged and
+other lint fixes, so the `WorkflowConnector` trait, the `WorkflowStage` transition
+table and connector resolution keep the shapes documented above. A third-party
+connector written against the earlier revision compiles unchanged.

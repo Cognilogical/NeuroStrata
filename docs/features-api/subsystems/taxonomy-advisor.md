@@ -50,5 +50,6 @@ Migration conflict/failure details are recorded through central report helpers t
 ## Verification Note — Rust Edition 2024
 
 The workspace moved from Rust edition 2021 to edition 2024. `src/rdf/taxonomy.rs`
-differs from the previous revision by the reformat alone: the SKOS concept graph,
-disjointness handling and the SME frontier `advise` scoring above are unchanged.
+is reformatted and has nested `if`s merged into `let` chains and other lint fixes;
+the SKOS concept graph, disjointness handling and the SME frontier `advise`
+scoring above are unchanged.
