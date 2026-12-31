@@ -494,9 +494,22 @@ mod tests {
     #[tokio::test]
     async fn precheck_blocks_a_raw_target_that_resolves_to_a_materialized_id() {
         let mock = crate::guard::testkit::MockStore::new();
-        for (id, metadata) in [
-            ("ns::3::src/x.rs", serde_json::json!({})),
-            ("rule-1", serde_json::json!({ "governs": ["src/x.rs"] })),
+        for (id, user_id, memory_type, metadata) in [
+            (
+                "ns::3::src/x.rs",
+                "auto-ingestor",
+                "file",
+                serde_json::json!({}),
+            ),
+            // Legacy exact_edge_targets without vault_source: normalization
+            // preserves the target un-rewritten, while classify_target still
+            // enforces AC4 so the resolvable raw target blocks completion.
+            (
+                "rule-1",
+                "alice",
+                "rule",
+                serde_json::json!({ "governs": ["src/x.rs"], "exact_edge_targets": true }),
+            ),
         ] {
             crate::traits::VectorStore::upsert(
                 &mock,
@@ -505,8 +518,8 @@ mod tests {
                 vec![0.0; 4],
                 crate::traits::MemoryPayload {
                     content: String::new(),
-                    user_id: "auto-ingestor".into(),
-                    memory_type: "file".into(),
+                    user_id: user_id.into(),
+                    memory_type: memory_type.into(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
