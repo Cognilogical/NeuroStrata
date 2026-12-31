@@ -17,6 +17,7 @@ pub mod precheck;
 pub mod push_namespaces;
 pub mod receipt;
 mod receipt_renewal;
+mod replacement;
 pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;
@@ -24,6 +25,10 @@ mod rule_reread;
 mod ruling_text;
 pub mod session_events;
 
+use replacement::refuse_write_to_replaced;
+pub(crate) use replacement::{
+    changed_while_read, lock_task_supersede, refuse_other_row, replaced_by,
+};
 pub(crate) use rule_reread::GoldenRule;
 use rule_reread::{reread_public_golden_rules, RereadRules, RuleFields};
 use ruling_text::ruling_nudge;
@@ -853,7 +858,10 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
         let statuses = task_statuses(&rows);
         let committed = committed_follow_ups(&rows);
         for row in rows {
-            if !follow_up_is_staged(&row.payload) || row.payload.metadata.get("task").is_none() {
+            if !follow_up_is_staged(&row.payload)
+                || row.payload.metadata.get("task").is_none()
+                || replacement::takes_no_work(&row.payload.metadata)
+            {
                 continue;
             }
             let ready = committed.contains(&row.id)
@@ -863,7 +871,8 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
                 continue;
             }
             match activate_staged_follow_up(store, &namespace, &row.id).await {
-                Ok(()) => activated.push(row.id),
+                Ok(true) => activated.push(row.id),
+                Ok(false) => {}
                 Err(e) => {
                     tracing::warn!("follow-up activation failed for {}: {}", row.id, e);
                     pending = true;
@@ -876,12 +885,13 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
 
 /// Clears the staged flag and returns a parked child to open work. The vector
 /// is reused -- activation changes metadata, not the title -- and the lock
-/// serialises with a completion still rolling the child back.
+/// serialises with a completion still rolling the child back. `false` when
+/// the row, read under the lock, needs nothing: no longer staged, or replaced.
 async fn activate_staged_follow_up(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let lock = claim_lock(id);
     let _guard = lock.lock().await;
     let (vector, mut payload) = store
@@ -889,8 +899,10 @@ async fn activate_staged_follow_up(
         .await
         .map_err(|e| format!("could not read follow-up {}: {}", id, e))?
         .ok_or_else(|| format!("follow-up {} no longer exists", id))?;
-    if !follow_up_is_staged(&payload) {
-        return Ok(());
+    // A replaced follow-up is history: its replacement carries the work, so
+    // the old row takes no write.
+    if !follow_up_is_staged(&payload) || replacement::takes_no_work(&payload.metadata) {
+        return Ok(false);
     }
     if let Some(obj) = payload.metadata.as_object_mut() {
         if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
@@ -915,7 +927,7 @@ async fn activate_staged_follow_up(
     store
         .upsert(namespace, id, vector, payload)
         .await
-        .map(|_| ())
+        .map(|_| true)
         .map_err(|e| format!("could not write follow-up {}: {}", id, e))
 }
 
@@ -5439,11 +5451,8 @@ async fn in_progress_task(
             return Err(());
         }
     };
-    let now = chrono::Utc::now().timestamp();
-    let expired = payload
-        .metadata
-        .get("valid_to")
-        .is_some_and(|v| !v.is_null() && v.as_i64().unwrap_or(0) <= now);
+    // Retired by an expiry or by a replacement named in `superseded_by`.
+    let expired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
     let task = Task {
         id: id.to_string(),
         payload,
@@ -9191,15 +9200,24 @@ async fn record_graph_query_inner(
         };
         if let Some(r) = rows
             .iter()
-            .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
+            .filter(|r| {
+                gate::is_task(r)
+                    && !replacement::takes_no_work(&r.payload.metadata)
+                    && gate::task_status(r) == Status::InProgress
+            })
             .min_by(|a, b| a.id.cmp(&b.id))
         {
             let lock = claim_lock(&r.id);
             let _guard = lock.lock().await;
             if let Ok(Some((vec, mut payload))) = store.get(&ns, &r.id).await {
+                // Re-check under the lock: the task may have left in_progress,
+                // or been replaced. A replaced row is history and takes no count.
+                let replaced = replacement::takes_no_work(&payload.metadata);
                 let obj = task_obj_mut(&mut payload);
-                // Re-check under the lock: the task may have left in_progress.
-                if obj.get("status").and_then(Value::as_str) == Some(Status::InProgress.as_str()) {
+                if !replaced
+                    && obj.get("status").and_then(Value::as_str)
+                        == Some(Status::InProgress.as_str())
+                {
                     let count = obj
                         .get("graph_queries_count")
                         .and_then(|v| v.as_i64())
@@ -10817,6 +10835,13 @@ pub async fn task_claim_with_delivery(
         Err(e) => return e,
     };
     let id = task.id.clone();
+    // A replaced row names its replacement before any other refusal.
+    let read_at = chrono::Utc::now().timestamp();
+    if let Some(refused) =
+        refuse_write_to_replaced(&store, &namespace, &id, &task.payload, read_at, "Claim").await
+    {
+        return refused;
+    }
     // A follow-up is uncommitted until its parent's completion saves Done
     // with the child on its commit list. Refuse the claim rather than let a
     // worker pick up a row a failed completion may delete. The commit list,
@@ -11546,6 +11571,20 @@ pub async fn handle_task_update(
         Err(e) => return e,
     };
     let id = task.id.clone();
+    // The supersede closed this row: every write, a note or a release
+    // included, belongs on the replacement. Checked before the holder check,
+    // whose refusal would send the caller to wait for a task that is history.
+    let verb = if target == Some(Status::InProgress) && task.status() != Status::InProgress {
+        "Claim"
+    } else {
+        "Update"
+    };
+    let read_at = chrono::Utc::now().timestamp();
+    if let Some(refused) =
+        refuse_write_to_replaced(&store, &namespace, &id, &task.payload, read_at, verb).await
+    {
+        return refused;
+    }
     // A staged follow-up can still be deleted by its parent's rollback. Refuse
     // every mutation until that completion commits, so an update cannot turn
     // a child into active work (or a claimed row) underneath a rollback.
@@ -13095,6 +13134,24 @@ pub async fn handle_task_complete(
         .await
         .map_err(|e| format!("ERROR: could not load task '{}': {}", effective_id, e))?
     {
+        // Only a task row is checked for a replacement here; any other row
+        // keeps main's refusal below.
+        let replaced = if early_payload.memory_type == "task" {
+            refuse_write_to_replaced(
+                &store,
+                &namespace,
+                &effective_id,
+                &early_payload,
+                early_now,
+                "Complete",
+            )
+            .await
+        } else {
+            None
+        };
+        if let Some(refused) = replaced {
+            return Err(refused);
+        }
         if let Some(why) = claim::refuse_non_holder(
             early_payload.metadata.get("task").unwrap_or(&Value::Null),
             arg_str(&args, "session_id"),
@@ -13126,6 +13183,21 @@ pub async fn handle_task_complete(
 
     let (task, vector) = load_task(&store, &namespace, &id).await?;
     let id = task.id.clone();
+    // Checked again under the lock: a supersede may have closed the row since
+    // the early read.
+    let locked_at = chrono::Utc::now().timestamp();
+    if let Some(refused) = refuse_write_to_replaced(
+        &store,
+        &namespace,
+        &id,
+        &task.payload,
+        locked_at,
+        "Complete",
+    )
+    .await
+    {
+        return Err(refused);
+    }
     if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
         return Err(format!(
             "ERROR: task {} is a staged follow-up of {} and cannot be completed until that completion commits.",
@@ -17979,6 +18051,7 @@ pub async fn import_beads(
 #[cfg(test)]
 mod tests {
     mod delivery_hook_tests;
+    mod replacement_tests;
     mod restricted_non_rule_tests;
     mod ruling_nudge_text_tests;
     mod search_failed_tests;

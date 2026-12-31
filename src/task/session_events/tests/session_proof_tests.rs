@@ -350,13 +350,9 @@ async fn a_failed_rules_read_still_writes_the_handover_proof() {
     let now = chrono::Utc::now().timestamp();
     let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
     assert_eq!(ended["skipped"], Value::Null, "{ended}");
-    let flaky: Arc<dyn VectorStore> = Arc::new(FlakyStore {
-        inner: f.store.clone(),
-        fail_writes: AtomicBool::new(false),
-        fail_list: AtomicBool::new(false),
-        fail_write_id: std::sync::Mutex::new(None),
-        fail_list_global: AtomicBool::new(true),
-    });
+    let flaky = FlakyStore::over(f.store.clone());
+    flaky.fail_list_global.store(true, Ordering::SeqCst);
+    let flaky: Arc<dyn VectorStore> = Arc::new(flaky);
     let mut start = event("start", "ses-b", &f.root());
     start["replaces"] = json!("ses-a");
     start["replaced_ended"] = json!(true);

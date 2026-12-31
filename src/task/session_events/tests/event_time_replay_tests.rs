@@ -369,13 +369,8 @@ async fn a_partial_write_failure_lands_the_rest_on_replay() {
     let f = fixture().await;
     seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
     seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-    let flaky = Arc::new(FlakyStore {
-        inner: f.store.clone(),
-        fail_writes: AtomicBool::new(false),
-        fail_list: AtomicBool::new(false),
-        fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
-        fail_list_global: std::sync::atomic::AtomicBool::new(false),
-    });
+    let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+    *flaky.fail_write_id.lock().unwrap() = Some("t-2".to_string());
     let store: Arc<dyn VectorStore> = flaky.clone();
     let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
     let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
@@ -410,13 +405,8 @@ async fn a_partial_end_retry_keeps_the_handoff_on_the_original_target() {
     let f = fixture().await;
     seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
     seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-    let flaky = Arc::new(FlakyStore {
-        inner: f.store.clone(),
-        fail_writes: AtomicBool::new(false),
-        fail_list: AtomicBool::new(false),
-        fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
-        fail_list_global: std::sync::atomic::AtomicBool::new(false),
-    });
+    let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+    *flaky.fail_write_id.lock().unwrap() = Some("t-2".to_string());
     let store: Arc<dyn VectorStore> = flaky.clone();
     let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
     let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
