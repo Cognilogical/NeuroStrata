@@ -908,6 +908,18 @@ pub(crate) enum TaskCommands {
         /// bypasses the daemon and the lock; `namespace` is ignored.
         #[arg(long)]
         self_test: bool,
+
+        /// Gate this commit instead of the checkout: the doc gate takes the
+        /// changed paths and added lines only from the committed range ending
+        /// at it, and runs its file checks on that commit's own docs/ folder.
+        /// The pre-push hook passes each pushed ref's commit (#1076).
+        #[arg(long)]
+        rev: Option<String>,
+
+        /// The local ref being pushed (`refs/heads/<branch>`): its branch
+        /// scopes the in-progress claim check and names the upstream.
+        #[arg(long = "ref", requires = "rev")]
+        git_ref: Option<String>,
     },
 
     /// The gate as an advisory report: violations, staleness, counts. Always exits 0
@@ -3556,6 +3568,39 @@ fn skip_gate_value_skips(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// The full commit id `rev` names in `root`'s repository, or None when it
+/// names no commit.
+fn resolve_commit(root: &std::path::Path, rev: &str) -> Option<String> {
+    // An option-like value is never a commit name; refused before git sees it.
+    if rev.starts_with('-') {
+        return None;
+    }
+    let spec = format!("{rev}^{{commit}}");
+    std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--verify", "--quiet", &spec])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Where `task gate --strict` looks for docs/manifest.json. With `--rev` the
+/// repository root: the hook may run from a nested folder, which has no
+/// manifest. Without it the folder the gate runs from, as before #1076.
+fn doc_gate_root(
+    rev_given: bool,
+    cwd: &std::path::Path,
+    toplevel: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    match toplevel {
+        Some(top) if rev_given => top,
+        _ => cwd.to_path_buf(),
+    }
+}
+
 /// The enclosing git work tree, or None outside one.
 fn git_toplevel() -> Option<std::path::PathBuf> {
     let out = std::process::Command::new("git")
@@ -4681,6 +4726,23 @@ async fn run_list(read: &ReadSource, namespace: &str) -> anyhow::Result<()> {
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_gate_looks_for_the_manifest_at_the_repo_root_only_with_rev() {
+        let cwd = std::path::Path::new("/repo/src");
+        let top = Some(std::path::PathBuf::from("/repo"));
+        assert_eq!(
+            doc_gate_root(true, cwd, top.clone()),
+            std::path::PathBuf::from("/repo"),
+            "with --rev a nested folder still finds the repository's manifest"
+        );
+        assert_eq!(
+            doc_gate_root(false, cwd, top),
+            cwd.to_path_buf(),
+            "without --rev the gate looks where it runs, as before"
+        );
+        assert_eq!(doc_gate_root(true, cwd, None), cwd.to_path_buf());
+    }
 
     #[test]
     fn whitespace_equivalent_versions_share_one_train_lock() {
@@ -7058,8 +7120,143 @@ mod tests {
 
         drop(held);
         assert!(
-            !daemon_holds_lock(&db),
+            becomes_false_soon(|| daemon_holds_lock(&db)),
             "the lock is free once its holder is gone"
+        );
+    }
+
+    /// A child process that another test forks shares this process's open
+    /// files until it runs `exec`, and a `flock` lives on the open file, so a
+    /// dropped lock can look held for that moment (#1037). `take_daemon_lock`
+    /// and the shutdown wait loop retry; one-shot probes such as `status` do
+    /// not. A test that checks "free" right after a drop waits up to 5 s.
+    fn becomes_false_soon(mut still_held: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while still_held() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+
+    #[test]
+    fn becomes_false_soon_retries_until_the_lock_reads_free() {
+        let mut calls = 0;
+        assert!(becomes_false_soon(|| {
+            calls += 1;
+            calls <= 2
+        }));
+        assert_eq!(calls, 3, "held twice, then free on the third read");
+    }
+
+    /// A smoke test under load: probes a just-dropped lock while other
+    /// threads fork children, as parallel tests do. Forks are not frequent
+    /// enough to hit the release window on every run, so it shows the probe
+    /// copes with that load, not that each retry is needed.
+    #[test]
+    fn a_dropped_lock_reads_free_while_other_tests_spawn_children() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        /// Stops the spawners even if the test panics part way.
+        struct StopOnDrop(std::sync::Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let spawned = std::sync::Arc::new(AtomicUsize::new(0));
+        // Children that could not be killed or reaped in time.
+        let unreaped = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop_guard = StopOnDrop(stop.clone());
+        let spawners: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                let spawned = spawned.clone();
+                let unreaped = unreaped.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Ok(mut child) =
+                            std::process::Command::new(std::env::current_exe().unwrap())
+                                .arg("--list")
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn()
+                        else {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
+                        };
+                        spawned.fetch_add(1, Ordering::Relaxed);
+                        // A child that hangs is killed after 10 s, so the
+                        // test never waits on it for ever.
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while matches!(child.try_wait(), Ok(None))
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        if matches!(child.try_wait(), Ok(None)) {
+                            let _ = child.kill();
+                            // Reap the killed child, but never wait on it
+                            // for more than another 5 s.
+                            let reap_by =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            while matches!(child.try_wait(), Ok(None))
+                                && std::time::Instant::now() < reap_by
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        }
+                        if !matches!(child.try_wait(), Ok(Some(_))) {
+                            unreaped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        // Probe only once children are being spawned.
+        let warmup = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while spawned.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < warmup {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(spawned.load(Ordering::Relaxed) > 0, "no child was spawned");
+        // Probe at least 200 times, then until 8 more children have started
+        // or 30 s have passed; at least one must start while the probes run.
+        // The first lock that stays held ends the probes.
+        let spawned_before_probes = spawned.load(Ordering::Relaxed);
+        let probe_until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut probes = 0;
+        let mut stuck = false;
+        while probes < 200
+            || (spawned.load(Ordering::Relaxed) - spawned_before_probes < 8
+                && std::time::Instant::now() < probe_until)
+        {
+            probes += 1;
+            let root = std::env::temp_dir().join(format!("ns-spawn-lock-{}", uuid::Uuid::new_v4()));
+            let db = root.join("ladybug.db");
+            drop(take_daemon_lock(&db).expect("take the lock"));
+            stuck = !becomes_false_soon(|| daemon_holds_lock(&db));
+            let _ = std::fs::remove_dir_all(&root);
+            if stuck {
+                break;
+            }
+        }
+        let spawned_during_probes = spawned.load(Ordering::Relaxed) - spawned_before_probes;
+        drop(stop_guard);
+        for spawner in spawners {
+            spawner.join().unwrap();
+        }
+        assert!(!stuck, "a dropped lock stayed held");
+        assert!(
+            spawned_during_probes > 0,
+            "no child was spawned while the probes ran"
+        );
+        assert_eq!(
+            unreaped.load(Ordering::Relaxed),
+            0,
+            "a child was not killed and reaped"
         );
     }
 
@@ -7209,7 +7406,7 @@ mod tests {
         assert!(take_daemon_lock(&db).is_err(), "a daemon is refused");
         drop(command);
         assert!(
-            !proxy_should_wait_for_daemon(Some(&db_str)),
+            becomes_false_soon(|| proxy_should_wait_for_daemon(Some(&db_str))),
             "free again once the command ends"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -7270,7 +7467,7 @@ mod tests {
             "the file outlives its holder"
         );
         assert!(
-            !proxy_should_wait_for_daemon(Some(db_str)),
+            becomes_false_soon(|| proxy_should_wait_for_daemon(Some(db_str))),
             "a stale file must not be mistaken for a live daemon"
         );
 
@@ -7852,7 +8049,8 @@ mod tests {
             "(neurostrata-mcp is too old for this hook; upgrade it)",
             "GATE_NAMESPACES=(\"$FOLDER_NAMESPACE\")",
             "done <<< \"$PUSHED_NAMESPACES\"",
-            "neurostrata-mcp task gate \"$GATE_NAMESPACE\" --strict",
+            "neurostrata-mcp task gate \"$@\" --strict",
+            "run_gate \"$GATE_NAMESPACE\"",
             "code=$?",
             "if [ $code -eq 1 ]; then",
             "echo \"Push blocked: resolve the tasks above\" >&2",
@@ -7899,6 +8097,7 @@ mod tests {
                         namespace,
                         strict,
                         self_test,
+                        ..
                     },
             }) => {
                 assert_eq!(namespace, "NeuroStrata");
@@ -7923,6 +8122,7 @@ mod tests {
                         namespace,
                         strict,
                         self_test,
+                        ..
                     },
             }) => {
                 assert_eq!(namespace, "NeuroStrata");
@@ -10775,9 +10975,9 @@ mod tests {
             "the fixture's database bytes are not an openable store"
         );
         assert!(
-            try_take_store_lock(&target)
+            becomes_false_soon(|| try_take_store_lock(&target)
                 .expect("the lock file can be probed")
-                .is_some(),
+                .is_none()),
             "the target lock is released once the restore finishes, even on failure"
         );
 
@@ -14103,6 +14303,8 @@ async fn run() -> anyhow::Result<()> {
                     namespace,
                     strict,
                     self_test,
+                    rev,
+                    git_ref,
                 } => {
                     // Q4.3 of docs/design-wiring-panel.md: the gate self-tests
                     // itself against a synthetic in-memory fixture so it can
@@ -14150,7 +14352,32 @@ async fn run() -> anyhow::Result<()> {
                     }
 
                     let cwd = std::env::current_dir().unwrap_or_default();
-                    let scope = crate::task::gate::GateScope::capture(&cwd);
+                    let mut scope = crate::task::gate::GateScope::capture(&cwd);
+                    let pushed_branch = git_ref
+                        .as_deref()
+                        .and_then(|r| r.strip_prefix("refs/heads/"))
+                        .map(str::to_string);
+                    let gate_rev = match rev.as_deref() {
+                        None => None,
+                        Some(r) => match resolve_commit(&cwd, r) {
+                            Some(sha) => Some(crate::doc_gate::GateRev {
+                                rev: sha,
+                                branch: pushed_branch.clone(),
+                            }),
+                            None => {
+                                eprintln!(
+                                    "error: --rev {} does not name a commit here — the gate could NOT run",
+                                    r
+                                );
+                                std::process::exit(2);
+                            }
+                        },
+                    };
+                    // The pushed branch, not the checkout's, scopes the
+                    // in-progress claim check; the worktree stays the checkout.
+                    if pushed_branch.is_some() {
+                        scope.branch = pushed_branch;
+                    }
                     let outcome: Result<serde_json::Value, String> = if probe
                         == DaemonProbe::Responsive
                     {
@@ -14220,8 +14447,18 @@ async fn run() -> anyhow::Result<()> {
 
                     match outcome {
                         Ok(mut violations) => {
-                            if strict && cwd.join("docs").join("manifest.json").is_file() {
-                                let doc_report = crate::doc_gate::evaluate_doc_gate(&cwd, None);
+                            let doc_root = doc_gate_root(gate_rev.is_some(), &cwd, git_toplevel());
+                            // With --rev the pushed commit's own manifest decides,
+                            // inside the doc gate; a git failure there refuses.
+                            if strict
+                                && (gate_rev.is_some()
+                                    || doc_root.join("docs").join("manifest.json").is_file())
+                            {
+                                let doc_report = crate::doc_gate::evaluate_doc_gate_at(
+                                    &doc_root,
+                                    None,
+                                    gate_rev.as_ref(),
+                                );
                                 if !doc_report.passed {
                                     for v in &doc_report.violations {
                                         violations.push(serde_json::json!({

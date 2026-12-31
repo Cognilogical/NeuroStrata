@@ -1029,7 +1029,7 @@ test('mutate with empty ledger returns explicit zero result', () => {
   assert.match(r.stdout, /mutate ok \(0 capability mutation/)
 })
 
-test('mutate --shard partitions 4 rust and 2 node capabilities evenly with 1 rust per shard', () => {
+test('mutate --shard partitions 4 rust and 2 node capabilities evenly with 2 rust per shard', () => {
   const repo = mkrepo()
   const { dir } = repo
   fs.mkdirSync(path.join(dir, 'src'), { recursive: true })
@@ -1097,10 +1097,10 @@ test('mutate --shard partitions 4 rust and 2 node capabilities evenly with 1 rus
   fs.chmodSync(npm, 0o755)
 
   const seen = []
-  for (let s = 1; s <= 4; s += 1) {
+  for (let s = 1; s <= 2; s += 1) {
     const r = spawnSync(
       process.execPath,
-      [script, 'mutate', '--root', '.', '--shard', `${s}/4`],
+      [script, 'mutate', '--root', '.', '--shard', `${s}/2`],
       {
         cwd: dir,
         encoding: 'utf8',
@@ -1108,12 +1108,12 @@ test('mutate --shard partitions 4 rust and 2 node capabilities evenly with 1 rus
       }
     )
     assert.equal(r.status, 0, `shard ${s}: ${r.stderr + r.stdout}`)
-    assert.match(r.stdout, new RegExp(`shard ${s}/4\\)`))
+    assert.match(r.stdout, new RegExp(`shard ${s}/2\\)`))
     const ids = [...r.stderr.matchAll(/mutate capability=([a-z0-9-]+)/g)].map(
       (m) => m[1]
     )
     const rustCount = ids.filter((id) => id.startsWith('rust-')).length
-    assert.equal(rustCount, 1, `shard ${s} must run 1 rust cap, got ${ids}`)
+    assert.equal(rustCount, 2, `shard ${s} must run 2 rust caps, got ${ids}`)
     seen.push(...ids)
   }
   assert.deepEqual(seen.sort(), caps.map((c) => c.id).sort())

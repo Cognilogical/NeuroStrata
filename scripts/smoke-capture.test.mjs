@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { CaptureLog, routeLabel, redactForDisk } from './smoke-capture.mjs'
-import { Model } from './smoke-model.mjs'
+import { Model, MAX_REQUEST_BYTES, REFUSED_KIND } from './smoke-model.mjs'
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'smoke-capture-'))
 const lines = (dir) =>
@@ -124,6 +124,31 @@ test('model counts every route', async () => {
     )
     assert.ok(!disk.includes('SENTINEL'))
     assert.equal(model.requests[0].body.prompt_cache_key, 'SENTINEL-KEY-4')
+  } finally {
+    model.stop()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a request past the capture limit is logged refused, without a line', async () => {
+  const dir = tmp()
+  const capture = new CaptureLog(dir)
+  const model = await Model.start('limit', [{ say: 'hi' }], {
+    logDir: dir,
+    capture
+  })
+  try {
+    const reply = await post(model.url, '/v1/messages', {
+      model: 'm',
+      messages: [{ role: 'user', content: 'x'.repeat(MAX_REQUEST_BYTES) }]
+    })
+    assert.equal(reply.error.message, 'capture limit reached')
+    assert.ok(model.overLimit)
+    const [req] = lines(dir).filter((l) => l.t === 'request')
+    // The page reader looks for exactly this: the refused kind, no body line.
+    assert.equal(req.kind, REFUSED_KIND)
+    assert.equal(req.line, undefined)
+    assert.equal(model.requests.length, 0)
   } finally {
     model.stop()
     fs.rmSync(dir, { recursive: true, force: true })
