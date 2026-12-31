@@ -68,7 +68,7 @@ pub(super) fn previous_generations_of(
 }
 
 #[cfg(test)]
-pub(super) fn staging_generations_at(
+fn staging_generations_at(
     conn: &Connection,
     namespace: &str,
     now: i64,

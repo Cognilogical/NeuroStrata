@@ -63,35 +63,28 @@
       "to_key": "fn:store::ladybug::generation_reads::clear_abandoned_staging",
       "from_hash": "1d2804f7727a6c1b570f2af008f7e1d37e59a2091984904f859141fd2406f8f4",
       "to_hash": "645f040ee4a3cc80fd32f5637cbe19e5fd3af56b72fe2138b18c95824dc89b5f",
-      "reason": "visibility only: pub(super) so generations.rs, whose tests read through it, can still call it"
+      "reason": "visibility only: pub(super) so generations.rs, whose tests call it, can still reach it"
     },
     {
       "from_key": "fn:store::ladybug::generations::ingest_pointers_of",
       "to_key": "fn:store::ladybug::generation_reads::ingest_pointers_of",
       "from_hash": "fb42e821077179dacc66b42f1b5bf5c98689ecf7b7c64f05e7053a8d5c7688de",
       "to_hash": "f65bbad89a8e1096947e88e35ca63e09c8ef041c432101ba3ab4eaec179a76f4",
-      "reason": "visibility only: pub(super) so generations.rs, whose tests read through it, can still call it; rustfmt wraps the longer signature"
+      "reason": "visibility only: pub(super) so generations.rs, whose tests call it, can still reach it; rustfmt wraps the longer signature"
     },
     {
       "from_key": "fn:store::ladybug::generations::previous_generations_of",
       "to_key": "fn:store::ladybug::generation_reads::previous_generations_of",
       "from_hash": "5cdf01b31fe460a05521ddb91ac9d9f9cfea889243822de4a1a578f5961df409",
       "to_hash": "cf88f9352e328bd6e44997ae1d411f7d93997c2b6dd09e0f0dbb690938e4c390",
-      "reason": "visibility only: pub(super) so generations.rs, whose tests read through it, can still call it"
-    },
-    {
-      "from_key": "fn:store::ladybug::generations::staging_generations_at",
-      "to_key": "fn:store::ladybug::generation_reads::staging_generations_at",
-      "from_hash": "f9999d48fdb85264ff37ba2d02b830c59e470a3c1afd148f5b6888c396698309",
-      "to_hash": "9aa48c94d974aa91588c5411788ea8900c06de92693f32956e14ca1040e33340",
-      "reason": "visibility only: pub(super) so generations.rs, whose tests read through it, can still call it"
+      "reason": "visibility only: pub(super) so generations.rs, whose tests call it, can still reach it"
     },
     {
       "from_key": "fn:store::ladybug::generations::staging_generations_of",
       "to_key": "fn:store::ladybug::generation_reads::staging_generations_of",
       "from_hash": "6983d72b68a40e9817bd726d92ad60f367dd1d6183d1aff06d65b03a7bde946f",
       "to_hash": "720492b583dcd49fb20e34a82d0f26bfe484f2653d00c0ae891f4e65e9c8048e",
-      "reason": "visibility only: pub(super) so generations.rs, whose tests read through it, can still call it"
+      "reason": "visibility only: pub(super) so generations.rs, whose tests call it, can still reach it"
     }
   ],
   "removals": []
