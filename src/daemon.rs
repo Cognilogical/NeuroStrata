@@ -2973,7 +2973,7 @@ async fn handle_http_sparql(
                 "timed_out": r.timed_out,
                 "warnings": r.warnings,
             }),
-            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+            Err(e) => crate::rdf::federation::federation_error_reply(&e),
         };
         return axum::response::IntoResponse::into_response((
             [(axum::http::header::CONTENT_TYPE, "application/json")],
