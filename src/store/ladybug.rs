@@ -865,8 +865,6 @@ use self::generation_reads::ingest_pointers_of;
 #[cfg(test)]
 use self::generation_reads::previous_generations_of;
 #[cfg(test)]
-use self::generation_reads::staging_generations_at;
-#[cfg(test)]
 use self::generation_reads::staging_generations_of;
 
 /// Test-only instrumentation at the real managed-projection helper: how many
