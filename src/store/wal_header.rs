@@ -209,7 +209,7 @@ mod tests {
         if checksums {
             out.extend_from_slice(&[0u8; 8]);
         }
-        out.extend(std::iter::repeat(0u8).take(extra));
+        out.extend(std::iter::repeat_n(0u8, extra));
         out
     }
 

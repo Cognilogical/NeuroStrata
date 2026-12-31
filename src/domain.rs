@@ -42,12 +42,11 @@ pub fn domain_keys(metadata: &serde_json::Value) -> Vec<String> {
         }
         Some(Value::Array(arr)) => {
             for v in arr {
-                if let Some(s) = v.as_str() {
-                    if let Some(k) = normalize_domain_slug(s) {
-                        if !out.contains(&k) {
-                            out.push(k);
-                        }
-                    }
+                if let Some(s) = v.as_str()
+                    && let Some(k) = normalize_domain_slug(s)
+                    && !out.contains(&k)
+                {
+                    out.push(k);
                 }
             }
         }
@@ -525,6 +524,556 @@ pub fn page_fell_back(asked: &[String], rows: &[crate::traits::SearchResult]) ->
                 .iter()
                 .any(|k| asked.contains(k))
         })
+}
+
+/// Compute epistemic facets from a memory's metadata (F16).
+pub fn compute_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if memory_type == "rule" && metadata.get("enforcement").is_some() {
+        out.push("enforced-rule".to_string());
+    }
+    if memory_type == "fact" {
+        if let Some(attempt) = metadata.get("attempt")
+            && attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed")
+        {
+            out.push("failed-attempt".to_string());
+        }
+        if metadata.get("decision").is_some() {
+            out.push("architecture-decision".to_string());
+        }
+    }
+    // preserve existing facets if present
+    if let Some(existing) = metadata.get("facets").and_then(|v| v.as_array()) {
+        for f in existing {
+            if let Some(s) = f.as_str()
+                && !out.contains(&s.to_string())
+            {
+                out.push(s.to_string());
+            }
+        }
+    }
+    // OWL/RDFS spec §11.7 metadata predicates
+    if metadata
+        .get("rule_kind")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        && !out.contains(&"enforced-rule".to_string())
+    {
+        out.push("enforced-rule".to_string());
+    }
+    if metadata.get("attempt_status").and_then(|v| v.as_str()) == Some("failed")
+        && !out.contains(&"failed-attempt".to_string())
+    {
+        out.push("failed-attempt".to_string());
+    }
+    if metadata
+        .get("decision_type")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        && !out.contains(&"architecture-decision".to_string())
+    {
+        out.push("architecture-decision".to_string());
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InferredFacetEntry {
+    pub facet: String,
+    pub inferred: bool,
+    pub valid_from: i64,
+    pub valid_to: Option<i64>,
+}
+
+/// Computes ONLY the rule/fact inferred facets (without copying metadata.facets).
+pub fn inferred_only_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if memory_type == "rule"
+        && (metadata.get("enforcement").is_some()
+            || metadata
+                .get("rule_kind")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false))
+    {
+        out.push("enforced-rule".to_string());
+    }
+    if memory_type == "fact" {
+        if let Some(attempt) = metadata.get("attempt")
+            && attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed")
+        {
+            out.push("failed-attempt".to_string());
+        }
+        if metadata.get("attempt_status").and_then(|v| v.as_str()) == Some("failed") {
+            out.push("failed-attempt".to_string());
+        }
+        if metadata.get("decision").is_some()
+            || metadata
+                .get("decision_type")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        {
+            out.push("architecture-decision".to_string());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Materializes bi-temporal facets: incremental truth maintenance and retraction.
+pub fn materialize_facets_bitemporal(
+    memory_type: &str,
+    metadata: &mut serde_json::Value,
+    now: i64,
+) {
+    let entailed = inferred_only_facets(memory_type, metadata);
+
+    // Read existing bitemporal entries, skipping (and logging) malformed ones
+    // so one bad entry cannot shadow the well-formed history.
+    let mut existing_entries: Vec<InferredFacetEntry> =
+        if let Some(arr) = metadata.get("facets_bitemporal").and_then(|v| v.as_array()) {
+            arr.iter()
+                .filter_map(
+                    |v| match serde_json::from_value::<InferredFacetEntry>(v.clone()) {
+                        Ok(entry) => Some(entry),
+                        Err(e) => {
+                            tracing::warn!("skipping malformed facets_bitemporal entry: {e}");
+                            None
+                        }
+                    },
+                )
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+    // Retract active entries whose facet is no longer entailed
+    let entailed_set: std::collections::BTreeSet<String> = entailed.iter().cloned().collect();
+    for entry in &mut existing_entries {
+        if entry.inferred && entry.valid_to.is_none() && !entailed_set.contains(&entry.facet) {
+            entry.valid_to = Some(now);
+        }
+    }
+
+    // Add new entries for newly entailed facets that don't have an active entry
+    let active_facets: std::collections::BTreeSet<String> = existing_entries
+        .iter()
+        .filter(|e| e.inferred && e.valid_to.is_none())
+        .map(|e| e.facet.clone())
+        .collect();
+    for f in &entailed {
+        if !active_facets.contains(f) {
+            existing_entries.push(InferredFacetEntry {
+                facet: f.clone(),
+                inferred: true,
+                valid_from: now,
+                valid_to: None,
+            });
+        }
+    }
+
+    // Rebuild active facets: manual (non-inferred) + currently active inferred
+    let manual_facets: std::collections::BTreeSet<String> =
+        if let Some(arr) = metadata.get("facets").and_then(|v| v.as_array()) {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .filter(|s| {
+                    // manual if never appeared as inferred true in bitemporal
+                    !existing_entries.iter().any(|e| e.inferred && e.facet == *s)
+                })
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+    let active_entailed: std::collections::BTreeSet<String> = existing_entries
+        .iter()
+        .filter(|e| e.inferred && e.valid_to.is_none())
+        .map(|e| e.facet.clone())
+        .collect();
+
+    let mut rebuilt: Vec<String> = manual_facets.union(&active_entailed).cloned().collect();
+    rebuilt.sort();
+    rebuilt.dedup();
+
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.insert(
+            "facets".to_string(),
+            serde_json::Value::Array(
+                rebuilt
+                    .iter()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        obj.insert(
+            "facets_bitemporal".to_string(),
+            serde_json::to_value(&existing_entries).unwrap(),
+        );
+    }
+    // else: metadata is not an object — never panic on caller-provided values.
+}
+
+/// Retracts all currently active inferred facets by setting their valid_to.
+pub fn retract_inferred_facets(metadata: &mut serde_json::Value, valid_to: i64) {
+    let mut entries: Vec<InferredFacetEntry> =
+        if let Some(arr) = metadata.get("facets_bitemporal").and_then(|v| v.as_array()) {
+            arr.iter()
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+    for entry in &mut entries {
+        if entry.inferred && entry.valid_to.is_none() {
+            entry.valid_to = Some(valid_to);
+        }
+    }
+    // Rebuild active facets: manual + remaining active inferred
+    let manual_facets: std::collections::BTreeSet<String> =
+        if let Some(arr) = metadata.get("facets").and_then(|v| v.as_array()) {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .filter(|s| !entries.iter().any(|e| e.inferred && e.facet == *s))
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+    let active_inferred: std::collections::BTreeSet<String> = entries
+        .iter()
+        .filter(|e| e.inferred && e.valid_to.is_none())
+        .map(|e| e.facet.clone())
+        .collect();
+    let mut rebuilt: Vec<String> = manual_facets.union(&active_inferred).cloned().collect();
+    rebuilt.sort();
+    rebuilt.dedup();
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.insert(
+            "facets".to_string(),
+            serde_json::Value::Array(
+                rebuilt
+                    .iter()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        obj.insert(
+            "facets_bitemporal".to_string(),
+            serde_json::to_value(&entries).unwrap(),
+        );
+    }
+    // else: metadata is not an object — never panic on caller-provided values.
+}
+
+/// Negation words whose presence on one side only marks opposite polarity (F10-5).
+const NEGATION_TOKENS: [&str; 6] = ["not", "never", "no", "don't", "cannot", "must not"];
+
+/// Everything the pair check reads from one rule/fact row, computed once per
+/// row so the pair loop does no tokenizing or lower-casing.
+struct ConflictRow<'a> {
+    id: &'a str,
+    is_rule: bool,
+    /// Trimmed location, or None when it cannot anchor a conflict.
+    location: Option<&'a str>,
+    /// (component, target_system), or None without topology or without either key.
+    topo_anchor: Option<(Option<&'a Value>, Option<&'a Value>)>,
+    topo_channel: Option<&'a Value>,
+    topo_credential_boundary: Option<&'a Value>,
+    enforcement: &'a str,
+    decision_status: &'a str,
+    attempt_failed: bool,
+    negated: bool,
+    /// Distinct content tokens as sorted interned ids.
+    tokens: Vec<u32>,
+}
+
+impl<'a> ConflictRow<'a> {
+    fn new(
+        m: &'a crate::traits::SearchResult,
+        interner: &mut std::collections::HashMap<String, u32>,
+    ) -> Self {
+        let meta = &m.payload.metadata;
+        let loc = m.payload.location.trim();
+        let location = (!loc.is_empty()
+            && !matches!(
+                loc.to_ascii_lowercase().as_str(),
+                "n/a" | "none" | "unknown" | "global"
+            ))
+        .then_some(loc);
+        let topology = meta.get("topology");
+        let topo_get = |key: &str| topology.and_then(|t| t.get(key));
+        let (component, target_system) = (topo_get("component"), topo_get("target_system"));
+        let topo_anchor = (topology.is_some() && (component.is_some() || target_system.is_some()))
+            .then_some((component, target_system));
+        let content = m.payload.content.to_lowercase();
+        let mut tokens: Vec<u32> = content
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(|t| match interner.get(t) {
+                Some(&token_id) => token_id,
+                None => {
+                    let token_id = interner.len() as u32;
+                    interner.insert(t.to_string(), token_id);
+                    token_id
+                }
+            })
+            .collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        ConflictRow {
+            id: &m.id,
+            is_rule: m.payload.memory_type == "rule",
+            location,
+            topo_anchor,
+            topo_channel: topo_get("channel"),
+            topo_credential_boundary: topo_get("credential_boundary"),
+            enforcement: meta
+                .get("enforcement")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            decision_status: meta
+                .get("decision")
+                .and_then(|d| d.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            attempt_failed: meta
+                .get("attempt")
+                .and_then(|x| x.get("outcome"))
+                .and_then(|v| v.as_str())
+                == Some("failed"),
+            negated: contains_word_boundary(&content, &NEGATION_TOKENS),
+            tokens,
+        }
+    }
+}
+
+/// Token Jaccard similarity of two sorted, deduplicated token lists, or None
+/// as soon as it is certain to be below `floor`.
+///
+/// The cut is exact: `upper` never undercounts the intersection, the union is
+/// at least `|a| + |b| - upper`, and f64 division is monotonic, so the
+/// computed bound is never below the computed similarity.
+fn token_jaccard_at_least(a: &[u32], b: &[u32], floor: f64) -> Option<f64> {
+    let below_floor =
+        |upper: usize| (upper as f64 / (a.len() + b.len() - upper).max(1) as f64) < floor;
+    let (mut i, mut j, mut inter) = (0, 0, 0usize);
+    let (mut missing_a, mut missing_b) = (0usize, 0usize);
+    if below_floor(a.len().min(b.len())) {
+        return None;
+    }
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                missing_a += 1;
+                i += 1;
+                if below_floor((a.len() - missing_a).min(b.len() - missing_b)) {
+                    return None;
+                }
+            }
+            std::cmp::Ordering::Greater => {
+                missing_b += 1;
+                j += 1;
+                if below_floor((a.len() - missing_a).min(b.len() - missing_b)) {
+                    return None;
+                }
+            }
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = (a.len() + b.len() - inter).max(1);
+    Some(inter as f64 / union as f64)
+}
+
+/// Whether one pair of rows is a conflict candidate. Symmetric in (a, b).
+fn conflict_pair(a: &ConflictRow, b: &ConflictRow) -> bool {
+    // same location or topology
+    let same_loc = matches!((a.location, b.location), (Some(x), Some(y)) if x == y);
+    // Topology conflict (K2): same (component, target_system) anchor but
+    // differing channel or credential_boundary (or opposing enforcement/negation).
+    let same_topo_anchor = matches!((&a.topo_anchor, &b.topo_anchor), (Some(x), Some(y)) if x == y);
+    let shared_target = same_loc || same_topo_anchor;
+    // negation token opposition (word-boundary)
+    let neg_opposition = a.negated != b.negated;
+    // Every similarity test below also needs neg_opposition, and without a
+    // shared target only `high_cosine && neg_opposition` can flag.
+    if !shared_target && !neg_opposition {
+        return false;
+    }
+
+    // Topology facts: same anchor with differing channel/cred boundary -> conflict.
+    if same_topo_anchor
+        && (a.topo_channel != b.topo_channel
+            || a.topo_credential_boundary != b.topo_credential_boundary)
+    {
+        return true;
+    }
+    if shared_target {
+        // opposing enforcement: ENFORCED vs NOT_ENFORCED
+        let opposing_enf = (a.enforcement == "ENFORCED" && b.enforcement == "NOT_ENFORCED")
+            || (a.enforcement == "NOT_ENFORCED" && b.enforcement == "ENFORCED");
+        // opposing decision status; attempt outcome on the *other* row
+        let (dec_a, dec_b) = (a.decision_status, b.decision_status);
+        let opposing_dec = (dec_a == "accepted"
+            && (dec_b == "withdrawn" || dec_b == "superseded" || b.attempt_failed))
+            || (dec_b == "accepted"
+                && (dec_a == "withdrawn" || dec_a == "superseded" || a.attempt_failed));
+        if opposing_enf || opposing_dec {
+            return true;
+        }
+    }
+    if !neg_opposition {
+        return false;
+    }
+
+    // Pairwise content similarity (replaces query-score proxy). High when
+    // token Jaccard similarity >= 0.85 (i.e. cosine distance <= 0.15).
+    // Opposite polarity for rules governing the same target (topology or
+    // location) also flags at topic overlap >= 0.35 when one side is a rule.
+    let overlap_rule = shared_target && (a.is_rule || b.is_rule);
+    let floor = if overlap_rule { 0.35 } else { 0.85 };
+    match token_jaccard_at_least(&a.tokens, &b.tokens, floor) {
+        None => false,
+        Some(sim) => sim >= 0.85 || (overlap_rule && sim >= 0.35),
+    }
+}
+
+/// Detect conflict candidates among active memories (F10). Returns (id, disputed_with_ids).
+///
+/// Order: one entry per flagged rule/fact row in input order, each listing the
+/// rows it conflicts with in input order.
+pub fn detect_conflicts(memories: &[crate::traits::SearchResult]) -> Vec<(String, Vec<String>)> {
+    let now = chrono::Utc::now().timestamp();
+    // Filter expired memories first (F10-6). Also skip archived/mesh-conflicting/registry
+    // rows defensively; callers filter these too, but the function must not flag them.
+    // Only rule and fact rows take part on either side of a pair.
+    let mut interner = std::collections::HashMap::new();
+    let rows: Vec<ConflictRow> = memories
+        .iter()
+        .filter(|m| {
+            if crate::registry::is_registry_row(&m.payload.metadata) {
+                return false;
+            }
+            if crate::synaptic_mesh::conflict::is_conflicting(&m.payload) {
+                return false;
+            }
+            if crate::handlers::archive_memory::is_archived(&m.payload) {
+                return false;
+            }
+            match m.payload.metadata.get("valid_to") {
+                None => true,
+                Some(v) => v.is_null() || v.as_i64().unwrap_or(0) > now,
+            }
+        })
+        .filter(|m| m.payload.memory_type == "rule" || m.payload.memory_type == "fact")
+        .map(|m| ConflictRow::new(m, &mut interner))
+        .collect();
+
+    // The pair check is symmetric, so each pair is checked once. Pushing j into
+    // i's list and i into j's list while i and j both ascend leaves every list
+    // in ascending row order, the order the all-pairs scan produced.
+    let mut disputed: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+    for i in 0..rows.len() {
+        for j in (i + 1)..rows.len() {
+            if conflict_pair(&rows[i], &rows[j]) {
+                disputed[i].push(j);
+                disputed[j].push(i);
+            }
+        }
+    }
+    rows.iter()
+        .zip(disputed)
+        .filter(|(_, with)| !with.is_empty())
+        .map(|(row, with)| {
+            (
+                row.id.to_string(),
+                with.into_iter().map(|j| rows[j].id.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Word-boundary-aware negation token check (F10-5).
+fn contains_word_boundary(text: &str, tokens: &[&str]) -> bool {
+    for tok in tokens {
+        // find all occurrences with boundary checks
+        let mut start = 0;
+        while let Some(pos) = text[start..].find(tok) {
+            let abs = start + pos;
+            let before_ok = abs == 0 || !text.as_bytes()[abs - 1].is_ascii_alphanumeric();
+            let after = abs + tok.len();
+            let after_ok = after == text.len() || !text.as_bytes()[after].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+            start = abs + 1;
+            if start >= text.len() {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Canonical slug for an entity alias (F17). Lowercase, strip non-alnum.
+pub fn canonical_entity_slug(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The filters a search reply applies to the store's rows: facets, node sets
+/// and the [`crate::search::SearchFilters`]. The handler drops rows with
+/// it, and the store counts with it the rows a scan widened past unreadable
+/// rows has kept, so both agree on what the reply can show.
+#[derive(Debug, Clone, Default)]
+pub struct ReplyFilters {
+    pub facets: Vec<String>,
+    pub node_sets: Vec<String>,
+    /// Every listed node set must match, not just one.
+    pub node_sets_all: bool,
+    pub filters: crate::search::SearchFilters,
+    /// `domain_expansion: false`: when the domain filter chose the rows, the
+    /// reply keeps only rows of the asked domains, not of their child domains.
+    pub asked_domains_only: bool,
+}
+
+impl ReplyFilters {
+    pub fn keeps(&self, memory_type: &str, metadata: &Value, location: &str) -> bool {
+        if !self.facets.is_empty() {
+            let facets = compute_facets(memory_type, metadata);
+            if !self.facets.iter().all(|f| facets.contains(f)) {
+                return false;
+            }
+        }
+        if !self.node_sets.is_empty() {
+            let sets: Vec<&str> = match metadata.get("node_set") {
+                Some(Value::String(s)) => vec![s.as_str()],
+                Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            let has = |f: &String| sets.contains(&f.as_str());
+            let keep = if self.node_sets_all {
+                self.node_sets.iter().all(has)
+            } else {
+                self.node_sets.iter().any(has)
+            };
+            if !keep {
+                return false;
+            }
+        }
+        crate::search::passes_filters(memory_type, metadata, location, &self.filters)
+    }
 }
 
 #[cfg(test)]
@@ -1098,7 +1647,7 @@ mod tests {
             entry.get("facet").unwrap().as_str().unwrap(),
             "enforced-rule"
         );
-        assert_eq!(entry.get("inferred").unwrap().as_bool().unwrap(), true);
+        assert!(entry.get("inferred").unwrap().as_bool().unwrap());
         assert!(entry.get("valid_to").unwrap().is_null());
         assert_eq!(entry.get("valid_from").unwrap().as_i64().unwrap(), 100);
 
@@ -1420,10 +1969,12 @@ mod tests {
                         flag = true;
                     }
                 }
-                if (same_topo_anchor || same_loc) && sim >= 0.35 && neg_opposition {
-                    if a.payload.memory_type == "rule" || b.payload.memory_type == "rule" {
-                        flag = true;
-                    }
+                if (same_topo_anchor || same_loc)
+                    && sim >= 0.35
+                    && neg_opposition
+                    && (a.payload.memory_type == "rule" || b.payload.memory_type == "rule")
+                {
+                    flag = true;
                 }
                 if high_cosine && neg_opposition {
                     flag = true;
@@ -1744,555 +2295,5 @@ mod tests {
         assert_eq!(canonical_entity_slug("ladybug-db"), "ladybugdb");
         assert_eq!(canonical_entity_slug("ladybug_db"), "ladybugdb");
         assert_eq!(canonical_entity_slug("lbug"), "lbug");
-    }
-}
-
-/// Compute epistemic facets from a memory's metadata (F16).
-pub fn compute_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<String> {
-    let mut out = Vec::new();
-    if memory_type == "rule" && metadata.get("enforcement").is_some() {
-        out.push("enforced-rule".to_string());
-    }
-    if memory_type == "fact" {
-        if let Some(attempt) = metadata.get("attempt") {
-            if attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed") {
-                out.push("failed-attempt".to_string());
-            }
-        }
-        if metadata.get("decision").is_some() {
-            out.push("architecture-decision".to_string());
-        }
-    }
-    // preserve existing facets if present
-    if let Some(existing) = metadata.get("facets").and_then(|v| v.as_array()) {
-        for f in existing {
-            if let Some(s) = f.as_str() {
-                if !out.contains(&s.to_string()) {
-                    out.push(s.to_string());
-                }
-            }
-        }
-    }
-    // OWL/RDFS spec §11.7 metadata predicates
-    if metadata
-        .get("rule_kind")
-        .and_then(|v| v.as_str())
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-        && !out.contains(&"enforced-rule".to_string())
-    {
-        out.push("enforced-rule".to_string());
-    }
-    if metadata.get("attempt_status").and_then(|v| v.as_str()) == Some("failed")
-        && !out.contains(&"failed-attempt".to_string())
-    {
-        out.push("failed-attempt".to_string());
-    }
-    if metadata
-        .get("decision_type")
-        .and_then(|v| v.as_str())
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-        && !out.contains(&"architecture-decision".to_string())
-    {
-        out.push("architecture-decision".to_string());
-    }
-    out
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct InferredFacetEntry {
-    pub facet: String,
-    pub inferred: bool,
-    pub valid_from: i64,
-    pub valid_to: Option<i64>,
-}
-
-/// Computes ONLY the rule/fact inferred facets (without copying metadata.facets).
-pub fn inferred_only_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<String> {
-    let mut out = Vec::new();
-    if memory_type == "rule"
-        && (metadata.get("enforcement").is_some()
-            || metadata
-                .get("rule_kind")
-                .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false))
-    {
-        out.push("enforced-rule".to_string());
-    }
-    if memory_type == "fact" {
-        if let Some(attempt) = metadata.get("attempt") {
-            if attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed") {
-                out.push("failed-attempt".to_string());
-            }
-        }
-        if metadata.get("attempt_status").and_then(|v| v.as_str()) == Some("failed") {
-            out.push("failed-attempt".to_string());
-        }
-        if metadata.get("decision").is_some()
-            || metadata
-                .get("decision_type")
-                .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-        {
-            out.push("architecture-decision".to_string());
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Materializes bi-temporal facets: incremental truth maintenance and retraction.
-pub fn materialize_facets_bitemporal(
-    memory_type: &str,
-    metadata: &mut serde_json::Value,
-    now: i64,
-) {
-    let entailed = inferred_only_facets(memory_type, metadata);
-
-    // Read existing bitemporal entries, skipping (and logging) malformed ones
-    // so one bad entry cannot shadow the well-formed history.
-    let mut existing_entries: Vec<InferredFacetEntry> =
-        if let Some(arr) = metadata.get("facets_bitemporal").and_then(|v| v.as_array()) {
-            arr.iter()
-                .filter_map(
-                    |v| match serde_json::from_value::<InferredFacetEntry>(v.clone()) {
-                        Ok(entry) => Some(entry),
-                        Err(e) => {
-                            tracing::warn!("skipping malformed facets_bitemporal entry: {e}");
-                            None
-                        }
-                    },
-                )
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-    // Retract active entries whose facet is no longer entailed
-    let entailed_set: std::collections::BTreeSet<String> = entailed.iter().cloned().collect();
-    for entry in &mut existing_entries {
-        if entry.inferred && entry.valid_to.is_none() && !entailed_set.contains(&entry.facet) {
-            entry.valid_to = Some(now);
-        }
-    }
-
-    // Add new entries for newly entailed facets that don't have an active entry
-    let active_facets: std::collections::BTreeSet<String> = existing_entries
-        .iter()
-        .filter(|e| e.inferred && e.valid_to.is_none())
-        .map(|e| e.facet.clone())
-        .collect();
-    for f in &entailed {
-        if !active_facets.contains(f) {
-            existing_entries.push(InferredFacetEntry {
-                facet: f.clone(),
-                inferred: true,
-                valid_from: now,
-                valid_to: None,
-            });
-        }
-    }
-
-    // Rebuild active facets: manual (non-inferred) + currently active inferred
-    let manual_facets: std::collections::BTreeSet<String> =
-        if let Some(arr) = metadata.get("facets").and_then(|v| v.as_array()) {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .filter(|s| {
-                    // manual if never appeared as inferred true in bitemporal
-                    !existing_entries.iter().any(|e| e.inferred && e.facet == *s)
-                })
-                .collect()
-        } else {
-            std::collections::BTreeSet::new()
-        };
-    let active_entailed: std::collections::BTreeSet<String> = existing_entries
-        .iter()
-        .filter(|e| e.inferred && e.valid_to.is_none())
-        .map(|e| e.facet.clone())
-        .collect();
-
-    let mut rebuilt: Vec<String> = manual_facets.union(&active_entailed).cloned().collect();
-    rebuilt.sort();
-    rebuilt.dedup();
-
-    if let Some(obj) = metadata.as_object_mut() {
-        obj.insert(
-            "facets".to_string(),
-            serde_json::Value::Array(
-                rebuilt
-                    .iter()
-                    .map(|s| serde_json::Value::String(s.clone()))
-                    .collect(),
-            ),
-        );
-        obj.insert(
-            "facets_bitemporal".to_string(),
-            serde_json::to_value(&existing_entries).unwrap(),
-        );
-    }
-    // else: metadata is not an object — never panic on caller-provided values.
-}
-
-/// Retracts all currently active inferred facets by setting their valid_to.
-pub fn retract_inferred_facets(metadata: &mut serde_json::Value, valid_to: i64) {
-    let mut entries: Vec<InferredFacetEntry> =
-        if let Some(arr) = metadata.get("facets_bitemporal").and_then(|v| v.as_array()) {
-            arr.iter()
-                .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                .collect()
-        } else {
-            Vec::new()
-        };
-    for entry in &mut entries {
-        if entry.inferred && entry.valid_to.is_none() {
-            entry.valid_to = Some(valid_to);
-        }
-    }
-    // Rebuild active facets: manual + remaining active inferred
-    let manual_facets: std::collections::BTreeSet<String> =
-        if let Some(arr) = metadata.get("facets").and_then(|v| v.as_array()) {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .filter(|s| !entries.iter().any(|e| e.inferred && e.facet == *s))
-                .collect()
-        } else {
-            std::collections::BTreeSet::new()
-        };
-    let active_inferred: std::collections::BTreeSet<String> = entries
-        .iter()
-        .filter(|e| e.inferred && e.valid_to.is_none())
-        .map(|e| e.facet.clone())
-        .collect();
-    let mut rebuilt: Vec<String> = manual_facets.union(&active_inferred).cloned().collect();
-    rebuilt.sort();
-    rebuilt.dedup();
-    if let Some(obj) = metadata.as_object_mut() {
-        obj.insert(
-            "facets".to_string(),
-            serde_json::Value::Array(
-                rebuilt
-                    .iter()
-                    .map(|s| serde_json::Value::String(s.clone()))
-                    .collect(),
-            ),
-        );
-        obj.insert(
-            "facets_bitemporal".to_string(),
-            serde_json::to_value(&entries).unwrap(),
-        );
-    }
-    // else: metadata is not an object — never panic on caller-provided values.
-}
-
-/// Negation words whose presence on one side only marks opposite polarity (F10-5).
-const NEGATION_TOKENS: [&str; 6] = ["not", "never", "no", "don't", "cannot", "must not"];
-
-/// Everything the pair check reads from one rule/fact row, computed once per
-/// row so the pair loop does no tokenizing or lower-casing.
-struct ConflictRow<'a> {
-    id: &'a str,
-    is_rule: bool,
-    /// Trimmed location, or None when it cannot anchor a conflict.
-    location: Option<&'a str>,
-    /// (component, target_system), or None without topology or without either key.
-    topo_anchor: Option<(Option<&'a Value>, Option<&'a Value>)>,
-    topo_channel: Option<&'a Value>,
-    topo_credential_boundary: Option<&'a Value>,
-    enforcement: &'a str,
-    decision_status: &'a str,
-    attempt_failed: bool,
-    negated: bool,
-    /// Distinct content tokens as sorted interned ids.
-    tokens: Vec<u32>,
-}
-
-impl<'a> ConflictRow<'a> {
-    fn new(
-        m: &'a crate::traits::SearchResult,
-        interner: &mut std::collections::HashMap<String, u32>,
-    ) -> Self {
-        let meta = &m.payload.metadata;
-        let loc = m.payload.location.trim();
-        let location = (!loc.is_empty()
-            && !matches!(
-                loc.to_ascii_lowercase().as_str(),
-                "n/a" | "none" | "unknown" | "global"
-            ))
-        .then_some(loc);
-        let topology = meta.get("topology");
-        let topo_get = |key: &str| topology.and_then(|t| t.get(key));
-        let (component, target_system) = (topo_get("component"), topo_get("target_system"));
-        let topo_anchor = (topology.is_some() && (component.is_some() || target_system.is_some()))
-            .then_some((component, target_system));
-        let content = m.payload.content.to_lowercase();
-        let mut tokens: Vec<u32> = content
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .map(|t| match interner.get(t) {
-                Some(&token_id) => token_id,
-                None => {
-                    let token_id = interner.len() as u32;
-                    interner.insert(t.to_string(), token_id);
-                    token_id
-                }
-            })
-            .collect();
-        tokens.sort_unstable();
-        tokens.dedup();
-        ConflictRow {
-            id: &m.id,
-            is_rule: m.payload.memory_type == "rule",
-            location,
-            topo_anchor,
-            topo_channel: topo_get("channel"),
-            topo_credential_boundary: topo_get("credential_boundary"),
-            enforcement: meta
-                .get("enforcement")
-                .and_then(|v| v.as_str())
-                .unwrap_or(""),
-            decision_status: meta
-                .get("decision")
-                .and_then(|d| d.get("status"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(""),
-            attempt_failed: meta
-                .get("attempt")
-                .and_then(|x| x.get("outcome"))
-                .and_then(|v| v.as_str())
-                == Some("failed"),
-            negated: contains_word_boundary(&content, &NEGATION_TOKENS),
-            tokens,
-        }
-    }
-}
-
-/// Token Jaccard similarity of two sorted, deduplicated token lists, or None
-/// as soon as it is certain to be below `floor`.
-///
-/// The cut is exact: `upper` never undercounts the intersection, the union is
-/// at least `|a| + |b| - upper`, and f64 division is monotonic, so the
-/// computed bound is never below the computed similarity.
-fn token_jaccard_at_least(a: &[u32], b: &[u32], floor: f64) -> Option<f64> {
-    let below_floor =
-        |upper: usize| (upper as f64 / (a.len() + b.len() - upper).max(1) as f64) < floor;
-    let (mut i, mut j, mut inter) = (0, 0, 0usize);
-    let (mut missing_a, mut missing_b) = (0usize, 0usize);
-    if below_floor(a.len().min(b.len())) {
-        return None;
-    }
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => {
-                missing_a += 1;
-                i += 1;
-                if below_floor((a.len() - missing_a).min(b.len() - missing_b)) {
-                    return None;
-                }
-            }
-            std::cmp::Ordering::Greater => {
-                missing_b += 1;
-                j += 1;
-                if below_floor((a.len() - missing_a).min(b.len() - missing_b)) {
-                    return None;
-                }
-            }
-            std::cmp::Ordering::Equal => {
-                inter += 1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    let union = (a.len() + b.len() - inter).max(1);
-    Some(inter as f64 / union as f64)
-}
-
-/// Whether one pair of rows is a conflict candidate. Symmetric in (a, b).
-fn conflict_pair(a: &ConflictRow, b: &ConflictRow) -> bool {
-    // same location or topology
-    let same_loc = matches!((a.location, b.location), (Some(x), Some(y)) if x == y);
-    // Topology conflict (K2): same (component, target_system) anchor but
-    // differing channel or credential_boundary (or opposing enforcement/negation).
-    let same_topo_anchor = matches!((&a.topo_anchor, &b.topo_anchor), (Some(x), Some(y)) if x == y);
-    let shared_target = same_loc || same_topo_anchor;
-    // negation token opposition (word-boundary)
-    let neg_opposition = a.negated != b.negated;
-    // Every similarity test below also needs neg_opposition, and without a
-    // shared target only `high_cosine && neg_opposition` can flag.
-    if !shared_target && !neg_opposition {
-        return false;
-    }
-
-    // Topology facts: same anchor with differing channel/cred boundary -> conflict.
-    if same_topo_anchor
-        && (a.topo_channel != b.topo_channel
-            || a.topo_credential_boundary != b.topo_credential_boundary)
-    {
-        return true;
-    }
-    if shared_target {
-        // opposing enforcement: ENFORCED vs NOT_ENFORCED
-        let opposing_enf = (a.enforcement == "ENFORCED" && b.enforcement == "NOT_ENFORCED")
-            || (a.enforcement == "NOT_ENFORCED" && b.enforcement == "ENFORCED");
-        // opposing decision status; attempt outcome on the *other* row
-        let (dec_a, dec_b) = (a.decision_status, b.decision_status);
-        let opposing_dec = (dec_a == "accepted"
-            && (dec_b == "withdrawn" || dec_b == "superseded" || b.attempt_failed))
-            || (dec_b == "accepted"
-                && (dec_a == "withdrawn" || dec_a == "superseded" || a.attempt_failed));
-        if opposing_enf || opposing_dec {
-            return true;
-        }
-    }
-    if !neg_opposition {
-        return false;
-    }
-
-    // Pairwise content similarity (replaces query-score proxy). High when
-    // token Jaccard similarity >= 0.85 (i.e. cosine distance <= 0.15).
-    // Opposite polarity for rules governing the same target (topology or
-    // location) also flags at topic overlap >= 0.35 when one side is a rule.
-    let overlap_rule = shared_target && (a.is_rule || b.is_rule);
-    let floor = if overlap_rule { 0.35 } else { 0.85 };
-    match token_jaccard_at_least(&a.tokens, &b.tokens, floor) {
-        None => false,
-        Some(sim) => sim >= 0.85 || (overlap_rule && sim >= 0.35),
-    }
-}
-
-/// Detect conflict candidates among active memories (F10). Returns (id, disputed_with_ids).
-///
-/// Order: one entry per flagged rule/fact row in input order, each listing the
-/// rows it conflicts with in input order.
-pub fn detect_conflicts(memories: &[crate::traits::SearchResult]) -> Vec<(String, Vec<String>)> {
-    let now = chrono::Utc::now().timestamp();
-    // Filter expired memories first (F10-6). Also skip archived/mesh-conflicting/registry
-    // rows defensively; callers filter these too, but the function must not flag them.
-    // Only rule and fact rows take part on either side of a pair.
-    let mut interner = std::collections::HashMap::new();
-    let rows: Vec<ConflictRow> = memories
-        .iter()
-        .filter(|m| {
-            if crate::registry::is_registry_row(&m.payload.metadata) {
-                return false;
-            }
-            if crate::synaptic_mesh::conflict::is_conflicting(&m.payload) {
-                return false;
-            }
-            if crate::handlers::archive_memory::is_archived(&m.payload) {
-                return false;
-            }
-            match m.payload.metadata.get("valid_to") {
-                None => true,
-                Some(v) => v.is_null() || v.as_i64().unwrap_or(0) > now,
-            }
-        })
-        .filter(|m| m.payload.memory_type == "rule" || m.payload.memory_type == "fact")
-        .map(|m| ConflictRow::new(m, &mut interner))
-        .collect();
-
-    // The pair check is symmetric, so each pair is checked once. Pushing j into
-    // i's list and i into j's list while i and j both ascend leaves every list
-    // in ascending row order, the order the all-pairs scan produced.
-    let mut disputed: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
-    for i in 0..rows.len() {
-        for j in (i + 1)..rows.len() {
-            if conflict_pair(&rows[i], &rows[j]) {
-                disputed[i].push(j);
-                disputed[j].push(i);
-            }
-        }
-    }
-    rows.iter()
-        .zip(disputed)
-        .filter(|(_, with)| !with.is_empty())
-        .map(|(row, with)| {
-            (
-                row.id.to_string(),
-                with.into_iter().map(|j| rows[j].id.to_string()).collect(),
-            )
-        })
-        .collect()
-}
-
-/// Word-boundary-aware negation token check (F10-5).
-fn contains_word_boundary(text: &str, tokens: &[&str]) -> bool {
-    for tok in tokens {
-        // find all occurrences with boundary checks
-        let mut start = 0;
-        while let Some(pos) = text[start..].find(tok) {
-            let abs = start + pos;
-            let before_ok = abs == 0 || !text.as_bytes()[abs - 1].is_ascii_alphanumeric();
-            let after = abs + tok.len();
-            let after_ok = after == text.len() || !text.as_bytes()[after].is_ascii_alphanumeric();
-            if before_ok && after_ok {
-                return true;
-            }
-            start = abs + 1;
-            if start >= text.len() {
-                break;
-            }
-        }
-    }
-    false
-}
-
-/// Canonical slug for an entity alias (F17). Lowercase, strip non-alnum.
-pub fn canonical_entity_slug(raw: &str) -> String {
-    let mut out = String::new();
-    for c in raw.to_lowercase().chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// The filters a search reply applies to the store's rows: facets, node sets
-/// and the [`crate::search::SearchFilters`]. The handler drops rows with
-/// it, and the store counts with it the rows a scan widened past unreadable
-/// rows has kept, so both agree on what the reply can show.
-#[derive(Debug, Clone, Default)]
-pub struct ReplyFilters {
-    pub facets: Vec<String>,
-    pub node_sets: Vec<String>,
-    /// Every listed node set must match, not just one.
-    pub node_sets_all: bool,
-    pub filters: crate::search::SearchFilters,
-    /// `domain_expansion: false`: when the domain filter chose the rows, the
-    /// reply keeps only rows of the asked domains, not of their child domains.
-    pub asked_domains_only: bool,
-}
-
-impl ReplyFilters {
-    pub fn keeps(&self, memory_type: &str, metadata: &Value, location: &str) -> bool {
-        if !self.facets.is_empty() {
-            let facets = compute_facets(memory_type, metadata);
-            if !self.facets.iter().all(|f| facets.contains(f)) {
-                return false;
-            }
-        }
-        if !self.node_sets.is_empty() {
-            let sets: Vec<&str> = match metadata.get("node_set") {
-                Some(Value::String(s)) => vec![s.as_str()],
-                Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).collect(),
-                _ => Vec::new(),
-            };
-            let has = |f: &String| sets.contains(&f.as_str());
-            let keep = if self.node_sets_all {
-                self.node_sets.iter().all(has)
-            } else {
-                self.node_sets.iter().any(has)
-            };
-            if !keep {
-                return false;
-            }
-        }
-        crate::search::passes_filters(memory_type, metadata, location, &self.filters)
     }
 }

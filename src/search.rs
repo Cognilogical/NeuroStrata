@@ -186,18 +186,18 @@ pub fn row_matches_prefix_forms(location: &str, metadata: &Value, forms: &[Strin
         return true;
     }
     for key in ["relative_path", "path"] {
-        if let Some(p) = metadata.get(key).and_then(|v| v.as_str()) {
-            if path_prefix_forms_match(p, forms) {
-                return true;
-            }
+        if let Some(p) = metadata.get(key).and_then(|v| v.as_str())
+            && path_prefix_forms_match(p, forms)
+        {
+            return true;
         }
     }
     if let Some(locs) = metadata.get("locations").and_then(|v| v.as_array()) {
         for item in locs {
-            if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
-                if path_prefix_forms_match(p, forms) {
-                    return true;
-                }
+            if let Some(p) = item.get("path").and_then(|v| v.as_str())
+                && path_prefix_forms_match(p, forms)
+            {
+                return true;
             }
         }
     }
@@ -214,10 +214,10 @@ pub fn row_matches_prefix_forms(location: &str, metadata: &Value, forms: &[Strin
                         if path_prefix_forms_match(p, forms) {
                             return true;
                         }
-                    } else if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
-                        if path_prefix_forms_match(p, forms) {
-                            return true;
-                        }
+                    } else if let Some(p) = item.get("path").and_then(|v| v.as_str())
+                        && path_prefix_forms_match(p, forms)
+                    {
+                        return true;
                     }
                 }
             }
@@ -250,12 +250,13 @@ pub fn passes_filters(
     if !type_allowed(memory_type, filters) {
         return false;
     }
-    if memory_type == "fact" {
-        if let Some(shape) = &filters.fact_shape {
-            if !shape.is_empty() && shape != "any" && !fact_shape_matches(metadata, shape) {
-                return false;
-            }
-        }
+    if memory_type == "fact"
+        && let Some(shape) = &filters.fact_shape
+        && !shape.is_empty()
+        && shape != "any"
+        && !fact_shape_matches(metadata, shape)
+    {
+        return false;
     }
     if !filters.path_prefix_forms.is_empty() {
         if !row_matches_prefix_forms(location, metadata, &filters.path_prefix_forms) {
@@ -265,10 +266,9 @@ pub fn passes_filters(
         .path_prefix
         .as_deref()
         .filter(|s| !s.trim().is_empty())
+        && !row_matches_prefix_forms(location, metadata, &[p.to_string()])
     {
-        if !row_matches_prefix_forms(location, metadata, &[p.to_string()]) {
-            return false;
-        }
+        return false;
     }
     !(filters.exclude_stale && is_stale_for_filter(metadata))
 }

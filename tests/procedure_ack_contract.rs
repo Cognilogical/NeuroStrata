@@ -237,7 +237,7 @@ fn receipt_store_replays_receipt_lines_idempotently_and_judges_currency() {
 
     let r1 = receipt("e1", "abc", "dead");
     let r2 = receipt("e2", "abc", "dead");
-    let lines = vec![r1.clone(), r2.clone(), r1.clone()];
+    let lines = [r1.clone(), r2.clone(), r1.clone()];
 
     // Live record path: record() itself reports idempotency — the duplicate
     // replay of e1 collapses onto its already-stored key.

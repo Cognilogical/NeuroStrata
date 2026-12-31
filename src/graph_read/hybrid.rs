@@ -166,7 +166,7 @@ pub fn compute_symbol_match(query: &str, candidate_symbols: &[String]) -> Symbol
             return SymbolMatchGrade::Exact;
         }
         if sym_lower
-            .split(|c: char| matches!(c, ':' | '/' | '\\' | '.'))
+            .split([':', '/', '\\', '.'])
             .any(|seg| !seg.is_empty() && seg == query_lower)
         {
             return SymbolMatchGrade::Exact;
@@ -178,7 +178,7 @@ pub fn compute_symbol_match(query: &str, candidate_symbols: &[String]) -> Symbol
             return SymbolMatchGrade::Prefix;
         }
         if sym_lower
-            .split(|c: char| matches!(c, ':' | '/' | '\\' | '.'))
+            .split([':', '/', '\\', '.'])
             .any(|seg| !seg.is_empty() && seg.starts_with(&query_lower))
         {
             return SymbolMatchGrade::Prefix;

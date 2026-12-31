@@ -107,6 +107,13 @@ fn sanitize_meta_key(s: &str) -> String {
         .collect()
 }
 
+/// Dual-write helper: returns both JSON payload echo and N-Quads projection.
+pub fn dual_write(id: &str, payload: &crate::traits::MemoryPayload) -> (String, String) {
+    let nq = memory_to_nquads(id, payload);
+    let digest = nquads_digest(&nq);
+    (nq, digest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,11 +179,4 @@ mod tests {
         assert!(!nq.is_empty());
         assert_eq!(d.len(), 64);
     }
-}
-
-/// Dual-write helper: returns both JSON payload echo and N-Quads projection.
-pub fn dual_write(id: &str, payload: &crate::traits::MemoryPayload) -> (String, String) {
-    let nq = memory_to_nquads(id, payload);
-    let digest = nquads_digest(&nq);
-    (nq, digest)
 }

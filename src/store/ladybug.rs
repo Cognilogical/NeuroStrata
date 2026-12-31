@@ -274,15 +274,11 @@ impl Drop for LadybugStore {
             crate::util::stderr_line(format_args!("{}", self.checkpoints.close_warning()));
             return;
         }
-        if dirty {
-            if let Ok(conn) = Connection::new(&self.db) {
-                // Through the latch, so a failure that latches also turns off
-                // the engine's own checkpoint on close instead of retrying it.
-                if let CheckpointRun::Attempted(Err(e)) =
-                    guarded_checkpoint(&conn, &self.checkpoints)
-                {
-                    tracing::warn!("LadybugStore drop CHECKPOINT failed: {e}");
-                }
+        if dirty && let Ok(conn) = Connection::new(&self.db) {
+            // Through the latch, so a failure that latches also turns off
+            // the engine's own checkpoint on close instead of retrying it.
+            if let CheckpointRun::Attempted(Err(e)) = guarded_checkpoint(&conn, &self.checkpoints) {
+                tracing::warn!("LadybugStore drop CHECKPOINT failed: {e}");
             }
         }
     }

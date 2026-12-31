@@ -102,7 +102,7 @@ mod tests {
             .expect("fit failed");
         // Both pairs are well-separated from 0.5, so sharpening (small T)
         // strictly improves NLL: the fit must land near the lower bound.
-        assert!(t >= 0.1 && t <= 0.3, "t={:.4}", t);
+        assert!((0.1..=0.3).contains(&t), "t={:.4}", t);
     }
 
     #[test]
@@ -112,7 +112,7 @@ mod tests {
             .fit(&[(0.5, true), (0.5, false)])
             .expect("fit failed");
         // z = 0 for p = 0.5, so sigmoid is flat in T: any valid T accepted.
-        assert!(t >= 0.1 && t <= 10.0, "t={:.2}", t);
+        assert!((0.1..=10.0).contains(&t), "t={:.2}", t);
     }
 
     #[test]

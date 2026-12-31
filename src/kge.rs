@@ -229,7 +229,9 @@ impl KgeModel {
         let mut entity_bytes = vec![0u8; entity_embedding_count * 4];
         model_file.read_exact(&mut entity_bytes)?;
         let entity_embeddings: Vec<f32> = entity_bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
 
@@ -237,7 +239,9 @@ impl KgeModel {
         let mut relation_bytes = vec![0u8; relation_embedding_count * 4];
         model_file.read_exact(&mut relation_bytes)?;
         let relation_embeddings: Vec<f32> = relation_bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
 
@@ -603,7 +607,7 @@ pub fn cli_train(
                 if all {
                     collected.insert(id_str.clone());
                 } else {
-                    let in_scope = ns_val.map_or(true, |ns| ns == scope || ns.is_empty())
+                    let in_scope = ns_val.is_none_or(|ns| ns == scope || ns.is_empty())
                         || id_str.starts_with(&format!("{}::", scope));
                     if in_scope {
                         collected.insert(id_str.clone());
@@ -636,21 +640,20 @@ pub fn cli_train(
                 .or_else(|| e.get("type"))
                 .and_then(|v| v.as_str())
                 .map(String::from);
-            if let (Some(s), Some(t), Some(rel)) = (src, tgt, rel_str) {
-                if collected.contains(&s) && collected.contains(&t) {
-                    if let Ok(et) = rel.parse::<EdgeType>() {
-                        if matches!(
-                            et,
-                            EdgeType::Governs
-                                | EdgeType::Contains
-                                | EdgeType::RelatesTo
-                                | EdgeType::DependsOn
-                                | EdgeType::ExtractedFrom
-                        ) {
-                            edges.push((s.clone(), et, t.clone()));
-                        }
-                    }
-                }
+            if let (Some(s), Some(t), Some(rel)) = (src, tgt, rel_str)
+                && collected.contains(&s)
+                && collected.contains(&t)
+                && let Ok(et) = rel.parse::<EdgeType>()
+                && matches!(
+                    et,
+                    EdgeType::Governs
+                        | EdgeType::Contains
+                        | EdgeType::RelatesTo
+                        | EdgeType::DependsOn
+                        | EdgeType::ExtractedFrom
+                )
+            {
+                edges.push((s.clone(), et, t.clone()));
             }
         }
         // Ensure all edge endpoints are in entity_ids
@@ -705,25 +708,25 @@ pub fn cli_train(
 
     // Also mirror to <db_path_parent>/kge/<scope>/ (spec §5.9) when NEUROSTRATA_KGE_DIR is not overridden,
     // so the background daemon (whose cwd may differ from the project directory) loads the trained artifact.
-    if std::env::var("NEUROSTRATA_KGE_DIR").is_err() {
-        if let Ok(cfg) = crate::config::Config::from_default_path() {
-            let (db_model_path, db_meta_path) =
-                artifact_paths(std::path::Path::new(&cfg.db_path), scope);
-            if db_model_path != model_path {
-                if let Err(e) = model.save(
-                    &db_model_path,
-                    &db_meta_path,
-                    epochs,
-                    edges.len(),
-                    model.final_loss,
-                    Some(effective_weight),
-                ) {
-                    tracing::warn!(
-                        "Failed to mirror KGE model artifact to {}: {e}",
-                        db_model_path.display()
-                    );
-                }
-            }
+    if std::env::var("NEUROSTRATA_KGE_DIR").is_err()
+        && let Ok(cfg) = crate::config::Config::from_default_path()
+    {
+        let (db_model_path, db_meta_path) =
+            artifact_paths(std::path::Path::new(&cfg.db_path), scope);
+        if db_model_path != model_path
+            && let Err(e) = model.save(
+                &db_model_path,
+                &db_meta_path,
+                epochs,
+                edges.len(),
+                model.final_loss,
+                Some(effective_weight),
+            )
+        {
+            tracing::warn!(
+                "Failed to mirror KGE model artifact to {}: {e}",
+                db_model_path.display()
+            );
         }
     }
 
@@ -769,10 +772,11 @@ pub fn artifact_paths(
 pub fn load_for_scope(db_path: &std::path::Path, scope: &str) -> Option<KgeModel> {
     // Layout 1: `<db_parent>/kge/<scope>/`.
     let (model_path, meta_path) = artifact_paths(db_path, scope);
-    if model_path.exists() && meta_path.exists() {
-        if let Ok(model) = KgeModel::load(&model_path, &meta_path) {
-            return Some(model);
-        }
+    if model_path.exists()
+        && meta_path.exists()
+        && let Ok(model) = KgeModel::load(&model_path, &meta_path)
+    {
+        return Some(model);
     }
 
     // Layout 2: `.NeuroStrata/kge/<scope>/` under cwd, or NEUROSTRATA_KGE_DIR.
@@ -786,10 +790,11 @@ pub fn load_for_scope(db_path: &std::path::Path, scope: &str) -> Option<KgeModel
         });
     let model_path = kge_dir.join(scope).join("model.bin");
     let meta_path = kge_dir.join(scope).join("meta.json");
-    if model_path.exists() && meta_path.exists() {
-        if let Ok(model) = KgeModel::load(&model_path, &meta_path) {
-            return Some(model);
-        }
+    if model_path.exists()
+        && meta_path.exists()
+        && let Ok(model) = KgeModel::load(&model_path, &meta_path)
+    {
+        return Some(model);
     }
     None
 }
@@ -880,9 +885,7 @@ mod tests {
         meta["version"] = serde_json::Value::String("2.0".into());
         std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
 
-        let err = KgeModel::load(&model_path, &meta_path)
-            .err()
-            .expect("version mismatch must bail");
+        let err = KgeModel::load(&model_path, &meta_path).expect_err("version mismatch must bail");
         assert!(
             err.to_string().contains("does not match metadata version"),
             "unexpected error: {}",
