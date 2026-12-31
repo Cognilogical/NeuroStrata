@@ -542,13 +542,19 @@ pub fn session_start_sections(
         .filter(|note| !note.is_empty());
     let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
     let budget = SESSION_START_SECTION_MAX_BYTES.saturating_sub(used);
+    (handoff, session_start_rules_within(golden_rules, budget))
+}
+
+/// The `golden_rules` section of [`session_start_sections`] packed into
+/// `budget` bytes: the room a handoff note leaves.
+fn session_start_rules_within(golden_rules: &[SearchResult], budget: usize) -> Vec<String> {
     let render =
         |r: &SearchResult, snippet: &str| golden_rule_line(&r.payload.memory_type, &r.id, snippet);
     // The notice is charged only when a rule is left out: when every rule
     // fits the whole budget, none is left out for the notice's sake.
     let (golden, dropped_ids) = pack_golden_rules(golden_rules, budget, render);
     if dropped_ids.is_empty() {
-        return (handoff, golden);
+        return golden;
     }
     // A rule is kept only when it fits beside the notice that names the rules
     // left out (rule 9028ffc9). Which rules are left out depends on the room
@@ -557,7 +563,9 @@ pub fn session_start_sections(
     // ends. Once the whole id list can no longer fit the budget, rules come
     // first: the room drops to the notice's count-and-pointer form, the rules
     // are packed once more against it, and the notice then lists the ids
-    // that fit the bytes left.
+    // that fit the bytes left. When not even the count-only notice for the
+    // rules left out fits the budget, no packing can name them all: the
+    // earlier packing stays, its whole rules kept and the rest unnamed.
     let (mut golden, mut dropped_ids) = (golden, dropped_ids);
     let mut reserve = 0usize;
     for _ in 0..=golden_rules.len() {
@@ -568,10 +576,16 @@ pub fn session_start_sections(
             // leaves more rules out, so the count only grows; widen the room
             // until the count's own notice fits it.
             let mut short = golden_rules_short_notice(1).len() + 1;
-            while short < budget {
+            // `<=`: a room the notice fills exactly still holds it.
+            while short <= budget {
                 let (kept, left_out) =
                     pack_golden_rules_within(golden_rules, budget - short, budget, render);
                 let fits = golden_rules_short_notice(left_out.len()).len() + 1;
+                // A count whose notice no longer fits the budget (a tenth
+                // rule left out lengthens it) keeps the earlier packing.
+                if fits > budget {
+                    break;
+                }
                 (golden, dropped_ids) = (kept, left_out);
                 if fits <= short {
                     break;
@@ -596,7 +610,7 @@ pub fn session_start_sections(
     if !notice.is_empty() {
         golden.push(notice);
     }
-    (handoff, golden)
+    golden
 }
 
 #[cfg(test)]
@@ -3581,7 +3595,20 @@ fn persist_session_file_classified(
                 &session_attestation_canonical_root(project_root),
                 &entry,
             ) == Some(false);
-        if let Some(observed) = stale_observed_at.filter(|_| !unsigned_taskless) {
+        // An entry the scan found naming a held task the daemon did not write
+        // here, still without the daemon's attestation under the lock, is a
+        // planted one whatever its stamp: a claim landing mid-scan signs it.
+        let planted = scan
+            .held_planted
+            .contains(&(session.clone(), stale_task.clone()))
+            && entry_attested(
+                namespace,
+                session,
+                &session_attestation_canonical_root(project_root),
+                &entry,
+                "attestation",
+            ) == Some(false);
+        if let Some(observed) = stale_observed_at.filter(|_| !unsigned_taskless && !planted) {
             match session_updated_at(entry.get("updated_at")) {
                 Some(ts) if ts < observed => {}
                 _ => {
@@ -3636,8 +3663,7 @@ fn persist_session_file_classified(
             continue;
         }
         let mut next = entry.as_object().cloned().unwrap_or_default();
-        next.insert("task_id".to_string(), json!(task_ids[0].clone()));
-        next.insert("task_ids".to_string(), json!(task_ids));
+        set_entry_tasks(&mut next, task_ids, None);
         next.entry("status").or_insert_with(|| json!("in_progress"));
         claims.insert(session.clone(), Value::Object(next));
     }
@@ -3709,8 +3735,7 @@ fn persist_session_file_classified(
                     continue;
                 }
                 let mut next = entry.as_object().cloned().unwrap_or_default();
-                next.insert("task_id".to_string(), json!(task_ids[0].clone()));
-                next.insert("task_ids".to_string(), json!(task_ids));
+                set_entry_tasks(&mut next, task_ids, None);
                 next.entry("status").or_insert_with(|| json!("in_progress"));
                 claims.insert(session, Value::Object(next));
             }
@@ -3808,6 +3833,9 @@ fn persist_session_file_classified(
     put_session_claims(&mut active, claims);
 
     let mut handoff = None;
+    // A kept top level keeps its handoff note byte for byte, while the note
+    // is no longer than the daemon writes one (see below).
+    let mut kept_handoff = None;
     if let Some((tid, payload)) = active_task {
         let task_obj = payload.metadata.get("task");
         let incoming_ts = task_obj
@@ -3818,30 +3846,42 @@ fn persist_session_file_classified(
         // file carries -- the top-level's own, or its session entry's. A file
         // with neither stamp predates the hardening and keeps today's
         // behavior: the claim writes the top level.
+        // A stamp left with no top-level claim (neither a task nor a
+        // session named) ranks nothing.
+        let named = |key: &str| {
+            active
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        };
+        let names_task = named("task_id").is_some() || named("session_id").is_some();
+        // The session entry's stamp stands in only when that entry names the
+        // same task as the top level: another task's stamp ranks nothing.
         let existing_ts = active
             .get("task_updated_at")
             .and_then(|v| v.as_i64())
             .or_else(|| {
-                let sid = active.get("session_id")?.as_str()?;
-                active
-                    .get("sessions")?
-                    .get(sid)?
-                    .get("task_updated_at")?
-                    .as_i64()
-            });
+                let sid = named("session_id")?;
+                let entry = active.get("sessions")?.get(sid)?;
+                let top = named("task_id")?;
+                (entry.get("task_id").and_then(Value::as_str) == Some(top))
+                    .then(|| entry.get("task_updated_at")?.as_i64())
+                    .flatten()
+            })
+            .filter(|_| names_task);
         let demotes_newer = matches!(
             (incoming_ts, existing_ts),
             (Some(incoming), Some(existing)) if incoming < existing
         );
-        // The handoff belongs to the task the top level names.
-        handoff = if demotes_newer {
-            active
-                .get("handoff_note")
-                .and_then(Value::as_str)
-                .map(String::from)
+        // The handoff belongs to the task the top level names: a top level
+        // that stays keeps its note byte for byte, within the daemon's size
+        // (see below).
+        if demotes_newer {
+            kept_handoff = active.get("handoff_note").cloned();
         } else {
-            latest_session_handoff_note(payload)
-        };
+            handoff = latest_session_handoff_note(payload);
+        }
         if !demotes_newer {
             active.insert("task_id".to_string(), json!(tid));
             let status = task_obj
@@ -3872,22 +3912,23 @@ fn persist_session_file_classified(
                     active.remove("subagent_prompt_injection");
                 }
             }
-            if let Some(ts) = incoming_ts {
-                active.insert("task_updated_at".to_string(), json!(ts));
-            }
+            // A task with no usable stamp takes the top level without the
+            // departed task's stamp.
+            match incoming_ts {
+                Some(ts) => active.insert("task_updated_at".to_string(), json!(ts)),
+                None => active.remove("task_updated_at"),
+            };
             active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
         }
+    } else if scan.keep_top_level {
+        // The top level names a held task whose attestation cannot be checked
+        // now: no evidence either way, so its task fields and handoff stay.
+        kept_handoff = active.get("handoff_note").cloned();
     } else {
         // No task is in progress: drop the fields a finished (completed or
         // released) task left behind, or the session-start hook keeps
         // announcing it as the active task.
-        for key in [
-            "task_id",
-            "active_task_id",
-            "status",
-            "session_id",
-            "subagent_prompt_injection",
-        ] {
+        for key in TOP_LEVEL_TASK_KEYS {
             active.remove(key);
         }
         active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
@@ -3899,8 +3940,37 @@ fn persist_session_file_classified(
         RuleFields::Fresh(golden_rules) => golden_rules.iter().map(|g| g.rule.clone()).collect(),
         RuleFields::Kept { .. } | RuleFields::AsTheFileHas => Vec::new(),
     };
-    let (mut handoff_note, golden_strings) =
-        session_start_sections(handoff.as_deref(), &plain_rules);
+    // A kept handoff note is written byte for byte, and charged as written,
+    // while it is no longer than the daemon writes one. A longer one (only a
+    // hand-edited file has one) is cut like a new note, so the Golden Rules,
+    // which arrive only whole, always keep their room. The file can still
+    // hold more than the shared budget after a failed rule read on a file
+    // that lists no rule sources: its rule lines, which no entry attributes,
+    // stay as written beside the note.
+    if let Some(kept) = kept_handoff.take() {
+        match kept.as_str() {
+            Some(note) if note.len() <= SESSION_START_HANDOFF_MAX_BYTES => {
+                kept_handoff = Some(kept);
+            }
+            Some(note) => handoff = Some(note.to_string()),
+            None => {}
+        }
+    }
+    let kept_bytes = kept_handoff.as_ref().map(|kept| {
+        kept.as_str()
+            .map_or_else(|| kept.to_string().len(), str::len)
+            + 1
+    });
+    let (mut handoff_note, golden_strings) = match kept_bytes {
+        Some(used) => (
+            None,
+            session_start_rules_within(
+                &plain_rules,
+                SESSION_START_SECTION_MAX_BYTES.saturating_sub(used),
+            ),
+        ),
+        None => session_start_sections(handoff.as_deref(), &plain_rules),
+    };
     if matches!(rule_fields, RuleFields::AsTheFileHas) {
         // Lines the file holds without sources cannot be fitted (no entry
         // says which rule each is), so the note takes only the room they leave.
@@ -3919,12 +3989,16 @@ fn persist_session_file_classified(
             .map(|note| truncate_bytes(&note, room.saturating_sub(1)))
             .filter(|note| !note.is_empty());
     }
-    let handoff_bytes = handoff_note.as_ref().map_or(0, |note| note.len() + 1);
-    match handoff_note {
-        Some(note) => {
+    let handoff_bytes =
+        kept_bytes.unwrap_or_else(|| handoff_note.as_ref().map_or(0, |note| note.len() + 1));
+    match (kept_handoff, handoff_note) {
+        (Some(kept), _) => {
+            active.insert("handoff_note".to_string(), kept);
+        }
+        (None, Some(note)) => {
             active.insert("handoff_note".to_string(), json!(note));
         }
-        None => {
+        (None, None) => {
             active.remove("handoff_note");
         }
     }
@@ -3947,16 +4021,17 @@ fn persist_session_file_classified(
         } => {
             // Kept lines were sized beside the old handoff note; beside this
             // one, whole rules move into the count-only notice until it fits.
-            rule_reread::fit_kept_lines(
+            let notice_fits = rule_reread::fit_kept_lines(
                 &mut lines,
                 &mut sources,
                 SESSION_START_SECTION_MAX_BYTES.saturating_sub(handoff_bytes),
             );
             active.insert("golden_rules".to_string(), Value::Array(lines));
             // Moving lines into the notice lengthens the list: a list past
-            // the bounds is left out, as a fresh one would be.
+            // the bounds is left out, as a fresh one would be. So is a list
+            // whose notice did not fit: it would name rules no line shows.
             let sources = Value::Array(sources);
-            if rule_reread::sources_within_bounds(&sources) {
+            if notice_fits && rule_reread::sources_within_bounds(&sources) {
                 active.insert(rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(), sources);
             } else {
                 active.remove(rule_reread::GOLDEN_RULE_SOURCES_KEY);
@@ -3986,7 +4061,9 @@ fn persist_session_file_classified(
         let task_obj = payload.metadata.get("task");
         claim::holder_of(task_obj).map(str::to_owned)
     });
-    if let Some(sid) = active
+    if scan.keep_top_level && active_task.is_none() {
+        // Kept as it is, with the task fields above.
+    } else if let Some(sid) = active
         .get("session_id")
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -5300,24 +5377,23 @@ pub(crate) fn session_read_failure_fired(path: &std::path::Path) -> bool {
 }
 
 /// The task id the session file at `project_root` currently names, if any,
-/// and the session id written with it.
+/// the session id written with it, and the file as read.
 /// `Err` when the file is there but cannot be read.
 fn session_file_task_id(
     project_root: &std::path::Path,
-) -> std::io::Result<Option<(String, Option<String>)>> {
+) -> std::io::Result<Option<(String, Option<String>, Value)>> {
     let Some(value) = read_session_file(&session_events::active_session_path(project_root))? else {
         return Ok(None);
     };
     let Some(task_id) = value.get("task_id").and_then(|v| v.as_str()) else {
         return Ok(None);
     };
-    Ok(Some((
-        task_id.to_string(),
-        value
-            .get("session_id")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-    )))
+    let task_id = task_id.to_string();
+    let session = value
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    Ok(Some((task_id, session, Value::Object(value))))
 }
 
 /// Whether a session file's claim is still the task row's claim: the same
@@ -5895,6 +5971,19 @@ fn claim_principal(payload: &MemoryPayload) -> Option<&str> {
         .flatten()
 }
 
+/// Whether `principal` may act for the claim's holder: an admin/owner, the
+/// principal the claim was taken under, or the anonymous caller on a claim
+/// that recorded no principal for its current cycle (installs without auth
+/// are one identity). A record of another claim cycle counts as no record.
+/// A session id is no credential.
+pub(super) fn may_act_for_claim(principal: &str, payload: &MemoryPayload) -> bool {
+    is_admin_or_owner(principal)
+        || match claim_principal(payload) {
+            Some(p) => p == principal,
+            None => principal == "anonymous",
+        }
+}
+
 /// The folder the claim came from (its `cwd`, which the stdio proxy stamps
 /// with the harness's folder) when the claim names another root for its
 /// session file; `None` when they are the same folder or no `cwd` is given.
@@ -6084,21 +6173,27 @@ async fn refresh_session_file_with_proof(
         }
     }
     enum SnapshotOwnership {
-        /// The task the file already names, with the session id it names.
-        File(Option<String>),
+        /// The task the file already names, with the session id it names and
+        /// whether the file's top-level attestation is the daemon's for that
+        /// session here ([`entry_attested`]).
+        File(Option<String>, Option<bool>),
         /// The snapshot's candidate, owned by this worktree.
         Worktree,
     }
     let mut active: Option<(Task, SnapshotOwnership)> = None;
     // The task the file names counts only while the session that wrote it
-    // still holds the claim. The snapshot's candidate counts only while its
-    // claim is still in this worktree: another worktree may have taken it over
-    // between the snapshot's listing and this lock.
-    let root = project_root.to_string_lossy();
-    let claimed_here = |task: &Task| {
-        task.claim_fields()
-            .worktree
-            .is_some_and(|w| !w.is_empty() && crate::paths::same_location(w, &root))
+    // still holds the claim, and only when the daemon wrote it there (its
+    // attestation) or the claim is recorded for this folder: a folder writer
+    // cannot plant a held task here and have its holder signed. The
+    // snapshot's candidate counts only while its claim is still in this
+    // worktree: another worktree may have taken it over between the
+    // snapshot's listing and this lock.
+    let still_owned = |ownership: &SnapshotOwnership, task: &Task| match ownership {
+        SnapshotOwnership::File(session, attested) => {
+            file_names_current_claim(session.as_deref(), task)
+                && (*attested == Some(true) || claim_in_folder(task, project_root))
+        }
+        SnapshotOwnership::Worktree => claim_in_folder(task, project_root),
     };
     // A file that cannot be read now is not taken as one that names no task:
     // that would clear a live claim from it.
@@ -6114,21 +6209,34 @@ async fn refresh_session_file_with_proof(
             return;
         }
     };
+    let canonical_root = session_attestation_canonical_root(project_root);
     // The file's own task comes first: a claim in this worktree that landed
     // after the snapshot listed the tasks is newer than the snapshot's pick.
     let candidates = named
-        .map(|(id, session)| (id, SnapshotOwnership::File(session)))
+        .map(|(id, session, file)| {
+            let attested = session.as_deref().map_or(Some(false), |s| {
+                entry_attested(namespace, s, &canonical_root, &file, "session_attestation")
+            });
+            (id, SnapshotOwnership::File(session, attested))
+        })
         .into_iter()
         .chain(candidate.map(|id| (id.to_string(), SnapshotOwnership::Worktree)));
     for (id, ownership) in candidates {
         #[cfg(test)]
         run_stale_read_hook("candidates");
-        let still_owned = |task: &Task| match &ownership {
-            SnapshotOwnership::File(session) => file_names_current_claim(session.as_deref(), task),
-            SnapshotOwnership::Worktree => claimed_here(task),
-        };
         match in_progress_task(store, namespace, &id).await {
-            Ok(Some(task)) if still_owned(&task) => {
+            // A held task whose attestation cannot be checked now, outside
+            // its claim's folder: no evidence either way, so the top level is
+            // kept as it is while the rest of the file is refreshed.
+            Ok(Some(task))
+                if matches!(ownership, SnapshotOwnership::File(ref s, None)
+                    if file_names_current_claim(s.as_deref(), &task)
+                        && !claim_in_folder(&task, project_root)) =>
+            {
+                scan.keep_top_level = true;
+                break;
+            }
+            Ok(Some(task)) if still_owned(&ownership, &task) => {
                 active = Some((task, ownership));
                 break;
             }
@@ -6141,18 +6249,12 @@ async fn refresh_session_file_with_proof(
     let (write, active_id) = match active {
         Some((task, ownership)) => {
             let id = task.id.clone();
-            let still_owned = |candidate: &Task| match &ownership {
-                SnapshotOwnership::File(session) => {
-                    file_names_current_claim(session.as_deref(), candidate)
-                }
-                SnapshotOwnership::Worktree => claimed_here(candidate),
-            };
             (
                 revalidated_refresh_write(
                     store,
                     namespace,
                     &task.id,
-                    still_owned,
+                    |candidate| still_owned(&ownership, candidate),
                     RefreshWrite::Clear,
                 )
                 .await,
@@ -6219,7 +6321,7 @@ async fn refresh_handoff_after_note(
             session_file_task_id(root)
                 .ok()
                 .flatten()
-                .is_some_and(|(named, session)| {
+                .is_some_and(|(named, session, _)| {
                     named == task.id
                         && (file_names_current_claim(session.as_deref(), task)
                             || session
@@ -6356,6 +6458,17 @@ pub(crate) async fn refresh_session_file_after_memory_mutation(
     }
 }
 
+/// One per-session entry of a session file as the scan read it.
+struct ScannedEntry {
+    session: String,
+    /// The task the entry names; empty when it names none.
+    task: String,
+    /// [`entry_signed`]: a proof the daemon wrote.
+    signed: Option<bool>,
+    /// [`entry_attested`]: an attestation the daemon minted for it.
+    attested: Option<bool>,
+}
+
 /// Classification of per-session claim entries against the store.
 #[derive(Default, Clone)]
 struct SessionClaimScan {
@@ -6372,6 +6485,47 @@ struct SessionClaimScan {
     /// Each scanned session's entry as a proof when the scan read it (see
     /// [`proof_state`], [`became_proof`]).
     proof_at_scan: std::collections::HashMap<String, Option<String>>,
+    /// The top level names a held task outside its claim's folder whose
+    /// attestation cannot be checked now: a write with no active task keeps
+    /// its task fields and attestation as they are.
+    keep_top_level: bool,
+    /// `(session, task)` stale entries naming a task the session holds that
+    /// the daemon did not write here: a planted entry, never sheltered by the
+    /// timestamp guard once its attestation is judged absent under the lock.
+    held_planted: std::collections::HashSet<(String, String)>,
+}
+
+/// The top-level fields of one task in the session file. Every route that
+/// drops a task from the top level drops all of them, its stamp and handoff
+/// note included: a stamp left behind would keep a later claim with an older
+/// stamp off the top level, and a note left behind would reach the next
+/// session (a file with no `sessions` map shows its top level as it is).
+const TOP_LEVEL_TASK_KEYS: [&str; 7] = [
+    "task_id",
+    "active_task_id",
+    "status",
+    "session_id",
+    "subagent_prompt_injection",
+    "task_updated_at",
+    "handoff_note",
+];
+
+/// Writes `task_ids` into a session entry a task has left: the first becomes
+/// the session's primary. A primary that changes ranks by its own stamp,
+/// never the departed task's: `stamp` when the caller read the new primary's
+/// row, else the entry carries none. An unchanged primary keeps its stamp.
+fn set_entry_tasks(next: &mut Map<String, Value>, task_ids: Vec<String>, stamp: Option<i64>) {
+    let Some(first) = task_ids.first().cloned() else {
+        return;
+    };
+    if next.get("task_id").and_then(Value::as_str) != Some(first.as_str()) {
+        match stamp {
+            Some(ts) => next.insert("task_updated_at".to_string(), json!(ts)),
+            None => next.remove("task_updated_at"),
+        };
+    }
+    next.insert("task_id".to_string(), json!(first));
+    next.insert("task_ids".to_string(), json!(task_ids));
 }
 
 /// A session the caller verified as a live holder of a claim in another
@@ -6399,16 +6553,21 @@ async fn scan_session_claims(
             unverified: std::collections::HashSet::new(),
             proof: None,
             proof_at_scan: std::collections::HashMap::new(),
+            keep_top_level: false,
+            held_planted: Default::default(),
         });
     };
     let claims = take_session_claims(&mut active);
     let canonical_root = session_attestation_canonical_root(project_root);
-    let entries: Vec<(String, String, Option<bool>)> = claims
+    let entries: Vec<ScannedEntry> = claims
         .iter()
-        .map(|(session, entry)| {
-            let task = session_claim_task(&claims, session).unwrap_or("");
-            let signed = entry_signed(namespace, session, &canonical_root, entry);
-            (session.clone(), task.to_string(), signed)
+        .map(|(session, entry)| ScannedEntry {
+            session: session.clone(),
+            task: session_claim_task(&claims, session)
+                .unwrap_or("")
+                .to_string(),
+            signed: entry_signed(namespace, session, &canonical_root, entry),
+            attested: entry_attested(namespace, session, &canonical_root, entry, "attestation"),
         })
         .collect();
     let proof_at_scan = claims
@@ -6417,7 +6576,7 @@ async fn scan_session_claims(
         .collect();
     Ok(SessionClaimScan {
         proof_at_scan,
-        ..classify_session_claims(store, namespace, entries).await
+        ..classify_session_claims(store, namespace, project_root, entries).await
     })
 }
 
@@ -6471,13 +6630,35 @@ fn entry_signed(
     if entry.get(SESSION_PROOF_KEY).and_then(Value::as_bool) != Some(true) {
         return Some(false);
     }
-    let Some(att) = entry.get("attestation").and_then(Value::as_str) else {
+    entry_attested(namespace, session, canonical_root, entry, "attestation")
+}
+
+/// Whether `entry[key]` is an attestation this daemon minted for this
+/// namespace, session and folder, at any age: the evidence that the daemon
+/// wrote the entry, not a folder writer. `None` when it cannot be checked now
+/// (unreadable verify key, stamp ahead of the clock): no evidence either way.
+fn entry_attested(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    entry: &Value,
+    key: &str,
+) -> Option<bool> {
+    let Some(att) = entry.get(key).and_then(Value::as_str) else {
         return Some(false);
     };
     session_attestation_authentic(namespace, session, canonical_root, att)
 }
 
-/// Classify `(session, task, signed)` entries as stale or verified-live. An
+/// Whether the task's claim is recorded for the folder `root`.
+fn claim_in_folder(task: &Task, root: &std::path::Path) -> bool {
+    let root = root.to_string_lossy();
+    task.claim_fields()
+        .worktree
+        .is_some_and(|w| !w.is_empty() && crate::paths::same_location(w, &root))
+}
+
+/// Classify scanned entries as stale or verified-live. An
 /// entry whose row cannot be read is kept out of both sets so callers neither
 /// drop nor attest it on uncertain evidence.
 ///
@@ -6487,36 +6668,62 @@ fn entry_signed(
 /// it is then live (signed again) and, when it names a task, stale for that
 /// task, so the write keeps it without the task. An unsigned one goes as
 /// stale, as before.
+///
+/// An entry that names a task the session holds is live only when the daemon
+/// wrote it (`attested`) or the claim is recorded for this folder: a folder
+/// writer cannot plant a held task's entry elsewhere and have it signed. One
+/// that cannot be checked now is left as it is; any other goes as stale.
 async fn classify_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-    entries: Vec<(String, String, Option<bool>)>,
+    project_root: &std::path::Path,
+    entries: Vec<ScannedEntry>,
 ) -> SessionClaimScan {
     let mut stale = Vec::new();
+    let mut held_planted = std::collections::HashSet::new();
     let mut verified_live = std::collections::HashSet::new();
     let mut unverified = std::collections::HashSet::new();
     // Read once per scan, and only when an entry needs it.
     let mut holders: Option<Result<std::collections::HashSet<String>, String>> = None;
-    for (session, task_id, signed) in entries {
+    for ScannedEntry {
+        session,
+        task: task_id,
+        signed,
+        attested,
+    } in entries
+    {
         #[cfg(test)]
         run_stale_read_hook("scan");
+        // `Some(here)`: the session holds the task; `here` is whether its
+        // claim is recorded for this folder.
         let held = if task_id.is_empty() {
-            Ok(false)
+            Ok(None)
         } else {
             in_progress_task(store, namespace, &task_id)
                 .await
                 .map(|row| {
-                    row.is_some_and(|task| file_names_current_claim(Some(session.as_str()), &task))
+                    row.filter(|task| file_names_current_claim(Some(session.as_str()), task))
+                        .map(|task| claim_in_folder(&task, project_root))
                 })
         };
         match held {
-            Ok(true) => {
+            Ok(Some(here)) if here || attested == Some(true) => {
                 verified_live.insert(session);
             }
-            Ok(false) if signed.is_none() => {
+            // Held, but its attestation cannot be checked now: no evidence
+            // either way, so it is left as it is.
+            Ok(Some(_)) if attested.is_none() => {
                 unverified.insert(session);
             }
-            Ok(false) if signed == Some(true) => {
+            // Held, but the daemon did not write this entry here.
+            Ok(Some(_)) => {
+                held_planted.insert((session.clone(), task_id.clone()));
+                stale.push((session, task_id));
+            }
+            Ok(None) if signed.is_none() => {
+                unverified.insert(session);
+            }
+            Ok(None) if signed == Some(true) => {
                 if holders.is_none() {
                     holders = Some(session_events::claim_holders(store, namespace).await);
                 }
@@ -6537,7 +6744,7 @@ async fn classify_session_claims(
                     }
                 }
             }
-            Ok(false) => stale.push((session, task_id)),
+            Ok(None) => stale.push((session, task_id)),
             Err(()) => {
                 unverified.insert(session);
             }
@@ -6549,6 +6756,8 @@ async fn classify_session_claims(
         unverified,
         proof: None,
         proof_at_scan: std::collections::HashMap::new(),
+        keep_top_level: false,
+        held_planted,
     }
 }
 
@@ -6708,6 +6917,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
     if matches!(row.as_ref(), Some(Err(()))) {
         return;
     }
+    type DropPlan = (String, Vec<String>, bool, Option<String>, Option<i64>);
     /// One root's decision, made before the lock: the top-level claim to
     /// clear (as the session it names), each session entry's surviving task
     /// ids, and the moment the decision was observed.
@@ -6715,7 +6925,10 @@ pub(crate) async fn clear_finished_task_from_session_file(
         session_path: std::path::PathBuf,
         ns_dir: std::path::PathBuf,
         clear_top: Option<Option<String>>,
-        drop_plans: Vec<(String, Vec<String>, bool, Option<String>)>,
+        /// Per session: its entry's surviving task ids, whether it stays as
+        /// the proof, its proof state at the read, and the promoted
+        /// sibling's own stamp.
+        drop_plans: Vec<DropPlan>,
         observed_at: i64,
         attest_root: String,
     }
@@ -6828,19 +7041,33 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // resurrected as the session's active claim (#517).
         // The flag keeps an entry left with no task as the session's proof in
         // this folder while it still holds a claim in another worktree.
-        let mut drop_plans: Vec<(String, Vec<String>, bool, Option<String>)> = Vec::new();
+        // The last field is the promoted sibling's own row stamp, when read.
+        let mut drop_plans: Vec<DropPlan> = Vec::new();
         for (session, held_ids, signed, at_read) in named_sessions {
             if still_held(Some(session.as_str())) {
                 continue;
             }
             let remaining: Vec<String> = held_ids.into_iter().filter(|id| id != task_id).collect();
             let mut kept = Vec::with_capacity(remaining.len());
+            let mut promoted_ts = None;
             for sibling in remaining {
                 #[cfg(test)]
                 run_stale_read_hook("siblings");
                 match in_progress_task(store, namespace, &sibling).await {
-                    // Confirmed in progress: promotable.
-                    Ok(Some(_)) => kept.push(sibling),
+                    // Confirmed in progress and still this session's claim:
+                    // promotable. A sibling another session took over since
+                    // is not this session's to show.
+                    Ok(Some(task)) if file_names_current_claim(Some(session.as_str()), &task) => {
+                        if kept.is_empty() {
+                            promoted_ts = task
+                                .payload
+                                .metadata
+                                .get("task")
+                                .and_then(|t| session_updated_at(t.get("updated_at")));
+                        }
+                        kept.push(sibling)
+                    }
+                    Ok(Some(_)) => {}
                     // Store read failed: keep the claim rather than lose a
                     // sibling to a transient error.
                     Err(()) => kept.push(sibling),
@@ -6856,7 +7083,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 && session_events::session_holds_claim(store, namespace, &session)
                     .await
                     .unwrap_or(true);
-            drop_plans.push((session, kept, proof, at_read));
+            drop_plans.push((session, kept, proof, at_read, promoted_ts));
         }
         plans.push(CleanupPlan {
             session_path,
@@ -6933,20 +7160,14 @@ pub(crate) async fn clear_finished_task_from_session_file(
                         .map(String::from)
                         == named
                 {
-                    for key in [
-                        "task_id",
-                        "active_task_id",
-                        "status",
-                        "session_id",
-                        "subagent_prompt_injection",
-                    ] {
+                    for key in TOP_LEVEL_TASK_KEYS {
                         active.remove(key);
                     }
                     changed = true;
                 }
             }
             let mut claims = take_session_claims(&mut active);
-            for (session, kept, proof, at_read) in drop_plans {
+            for (session, kept, proof, at_read, promoted_ts) in drop_plans {
                 let Some(entry) = claims.get(session.as_str()).cloned() else {
                     continue;
                 };
@@ -6988,8 +7209,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     claims.remove(session.as_str());
                 } else {
                     let mut next = entry.as_object().cloned().unwrap_or_default();
-                    next.insert("task_id".to_string(), json!(kept[0].clone()));
-                    next.insert("task_ids".to_string(), json!(kept));
+                    set_entry_tasks(&mut next, kept, promoted_ts);
                     next.insert("status".to_string(), json!("in_progress"));
                     claims.insert(session, Value::Object(next));
                 }
@@ -10032,12 +10252,16 @@ pub(crate) async fn claim_into(
             // Rows written before attribution existed keep the holder but not
             // the branch/worktree: backfill what is missing so the strict gate
             // can judge them, and leave attributed rows as they are.
+            // The recorded worktree is a signing credential: only a caller
+            // who may act for the claim fills it from its own scope.
             let (_, scope) = scope.await?;
-            if claim::is_blank(branch.as_deref()) && scope.branch.is_some() {
+            let principal = crate::server::current_authenticated_principal();
+            let may_backfill = may_act_for_claim(principal.trim(), &task.payload);
+            if may_backfill && claim::is_blank(branch.as_deref()) && scope.branch.is_some() {
                 branch = scope.branch.clone();
                 backfilled = true;
             }
-            if claim::is_blank(worktree.as_deref()) && scope.worktree.is_some() {
+            if may_backfill && claim::is_blank(worktree.as_deref()) && scope.worktree.is_some() {
                 worktree = scope.worktree.clone();
                 backfilled = true;
             }
@@ -10689,10 +10913,10 @@ pub async fn task_claim_with_delivery(
             // A repeat claim signs the session's proof in its own folder
             // again, as it re-signs the worktree's entry below. A session id
             // is no credential: only the principal the claim was taken under
-            // (or an admin/owner) may have a new folder signed for it.
+            // (or an admin/owner) may have any folder signed for it. Another
+            // principal's repeat refreshes the file as a snapshot would.
             let principal = crate::server::current_authenticated_principal();
-            let may_sign = is_admin_or_owner(&principal)
-                || claim_principal(&task.payload) == Some(principal.as_str());
+            let may_sign = may_act_for_claim(&principal, &task.payload);
             if let Some(caller_root) = claim_caller_root(&args, session_root.as_deref()) {
                 if may_sign {
                     write_session_proof(&store, &caller_root, &namespace, &[id.as_str()], &session)
@@ -10713,18 +10937,11 @@ pub async fn task_claim_with_delivery(
                 )
                 .is_none()
                 {
-                    match try_collect_golden_rules_public(&store, &namespace).await {
-                        Ok(golden) => {
-                            refresh_active_session_file(
-                                &store,
-                                &root,
-                                &namespace,
-                                &golden,
-                                Some((&id, &task.payload)),
-                                None,
-                            )
-                            .await;
-                        }
+                    // One refresh call for both outcomes of the rule read, so
+                    // a failed read cannot sign what a healthy one would not.
+                    let claimed = may_sign.then_some((id.as_str(), &task.payload));
+                    let golden = match try_collect_golden_rules_public(&store, &namespace).await {
+                        Ok(golden) => Some(golden),
                         Err(err) => {
                             tracing::warn!(
                                 operation = "task_claim",
@@ -10732,17 +10949,18 @@ pub async fn task_claim_with_delivery(
                                 error = %err,
                                 "could not read Golden Rules; the session file keeps its rules"
                             );
-                            refresh_active_session_file_or_keep_rules(
-                                &store,
-                                &root,
-                                &namespace,
-                                None,
-                                Some((&id, &task.payload)),
-                                None,
-                            )
-                            .await;
+                            None
                         }
-                    }
+                    };
+                    refresh_active_session_file_or_keep_rules(
+                        &store,
+                        &root,
+                        &namespace,
+                        golden.as_deref(),
+                        claimed,
+                        None,
+                    )
+                    .await;
                 }
             }
             let mut body = json!({
@@ -36300,6 +36518,8 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -36336,6 +36556,8 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -36393,6 +36615,8 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -36449,6 +36673,8 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
+                held_planted: Default::default(),
             },
             Some(observed_at),
             // not verified live (scan said stale)
@@ -36476,6 +36702,88 @@ mod tests {
             super::session_events::session_evidenced_in_root(root.path(), "NeuroStrata", "ses-b",),
             "the sheltered entry keeps its file evidence; the authorization liveness check is what refuses a dead claim"
         );
+    }
+
+    /// A session entry's stamp ranks the top level only when the entry names
+    /// the top level's task: another task's stamp does not keep an older
+    /// claim off the top level.
+    #[test]
+    fn persist_ignores_a_session_entry_stamp_for_another_task() {
+        let older = MemoryPayload {
+            content: "other work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": { "status": "in_progress", "session_id": "ses-d", "updated_at": 200 } }),
+        };
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "task_id": "neurostrata-t2",
+                "session_id": "ses-c",
+                "sessions": {
+                    "ses-c": { "task_id": "neurostrata-t1", "task_updated_at": 300000 }
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            Some(("neurostrata-d", &older)),
+            &SessionClaimScan::default(),
+            None,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        assert_eq!(stored["task_id"], json!("neurostrata-d"), "{stored}");
+    }
+
+    /// A task with no usable stamp that takes the top level drops the
+    /// departed task's stamp, so it cannot outrank a later, older claim.
+    #[test]
+    fn persist_drops_the_stamp_when_an_unstamped_task_takes_the_top_level() {
+        let unstamped = MemoryPayload {
+            content: "legacy work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": { "status": "in_progress", "session_id": "ses-c" } }),
+        };
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": "NeuroStrata",
+                "task_id": "neurostrata-b",
+                "session_id": "ses-b",
+                "task_updated_at": 300000,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            Some(("neurostrata-c", &unstamped)),
+            &SessionClaimScan::default(),
+            None,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        assert_eq!(stored["task_id"], json!("neurostrata-c"), "{stored}");
+        assert!(stored.get("task_updated_at").is_none(), "{stored}");
     }
 
     /// #746 P2: a late claim from an older task must not demote the folder's
@@ -36530,6 +36838,8 @@ mod tests {
                     unverified: std::collections::HashSet::new(),
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
+                    keep_top_level: false,
+                    held_planted: Default::default(),
                 },
                 Some(observed_at),
                 &session_home_dirs(),
@@ -36609,6 +36919,8 @@ mod tests {
                 unverified: unverified.clone(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -36640,16 +36952,20 @@ mod tests {
             fail_get_id: Some("t-unreadable".to_string()),
             ..FaultStore::new(inner)
         });
+        let entry = |session: &str, task: &str| super::ScannedEntry {
+            session: session.to_string(),
+            task: task.to_string(),
+            signed: Some(false),
+            attested: Some(false),
+        };
+        let root = tempfile::tempdir().unwrap();
         let scan = super::classify_session_claims(
             &faulty,
             "NeuroStrata",
+            root.path(),
             vec![
-                (
-                    "ses-unreadable".to_string(),
-                    "t-unreadable".to_string(),
-                    Some(false),
-                ),
-                ("ses-empty".to_string(), String::new(), Some(false)),
+                entry("ses-unreadable", "t-unreadable"),
+                entry("ses-empty", ""),
             ],
         )
         .await;
@@ -36803,6 +37119,8 @@ mod tests {
                 unverified,
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -36848,6 +37166,8 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
@@ -36909,6 +37229,8 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
+                held_planted: Default::default(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -36990,6 +37312,8 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
+                held_planted: Default::default(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -37023,6 +37347,8 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
+                held_planted: Default::default(),
             },
             Some(2_000),
             &session_home_dirs(),
@@ -37143,6 +37469,8 @@ mod tests {
                     unverified: std::collections::HashSet::new(),
                     proof: None,
                     proof_at_scan: std::collections::HashMap::new(),
+                    keep_top_level: false,
+                    held_planted: Default::default(),
                 },
                 None,
                 &session_home_dirs(),
@@ -37216,6 +37544,8 @@ mod tests {
                 unverified: std::collections::HashSet::new(),
                 proof: None,
                 proof_at_scan: std::collections::HashMap::new(),
+                keep_top_level: false,
+                held_planted: Default::default(),
             },
             None,
             &session_home_dirs(),
