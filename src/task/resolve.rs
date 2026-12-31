@@ -266,19 +266,7 @@ pub(crate) async fn renew_seen_at_signing(
         tracing::warn!("renewing the claim on {task_id} failed: {e}");
         return false;
     }
-    // A live renewal by the holder signs again only when the folder the
-    // session runs in has no valid proof for it (a revive's write that failed,
-    // or one that expired), so its next end report from there passes.
-    let unproven = || {
-        session_folder
-            .filter(|f| !f.trim().is_empty())
-            .is_some_and(|f| {
-                let root = super::resolve_session_root_dir(std::path::Path::new(f));
-                super::session_events::session_proof_valid_in(&root, namespace, caller_session)
-                    == Some(false)
-            })
-    };
-    if revived || unproven() {
+    if revived {
         let folders = [session_folder, folder];
         sign_revived_session(
             store,
@@ -295,8 +283,7 @@ pub(crate) async fn renew_seen_at_signing(
 }
 
 /// The session's end dropped its signed entry from the session file, so a
-/// revived claim (or a live one whose session has no valid proof where it
-/// runs) signs the session again, as a repeat claim does: in the
+/// revived claim signs the session again, as a repeat claim does: in the
 /// folder the claim is recorded for, and in the caller's folder when that is
 /// another one (where the session runs, or the folder the call named). A
 /// session id is no credential: only the principal the claim was taken under
@@ -347,8 +334,9 @@ async fn sign_revived_session(
             signed.push(caller);
         }
     }
-    // The refresh checks the root itself, and logs a refusal.
-    let Some(root) = root else {
+    // The refresh checks the root itself, and logs a refusal. A recorded
+    // worktree that is gone is not created again by an automatic revive.
+    let Some(root) = root.filter(|r| r.is_dir()) else {
         return;
     };
     let golden = match super::try_collect_golden_rules_public(store, namespace).await {

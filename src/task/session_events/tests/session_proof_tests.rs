@@ -2787,53 +2787,42 @@ async fn a_revive_signs_the_folder_the_session_runs_in() {
     assert!(claim_of(&f.store, &id).await.ended.is_some(), "{second}");
 }
 
-/// A revive that signed nothing (another principal's call) is repaired by the
-/// holder's next renewal: it finds no valid proof in the folder the session
-/// runs in and signs the session there, so the session's end passes.
+/// A revive does not create a worktree folder that was removed after the
+/// claim: the recorded folder's refresh is skipped, and the folder the session
+/// runs in is still signed.
 #[tokio::test]
-async fn the_holders_next_renewal_signs_an_unsigned_revive() {
+async fn a_revive_does_not_recreate_a_removed_worktree() {
     let f = fixture().await;
+    let wt = side_worktree(&f);
     let root = f.root();
     let id = crate::server::with_authenticated_principal(
         "anonymous",
-        claim_from(&f, "ses-a", &root, &root),
+        claim_for_worktree(&f, "ses-a", &wt),
     )
     .await;
     let now = chrono::Utc::now().timestamp();
     let first = send(&f, "anonymous", event("end", "ses-a", &root), now).await;
     assert_eq!(first["skipped"], Value::Null, "{first}");
-    let renew = |principal: &'static str, at: i64| {
-        let store = f.store.clone();
-        let id = id.clone();
-        let root = root.clone();
-        async move {
-            crate::server::with_authenticated_principal(
-                principal,
-                crate::task::resolve::renew_seen_at_signing(
-                    &store,
-                    NS,
-                    &id,
-                    "ses-a",
-                    at,
-                    [Some(root.as_str()), Some(root.as_str())],
-                    crate::task::claim::ReviveCall::Write,
-                ),
-            )
-            .await
-        }
-    };
-    assert!(
-        renew("intruder", now + 30).await,
-        "another principal revives"
-    );
-    assert!(!attested_in(f.repo.path(), "ses-a"), "and signs nothing");
-    assert!(renew("anonymous", now + 400).await, "the holder renews");
+    git(&["worktree", "remove", "--force", &wt], f.repo.path());
+    assert!(!Path::new(&wt).exists());
+    let revived = crate::server::with_authenticated_principal(
+        "anonymous",
+        crate::task::resolve::renew_seen_at_signing(
+            &f.store,
+            NS,
+            &id,
+            "ses-a",
+            now + 30,
+            [None, Some(root.as_str())],
+            crate::task::claim::ReviveCall::Write,
+        ),
+    )
+    .await;
+    assert!(revived, "the holder's call revives");
+    assert!(!Path::new(&wt).exists(), "the removed worktree stays gone");
     assert!(
         attested_in(f.repo.path(), "ses-a"),
         "{}",
         session_file(f.repo.path())
     );
-    let second = send(&f, "anonymous", event("end", "ses-a", &root), now + 410).await;
-    assert_eq!(second["skipped"], Value::Null, "{second}");
-    assert!(claim_of(&f.store, &id).await.ended.is_some(), "{second}");
 }
