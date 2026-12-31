@@ -2352,10 +2352,19 @@ describe('resolveActiveTaskFromDaemon', () => {
               : {})
           }
         ]
+        const q =
+          typeof args.query === 'string' ? args.query.toLowerCase() : null
         return {
-          tasks: args.query
-            ? all.filter((t) => t.id.includes(args.query))
-            : all,
+          tasks: all.filter((t) => {
+            if (typeof args.id === 'string' && args.id && t.id !== args.id)
+              return false
+            if (!q) return true
+            const hay = [t.id, t.title, t.content, t.description]
+              .filter((v) => typeof v === 'string')
+              .join('\n')
+              .toLowerCase()
+            return hay.includes(q)
+          }),
           golden_rules_prompt: '### Golden Rules Only'
         }
       }
@@ -2380,6 +2389,7 @@ describe('resolveActiveTaskFromDaemon', () => {
       assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
       assert.equal(counters.taskListArgs[0].query, undefined)
       assert.equal(counters.taskListArgs[1].include_prompt_injection, true)
+      assert.equal(counters.taskListArgs[1].id, 'task-live')
       assert.equal(counters.taskListArgs[1].query, 'task-live')
     } finally {
       server.close()
@@ -2403,10 +2413,19 @@ describe('resolveActiveTaskFromDaemon', () => {
               : {})
           }
         ]
+        const q =
+          typeof args.query === 'string' ? args.query.toLowerCase() : null
         return {
-          tasks: args.query
-            ? all.filter((t) => t.id.includes(args.query))
-            : all,
+          tasks: all.filter((t) => {
+            if (typeof args.id === 'string' && args.id && t.id !== args.id)
+              return false
+            if (!q) return true
+            const hay = [t.id, t.title, t.content, t.description]
+              .filter((v) => typeof v === 'string')
+              .join('\n')
+              .toLowerCase()
+            return hay.includes(q)
+          }),
           golden_rules_prompt: '### Golden Rules Only'
         }
       }
@@ -2439,6 +2458,158 @@ describe('resolveActiveTaskFromDaemon', () => {
       assert.match(counters.taskListArgs[1].query, /^__ns_rules_only_/)
     } finally {
       server.close()
+      resetModuleState()
+    }
+  })
+
+  it('scopes prompt injection by exact id and fails closed on corrupt/malformed rows', async () => {
+    const all = [
+      {
+        id: 'task-mine',
+        session_id: 'sess-d1',
+        status: 'in_progress',
+        title: 'real task',
+        description: 'do work',
+        subagent_prompt_injection: '### Mine'
+      },
+      {
+        id: 'task-mine-2',
+        session_id: 'sess-d1',
+        status: 'in_progress',
+        title: 'mentions task-mine',
+        description: 'cross ref task-mine',
+        subagent_prompt_injection: '### Trap'
+      }
+    ]
+    for (const mode of ['new', 'old']) {
+      const { server, url, counters } = await createMockDaemonServer({
+        taskListHandler: (args) => {
+          if (args.include_prompt_injection && !args.query)
+            throw new Error('unscoped')
+          const q =
+            typeof args.query === 'string' ? args.query.toLowerCase() : null
+          const rows = all.filter((t) => {
+            if (
+              mode === 'new' &&
+              typeof args.id === 'string' &&
+              args.id &&
+              t.id !== args.id
+            )
+              return false
+            if (!q) return true
+            const hay = [t.id, t.title, t.content, t.description]
+              .filter((v) => typeof v === 'string')
+              .join('\n')
+              .toLowerCase()
+            return hay.includes(q)
+          })
+          return { tasks: rows, golden_rules_prompt: '### Golden Rules Only' }
+        }
+      })
+      try {
+        await initialize({
+          config: {
+            namespace: 'ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            strictMode: false,
+            requestTimeoutMs: 2000
+          },
+          tool: { hook: async () => {} },
+          hooks: {}
+        })
+        const res = await resolveActiveTaskFromDaemon(
+          'ns',
+          'task-mine',
+          true,
+          'sess-d1'
+        )
+        assert.equal(res.taskId, 'task-mine', mode)
+        assert.equal(res.promptInjection, '### Mine', mode)
+        const scoped = counters.taskListArgs.find(
+          (a) => a.include_prompt_injection === true
+        )
+        assert.equal(scoped.id, 'task-mine', mode)
+        assert.equal(scoped.query, 'task-mine', mode)
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    }
+
+    const corrupt = await createMockDaemonServer({
+      taskListHandler: (args) => {
+        if (args.include_prompt_injection && !args.query)
+          throw new Error('unscoped')
+        return {
+          tasks: [
+            {
+              id: 'task-mine',
+              session_id: 'sess-d1',
+              status: 'in_progress',
+              corrupt_downgraded: true,
+              subagent_prompt_injection: '### Bad'
+            }
+          ],
+          golden_rules_prompt: '### Golden Rules Only'
+        }
+      }
+    })
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: corrupt.url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const res = await resolveActiveTaskFromDaemon(
+        'ns',
+        'task-mine',
+        true,
+        'sess-d1'
+      )
+      assert.notEqual(res.taskId, 'task-mine')
+      assert.notEqual(res.promptInjection, '### Bad')
+      // No valid task row selected; daemon golden rules still available.
+      assert.equal(res.promptInjection, '### Golden Rules Only')
+      assert.equal(res.promptInjectionState, 'available')
+    } finally {
+      corrupt.server.close()
+      resetModuleState()
+    }
+
+    const malformed = await createMockDaemonServer({
+      taskListHandler: () => ({
+        tasks: [null],
+        golden_rules_prompt: '### Golden Rules Only'
+      })
+    })
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: malformed.url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const res = await resolveActiveTaskFromDaemon(
+        'ns',
+        'task-mine',
+        true,
+        'sess-d1'
+      )
+      assert.equal(res.promptInjectionState, 'malformed')
+    } finally {
+      malformed.server.close()
       resetModuleState()
     }
   })
@@ -11165,12 +11336,8 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
       assert.equal(res.taskId, 'exact', 'session+worktree exact match wins')
       assert.equal(res.promptInjection, 'EXACT')
       assert.equal(getTrackingState().activeSessionId, 'ses-mine')
-      for (const t of tasks) {
-        assert.ok(
-          cachedTaskInjection.has(t.id),
-          `injection cached for every task: ${t.id}`
-        )
-      }
+      // Exact-id scoped refetch caches the selected task's block.
+      assert.ok(cachedTaskInjection.has('exact'))
     })
   })
 

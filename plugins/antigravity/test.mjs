@@ -331,10 +331,19 @@ describe('@neurostrata/antigravity-plugin cli-hook contract', () => {
               : {})
           }
         ]
+        const q =
+          typeof args.query === 'string' ? args.query.toLowerCase() : null
         return textRpc({
-          tasks: args.query
-            ? tasks.filter((t) => t.id.includes(args.query))
-            : tasks,
+          tasks: tasks.filter((t) => {
+            if (typeof args.id === 'string' && args.id && t.id !== args.id)
+              return false
+            if (!q) return true
+            const hay = [t.id, t.title, t.content, t.description]
+              .filter((v) => typeof v === 'string')
+              .join('\n')
+              .toLowerCase()
+            return hay.includes(q)
+          }),
           golden_rules_prompt: rulesOnly
         })
       }

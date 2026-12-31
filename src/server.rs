@@ -3238,6 +3238,7 @@ pub fn mcp_tools_list_result() -> Value {
                     "type": "object",
                     "properties": {
                         "namespace": { "type": "string", "description": "The exact project name." },
+                        "id": { "type": "string", "description": "Exact task id match, applied before building subagent_prompt_injection blocks. Unlike query (case-insensitive substring match over id, title, and description), this keeps only the row whose id is identical." },
                         "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
                         "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
                         "labels": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Only tasks carrying every one of these labels. Null means no filter." },

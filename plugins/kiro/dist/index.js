@@ -8696,6 +8696,9 @@ async function resolveActiveTaskFromDaemonInner(namespace, preferredTaskId, with
         // never runs N searches across every in-progress task.
         const queryScope = overrideQuery ?? (requiresBlock ? scopedTaskId : null);
         if (requiresBlock && queryScope) {
+            // Send both: new daemons apply exact `id` before block building; older
+            // daemons ignore `id` and still narrow via `query`.
+            listArgs.id = queryScope;
             listArgs.query = queryScope;
         }
         const text = await mcpClient.callTool('neurostrata_task_list', listArgs);
@@ -8730,15 +8733,34 @@ async function resolveActiveTaskFromDaemonInner(namespace, preferredTaskId, with
         // The daemon returns them beside the task rows so a session with no task
         // of its own still starts its subagent with the rules.
         const goldenRules = asString(body.golden_rules_prompt) ?? null;
+        const queryScopeIsRealId = !!(requiresBlock &&
+            queryScope &&
+            !String(queryScope).startsWith('__ns_rules_only_'));
         let target = null;
         let targetRank = 0;
         let firstInProgress = null;
         let firstTask = null;
         for (const item of tasks) {
-            if (typeof item !== 'object' || item === null)
+            if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+                if (requiresBlock) {
+                    return {
+                        taskId: fallbackTaskId,
+                        sessionId: session,
+                        promptInjection: null,
+                        promptInjectionState: 'malformed',
+                        listStatus: 'malformed'
+                    };
+                }
                 continue;
+            }
             const rec = item;
             const recId = asString(rec.id);
+            if (queryScopeIsRealId && recId !== queryScope) {
+                continue;
+            }
+            if (rec.corrupt_downgraded === true) {
+                continue;
+            }
             if (recId) {
                 cacheInjection(recId, asString(rec.subagent_prompt_injection) ?? null);
             }
@@ -8758,6 +8780,9 @@ async function resolveActiveTaskFromDaemonInner(namespace, preferredTaskId, with
                 (session !== null || recId !== preferredTaskId)) {
                 continue;
             }
+            if (session && hasSessionOwner && !sameSession) {
+                continue;
+            }
             if (!session && !hasSessionOwner) {
                 if (!firstTask)
                     firstTask = rec;
@@ -8771,17 +8796,21 @@ async function resolveActiveTaskFromDaemonInner(namespace, preferredTaskId, with
             // the explicit preference (persisted claim state), never as a guess.
             // Without one: an explicit preference, then the worktree match.
             let rank = 0;
-            if (preferredTaskId && recId === preferredTaskId)
-                rank = session && !sameSession ? 2 : 5;
+            if (preferredTaskId && recId === preferredTaskId) {
+                rank = session && !sameSession ? 0 : 5;
+            }
             else if (session &&
                 sameSession &&
                 recWorktree &&
-                recWorktree === projectRoot)
+                recWorktree === projectRoot) {
                 rank = 4;
-            else if (session && sameSession)
+            }
+            else if (session && sameSession) {
                 rank = 3;
-            else if (!session && recWorktree && recWorktree === projectRoot)
+            }
+            else if (!session && recWorktree && recWorktree === projectRoot) {
                 rank = 2;
+            }
             if (rank > targetRank) {
                 target = rec;
                 targetRank = rank;
