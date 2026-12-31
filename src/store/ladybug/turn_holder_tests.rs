@@ -1016,6 +1016,51 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "the blocking producer walks and parses files",
         ),
         (
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held at a gate while a claim races it",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let other = tokio::spawn(crate::task::handle_task_update(",
+            "a test update that waits on the supersede's locks",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let moves = tokio::spawn(async move {",
+            "a test parent move that waits on the supersede's locks",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held during its embed",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let claim = tokio::spawn(claim_as(store.clone(), id.clone(), \"ses_b\"));",
+            "a test claim made while the supersede embeds",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held at a gate",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held at a gate",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let slow = tokio::spawn(handle_supersede_memory(",
+            "a test supersede slowed at a gate",
+        ),
+        (
+            "src/task/tests/replacement_tests.rs",
+            "let complete = tokio::spawn(async move {",
+            "a test completion held at the precheck seam while a supersede lands",
+        ),
+        (
             "src/task/tests/delivery_hook_tests.rs",
             "std::thread::spawn(move || {",
             "a test thread with its own runtime, to show hooks stay per runtime",

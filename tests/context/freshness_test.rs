@@ -1,9 +1,6 @@
 #![allow(dead_code)]
 
-#[path = "../../src/context/freshness.rs"]
-mod freshness;
-#[path = "../../src/context/model.rs"]
-mod model;
+use neurostrata_core::context::{freshness, model};
 
 use freshness::FreshnessInputs;
 use model::{Coverage, DecisionLifecycle, SemanticValidation, SourceCurrency};

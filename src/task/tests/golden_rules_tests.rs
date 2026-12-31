@@ -1286,3 +1286,66 @@ async fn task_payload_keeps_entry_when_global_same_id_fact_is_not_golden() {
         json!(block)
     );
 }
+
+/// task_list rebuilds every in-progress block it returns. A stored block
+/// that names the goal but lacks the standard header (an imported or old
+/// task) is not passed on as is: its rules may be stale (g81j).
+#[tokio::test]
+async fn task_list_rebuilds_a_cached_block_without_the_header() {
+    let store = store_with_namespace("MyProj").await;
+    store
+        .upsert(
+            "MyProj",
+            "rule-current",
+            StubEmbedder
+                .embed("ALWAYS: the current public rule")
+                .await
+                .unwrap(),
+            MemoryPayload {
+                content: "ALWAYS: the current public rule".to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "pinned": true }),
+            },
+        )
+        .await
+        .expect("seed rule");
+    let id = create_task(&store, "MyProj", "fix the gate", 2).await;
+    let (assignee, session) = ("agent", "s1");
+    handle_task_claim(
+        json!({ "namespace": "MyProj", "id": id, "assignee": assignee, "session_id": session }),
+        store.clone(),
+    )
+    .await;
+    let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+    let stale = [
+        format!("- Namespace: `MyProj` | Task ID: `{id}` | Goal: fix the gate"),
+        "  - [GOLDEN rule] `rule-stale`: ALWAYS: the stale old rule".to_string(),
+        "- Old instructions: do something else".to_string(),
+    ]
+    .join("\n");
+    payload.metadata["task"]["subagent_prompt_injection"] = json!(stale);
+    store.upsert("MyProj", &id, vector, payload).await.unwrap();
+
+    let listed: Value = serde_json::from_str(
+        &handle_task_list(
+            json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
+            store.clone(),
+        )
+        .await,
+    )
+    .unwrap();
+    let block = listed["tasks"][0]["subagent_prompt_injection"]
+        .as_str()
+        .expect("a block");
+    assert!(
+        block.starts_with("### NeuroStrata Task & Graph Context"),
+        "{block}"
+    );
+    assert!(block.contains("ALWAYS: the current public rule"), "{block}");
+    assert!(!block.contains("the stale old rule"), "{block}");
+    assert!(!block.contains("Old instructions"), "{block}");
+}

@@ -24,8 +24,6 @@ use crate::traits::{
 };
 
 mod hygiene;
-#[cfg(test)]
-use self::hygiene::hygiene_meta;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -34,7 +32,7 @@ tokio::task_local! {
     static SEARCH_PAUSE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     /// Tests only: how long reads and writes in this scope wait for their turn, so that a
     /// slow machine cannot turn a wait the test made into a refusal.
-    static TURN_WAIT: std::time::Duration;
+    pub(crate) static TURN_WAIT: std::time::Duration;
 }
 
 /// How this process opened the database (`#84`): the open
@@ -450,7 +448,7 @@ pub use self::turn::{
     is_store_busy_pre_dispatch, StoreBusy, BUSY_READ_ATTEMPTS, BUSY_RETRY_WINDOW,
 };
 #[cfg(test)]
-use self::turn::{wait_for_turn, warn_if_still_held, HolderMark, StoreTurn};
+use self::turn::{warn_if_still_held, HolderMark, StoreTurn};
 use self::wal_probe::{try_wal_pair_sizes, wal_pair_sizes, WalSide};
 
 use self::checkpoint::{
@@ -638,8 +636,7 @@ use self::files::LINKED_FILES_ID_BATCH;
 #[cfg(test)]
 use self::graph_read::fetch_related_subgraph;
 use self::graph_read::is_active_id;
-#[cfg(test)]
-use self::graph_read::related_links_query;
+
 #[cfg(test)]
 use self::graph_read::RELATED_FETCH_LIMIT;
 #[cfg(test)]
@@ -809,9 +806,11 @@ pub(crate) use self::ontology::OntobugCatalogOnConn;
 use self::ontology::OntologyLoad;
 use self::records::active_registry_row_in_conn;
 pub(crate) use self::records::effective_valid_to;
+pub(crate) use self::records::explicit_retirement_marker;
 pub(crate) use self::records::has_foreign_mesh_origin;
 use self::records::is_retired;
 pub(crate) use self::records::is_retired_at;
+pub(crate) use self::records::is_superseded;
 use self::records::is_write_collision;
 use self::records::memory_payload_from_row;
 use self::records::memory_payload_in_conn;
