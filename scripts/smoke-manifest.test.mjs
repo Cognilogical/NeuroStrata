@@ -149,29 +149,6 @@ test('end records the failed checks', () => {
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-test('a version read after the install takes the place of the planned one', () => {
-  const dir = tmp()
-  const m = started(dir)
-  m.data.harnesses = [
-    harnessRecord({ name: 'muse', pkg: 'muse-code@newest' }),
-    harnessRecord({ name: 'pi', pkg: '@x/pi@1.2.3' })
-  ]
-  m.installed('muse', '1.5.5-R1')
-  assert.deepEqual(
-    read(dir).harnesses.map((h) => h.version),
-    ['1.5.5-R1', '1.2.3']
-  )
-  fs.rmSync(dir, { recursive: true, force: true })
-})
-
-test('a harness record says what the run leaves out, if anything', () => {
-  const pi = { name: 'pi', pkg: '@x/pi@1.2.3' }
-  assert.deepEqual(harnessRecord(pi, ['a']).not_tested, ['a'])
-  assert.ok(!('not_tested' in harnessRecord(pi)))
-  assert.equal(harnessRecord(pi, [], '--x').skipped_prompts, '--x')
-  assert.ok(!('skipped_prompts' in harnessRecord(pi)))
-})
-
 test('a harness record names the prefix its check lines use', () => {
   const opencode = { name: 'opencode', pkg: 'opencode-ai@1.2.3' }
   const code = {

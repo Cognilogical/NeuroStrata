@@ -26,7 +26,6 @@ test('routeLabel', () => {
   assert.equal(routeLabel('/x/v1/chat/completions?y=1'), 'chat')
   assert.equal(routeLabel('/v1/messages/count_tokens'), 'count_tokens')
   assert.equal(routeLabel('/v1/responses'), 'responses')
-  assert.equal(routeLabel('/v1/models/m:streamGenerateContent?a=b'), 'gemini')
   assert.equal(routeLabel('/etc/passwd'), 'other')
 })
 

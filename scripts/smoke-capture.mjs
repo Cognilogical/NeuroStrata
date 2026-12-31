@@ -15,7 +15,6 @@ export function routeLabel(urlPath) {
   if (route.endsWith('/messages')) return 'messages'
   if (route.endsWith('/responses')) return 'responses'
   if (route.endsWith('/chat/completions')) return 'chat'
-  if (route.endsWith(':streamGenerateContent')) return 'gemini'
   return 'other'
 }
 

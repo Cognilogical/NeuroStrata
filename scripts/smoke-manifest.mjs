@@ -24,19 +24,15 @@ export function markerKind(value) {
 }
 
 /** One harness in run.json. `checks` is the prefix of its check lines
- *  (`opencode-code rules`), which the page script reads to name failures.
- *  `notTested` says what this run leaves out for it, and `skippedPrompts` with
- *  what it skips its own trust or permission prompts, for its page. */
-export function harnessRecord(agent, notTested = [], skippedPrompts) {
+ *  (`opencode-code rules`), which the page script reads to name failures. */
+export function harnessRecord(agent) {
   const at = agent.pkg.lastIndexOf('@')
   return {
     name: (agent.sameInstallAs ?? agent).name,
     package: agent.pkg.slice(0, at),
     version: agent.pkg.slice(at + 1),
     mode: agent.sameInstallAs ? 'code' : 'plain',
-    checks: agent.name,
-    ...(notTested.length ? { not_tested: notTested } : {}),
-    ...(skippedPrompts ? { skipped_prompts: skippedPrompts } : {})
+    checks: agent.name
   }
 }
 
@@ -81,12 +77,6 @@ export class RunManifest {
   ran(key, outcome) {
     if (!this.data) return
     this.data.outcomes[key] = outcome
-    this.save()
-  }
-  /** The version an installer that takes the newest one really brought. */
-  installed(name, version) {
-    for (const h of this.data?.harnesses ?? [])
-      if (h.name === name) h.version = version
     this.save()
   }
   marker(kind, value) {
