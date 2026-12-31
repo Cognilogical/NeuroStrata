@@ -66,7 +66,17 @@ pub(super) fn resolved_link_types_with(
     let (nodes, unread) = read_types(conn, &stored);
     // The type read stops at its first failure, so a row it did not return
     // after that may never have been read.
-    let stopped = unread.keys().min();
+    // Later targets name the declared target that carries the full error,
+    // which the reader can find, not the stored id it resolved to.
+    let stopped = unread.keys().min().map(|failed| {
+        resolved
+            .iter()
+            .filter(|(_, stored)| stored == failed)
+            .map(|(target, _)| *target)
+            .min()
+            .unwrap_or(failed.as_str())
+            .to_string()
+    });
     for (target, stored) in resolved {
         let why = if let Some(node) = nodes.get(&stored) {
             match &node.memory_type {
@@ -83,7 +93,7 @@ pub(super) fn resolved_link_types_with(
                 "link target type could not be read: {target}: {}",
                 with_engine_advice(error)
             )
-        } else if let Some(failed_id) = stopped {
+        } else if let Some(failed_id) = &stopped {
             format!(
                 "link target type could not be read: {target}: type read stopped at {}",
                 failed_id_ref(failed_id)

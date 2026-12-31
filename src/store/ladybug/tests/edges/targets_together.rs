@@ -1264,6 +1264,44 @@ async fn a_stopped_type_read_warns_for_every_target() {
     }
 }
 
+/// After a stopped type read, later targets name the declared target that
+/// carries the full error, not the stored id it resolved to.
+#[tokio::test]
+async fn a_stopped_type_read_names_the_declared_target() {
+    let store = retired_test_store().await;
+    let got = store
+        .with_conn(|conn| {
+            let resolutions = [("a", "probe::3::a"), ("b", "probe::3::b")]
+                .into_iter()
+                .map(|(target, stored)| {
+                    (
+                        target,
+                        crate::traits::TargetResolution::Resolved(stored.to_string()),
+                    )
+                })
+                .collect();
+            let failing = |_: &Connection, batch: &[&str]| -> Result<HashMap<String, LinkedNode>> {
+                if batch.contains(&"probe::3::a") {
+                    anyhow::bail!("injected type read failure");
+                }
+                Ok(HashMap::new())
+            };
+            Ok(resolved_link_types_with(conn, resolutions, |conn, ids| {
+                linked_nodes_with(conn, ids, &failing)
+            }))
+        })
+        .await
+        .unwrap();
+    assert!(
+        got.unread["a"].contains("injected type read failure"),
+        "{got:?}"
+    );
+    assert_eq!(
+        got.unread["b"],
+        "link target type could not be read: b: type read stopped at a"
+    );
+}
+
 /// A failed generation read costs only the links that need it: each gets its
 /// own warning, a link that needs no generation is still judged, and the
 /// other warnings stay, a SHACL warning on an unrelated row included.
