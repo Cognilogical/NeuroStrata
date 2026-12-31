@@ -208,8 +208,11 @@ impl WrittenRules {
 /// charged its newline): whole rule lines move from the end into the
 /// count-only notice, their sources set to `line: null`, until the total
 /// fits. A line is never cut (rule daae1465), and lines that fit stay as
-/// written.
-pub(super) fn fit_kept_lines(lines: &mut Vec<Value>, sources: &mut [Value], room: usize) {
+/// written. When not even the notice fits, the list is left empty and this
+/// returns `false`: the sources then name rules left out with no notice, a
+/// shape a reader does not trust, so the caller leaves the sources out.
+#[must_use]
+pub(super) fn fit_kept_lines(lines: &mut Vec<Value>, sources: &mut [Value], room: usize) -> bool {
     let size = |lines: &[Value]| -> usize {
         lines
             .iter()
@@ -217,17 +220,21 @@ pub(super) fn fit_kept_lines(lines: &mut Vec<Value>, sources: &mut [Value], room
             .sum()
     };
     if size(lines) <= room {
-        return;
+        return true;
     }
     let mut rule_lines = sources.iter().filter(|s| !s["line"].is_null()).count();
     loop {
         let named = sources.iter().filter(|s| s["line"].is_null()).count();
         let notice = (named > 0).then(|| golden_rules_short_notice(named));
         let total = size(&lines[..rule_lines]) + notice.as_ref().map_or(0, |n| n.len() + 1);
-        if total <= room || rule_lines == 0 {
+        if total <= room {
             lines.truncate(rule_lines);
             lines.extend(notice.map(Value::from));
-            return;
+            return true;
+        }
+        if rule_lines == 0 {
+            lines.clear();
+            return false;
         }
         rule_lines -= 1;
         for source in sources.iter_mut() {
@@ -384,12 +391,20 @@ pub(super) fn says_which_rules(file: &Map<String, Value>, namespace: &str) -> bo
 /// the whole-rule lines are the rules' renderings in list order, some left
 /// out, so each rule's line is found walking forward.
 /// `None` when the list would be over [`MAX_GOLDEN_RULE_SOURCES`] entries
-/// or [`MAX_GOLDEN_RULE_SOURCES_BYTES`] bytes: the key is then left out.
+/// or [`MAX_GOLDEN_RULE_SOURCES_BYTES`] bytes, or when it names rules left
+/// out while no notice line follows the rules (the notice did not fit): a
+/// reader does not trust that shape, so the key is then left out.
 pub(super) fn sources_value(rules: &[GoldenRule], lines: &[String]) -> Option<Value> {
     if rules.len() > MAX_GOLDEN_RULE_SOURCES {
         return None;
     }
     let value = sources_list(rules, lines);
+    let entries = value.as_array().map_or(&[][..], Vec::as_slice);
+    let shown = entries.iter().filter(|s| !s["line"].is_null()).count();
+    let left_out = shown < entries.len();
+    if left_out && lines.len() == shown {
+        return None;
+    }
     sources_within_bounds(&value).then_some(value)
 }
 

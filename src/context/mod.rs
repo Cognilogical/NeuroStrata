@@ -10,6 +10,9 @@
 //! the server can never disagree about what was planned.
 
 pub mod delivered;
+pub mod golden_rules;
+#[cfg(test)]
+mod golden_rules_bench;
 
 pub use neurostrata_core::context::freshness;
 pub use neurostrata_core::context::model;

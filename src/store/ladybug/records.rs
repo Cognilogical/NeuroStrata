@@ -638,7 +638,7 @@ pub(crate) fn is_retired_at(metadata: &Value, now: i64) -> bool {
 /// and a mesh lifecycle state that says the row is no longer active. This is
 /// the single reading the store, the task gate, and Lock 2 share, so a
 /// marker-only row is retired on every surface, not forgiven on reads.
-pub(super) fn explicit_retirement_marker(metadata: &Value) -> bool {
+pub(crate) fn explicit_retirement_marker(metadata: &Value) -> bool {
     let retired = match metadata.get("retired") {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
@@ -709,7 +709,7 @@ pub(crate) fn effective_valid_to(metadata: &Value, now: i64) -> Option<i64> {
 
 /// Whether `superseded_by` names a replacement: any value but null or a
 /// blank string.
-pub(super) fn is_superseded(metadata: &Value) -> bool {
+pub(crate) fn is_superseded(metadata: &Value) -> bool {
     match metadata.get("superseded_by") {
         None | Some(Value::Null) => false,
         Some(Value::String(s)) => !s.trim().is_empty(),

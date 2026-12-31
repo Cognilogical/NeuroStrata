@@ -202,13 +202,8 @@ async fn a_retry_after_a_partial_write_ends_the_claim_that_missed_it() {
             .await
             .unwrap();
     }
-    let flaky = Arc::new(FlakyStore {
-        inner: f.store.clone(),
-        fail_writes: AtomicBool::new(false),
-        fail_list: AtomicBool::new(false),
-        fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
-        fail_list_global: std::sync::atomic::AtomicBool::new(false),
-    });
+    let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+    *flaky.fail_write_id.lock().unwrap() = Some("t-2".to_string());
     let store: Arc<dyn VectorStore> = flaky.clone();
     let mut body = event("end", "ses-a", &f.root());
     body["occurred_at"] = json!(utc(NOW + 30));
@@ -253,13 +248,8 @@ async fn an_untimed_retry_after_a_partial_write_ends_the_claim_that_missed_it() 
         claim::write_claim(task_obj_mut(&mut task.payload), &c, None);
         f.store.upsert(NS, id, vector, task.payload).await.unwrap();
     }
-    let flaky = Arc::new(FlakyStore {
-        inner: f.store.clone(),
-        fail_writes: AtomicBool::new(false),
-        fail_list: AtomicBool::new(false),
-        fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
-        fail_list_global: std::sync::atomic::AtomicBool::new(false),
-    });
+    let flaky = Arc::new(FlakyStore::over(f.store.clone()));
+    *flaky.fail_write_id.lock().unwrap() = Some("t-2".to_string());
     let store: Arc<dyn VectorStore> = flaky.clone();
     let mut body = event("end", "ses-a", &f.root());
     body["occurred_at"] = json!(utc(NOW + 3600)); // not trusted: untimed

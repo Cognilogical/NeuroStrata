@@ -22,7 +22,10 @@ NEUROSTRATA_DAEMON_ADDR=127.0.0.1:34344 neurostrata-mcp daemon
 
 Running `neurostrata-mcp` with no subcommand starts the stdio MCP proxy on the same resolved address the daemon and every first-party client use. It answers `initialize` and `tools/list` locally with no pre-handshake health wait, so a client that connects before the daemon is up still gets its tool list from the proxy's own compiled catalogue. Forwarded tool calls go to the daemon: when no client holds the store lock the proxy spawns a detached daemon first and leaves any existing lock holder alone, and a forwarded call that fails to reach the daemon is retried. `server/discover` is not a daemon tool, so the proxy answers it locally with JSON-RPC error `-32601` (method not found).
 
-A proxy that starts while another process holds the store lock (`StartingElsewhere`) never spawns a second daemon: if the lock holder exits or releases the lock before the daemon answers, the proxy stops waiting early and reports that the lock is now free instead of waiting out the full startup budget (~600 s by default).
+A proxy that starts while another process holds the store lock (`StartingElsewhere`) never spawns a second daemon: if the lock holder exits or releases the lock before the daemon answers, the proxy stops waiting early once it reads the lock as free, and reports that the lock is now free, instead of waiting out the full startup budget (~600 s by default).
+
+The store lock is an operating-system lock on the open lock file. A child process forked at the moment the lock is released shares that open file until it starts its own program, so a just-released lock can read as held for that moment. A proxy that reads the lock as held then does not start a daemon; if no other process starts one, start the proxy again.
+
 
 #### Running two instances on one host
 
@@ -191,13 +194,14 @@ neurostrata-mcp export-graph [output_json_path] [--source-id <id>] [--exclude-su
 Runs the Central Executive enforcement check over a namespace. Executed automatically by `.git/hooks/pre-push`; a missing checker or non-zero gate result now blocks the push. The CLI's daemon request has a 60-second timeout so a healthy but busy shared store can finish; a timeout remains an infrastructure error and blocks under `--strict`.
 
 ```bash
-neurostrata-mcp task gate <namespace> [--strict] [--self-test]
+neurostrata-mcp task gate <namespace> [--strict] [--self-test] [--rev <commit> [--ref <refs/heads/branch>]]
 ```
 
 - **Exit `0`:** Clean; zero blocking violations.
 - **Exit `1`:** Blocking violation detected (`in_progress` task, `done` task without an `EXTRACTED_FROM` memory, or `P0` task open > 24h).
 - **Exit `2`:** Infrastructure error (blocks when `--strict` is set).
 - `--self-test`: Verifies the gate engine against an in-memory planted-violation fixture without touching the database.
+- `--rev <commit>`: gates that commit instead of the checkout. Under `--strict` the doc check reads only the committed range ending at it (`<merge-base of origin/main and the commit>..commit`), so the changed paths and a watched file's added lines leave out uncommitted files. When the commit has a `docs/manifest.json` (the doc check runs only then), a commit with no knowable range is refused (`doc_gate:no_committed_range`), as is a range git cannot list (`doc_gate:changed_set_unreadable`). Every doc file check (the manifest, the docs layout, tier files and target docs) runs on a copy of that commit's `docs/` folder, so the checkout's docs never count and a doc the commit deletes or empties is missing (`doc_gate:docs_unreadable` if git cannot copy them, or, when the commit has a manifest, if it has a symlink under `docs/`, which the copy does not follow). The task-coverage script's Lean checks still read the working tree. `--ref` names the local branch being pushed: it scopes the in-progress claim check and names the upstream used when there is no merge base. The pre-push hook passes `--rev` for each ref it pushes, plus `--ref` for a branch; it gates nothing for a push of deletes only, and gates the checkout only when git hands it no refs. If the checkout's `scripts/task-coverage-gate.sh` predates `--rev`, the hook says so and runs it once on the checkout.
 
 ### `task validate`
 
@@ -546,7 +550,7 @@ neurostrata-mcp task claim <namespace> <id>
 neurostrata-mcp task update <namespace> <id> --status <open|in_progress|blocked> [--note "<note>"]
 neurostrata-mcp task complete <namespace> <id> --extracted-memory <memory_id>
 neurostrata-mcp task validate <namespace>
-neurostrata-mcp task gate <namespace> [--strict] [--self-test]
+neurostrata-mcp task gate <namespace> [--strict] [--self-test] [--rev <commit> [--ref <refs/heads/branch>]]
 ```
 
 ### `chat`

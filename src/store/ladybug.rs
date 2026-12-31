@@ -32,7 +32,7 @@ tokio::task_local! {
     static SEARCH_PAUSE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     /// Tests only: how long reads and writes in this scope wait for their turn, so that a
     /// slow machine cannot turn a wait the test made into a refusal.
-    static TURN_WAIT: std::time::Duration;
+    pub(crate) static TURN_WAIT: std::time::Duration;
 }
 
 /// How this process opened the database (`#84`): the open
@@ -799,9 +799,11 @@ use self::ontology::ontology_projection_role;
 use self::ontology::prevalidate_registry_shacl;
 use self::records::active_registry_row_in_conn;
 pub(crate) use self::records::effective_valid_to;
+pub(crate) use self::records::explicit_retirement_marker;
 pub(crate) use self::records::has_foreign_mesh_origin;
 use self::records::is_retired;
 pub(crate) use self::records::is_retired_at;
+pub(crate) use self::records::is_superseded;
 use self::records::is_write_collision;
 use self::records::memory_payload_from_row;
 use self::records::memory_payload_in_conn;
