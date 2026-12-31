@@ -18,9 +18,6 @@ async fn put_rule(store: &Arc<dyn VectorStore>, id: &str, text: &str, metadata: 
 /// it restarts, its window reads the rules from the session file. A corrected,
 /// an added and a retired rule reach it there, and a restricted one never does.
 #[tokio::test]
-// The process-global test lock must stay held across the whole async test;
-// dropping it at an await would let parallel tests race the environment.
-#[allow(clippy::await_holding_lock)]
 async fn an_open_old_window_gets_corrected_added_and_retired_rules() {
     let _env_guard = crate::daemon::project_root_env_test_lock();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -127,8 +124,6 @@ async fn an_open_old_window_gets_corrected_added_and_retired_rules() {
 /// the user's own entries. Without a hooks file it makes none, and it leaves
 /// another harness's wiring alone.
 #[tokio::test]
-// As above: the test lock is held across the whole test.
-#[allow(clippy::await_holding_lock)]
 async fn a_write_wires_post_tool_use_for_an_old_copilot_installation() {
     use crate::task::harness_plugins::{auto_install_detected_plugins, ConfigNamespace};
     let _env_guard = crate::daemon::project_root_env_test_lock();
@@ -195,6 +190,60 @@ async fn a_write_wires_post_tool_use_for_an_old_copilot_installation() {
         "{wired}"
     );
     assert!(!root.join(".codex").exists(), "Codex was wired");
+}
+
+/// Cursor, Kiro and Antigravity installations from before their last hook
+/// change are repaired the same way. The user's entries stay, and a project
+/// without the hooks file gets none.
+#[test]
+fn a_refresh_wires_the_missing_hooks_of_other_old_installations() {
+    use crate::task::harness_plugins::{
+        auto_install_detected_plugins, refresh_installed_plugin_files, ConfigNamespace,
+    };
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    let _home = crate::rebac::tests::HomeGuard::empty();
+    for (harness, rel, event) in [
+        ("cursor", ".cursor/hooks.json", "preCompact"),
+        ("kiro", ".kiro/hooks/neurostrata.json", "PostCompact"),
+        ("antigravity", ".agents/hooks.json", "|call_mcp_tool"),
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let _ = auto_install_detected_plugins(&root, ConfigNamespace::Set(PROBE), Some(harness));
+        let hooks_file = root.join(rel);
+        let current = std::fs::read_to_string(&hooks_file).unwrap();
+        assert!(current.contains(event), "{harness}: {current}");
+        let mut old: Value = serde_json::from_str(&current).unwrap();
+        let own = json!({ "command": "./mine.sh" });
+        match harness {
+            "cursor" => {
+                old["hooks"].as_object_mut().unwrap().remove(event);
+                old["hooks"]["stop"].as_array_mut().unwrap().push(own);
+            }
+            "kiro" => old["hooks"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|hook| hook["trigger"] != event),
+            _ => {
+                old = serde_json::from_str(&current.replace(event, "")).unwrap();
+                old["mine"] = own;
+            }
+        }
+        std::fs::write(&hooks_file, old.to_string()).unwrap();
+        let bundle = root.join(format!(".NeuroStrata/plugins/{harness}/dist/index.js"));
+        std::fs::write(&bundle, "old").unwrap();
+        let warnings = refresh_installed_plugin_files(&root);
+        assert!(warnings.is_empty(), "{harness}: {warnings:?}");
+        assert_ne!(std::fs::read_to_string(&bundle).unwrap(), "old");
+        let wired = std::fs::read_to_string(&hooks_file).unwrap();
+        assert!(wired.contains(event), "{harness}: {wired}");
+        assert_eq!(wired.contains("./mine.sh"), harness != "kiro", "{wired}");
+
+        std::fs::remove_file(&hooks_file).unwrap();
+        let warnings = refresh_installed_plugin_files(&root);
+        assert!(warnings.is_empty(), "{harness}: {warnings:?}");
+        assert!(!hooks_file.exists(), "{harness}");
+    }
 }
 
 /// The same write makes no hooks file where there is none.
@@ -267,7 +316,6 @@ fn a_refresh_without_the_core_wires_no_copilot_hook() {
 /// A new project gets its saved rules with the first snapshot: each whole on
 /// a line, in the order to show them, and never a restricted one.
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn a_first_snapshot_saves_the_rules() {
     let _env_guard = crate::daemon::project_root_env_test_lock();
     let _home = crate::rebac::tests::HomeGuard::empty();

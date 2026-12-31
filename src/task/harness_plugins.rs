@@ -1613,14 +1613,15 @@ const HERMES_PROJECT_PLUGIN: &str = ".hermes/plugins/neurostrata";
 /// no harness bundle here. A file that cannot be read counts as an old one.
 pub(crate) fn installed_plugins_ask_daemon(root: &Path) -> Option<bool> {
     let entries = match std::fs::read_dir(root.join(".NeuroStrata/plugins")) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(entries) => Some(entries),
+        // A Hermes plugin may still be there.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Some(false),
     };
     // The harness bundles carry their own copy of the core, so an old core
     // folder alone reads nothing.
     let (mut found, mut core_ok) = (None, true);
-    for entry in entries {
+    for entry in entries.into_iter().flatten() {
         let Ok(entry) = entry else { return Some(false) };
         // Hermes loads its plugin from `.hermes`, checked below. A bundle an
         // older release left here is not loaded and is no longer refreshed.
@@ -1801,11 +1802,15 @@ pub(crate) fn refresh_old_plugins(root: &Path, now: std::time::Instant) -> Resul
     Ok(true)
 }
 
+/// Adds a harness's hooks to its hooks file: the project, the runner and the
+/// warnings. `None` when nothing was wired.
+type WireHooks = fn(&Path, &str, &mut Vec<String>) -> Option<String>;
+
 /// Writes the current files of every harness plugin that has a bundle in
 /// `root`, and of the shared core, whether or not the harness is in use.
 /// Outside the plugins folder it rewrites a Hermes plugin the project has
-/// ([`HERMES_PROJECT_PLUGIN`]), repairs an existing Copilot hooks file
-/// ([`COPILOT_HOOKS_REL`]) and lists that file in the checkout's
+/// ([`HERMES_PROJECT_PLUGIN`]), repairs an existing hooks file of Copilot,
+/// Cursor, Kiro or Antigravity and lists that file in the checkout's
 /// `.git/info/exclude`; it makes no harness config and changes no other.
 pub(crate) fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -1820,17 +1825,30 @@ pub(crate) fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
             .join("dist/index.js");
         if std::fs::symlink_metadata(bundle).is_ok() {
             let files = write_harness_files(root, harness, &mut warnings);
-            // An installation from before postToolUse was wired has no later
-            // hook to bring a corrected rule. Its own hooks file is repaired
+            // An older installation lacks the hook for a corrected rule
+            // (Copilot), for a compaction (Cursor, Kiro) or for calls through
+            // `call_mcp_tool` (Antigravity). Its own hooks file is repaired
             // only once the files that handle the event are in place.
+            let (name, rel, wire): (_, _, WireHooks) = match *harness {
+                "github-cli" => ("Copilot", COPILOT_HOOKS_REL, |root, runner, warnings| {
+                    wire_copilot_hooks(root, runner, GITHUB_CLI_INDEX_JS, warnings)
+                }),
+                "cursor" => ("Cursor", CURSOR_HOOKS_REL, wire_cursor_hooks),
+                "kiro" => ("Kiro", KIRO_HOOKS_REL, wire_kiro_hooks),
+                "antigravity" => ("Antigravity", ANTIGRAVITY_HOOKS_REL, wire_antigravity_hooks),
+                _ => continue,
+            };
             if let Some(files) = files.filter(|f| {
-                *harness == "github-cli"
-                    && core_ok
-                    && f.all_written
-                    && std::fs::symlink_metadata(root.join(COPILOT_HOOKS_REL)).is_ok()
+                core_ok && f.all_written && std::fs::symlink_metadata(root.join(rel)).is_ok()
             }) {
                 let runner = plain_abs_path(&files.runner);
-                wire_copilot_hooks_or_warn(root, &runner, &mut warnings);
+                if wire(root, &runner, &mut warnings).is_none() {
+                    let path = root.join(rel);
+                    warnings.push(format!(
+                        "no {name} hook was wired; check {}",
+                        path.display()
+                    ));
+                }
             }
         }
     }
