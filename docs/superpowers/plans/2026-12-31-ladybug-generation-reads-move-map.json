@@ -1,0 +1,9 @@
+{
+  "renames": {
+    "fn:store::ladybug::generations::clear_abandoned_staging": "fn:store::ladybug::generation_reads::clear_abandoned_staging",
+    "fn:store::ladybug::generations::ingest_pointers_of": "fn:store::ladybug::generation_reads::ingest_pointers_of",
+    "fn:store::ladybug::generations::previous_generations_of": "fn:store::ladybug::generation_reads::previous_generations_of",
+    "fn:store::ladybug::generations::staging_generations_at": "fn:store::ladybug::generation_reads::staging_generations_at",
+    "fn:store::ladybug::generations::staging_generations_of": "fn:store::ladybug::generation_reads::staging_generations_of"
+  }
+}
