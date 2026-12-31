@@ -1346,8 +1346,9 @@ pub(super) struct LinkTargets {
 /// ambiguous target has neither a type nor a reason. A failed resolution, or
 /// a resolved row whose type cannot be read, is reported per target, so one
 /// failure does not hide the rest of the report. The type read stops at the
-/// first id that fails: that id carries its error, and the ids after it get a
-/// short reason naming that id, so the error is not repeated per link.
+/// first id that fails: that id carries its full error, and each id after it
+/// gets a short reason naming that id. Every link that declares the failed id
+/// still shows its full error.
 pub(super) fn resolved_link_types(
     conn: &Connection,
     resolutions: HashMap<&str, crate::traits::TargetResolution>,

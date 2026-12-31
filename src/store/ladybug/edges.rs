@@ -1062,10 +1062,11 @@ pub(super) fn read_in_batches<T>(
 /// The memory type of each of `ids` that exists outside quarantine, and the
 /// error for the first id that could not be read. Reading stops at that id;
 /// the ids after it are in neither map, and the caller reports them as not
-/// read after that failure. A failed batch is read again one id at a time up
-/// to that id, so a failure costs one batch read plus up to one single read
-/// per id of that batch: two reads when its first id fails, one per id when
-/// only its last does.
+/// read after that failure. A failed batch of several ids is read again one
+/// id at a time up to that id, so a failure costs one batch read plus up to
+/// one single read per id of that batch: two reads when its first id fails,
+/// one per id when only its last does. A failed batch of one id is final: one
+/// read.
 pub(super) fn linked_nodes(conn: &Connection, ids: &BTreeSet<String>) -> LinkedNodes {
     linked_nodes_with(conn, ids, &linked_nodes_batch)
 }

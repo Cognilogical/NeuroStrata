@@ -427,6 +427,28 @@ async fn a_type_read_failing_on_the_last_id_reads_each_id_once() {
         .unwrap();
 }
 
+/// A failed batch of one id is not read again: the failure costs one read.
+#[tokio::test]
+async fn a_type_read_failing_on_a_single_id_reads_it_once() {
+    let store = retired_test_store().await;
+    store
+        .with_conn(|conn| {
+            let ids: std::collections::BTreeSet<String> = ["m0000".to_string()].into();
+            let reads = std::cell::Cell::new(0);
+            let reader = |_: &Connection, _: &[&str]| -> Result<HashMap<String, LinkedNode>> {
+                reads.set(reads.get() + 1);
+                anyhow::bail!("the only id is broken")
+            };
+            let (nodes, unread) = linked_nodes_with(conn, &ids, &reader);
+            assert!(nodes.is_empty());
+            assert_eq!(unread.keys().collect::<Vec<_>>(), ["m0000"], "{unread:?}");
+            assert_eq!(reads.get(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 /// Under a lasting failure, an id that failed on its own is not read again
 /// by a later chunk: each id costs one single read, and every link that
 /// needs a failed id is `unresolvable`.
