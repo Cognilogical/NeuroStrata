@@ -91,7 +91,9 @@ pub(super) async fn drop_unreadable_evidence(
                         // stays unless a row with it was read and refused.
                         Some(m) if *id == own => m.get(id).copied().unwrap_or(true),
                         Some(m) => m.get(id).copied().unwrap_or(false),
-                        None => *id == own,
+                        // A failed lookup proves nothing, not even about the
+                        // hit's own id (a restricted twin may share it).
+                        None => false,
                     })
             })
         });
@@ -262,5 +264,42 @@ mod tests {
             assert_eq!(through_twin, keeps, "{label}, own id: {paths:?}");
             assert!(paths.iter().any(|ev| ev.explanation == "direct"), "{label}");
         }
+    }
+
+    /// A failed lookup keeps no path at all, not even one that names only the
+    /// hit's own id: a restricted row elsewhere may share that id. An id that
+    /// the lookup finds nowhere is not admitted either.
+    #[tokio::test]
+    async fn a_failed_or_empty_lookup_keeps_no_evidence_path() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.init("VisNs").await.expect("init");
+        let store: Arc<dyn VectorStore> = mock.clone();
+        mock.set_get_many_fails_for(Some(&["VisNs", "global"]));
+        let mut own = vec![hit_via("twin", "twin")];
+        drop_unreadable_evidence(
+            &store,
+            "VisNs",
+            RuleHitVisibility::Principal("bob"),
+            &mut own,
+        )
+        .await;
+        let paths = own[0].evidence.as_ref().expect("evidence");
+        assert!(
+            paths.iter().all(|ev| ev.path.is_empty()),
+            "failed lookup kept a path: {paths:?}"
+        );
+        assert!(paths.iter().any(|ev| ev.explanation == "direct"));
+
+        mock.set_get_many_fails_for(None);
+        let mut missing = vec![hit_via("readable-rule", "never-stored")];
+        drop_unreadable_evidence(
+            &store,
+            "VisNs",
+            RuleHitVisibility::Principal("bob"),
+            &mut missing,
+        )
+        .await;
+        let text = serde_json::to_string(&missing[0].evidence).expect("serialize");
+        assert!(!text.contains("never-stored"), "missing id kept: {text}");
     }
 }
