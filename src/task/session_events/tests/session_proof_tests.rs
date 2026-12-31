@@ -2625,3 +2625,102 @@ async fn a_refused_handover_signs_nothing_in_the_claims_own_folder() {
     .await;
     assert!(compact["skipped"].is_string(), "{compact}");
 }
+
+/// A session that ends, is resumed and ends again: the holder's call that
+/// revives the ended claim signs the session in the claim's folder again, so
+/// the second end passes the gate, writes its note and ends the claim. Main
+/// refused it ("caller is not authorized for this session event"): the first
+/// end's note refresh dropped the session's entry and the revive wrote none.
+#[tokio::test]
+async fn a_resumed_session_ends_again() {
+    let f = fixture().await;
+    let root = f.root();
+    let id = crate::server::with_authenticated_principal(
+        "anonymous",
+        claim_from(&f, "ses-a", &root, &root),
+    )
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let mut end = event("end", "ses-a", &root);
+    end["excerpt"] = json!("the first turn's last message");
+    let first = send(&f, "anonymous", end, now).await;
+    assert_eq!(first["skipped"], Value::Null, "{first}");
+    assert!(claim_of(&f.store, &id).await.ended.is_some(), "{first}");
+    let revived = crate::server::with_authenticated_principal(
+        "anonymous",
+        crate::task::resolve::renew_seen_at(
+            &f.store,
+            NS,
+            &id,
+            "ses-a",
+            now + 30,
+            Some(root.as_str()),
+            crate::task::claim::ReviveCall::Write,
+        ),
+    )
+    .await;
+    assert!(revived, "the holder's call revives");
+    assert!(
+        attested_in(f.repo.path(), "ses-a"),
+        "{}",
+        session_file(f.repo.path())
+    );
+    let mut end = event("end", "ses-a", &root);
+    end["excerpt"] = json!("the resumed turn's last message");
+    let second = send(&f, "anonymous", end, now + 40).await;
+    assert_eq!(second["skipped"], Value::Null, "{second}");
+    assert!(claim_of(&f.store, &id).await.ended.is_some(), "{second}");
+    // The task keeps one handoff note, and the second end's replaces the first.
+    let notes = notes(&task_of(&f.store, &id).await);
+    let handoffs: Vec<_> = notes
+        .iter()
+        .filter(|n| n.starts_with("handoff (end"))
+        .collect();
+    assert!(
+        handoffs.len() == 1 && handoffs[0].contains("the resumed turn's last message"),
+        "the second end writes its note: {notes:?}"
+    );
+}
+
+/// A session id is no credential: a call under another principal than the
+/// claim's may revive the claim it names, but signs no folder for it, so that
+/// principal cannot end the session from there.
+#[tokio::test]
+async fn a_revive_under_another_principal_signs_nothing() {
+    let f = fixture().await;
+    let root = f.root();
+    let id = crate::server::with_authenticated_principal(
+        "local-user",
+        claim_from(&f, "ses-a", &root, &root),
+    )
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let first = send(&f, "local-user", event("end", "ses-a", &root), now).await;
+    assert_eq!(first["skipped"], Value::Null, "{first}");
+    for principal in ["intruder", "anonymous"] {
+        crate::server::with_authenticated_principal(
+            principal,
+            crate::task::resolve::renew_seen_at(
+                &f.store,
+                NS,
+                &id,
+                "ses-a",
+                now + 30,
+                Some(root.as_str()),
+                crate::task::claim::ReviveCall::Write,
+            ),
+        )
+        .await;
+        assert!(
+            !attested_in(f.repo.path(), "ses-a"),
+            "{principal}: {}",
+            session_file(f.repo.path())
+        );
+        let end = send(&f, principal, event("end", "ses-a", &root), now + 40).await;
+        assert_eq!(
+            end["skipped"],
+            json!("caller is not authorized for this session event"),
+            "{principal}: {end}"
+        );
+    }
+}

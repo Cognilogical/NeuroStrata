@@ -222,9 +222,11 @@ pub(crate) async fn renew_seen_at(
     let at = chrono::DateTime::from_timestamp(now, 0)
         .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(super::machine::timestamp);
+    let mut revived = false;
     match claim::state(&c, claim::updated_at_of(Some(&value), now), now) {
         KernelClaimState::EndedByHolderSession if claim::may_revive(&c, now, call) => {
-            claim::revive(&mut c, &at)
+            claim::revive(&mut c, &at);
+            revived = true;
         }
         KernelClaimState::Live | KernelClaimState::Stale
             if c.ended.is_none() && claim::seen_at_due(&c, now) =>
@@ -234,11 +236,107 @@ pub(crate) async fn renew_seen_at(
         _ => return false,
     }
     claim::write_claim(super::task_obj_mut(&mut task.payload), &c, None);
+    let payload = task.payload.clone();
     if let Err(e) = super::save_task(store, namespace, task_id, vector, task.payload).await {
         tracing::warn!("renewing the claim on {task_id} failed: {e}");
         return false;
     }
+    if revived {
+        sign_revived_session(
+            store,
+            namespace,
+            task_id,
+            caller_session,
+            &payload,
+            &value,
+            folder,
+        )
+        .await;
+    }
     true
+}
+
+/// The session's end dropped its signed entry from the session file, so a
+/// revived claim signs the session again, as a repeat claim does: in the
+/// folder the claim is recorded for, and in the caller's folder when that is
+/// another one. A session id is no credential: only the principal the claim
+/// was taken under (or an admin/owner) has a folder signed. Runs under the
+/// claim's guard, before the file lock (the lock order of `SESSION_FILE_LOCK`).
+/// A failed write is logged and leaves the revived claim as it is.
+async fn sign_revived_session(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    session: &str,
+    payload: &crate::traits::MemoryPayload,
+    value: &Value,
+    folder: Option<&str>,
+) {
+    let principal = crate::server::current_authenticated_principal();
+    if !super::may_act_for_claim(&principal, payload) {
+        tracing::warn!(
+            task_id = %task_id,
+            "revived by another principal than the claim's: no session proof written"
+        );
+        return;
+    }
+    let registry_root = match super::registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(task_id = %task_id, error = %e, "no session proof written: the registry root is ambiguous or unreadable");
+            return;
+        }
+    };
+    // As a repeat claim: the folder the claim is recorded for, else the
+    // namespace's registry root.
+    let root = claim::scope_of(Some(value))
+        .1
+        .filter(|w| !w.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| registry_root.clone());
+    if let Some(folder) = folder.filter(|f| !f.trim().is_empty()) {
+        let caller = super::resolve_session_root_dir(std::path::Path::new(folder));
+        let same = root.as_deref().is_some_and(|r| {
+            crate::paths::same_location(&r.to_string_lossy(), &caller.to_string_lossy())
+        });
+        if !same {
+            super::write_session_proof(store, &caller, namespace, &[task_id], session).await;
+        }
+    }
+    let Some(root) = root else {
+        return;
+    };
+    if super::session_root_denied(
+        &root,
+        namespace,
+        registry_root.as_deref(),
+        &super::session_home_dirs(),
+    )
+    .is_some()
+    {
+        return;
+    }
+    let golden = match super::try_collect_golden_rules_public(store, namespace).await {
+        Ok(golden) => Some(golden),
+        Err(err) => {
+            tracing::warn!(
+                operation = "claim_revive",
+                task_id = %task_id,
+                error = %err,
+                "could not read Golden Rules; the session file keeps its rules"
+            );
+            None
+        }
+    };
+    super::refresh_active_session_file_or_keep_rules(
+        store,
+        &root,
+        namespace,
+        golden.as_deref(),
+        Some((task_id, payload)),
+        None,
+    )
+    .await;
 }
 
 #[cfg(test)]
