@@ -62,7 +62,9 @@ bash32_gate() {
                 esac
                 builtin declare "$@"
             }
-            source "$1"
+            gate=$1
+            shift
+            source "$gate"
         ' _ "$GATE"
     )
 }
@@ -353,6 +355,100 @@ clean_kernel_repo="$TMP/kernel-classifier-clean"
 classifier_repo "$clean_kernel_repo" 'trivial'
 if ! (cd "$clean_kernel_repo" && bash "$GATE"); then
     echo 'FAIL: a classifier change with intact proofs must pass' >&2
+    exit 1
+fi
+
+# --rev judges the given commit, not HEAD: `git push origin feat` from another
+# branch (#1076). feat holds a work item; the checkout does not.
+rev_repo="$TMP/pushed-rev"
+new_repo "$rev_repo"
+base_branch=$(git -C "$rev_repo" rev-parse --abbrev-ref HEAD)
+git -C "$rev_repo" checkout -q -b feat
+printf 'TODO: work item on the pushed branch\n' > "$rev_repo/feat.md"
+git -C "$rev_repo" add feat.md
+git -C "$rev_repo" commit -q -m 'feat work item'
+feat_sha=$(git -C "$rev_repo" rev-parse HEAD)
+git -C "$rev_repo" checkout -q "$base_branch"
+if ! (cd "$rev_repo" && bash "$GATE" >/dev/null 2>&1); then
+    echo 'FAIL: the checkout itself has no work item' >&2
+    exit 1
+fi
+set +e
+rev_output=$(cd "$rev_repo" && bash "$GATE" --rev "$feat_sha" --ref refs/heads/feat 2>&1)
+rev_status=$?
+set -e
+if [ "$rev_status" -eq 0 ] || ! grep -q 'TODO: work item on the pushed branch' <<< "$rev_output"; then
+    printf 'FAIL: --rev must judge the pushed commit\n%s\n' "$rev_output" >&2
+    exit 1
+fi
+set +e
+bad_output=$(cd "$rev_repo" && bash "$GATE" --rev not-a-commit 2>&1)
+bad_status=$?
+set -e
+if [ "$bad_status" -eq 0 ] || ! grep -q 'does not name a commit' <<< "$bad_output"; then
+    printf 'FAIL: an unknown --rev must block\n%s\n' "$bad_output" >&2
+    exit 1
+fi
+
+# With no origin/main, --ref uses the pushed branch's own upstream: a work item
+# pushed earlier is outside the range, a new one inside it is found.
+up_repo="$TMP/pushed-upstream"
+new_repo "$up_repo"
+base_branch=$(git -C "$up_repo" rev-parse --abbrev-ref HEAD)
+git -C "$up_repo" checkout -q -b feat
+printf 'TODO: pushed earlier\n' > "$up_repo/early.md"
+git -C "$up_repo" add early.md
+git -C "$up_repo" commit -q -m early
+git -C "$up_repo" update-ref refs/remotes/origin/feat HEAD
+git -C "$up_repo" remote add origin "$up_repo"
+git -C "$up_repo" branch -q --set-upstream-to=origin/feat
+printf 'TODO: new on the branch\n' > "$up_repo/late.md"
+git -C "$up_repo" add late.md
+git -C "$up_repo" commit -q -m late
+up_sha=$(git -C "$up_repo" rev-parse HEAD)
+git -C "$up_repo" update-ref -d refs/remotes/origin/main
+git -C "$up_repo" checkout -q "$base_branch"
+set +e
+up_output=$(cd "$up_repo" && bash "$GATE" --rev "$up_sha" --ref refs/heads/feat 2>&1)
+up_status=$?
+set -e
+if [ "$up_status" -eq 0 ] || ! grep -q 'TODO: new on the branch' <<< "$up_output" || grep -q 'TODO: pushed earlier' <<< "$up_output"; then
+    printf 'FAIL: --ref must bound the range by the branch upstream\n%s\n' "$up_output" >&2
+    exit 1
+fi
+
+# Any --rev, HEAD included, skips the checkout-wide doc check: `task gate --rev`
+# checks the docs. Only a run without --rev calls it.
+doc_repo="$TMP/rev-doc-check"
+new_repo "$doc_repo"
+mkdir -p "$doc_repo/docs" "$doc_repo/target/release"
+printf '{}\n' > "$doc_repo/docs/manifest.json"
+git -C "$doc_repo" add docs/manifest.json
+git -C "$doc_repo" commit -q -m manifest
+cat > "$doc_repo/target/release/neurostrata-mcp" <<'STUB'
+#!/usr/bin/env bash
+[ "${2:-}" = "--help" ] && exit 0
+echo ran >> "$(dirname "$0")/doc-gate-calls"
+STUB
+chmod +x "$doc_repo/target/release/neurostrata-mcp"
+doc_calls="$doc_repo/target/release/doc-gate-calls"
+for rev in HEAD "$(git -C "$doc_repo" rev-parse HEAD)"; do
+    if ! rev_doc_output=$(cd "$doc_repo" && bash "$GATE" --rev "$rev" 2>&1) \
+        || ! grep -q 'no untracked work items found' <<< "$rev_doc_output"; then
+        printf 'FAIL: --rev %s must run to the end on a clean commit\n%s\n' "$rev" "$rev_doc_output" >&2
+        exit 1
+    fi
+done
+if [ -e "$doc_calls" ]; then
+    echo 'FAIL: --rev HEAD and --rev <sha> must skip the checkout doc check' >&2
+    exit 1
+fi
+if ! (cd "$doc_repo" && bash "$GATE" >/dev/null 2>&1); then
+    echo 'FAIL: a clean checkout run must pass' >&2
+    exit 1
+fi
+if [ ! -e "$doc_calls" ]; then
+    echo 'FAIL: a run without --rev must call the checkout doc check' >&2
     exit 1
 fi
 

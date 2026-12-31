@@ -2285,7 +2285,7 @@ mod tests {
     fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.is_dir() {
+            if path.is_dir() && !path.ends_with("tests") {
                 rust_files(&path, out);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 out.push(path);
@@ -2325,6 +2325,11 @@ mod tests {
             "src/synaptic_mesh/attention.rs",
             r#"arguments.get("session_id")"#,
             "tool arguments of a recorded MCP call",
+        ),
+        (
+            "src/context/golden_rules.rs",
+            r#"object.get("session_id")"#,
+            "tool arguments: the golden_rules trigger refuses a non-string session_id (arg_str would read it as absent)",
         ),
         (
             "src/task/mod.rs",
@@ -2683,6 +2688,12 @@ mod tests {
             "s.agent_id",
             1,
             "a lifecycle report reaches its principal's subagent scopes",
+        ),
+        (
+            "src/context/golden_rules.rs",
+            "\"agent_id\"",
+            1,
+            "the golden_rules trigger refuses a blank or non-string agent argument before open_reply reads it",
         ),
         (
             "src/server.rs",
