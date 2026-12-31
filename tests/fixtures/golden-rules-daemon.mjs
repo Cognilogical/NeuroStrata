@@ -669,6 +669,8 @@ export function trackedRules(rules) {
     settled: [],
     givenBack: [],
     held: new Map(),
+    // Sessions whose end was applied, until their next start or compaction.
+    ended: new Set(),
     // An older daemon ignores `skip`.
     knowsSkip: true,
     // An older daemon refuses `whole_list` without `stateless`.
@@ -694,6 +696,8 @@ export function trackedRules(rules) {
           (args.stateless ? args.skip : !state.tracksWholeList)))
     )
       return { ok: false, trigger: 'golden_rules', give_backs_applied: false }
+    // After its end a session holds nothing and nothing is recorded for it.
+    const tracked = !args.stateless && !state.ended.has(args.session_id)
     const key = `${args.session_id}|${args.agent_id ?? ''}`
     const held = state.held.get(key) ?? new Map()
     state.held.set(key, held)
@@ -721,7 +725,7 @@ export function trackedRules(rules) {
     state.calls.push(args)
     const keyOf = (rule) => `${rule.id}#${rule.text}`
     // A rule changed back to an earlier text is owed again.
-    if (args.reports_resets && !args.stateless)
+    if (!args.stateless)
       for (const rule of state.rules)
         for (const key of [...held.keys()])
           if (key.startsWith(`${rule.id}#`) && key !== keyOf(rule))
@@ -735,7 +739,7 @@ export function trackedRules(rules) {
     const notShown = []
     let used = 0
     for (const rule of state.rules) {
-      if (!args.stateless && isHeld(rule)) continue
+      if (tracked && isHeld(rule)) continue
       if (state.knowsSkip && args.skip?.includes(rule.id)) {
         notShown.push({ id: rule.id })
         continue
@@ -747,9 +751,8 @@ export function trackedRules(rules) {
         used += size
       } else notShown.push({ id: rule.id })
     }
-    if (!args.stateless && chosen.length > 0)
-      state.recorded.push(args.request_id)
-    if (!args.stateless)
+    if (tracked && chosen.length > 0) state.recorded.push(args.request_id)
+    if (tracked)
       for (const rule of chosen)
         held.set(
           keyOf(rule),
@@ -758,14 +761,14 @@ export function trackedRules(rules) {
             !args.pending
           )
         )
-    if (!args.stateless && !args.pending) state.settled.push(args.request_id)
+    if (tracked && !args.pending) state.settled.push(args.request_id)
     return {
       ok: true,
       trigger: 'golden_rules',
       golden_rules: chosen.map((rule) => ({ ...rule, memory_type: 'rule' })),
       not_shown: notShown,
       give_backs_applied: !args.stateless,
-      tracked: !args.stateless,
+      tracked,
       ...(args.whole_list ? { whole_list: true } : {})
     }
   }
@@ -801,6 +804,9 @@ function answerReport(state, report) {
     reply.skipped &&
     (reply.skipped !== NO_CLAIM || kind !== 'compact' || state.oldCompact)
   if (resets && !refused) state.reset(sessionId)
+  if (kind === 'end' && !reply.skipped) state.ended.add(sessionId)
+  else if ((resets || kind === 'start') && !refused)
+    state.ended.delete(sessionId)
   return reply
 }
 

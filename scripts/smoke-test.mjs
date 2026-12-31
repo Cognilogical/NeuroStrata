@@ -297,9 +297,12 @@ const planned = [
         !(
           options.skip.has('handoff') &&
           (HANDOFF_SCENARIOS.includes(scenario) ||
-            scenario === 'upgraded' ||
-            // Only Codex's parent claims a task there.
-            (scenario === 'child-slow' && a === codex))
+            // Claude Code writes the note these sessions read.
+            scenario.startsWith('again') ||
+            // The sessions before and after an upgrade claim a task.
+            scenario.startsWith('upgrade') ||
+            // The parent claims a task where it waits for the subagent.
+            (scenario === 'child-slow' && a.waitChild))
         ) &&
         !(options.skip.has('upgrade') && scenario.startsWith('upgrade'))
     )
