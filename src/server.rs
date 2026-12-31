@@ -3176,7 +3176,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_get",
-                "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Every note carries index, its position in the history (0 = first). Positions never move: notes are appended, except that a new automatic handoff note replaces the previous one in its slot, so that index keeps its place but can hold newer text (compare at). Without paging arguments the reply has the last 5 notes by index, history_count, and last_handoff (the latest handoff note, whole) when its index is below theirs. Read older notes a page at a time: notes_before: <index> returns up to notes_limit (default 5, 1-20) notes just below that index; notes_query: <text> returns the notes whose text contains it (each character lowercased, final sigma as sigma; not full case folding), the newest matches below notes_before when given. A page lists notes oldest to newest, holds about 20,000 characters of note text, and sets next_before (the notes_before for the next older page) unless no older note remains; a note is never cut, and one bigger than the budget comes alone, whole. A paging argument sent as null counts as left out. include_history: true returns every note and the claim's earlier holders, and cannot be combined with paging. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Every note carries index, its position in the history (0 = first). Positions never move: notes are appended, except that a new automatic handoff note replaces, in its slot, the latest note that starts with \"handoff (\", so that index keeps its place but can hold newer text (compare at). Without paging arguments the reply has the last 5 notes by index, history_count, and last_handoff (the latest handoff note, whole) when its index is below theirs. Read older notes a page at a time: notes_before: <index> returns up to notes_limit (default 5, 1-20) notes just below that index; notes_query: <text> returns the notes whose text contains it (each character lowercased, final sigma as sigma; not full case folding), the newest matches below notes_before when given. A page lists notes oldest to newest, holds about 20,000 characters of note text, and sets next_before (the notes_before for the next older page) unless no older note remains; a note is never cut, and one bigger than the budget comes alone, whole. A paging argument sent as null counts as left out. include_history: true returns every note and the claim's earlier holders, and cannot be combined with paging. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -30795,6 +30795,41 @@ mod tests {
 
     /// The list rows leave out the description and the prompt block, so the
     /// schema offers both, the text filter, and the one-task read.
+    /// task_get's paging arguments accept null as left out, and the published
+    /// schema says so (neurostrata-7psu).
+    #[tokio::test]
+    async fn task_get_schema_allows_null_paging_arguments() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tool = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array")
+            .iter()
+            .find(|t| t["name"] == "neurostrata_task_get")
+            .expect("task_get is listed");
+        let properties = &tool["inputSchema"]["properties"];
+        for (name, kind) in [
+            ("notes_before", "integer"),
+            ("notes_limit", "integer"),
+            ("notes_query", "string"),
+        ] {
+            assert_eq!(
+                properties[name]["type"],
+                serde_json::json!([kind, "null"]),
+                "{name}: {tool}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn task_list_schema_says_how_to_get_what_the_rows_leave_out() {
         let (store, _) = store_with_one_rule("probe").await;

@@ -2,9 +2,9 @@
 //!
 //! A note's position in a task's history (`index`, 0 = the first slot) never
 //! moves: entries are only appended, except that a new automatic handoff note
-//! replaces the previous one in its slot (`session_events::annotate_handoff`),
-//! so that slot keeps its index but its text, and its `at`, can be newer than
-//! the notes after it. A read without paging arguments returns the latest
+//! replaces, in its slot, the latest note that starts with "handoff ("
+//! (`session_events::annotate_handoff`), so that slot keeps its index but its
+//! text, and its `at`, can be newer than the notes after it. A read without paging arguments returns the latest
 //! notes (and the latest handoff note whole when its index falls below
 //! theirs); older notes are read a page at a time
 //! with `notes_before` (by position) or `notes_query` (by text). A note is
@@ -14,7 +14,7 @@
 
 use serde_json::{json, Map, Value};
 
-use super::session_events::is_handoff_note;
+use super::session_events;
 
 /// Notes a read carries without paging arguments or `include_history`: the
 /// latest ones by index.
@@ -128,20 +128,24 @@ pub(crate) fn all_notes(notes: &[Value]) -> Vec<Value> {
 
 /// Puts the default read into `task`: the last [`TASK_RECENT_NOTES`] notes
 /// by index as `history` (each with its index), `history_count`, and
-/// `last_handoff` (whole, with its index) when the latest handoff note's index
-/// is below theirs. Being replaced in place, that handoff may still be newer
-/// than the notes shown; its `at` says. Only a well-formed handoff note
-/// (`handoff (<reason>, <RFC 3339 stamp>): ...`) counts, so an ordinary note
-/// that merely starts with "handoff (" neither hides nor stands in for it.
-/// Returns the index of the oldest note shown, `None` when there are none.
+/// `last_handoff` (whole, with its index) when the latest handoff note
+/// (`session_events::handoff_entry`) falls in the cut below them. Being
+/// replaced in place, that handoff may still be newer than the notes shown;
+/// its `at` says. Returns the index of the oldest note shown, `None` when
+/// there are none.
 pub(crate) fn put_recent(task: &mut Map<String, Value>, notes: &[Value]) -> Option<usize> {
     let start = notes.len().saturating_sub(TASK_RECENT_NOTES);
-    let handoff = notes
-        .iter()
-        .rposition(|n| is_handoff_note(note_text(n)))
-        .filter(|&i| i < start);
-    if let Some(i) = handoff {
-        task.insert("last_handoff".to_string(), with_index(&notes[i], i));
+    if start > 0 {
+        let (cut, recent) = notes.split_at(start);
+        // An older version kept the handoff in the history, where the cut
+        // would hide it.
+        let full = json!({ "history": notes });
+        let handoff = session_events::handoff_entry(&full)
+            .filter(|h| cut.contains(h) && !recent.contains(h))
+            .and_then(|h| cut.iter().rposition(|n| n == h).map(|i| with_index(h, i)));
+        if let Some(handoff) = handoff {
+            task.insert("last_handoff".to_string(), handoff);
+        }
     }
     let recent: Vec<Value> = notes[start..]
         .iter()

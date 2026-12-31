@@ -120,37 +120,6 @@ async fn paged_reads_carry_no_last_handoff() {
 
 const HANDOFF: &str = "handoff (compact, 2026-12-09T10:00:00Z): status in_progress.";
 
-/// Only a well-formed handoff counts: a later ordinary note that starts with
-/// "handoff (" neither hides the real one nor stands in for it, on task_get
-/// and on a fresh claim.
-#[tokio::test]
-async fn only_a_well_formed_handoff_is_last_handoff() {
-    let mut notes = vec![HANDOFF.to_string(), "handoff (old draft".to_string()];
-    notes.extend(numbered(6));
-    notes.push("handoff (draft) needs review".to_string());
-    let (store, id) = task_with_notes(&notes).await;
-    let read = get_json(&store, &id, json!({})).await;
-    assert_eq!(
-        read["task"]["last_handoff"]["note"],
-        json!(HANDOFF),
-        "{read}"
-    );
-    assert_eq!(read["task"]["last_handoff"]["index"], json!(0), "{read}");
-    let reply: Value = serde_json::from_str(&claim_as(&store, &id, "ses_b").await).unwrap();
-    assert_eq!(
-        reply["task"]["last_handoff"]["note"],
-        json!(HANDOFF),
-        "{reply}"
-    );
-
-    // A malformed note alone is no handoff.
-    let mut notes = vec!["handoff (old draft".to_string()];
-    notes.extend(numbered(6));
-    let (store, id) = task_with_notes(&notes).await;
-    let read = get_json(&store, &id, json!({})).await;
-    assert!(read["task"].get("last_handoff").is_none(), "{read}");
-}
-
 /// notes_query folds case one character at a time, so a capital sigma
 /// matches whether the stored word ends in a final or a medial sigma.
 #[tokio::test]
@@ -209,6 +178,17 @@ async fn a_malformed_stored_history_is_returned_as_stored() {
         );
         assert_eq!(read["task"]["history_count"], json!(0), "{extra}: {read}");
     }
+}
+
+/// A stored null history reads as an empty list, as a missing one does.
+#[tokio::test]
+async fn a_null_stored_history_reads_as_empty() {
+    let store = store_with_namespace("MyProj").await;
+    let id = create_task(&store, "MyProj", "the work", 2).await;
+    edit_task(&store, &id, |t| t["history"] = Value::Null).await;
+    let read = get_json(&store, &id, json!({})).await;
+    assert_eq!(read["task"]["history"], json!([]), "{read}");
+    assert_eq!(read["task"]["history_count"], json!(0), "{read}");
 }
 
 #[tokio::test]

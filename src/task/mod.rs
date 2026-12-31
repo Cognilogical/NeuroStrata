@@ -11810,8 +11810,9 @@ fn fresh_claim_summary(id: &str, payload: &MemoryPayload) -> Value {
 /// the latest notes and `history_count`; `include_history: true` returns every
 /// note; `notes_before` / `notes_limit` / `notes_query` return one page of
 /// older notes ([`notes_page::put_page`]). Every note carries its `index`.
-/// A stored history that is not a list is returned as stored, with a count
-/// of 0, as before paging. A retired or archived row is still returned, labelled as
+/// A missing or null stored history reads as an empty list; any other stored
+/// history that is not a list is returned as stored, with a count of 0, as
+/// before paging. A retired or archived row is still returned, labelled as
 /// [`label_history_row`] says.
 pub async fn task_get_with_delivery(
     args: Value,
