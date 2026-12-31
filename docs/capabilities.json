@@ -256,7 +256,7 @@
     },
     {
       "id": "task-create-hold-back",
-      "claim": "With the built-in embedding model, task_create creates nothing when one of the 10 nearest unfinished tasks outside the new task's parent chain (tasks under the reserved auto-ingestor user id or in a mesh conflict are never read), readable by the caller and stored under a plain id, looks like the same work, names the closest such tasks (3 at most) in a created: false reply, and creates the task with its reason in history when called again with create_anyway.",
+      "claim": "With the built-in embedding model, task_create creates nothing when one of the 10 nearest unfinished tasks outside the new task's parent chain (tasks under the reserved auto-ingestor user id or in a mesh conflict take none of the 10 places), readable by the caller and stored under a plain id, looks like the same work, names the closest such tasks (3 at most) in a created: false reply, and creates the task with its reason in history when called again with create_anyway.",
       "entrypoints": [
         {
           "kind": "mcp_tool",
