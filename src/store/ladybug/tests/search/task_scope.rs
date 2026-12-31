@@ -259,6 +259,13 @@ async fn task_row_still_eligible_applies_store_filters() {
         .unwrap();
     put_task_row(&store, "t-retired", v.clone(), json!({"valid_to": 1})).await;
     put_task_row(&store, "t-archived", v.clone(), json!({"archived": true})).await;
+    put_task_row(
+        &store,
+        "t-done",
+        v.clone(),
+        json!({"task": {"status": "done"}}),
+    )
+    .await;
 
     for id in [
         "t-conflict",
@@ -267,6 +274,7 @@ async fn task_row_still_eligible_applies_store_filters() {
         "t-ingestor",
         "t-retired",
         "t-archived",
+        "t-done",
     ] {
         assert!(
             store
@@ -725,6 +733,11 @@ async fn a_done_row_in_another_layout_is_dropped_after_the_query() {
         rows.is_empty(),
         "the query's text match misses it; the row check drops it"
     );
+    assert!(store
+        .task_row_still_eligible("probe", "t-spaced")
+        .await
+        .expect("re-read answers")
+        .is_none());
 }
 
 #[tokio::test]

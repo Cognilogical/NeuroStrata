@@ -10,7 +10,8 @@ use serde_json::{json, Value};
 /// built-in embedding model.
 pub(crate) const SIMILAR_TASK_CUTOFF: f64 = 0.75;
 
-/// How many unfinished tasks the lookup reads, and how many it lists at most.
+/// How many of the nearest other unfinished tasks the lookup considers before
+/// the read check, and how many it lists at most.
 pub(crate) const SIMILAR_TASK_POOL: usize = 10;
 pub(crate) const SIMILAR_TASKS_SHOWN: usize = 3;
 
