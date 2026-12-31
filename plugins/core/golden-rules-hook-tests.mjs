@@ -661,13 +661,41 @@ describe('Golden Rules asked from the daemon', () => {
               assert.equal(whole.length, 39)
               assert.match(text, /\((26\d) left out for length/)
               const ids = leftOut(text)
-              const more = Number(/^(\d+) more \(/.exec(ids.pop())?.[1])
+              const more = Number(
+                /^(\d+) more; neurostrata_get_snapshot /.exec(ids.pop())?.[1]
+              )
               assert.ok(ids.length > 5, text.slice(-900))
               assert.equal(ids[0], uuid(0))
               assert.equal(more + ids.length + whole.length, 301)
             }
             return answer ? withSaved(answer, run) : withHook([], run)
           })
+
+      for (const [harness, limit] of [
+        ['claude', 10_000],
+        ['codex', 7500]
+      ])
+        for (const [free, line] of [
+          [0, null],
+          [40, /\(2 left out for length\)$/],
+          [90, /neurostrata_get_memory: big, 1 more\)$/],
+          [200, /: big, m{36}\)$/]
+        ])
+          it(`a rule that leaves ${free} free comes whole, the line for the others if it fits: ${harness}`, () =>
+            withHook([], async ({ core }) => {
+              const around = [HEAD, golden(rule('whole', 0))].join('\n').length
+              const row = golden(rule('whole', limit - around - free))
+              const lines = [HEAD, row, golden(rule('big', 12_000))]
+              const text = await launch(
+                core,
+                [...lines, fact('m'.repeat(36), 12_000)],
+                { session_id: 's1' },
+                harness
+              )
+              assert.ok(text.includes(row), text.slice(0, 300))
+              if (line) assert.match(text, line)
+              else assert.ok(text.endsWith(row))
+            }))
 
       it('an id longer than the hook is counted, and the others are named', () =>
         withHook([], async ({ core }) => {

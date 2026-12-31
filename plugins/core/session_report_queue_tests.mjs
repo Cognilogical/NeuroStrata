@@ -1910,6 +1910,28 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         { hook: false }
       ))
 
+    it('waits in a host that reported the end of that session, until a call names it again', () =>
+      withQueue(
+        [],
+        async ({ d, root, client, left, sent }) => {
+          const [first, second] = [client(), client()]
+          await first.sendSessionEvent(start('ses-a'), root)
+          await first.sendSessionEvent(report('end', 'ses-a'), root)
+          assert.deepEqual(sent(), ['start ses-a', 'end ses-a'])
+          d.state.status = 503
+          const resumed = start('ses-a', { reason: 'resume' })
+          await second.sendSessionEvent(resumed, root)
+          d.state.status = 200
+          sent()
+          await first.sendSessionEvent(report('compact', 'ses-b'), root)
+          assert.deepEqual(sent(), ['compact ses-b'])
+          assert.deepEqual(left(), ['start ses-a'])
+          await first.flushWatchedSessionEvents('ses-a')
+          assert.deepEqual(sent(), ['start ses-a'])
+        },
+        { hook: false }
+      ))
+
     it('goes out from the process that queued it, with a call that names no session', () =>
       withQueue(
         [],

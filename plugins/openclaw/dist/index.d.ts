@@ -721,7 +721,7 @@ export declare class NeuroStrataMCPClient {
     /** The queue may hold a report that no flush is sending. */
     private flushDue;
     /** Sessions and agents this process works for: those whose reports it queued
-     *  and those that its calls named. */
+     *  and those that its calls named, until it reports their end. */
     private readonly hosted;
     /** Reports sent but not answered yet, by id. */
     private readonly sending;

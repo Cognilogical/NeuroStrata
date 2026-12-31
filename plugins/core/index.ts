@@ -3520,7 +3520,7 @@ export class NeuroStrataMCPClient {
   /** The queue may hold a report that no flush is sending. */
   private flushDue = false
   /** Sessions and agents this process works for: those whose reports it queued
-   *  and those that its calls named. */
+   *  and those that its calls named, until it reports their end. */
   private readonly hosted = new Set<string>()
   /** Reports sent but not answered yet, by id. */
   private readonly sending = new Map<string, Promise<SessionEventResult>>()
@@ -3885,7 +3885,9 @@ export class NeuroStrataMCPClient {
       event_id: rawBody.event_id || randomUUID()
     }
     const { event_id: id, session_id: session } = body
-    this.host([session])
+    // Another process can resume an ended session.
+    if (body.kind === 'end') this.hosted.delete(session)
+    else this.host([session])
     const now = Date.now()
     const auth = sessionEventAuthBinding(this.endpoint, this.token)
     const save = (cap: number) =>
@@ -10006,19 +10008,25 @@ const BRIEF_ROW_ID = /\] `([^`]+)`/
 const BRIEF_TASK_ID = /Task ID: `([^`]+)`/
 /** So many ids need room before a brief keeps its other lines. */
 const BRIEF_MIN_NAMES = 20
-/** The line for the rows of a launch brief without room: the ids of `named`,
- *  and how many others there are. */
-function namedRows(rows: string[], named: Set<string>): string {
-  if (rows.length === 0) return ''
-  const ids = rows
-    .filter((row) => named.has(row))
-    .map((row) => BRIEF_ROW_ID.exec(row)?.[1])
-    .filter(Boolean)
-  const more = rows.length - ids.length
-  if (more > 0)
-    ids.push(`${more} more (neurostrata_get_snapshot shows every Golden Rule)`)
-  return `  - (${rows.length} left out for length; read them with neurostrata_get_memory: ${ids.join(', ')})`
-}
+const BRIEF_ALL_RULES = '; neurostrata_get_snapshot shows every Golden Rule'
+/** The line for the left-out rows of a launch brief. */
+type LeftOutLine = (rows: string[]) => string
+const noLine: LeftOutLine = () => ''
+/** The number of rows and the ids of `named`, with `hint` when that is not all. */
+const namedRows =
+  (named: Set<string>, hint: string): LeftOutLine =>
+  (rows) => {
+    if (rows.length === 0) return ''
+    const ids = rows
+      .filter((row) => named.has(row))
+      .map((row) => BRIEF_ROW_ID.exec(row)?.[1])
+      .filter(Boolean)
+    const more = rows.length - ids.length
+    const read = ids.length
+      ? `; read them with neurostrata_get_memory: ${ids.join(', ')}${more ? `, ${more} more` : ''}`
+      : ''
+    return `  - (${rows.length} left out for length${read}${more ? hint : ''})`
+  }
 
 const BRIEF_RULES_HEADING = '### Golden Rules'
 /** The Golden Rules of a launch brief: marked rows in the brief of a task, the
@@ -10042,8 +10050,8 @@ function goldenRows(brief: string): Set<string> {
  *  `answered` the Golden Rules came from a recorded call, and what it left out
  *  stays owed to the next hook, so only memory rows go back. Otherwise the
  *  brief is this launch's only source of rules, and a launch that did not ask
- *  has no later hook for them: its own go back first, before any names, skipping
- *  one that does not fit. */
+ *  has no later hook for them: its own go back first, before the line for the
+ *  left-out ones, skipping one that does not fit. */
 function shortBrief(
   brief: string,
   fits: (text: string) => boolean,
@@ -10061,7 +10069,7 @@ function shortBrief(
   const memories = lines.filter((line) => isRow(line) && !rules.has(line))
   let at = lines.findIndex(isRow)
   const none = new Set<string>()
-  const bare = (rows: string[], kept: Set<string>, named: Set<string>) => {
+  const bare = (rows: string[], kept: Set<string>, line: LeftOutLine) => {
     const others = (part: string[]) =>
       part.filter(
         (line) =>
@@ -10072,22 +10080,30 @@ function shortBrief(
     return [
       ...others(lines.slice(0, at)),
       ...rows.filter((row) => kept.has(row)),
-      ...[namedRows(left, named)].filter(Boolean),
+      ...[line(left)].filter(Boolean),
       ...others(lines.slice(at))
     ].join('\n')
   }
-  /** The rows that the line for the left-out ones has room to name. */
-  const nameable = (above: string, rows: string[], kept: Set<string>) => {
-    const named = new Set(rows)
-    if (fits(above + bare(rows, kept, named))) return named
-    named.clear()
-    for (const row of rows)
-      if (!fits(above + bare(rows, kept, named.add(row)))) named.delete(row)
-    return named
+  /** The line that says most of what there is room for. */
+  const lineFor = (above: string, rows: string[], kept: Set<string>) => {
+    const fit = (named: Set<string>, hint: string) =>
+      fits(above + bare(rows, kept, namedRows(named, hint)))
+    const every = new Set(rows)
+    if (fit(every, '')) return namedRows(every, '')
+    const hints = [BRIEF_ALL_RULES, '']
+    for (const hint of hints) {
+      const named = new Set<string>()
+      for (const row of rows)
+        if (!kept.has(row) && !fit(named.add(row), hint)) named.delete(row)
+      if (named.size > 0) return namedRows(named, hint)
+    }
+    const hint = hints.find((each) => fit(none, each))
+    return hint === undefined ? noLine : namedRows(none, hint)
   }
   const all = [...golden, ...memories]
   const some = new Set(all.slice(0, BRIEF_MIN_NAMES))
-  if (at < 0 || !fits(header + bare(all, none, some))) {
+  const least = namedRows(some, BRIEF_ALL_RULES)
+  if (at < 0 || !fits(header + bare(all, none, least))) {
     const task = BRIEF_TASK_ID.exec(brief)?.[1] ?? 'the active task'
     lines = [
       `NeuroStrata: the task context is too long for this hook. Read it with neurostrata_task_get (${task}) first.`,
@@ -10096,7 +10112,7 @@ function shortBrief(
     at = 1
   }
   const first = asks ? memories : all
-  const text = bare(first, none, nameable(header, first, none))
+  const text = bare(first, none, lineFor(header, first, none))
   const fill = (shown: string, answered: boolean): string => {
     const rows = answered ? memories : all
     // Its own rules replace what a call without an answer put above: the saved
@@ -10106,14 +10122,14 @@ function shortBrief(
         ? shown.slice(0, shown.length - text.length)
         : header
     const kept = new Set<string>()
-    const putBack = (group: string[], named: Set<string>) => {
+    const putBack = (group: string[], line: LeftOutLine) => {
       for (const row of group)
-        if (!fits(above + bare(rows, kept.add(row), named))) kept.delete(row)
+        if (!fits(above + bare(rows, kept.add(row), line))) kept.delete(row)
     }
-    if (!answered) putBack(golden, none)
-    const named = nameable(above, rows, kept)
-    putBack(memories, named)
-    return above + bare(rows, kept, named)
+    if (!answered) putBack(golden, noLine)
+    const line = lineFor(above, rows, kept)
+    putBack(memories, line)
+    return above + bare(rows, kept, line)
   }
   return { text: header + text, fill }
 }
