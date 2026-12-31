@@ -18,6 +18,7 @@ pub struct Budget {
     pub session_used: usize,
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for Budget {
     fn default() -> Self {
         // Per-trigger ceiling from spec §5.3.
@@ -157,7 +158,6 @@ impl Selection {
 /// respecting the cumulative per-call/turn/session ceilings. The input order is
 /// preserved (callers rank first). Production plans go through
 /// [`Selection`] directly; this is the one-shot form the tests pin.
-#[cfg(test)]
 pub fn rank_dedup_budget<I, T>(items: I, budget: impl Into<Budget>) -> Vec<ContextItem>
 where
     I: IntoIterator<Item = T>,
