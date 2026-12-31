@@ -50599,6 +50599,67 @@ mod tests {
         assert_eq!(file["task_id"], json!(child), "{file}");
     }
 
+    /// A failed parent cleanup on a release or a note-only update is also
+    /// reported after the session-file work: a release clears the task from
+    /// the session file, and a note refreshes its handoff note.
+    #[tokio::test]
+    async fn a_failed_parent_cleanup_on_a_release_or_note_still_updates_the_session_file() {
+        for release in [true, false] {
+            let inner = store_with_namespace("MyProj").await;
+            let root = git_checkout();
+            let cwd = root.path().to_string_lossy().into_owned();
+            let p1 = create_task(&inner, "MyProj", "parent one", 2).await;
+            let p2 = create_task(&inner, "MyProj", "parent two", 2).await;
+            let child = create_child(&inner, "child work", &p1).await;
+            let claimed = handle_task_update(
+                json!({
+                    "namespace": "MyProj", "id": child, "status": "in_progress",
+                    "session_id": "ses_a", "cwd": cwd
+                }),
+                emb(),
+                inner.clone(),
+            )
+            .await;
+            assert_eq!(
+                stored_session(root.path())["task_id"],
+                json!(child),
+                "{claimed}"
+            );
+            let fault = FaultStore {
+                fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(true),
+                ..FaultStore::new(inner.clone())
+            };
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+            let mut args = json!({
+                "namespace": "MyProj", "id": child, "session_id": "ses_a",
+                "parent_id": p2, "cwd": cwd
+            });
+            if release {
+                args["status"] = json!("open");
+            } else {
+                args["note"] = json!("the handoff after the move");
+            }
+
+            let reply = handle_task_update(args, emb(), store).await;
+            assert!(reply.starts_with("ERROR"), "release {release}: {reply}");
+            assert!(
+                reply.contains("The rest of the update was saved."),
+                "release {release}: {reply}"
+            );
+            let file = stored_session(root.path());
+            if release {
+                assert_eq!(stored_task(&inner, &child).await["status"], json!("open"));
+                assert_ne!(file.get("task_id"), Some(&json!(child)), "{file}");
+            } else {
+                assert_eq!(
+                    file["handoff_note"],
+                    json!("the handoff after the move"),
+                    "{file}"
+                );
+            }
+        }
+    }
+
     /// Regression (pass-2 finding a): a list failure during completion must
     /// surface the error promptly without deadlocking. The atomic completion
     /// reads the namespace before any write, so an injected list failure on
