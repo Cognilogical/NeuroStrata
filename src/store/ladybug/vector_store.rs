@@ -2,14 +2,15 @@ use super::{
     active_generation_of_source, active_generation_snapshot_of, async_trait, bounded,
     bump_access_count, cypher_float_array, escape_ladybug_string, estimate_bulk_delete_bytes,
     estimate_edge_targets_bytes, estimate_field_row_bytes, estimate_maintenance_wal_bytes,
-    guarded_checkpoint, is_archived, is_mesh_conflicting, is_retired_at, memory_payload_from_row,
-    parse_metadata_or_warn, raw_distance_row_passes, reconcile_contains_parents_on,
-    reconcile_declared_edges_on, reject_embedded_namespace, reject_quarantine_namespace,
-    search_inner, search_lexical_paged, vector_from_value, write_timeout, write_turn_budget,
-    ActiveGenerations, CheckpointRun, DomainSearchOutcome, DomainSearchRequest, HashMap, HashSet,
-    HybridDomainSearchRequest, LadybugStore, LexicalSearchRequest, MemoryPayload, ProvenancedEdge,
-    RelocateOutcome, RowResult, SearchInnerRequest, SearchResult, VectorStore,
-    QUARANTINE_NAMESPACE, READ_TURN_BUDGET, STRUCTURAL_MEMORY_TYPES,
+    guarded_checkpoint, is_archived, is_mesh_conflicting, is_retired_at, list_rows_in,
+    memory_payload_from_row, parse_metadata_or_warn, raw_distance_row_passes,
+    reconcile_contains_parents_on, reconcile_declared_edges_on, reject_embedded_namespace,
+    reject_quarantine_namespace, search_inner, search_lexical_paged, vector_from_value,
+    write_timeout, write_turn_budget, ActiveGenerations, CheckpointRun, DomainSearchOutcome,
+    DomainSearchRequest, HashMap, HashSet, HybridDomainSearchRequest, LadybugStore,
+    LexicalSearchRequest, ListScope, MemoryPayload, ProvenancedEdge, RelocateOutcome, RowResult,
+    SearchInnerRequest, SearchResult, VectorStore, QUARANTINE_NAMESPACE, READ_TURN_BUDGET,
+    STRUCTURAL_MEMORY_TYPES,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -1173,7 +1174,7 @@ impl VectorStore for LadybugStore {
                 // One scope per namespace, with the distinct types asked of it.
                 // `_quarantine` is reachable only through the explicit recovery
                 // path, as in `list_rows_where`: its pairs get empty listings.
-                let mut scopes: Vec<super::generations::ListScope> = Vec::new();
+                let mut scopes: Vec<ListScope> = Vec::new();
                 for (namespace, memory_type) in &pairs {
                     if namespace == QUARANTINE_NAMESPACE {
                         continue;
@@ -1181,7 +1182,7 @@ impl VectorStore for LadybugStore {
                     let at = match scopes.iter().position(|s| s.namespace == *namespace) {
                         Some(at) => at,
                         None => {
-                            scopes.push(super::generations::ListScope {
+                            scopes.push(ListScope {
                                 namespace: namespace.clone(),
                                 memory_types: Vec::new(),
                             });
@@ -1192,7 +1193,7 @@ impl VectorStore for LadybugStore {
                         scopes[at].memory_types.push(memory_type.clone());
                     }
                 }
-                let listed = super::generations::list_rows_in(conn, &scopes, Vec::new())?;
+                let listed = list_rows_in(conn, &scopes, Vec::new())?;
                 let namespaces: Vec<String> = scopes.into_iter().map(|s| s.namespace).collect();
                 Ok((namespaces, listed))
             })
