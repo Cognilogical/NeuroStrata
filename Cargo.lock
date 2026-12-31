@@ -2461,6 +2461,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "neurostrata-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "neurostrata-mcp"
 version = "1.20.0"
 dependencies = [
@@ -2485,6 +2494,7 @@ dependencies = [
  "leiden-rs",
  "libc",
  "ndarray",
+ "neurostrata-core",
  "notify",
  "ontobug",
  "openssl",
@@ -2533,6 +2543,7 @@ dependencies = [
 name = "neurostrata-wasm"
 version = "0.1.0"
 dependencies = [
+ "neurostrata-core",
  "serde",
  "serde_json",
  "tracing",

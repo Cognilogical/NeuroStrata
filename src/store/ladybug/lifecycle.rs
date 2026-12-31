@@ -40,6 +40,69 @@ use super::ALIAS_MIGRATION_STATE_TABLE;
 use super::LATCHED_CLOSE_OPEN_HINT;
 use super::STAGING_TTL_SECS;
 
+/// The embedder config folder of a `for_testing` store: `<name>.embed-config`
+/// beside the database. Built from the database's canonical path (the
+/// database itself when it exists, else its canonical folder joined with its
+/// name), so spellings that resolve to one database (a symlink, a relative
+/// path, a trailing separator) get the same sibling folder, never one inside
+/// the database. A spelling that cannot be resolved (say `alias/` where
+/// `alias` links to a file) falls back to its own folder and name. Refuses a
+/// database whose name, as given or canonical, would itself be such a folder.
+#[cfg(test)]
+pub(in crate::store::ladybug) fn test_embed_config_dir(
+    local_path: &std::path::Path,
+) -> Result<PathBuf> {
+    const SUFFIX: &str = ".embed-config";
+    let canonical = dunce::canonicalize(local_path)
+        .ok()
+        .or_else(|| {
+            let name = local_path.file_name()?;
+            let parent = match local_path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => std::path::Path::new("."),
+            };
+            dunce::canonicalize(parent).ok().map(|p| p.join(name))
+        })
+        .unwrap_or_else(|| local_path.to_path_buf());
+    let mut names = Vec::new();
+    for path in [local_path, canonical.as_path()] {
+        let Some(name) = path.file_name() else {
+            anyhow::bail!("test database path {} has no file name", path.display());
+        };
+        let lowered = name.to_string_lossy().to_ascii_lowercase();
+        if lowered.trim_end_matches(['.', ' ']).ends_with(SUFFIX) {
+            anyhow::bail!(
+                "test database path {} ends in {SUFFIX}, the name of a test store's \
+                 embedder config folder; pick another name",
+                path.display()
+            );
+        }
+        names.push(name.to_os_string());
+    }
+    let mut dir_name = names.pop().expect("the canonical name");
+    dir_name.push(SUFFIX);
+    let config = canonical.with_file_name(dir_name);
+    // A config folder that is a symlink could be another store's folder, and
+    // two stores sharing one config bring back the deletion race.
+    match std::fs::symlink_metadata(&config) {
+        Ok(m) if m.file_type().is_symlink() => anyhow::bail!(
+            "test embedder config folder {} is a symlink; a test store keeps its own folder",
+            config.display()
+        ),
+        Ok(m) if !m.is_dir() => anyhow::bail!(
+            "test embedder config folder {} exists and is not a folder",
+            config.display()
+        ),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => anyhow::bail!(
+            "test embedder config folder {} cannot be checked: {e}",
+            config.display()
+        ),
+    }
+    Ok(config)
+}
+
 impl LadybugStore {
     /// The configured embedding dimension for this store.
     pub fn configured_dimensions(&self) -> usize {
@@ -56,7 +119,24 @@ impl LadybugStore {
     /// 15-ish test sites use temp directories; this keeps every concurrent
     /// open well under container memory ceilings and ends the open-time
     /// `Mmap for size 8796093022208 failed` flake (task neurostrata-c8te).
+    ///
+    /// In unit tests a store from this constructor reads its embedder config
+    /// (`embedders.json`) from a folder beside its database, not from HOME:
+    /// tests that point HOME at a temporary folder run in parallel, and a
+    /// store built in that window kept a config folder that was deleted under
+    /// it, after which its vector searches were refused. A test that needs a
+    /// particular config still passes `with_embed_config_dir`. The production
+    /// constructors keep reading HOME, also in unit tests, because tests of
+    /// production paths set an isolated HOME's `embedders.json` on purpose;
+    /// `LadybugStore::new` reaches this constructor only when
+    /// `NEUROSTRATA_TEST_DB_CONFIG` is set. A database whose name ends in
+    /// `.embed-config` (any letter case, trailing dots or spaces ignored, as
+    /// Windows ignores them) is refused, since it would be another test
+    /// store's config folder.
     pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {
+        let local_path = local_path.into();
+        #[cfg(test)]
+        let embed_config_dir = test_embed_config_dir(&local_path)?;
         let max_db_size: u64 = std::env::var("NEUROSTRATA_TEST_MAX_DB_SIZE")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -72,7 +152,7 @@ impl LadybugStore {
         // Keep the test harness's explicit, small footprint: the production
         // store limits (including the 384 MiB default pool) deliberately do
         // not apply here.
-        Self::with_system_config_and_limits(
+        let store = Self::with_system_config_and_limits(
             local_path,
             dimensions,
             cfg,
@@ -80,7 +160,10 @@ impl LadybugStore {
                 buffer_pool_bytes: 0,
                 max_db_bytes: 0,
             },
-        )
+        )?;
+        #[cfg(test)]
+        let store = store.with_embed_config_dir(embed_config_dir);
+        Ok(store)
     }
 
     /// Test-only: replace a row's metadata exactly as given, bypassing the
