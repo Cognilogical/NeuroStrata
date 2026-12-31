@@ -165,6 +165,36 @@ jobs:
         shell: bash
         run: python3 -I scripts/check-linux-elf-floor.py --binary "dist/${{ matrix.distdir }}/${{ matrix.bin }}"
 
+      - name: Ensure Podman
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq podman
+          fi
+          podman --version
+
+      - name: Smoke-test Linux binary in supported distributions
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          [ -n "$expected" ] || { echo "::error::could not read Cargo.toml version" >&2; exit 1; }
+          for image in docker.io/library/ubuntu:24.04 docker.io/library/debian:13 docker.io/rockylinux/rockylinux:10; do
+            if ! out="$(podman run --rm --network none -v "$PWD/dist/${{ matrix.distdir }}:/b:ro" "$image" "/b/${{ matrix.bin }}" --version)"; then
+              echo "::error::$image failed to load /b/${{ matrix.bin }}" >&2
+              exit 1
+            fi
+            echo "$image: $out"
+            reported="$(printf '%s\n' "$out" | tr -d '\r' | awk '{print $NF}')"
+            if [ "$reported" != "$expected" ]; then
+              echo "::error::$image reported '$reported', expected '$expected'" >&2
+              exit 1
+            fi
+          done
+
       - name: Smoke test
         shell: bash
         run: |
