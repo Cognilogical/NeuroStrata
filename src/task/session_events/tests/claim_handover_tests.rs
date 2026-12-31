@@ -105,6 +105,7 @@ async fn a_failed_handover_save_gets_no_handed_over_entry() {
         fail_list: AtomicBool::new(false),
         fail_write_id: std::sync::Mutex::new(None),
         fail_list_global: std::sync::atomic::AtomicBool::new(false),
+        stale_list: std::sync::Mutex::new(None),
     });
     let store: Arc<dyn VectorStore> = flaky.clone();
     let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
