@@ -34361,6 +34361,65 @@ mod tests {
         );
     }
 
+    /// Two tests that hold hooks at the same time each keep their own: a
+    /// second runtime's hook does not replace the first's, and dropping
+    /// either guard leaves the other hook in place.
+    #[test]
+    fn hooks_of_two_live_runtimes_fire_independently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SLOT: RuntimeSeamHooks = std::sync::Mutex::new(Vec::new());
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+        };
+        let (a, b) = (runtime(), runtime());
+        let (fired_a, fired_b) = (
+            std::sync::Arc::new(AtomicUsize::new(0)),
+            std::sync::Arc::new(AtomicUsize::new(0)),
+        );
+        let (count_a, count_b) = (fired_a.clone(), fired_b.clone());
+        let hook_a = a.block_on(async {
+            set_runtime_seam_hook(
+                &SLOT,
+                Box::new(move |_, _| {
+                    count_a.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+        });
+        let hook_b = b.block_on(async {
+            set_runtime_seam_hook(
+                &SLOT,
+                Box::new(move |_, _| {
+                    count_b.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+        });
+        a.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
+        b.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
+        assert_eq!(
+            (
+                fired_a.load(Ordering::SeqCst),
+                fired_b.load(Ordering::SeqCst)
+            ),
+            (1, 1),
+            "each runtime runs only its own hook, and neither replaced the other"
+        );
+
+        drop(hook_a);
+        a.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
+        b.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
+        assert_eq!(
+            (
+                fired_a.load(Ordering::SeqCst),
+                fired_b.load(Ordering::SeqCst)
+            ),
+            (1, 2),
+            "dropping one guard removed the other runtime's hook"
+        );
+        drop(hook_b);
+    }
+
     /// A scoped seam stays silent on every other runtime and outside any
     /// runtime, and still fires for its owner from the test body, a spawned
     /// task and the blocking pool.
