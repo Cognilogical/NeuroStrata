@@ -1868,7 +1868,9 @@ export declare function findReplacedSession(event: Record<string, unknown>, env:
  * Reports a compaction that no hook is told of: Antigravity only adds a line of
  * the type CHECKPOINT to the file at `transcriptPath`. Reads what was added
  * since the last hook, whose end the session file keeps. True when a new one
- * was found. A file that can't be read means none; never throws.
+ * was found. A transcript that can't be read means none; never throws. While the
+ * session file can't be read or written, an old checkpoint counts as new each
+ * time: the daemon still records the rules then, so ignoring it could lose them.
  */
 export declare function reportNewCheckpoint(event: Record<string, unknown>): Promise<boolean>;
 /**

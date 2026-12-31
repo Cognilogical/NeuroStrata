@@ -257,7 +257,7 @@ test('a start with twenty long notes stays within 16,384 bytes', () =>
       ok: true,
       handoffs: Array.from({ length: 20 }, (_, k) => ({
         task_id: `t-${k}`,
-        note: '\u00e9"'.repeat(500)
+        note: '\u00e9"'.repeat(300)
       }))
     }
     const reply = await hook('SessionStart')

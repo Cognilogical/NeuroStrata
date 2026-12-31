@@ -12,6 +12,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync
@@ -548,10 +549,28 @@ test('call_mcp_tool: ours gets the session id inside Arguments, others stay unto
     for (const other of [
       call('files', 'write_file', { path: 'a.txt', content: 'x' }),
       call('files', 'neurostrata_task_claim', Arguments),
-      call('neurostrata', 'other', {})
+      call('neurostrata', 'other', {}),
+      call('neurostrata', 'neurostrata_task_claim', '{"id":"t-1"}'),
+      call('neurostrata', 'neurostrata_task_claim', [Arguments])
     ])
       for (const name of ['PreToolUse', 'PostToolUse'])
         assert.deepEqual(await hook(name, other), {})
+    const bare = call('neurostrata', 'neurostrata_task_claim')
+    const { Arguments: added } = (await hook('PreToolUse', bare)).overwrite
+    assert.equal(added.session_id, 'ses-antigravity')
+  }))
+
+test('a hook of ours that fails does not deny the call of another server', () =>
+  withHooks(async ({ hook, root }) => {
+    const plugin = join(root, '.NeuroStrata', 'plugins', 'antigravity')
+    mkdirSync(plugin, { recursive: true })
+    writeFileSync(join(plugin, 'neurostrata.json'), '{broken')
+    const args = { ServerName: 'files', ToolName: 'write_file', Arguments: {} }
+    const toolCall = { name: 'call_mcp_tool', args }
+    for (const name of ['PreToolUse', 'PostToolUse'])
+      assert.deepEqual(await hook(name, { toolCall }), {})
+    // Our own tools, commands and edits stay closed, as before.
+    assert.equal((await hook('PreToolUse')).decision, 'deny')
   }))
 
 test('a CHECKPOINT in the transcript brings every rule again, once each', () =>
@@ -589,4 +608,35 @@ test('a CHECKPOINT in the transcript brings every rule again, once each', () =>
     assert.deepEqual([await shows(), await shows()], [1, 0])
     writeFileSync(transcriptPath, '{"type":"CHECKPOINT"}\n')
     assert.deepEqual([await shows(), await shows()], [1, 0])
+    // More behind it than one hook reads.
+    add({ type: 'CHECKPOINT' }, { type: 'TOOL', out: 'x'.repeat(9e6) })
+    assert.deepEqual([await shows(), await shows()], [1, 0])
+    // Two hooks at once: a repeat is fine, a loss is not.
+    add({ type: 'CHECKPOINT' })
+    const both = await Promise.all([shows(), shows()])
+    assert.ok(both.includes(1), String(both))
+  }))
+
+test('the session file keeps the transcript ends of the newest 50 conversations', () =>
+  withHooks(async ({ hook, root, sessionFile }) => {
+    const transcriptPath = join(root, 'transcript_full.jsonl')
+    writeFileSync(transcriptPath, '{"type":"USER"}\n')
+    // The daemon may write the keys in another order: the time counts.
+    const old = Array.from({ length: 60 }, (_, k) => [
+      `c-${k}`,
+      { end: 1, at: 1000 - k }
+    ])
+    writeFileSync(
+      sessionFile,
+      JSON.stringify({
+        namespace: 'hook-rules',
+        transcript_ends: Object.fromEntries(old)
+      })
+    )
+    await hook('PreInvocation 0', { transcriptPath })
+    const { transcript_ends: ends } = JSON.parse(
+      readFileSync(sessionFile, 'utf8')
+    )
+    assert.equal(Object.keys(ends).length, 50)
+    assert.ok(ends['ses-antigravity'].end > 1 && ends['c-0'] && !ends['c-59'])
   }))

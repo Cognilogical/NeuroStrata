@@ -286,12 +286,16 @@ class TestShimProject(unittest.TestCase):
         self.ctx.register_hook = lambda name, cb: self.hooks.__setitem__(name, cb)
         nous_hermes_shim.register(self.ctx, config={})
 
+    @staticmethod
+    def cwd_of(folder):
+        return lambda: folder
+
     def run_hook(self, name, session, folder, **event):
         def bridge(payload, project_root, **_):
             self.sent.append((payload, project_root))
             return {"ok": True, "result": {"context": f"note of {session}"}}
 
-        self.ctx.session_cwd = lambda: folder
+        self.ctx.session_cwd = self.cwd_of(folder)
         with patch.object(nous_hermes_shim, "call_bridge", side_effect=bridge):
             self.hooks[name](session_id=session, **event)
         payload, root = self.sent[-1]
@@ -319,9 +323,44 @@ class TestShimProject(unittest.TestCase):
                     self.assertEqual(root, base / name, hook)
                     self.assertEqual(payload["namespace"], f"ns-{name}")
 
+    def test_without_session_cwd_the_remembered_folder_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp).resolve()
+
+            def fails():
+                raise RuntimeError("no session")
+
+            for broken in (fails, lambda: None, lambda: "", None):
+                self.assertEqual(self.run_hook("pre_llm_call", "s", tmp)[0], project)
+                with patch.object(self, "cwd_of", lambda _: broken):
+                    root, _ = self.run_hook("pre_llm_call", "s", None)
+                    self.assertEqual(root, project)
+                    root, _ = self.run_hook("pre_llm_call", "new", None)
+                    self.assertEqual(root, Path(os.getcwd()).resolve())
+
+    def test_only_the_newest_sessions_are_remembered(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            nous_hermes_shim, "_MAX_SESSIONS", 3, create=True
+        ):
+            self.run_hook("on_session_start", "busy", tmp)
+            for k in range(5):
+                self.run_hook("on_session_start", f"s{k}", tmp)
+                # Each prompt makes a session the newest.
+                _, payload = self.run_hook("pre_llm_call", "busy", tmp)
+                self.assertNotIn("resumed", payload)
+            root, _ = self.run_hook("pre_tool_call", "s4", None)
+            self.assertEqual(root, Path(tmp).resolve())
+            root, _ = self.run_hook("pre_tool_call", "s0", None)
+            self.assertEqual(root, Path(os.getcwd()).resolve())
+            # A dropped one counts as resumed, and its folder is asked again.
+            root, payload = self.run_hook("pre_llm_call", "s0", tmp)
+            self.assertEqual((root, payload["resumed"]), (Path(tmp).resolve(), True))
+
     def test_an_event_names_the_folder_first_and_the_program_last(self):
         root, _ = self.run_hook("pre_llm_call", "s", "/other", cwd=os.getcwd())
         self.assertEqual(root, Path(os.getcwd()).resolve())
+        root, _ = self.run_hook("pre_llm_call", "s", os.path.dirname(os.getcwd()))
+        self.assertEqual(root, Path(os.getcwd()).resolve().parent)
         root, _ = self.run_hook("pre_llm_call", "t", None)
         self.assertEqual(root, Path(os.getcwd()).resolve())
 

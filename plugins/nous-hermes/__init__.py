@@ -31,6 +31,19 @@ _HOOK_SPECS = [
     ("subagent_stop", "after_tool", "subagent_stop", False),
 ]
 
+# What is remembered per session, for the newest ones: Hermes may never report
+# an end. A dropped session counts as resumed at its next prompt; that report
+# keeps the daemon's record of the rules it was sent.
+_MAX_SESSIONS = 1000
+
+
+def _remember(sessions: dict[str, str], session_id: str, folder: str) -> None:
+    sessions.pop(session_id, None)
+    sessions[session_id] = folder
+    while len(sessions) > _MAX_SESSIONS:
+        del sessions[next(iter(sessions))]
+
+
 _FOLDER_HOOKS = ("on_session_start", "pre_llm_call")
 
 
@@ -147,7 +160,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
     held: dict[str | None, str] = {}
     # Sessions whose start was reported. Hermes calls no on_session_start when a
     # session is resumed, so its first prompt here reports that.
-    started: set[str | None] = {None}
+    started: dict[str, str] = {}
     # The project of each session. One Hermes program runs the sessions of
     # several projects, its own folder is none of them, and session_cwd() gives
     # the project in the hooks of _FOLDER_HOOKS but not in on_session_finalize.
@@ -160,7 +173,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
         if named is None and (known is None or hook_name in _FOLDER_HOOKS):
             named = _session_cwd(ctx)
         if named and session_id and hook_name in _FOLDER_HOOKS:
-            folders[session_id] = named
+            _remember(folders, session_id, named)
         return named or known or os.path.realpath(os.getcwd())
 
     def make_handler(hook_name: str, op: str, bridge_hook: str, is_guard: bool):
@@ -214,16 +227,20 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
             start = held.pop(session_id, None) if hook_name == "pre_llm_call" else None
             if start is not None:
                 bridge_payload["payload"]["start_context"] = start
-            resumed = hook_name == "pre_llm_call" and session_id not in started
+            resumed = (
+                hook_name == "pre_llm_call"
+                and session_id is not None
+                and session_id not in started
+            )
             if resumed:
                 bridge_payload["payload"]["resumed"] = True
-            if hook_name in ("on_session_start", "pre_llm_call"):
-                started.add(session_id)
+            if session_id and hook_name in _FOLDER_HOOKS:
+                _remember(started, session_id, project_root)
             if hook_name == "on_session_start":
                 held[session_id] = ""
             elif hook_name == "on_session_finalize":
                 held.pop(session_id, None)
-                started.difference_update({session_id} - {None})
+                started.pop(session_id or "", None)
                 folders.pop(session_id or "", None)
             result = call_bridge(
                 bridge_payload,
@@ -234,7 +251,7 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                 if start is not None:
                     held[session_id] = start
                 if resumed:
-                    started.discard(session_id)
+                    started.pop(session_id, None)
                 err = result.get("error") or {}
                 code = str(err.get("code") or result.get("code") or "BRIDGE_ERROR")
                 message = str(err.get("message") or result.get("message") or "bridge error")

@@ -12002,13 +12002,18 @@ function readLifecycleState(root) {
     });
     return state;
 }
+/** Conversations whose transcript end is kept. A dropped one is read from its
+ *  beginning again, which can only send the rules once more. */
+const TRANSCRIPT_ENDS_MAX = 50;
 /** How much of a transcript one hook reads at most. */
 const CHECKPOINT_READ_MAX_BYTES = 8 * 1024 * 1024;
 /**
  * Reports a compaction that no hook is told of: Antigravity only adds a line of
  * the type CHECKPOINT to the file at `transcriptPath`. Reads what was added
  * since the last hook, whose end the session file keeps. True when a new one
- * was found. A file that can't be read means none; never throws.
+ * was found. A transcript that can't be read means none; never throws. While the
+ * session file can't be read or written, an old checkpoint counts as new each
+ * time: the daemon still records the rules then, so ignoring it could lose them.
  */
 export async function reportNewCheckpoint(event) {
     let found = false;
@@ -12025,7 +12030,10 @@ export async function reportNewCheckpoint(event) {
         let added;
         try {
             const { size } = fstatSync(fd);
-            from = Math.max(seen <= size ? seen : 0, size - CHECKPOINT_READ_MAX_BYTES);
+            const start = seen <= size ? seen : 0;
+            from = Math.max(start, size - CHECKPOINT_READ_MAX_BYTES);
+            // What is skipped can hold one: the rules once too often, not too rarely.
+            found = from > start;
             added = Buffer.alloc(size - from);
             added = added.subarray(0, readSync(fd, added, 0, added.length, from));
         }
@@ -12043,14 +12051,12 @@ export async function reportNewCheckpoint(event) {
         if (found)
             await lifecycleHookStep('PreCompact', event);
         if (from + whole !== seen)
-            writeLifecycleEntry(root, 'transcript_ends', session, {
-                end: from + whole
-            });
+            writeLifecycleEntry(root, 'transcript_ends', session, { end: from + whole, at: Date.now() }, TRANSCRIPT_ENDS_MAX);
     }
     catch { }
     return found;
 }
-function writeLifecycleEntry(root, map, key, entry) {
+function writeLifecycleEntry(root, map, key, entry, newest) {
     mutateSessionFileLocked(root, sessionStatePath(root), (current) => {
         const state = current ?? {};
         const entries = { ...asRecord(state[map]) };
@@ -12058,6 +12064,12 @@ function writeLifecycleEntry(root, map, key, entry) {
             delete entries[key];
         else
             entries[key] = entry;
+        if (newest !== undefined) {
+            const at = (id) => Number(asRecord(entries[id]).at ?? 0);
+            const ids = Object.keys(entries).sort((a, b) => at(b) - at(a));
+            for (const id of ids.slice(newest))
+                delete entries[id];
+        }
         return { ...state, [map]: entries };
     });
 }

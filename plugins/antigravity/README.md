@@ -28,8 +28,8 @@ This adapter bundles `@neurostrata/plugin-core` into `dist/index.js` and ships
   daemon says this conversation still needs: a corrected rule arrives here.
   Antigravity tells no hook about a compaction. It adds a `CHECKPOINT` line to
   the file at `transcriptPath`, so this hook reads what was added there since the
-  last time, 8 MB at most. After a new checkpoint all rules and the working set
-  come again. A file that can't be read counts as no compaction.
+  last time, 8 MB at most. After a new checkpoint, or when more than
+  that was added, all rules and the working set come again. A file that can't be read counts as no compaction.
 - **`Stop`** — turn-boundary hook; reports the Stop event to core and runs the
   working-set turn boundary, then returns `{}`.
 

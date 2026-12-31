@@ -130,12 +130,21 @@ function injectStepsReply(text) {
 // Antigravity calls the tools of a large MCP server through this one tool.
 const MCP_CALL = 'call_mcp_tool'
 
+// With `Arguments` of another type there is nothing to put a session id into:
+// such a call stays as it is. The guard allows our own tools in any case.
 function isOwnMcpCall(name, args) {
   return (
     name === MCP_CALL &&
     args.ServerName === 'neurostrata' &&
-    /^neurostrata_\w+$/.test(args.ToolName)
+    /^neurostrata_\w+$/.test(args.ToolName) &&
+    (args.Arguments === undefined ||
+      asRecord(args.Arguments) === args.Arguments)
   )
+}
+
+function isForeignMcpCall(event) {
+  const { name, args } = asRecord(event?.toolCall)
+  return name === MCP_CALL && !isOwnMcpCall(name, asRecord(args))
 }
 
 // Normalize Antigravity's tool names and PascalCase args to the canonical
@@ -271,8 +280,6 @@ export function buildOverwrite(nativeArgs, updatedInput, promptSourceKey) {
 async function handlePreToolUse(handler, event, projectDir) {
   const { nativeName, nativeArgs, coreToolName, coreArgs, promptSourceKey } =
     normalizeAntigravityToolCall(event)
-  // Another server's: `{}` leaves it to Antigravity's own permissions.
-  if (coreToolName === MCP_CALL) return {}
   const sessionId = sessionIdOf(event)
   const normalized = {
     hook_event_name: 'PreToolUse',
@@ -357,7 +364,6 @@ async function handlePostToolUse(projectDir, event) {
   const scope = workingSetScope(projectDir, event)
   if (!scope) return {}
   const { coreToolName, coreArgs } = normalizeAntigravityToolCall(event)
-  if (coreToolName === MCP_CALL) return {}
   await mod.runWorkingSetToolCycle({
     scope,
     turnId: asString(event?.turnId ?? event?.turn_id),
@@ -463,6 +469,12 @@ async function main() {
 
   failedEventName = eventName(event)
   currentEvent = event
+  // Another server's: `{}` leaves it to Antigravity's own permissions. Before
+  // anything that can fail, for a failure denies the call.
+  if (isForeignMcpCall(event)) {
+    await writeStdout('{}')
+    return
+  }
   const projectDir = projectDirOf(event)
   const namespace = usableNamespace(process.env.NEUROSTRATA_NAMESPACE)
   const envConfig = namespace ? { namespace } : {}
