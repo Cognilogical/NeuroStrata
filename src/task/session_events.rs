@@ -67,6 +67,12 @@ pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
 /// the plugin send the report again.
 pub const SESSION_FILE_UNREADABLE: &str = "active_session.json could not be read";
 
+/// Why an `end` or `compact` was skipped when the store failed while checking
+/// that its session may change the claims: nothing is applied, not even the
+/// recall-epoch reset, and the reply's `error` makes the plugin send the
+/// report again.
+pub const SESSION_UNCHECKED: &str = "session could not be checked";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEventKind {
     Start,
@@ -509,8 +515,8 @@ async fn session_authorized_for_mutation(
         return Ok(false);
     }
     // Propagate scan failures so the caller returns a retryable store error
-    // (an `error` reply, which the plugin keeps) instead of a `skipped` reply
-    // that would discard the report.
+    // (`skipped: SESSION_UNCHECKED` with an `error`, which the plugin keeps)
+    // instead of a plain `skipped` reply that would discard the report.
     let rows = in_progress_tasks(store, namespace, now).await?;
     // The folder is already authorized for the namespace. Require that the
     // named session actually holds an in-progress claim in this namespace so
@@ -600,7 +606,9 @@ pub(crate) async fn handle_session_event_at(
             Ok(true) => {}
             Ok(false) => return reply(vec![], Some("session not evidenced in reporting folder")),
             Err(e) => {
-                let mut out = reply(vec![], None);
+                // Skipped, so handle_report leaves the recall epoch alone: a
+                // report whose check failed has not passed it.
+                let mut out = reply(vec![], Some(SESSION_UNCHECKED));
                 out["ok"] = json!(false);
                 out["error"] = json!(e);
                 return out;
@@ -1560,27 +1568,47 @@ async fn note_session_tasks(
         worked_on(&rows, session, &at)
     };
     let mut rows = rows;
+    let mut target = target;
     // The handoff target first: a harness that exits can drop the request
     // after the first write, and a replay lands the remaining ends.
     rows.sort_by_key(|row| Some(row.id.as_str()) != target.as_deref());
-    for row in rows {
-        if held_claim(&row_task(&row), session).is_none() {
+    let mut queue: std::collections::VecDeque<String> = rows
+        .iter()
+        .filter(|row| held_claim(&row_task(row), session).is_some())
+        .map(|row| row.id.clone())
+        .collect();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(row_id) = queue.pop_front() {
+        if !visited.insert(row_id.clone()) {
             continue;
         }
-        let lock = claim_lock(&row.id);
+        let lock = claim_lock(&row_id);
         let _guard = lock.lock().await;
-        let (task, vector) = match load_task(w.store, w.namespace, &row.id).await {
+        let (task, vector) = match load_task(w.store, w.namespace, &row_id).await {
             Ok(found) => found,
             Err(e) => {
-                w.did.failed.push(format!("{}: {e}", row.id));
+                w.did.failed.push(format!("{row_id}: {e}"));
                 continue;
             }
         };
+        // Replaced since the listing: its claim lives on in the replacement,
+        // so the report goes on there in this same pass, under the
+        // replacement's own lock and holder check. An expired row holds
+        // nothing.
+        if gate::is_retired(&task.payload.metadata, w.now) {
+            if let Some(next) = super::replaced_by(&task.payload, w.now) {
+                if target.as_deref() == Some(row_id.as_str()) {
+                    target = Some(next.to_string());
+                }
+                queue.push_front(next.to_string());
+            }
+            continue;
+        }
         // Re-read under the lock: another session may have claimed it since.
         let Some(mut held) = held_claim(&task, session) else {
             continue;
         };
-        let is_target = target.as_deref() == Some(row.id.as_str());
+        let is_target = target.as_deref() == Some(row_id.as_str());
         let value = task_value(&task);
         // Only a live claim is ended: an end makes a claim transferable to the
         // session that replaces this one, and a claim already stale must
@@ -1939,6 +1967,13 @@ async fn hand_over_session(
                 continue;
             }
         };
+        // Replaced since the listing: not acknowledged, so the replay finds
+        // the replacement.
+        if gate::is_retired(&task.payload.metadata, now) {
+            did.failed
+                .push(format!("{}: replaced while the report ran; retry", row.id));
+            continue;
+        }
         let Some(mut c) = handover_candidate(&task, old, principal, now) else {
             // Raced between listing and the lock (P3-15): the holder is
             // live again in this folder — report the start as not applied
@@ -2153,6 +2188,7 @@ pub(crate) mod tests {
     mod late_end_tests;
     mod legacy_claim_tests;
     mod recall_epoch_tests;
+    mod replaced_task_tests;
     mod session_file_evidence_tests;
     mod session_file_read_tests;
     mod session_proof_tests;
@@ -2375,8 +2411,24 @@ pub(crate) mod tests {
         pub(crate) fail_writes: AtomicBool,
         pub(crate) fail_list: AtomicBool,
         pub(crate) fail_write_id: std::sync::Mutex<Option<String>>,
+        /// A listing taken earlier, returned instead of a fresh one.
+        pub(crate) stale_list: std::sync::Mutex<Option<Vec<crate::traits::SearchResult>>>,
         /// Fail only the `global` listing, where the Golden Rules are read.
         pub(crate) fail_list_global: AtomicBool,
+    }
+
+    impl FlakyStore {
+        /// A store over `inner` that fails nothing until told to.
+        pub(crate) fn over(inner: Arc<dyn VectorStore>) -> Self {
+            Self {
+                inner,
+                fail_writes: AtomicBool::new(false),
+                fail_list: AtomicBool::new(false),
+                fail_write_id: std::sync::Mutex::new(None),
+                stale_list: std::sync::Mutex::new(None),
+                fail_list_global: AtomicBool::new(false),
+            }
+        }
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -2505,6 +2557,9 @@ pub(crate) mod tests {
                 || (namespace == "global" && self.fail_list_global.load(Ordering::SeqCst))
             {
                 anyhow::bail!("injected list failure");
+            }
+            if let Some(rows) = self.stale_list.lock().unwrap().clone() {
+                return Ok(rows);
             }
             self.inner.list(namespace, user_id, memory_type).await
         }

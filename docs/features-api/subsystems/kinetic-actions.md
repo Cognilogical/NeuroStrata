@@ -5,7 +5,7 @@
 Every `neurostrata_action` mutation passes through a deterministic 5-stage fail-closed gate before any state change is committed:
 
 1. **Trusted principal ReBAC** — resolve the caller principal; unauthenticated principals are rejected outright.
-2. **Typed Parameters** — validate parameters against the `ActionTypeDefinition` with finite bounds; unbounded parameters fail.
+2. **Typed Parameters** — validate parameters against the `ActionTypeDefinition` with finite bounds; unbounded parameters fail. A memory-id parameter never resolves to a replaced row: one whose `superseded_by` is set (any value but null or a blank string, as the store reads it). A task parameter that names one fails as `target_not_found`, so a `TransitionTask` never writes a replaced task.
 3. **Offline SPARQL ASK** — evaluate a `SparqlAsk` bound via `spareval::PreparedQuery::substitute_variable` (read-only; `SERVICE` forbidden).
 4. **Digital Twin Preconditions** — enforce `TwinVarPrecondition` bounds over current twin state.
 5. **Post-Image SHACL** — validate the staged post-image across all rows plus the `action_receipt` row, in a single atomic LadybugDB write turn with active-head CAS revalidation.
@@ -15,7 +15,7 @@ Only `validate` never writes; `apply` commits all effects (`SupersedeMemory`, `U
 ## Atomic Apply & Revert Receipts
 
 - **Atomic apply** — every effect plus the `action_receipt` commits in one database turn. `action_receipt` rows are structural and unconditionally private (`eligibility: "private"`), excluded from SynapticMesh import/export.
-- **Bitemporal revert** — restores complete before-images in reverse order for non-task rows (resolving multi-step `SetTwinState` chains against staged revert state via `resolve_namespace_target_row_with_staged`, and verifying full `UpsertMemory` post-images via `fingerprint_live_row` and `ExpectedHead::RowFingerprint`, while normalizing legacy post-images with `canonicalize_topology` and `materialize_facets_bitemporal` using the newly appended/retracted commit timestamp). For task steps it stages a new inverse transition on the current task row (no before-image restore, no claim/heartbeat restore), with the same holder/Lock 2 checks as `neurostrata_task_update`; it refuses when task status/history changed since the action and writes nothing on any refusal. It supersedes the active apply-receipt version with `reverted_at` + `reverted_by_receipt_id` and writes a separate revert receipt in the same transaction. A double revert is always refused (`AlreadyReverted`). A stale active head (`ConflictWithNewerVersion`) is refused unless `force: true` is invoked by an authenticated `admin` or `owner` on all affected targets.
+- **Bitemporal revert** — restores complete before-images in reverse order for non-task rows (resolving multi-step `SetTwinState` chains against staged revert state via `resolve_namespace_target_row_with_staged`, and verifying full `UpsertMemory` post-images via `fingerprint_live_row` and `ExpectedHead::RowFingerprint`, while normalizing legacy post-images with `canonicalize_topology` and `materialize_facets_bitemporal` using the newly appended/retracted commit timestamp). For task steps it stages a new inverse transition on the current task row (no before-image restore, no claim/heartbeat restore), with the same holder/Lock 2 checks as `neurostrata_task_update`; it refuses when task status/history changed since the action, or when the task was replaced since then (`ConflictWithNewerVersion`, also with `force: true`), and writes nothing on any refusal. It supersedes the active apply-receipt version with `reverted_at` + `reverted_by_receipt_id` and writes a separate revert receipt in the same transaction. A double revert is always refused (`AlreadyReverted`). A stale active head (`ConflictWithNewerVersion`) is refused unless `force: true` is invoked by an authenticated `admin` or `owner` on all affected targets.
 
 `neurostrata_action` (MCP), `POST /action` (Daemon), and `neurostrata-mcp action <define|validate|apply|revert|log>` (CLI) share a single deterministic application service.
 
@@ -39,5 +39,9 @@ No online training, no autonomous self-modification, and no unimplemented trigge
 `stage_action`, `revert_action`, and `define_action` no longer wrap IDs with `crate::domain::generated_id`. Twin rows now use the plain `twin-{id}-v{version}-{hash}` form; action-type rows use `action-type-{slug}-{uuid}`. Legacy pre-facet `delta.after_payload` metadata is normalized via `materialize_facets_bitemporal` before comparing `expected_after_fp`.
 
 Implementation note: `ActionApplyOutcome::Applied` stores its receipt in a `Box<ActionReceiptPayload>` to keep the outcome enum compact; the `receipt()` accessor still returns `Option<&ActionReceiptPayload>`, and the validation/revert guards are explicit boolean conditionals with unchanged behavior.
+
+## Concurrency Test Note
+
+`concurrent_define_action_same_slug_rejects_duplicate_atomically` scopes the test-only write-queue wait budget (`TURN_WAIT`) to 5s so slow CI runners do not trip the 250ms production fail-fast default while the two defines contend on the write turn. Production queue-wait default/cap remain unchanged in `src/store/ladybug/limits.rs`.
 
 Source of truth: `src/rdf/action.rs`.
