@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/neurostrata-wasm", "crates/ontobug"]
+members = ["crates/neurostrata-core", "crates/neurostrata-wasm", "crates/ontobug"]
 
 [package]
 name = "neurostrata-mcp"
@@ -69,6 +69,7 @@ name = "lexical_test"
 path = "tests/fts/lexical_test.rs"
 
 [dependencies]
+neurostrata-core = { path = "crates/neurostrata-core" }
 tokio = { version = "1.53", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -164,6 +165,10 @@ tokio = { version = "1.53", features = ["test-util"] }
 # Property tests for the pure identity helpers; already in Cargo.lock as a
 # transitive dependency, so the lock diff is this one edge.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+# Counts shapes compiles and data parses per thread, so a test can check that
+# validation keeps its compiled shapes and parses each memory once. Enabled only through this dev-dependency; a plain
+# `cargo build` or `cargo build --release` leaves it out.
+ontobug = { path = "crates/ontobug", features = ["compile-counter"] }
 
 # Canonicalize the nightly verification cfg name used by the formal-kernel
 # `cfg(kani)` gates: register it as a known cfg instead of blanket-allowing.
