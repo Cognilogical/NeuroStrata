@@ -50213,6 +50213,8 @@ mod tests {
                 handle_task_claim(claim_args(&id), inner.clone()).await;
                 let held = stored_task(&inner, &id).await;
                 assert_eq!(held["claim"]["holder"]["session_id"], json!("ses_a"));
+                // A later second, so the repeat has a write to save.
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
             }
             let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
             let mut fault = FaultStore::new(inner.clone());
