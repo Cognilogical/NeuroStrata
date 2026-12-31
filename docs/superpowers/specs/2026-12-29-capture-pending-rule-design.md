@@ -12,7 +12,7 @@ When the user tells the agent something meant to hold beyond the current task
 ("from now on…", "never…", "I prefer…", a correction of how the agent works),
 the agent should save it as a rule in the same turn without being asked.
 Today the text every agent reads mentions this only in passing. This change
-makes that text say it plainly, in one wording, on every surface.
+makes that text say it plainly, in one wording, on the five surfaces below.
 
 Why: an instruction that is not saved has to be repeated in later sessions.
 In December's interactive sessions the agent saved some memory (not
@@ -65,7 +65,7 @@ Short form, word for word on the compact surfaces:
 | Snapshot digest (`snapshot_prefix`, `src/task/mod.rs`) | sessions that call `neurostrata_get_snapshot` | The short form, as its own line after "General-Purpose Project Memory". |
 | Installed AGENTS.md template (`agents_template`, `src/task/mod.rs`) | new installs only (bootstrap does not overwrite AGENTS.md) | The paragraph, as a bullet in section 4. |
 | `AGENTS.md`, section 3 | agents in this repository | The paragraph, as a new bullet after the paragraph with "When a user tells the agent", which stays. |
-| `.agents/skills/neurostrata/SKILL.md`, section 4 | agents that load the skill (copied into the project's `.agents/skills` on install, and into Claude Code's and OpenCode's skill folders when those harnesses are found) | The paragraph, as a bullet after "Pointer-Wiki Engrams & Anchors". |
+| `.agents/skills/neurostrata/SKILL.md`, section 4 | agents that load the skill (copied into the project's `.agents/skills` on install, and into Claude Code's, OpenCode's and fx's skill folders when those harnesses are found) | The paragraph, as a bullet after "Pointer-Wiki Engrams & Anchors". |
 
 The two texts live in two Rust constants. The tool description, digest and
 template are built from them; the two hand-written files are checked against
@@ -76,7 +76,7 @@ them by a test.
 | Case | What happens | Cause removed or guard added |
 | --- | --- | --- |
 | Round trip | No new value is written or read; memories use the existing add_memory and supersede shapes. | Nothing new to round-trip |
-| An install with an older AGENTS.md | Bootstrap leaves it; the tool description and digest still carry the short form. | Guard: short form on the surfaces every agent gets |
+| An install with an older AGENTS.md | Bootstrap leaves it; the tool description carries the short form, and the digest does for sessions that call `neurostrata_get_snapshot`. | Guard: the tool description, plus the digest for snapshot callers |
 | A subagent sees the digest | The wording limits saving to instructions the user gives directly; a subagent gets them from another agent. | Guard: wording |
 | An instruction matches a stored rule or fact | Unchanged: the existing `add_memory` reply (saved, refused, nearest similar rows and its advice) governs; this change adds nothing about it. | No change |
 | A store or OS error on the save | The existing tool reply reports it; nothing new. | No change |
@@ -96,10 +96,11 @@ them by a test.
   section 4 heading and the section 5 heading.
 - One test reads the repository's `AGENTS.md` and the embedded `SKILL.md`
   and asserts each holds `- ` plus the paragraph exactly once, as one line,
-  on the line right after its named anchor ("When a user tells the agent"
+  on the first non-blank line after its named anchor ("When a user tells the agent"
   paragraph; the "Pointer-Wiki Engrams & Anchors" bullet).
-- Harness smoke test in Claude Code and OpenCode, the two harnesses that get
-  their own copy of the skill.
+- Harness smoke test in Claude Code and OpenCode, two of the three harnesses
+  that get their own copy of the skill; fx's copy comes from the same embedded
+  constant through the same writer, so it is not smoke-tested separately.
 
 ## Constraints
 

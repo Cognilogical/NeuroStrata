@@ -15110,9 +15110,6 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
 
 // ── snapshot stickiness (section 6.1) ──────────────────────────────────────
 
-/// The header `get_snapshot` prepends: the Zero-Action Start line plus the
-/// claimed and ready work. Every session starts inside the task system
-/// because the mandatory pre-flight tool carries it.
 /// The long form of [`LASTING_INSTRUCTIONS_SHORT`], for AGENTS.md, the
 /// installed template and the skill (one line, without a leading `- `).
 pub const LASTING_INSTRUCTIONS_PARAGRAPH: &str = "**The user's lasting instructions.** When the user tells you directly a preference, rule, workflow or constraint meant to hold beyond the current task (\"always…\", \"never…\", \"from now on…\", or a correction of how you work), save it in the same turn as a `rule` with `neurostrata_add_memory`, keeping its meaning and the user's reason, or supersede the stored rule it changes with `neurostrata_supersede_memory`. Don't save one-off requests, choices, approvals or questions as rules.";
@@ -15121,6 +15118,9 @@ pub const LASTING_INSTRUCTIONS_PARAGRAPH: &str = "**The user's lasting instructi
 /// surfaces (the add_memory tool description and the snapshot digest).
 pub const LASTING_INSTRUCTIONS_SHORT: &str = "Save lasting instructions the user gives you directly (always, never, from now on, a correction of how you work) as a rule in the same turn, with their meaning and reason, or supersede the rule they change; don't save one-off requests, choices, approvals or questions as rules.";
 
+/// The header `get_snapshot` prepends: the Zero-Action Start line plus the
+/// claimed and ready work. Every session starts inside the task system
+/// because the mandatory pre-flight tool carries it.
 pub fn snapshot_prefix(memories: &[SearchResult]) -> String {
     let statuses = task_statuses(memories);
     let committed = committed_follow_ups(memories);

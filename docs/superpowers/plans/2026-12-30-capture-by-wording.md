@@ -70,7 +70,7 @@ fn snapshot_prefix_carries_the_lasting_instructions_line_once() {
 
 - [ ] **Step 2: Run them to verify they fail**
 
-Run: `bash C:/dev/projects/NeuroStrata-builds/run-locked-test.sh C:/dev/projects/NeuroStrata-kzui ignored C:/dev/projects/NeuroStrata-builds/logs/kzui-t1.log --bin neurostrata-mcp -- lasting_instructions tool_descriptions`
+Run: `bash C:/dev/projects/NeuroStrata-builds/run-locked-test.sh C:/dev/projects/NeuroStrata-kzui ignored C:/dev/projects/NeuroStrata-builds/logs/kzui-t1.log --bin neurostrata-mcp -- lasting_instructions memory_writing_tools_ask_for_one_topic_without_status`
 Expected: compile error, `LASTING_INSTRUCTIONS_SHORT` not found.
 
 - [ ] **Step 3: Implement**
@@ -92,8 +92,8 @@ git commit -m "feat(memory): tool text and snapshot ask agents to save the user'
 
 **Files:**
 - Modify: `src/task/mod.rs` (`agents_template`, line ~14853, section "## 4. Memory, Knowledge Base & Automatic Graph-First Propagation")
-- Modify: `AGENTS.md` (section 3: a new bullet on the line right after the paragraph that contains "When a user tells the agent")
-- Modify: `.agents/skills/neurostrata/SKILL.md` (section 4: a new bullet on the line right after the "Pointer-Wiki Engrams & Anchors" bullet)
+- Modify: `AGENTS.md` (section 3: a new bullet as the first non-blank line after the paragraph that contains "When a user tells the agent")
+- Modify: `.agents/skills/neurostrata/SKILL.md` (section 4: a new bullet as the first non-blank line after the "Pointer-Wiki Engrams & Anchors" bullet)
 - Test: `src/task/mod.rs` tests
 
 **Interfaces:**
