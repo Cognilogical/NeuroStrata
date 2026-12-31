@@ -392,12 +392,10 @@ pub fn evaluate_doc_gate_at(
 }
 
 /// A temporary folder holding `rev`'s committed `docs/` tree. A file is
-/// copied as is. A symlink is resolved inside the commit, as git resolves it:
-/// a link to a file gets that file's content, and a dangling link or one that
-/// leaves the repository is left out, as the checkout's checks skip a
-/// dangling link. A submodule becomes an empty folder, so the layout checks
-/// still see it. Nothing in the copy points outside it. Err names what git
-/// could not do.
+/// copied as is and a submodule becomes an empty folder, so the layout checks
+/// still see it. A symlink refuses: following it inside a commit has many
+/// cases (folders, links out of the repository, git errors) and no docs tree
+/// uses one. Err names the refusal.
 fn committed_docs_copy(root: &Path, rev: &str) -> Result<tempfile::TempDir, String> {
     let listing = git_stdout(
         root,
@@ -423,9 +421,9 @@ fn committed_docs_copy(root: &Path, rev: &str) -> Result<tempfile::TempDir, Stri
         let (mode, kind, sha) = (meta.next(), meta.next(), meta.next());
         match (mode, kind, sha) {
             (Some("120000"), _, _) => {
-                if let Some(target) = blob_through_links(root, &format!("{rev}:{path}")) {
-                    blobs.push((target, dest));
-                }
+                return Err(format!(
+                    "'{path}' at {rev} is a symlink; the doc check does not follow symlinks in a pushed commit: commit the file itself"
+                ))
             }
             (_, Some("blob"), Some(sha)) => blobs.push((sha.to_string(), dest)),
             (_, Some("commit"), _) => {
@@ -436,32 +434,6 @@ fn committed_docs_copy(root: &Path, rev: &str) -> Result<tempfile::TempDir, Stri
     }
     write_blobs(root, &blobs).ok_or_else(|| format!("git could not read docs/ at {rev}"))?;
     Ok(dir)
-}
-
-/// The blob a tree path names once git follows its symlinks inside the
-/// commit; None when the link dangles, loops or leaves the repository.
-fn blob_through_links(root: &Path, spec: &str) -> Option<String> {
-    use std::io::Write;
-    let mut child = std::process::Command::new("git")
-        .args(["cat-file", "--batch-check", "--follow-symlinks"])
-        .current_dir(root)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    child
-        .stdin
-        .take()?
-        .write_all(format!("{spec}\n").as_bytes())
-        .ok()?;
-    let out = child.wait_with_output().ok()?;
-    let header = String::from_utf8_lossy(&out.stdout);
-    let mut fields = header.lines().next()?.split_whitespace();
-    match (fields.next(), fields.next()) {
-        (Some(sha), Some("blob")) => Some(sha.to_string()),
-        _ => None,
-    }
 }
 
 /// Writes each blob to its path, reading them all through one `git cat-file
@@ -1416,62 +1388,96 @@ mod tests {
     }
 
     #[test]
-    fn a_pushed_commit_keeps_symlinks_and_submodules_in_its_docs_copy() {
-        // A symlink is resolved inside the commit: a link to a file gets its
-        // content, one leaving the repository is left out. A submodule is an
-        // empty folder the layout checks still see. Nothing points outside.
+    fn a_pushed_commit_with_a_docs_symlink_is_refused_and_a_submodule_kept() {
+        // A symlink under docs/ refuses the push; a submodule is an empty
+        // folder the layout checks still see, and it is not a file, so it
+        // cannot stand in for a required doc.
         let tmp_dir = tempfile::tempdir().unwrap();
         let root = tmp_dir.path();
         co_change_fixture(root);
         let commit = head_sha(root);
-        let link = |path: &str, target: &str| {
-            let sha = git_stdin_out(root, &["hash-object", "-w", "--stdin"], target);
-            run_git(
-                root,
-                &[
-                    "update-index",
-                    "--add",
-                    "--cacheinfo",
-                    &format!("120000,{sha},{path}"),
-                ],
-            );
+        let base_branch = git_out(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        let kinds = |rev: &str| -> Vec<String> {
+            let at = GateRev {
+                rev: rev.to_string(),
+                branch: None,
+            };
+            evaluate_doc_gate_at(root, None, Some(&at))
+                .violations
+                .into_iter()
+                .map(|v| v.kind)
+                .collect()
         };
-        link("docs/link-in", "vision/target_doc.md");
-        link("docs/link-out", "../../outside.md");
+
+        run_git(root, &["checkout", "-q", "-b", "link"]);
+        let sha = git_stdin_out(
+            root,
+            &["hash-object", "-w", "--stdin"],
+            "vision/target_doc.md",
+        );
         run_git(
             root,
             &[
                 "update-index",
                 "--add",
                 "--cacheinfo",
-                &format!("160000,{commit},docs/stray-module"),
+                &format!("120000,{sha},docs/link"),
             ],
         );
-        run_git(root, &["commit", "-q", "-m", "links and module"]);
-        let rev = head_sha(root);
-        let copy = committed_docs_copy(root, &rev).unwrap();
-        let docs = copy.path().join("docs");
-        let link_in = docs.join("link-in");
-        assert!(link_in.is_file() && !link_in.is_symlink());
-        assert_eq!(
-            std::fs::read_to_string(&link_in).unwrap(),
-            std::fs::read_to_string(docs.join("vision").join("target_doc.md")).unwrap()
+        run_git(root, &["commit", "-q", "-m", "link"]);
+        let link = head_sha(root);
+        assert_eq!(kinds(&link), vec!["docs_unreadable".to_string()]);
+
+        // The target doc's path holds a submodule: the doc is missing.
+        run_git(root, &["checkout", "-q", &base_branch]);
+        run_git(root, &["checkout", "-q", "-b", "module"]);
+        run_git(root, &["rm", "-q", "--cached", "docs/vision/target_doc.md"]);
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},docs/vision/target_doc.md"),
+            ],
         );
-        assert!(!docs.join("link-out").exists());
-        assert!(docs.join("stray-module").is_dir());
-        let at = GateRev { rev, branch: None };
-        let kinds: Vec<String> = evaluate_doc_gate_at(root, None, Some(&at))
-            .violations
-            .into_iter()
-            .map(|v| v.kind)
-            .collect();
+        // And a required tier file's path holds one too.
+        let manifest_path = root.join("docs").join("manifest.json");
+        let manifest = std::fs::read_to_string(&manifest_path).unwrap().replace(
+            r#""dir": "docs/extend", "description": "Extend tier", "required_files": []"#,
+            r#""dir": "docs/extend", "description": "Extend tier", "required_files": ["guide.md"]"#,
+        );
+        std::fs::write(&manifest_path, manifest).unwrap();
+        run_git(root, &["add", "docs/manifest.json"]);
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},docs/extend/guide.md"),
+            ],
+        );
+        run_git(root, &["commit", "-q", "-m", "module at the doc's path"]);
+        let module = head_sha(root);
+        run_git(root, &["checkout", "-q", "-f", &base_branch]);
+        let copy = committed_docs_copy(root, &module).unwrap();
+        assert!(copy
+            .path()
+            .join("docs")
+            .join("vision")
+            .join("target_doc.md")
+            .is_dir());
+        let found = kinds(&module);
         assert!(
-            kinds.contains(&"unclassified_root_file".to_string()),
-            "{kinds:?}"
+            found.contains(&"missing_target_doc".to_string()),
+            "{found:?}"
         );
         assert!(
-            kinds.contains(&"unclassified_docs_directory".to_string()),
-            "{kinds:?}"
+            found.contains(&"missing_required_tier_file".to_string()),
+            "{found:?}"
         );
     }
 
