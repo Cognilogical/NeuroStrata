@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Smoke test of a built neurostrata-mcp: starts it the way an agent does and
-// runs real Claude Code, Codex, OpenCode and Copilot CLI sessions against a
-// scripted model.
+// runs real sessions of the coding agents against a scripted model.
 // Runs only in a throwaway container or on a GitHub-hosted runner.
 // How to run it and what it checks: docs/features-api/ops/smoke-test.md
 import fs from 'node:fs'
@@ -12,6 +11,7 @@ import {
   NEW,
   OLD,
   WORK,
+  barred,
   began,
   check,
   children,
@@ -41,6 +41,7 @@ import {
   opencodeCode
 } from './smoke/agents.mjs'
 import { agentChecks, once } from './smoke/checks.mjs'
+import { antigravity, hermes, muse, pi } from './smoke/more-agents.mjs'
 import {
   besideClaudeSession,
   compactedSession,
@@ -56,6 +57,14 @@ import {
   resumedSession
 } from './smoke/outage.mjs'
 import { blockedRuleSession } from './smoke/long-rules.mjs'
+import {
+  endedSession,
+  fullSession,
+  manyRulesSession,
+  resumedMany,
+  startedSubagent,
+  wideRuleSession
+} from './smoke/more-cases.mjs'
 import { kept, restart, start } from './smoke/program.mjs'
 import {
   autoCompactSession,
@@ -76,7 +85,11 @@ import {
   upgradeWhileOpen
 } from './smoke/upgrade.mjs'
 
-state.agents = [claude, codex, opencode, opencodeCode, copilot].filter(
+const MORE = [pi, hermes, antigravity, muse]
+state.agents = [
+  ...[claude, codex, opencode, opencodeCode, copilot],
+  ...MORE
+].filter(
   (a) => !options.skip.has(a.name) && !options.skip.has(a.sameInstallAs?.name)
 )
 for (const a of state.agents)
@@ -217,26 +230,41 @@ const HANDOFF_SCENARIOS = [
   'compacted',
   'gate',
   'two',
-  'auto'
+  'auto',
+  'many-claimed',
+  'end',
+  'many-resume',
+  'many-resumed',
+  'full'
 ]
+const OLDER = [claude, codex, opencode, opencodeCode, copilot]
+const ALL = [...OLDER, ...MORE]
 const planned = [
-  ['first', [claude, codex, opencode, opencodeCode, copilot]],
-  ['next', [claude, codex, opencode, opencodeCode, copilot]],
-  ['live', [claude, codex, opencode, opencodeCode, copilot]],
-  ['down', [claude, codex, opencode, opencodeCode, copilot]],
-  ['frozen', [claude, codex, opencode, opencodeCode, copilot]],
+  ['first', ALL],
+  ['next', ALL],
+  ['live', ALL],
+  ['down', ALL],
+  ['frozen', ALL],
   ['start-hangs', [claude, codex, copilot]],
   ['clear', [claude]],
   ['worktree', [claude, opencode]],
-  ['child', [claude, codex, opencode, copilot]],
+  ['child', [claude, codex, opencode, copilot, antigravity, muse]],
+  ['child-start', [hermes]],
   ['child-both', [copilot]],
   ['child-compacted', [codex, copilot]],
   ['child-slow', [claude, codex, copilot]],
-  ['resume', [claude, codex, copilot]],
-  ['resumed', [claude, codex, copilot]],
+  ['resume', [claude, codex, copilot, ...MORE]],
+  ['resumed', [claude, codex, copilot, ...MORE]],
   ['both', [copilot]],
   ['compacted', [copilot]],
-  ['blocked', [claude, codex, copilot]],
+  ['blocked', [claude, codex, copilot, hermes, muse]],
+  ['many', MORE],
+  ['many-claimed', MORE],
+  ['wide', MORE],
+  ['end', [hermes]],
+  ['many-resume', [hermes]],
+  ['many-resumed', [hermes]],
+  ['full', MORE],
   ['blocked-both', [copilot]],
   ...['long-many', 'long-two', 'long-many-both', 'long-two-both'].map(
     (name) => [name, [copilot]]
@@ -265,6 +293,7 @@ const planned = [
     .filter(
       (a) =>
         state.agents.includes(a) &&
+        !barred(a, scenario) &&
         !(
           options.skip.has('handoff') &&
           (HANDOFF_SCENARIOS.includes(scenario) ||
@@ -291,13 +320,99 @@ const userName = () => {
 manifest.start({
   newVersion: state.newVersion,
   oldVersion: state.oldVersion,
-  harnesses: state.agents.map(harnessRecord),
+  harnesses: state.agents.map((a) =>
+    options.skipTrustPrompts
+      ? harnessRecord(a, [], a.withoutTrust?.skippedBy)
+      : harnessRecord(a, a.withoutTrust?.notTested)
+  ),
   planned,
   privateNames: [userName(), path.basename(os.homedir()), path.basename(root)],
-  options: { skip: [...options.skip].sort() }
+  options: {
+    skip: [...options.skip].sort(),
+    skip_trust_prompts: options.skipTrustPrompts
+  }
 })
 
 const installing = install(state.agents)
+
+// The cases that several agents share.
+function startsAndEnds(a) {
+  a.first = once(() => firstSession(a))
+  return agentChecks(a, a.first, [
+    ['rules', ['start']],
+    ['session', ['start']]
+  ])
+}
+const corrected = (a) =>
+  agentChecks(
+    a,
+    once(() => nextSession(a)),
+    [
+      ['corrected-rule', ['kept']],
+      ['next-session', ['kept']]
+    ]
+  )
+const live = (a) =>
+  agentChecks(
+    a,
+    once(() => liveSession(a)),
+    [
+      ['cold-start', ['kept']],
+      ...(a.noHandoff && !a.bringsNote ? [] : [['cold-start-note', ['kept']]]),
+      ['mid-rule', ['kept']],
+      ['restart-once', ['kept']],
+      ['across-restart', ['kept']],
+      ['live-session', ['kept']]
+    ],
+    barred(a, 'live')
+  )
+const outage = (a) =>
+  agentChecks(
+    a,
+    once(() => outageSession(a)),
+    [
+      ['daemon-down', ['kept']],
+      ['down-session', ['kept']]
+    ]
+  )
+const frozen = (a) =>
+  agentChecks(
+    a,
+    once(() => frozenSession(a)),
+    [
+      ['daemon-frozen', ['kept']],
+      ['frozen-session', ['kept']]
+    ]
+  )
+const resumed = (a) =>
+  agentChecks(
+    a,
+    once(() => resumedSession(a)),
+    [
+      ['resume-rules', ['kept']],
+      ['resume-old-rules', ['kept']],
+      ...(a.bringsNote ? [['resume-note-copies', ['kept']]] : []),
+      ['resumed-session', ['kept']]
+    ]
+  )
+const blocked = (a) =>
+  agentChecks(
+    a,
+    once(() => blockedRuleSession(a)),
+    [['long-rule-ahead', ['kept']]]
+  )
+const subagent = (a) =>
+  agentChecks(
+    a,
+    once(() => subagentSession(a)),
+    [
+      ...(a.noHandoff ? [] : [['subagent', ['kept']]]),
+      ['subagent-rule', ['kept']],
+      ...(a.noHandoff ? [] : [['parent-claim', ['kept']]]),
+      ['subagent-session', ['kept']]
+    ],
+    barred(a, 'child')
+  )
 
 await check('start', [], 15 * MINUTE, start)
 for (const a of [claude, codex, opencode, opencodeCode]) {
@@ -320,21 +435,10 @@ for (const a of [claude, codex, opencode, opencodeCode]) {
     ['session', ['start']]
   ])
 }
-copilot.first = once(() => firstSession(copilot))
-await agentChecks(copilot, copilot.first, [
-  ['rules', ['start']],
-  ['session', ['start']]
-])
+await startsAndEnds(copilot)
 await check('restart', ['start'], 7 * MINUTE, restart)
 await check('kept', ['restart'], MINUTE, kept)
-await agentChecks(
-  copilot,
-  once(() => nextSession(copilot)),
-  [
-    ['corrected-rule', ['kept']],
-    ['next-session', ['kept']]
-  ]
-)
+await corrected(copilot)
 for (const a of [claude, codex, opencode, opencodeCode])
   await agentChecks(
     a,
@@ -345,52 +449,16 @@ for (const a of [claude, codex, opencode, opencodeCode])
       ['next-session', ['kept']]
     ]
   )
-for (const a of [claude, codex, opencode, opencodeCode, copilot])
-  await agentChecks(
-    a,
-    once(() => liveSession(a)),
-    [
-      ['cold-start', ['kept']],
-      ...(a.noHandoff ? [] : [['cold-start-note', ['kept']]]),
-      ['mid-rule', ['kept']],
-      ['restart-once', ['kept']],
-      ['across-restart', ['kept']],
-      ['live-session', ['kept']]
-    ]
-  )
-for (const a of [claude, codex, opencode, opencodeCode, copilot])
-  await agentChecks(
-    a,
-    once(() => outageSession(a)),
-    [
-      ['daemon-down', ['kept']],
-      ['down-session', ['kept']]
-    ]
-  )
-for (const a of [claude, codex, opencode, opencodeCode, copilot])
-  await agentChecks(
-    a,
-    once(() => frozenSession(a)),
-    [
-      ['daemon-frozen', ['kept']],
-      ['frozen-session', ['kept']]
-    ]
-  )
+for (const a of OLDER) await live(a)
+for (const a of OLDER) await outage(a)
+for (const a of OLDER) await frozen(a)
 for (const a of [claude, codex, copilot])
   await agentChecks(
     a,
     once(() => startReportHangs(a)),
     [['start-report-hangs', ['kept']]]
   )
-for (const a of [claude, codex, copilot])
-  await agentChecks(
-    a,
-    once(() => resumedSession(a)),
-    [
-      ['resume-rules', ['kept']],
-      ['resumed-session', ['kept']]
-    ]
-  )
+for (const a of [claude, codex, copilot]) await resumed(a)
 await agentChecks(
   copilot,
   once(() => besideClaudeSession(copilot)),
@@ -404,12 +472,7 @@ await agentChecks(
   once(() => compactedSession(copilot)),
   [['compacted-rule', ['kept']]]
 )
-for (const a of [claude, codex, copilot])
-  await agentChecks(
-    a,
-    once(() => blockedRuleSession(a)),
-    [['long-rule-ahead', ['kept']]]
-  )
+for (const a of [claude, codex, copilot]) await blocked(a)
 for (const beside of [false, true]) {
   const end = beside ? '-both' : ''
   for (const [name, sizes] of [
@@ -464,17 +527,7 @@ for (const a of [claude, opencode])
       ['worktree-session', ['kept']]
     ]
   )
-for (const a of [claude, codex, opencode, copilot])
-  await agentChecks(
-    a,
-    once(() => subagentSession(a)),
-    [
-      ...(a.noHandoff ? [] : [['subagent', ['kept']]]),
-      ['subagent-rule', ['kept']],
-      ...(a.noHandoff ? [] : [['parent-claim', ['kept']]]),
-      ['subagent-session', ['kept']]
-    ]
-  )
+for (const a of [claude, codex, opencode, copilot]) await subagent(a)
 await agentChecks(
   copilot,
   once(() => subagentSession(copilot, true)),
@@ -519,6 +572,69 @@ await agentChecks(
     ['auto-session', ['kept']]
   ]
 )
+
+// The other four agents come last, so that they take no time from the checks
+// above, and so does the wait for their installers.
+for (const a of MORE) {
+  await startsAndEnds(a)
+  await corrected(a)
+  await live(a)
+  await outage(a)
+  await frozen(a)
+  await resumed(a)
+  if (a === hermes || a === muse) await blocked(a)
+  if (a === hermes)
+    await agentChecks(
+      a,
+      once(() => startedSubagent(a)),
+      [['subagent-start', ['kept']]]
+    )
+  if (a === antigravity || a === muse) await subagent(a)
+  await agentChecks(
+    a,
+    once(() => manyRulesSession(a)),
+    [
+      ['many-rules', ['kept']],
+      ['many-session', ['kept']]
+    ]
+  )
+  await agentChecks(
+    a,
+    once(() => manyRulesSession(a, true)),
+    [
+      ['many-rules-claimed', ['kept']],
+      ['many-claim', ['kept']]
+    ],
+    barred(a, 'many-claimed')
+  )
+  if (a === hermes) {
+    await agentChecks(
+      a,
+      once(() => endedSession(a)),
+      [['session-end', ['kept']]]
+    )
+    await agentChecks(
+      a,
+      once(() => resumedMany(a)),
+      [['many-resumed', ['kept']]]
+    )
+  }
+  await agentChecks(
+    a,
+    once(() => wideRuleSession(a)),
+    [['wide-rule', ['kept']]]
+  )
+  await agentChecks(
+    a,
+    once(() => fullSession(a)),
+    [
+      ['full-rules', ['kept']],
+      ['full-old-rules', ['kept']],
+      ['full-note-once', ['kept']],
+      ['full-session', ['kept']]
+    ]
+  )
+}
 
 // `upgrade` stands alone: it runs whatever happened before, on its own clock.
 if (daemon.expected) {

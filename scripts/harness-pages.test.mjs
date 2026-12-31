@@ -2044,3 +2044,80 @@ test('a page reads failed checks by the check prefix run.json records', () => {
   assert.match(page, /Checks that failed for this harness in this run: rules\./)
   assert.doesNotMatch(page, /mid-rule/)
 })
+
+test('a page says what the run did not test, and counts model lists apart', async () => {
+  const dir = writeRun(tmp(), {
+    manifest: {
+      harnesses: [
+        {
+          name: 'claude',
+          package: 'p',
+          version: '1',
+          mode: 'plain',
+          not_tested: ['the plugin file in the project folder'],
+          skipped_prompts: '--approve trusts the project folder'
+        }
+      ]
+    },
+    capture: ['work', 'models'].map((kind, id) => ({
+      t: 'request',
+      id,
+      model: 'claude',
+      scenario: 'claude/plain/first',
+      session: 'main',
+      route: kind === 'work' ? 'messages' : 'other',
+      kind,
+      ...(kind === 'work' ? { line: 0 } : {})
+    }))
+  })
+  const { loadRun, render } = await import('./harness-pages.mjs')
+  const page = render(await loadRun(dir)).get('claude-code.md')
+  assert.match(
+    page,
+    /^Not tested in this run: the plugin file in the project folder\.$/m
+  )
+  assert.match(
+    page,
+    /^Run with --skip-trust-prompts, .*: --approve trusts the project folder\.$/m
+  )
+  assert.match(page, /^- models: 1$/m)
+  assert.doesNotMatch(page, /Partial run/)
+})
+
+test('a request between two prompts is read and labelled', async () => {
+  const dir = tmp()
+  const body = {
+    messages: [user('Please start.'), { role: 'tool', content: 'x' }],
+    tools: [{ name: 'read' }]
+  }
+  const request = {
+    t: 'request',
+    id: 1,
+    model: 'pi',
+    scenario: 'pi/plain/first'
+  }
+  writeRun(dir, {
+    manifest: {
+      harnesses: [{ name: 'pi', package: 'p', version: '1', mode: 'plain' }],
+      planned: [
+        {
+          key: 'pi/plain/first',
+          harness: 'pi',
+          mode: 'plain',
+          scenario: 'first'
+        }
+      ],
+      outcomes: { 'pi/plain/first': 'ran' }
+    },
+    capture: [
+      { ...request, session: 'main', route: 'chat', kind: 'step', line: 0 }
+    ],
+    requests: { pi: [{ kind: 'step', body }] }
+  })
+  const { loadRun, render } = await import('./harness-pages.mjs')
+  const run = await loadRun(dir)
+  assert.match(
+    render(run).get('pi.md'),
+    /\| 1 \| main \| chat \(chat, step\) \|/
+  )
+})

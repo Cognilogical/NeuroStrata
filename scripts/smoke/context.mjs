@@ -17,11 +17,17 @@ export const state = {}
 
 const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PATH
            [--model-cache DIR] [--skip NAME[,NAME]] [--keep] [--logs DIR]
-           [--ask-codex-trust]
-  --skip takes claude, codex, opencode, copilot, handoff, upgrade`
+           [--ask-codex-trust] [--skip-trust-prompts]
+  --skip takes claude, codex, opencode, copilot, pi, hermes, antigravity,
+         muse, handoff, upgrade
+  --skip-trust-prompts lets Pi, Antigravity and Muse Code run with their own
+         options that skip a trust or permission prompt; only in a container`
 export const DAEMON_PORT = 34343 // fixed in src/daemon.rs
 const LOCK_PORT = 34344
-const SKIPS = ['claude', 'codex', 'opencode', 'copilot', 'handoff', 'upgrade']
+const SKIPS = [
+  ...['claude', 'codex', 'opencode', 'copilot'],
+  ...['pi', 'hermes', 'antigravity', 'muse', 'handoff', 'upgrade']
+]
 // Checks that claim a task, compact or read handoff notes.
 const HANDOFF_CHECKS = [
   'claim',
@@ -30,6 +36,8 @@ const HANDOFF_CHECKS = [
   'end',
   'next',
   'cold-start-note',
+  'resume-note-copies',
+  'full-note-once',
   'resume-note',
   'resume-note-both',
   'clear',
@@ -60,7 +68,14 @@ const HANDOFF_CHECKS = [
   'two-sessions',
   'auto-session',
   'edit-refused',
-  'gate-session'
+  'gate-session',
+  'many-rules-claimed',
+  'many-claim',
+  'session-end',
+  'many-resumed',
+  'full-rules',
+  'full-old-rules',
+  'full-session'
 ]
 export const MINUTE = 60_000
 const MAX_LOG = 20 * 1024 * 1024
@@ -131,7 +146,8 @@ function readArguments() {
         skip: { type: 'string' },
         keep: { type: 'boolean', default: false },
         logs: { type: 'string' },
-        'ask-codex-trust': { type: 'boolean', default: false }
+        'ask-codex-trust': { type: 'boolean', default: false },
+        'skip-trust-prompts': { type: 'boolean', default: false }
       }
     }).values
   } catch (e) {
@@ -159,8 +175,15 @@ function readArguments() {
     refuse(
       'runs only on Linux, in a container or on a GitHub-hosted runner, so it cannot touch a real store'
     )
+  const skipTrustPrompts = v['skip-trust-prompts']
+  if (skipTrustPrompts && !contained)
+    refuse('--skip-trust-prompts is only for a container, which is thrown away')
   const trust = codexTrust({ contained, askTrust })
   const skipWhy = new Map()
+  if (process.arch !== 'x64' && !skip.has('antigravity')) {
+    skip.add('antigravity')
+    skipWhy.set('antigravity', 'the test downloads its x64 build only')
+  }
   if (trust.skip && !skip.has('codex')) {
     skip.add('codex')
     skipWhy.set('codex', trust.skip)
@@ -190,11 +213,18 @@ function readArguments() {
     }
   return {
     ...{ binary, old, cache, skip, skipWhy, keep: v.keep, logsTo, askTrust },
-    codexTrustArgs: trust.args
+    codexTrustArgs: trust.args,
+    skipTrustPrompts
   }
 }
 
 export const options = readArguments()
+
+/** Why agent `a` cannot run the session `scenario` in this run: it would
+ *  need an option that skips a trust or permission prompt. */
+export const barred = (a, scenario) =>
+  options.skipTrustPrompts ? undefined : a.withoutTrust?.cases?.[scenario]
+
 if (await portOpen(DAEMON_PORT))
   refuse(`port ${DAEMON_PORT} is in use: a NeuroStrata daemon is running here`)
 await new Promise((ok) => {
@@ -345,7 +375,15 @@ export async function stopAll(under = root) {
 
 export const results = new Map()
 export const began = Date.now()
-const mainDeadline = began + 30 * MINUTE
+/** The minutes the checks before `upgrade` may take: 30 for the four older
+ *  agents, and about four times what each other one took. Hermes's installer
+ *  alone may take 13. */
+const MORE_MINUTES = { pi: 10, hermes: 25, antigravity: 10, muse: 10 }
+const mainMinutes = Object.entries(MORE_MINUTES).reduce(
+  (sum, [name, minutes]) => sum + (options.skip.has(name) ? 0 : minutes),
+  30
+)
+const mainDeadline = began + mainMinutes * MINUTE
 
 /** Time a person spent at --ask-codex-trust: no limit of this script counts
  *  it. */
@@ -415,7 +453,7 @@ export async function check(
       name,
       'FAIL',
       undefined,
-      'not run: the 30 minutes are used up'
+      `not run: the ${mainMinutes} minutes are used up`
     )
   const began = Date.now()
   const seconds = () => (Date.now() - began) / 1000

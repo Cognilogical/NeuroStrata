@@ -2,6 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
+  barred,
   lastLines,
   marker,
   need,
@@ -89,6 +90,7 @@ export const clearChecks = {
 export async function caseProject(a, what) {
   need(a.project, 'its project was not set up')
   need(!state.movedOn, 'the run moved on')
+  a.prepare?.()
   const p = await makeProject(state.client, `${a.name}-${what}`, {
     harness: a.harness ?? (a.sameInstallAs ?? a).name
   })
@@ -296,10 +298,15 @@ export async function subagentSession(a, beside = false) {
     return a.look(p, p.plain)
   }
   const turns = [
-    (index) => {
-      s.at.claim = index
-      return claimTurn(a, p)()
-    },
+    // Its checks on the claim leave out the agents that may not claim.
+    ...(barred(a, 'live')
+      ? []
+      : [
+          (index) => {
+            s.at.claim = index
+            return claimTurn(a, p)()
+          }
+        ]),
     async () => {
       s.claimed = await readTask(state.client, state.HOME, p)
       return a.spawn(p)

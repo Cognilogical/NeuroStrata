@@ -501,6 +501,8 @@ export const copilot = {
   // NeuroStrata has no hook that tells it Copilot's own session, so the
   // checks on claims and handoff notes do not apply.
   noHandoff: true,
+  // At a resume it writes the text of its start hook anew.
+  startRenewed: true,
   look: (p, file) => ({
     tool: 'view',
     args: { path: path.join(p.dir, file) }
@@ -583,6 +585,20 @@ export const copilot = {
   }
 }
 
+/** Puts the version that an unpinned installer brought in the run's record.
+ *  Returns what went wrong, or null. */
+function recordVersion(a) {
+  if (!a.readVersion) return null
+  try {
+    a.version = a.readVersion()
+  } catch (e) {
+    return `its installer left no version: ${e.message}`
+  }
+  manifest.installed(a.name, a.version)
+  console.log(`installed ${a.name} ${a.version}`)
+  return null
+}
+
 /** Installs the programs one after another, to keep memory use low. */
 export async function install(agents) {
   for (const a of agents) {
@@ -597,12 +613,28 @@ export async function install(agents) {
       prefix,
       a.pkg
     ]
-    a.installed.resolve(
-      await run('npm', args, at, 5 * MINUTE).then(
-        ({ code, tail }) => (code === 0 ? null : `npm: ${lastLines(tail, 6)}`),
-        (e) => e.message
-      )
+    // Some agents come only with an installer of their own, which puts the
+    // program under HOME.
+    // With pipefail a download that failed is a failed install.
+    const installs = a.installer
+      ? [
+          'bash',
+          ['-o', 'pipefail', '-c', a.installer],
+          { ...at, home: prefix },
+          13 * MINUTE
+        ]
+      : ['npm', args, at, 5 * MINUTE]
+    // The log tells what was run, even when the installer says nothing.
+    fs.writeFileSync(
+      path.join(logs, at.log),
+      `$ ${installs[0]} ${installs[1].join(' ')}\n`
     )
+    const trouble = await run(...installs).then(
+      ({ code, tail }) =>
+        code === 0 ? null : `${installs[0]}: ${lastLines(tail, 6)}`,
+      (e) => `its installer failed, see ${at.log}: ${e.message}`
+    )
+    a.installed.resolve(trouble ?? recordVersion(a))
   }
 }
 
@@ -623,9 +655,15 @@ export async function runSession(
   const key = scenarioKey((a.sameInstallAs ?? a).name, !!a.sameInstallAs, label)
   const model = await Model.start(`${a.name}${label}`, turns, {
     logDir: logs,
-    capture
+    capture,
+    port: a.modelPort
   })
+  // Some agents keep the model's address with a session they resume.
+  if (a.keepsModelAddress) a.modelPort = Number(new URL(model.url).port)
   model.scenario = key
+  model.workPerPrompt = a.workPerPrompt
+  model.helperWords = a.helperWords
+  model.summaryWords = a.summaryWords
   // OpenCode compacts inside one session: a shorter history shows it.
   // Not in a subagent session: a child's shorter history is no compaction.
   model.infersCompaction =

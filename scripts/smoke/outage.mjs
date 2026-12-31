@@ -12,8 +12,10 @@ import {
 import { judge, runSession } from './agents.mjs'
 import { Mcp, daemon, daemonsOf, saveMemory } from './daemon.mjs'
 import { clean, correctRule } from './first.mjs'
+import { notAgain, noteCopies, waitingNote } from './more-cases.mjs'
 import { ownProject } from './program.mjs'
 import { caseProject } from './shared.mjs'
+import { addRetiring, retire } from './upgrade.mjs'
 
 /** What a failed rules read says, the second at a prompt
  *  (plugins/core/index.ts). */
@@ -26,6 +28,19 @@ export const FAILED_WORDS = [
  *  session start shows (plugins/core/index.ts). */
 export const STALE_LINE =
   'NeuroStrata is not answering; these rules may be out of date.'
+
+/** Fails when request `i` says that the rules could not be read. A hook at a
+ *  prompt cannot tell whether the start showed them, so it says it once for
+ *  each prompt the daemon was away: requests `gone` + 1 to `back`. */
+function saidSo(s, a, i, gone, back) {
+  const prompts =
+    a.workPerPrompt && !a.wholeList ? Math.max(0, Math.min(i, back) - gone) : 0
+  FAILED_WORDS.forEach((words, k) => {
+    const n = s.model.added(i, words)
+    const want = k === 1 ? prompts : 0
+    judge(s, n === want, `request ${i} said "${words}" ${n} times, not ${want}`)
+  })
+}
 
 /** The daemon stops during a session, stays away for two model calls and
  *  comes back. */
@@ -88,11 +103,7 @@ export const outageChecks = {
         lines === want,
         `request ${i} held the not-answering line ${lines} times, not ${want}`
       )
-      judge(
-        s,
-        FAILED_WORDS.every((words) => s.model.added(i, words) === 0),
-        `request ${i} said "${FAILED_WORDS.join('" or "')}"`
-      )
+      saidSo(s, a, i, down, back)
     }
   },
   'down-session': clean
@@ -188,24 +199,23 @@ export const frozenChecks = {
         lines === want,
         `request ${i} held the not-answering line ${lines} times, not ${want}`
       )
-      judge(
-        s,
-        FAILED_WORDS.every((words) => s.model.added(i, words) === 0),
-        `request ${i} said "${FAILED_WORDS.join('" or "')}"`
-      )
+      saidSo(s, a, i, frozen, back)
     }
   },
   'frozen-session': clean
 }
 
-/** A session gets its rules and a correction of one, and ends. The agent's
- *  own resume option goes on with it in a new process. */
+/** A session gets its rules and the waiting note, one rule is corrected and one
+ *  retired, and it ends. The agent's own resume option goes on with it in a new
+ *  process. */
 export async function resumedSession(a) {
   const p = await downProject(a)
   const steady = marker('rule')
   await saveMemory(state.client, p, 'rule', steadyText(steady), {
     metadata: { pinned: true }
   })
+  await addRetiring(p)
+  const note = await waitingNote(a, p)
   const word = marker('liverule')
   const first = await runSession(
     a,
@@ -214,6 +224,7 @@ export async function resumedSession(a) {
       () => a.look(p, p.plain),
       async () => {
         await correctRule(p, word, 'corrected before a resume')
+        await retire(p)
         return a.look(p, p.plain)
       },
       { say: 'Done.' }
@@ -226,7 +237,9 @@ export async function resumedSession(a) {
   const session = await runSession(a, p, turns, false, '-resumed', {
     resume: { id: first.id }
   })
-  return Object.assign(session, { project: p, first, word, steady })
+  const old = [ruleText(p.rule), steadyText(p.retiring.word)]
+  const all = { project: p, first, word, steady, old, note }
+  return Object.assign(session, all)
 }
 
 export const resumeChecks = {
@@ -248,5 +261,14 @@ export const resumeChecks = {
         `the first request after the resume did not hold "${text}"`
       )
   },
+  /** The resumed conversation keeps the start text of the first session, with
+   *  the replaced and the retired rule in it, except where the agent writes
+   *  that text anew. No hook adds another copy. */
+  'resume-old-rules'(s, a) {
+    notAgain(s, s.first, s.old, 0, a.wholeList || a.startRenewed ? 0 : 1)
+  },
+  /** The daemon answers every start with the waiting note, a resume too. */
+  'resume-note-copies': (s, a) =>
+    noteCopies(s, s.first, 0, a.noteAgainAtResume ? [2] : [0, 1]),
   'resumed-session': clean
 }

@@ -24,6 +24,7 @@ import {
   saveMemory,
   sessionToken
 } from './daemon.mjs'
+import { waitingNote } from './more-cases.mjs'
 import { STALE_LINE } from './outage.mjs'
 import { ownProject } from './program.mjs'
 
@@ -34,6 +35,7 @@ export async function firstSession(a) {
   const trouble = await a.installed.promise
   need(!trouble, trouble)
   need(!state.movedOn, 'the run moved on')
+  a.prepare?.()
   const p = (a.project = await makeProject(state.client, a.name, {
     harness: a.harness ?? (a.sameInstallAs ?? a).name,
     factLater: a.edits
@@ -453,8 +455,12 @@ export async function liveSession(a) {
   await saveMemory(state.client, p, 'rule', steadyText(steady), {
     metadata: { pinned: true }
   })
+  await waitingNote(a, p)
   const waiting = (await readTask(state.client, state.HOME, p)).handoffs.at(-1)
   await state.client.close()
+  // A program that outlives its sessions keeps its MCP program, which starts
+  // a daemon only when it starts itself: as after a reboot, neither runs.
+  await a.quit?.(p)
   await daemon.shutdown()
   const s = { at: {}, steady, waiting }
   const list = () => a.memory('task_list', { namespace: p.ns })
@@ -508,9 +514,10 @@ export async function liveSession(a) {
 
 /** The tool answer to the call made at work request `at`, without error. */
 // What a successful reply holds, for each kind of call the cases make. The
-// reply is JSON inside the agent's JSON, so its quotes may be escaped.
+// reply is JSON inside the agent's JSON, so its quotes may be escaped. Pi and
+// Hermes wrap it once more; they are asked only for the list.
 export const CLAIMED = /\\?"claimed\\?"\s*:\s*true/
-const LISTED = /\\?"tasks\\?"\s*:\s*\[/
+const LISTED = /\\*"tasks\\*"\s*:\s*\[/
 export const UPDATED = /\\?"appended\\?"\s*:\s*\{/
 
 export const answered = (s, at, what, p, ok = /./) => {

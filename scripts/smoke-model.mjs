@@ -14,15 +14,24 @@ export const MAX_CAPTURE_BYTES = 200 * 1024 * 1024
 
 /** Answers one agent session from a fixed list of turns and keeps what the
  *  agent sent. A turn is {say}, {tool, args} or a function returning one. */
-/** Copilot CLI asks for its summary in a request like any other, tools
- *  included; only the last message tells. */
-const asksForSummary = (body) =>
-  /^Please create a detailed summary of the conversation so far\./.test(
-    body?.messages?.at(-1)?.content
+/** Copilot CLI and Antigravity (`words`) ask for their summary in a request
+ *  like any other, tools included; only the last message tells. */
+const asksForSummary = (body, words) => {
+  const last = body?.messages?.at(-1)?.content
+  return (
+    /^Please create a detailed summary of the conversation so far\./.test(
+      last
+    ) || !!words?.test(last?.[0]?.text)
   )
+}
+
+/** An agent's own helper that runs beside the conversation, told by `words`
+ *  in its first input item or its last message. */
+const isHelper = ({ messages, input }, words) =>
+  !!words?.test(JSON.stringify([input?.[0], messages?.at(-1)]))
 
 export class Model {
-  static async start(name, turns, { logDir, capture } = {}) {
+  static async start(name, turns, { logDir, capture, port = 0 } = {}) {
     const m = new Model()
     Object.assign(m, {
       name,
@@ -46,9 +55,22 @@ export class Model {
         res.destroy()
       })
     )
-    await new Promise((ok) => m.server.listen(0, '127.0.0.1', ok))
+    await new Promise((ok) => m.server.listen(port, '127.0.0.1', ok))
     m.url = `http://127.0.0.1:${m.server.address().port}`
     return m
+  }
+  /** What a request is. With `workPerPrompt`, for an agent whose hooks reach
+   *  the model only at a prompt, the requests that follow a tool answer are
+   *  steps: work request n + 1 is then the first request a hook can add to
+   *  after the call made in work request n, as in the other agents. */
+  kindOf(body) {
+    if (this.compacting || asksForSummary(body, this.summaryWords))
+      return 'summary'
+    if ((body?.tools ?? []).length === 0 || isHelper(body, this.helperWords))
+      return 'other'
+    if (this.workPerPrompt && body.messages?.at(-1)?.role === 'tool')
+      return 'step'
+    return 'work'
   }
   get work() {
     return this.requests.filter((r) => r.kind === 'work')
@@ -139,8 +161,21 @@ export class Model {
     const format = [
       ['/messages', anthropicReply],
       ['/responses', responsesReply],
-      ['/chat/completions', chatReply]
+      ['/chat/completions', chatReply],
+      [':streamGenerateContent', geminiReply]
     ].find(([end]) => route.endsWith(end))?.[1]
+    const read = () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString())
+      return format === geminiReply ? fromGemini(body) : body
+    }
+    // Muse Code asks for the models before its first request.
+    if (req.method === 'GET' && route.endsWith('/models')) {
+      seen('models')
+      return json(200, {
+        object: 'list',
+        data: [{ id: 'smoke-model', object: 'model', context_length: 200_000 }]
+      })
+    }
     if (req.method !== 'POST' || !format) {
       seen('unserved')
       return json(404, { error: { message: 'not served here' } })
@@ -153,16 +188,10 @@ export class Model {
     )
     let peek
     try {
-      peek = JSON.parse(Buffer.concat(chunks).toString())
+      peek = read()
     } catch {}
     const capId = seen(
-      !served
-        ? REFUSED_KIND
-        : this.compacting || asksForSummary(peek)
-          ? 'summary'
-          : (peek?.tools ?? []).length > 0
-            ? 'work'
-            : 'other',
+      served ? this.kindOf(peek) : REFUSED_KIND,
       served ? { body: peek, line: this.requests.length } : { body: peek }
     )
     if (
@@ -173,13 +202,8 @@ export class Model {
       this.overLimit = true
       return json(400, { error: { message: 'capture limit reached' } })
     }
-    const body = JSON.parse(Buffer.concat(chunks).toString())
-    const kind =
-      this.compacting || asksForSummary(body)
-        ? 'summary'
-        : (body.tools ?? []).length > 0
-          ? 'work'
-          : 'other'
+    const body = read()
+    const kind = this.kindOf(body)
     this.requests.push({ kind, body })
     const at = kind === 'work' ? this.work.length - 1 : -1
     fs.appendFileSync(
@@ -195,7 +219,7 @@ export class Model {
         this.note('compaction', 'inferred')
       ;(this.lengths ??= {})[this.session] = list.length
     }
-    let turn = { say: 'ok' }
+    let turn = { say: kind === 'step' ? 'Next.' : 'ok' }
     if (kind === 'summary') {
       turn = { say: '<summary>Some files were read.</summary>' }
       if (this.compactsItself) this.compacting = false
@@ -308,11 +332,11 @@ export class Model {
   }
 }
 
-/** `fillsContext` also expects the agent to compact before its next model
- *  call; `reportsFull` only reports the size, for an agent that compacts
- *  between prompts. */
+/** `tokens` is the size to report. `fillsContext` also expects the agent to
+ *  compact before its next model call; `reportsFull` only reports the size,
+ *  for an agent that compacts between prompts. */
 export const tokensFor = (turn) =>
-  turn.fillsContext || turn.reportsFull ? 60_000 : 100
+  turn.tokens ?? (turn.fillsContext || turn.reportsFull ? 60_000 : 100)
 
 export function anthropicReply(id, body, turn) {
   const usage = { input_tokens: tokensFor(turn), output_tokens: 10 }
@@ -360,6 +384,68 @@ export function anthropicReply(id, body, turn) {
   }
 }
 
+/** A Gemini request in the shape of the others: `system`, `messages` and
+ *  `tools`, with the calls and their answers named as in OpenAI's. Text the
+ *  agent put behind a tool's answer as its own system message stands apart
+ *  from that answer. */
+export function fromGemini({ systemInstruction, contents, tools, ...rest }) {
+  const HOST = 'The following is a <SYSTEM_MESSAGE>'
+  const part = (p) => {
+    if (p.functionCall)
+      return {
+        type: 'function_call',
+        call_id: p.functionCall.id,
+        name: p.functionCall.name,
+        arguments: p.functionCall.args
+      }
+    if (!p.functionResponse) return p
+    const { id, response } = p.functionResponse
+    const text = response?.output ?? JSON.stringify(response)
+    const at = String(text).indexOf(HOST)
+    return at < 0
+      ? { call_id: id, output: text }
+      : [
+          { call_id: id, output: text.slice(0, at) },
+          { type: 'text', text: text.slice(at) }
+        ]
+  }
+  return {
+    ...rest,
+    stream: true,
+    system: systemInstruction?.parts,
+    tools: (tools ?? []).flatMap((t) => t.functionDeclarations ?? []),
+    messages: (contents ?? []).map(({ role, parts }) => ({
+      role,
+      content: (parts ?? []).flatMap(part)
+    }))
+  }
+}
+
+export function geminiReply(id, body, turn) {
+  const part = turn.tool
+    ? {
+        functionCall: { id: `call_${id}`, name: turn.tool, args: turn.args }
+      }
+    : { text: turn.say }
+  const promptTokenCount = tokensFor(turn)
+  const whole = {
+    candidates: [
+      {
+        index: 0,
+        content: { role: 'model', parts: [part] },
+        finishReason: 'STOP'
+      }
+    ],
+    usageMetadata: {
+      promptTokenCount,
+      candidatesTokenCount: 10,
+      totalTokenCount: promptTokenCount + 10
+    },
+    responseId: id
+  }
+  return { whole, events: [['', whole]] }
+}
+
 export function responsesReply(id, body, turn) {
   const call = { call_id: `call_${id}`, name: turn.tool, status: 'completed' }
   const item = turn.patch
@@ -401,10 +487,36 @@ export function responsesReply(id, body, turn) {
       response: { ...response, status: 'in_progress', output: [], usage: null }
     },
     { type: 'response.output_item.added', output_index: 0, item },
+    // Muse Code reads the text and the arguments from their own events.
+    ...(turn.patch
+      ? []
+      : turn.tool
+        ? [
+            {
+              type: 'response.function_call_arguments.done',
+              output_index: 0,
+              item_id: item.id,
+              name: item.name,
+              arguments: item.arguments
+            }
+          ]
+        : [
+            {
+              type: 'response.output_text.done',
+              output_index: 0,
+              content_index: 0,
+              item_id: item.id,
+              text: turn.say,
+              logprobs: []
+            }
+          ]),
     { type: 'response.output_item.done', output_index: 0, item },
     { type: 'response.completed', response }
   ]
-  return { whole: response, events: events.map((e) => [e.type, e]) }
+  return {
+    whole: response,
+    events: events.map((e, n) => [e.type, { ...e, sequence_number: n }])
+  }
 }
 
 export function chatReply(id, body, turn) {

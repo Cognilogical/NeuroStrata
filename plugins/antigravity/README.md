@@ -30,6 +30,8 @@ This adapter bundles `@neurostrata/plugin-core` into `dist/index.js` and ships
   the file at `transcriptPath`, so this hook reads what was added there since the
   last time, 8 MB at most. After a new checkpoint, or when more than
   that was added, all rules and the working set come again. A file that can't be read counts as no compaction.
+  The line appears only after the first model call that follows the compaction has
+  started, so that call goes without the rules; the following one has them.
 - **`Stop`** — turn-boundary hook; reports the Stop event to core and runs the
   working-set turn boundary, then returns `{}`.
 

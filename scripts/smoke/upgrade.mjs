@@ -347,7 +347,7 @@ function neverWithoutRules(s, a) {
 }
 
 /** A second pinned rule, for `retire`. */
-async function addRetiring(p) {
+export async function addRetiring(p) {
   const word = marker('rule')
   const id = await saveMemory(state.client, p, 'rule', steadyText(word), {
     metadata: { pinned: true }
@@ -356,7 +356,7 @@ async function addRetiring(p) {
 }
 
 /** Archives that rule: no write may leave it in the session file. */
-async function retire(p) {
+export async function retire(p) {
   if (p.gone) return
   await state.client.call('neurostrata_archive_memory', {
     namespace: p.ns,
@@ -427,6 +427,28 @@ export const upgradeChecks = {
   }
 }
 
+/** The first snapshot puts the new plugin where Hermes looks for one, and
+ *  takes away what the older release installed for Hermes. */
+async function newHermesPlugin(p) {
+  await state.client.call('neurostrata_get_snapshot', {
+    namespace: p.ns,
+    project_root: p.dir
+  })
+  const at = (...parts) => path.join(p.dir, ...parts)
+  const plugin = (file) => at('.hermes/plugins/neurostrata', file)
+  for (const file of ['plugin.yaml', '__init__.py', 'dist/bridge.mjs'])
+    need(fs.existsSync(plugin(file)), `the snapshot installed no ${file}`)
+  need(
+    isNewBundle(fs.readFileSync(plugin('dist/bridge.mjs'), 'utf8')),
+    "the Hermes plugin is not the new program's"
+  )
+  for (const old of [
+    '.hermes/plugins/neurostrata.json',
+    '.NeuroStrata/plugins/hermes/dist/index.js'
+  ])
+    need(!fs.existsSync(at(old)), `the older release's ${old} is still there`)
+}
+
 /** The session file after an upgrade, for the plugins no session here runs:
  *  only the program under test reads and writes the files. */
 export async function upgradeFiles() {
@@ -443,7 +465,7 @@ export async function upgradeFiles() {
   try {
     await daemon.adopt(home, bin)
     const projects = []
-    for (const harness of ['openclaw']) {
+    for (const harness of ['hermes', 'openclaw']) {
       const p = await makeProject(state.client, `${harness}-files`, { harness })
       await addRetiring(p)
       await state.client.call('neurostrata_get_snapshot', {
@@ -471,6 +493,15 @@ export async function upgradeFiles() {
       // would hide a refresh that only a new text brings.
       await retire(p)
       const now = installedState(p, harness)
+      if (harness === 'hermes') {
+        // The older plugin is no longer shipped, so no write refreshes it.
+        rightLines(now, [p.rule], `${harness}: after the first write`)
+        await correctRule(p, word, 'corrected after an upgrade')
+        await newHermesPlugin(p)
+        const last = installedState(p, harness)
+        rightLines(last, words, `${harness}: after the snapshot`)
+        continue
+      }
       need(
         now.bundle !== before.bundle,
         `the first write left the older ${harness} plugin in place`

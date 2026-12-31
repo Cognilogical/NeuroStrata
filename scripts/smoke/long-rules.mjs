@@ -7,11 +7,15 @@ import { clean } from './first.mjs'
 import { caseProject } from './shared.mjs'
 
 /** The two rules' sizes. A tool hook carries 10,000 characters in Claude Code,
- *  7,500 bytes in Codex and 10,240 characters in Copilot CLI. */
+ *  7,500 bytes in Codex, 10,240 characters in Copilot CLI, 10,000 in Hermes
+ *  and 16,000 in Muse Code. */
 const SIZES = {
   claude: [12_000, 8_000],
   codex: [9_000, 7_000],
-  copilot: [12_000, 8_000]
+  copilot: [12_000, 8_000],
+  // Hermes cuts longer text, Muse Code drops it without a word.
+  hermes: [12_000, 8_000],
+  muse: [18_000, 12_000]
 }
 
 /** A pinned rule whose id begins as `start` says. Rules are handed out in the
