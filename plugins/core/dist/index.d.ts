@@ -386,6 +386,9 @@ export declare class NeuroStrataMCPClient {
     private queueRoot;
     /** The queue may hold a report that no flush is sending. */
     private flushDue;
+    /** Sessions and agents this process works for: those whose reports it queued
+     *  and those that its calls named. */
+    private readonly hosted;
     /** Reports sent but not answered yet, by id. */
     private readonly sending;
     /** Reports not to send again before `retryOtherReports`, by id: those that
@@ -428,6 +431,9 @@ export declare class NeuroStrataMCPClient {
     waitForStart(background?: boolean): Promise<boolean>;
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
+    /** Notes whom this process works for. A start that waited for one of them can
+     *  go out now. */
+    private host;
     /** Flush queued reports for watched folder, those of the sessions or agents
      *  in `callers` first; false if any remain. Does not wait for a flush that
      *  runs already. */

@@ -3035,8 +3035,6 @@ interface PendingSessionEvent {
    *  ever flushed with the token (and endpoint) that queued it — never
    *  under another client's authority. */
   auth?: string
-  /** The harness that queued it. */
-  harness?: string
 }
 
 /** The binding of a daemon client: a hash of its endpoint and token. A
@@ -3142,9 +3140,17 @@ function bodyAtAge(
   return { ...reset, recall_only: true }
 }
 
-const isQueuedReport = (e: unknown): e is PendingSessionEvent =>
-  typeof asRecord(e).at === 'number' &&
-  typeof asRecord(asRecord(e).body).session_id === 'string'
+/** Whether an entry is a report that the daemon takes: it skips one without
+ *  these fields. */
+function isQueuedReport(e: unknown): e is PendingSessionEvent {
+  const { at, body } = asRecord(e)
+  const { namespace, session_id, folder, kind } = asRecord(body)
+  return (
+    typeof at === 'number' &&
+    [namespace, session_id, folder].every((v) => asString(v)) &&
+    /^(start|end|compact)$/.test(asString(kind) ?? '')
+  )
+}
 
 /** Live pending reports, oldest first; respects ownership/cap/pair/future-skew rules. */
 function livePendingEvents(
@@ -3238,7 +3244,6 @@ function enqueuePendingSessionEvent(
   }
   if (transcriptPath) entry.transcript_path = transcriptPath
   if (auth) entry.auth = auth
-  if (activeHarnessName) entry.harness = activeHarnessName
   let kept = false
   const saved = mutateSessionFileLocked(
     projectRoot,
@@ -3325,13 +3330,17 @@ function dropPendingSessionEvent(
     sessionStatePath(projectRoot),
     (current) => {
       if (current === null || !('pending_events' in current)) return undefined
-      const rest = livePendingEvents(
-        current.pending_events,
+      const queued = current.pending_events
+      const rest: unknown[] = livePendingEvents(
+        queued,
         now,
         Number.POSITIVE_INFINITY,
         id,
         owned
       )
+      // A damaged entry can be a reset, so it has to stay visible.
+      if (Array.isArray(queued))
+        rest.push(...queued.filter((e) => !isQueuedReport(e)))
       if (rest.length > 0) return { ...current, pending_events: rest }
       const { pending_events: _done, ...state } = current
       return state
@@ -3510,6 +3519,9 @@ export class NeuroStrataMCPClient {
   private queueRoot: string | null = null
   /** The queue may hold a report that no flush is sending. */
   private flushDue = false
+  /** Sessions and agents this process works for: those whose reports it queued
+   *  and those that its calls named. */
+  private readonly hosted = new Set<string>()
   /** Reports sent but not answered yet, by id. */
   private readonly sending = new Map<string, Promise<SessionEventResult>>()
   /** Reports not to send again before `retryOtherReports`, by id: those that
@@ -3597,12 +3609,23 @@ export class NeuroStrataMCPClient {
     return advisory
   }
 
+  /** Notes whom this process works for. A start that waited for one of them can
+   *  go out now. */
+  private host(ids: (string | null | undefined)[]): void {
+    for (const id of ids)
+      if (id && !this.hosted.has(id)) {
+        this.hosted.add(id)
+        this.flushDue = true
+      }
+  }
+
   /** Flush queued reports for watched folder, those of the sessions or agents
    *  in `callers` first; false if any remain. Does not wait for a flush that
    *  runs already. */
   async flushWatchedSessionEvents(
     ...callers: (string | null | undefined)[]
   ): Promise<boolean> {
+    this.host(callers)
     if (this.queueRoot === null || !this.flushDue) return true
     if (hookReplyIsOut) return false
     const flush = this.sendQueuedReports(this.queueRoot, callers)
@@ -3614,6 +3637,7 @@ export class NeuroStrataMCPClient {
    *  not wait for it when the last report got no answer in time: every model
    *  call would wait that long again. */
   async flushOwnSessionEvents(sessionId: string): Promise<void> {
+    this.host([sessionId])
     if (this.queueRoot === null || !this.flushDue) return
     const own = [sessionId]
     const flush = this.sendQueuedReports(this.queueRoot, own, undefined, true)
@@ -3861,6 +3885,7 @@ export class NeuroStrataMCPClient {
       event_id: rawBody.event_id || randomUUID()
     }
     const { event_id: id, session_id: session } = body
+    this.host([session])
     const now = Date.now()
     const auth = sessionEventAuthBinding(this.endpoint, this.token)
     const save = (cap: number) =>
@@ -3960,6 +3985,7 @@ export class NeuroStrataMCPClient {
     projectRoot: string,
     ...callers: (string | null | undefined)[]
   ): Promise<boolean> {
+    this.host(callers)
     this.retryOtherReports()
     return (await this.sendQueuedReports(projectRoot, callers)) === 'sent'
   }
@@ -4006,36 +4032,28 @@ export class NeuroStrataMCPClient {
       for (const e of queued.filter(isOwn))
         for (const id of reportSessions(e.body)) own.add(id)
     }
-    // The process of one hook can't show another session's handoff note, so a
-    // start that can still bring one waits for its own session. It does not
-    // when it moves claims, or when a later report must not overtake it.
-    // Nor can a long-lived host show the note of another harness's session.
-    const ownHarness = activeHarnessName ?? undefined
-    const keepsNote = (
-      { at, body, harness }: PendingSessionEvent,
-      k: number
-    ): boolean =>
-      (deferReplyConfirmations || (harness ?? ownHarness) !== ownHarness) &&
+    // Only the process that a session runs in, or a hook of it, can show its
+    // handoff note, so a start that can still bring one waits for that. It does
+    // not when it moves claims, or when a later report must not overtake it.
+    const keepsNote = ({ at, body }: PendingSessionEvent, k: number): boolean =>
+      !this.hosted.has(body.session_id) &&
       body.kind === 'start' &&
       !body.replaces &&
       !bodyAtAge({ at, body }, now)?.recall_only &&
       !queued
         .slice(k + 1)
         .some((later) => reportSessions(later.body).includes(body.session_id))
-    const others = ownOnly
-      ? []
-      : queued.filter((e, k) => !isOwn(e) && !keepsNote(e, k))
+    const others = queued.filter((e, k) => !isOwn(e) && !keepsNote(e, k))
     const mine = queued.filter(isOwn)
-    // An unread queue may still hold a reset, and a call that names no session
-    // may have left this one's start.
+    // An unread queue may still hold a reset. A start that waits needs no
+    // further flush: `host` asks for one when its session comes.
     this.queueRoot = projectRoot
-    this.flushDue =
-      pending === null || mine.length + others.length < queued.length
+    this.flushDue = pending === null || (ownOnly && others.length > 0)
     // Only reports queued under this client's authority go out with its
     // token (P2-11): a planted or missing-auth entry is never delivered by a
     // tokened client. Legacy no-auth entries are accepted only for no-token
     // clients (cannot bypass a real token binding).
-    for (const e of [...mine, ...others]) {
+    for (const e of ownOnly ? mine : [...mine, ...others]) {
       if (startsKept.has(e.id) && noteWaits(e.body.session_id)) {
         this.flushDue = true
         return isOwn(e) ? 'own' : 'others'
