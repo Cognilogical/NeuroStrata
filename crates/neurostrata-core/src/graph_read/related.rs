@@ -566,6 +566,7 @@ pub struct QueryBudget {
     pub deadline: Instant,
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for QueryBudget {
     fn default() -> Self {
         Self {
@@ -798,8 +799,10 @@ mod closure_tests {
                 valid_to: 0,
             },
         ];
-        let mut budget = QueryBudget::default();
-        budget.max_hops = 1;
+        let budget = QueryBudget {
+            max_hops: 1,
+            ..Default::default()
+        };
         let result = closure_governs("A", &edges, &budget);
         assert!(result.truncated);
         assert_eq!(result.items, vec!["A", "B"]);

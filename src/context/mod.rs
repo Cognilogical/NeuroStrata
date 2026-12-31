@@ -10,16 +10,20 @@
 //! the server can never disagree about what was planned.
 
 pub mod delivered;
-pub mod freshness;
-pub mod model;
-pub mod plan;
-pub mod render;
-pub mod service;
-pub mod source;
 
-pub use self::model::{ContextItem, CONTEXT_PLAN_SCHEMA_VERSION};
+pub use neurostrata_core::context::freshness;
+pub use neurostrata_core::context::model;
+#[allow(unused_imports)]
+pub use neurostrata_core::context::plan;
+#[allow(unused_imports)]
+pub use neurostrata_core::context::render;
+#[allow(unused_imports)]
+pub use neurostrata_core::context::service;
+pub use neurostrata_core::context::source;
+
+pub use neurostrata_core::context::render_plan_text;
+pub use neurostrata_core::context::Budget;
+pub use neurostrata_core::context::ContextService;
+pub use neurostrata_core::context::{ContextItem, CONTEXT_PLAN_SCHEMA_VERSION};
 #[cfg(test)]
-pub use self::model::{ContextRequest, EgressPolicy, SourceIdentity};
-pub use self::plan::Budget;
-pub use self::render::render as render_plan_text;
-pub use self::service::ContextService;
+pub use neurostrata_core::context::{ContextRequest, EgressPolicy, SourceIdentity};

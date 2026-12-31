@@ -4,7 +4,12 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { RunManifest, markerKind, scenarioKey } from './smoke-manifest.mjs'
+import {
+  RunManifest,
+  harnessRecord,
+  markerKind,
+  scenarioKey
+} from './smoke-manifest.mjs'
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'smoke-manifest-'))
 const read = (dir) =>
@@ -135,4 +140,28 @@ test('end records the capture line count', () => {
   started(dir).end('complete', { captureLines: 7 })
   assert.equal(read(dir).capture_lines, 7)
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('end records the failed checks', () => {
+  const dir = tmp()
+  started(dir).end('complete', { failedChecks: ['claude rules'] })
+  assert.deepEqual(read(dir).failed_checks, ['claude rules'])
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a harness record names the prefix its check lines use', () => {
+  const opencode = { name: 'opencode', pkg: 'opencode-ai@1.2.3' }
+  const code = {
+    name: 'opencode-code',
+    pkg: 'opencode-ai@1.2.3',
+    sameInstallAs: opencode
+  }
+  assert.deepEqual(harnessRecord(code), {
+    name: 'opencode',
+    package: 'opencode-ai',
+    version: '1.2.3',
+    mode: 'code',
+    checks: 'opencode-code'
+  })
+  assert.equal(harnessRecord(opencode).checks, 'opencode')
 })

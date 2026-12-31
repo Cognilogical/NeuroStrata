@@ -5,6 +5,9 @@ import http from 'node:http'
 import path from 'node:path'
 import { redactForDisk } from './smoke-capture.mjs'
 
+/** The capture kind of a request refused at the capture limit; the page
+ *  script reads the same constant. */
+export const REFUSED_KIND = 'refused'
 export const MAX_REQUESTS = 200
 export const MAX_REQUEST_BYTES = 4 * 1024 * 1024
 export const MAX_CAPTURE_BYTES = 200 * 1024 * 1024
@@ -147,7 +150,7 @@ export class Model {
     } catch {}
     const capId = seen(
       !served
-        ? 'refused'
+        ? REFUSED_KIND
         : this.compacting
           ? 'summary'
           : (peek?.tools ?? []).length > 0
