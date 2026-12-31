@@ -94,8 +94,8 @@ session_id || "\0" || canonical_root || "\0" || issued_at`, where
   folder evidence from the anonymous bypass — replace it with verified
   attestation. An anonymous caller with a planted, unattested file cannot end
   a victim's claims even when the victim has live claims.
-- Compact: no identity gate exists; it relies on the attestation-aware
-  mutation gate only. Admin/owner can still act through the held-claim path.
+- Compact: the same identity gate as End applies: admin/owner, the
+  session's own principal, or a valid daemon attestation for the session.
 - Legacy files without `session_attestation`: fail closed for anonymous
   End/Compact. Automatic migration on the next daemon session-file write.
   Document this in the PR body; do not weaken the gate for legacy rows.
