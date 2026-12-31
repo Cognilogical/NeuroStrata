@@ -6027,9 +6027,11 @@ mod tests {
                 let reply = with_authenticated_admin_transport(handle_http_sparql(
                     State(state),
                     headers,
+                    // Every caller asks for admin; only an admin base gets it.
                     Json(serde_json::json!({
                         "query": "SELECT DISTINCT ?s WHERE { ?s ?p ?o }",
                         "namespace": namespace,
+                        "principal": "admin",
                     })),
                 ))
                 .await;
