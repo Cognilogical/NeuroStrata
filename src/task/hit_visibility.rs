@@ -34,9 +34,10 @@ pub(super) fn rule_hit_is_visible(
 /// task search runs as `admin`, so a readable hit can arrive through a
 /// restricted row, and its path would name that row's id. Every graph node is
 /// a memory row (file and code nodes are structural rows), and a path can
-/// cross into a namespace this read does not cover, so an id not found in the
-/// task's namespace or `global` drops its path, and a failed read drops every
-/// path that names any row, the hit's own id included.
+/// cross into a namespace this read does not cover, so an id other than the
+/// hit's own that is not found in the task's namespace or `global` drops its
+/// path, and a failed read drops every path that names any row, the hit's own
+/// id included.
 pub(super) async fn drop_unreadable_evidence(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -268,11 +269,10 @@ mod tests {
 
     /// A failed lookup keeps no path at all, not even one that names only the
     /// hit's own id: a restricted row elsewhere may share that id. An id that
-    /// the lookup finds nowhere is not admitted either
-    /// when it names another row (a hit's own id, which passed the caller's
-    /// check, stays unless a row with it was read and refused).
+    /// the lookup finds nowhere is not admitted either, when it names
+    /// another row.
     #[tokio::test]
-    async fn a_failed_or_empty_lookup_keeps_no_evidence_path() {
+    async fn a_failed_lookup_or_another_missing_id_keeps_no_path() {
         let mock = Arc::new(crate::guard::testkit::MockStore::new());
         mock.init("VisNs").await.expect("init");
         let store: Arc<dyn VectorStore> = mock.clone();
@@ -303,8 +303,15 @@ mod tests {
         .await;
         let text = serde_json::to_string(&missing[0].evidence).expect("serialize");
         assert!(!text.contains("never-stored"), "missing id kept: {text}");
-        // A successful lookup that finds no row with the hit's own id keeps
-        // the path: the hit itself already passed the caller's check.
+    }
+
+    /// A lookup that runs but finds no row with the hit's own id keeps the
+    /// path: the hit itself already passed the caller's check.
+    #[tokio::test]
+    async fn an_own_id_found_nowhere_keeps_its_path() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.init("VisNs").await.expect("init");
+        let store: Arc<dyn VectorStore> = mock.clone();
         let mut ghost = vec![hit_via("ghost", "ghost")];
         drop_unreadable_evidence(
             &store,
