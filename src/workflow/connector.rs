@@ -65,27 +65,62 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// multi-commit work. `None` means "no committed range is knowable here";
 /// callers fall back to the uncommitted (porcelain) set only.
 pub(crate) fn committed_diff_range(root: &Path) -> Option<String> {
-    let merge_base = run_git(root, &["merge-base", "refs/remotes/origin/main", "HEAD"])
+    committed_diff_range_at(root, "HEAD", None)
+}
+
+/// [`committed_diff_range`] anchored on `rev` instead of HEAD: the pre-push
+/// hook gates each pushed commit, which need not be checked out (#1076).
+/// `branch` names the pushed local branch, whose upstream (`<branch>@{u}`)
+/// stands in for HEAD's `@{u}`; without it a non-HEAD `rev` has no upstream
+/// step.
+pub(crate) fn committed_diff_range_at(
+    root: &Path,
+    rev: &str,
+    branch: Option<&str>,
+) -> Option<String> {
+    let merge_base = run_git(root, &["merge-base", "refs/remotes/origin/main", rev])
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if let Some(base) = merge_base {
-        return Some(format!("{base}..HEAD"));
+        return Some(format!("{base}..{rev}"));
     }
-    let resolves = |rev: &str| {
-        run_git(root, &["rev-parse", "--verify", "--quiet", rev])
+    let resolves = |r: &str| {
+        run_git(root, &["rev-parse", "--verify", "--quiet", r])
             .map(|o| o.status.success())
             .unwrap_or(false)
     };
-    if resolves("@{u}") {
-        return Some("@{u}..HEAD".to_string());
+    let upstream = match branch {
+        // `<branch>@{u}` takes the short name: git does not resolve
+        // `refs/heads/<branch>@{u}`.
+        Some(b) => Some(format!("{b}@{{u}}")),
+        None if rev == "HEAD" => Some("@{u}".to_string()),
+        None => None,
+    };
+    if let Some(up) = upstream.filter(|u| resolves(u)) {
+        return Some(format!("{up}..{rev}"));
     }
     // No merge base (a shallow or unrelated history may lack one) and no
-    // upstream: compare origin/main's tree with HEAD, as before this range
-    // change. A two-dot diff of two commits compares their trees and needs no
-    // shared history.
-    resolves("refs/remotes/origin/main").then(|| "refs/remotes/origin/main..HEAD".to_string())
+    // upstream: compare origin/main's tree with the commit, as before this
+    // range change. A two-dot diff of two commits compares their trees and
+    // needs no shared history.
+    resolves("refs/remotes/origin/main").then(|| format!("refs/remotes/origin/main..{rev}"))
+}
+
+/// The paths a committed range changes, or None when git could not list
+/// them. `--no-renames`: a rename reports both its old and new path, so a
+/// watched file renamed away still counts.
+pub(crate) fn committed_changed_paths(root: &Path, range: &str) -> Option<Vec<String>> {
+    let out = run_git(root, &["diff", "--name-only", "--no-renames", "-z", range])
+        .filter(|o| o.status.success())?;
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .map(normalize_path)
+            .filter(|p| !p.is_empty())
+            .collect(),
+    )
 }
 
 /// A path from NUL-delimited Git output (`-z`): never quoted, and with
@@ -161,19 +196,7 @@ impl WorkflowConnector for GitWorkflowConnector {
         // committed_diff_range): a clean/committed checkout — CI, a merged
         // PR, the strict task gate — must not report an empty changed set.
         if let Some(range) = committed_diff_range(root) {
-            // --no-renames: a rename reports both its old and new path, so a
-            // watched file renamed away still counts as changed.
-            if let Some(out) = run_git(root, &["diff", "--name-only", "--no-renames", "-z", &range])
-            {
-                if out.status.success() {
-                    for line in String::from_utf8_lossy(&out.stdout).split('\0') {
-                        let norm = normalize_path(line);
-                        if !norm.is_empty() {
-                            paths.insert(norm);
-                        }
-                    }
-                }
-            }
+            paths.extend(committed_changed_paths(root, &range).unwrap_or_default());
         }
         if let Some(out) = run_git(root, &["status", "--porcelain", "--no-renames", "-z"]) {
             if out.status.success() {
