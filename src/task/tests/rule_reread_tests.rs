@@ -1694,3 +1694,56 @@ fn one_failed_session_file_read_never_clears_a_live_claim() {
         assert!(fired >= 3, "only {fired} reads were exercised");
     });
 }
+
+fn plain_golden(id: &str) -> GoldenRule {
+    GoldenRule {
+        namespace: "global".to_string(),
+        rule: SearchResult {
+            id: id.to_string(),
+            score: 0.0,
+            payload: MemoryPayload {
+                content: format!("rule {id}"),
+                user_id: "kenton".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({}),
+            },
+            evidence: None,
+        },
+    }
+}
+
+/// A source list that names rules left out while no notice follows the
+/// rule lines is left out, as its reader would refuse it; one with the
+/// notice is kept.
+#[test]
+fn a_source_list_naming_rules_left_out_with_no_notice_is_left_out() {
+    let rules = [plain_golden("r-a"), plain_golden("r-b")];
+    let a = "[rule] r-a: rule r-a".to_string();
+    assert!(rule_reread::sources_value(&rules, &[]).is_none());
+    assert!(rule_reread::sources_value(&rules, std::slice::from_ref(&a)).is_none());
+    let notice = golden_rules_short_notice(1);
+    assert!(rule_reread::sources_value(&rules, &[a.clone(), notice]).is_some());
+    let both = [a, "[rule] r-b: rule r-b".to_string()];
+    assert!(rule_reread::sources_value(&rules, &both).is_some());
+}
+
+/// Kept rule lines with no room even for the count-only notice: the list is
+/// left empty and the caller is told to leave the sources out.
+#[test]
+fn kept_lines_with_no_room_for_the_notice_write_no_notice() {
+    let mut lines = vec![json!("[rule] r-a: rule r-a"), json!("[rule] r-b: rule r-b")];
+    let mut sources = vec![
+        json!({ "namespace": "global", "id": "r-a", "type": "rule", "line": 0 }),
+        json!({ "namespace": "global", "id": "r-b", "type": "rule", "line": 1 }),
+    ];
+    assert!(!rule_reread::fit_kept_lines(&mut lines, &mut sources, 5));
+    assert!(lines.is_empty(), "{lines:?}");
+    let mut lines = vec![json!("[rule] r-a: rule r-a")];
+    let mut sources =
+        vec![json!({ "namespace": "global", "id": "r-a", "type": "rule", "line": 0 })];
+    assert!(rule_reread::fit_kept_lines(&mut lines, &mut sources, 4096));
+    assert_eq!(lines.len(), 1);
+}

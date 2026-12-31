@@ -804,3 +804,46 @@ fn latest_session_handoff_note_picks_handoff_but_skips_replacement() {
         Some("Next: run the parser tests")
     );
 }
+
+/// A room the count-only notice fills exactly keeps the notice, so no rule
+/// is left out unnamed; one byte less holds no notice, and the rules that
+/// fit stay.
+#[test]
+fn session_start_keeps_a_notice_that_fills_the_room_exactly() {
+    let rules = [rule("a", "small one"), rule("b", &"y".repeat(40))];
+    let exact = golden_rules_short_notice(1).len() + 1;
+    let lines = session_start_rules_within(&rules, exact);
+    let used: usize = lines.iter().map(|l| l.len() + 1).sum();
+    assert!(used <= exact, "{used} > {exact}: {lines:?}");
+    assert_eq!(
+        lines,
+        vec![golden_rules_short_notice(2)],
+        "every rule left out is named: {lines:?}"
+    );
+    let short = session_start_rules_within(&rules, exact - 1);
+    let used: usize = short.iter().map(|l| l.len() + 1).sum();
+    assert!(used < exact, "{used} >= {exact}: {short:?}");
+    assert_eq!(
+        short,
+        vec!["[rule] a: small one".to_string()],
+        "one byte short, no notice fits and the rule that fits stays"
+    );
+}
+
+/// At the room the count-only notice fills exactly, leaving a tenth rule
+/// out makes the notice a byte too long for it: the earlier packing stays,
+/// so the rule that fits is kept rather than lost with the notice.
+#[test]
+fn session_start_keeps_the_fitting_rule_when_a_tenth_left_out_rule_outgrows_the_room() {
+    let mut rules = vec![rule("a", "small one")];
+    for id in ["b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+        rules.push(rule(id, &"y".repeat(40)));
+    }
+    let exact = golden_rules_short_notice(1).len() + 1;
+    assert_eq!(golden_rules_short_notice(9).len() + 1, exact);
+    assert_eq!(golden_rules_short_notice(10).len() + 1, exact + 1);
+    let lines = session_start_rules_within(&rules, exact);
+    let used: usize = lines.iter().map(|l| l.len() + 1).sum();
+    assert!(used <= exact, "{used} > {exact}: {lines:?}");
+    assert_eq!(lines, vec!["[rule] a: small one".to_string()]);
+}

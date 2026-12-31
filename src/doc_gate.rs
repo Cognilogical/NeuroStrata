@@ -207,6 +207,73 @@ fn rename_source(root: &Path, range: &str, rel_path: &str) -> Option<String> {
         .map(|record| record[1].to_string())
 }
 
+/// The commit a pushed ref points at, and its local branch: the pre-push
+/// hook gates each pushed ref, not the checkout (#1076). With one, the doc
+/// gate reads only the committed range ending at `rev`, so an uncommitted
+/// edit no longer satisfies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateRev {
+    pub rev: String,
+    pub branch: Option<String>,
+}
+
+impl GateRev {
+    /// The committed range ending at `rev`, both ends as commit ids. Resolved
+    /// once per evaluation: a ref such as origin/main can move while the gate
+    /// runs, and every read must see the same range.
+    fn range(&self, root: &Path) -> Option<String> {
+        let range = crate::workflow::connector::committed_diff_range_at(
+            root,
+            &self.rev,
+            self.branch.as_deref(),
+        )?;
+        let (base, tip) = range.split_once("..")?;
+        let commit = |r: &str| {
+            let spec = format!("{r}^{{commit}}");
+            git_stdout(root, &["rev-parse", "--verify", "--quiet", &spec])
+                .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        Some(format!("{}..{}", commit(base)?, commit(tip)?))
+    }
+}
+
+/// The added lines of a watched file within `range` (from [`GateRev::range`])
+/// only; the whole file at `rev` when git cannot show that diff.
+fn committed_added_lines(root: &Path, rel_path: &str, at: &GateRev, range: Option<&str>) -> String {
+    if let Some(range) = range {
+        let source = rename_source(root, range, rel_path);
+        // --text: a file git takes for binary still shows its added lines;
+        // no external diff tool or textconv filter may rewrite them.
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--text",
+            "-U0",
+            "-M",
+            range,
+            "--",
+        ];
+        args.extend(source.as_deref());
+        args.push(rel_path);
+        if let Some(out) = git_stdout(root, &args) {
+            return String::from_utf8_lossy(&out)
+                .lines()
+                .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                .map(|l| &l[1..])
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    let spec = format!("{}:{}", at.rev, rel_path);
+    git_stdout(root, &["show", &spec])
+        .map(|out| String::from_utf8_lossy(&out).into_owned())
+        .unwrap_or_default()
+}
+
 fn watched_added_lines(root: &Path, rel_path: &str) -> String {
     if root.join(".git").exists() {
         let tracked = git_stdout(
@@ -266,37 +333,277 @@ pub fn evaluate_doc_gate(
     root: &Path,
     changed_paths_override: Option<Vec<String>>,
 ) -> DocGateReport {
+    evaluate_doc_gate_at(root, changed_paths_override, None)
+}
+
+/// [`evaluate_doc_gate`] for a pushed commit: with `at`, the changed set and
+/// the added lines come only from the committed range ending at `at.rev`
+/// (no `git status`, no working-tree diff), and every file check (manifest,
+/// docs layout, tier files, target docs) runs on a copy of that commit's
+/// `docs/` folder, so the checkout's own docs never count.
+pub fn evaluate_doc_gate_at(
+    root: &Path,
+    changed_paths_override: Option<Vec<String>>,
+    at: Option<&GateRev>,
+) -> DocGateReport {
+    let Some(at) = at else {
+        return evaluate_docs(root, root, changed_paths_override, None);
+    };
+    let refuse = |detail: String| {
+        use crate::workflow::connector::WorkflowConnector as _;
+        DocGateReport {
+            passed: false,
+            connector_id: crate::workflow::connector::GitWorkflowConnector
+                .connector_id()
+                .to_string(),
+            checked_tiers: 0,
+            checked_rules: 0,
+            changed_paths: Vec::new(),
+            violations: vec![DocViolation {
+                rule_id: "pushed_ref".to_string(),
+                kind: "docs_unreadable".to_string(),
+                path: at.rev.clone(),
+                detail,
+            }],
+        }
+    };
+    let not_applicable = || {
+        use crate::workflow::connector::WorkflowConnector as _;
+        DocGateReport {
+            passed: true,
+            connector_id: crate::workflow::connector::GitWorkflowConnector
+                .connector_id()
+                .to_string(),
+            checked_tiers: 0,
+            checked_rules: 0,
+            changed_paths: Vec::new(),
+            violations: Vec::new(),
+        }
+    };
+    // The doc gate applies only to a commit that carries a manifest.
+    let (copy, symlinks) = match committed_docs_copy(root, &at.rev) {
+        Ok(Some(copy)) => copy,
+        Ok(None) => return not_applicable(),
+        Err(detail) => return refuse(detail),
+    };
+    if symlinks.is_empty() && !copy.path().join("docs").join("manifest.json").is_file() {
+        return not_applicable();
+    }
+    if let Some(link) = symlinks.first() {
+        return refuse(format!(
+            "'{link}' at {} is a symlink; the doc check does not follow symlinks in a pushed commit: commit the file itself",
+            at.rev
+        ));
+    }
+    let mut report = evaluate_docs(root, copy.path(), changed_paths_override, Some(at));
+    // Report paths as the repository's, not the temporary copy's.
+    let copy_prefix = copy.path().to_string_lossy().to_string();
+    let root_prefix = root.to_string_lossy().to_string();
+    for v in &mut report.violations {
+        if let Some(rest) = v.path.strip_prefix(&copy_prefix) {
+            v.path = format!("{root_prefix}{rest}");
+        }
+    }
+    report
+}
+
+/// A temporary folder holding `rev`'s committed `docs/` tree. A file is
+/// copied as is and a submodule becomes an empty folder, so the layout checks
+/// still see it. A symlink is not followed (following one inside a commit has
+/// many cases: folders, links out of the repository, git errors; main's docs
+/// tree has none): its path is returned so the caller can refuse it when the
+/// doc gate applies. Err names what git could not do.
+fn committed_docs_copy(
+    root: &Path,
+    rev: &str,
+) -> Result<Option<(tempfile::TempDir, Vec<String>)>, String> {
+    let listing = git_stdout(
+        root,
+        &["ls-tree", "-r", "-z", "--full-tree", rev, "--", "docs"],
+    )
+    .ok_or_else(|| format!("git could not list docs/ at {rev}"))?;
+    // The doc gate applies only to a commit with a manifest (a symlinked one,
+    // or `docs` itself a symlink, counts and is refused by the caller): skip
+    // the copy for any other commit.
+    let has_manifest = listing.split(|b| *b == 0).any(|r| {
+        let r = String::from_utf8_lossy(r);
+        match r.split_once('\t') {
+            Some((_, "docs/manifest.json")) => true,
+            Some((meta, "docs")) => meta.starts_with("120000 "),
+            _ => false,
+        }
+    });
+    if !has_manifest {
+        return Ok(None);
+    }
+    let dir = tempfile::tempdir().map_err(|e| format!("no temporary folder for docs/: {e}"))?;
+    let mut blobs: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut symlinks: Vec<String> = Vec::new();
+    for record in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let record = String::from_utf8_lossy(record);
+        let Some((meta, path)) = record.split_once('\t') else {
+            return Err(format!("unreadable docs/ listing at {rev}"));
+        };
+        let rel = Path::new(path);
+        if rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("unsafe path '{path}' in docs/ at {rev}"));
+        }
+        let dest = dir.path().join(rel);
+        let mut meta = meta.split(' ');
+        let (mode, kind, sha) = (meta.next(), meta.next(), meta.next());
+        match (mode, kind, sha) {
+            (Some("120000"), _, _) => symlinks.push(path.to_string()),
+            (_, Some("blob"), Some(sha)) => blobs.push((sha.to_string(), dest)),
+            (_, Some("commit"), _) => {
+                std::fs::create_dir_all(&dest).map_err(|e| format!("copying '{path}': {e}"))?
+            }
+            _ => return Err(format!("unreadable docs/ entry '{path}' at {rev}")),
+        }
+    }
+    write_blobs(root, &blobs).ok_or_else(|| format!("could not copy docs/ at {rev}"))?;
+    Ok(Some((dir, symlinks)))
+}
+
+/// Writes each blob to its path, reading them all through one `git cat-file
+/// --batch` and writing each as it arrives; None when git fails or a blob is
+/// missing.
+fn write_blobs(root: &Path, blobs: &[(String, std::path::PathBuf)]) -> Option<()> {
+    use std::io::{BufRead, Read, Write};
+    if blobs.is_empty() {
+        return Some(());
+    }
+    // The ids go in through a temporary file, so git can answer while it
+    // reads them without a pipe filling up on either side.
+    let mut ids = tempfile::tempfile().ok()?;
+    for (sha, _) in blobs {
+        writeln!(ids, "{sha}").ok()?;
+    }
+    std::io::Seek::rewind(&mut ids).ok()?;
+    let mut child = std::process::Command::new("git")
+        .args(["cat-file", "--batch"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::from(ids))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = std::io::BufReader::new(child.stdout.take()?);
+    let mut ok = true;
+    for (_, dest) in blobs {
+        let mut header = String::new();
+        if out.read_line(&mut header).is_err() {
+            ok = false;
+            break;
+        }
+        let mut fields = header.split_whitespace();
+        let (_sha, kind, size) = (fields.next(), fields.next(), fields.next());
+        let size = match (kind, size.and_then(|s| s.parse::<u64>().ok())) {
+            (Some("blob"), Some(size)) => size,
+            _ => {
+                ok = false;
+                break;
+            }
+        };
+        let written = dest
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::File::create(dest))
+            .and_then(|mut file| std::io::copy(&mut (&mut out).take(size), &mut file));
+        let mut newline = [0u8; 1];
+        if !matches!(written, Ok(n) if n == size) || out.read_exact(&mut newline).is_err() {
+            ok = false;
+            break;
+        }
+    }
+    if !ok {
+        let _ = child.kill();
+    }
+    let exited = child.wait().ok().map(|s| s.success()).unwrap_or(false);
+    (ok && exited).then_some(())
+}
+
+/// The doc gate proper. `root` is the git repository (changed set, added
+/// lines); `files_root` holds the `docs/` folder the file checks read: the
+/// checkout itself, or a copy of a pushed commit's docs.
+fn evaluate_docs(
+    root: &Path,
+    files_root: &Path,
+    changed_paths_override: Option<Vec<String>>,
+    at: Option<&GateRev>,
+) -> DocGateReport {
     // The doc gate is a trust-bearing consumer (PR #206 V-3): its changed
     // set must be observed by the Git connector, never declared by a
     // repo-supplied manifest connector.
     use crate::workflow::connector::WorkflowConnector as _;
     let connector = crate::workflow::connector::GitWorkflowConnector;
-    let changed_paths = changed_paths_override.unwrap_or_else(|| connector.changed_paths(root));
-
     let mut violations: Vec<DocViolation> = Vec::new();
+    // Resolved once, so the changed set and the added lines read one range.
+    let at_range = at.and_then(|at| at.range(root));
+    let changed_paths = match (changed_paths_override, at) {
+        (Some(paths), _) => paths,
+        (None, None) => connector.changed_paths(root),
+        (None, Some(at)) => match at_range.as_deref() {
+            Some(range) => {
+                match crate::workflow::connector::committed_changed_paths(root, range) {
+                    Some(paths) => paths,
+                    None => {
+                        // git could not list the commit's changes: refuse rather
+                        // than pass on an empty changed set.
+                        violations.push(DocViolation {
+                            rule_id: "pushed_ref".to_string(),
+                            kind: "changed_set_unreadable".to_string(),
+                            path: at.rev.clone(),
+                            detail: format!("git could not list the changes in {range}"),
+                        });
+                        Vec::new()
+                    }
+                }
+            }
+            None => {
+                // No committed range is knowable for this commit: refuse
+                // rather than pass on an empty changed set.
+                violations.push(DocViolation {
+                    rule_id: "pushed_ref".to_string(),
+                    kind: "no_committed_range".to_string(),
+                    path: at.rev.clone(),
+                    detail: format!(
+                        "no committed range for {}: fetch origin/main or set an upstream",
+                        at.rev
+                    ),
+                });
+                Vec::new()
+            }
+        },
+    };
+
     // 3. Load docs/manifest.json; missing or invalid JSON fails the gate.
-    let manifest = match load_manifest(root) {
+    let manifest = match load_manifest(files_root) {
         Ok(m) => m,
         Err(e) => {
+            // Keep a refusal already found for the pushed range.
+            violations.push(DocViolation {
+                rule_id: "manifest".to_string(),
+                kind: "missing_or_invalid_manifest".to_string(),
+                path: "docs/manifest.json".to_string(),
+                detail: format!("docs/manifest.json missing or invalid: {e}"),
+            });
             return DocGateReport {
                 passed: false,
                 connector_id: connector.connector_id().to_string(),
                 checked_tiers: 0,
                 checked_rules: 0,
                 changed_paths,
-                violations: vec![DocViolation {
-                    rule_id: "manifest".to_string(),
-                    kind: "missing_or_invalid_manifest".to_string(),
-                    path: "docs/manifest.json".to_string(),
-                    detail: format!("docs/manifest.json missing or invalid: {e}"),
-                }],
+                violations,
             };
         }
     };
 
     // 4. Tier layout hygiene: only tier + support subdirectories and
     //    allowed_root_files may live directly under docs/.
-    let docs_root = root.join("docs");
+    let docs_root = files_root.join("docs");
     let mut hygiene_failed = false;
     for entry in std::fs::read_dir(&docs_root).into_iter().flatten() {
         let Ok(entry) = entry else { continue };
@@ -353,7 +660,7 @@ pub fn evaluate_doc_gate(
     // 5b. No maintainer machine paths in any tracked doc under docs/ (including
     // support_dirs such as docs/superpowers/ and docs/releases/).
     const MACHINE_PATH_NEEDLES: [&str; 2] = ["/home/kenton", "/tmp/opencode"];
-    for path in collect_doc_markdown_files(root) {
+    for path in collect_doc_markdown_files(files_root) {
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -367,7 +674,7 @@ pub fn evaluate_doc_gate(
         }
         hygiene_failed = true;
         let rel = path
-            .strip_prefix(root)
+            .strip_prefix(files_root)
             .unwrap_or(&path)
             .to_string_lossy()
             .to_string();
@@ -400,7 +707,7 @@ pub fn evaluate_doc_gate(
         ("features_api", &manifest.tiers.features_api),
         ("extend", &manifest.tiers.extend),
     ] {
-        let tier_dir = root.join(&tier_spec.dir);
+        let tier_dir = files_root.join(&tier_spec.dir);
         if !tier_dir.exists() {
             violations.push(DocViolation {
                 rule_id: tier_name.to_string(),
@@ -412,12 +719,12 @@ pub fn evaluate_doc_gate(
         }
         for required_file in &tier_spec.required_files {
             let file_path = if required_file.starts_with("docs/") {
-                root.join(required_file)
+                files_root.join(required_file)
             } else {
                 tier_dir.join(required_file)
             };
             let len = file_path.metadata().map(|m| m.len()).unwrap_or(0);
-            if !file_path.exists() || len == 0 {
+            if !file_path.is_file() || len == 0 {
                 violations.push(DocViolation {
                     rule_id: tier_name.to_string(),
                     kind: "missing_required_tier_file".to_string(),
@@ -458,12 +765,12 @@ pub fn evaluate_doc_gate(
             continue;
         }
         let target_doc_path = if rule.target_doc.starts_with("docs/") {
-            root.join(&rule.target_doc)
+            files_root.join(&rule.target_doc)
         } else {
-            root.join("docs").join(&rule.target_doc)
+            files_root.join("docs").join(&rule.target_doc)
         };
         let target_len = target_doc_path.metadata().map(|m| m.len()).unwrap_or(0);
-        if !target_doc_path.exists() || target_len == 0 {
+        if !target_doc_path.is_file() || target_len == 0 {
             violations.push(DocViolation {
                 rule_id: rule.id.clone(),
                 kind: "missing_target_doc".to_string(),
@@ -502,7 +809,10 @@ pub fn evaluate_doc_gate(
                 .iter()
                 .any(|wp| cp == wp || cp.starts_with(wp));
             if matches_watch {
-                let added = watched_added_lines(root, cp);
+                let added = match at {
+                    Some(at) => committed_added_lines(root, cp, at, at_range.as_deref()),
+                    None => watched_added_lines(root, cp),
+                };
                 for ident in extract_public_surface_identifiers(&added) {
                     if !content.contains(&ident) {
                         violations.push(DocViolation {
@@ -893,6 +1203,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("src").join("server.rs"), "fn v1() {}\n").unwrap();
+        // git keeps no empty folder: a pushed commit's docs copy needs a file
+        // in each tier folder.
+        for tier in ["features-api", "extend"] {
+            std::fs::write(docs_dir.join(tier).join("README.md"), "# Tier\n").unwrap();
+        }
         let manifest = r###"{
             "schema_version": 1,
             "allowed_root_files": ["README.md", "manifest.json"],
@@ -968,6 +1283,574 @@ mod tests {
         run_git(root, &["update-ref", "refs/remotes/origin/feat", "HEAD"]);
         run_git(root, &["remote", "add", "origin", &root.to_string_lossy()]);
         run_git(root, &["branch", "-q", "--set-upstream-to=origin/feat"]);
+    }
+
+    fn head_sha(root: &Path) -> String {
+        git_out(root, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    #[test]
+    fn a_pushed_commit_is_judged_against_its_own_docs() {
+        // Every file check runs on the pushed commit's docs, never the
+        // checkout's (#1076). The checkout stays on the base branch throughout.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        let base_branch = git_out(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        let doc = root.join("docs").join("vision").join("target_doc.md");
+        let base_doc = std::fs::read_to_string(&doc).unwrap();
+        let commit_on = |branch: &str, server: &str, doc_text: Option<&str>| -> String {
+            run_git(root, &["checkout", "-q", "-B", branch, &base_branch]);
+            std::fs::write(root.join("src").join("server.rs"), server).unwrap();
+            match doc_text {
+                Some(text) => std::fs::write(&doc, text).unwrap(),
+                None => run_git(root, &["rm", "-q", "docs/vision/target_doc.md"]),
+            }
+            run_git(root, &["add", "-A"]);
+            run_git(root, &["commit", "-q", "-m", branch]);
+            let sha = head_sha(root);
+            run_git(root, &["checkout", "-q", &base_branch]);
+            sha
+        };
+        let at = |rev: &str| GateRev {
+            rev: rev.to_string(),
+            branch: None,
+        };
+        let kinds = |rev: &str| -> Vec<String> {
+            evaluate_doc_gate_at(root, None, Some(&at(rev)))
+                .violations
+                .into_iter()
+                .map(|v| v.kind)
+                .collect()
+        };
+
+        // Documented only in the pushed commit: passes from the base checkout.
+        let documented = commit_on(
+            "documented",
+            "pub trait BrandNewEntryPoint {}\n",
+            Some("## Introduction\nThe target_doc surface: BrandNewEntryPoint."),
+        );
+        assert_eq!(kinds(&documented), Vec::<String>::new());
+
+        // Documented only in the checkout: the pushed commit is refused.
+        let undocumented = commit_on(
+            "undocumented",
+            "pub trait BrandNewEntryPoint {}\n",
+            Some("## Introduction\nThe target_doc surface, v2."),
+        );
+        std::fs::write(
+            &doc,
+            "## Introduction\nThe target_doc surface: BrandNewEntryPoint.",
+        )
+        .unwrap();
+        assert!(
+            kinds(&undocumented).contains(&"undocumented_public_identifier".to_string()),
+            "{:?}",
+            kinds(&undocumented)
+        );
+        std::fs::write(&doc, &base_doc).unwrap();
+
+        // A doc the pushed commit deletes or empties is missing, though the
+        // checkout still has it.
+        let deleted = commit_on("deleted", "fn v3() {}\n", None);
+        assert!(kinds(&deleted).contains(&"missing_target_doc".to_string()));
+        let emptied = commit_on("emptied", "fn v3() {}\n", Some(""));
+        assert!(kinds(&emptied).contains(&"missing_target_doc".to_string()));
+
+        // The pushed commit's manifest is judged against its own docs: it
+        // requires a file that only the commit has.
+        run_git(root, &["checkout", "-q", "-B", "manifest", &base_branch]);
+        let manifest_path = root.join("docs").join("manifest.json");
+        let manifest = std::fs::read_to_string(&manifest_path).unwrap().replace(
+            r#""dir": "docs/extend", "description": "Extend tier", "required_files": []"#,
+            r#""dir": "docs/extend", "description": "Extend tier", "required_files": ["guide.md"]"#,
+        );
+        std::fs::write(&manifest_path, manifest).unwrap();
+        std::fs::write(
+            root.join("docs").join("extend").join("guide.md"),
+            "# Guide\n",
+        )
+        .unwrap();
+        run_git(root, &["add", "-A"]);
+        run_git(root, &["commit", "-q", "-m", "required file"]);
+        let required = head_sha(root);
+        run_git(root, &["checkout", "-q", &base_branch]);
+        assert!(!root.join("docs").join("extend").join("guide.md").exists());
+        assert_eq!(kinds(&required), Vec::<String>::new());
+
+        // The reverse: the commit's manifest requires a file only the
+        // checkout has, so the commit is refused.
+        run_git(root, &["checkout", "-q", "-B", "lacking", &base_branch]);
+        let manifest = std::fs::read_to_string(&manifest_path).unwrap().replace(
+            r#""dir": "docs/extend", "description": "Extend tier", "required_files": []"#,
+            r#""dir": "docs/extend", "description": "Extend tier", "required_files": ["only-here.md"]"#,
+        );
+        std::fs::write(&manifest_path, manifest).unwrap();
+        run_git(root, &["commit", "-q", "-am", "requires a file it lacks"]);
+        let lacking = head_sha(root);
+        run_git(root, &["checkout", "-q", &base_branch]);
+        let only_here = root.join("docs").join("extend").join("only-here.md");
+        std::fs::write(&only_here, "# Only in the checkout\n").unwrap();
+        assert!(
+            kinds(&lacking).contains(&"missing_required_tier_file".to_string()),
+            "{:?}",
+            kinds(&lacking)
+        );
+        std::fs::remove_file(&only_here).unwrap();
+
+        // Whether the gate applies comes from the pushed commit's manifest: a
+        // commit without one is not checked, whatever the checkout holds, and
+        // a commit with one is checked though the checkout has none.
+        run_git(root, &["checkout", "-q", "-B", "no-manifest", &base_branch]);
+        run_git(root, &["rm", "-q", "docs/manifest.json"]);
+        std::fs::write(
+            root.join("src").join("server.rs"),
+            "pub trait Unchecked {}\n",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "no manifest"]);
+        let no_manifest = head_sha(root);
+        run_git(root, &["checkout", "-q", &base_branch]);
+        assert!(manifest_path.is_file());
+        assert_eq!(kinds(&no_manifest), Vec::<String>::new());
+        std::fs::remove_file(&manifest_path).unwrap();
+        assert!(kinds(&undocumented).contains(&"undocumented_public_identifier".to_string()));
+    }
+
+    #[test]
+    fn a_pushed_commit_with_a_docs_symlink_is_refused_and_a_submodule_kept() {
+        // With a manifest, a symlink under docs/ (or docs itself a symlink)
+        // refuses the push; without one the gate does not apply. A submodule
+        // is an empty
+        // folder the layout checks still see, and it is not a file, so it
+        // cannot stand in for a required doc.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        let commit = head_sha(root);
+        let base_branch = git_out(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        let kinds = |rev: &str| -> Vec<String> {
+            let at = GateRev {
+                rev: rev.to_string(),
+                branch: None,
+            };
+            evaluate_doc_gate_at(root, None, Some(&at))
+                .violations
+                .into_iter()
+                .map(|v| v.kind)
+                .collect()
+        };
+
+        run_git(root, &["checkout", "-q", "-b", "link"]);
+        let sha = git_stdin_out(
+            root,
+            &["hash-object", "-w", "--stdin"],
+            "vision/target_doc.md",
+        );
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{sha},docs/link"),
+            ],
+        );
+        run_git(root, &["commit", "-q", "-m", "link"]);
+        let link = head_sha(root);
+        assert_eq!(kinds(&link), vec!["docs_unreadable".to_string()]);
+
+        // Without a manifest the doc gate does not apply, symlink or not,
+        // and its docs are not even read.
+        run_git(root, &["rm", "-q", "docs/manifest.json"]);
+        run_git(root, &["commit", "-q", "-m", "no manifest"]);
+        let unmanaged = head_sha(root);
+        assert_eq!(kinds(&unmanaged), Vec::<String>::new());
+        // docs itself a symlink: refused, not skipped as manifest-free.
+        run_git(root, &["checkout", "-q", &base_branch]);
+        run_git(root, &["checkout", "-q", "-b", "docs-link"]);
+        run_git(root, &["rm", "-q", "-r", "--cached", "docs"]);
+        let sha = git_stdin_out(root, &["hash-object", "-w", "--stdin"], "elsewhere");
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{sha},docs"),
+            ],
+        );
+        run_git(root, &["commit", "-q", "-m", "docs is a link"]);
+        let docs_link = head_sha(root);
+        run_git(root, &["checkout", "-q", "-f", &base_branch]);
+        assert_eq!(kinds(&docs_link), vec!["docs_unreadable".to_string()]);
+
+        // The target doc's path holds a submodule: the doc is missing.
+        run_git(root, &["checkout", "-q", &base_branch]);
+        run_git(root, &["checkout", "-q", "-b", "module"]);
+        run_git(root, &["rm", "-q", "--cached", "docs/vision/target_doc.md"]);
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},docs/vision/target_doc.md"),
+            ],
+        );
+        // And a required tier file's path holds one too.
+        let manifest_path = root.join("docs").join("manifest.json");
+        let manifest = std::fs::read_to_string(&manifest_path).unwrap().replace(
+            r#""dir": "docs/extend", "description": "Extend tier", "required_files": []"#,
+            r#""dir": "docs/extend", "description": "Extend tier", "required_files": ["guide.md"]"#,
+        );
+        std::fs::write(&manifest_path, manifest).unwrap();
+        run_git(root, &["add", "docs/manifest.json"]);
+        run_git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},docs/extend/guide.md"),
+            ],
+        );
+        run_git(root, &["commit", "-q", "-m", "module at the doc's path"]);
+        let module = head_sha(root);
+        run_git(root, &["checkout", "-q", "-f", &base_branch]);
+        let (copy, _) = committed_docs_copy(root, &module).unwrap().unwrap();
+        assert!(copy
+            .path()
+            .join("docs")
+            .join("vision")
+            .join("target_doc.md")
+            .is_dir());
+        let found = kinds(&module);
+        assert!(
+            found.contains(&"missing_target_doc".to_string()),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&"missing_required_tier_file".to_string()),
+            "{found:?}"
+        );
+
+        // The manifest-free commit's docs are never read: it still passes
+        // with one of its doc blobs gone.
+        let blob = git_out(
+            root,
+            &[
+                "rev-parse",
+                &format!("{unmanaged}:docs/vision/target_doc.md"),
+            ],
+        );
+        let object = root
+            .join(".git")
+            .join("objects")
+            .join(&blob[..2])
+            .join(&blob[2..]);
+        std::fs::rename(&object, object.with_extension("gone")).unwrap();
+        assert_eq!(kinds(&unmanaged), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_pushed_commit_whose_docs_git_cannot_read_is_refused() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface, unreadable.",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "doc"]);
+        let rev = head_sha(root);
+        let blob = git_out(
+            root,
+            &["rev-parse", &format!("{rev}:docs/vision/target_doc.md")],
+        );
+        let object = root
+            .join(".git")
+            .join("objects")
+            .join(&blob[..2])
+            .join(&blob[2..]);
+        // Moved aside, not deleted: git writes objects read-only.
+        std::fs::rename(&object, object.with_extension("gone")).unwrap();
+        let at = GateRev { rev, branch: None };
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(!report.passed);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "docs_unreadable"),
+            "{:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_pushed_commit_reads_added_lines_of_a_file_git_takes_for_binary() {
+        // .gitattributes marks the watched file binary: without --text the
+        // diff shows no added lines and the new trait would go unchecked.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        std::fs::write(root.join(".gitattributes"), "src/server.rs binary\n").unwrap();
+        run_git(root, &["add", ".gitattributes"]);
+        run_git(root, &["commit", "-q", "-m", "binary attribute"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(
+            root.join("src").join("server.rs"),
+            "pub trait HiddenInBinary {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface, v2.",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "trait"]);
+        let at = GateRev {
+            rev: head_sha(root),
+            branch: None,
+        };
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "undocumented_public_identifier"),
+            "{:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_pushed_commit_reads_added_lines_past_an_external_diff_or_textconv() {
+        // A textconv filter and an external diff tool that both print
+        // nothing: without --no-textconv and --no-ext-diff the new trait
+        // would go unchecked.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        run_git(root, &["config", "diff.blank.textconv", "sh -c :"]);
+        run_git(root, &["config", "diff.external", "true"]);
+        std::fs::write(root.join(".gitattributes"), "src/server.rs diff=blank\n").unwrap();
+        run_git(root, &["add", ".gitattributes"]);
+        run_git(root, &["commit", "-q", "-m", "textconv"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(
+            root.join("src").join("server.rs"),
+            "pub trait HiddenByFilter {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface, v2.",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "trait"]);
+        let at = GateRev {
+            rev: head_sha(root),
+            branch: None,
+        };
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "undocumented_public_identifier"),
+            "{:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_pushed_branch_that_is_not_checked_out_is_judged() {
+        // `git push origin feat` from another branch: the gate judges feat's
+        // commit, not the checkout (#1076).
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        let base_branch = git_out(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        run_git(root, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(root.join("src").join("server.rs"), "fn v2() {}\n").unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface without doc"]);
+        let feat = head_sha(root);
+        run_git(root, &["checkout", "-q", &base_branch]);
+        let at = GateRev {
+            rev: feat.clone(),
+            branch: Some("feat".to_string()),
+        };
+
+        assert!(
+            evaluate_doc_gate(root, None).passed,
+            "the checkout has no change of its own"
+        );
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "the pushed branch's change is judged: {:?}",
+            report.violations
+        );
+
+        run_git(root, &["checkout", "-q", "feat"]);
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface, v2.",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "doc"]);
+        let at = GateRev {
+            rev: head_sha(root),
+            branch: Some("feat".to_string()),
+        };
+        run_git(root, &["checkout", "-q", &base_branch]);
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report.passed,
+            "the branch's committed doc update counts: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn an_uncommitted_doc_edit_counts_mid_session_but_not_for_a_pushed_commit() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        std::fs::write(root.join("src").join("server.rs"), "fn v2() {}\n").unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface without doc"]);
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface, v2.",
+        )
+        .unwrap();
+
+        assert!(
+            evaluate_doc_gate(root, None).passed,
+            "mid-session, the uncommitted doc edit still counts"
+        );
+        let at = GateRev {
+            rev: head_sha(root),
+            branch: None,
+        };
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "a pushed commit carries no doc update: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_pushed_branch_with_no_merge_base_uses_its_own_upstream() {
+        // No origin/main; feat tracks origin/feat and is not checked out.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        let base_branch = git_out(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim()
+            .to_string();
+        pushed_surface_and_doc_change(root);
+        std::fs::write(root.join("src").join("server.rs"), "fn v3() {}\n").unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface only"]);
+        let feat = head_sha(root);
+        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        run_git(root, &["checkout", "-q", &base_branch]);
+        assert_eq!(
+            crate::workflow::connector::committed_diff_range_at(root, &feat, Some("feat")),
+            Some(format!("feat@{{u}}..{feat}")),
+            "the pushed branch's upstream bounds the range"
+        );
+        let at = GateRev {
+            rev: feat.clone(),
+            branch: Some("feat".to_string()),
+        };
+        let upstream = git_out(root, &["rev-parse", "origin/feat"]);
+        assert_eq!(
+            at.range(root),
+            Some(format!("{upstream}..{feat}")),
+            "the gate fixes both ends to commit ids, so a moving ref cannot change it mid-run"
+        );
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "surface_changed_without_doc_update"),
+            "only the commit after the last push is judged: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_pushed_commit_whose_changes_git_cannot_list_is_refused() {
+        // The range resolves (commits are intact) but part of the pushed
+        // commit's tree is missing, so `git diff --name-only` fails.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        pushed_surface_and_doc_change(root);
+        let feat = head_sha(root);
+        // Only src/'s tree: the docs stay readable, so the listing is what fails.
+        let tree = git_out(root, &["rev-parse", &format!("{feat}:src")]);
+        let object = root
+            .join(".git")
+            .join("objects")
+            .join(&tree[..2])
+            .join(&tree[2..]);
+        // Moved aside, not deleted: git writes objects read-only.
+        std::fs::rename(&object, object.with_extension("gone")).unwrap();
+        let at = GateRev {
+            rev: feat,
+            branch: Some("feat".to_string()),
+        };
+        assert!(at.range(root).is_some(), "the range itself still resolves");
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(!report.passed);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "changed_set_unreadable"),
+            "{:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_pushed_commit_with_no_knowable_range_is_refused() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let at = GateRev {
+            rev: head_sha(root),
+            branch: None,
+        };
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "no_committed_range"),
+            "{:?}",
+            report.violations
+        );
     }
 
     #[test]
@@ -1071,6 +1954,26 @@ mod tests {
             "expected co-change violation, got {:?}",
             report.violations
         );
+    }
+
+    fn git_stdin_out(root: &Path, args: &[&str], input: &str) -> String {
+        use std::io::Write;
+        let mut child = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
     fn git_out(root: &Path, args: &[&str]) -> String {
