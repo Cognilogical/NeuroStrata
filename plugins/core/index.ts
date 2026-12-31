@@ -3035,6 +3035,8 @@ interface PendingSessionEvent {
    *  ever flushed with the token (and endpoint) that queued it — never
    *  under another client's authority. */
   auth?: string
+  /** The harness that queued it. */
+  harness?: string
 }
 
 /** The binding of a daemon client: a hash of its endpoint and token. A
@@ -3140,6 +3142,10 @@ function bodyAtAge(
   return { ...reset, recall_only: true }
 }
 
+const isQueuedReport = (e: unknown): e is PendingSessionEvent =>
+  typeof asRecord(e).at === 'number' &&
+  typeof asRecord(asRecord(e).body).session_id === 'string'
+
 /** Live pending reports, oldest first; respects ownership/cap/pair/future-skew rules. */
 function livePendingEvents(
   raw: unknown,
@@ -3151,14 +3157,7 @@ function livePendingEvents(
 ): PendingSessionEvent[] {
   if (!Array.isArray(raw)) return []
   const valid = raw
-    .filter(
-      (e): e is PendingSessionEvent =>
-        typeof e === 'object' &&
-        e !== null &&
-        typeof (e as PendingSessionEvent).at === 'number' &&
-        typeof (e as PendingSessionEvent).body === 'object' &&
-        (e as PendingSessionEvent).body !== null
-    )
+    .filter(isQueuedReport)
     .map((e, i) =>
       typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` }
     )
@@ -3239,6 +3238,7 @@ function enqueuePendingSessionEvent(
   }
   if (transcriptPath) entry.transcript_path = transcriptPath
   if (auth) entry.auth = auth
+  if (activeHarnessName) entry.harness = activeHarnessName
   let kept = false
   const saved = mutateSessionFileLocked(
     projectRoot,
@@ -3636,6 +3636,10 @@ export class NeuroStrataMCPClient {
   private queuedReports(): SessionEventBody[] | null {
     if (this.queueRoot === null) return []
     const owned = (e: PendingSessionEvent): boolean => this.ownsReport(e)
+    // A damaged entry can be a reset: not known is not none.
+    const raw = readSavedState(this.queueRoot)?.pending_events
+    if (raw !== undefined && !(Array.isArray(raw) && raw.every(isQueuedReport)))
+      return null
     const queued = readPendingSessionEvents(
       this.queueRoot,
       Date.now(),
@@ -4005,8 +4009,13 @@ export class NeuroStrataMCPClient {
     // The process of one hook can't show another session's handoff note, so a
     // start that can still bring one waits for its own session. It does not
     // when it moves claims, or when a later report must not overtake it.
-    const keepsNote = ({ at, body }: PendingSessionEvent, k: number): boolean =>
-      deferReplyConfirmations &&
+    // Nor can a long-lived host show the note of another harness's session.
+    const ownHarness = activeHarnessName ?? undefined
+    const keepsNote = (
+      { at, body, harness }: PendingSessionEvent,
+      k: number
+    ): boolean =>
+      (deferReplyConfirmations || (harness ?? ownHarness) !== ownHarness) &&
       body.kind === 'start' &&
       !body.replaces &&
       !bodyAtAge({ at, body }, now)?.recall_only &&
@@ -7814,6 +7823,8 @@ export async function runWorkingSetTurnBoundary(
 ): Promise<{
   frame: string
   fingerprint: string
+  /** @deprecated Never set: a frame holds no rules. */
+  goldenFingerprint?: string
   changed: boolean
   duplicateEvent?: boolean
 }> {
@@ -9464,7 +9475,7 @@ function savedRulesBlock(
   for (const line of file.golden_rules) {
     // Up to the first ": " after an id that has spaces.
     const [, id, text] =
-      /^\[[^\]]+\] (\S+|[^]+?): ([^]+)$/.exec(String(line)) ?? []
+      /^\[[^]*?\] (\S+|[^]+?): ([^]+)$/.exec(String(line)) ?? []
     if (id && text) rules.push({ id, text })
     // The daemon's line for the rules it left out: it names some or, in 1.20.0,
     // none.
@@ -9480,7 +9491,16 @@ function savedRulesBlock(
     const notShown = [...rest.map(({ id }) => id), ...more]
     const leftOut = rest.length + moreCount
     const reply = { status: 'ok' as const, rules: shown, notShown, leftOut }
-    return renderGoldenRules(reply, room, true, size)
+    const text = renderGoldenRules(reply, room, true, size)
+    // As with the daemon's list: a whole rule goes before the line that names the rest.
+    return text === null && shown.length > 0
+      ? renderGoldenRules(
+          { ...reply, notShown: [], leftOut: 0 },
+          room,
+          true,
+          size
+        )
+      : text
   }
   let shown: GoldenRule[] = []
   for (const rule of rules)
@@ -9909,7 +9929,19 @@ export async function addHookRules<T extends object>(
   if (session) startHandoffsTaken.delete(session)
   const { limit, size } = hookMeasure(harness, name, written)
   noteWanted = limit > 0 && !!session && !isSubagentEvent(event)
+  const launch = (reply as Record<string, any>).hookSpecificOutput ?? reply
+  const launchText = asString(launch.additionalContext) ?? ''
+  const fits = (each: string) =>
+    hookHardLimit(harness, name) === undefined || size(each) <= limit
+  const asks = !!session && !!hookAgentId(event)
+  const brief =
+    /^subagentstart$/i.test(name) && !fits(launchText)
+      ? shortBrief(launchText, fits, asks)
+      : null
+  if (brief) launch.additionalContext = brief.text
   await addOwedRules(harness, name, event, reply, startedAt, written)
+  if (brief)
+    launch.additionalContext = brief.fill(launch.additionalContext ?? '')
   if (limit > 0 && session)
     await mcpClient
       ?.startAnswered?.(session, Math.max(0, until - performance.now()))
@@ -9925,7 +9957,10 @@ export async function addHookRules<T extends object>(
   const text = [note, namedHandoffs(note)]
     .map((each) => (shown ? `\n${each}` : each))
     .find((each) => size(each) <= left)
-  if (text) target.additionalContext = shown + text
+  // The host may show only the reason of a denied call.
+  if (text && target.permissionDecision === 'deny')
+    target.permissionDecisionReason = `${asString(target.permissionDecisionReason) ?? ''}\n${text.trimStart()}`
+  else if (text) target.additionalContext = shown + text
   return reply
 }
 
@@ -9947,12 +9982,18 @@ function namedRows(rows: string[]): string {
 /** A launch brief too long for its hook: `text` without its rows, only naming
  *  them, and `fill`, which puts back as many as fit below the rules. The Golden
  *  Rules among them come from the daemon, so they go back only when the reply
- *  says that it gave none. */
-function shortBrief(brief: string, fits: (text: string) => boolean) {
+ *  says that it gave none or the hook does not ask (`asks`), and then first. */
+function shortBrief(
+  brief: string,
+  fits: (text: string) => boolean,
+  asks: boolean
+) {
   const lines = brief.split('\n')
   const isRow = (line: string) => BRIEF_RULE_LINE.test(line)
   const isGolden = (line: string) => line.startsWith('  - [GOLDEN ')
-  const rows = lines.filter((line) => isRow(line) && !isGolden(line))
+  const golden = lines.filter(isGolden)
+  const memories = lines.filter((line) => isRow(line) && !isGolden(line))
+  const rows = asks ? memories : [...golden, ...memories]
   const at = lines.findIndex(isRow)
   const bare = (named: string[]) =>
     lines
@@ -9970,7 +10011,7 @@ function shortBrief(brief: string, fits: (text: string) => boolean) {
     const start = shown.lastIndexOf(text)
     if (start < 0) return shown
     const all = shown.includes(GOLDEN_RULES_FAILED_LINE)
-      ? [...lines.filter(isGolden), ...rows]
+      ? [...golden, ...memories]
       : rows
     for (let n = all.length; n > 0; n--) {
       const more = bare([...all.slice(0, n), namedRows(all.slice(n))])
@@ -10017,9 +10058,6 @@ export async function withHookRules(
   const { limit, size } = hookMeasure(harness, name, more.written)
   const cuts = hookHardLimit(harness, name) !== undefined
   const fits = (each: string) => !cuts || size(each) <= limit
-  const brief =
-    /^subagentstart$/i.test(name) && !fits(text) ? shortBrief(text, fits) : null
-  if (brief) text = brief.text
   const session = lifecycleSession(event)
   noteWanted = limit > 0 && !!session && !isSubagentEvent(event)
   const late = noteWanted ? await lateStartHandoffs(session) : ''
@@ -10033,7 +10071,6 @@ export async function withHookRules(
     : {}
   await addHookRules(harness, name, event, reply, startedAt, more.written)
   let shown = reply.additionalContext ?? ''
-  if (brief) shown = brief.fill(shown)
   if (held !== note) {
     const at = shown.lastIndexOf(held)
     const whole = shown.slice(0, at) + note + shown.slice(at + held.length)

@@ -1251,6 +1251,8 @@ export declare function wsSyncBridges(state: WorkingSetState, parent: Record<str
 export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string, preserveFingerprints?: boolean): Promise<{
     frame: string;
     fingerprint: string;
+    /** @deprecated Never set: a frame holds no rules. */
+    goldenFingerprint?: string;
     changed: boolean;
     duplicateEvent?: boolean;
 }>;

@@ -564,7 +564,11 @@ describe('Golden Rules asked from the daemon', () => {
       'Note: ask: first.'
     ],
     ['an id with colons', '[rule] ns::r1: Note: ask.', 'ns::r1', 'Note: ask.'],
-    ['several lines', '[rule] r1: One\ntwo: three', 'r1', 'One\ntwo: three']
+    ['several lines', '[rule] r1: One\ntwo: three', 'r1', 'One\ntwo: three'],
+    ['an empty type', '[] r1: Ship: carefully', 'r1', 'Ship: carefully'],
+    ['a type with a space', '[a b] r1: Ship it', 'r1', 'Ship it'],
+    ['a bracket in its type', '[policy]v2] r1: Ship it', 'r1', 'Ship it'],
+    ['brackets in its type', '[release [v2]] r1: Ship it', 'r1', 'Ship it']
   ])
     it(`a saved rule with ${name} is shown whole`, async () => {
       const root = canonicalTempDir('ns-gr-saved-id-')

@@ -897,6 +897,35 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  for (const [how, damage] of [
+    ['is no list', (queue) => ({ first: queue[0] })],
+    ['has an entry without a time', ([first]) => [{ ...first, at: 'x' }]],
+    ['has an entry without a report', ([first]) => [{ ...first, body: null }]]
+  ])
+    it(`a queue that ${how} leaves it open whether a reset waits, until a report writes it anew`, async () => {
+      const d = await daemon()
+      const root = folder()
+      try {
+        queuePendingSessionEvent(root, report('compact', 'ses-a'))
+        const file = join(root, '.NeuroStrata', 'active_session.json')
+        const state = JSON.parse(readFileSync(file, 'utf8'))
+        state.pending_events = damage(state.pending_events)
+        writeFileSync(file, JSON.stringify(state))
+        const client = new LifecycleClient({
+          endpoint: d.endpoint,
+          token: null,
+          timeoutMs: 5000
+        })
+        client.watchPendingSessionEvents(root)
+        assert.equal(await client.recallEpochUnsure('ses-a'), true)
+        await client.sendSessionEvent(report('compact', 'ses-a'), root)
+        assert.equal(await client.recallEpochUnsure('ses-a'), false)
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
   it("one other session's hanging report does not hold back a healthy session's own", async () => {
     const d = await daemon(200)
     const root = folder()
@@ -1845,6 +1874,38 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
           await client().flushSessionEvents(root, 'ses-b')
           assert.deepEqual(sent(), ['start ses-a'])
           assert.deepEqual(left(), [])
+        },
+        { hook: false }
+      ))
+
+    it('waits in a host that runs for a long time, when another harness queued it', () =>
+      withQueue(
+        [[start('ses-a')], [report('end', 'ses-c')]],
+        async ({ root, client, left, sent }) => {
+          const file = join(root, '.NeuroStrata', 'active_session.json')
+          const state = JSON.parse(readFileSync(file, 'utf8'))
+          state.pending_events[0].harness = 'Another one'
+          writeFileSync(file, JSON.stringify(state))
+          await client().flushSessionEvents(root, 'ses-b')
+          assert.deepEqual(sent(), ['end ses-c'])
+          assert.deepEqual(left(), ['start ses-a'])
+          await client().flushSessionEvents(root, 'ses-a')
+          assert.deepEqual(sent(), ['start ses-a'])
+        },
+        { hook: false }
+      ))
+
+    it('goes out from such a host when an older plugin queued it, without a harness', () =>
+      withQueue(
+        [[start('ses-a')]],
+        async ({ root, client, sent }) => {
+          const file = join(root, '.NeuroStrata', 'active_session.json')
+          const state = JSON.parse(readFileSync(file, 'utf8'))
+          assert.ok(state.pending_events[0].harness)
+          delete state.pending_events[0].harness
+          writeFileSync(file, JSON.stringify(state))
+          await client().flushSessionEvents(root, 'ses-b')
+          assert.deepEqual(sent(), ['start ses-a'])
         },
         { hook: false }
       ))

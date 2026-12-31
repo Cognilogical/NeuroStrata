@@ -1,5 +1,5 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
-import { mkdirSync, rmSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { canonicalTempDir } from '../../tests/fixtures/root-marker-layout.mjs'
@@ -425,29 +425,120 @@ describe('Golden Rules asked from the daemon', () => {
       ['claude', 10_000],
       ['codex', 7500]
     ])
-      it(`a brief over the limit records nothing, and the next hook brings the rules: ${harness}`, () =>
+      it(`a brief over the limit keeps the rules whole and names the memory rows without room: ${harness}`, () =>
         withHook(
           [RULE, rule('big', limit + 2000)],
           async ({ core, daemon }) => {
-            const line = ({ id, text }) => `  - [rule] \`${id}\`: ${text}`
-            const brief = `Rules:\n${daemon.rules.map(line).join('\n')}`
+            const golden = ({ id, text }) =>
+              `  - [GOLDEN rule] \`${id}\`: ${text}`
+            const row = (k) => `  - [fact] \`m${k}\`: ${'w'.repeat(limit / 3)}`
+            const rows = [1, 2, 3].map(row)
+            const head = '### Task\n- Task ID: `t-1`'
+            const brief = [head, ...daemon.rules.map(golden), ...rows].join(
+              '\n'
+            )
             const event = { session_id: 's1', agent_id: 'a1' }
             const run = async (name, reply) => {
               await core.addHookRules(harness, name, event, reply)
               await core.hookReplyWritten()
               core.deferHookReplyConfirmation()
-              return reply.additionalContext
+              return reply.additionalContext ?? ''
             }
-            const start = { additionalContext: brief }
-            assert.equal(await run('SubagentStart', start), brief)
-            assert.deepEqual(daemon.recorded, [])
-            const first = await run('PostToolUse', {})
-            assert.ok(first.includes(`| ${RULE.text}\n`), first)
-            const second = await run('PostToolUse', {})
-            assert.match(second, /count=1 \| ids:big \|/)
-            assert.ok(!second.includes(RULE.text))
+            const start = await run('SubagentStart', {
+              additionalContext: brief
+            })
+            assert.ok(start.length <= limit, `${start.length} characters`)
+            assert.equal(start.split(RULE.text).length, 2)
+            assert.match(start, /count=1 \| ids:big \|/)
+            assert.ok(start.includes(head))
+            assert.ok(start.includes(rows[0]))
+            assert.ok(!start.includes(rows[2]))
+            assert.match(start, /left out for length; [^\n]*m3\)/)
+            const next = await run('PostToolUse', {})
+            assert.ok(!next.includes(RULE.text), next)
           }
         ))
+
+    it('a brief over the limit of a launch that names no agent keeps its own rules', () =>
+      withHook([RULE], async ({ core, daemon }) => {
+        const golden = `  - [GOLDEN rule] \`${RULE.id}\`: ${RULE.text}`
+        const rows = [1, 2].map(
+          (k) => `  - [fact] \`m${k}\`: ${'w'.repeat(6000)}`
+        )
+        const reply = {
+          additionalContext: ['Task ID: `t-1`', ...rows, golden].join('\n')
+        }
+        const event = { session_id: 's1' }
+        await core.addHookRules('claude', 'SubagentStart', event, reply)
+        const text = reply.additionalContext
+        assert.ok(text.length <= 10_000, `${text.length} characters`)
+        assert.ok(text.includes(golden), text.slice(-300))
+        assert.ok(text.includes(rows[0]))
+        assert.match(text, /left out for length; [^\n]*m2\)/)
+        assert.deepEqual(daemon.calls, [])
+      }))
+
+    it('a late handoff note goes with the reason of a denied call, which the model sees', async () => {
+      const projectDir = canonicalTempDir('ns-rules-denied-')
+      mkdirSync(join(projectDir, '.git'))
+      mkdirSync(join(projectDir, '.NeuroStrata'))
+      const daemon = trackedRules([RULE])
+      try {
+        await withDaemon(
+          daemon.answer,
+          async ({ core, state }) => {
+            const event = { session_id: 's1', source: 'startup' }
+            // Answered with 503, so the report stays queued.
+            await core.lifecycleHookStep('SessionStart', event)
+            const handoffs = [{ task_id: 't-1', note: 'Carry on' }]
+            state.answerReport = () => ({ ok: true, handoffs })
+            const denied = {
+              hookSpecificOutput: {
+                permissionDecision: 'deny',
+                permissionDecisionReason: 'not now'
+              }
+            }
+            await core.addHookRules('claude', 'PreToolUse', event, denied)
+            const { permissionDecisionReason: reason, additionalContext } =
+              denied.hookSpecificOutput
+            assert.match(reason, /^not now\n[^]*Carry on/)
+            assert.doesNotMatch(additionalContext ?? '', /Carry on/)
+          },
+          { projectDir, giveBack: daemon.answer }
+        )
+      } finally {
+        rmSync(projectDir, { recursive: true, force: true })
+      }
+    })
+
+    it('a saved rule that fits only without the line naming the rest is shown whole', async () => {
+      const projectDir = canonicalTempDir('ns-rules-saved-room-')
+      mkdirSync(join(projectDir, '.git'))
+      mkdirSync(join(projectDir, '.NeuroStrata'))
+      const first = 'A'.repeat(2800)
+      writeFileSync(
+        join(projectDir, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({
+          namespace: NS,
+          golden_rules: [`[rule] a: ${first}`, `[rule] b: ${'B'.repeat(1000)}`]
+        })
+      )
+      try {
+        await withDaemon(
+          () => ({ http: 503 }),
+          async ({ core }) => {
+            const reply = {}
+            const event = { session_id: 's1', source: 'startup' }
+            await core.addHookRules('kiro', 'SessionStart', event, reply)
+            assert.ok(reply.additionalContext.includes(first))
+            assert.ok(reply.additionalContext.length <= 3000)
+          },
+          { projectDir }
+        )
+      } finally {
+        rmSync(projectDir, { recursive: true, force: true })
+      }
+    })
 
     it('a launch that cannot be recorded reads the whole list once', async () => {
       const projectDir = canonicalTempDir('ns-rules-unsure-')

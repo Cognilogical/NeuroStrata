@@ -53,7 +53,7 @@ describe('exports of 1.20.0 kept for one release', () => {
       ['omitGoldenRules\\?: boolean', 1],
       ['rulesSent\\?: string', 1],
       ['omitImmortalRules\\?: boolean', 1],
-      ['goldenFingerprint\\?: string', 3],
+      ['goldenFingerprint\\?: string', 4],
       ['golden_injected_fingerprint\\?: string', 1],
       ['golden_injected_mac\\?: string', 1],
       ['golden_rules\\?: string\\[\\]', 1],
