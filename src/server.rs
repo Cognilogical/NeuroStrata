@@ -3183,7 +3183,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_create",
-                "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior.",
+                "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior. Similar tasks: the task is always created; with the built-in embedding model, the reply lists in similar_tasks (id, title, status, similarity) up to 3 unfinished tasks you may read whose titles look like the new one, with similar_tasks_note. The lookup considers at most 10 of the nearest other unfinished tasks before the read check, so tasks you cannot read take places, and a parent task can be listed. If one is the same work, close the new task with neurostrata_task_complete (resolution \"wont_do\", a reason naming the other task). similar_tasks_error says when the lookup could not run.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3212,18 +3212,18 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_claim",
-                "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, as the refusal names it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task that the caller may read in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
+                "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, supplied by the owner out of band; the refusal does not disclose it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once, for a caller with authenticated admin or owner authority only: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. A claim that takes the task returns, in task, the last 5 notes by index (each with its index), history_count, last_handoff (the latest note that starts with \"handoff (\", whole) when its index is below theirs (replaced in place, it may still be newer; compare at), and older_notes, one line on reading older notes with neurostrata_task_get notes_before or notes_query, when more notes exist; a repeat claim by the holder returns history_count only. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task that the caller may read in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
                         "namespace": { "type": "string", "description": "The exact project name." },
-                        "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
+                        "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name). When the call stores an assignee equal to the caller's own session id, it is stored as that session's token." },
                         "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
                         "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
                         "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason and the confirmed claim. Defaults to false." },
                         "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
-                        "holder_session_id": { "type": "string", "description": "The session whose claim is taken over, as the refusal names it. Required with takeover: the takeover is refused if another session holds the claim by then." },
+                        "holder_session_id": { "type": "string", "description": "The session whose claim is taken over, supplied by the owner out of band; the refusal does not disclose it. Required with takeover: the takeover is refused if another session holds the claim by then." },
                         "holder_claimed_at": { "type": "string", "description": "The stored claim's claimed_at (or, for a claim made before claims were recorded, the task's updated_at), as task_get shows it. Required with takeover: the name alone does not confirm the claim, and a mismatched value evicts nothing." },
                         "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping." },
                         "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
@@ -3251,7 +3251,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "status": { "type": "string", "enum": ["open", "in_progress", "blocked"], "description": "New state. 'done' is deliberately absent: it is reachable only through neurostrata_task_complete." },
                         "note": { "type": "string", "description": "Why, in one line. Required for blocked; appended to the task's history in every case." },
                         "priority": { "type": "integer", "enum": [0, 1, 2, 3, 4], "description": "0 is highest." },
-                        "assignee": { "type": "string", "description": "Who is working this task." },
+                        "assignee": { "type": "string", "description": "Who is working this task. When the call stores an assignee equal to the caller's own session id, it is stored as that session's token." },
                         "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
                         "remove_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to remove, applied after add_labels. Removing a label the task does not carry is not an error." },
                         "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
@@ -3268,13 +3268,16 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "neurostrata_task_get",
-                "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note and the claim's earlier holders. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Every note carries index, its position in the history (0 = first). Positions never move: notes are appended, except that a new automatic handoff note replaces, in its slot, the latest note that starts with \"handoff (\", so that index keeps its place but can hold newer text (compare at). Without paging arguments the reply has the last 5 notes by index, history_count, and last_handoff (the latest note that starts with \"handoff (\", whole) when its index is below theirs. Read older notes a page at a time: notes_before: <index> returns up to notes_limit (default 5, 1-20) notes just below that index; notes_query: <text> returns the notes whose text contains it (each character lowercased, final sigma as sigma; not full case folding), the newest matches below notes_before when given. A page lists notes oldest to newest, holds about 20,000 characters of note text, and sets next_before (the notes_before for the next older page) unless no older note remains; a note is never cut, and one bigger than the budget comes alone, whole. A paging argument sent as null counts as left out. include_history: true returns every note and the claim's earlier holders, and cannot be combined with paging. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
                         "namespace": { "type": "string", "description": "The exact project name." },
-                        "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five, and the claim's earlier holders as claim.history instead of claim.history_count." },
+                        "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five, and the claim's earlier holders as claim.history instead of claim.history_count. Refused together with notes_before, notes_limit or notes_query." },
+                        "notes_before": { "type": ["integer", "null"], "minimum": 0, "description": "Return a page of the notes whose index is below this one, oldest to newest, and next_before for the page after it (left out once note 0 is reached). Pass a fresh claim's older_notes index, or a previous page's next_before." },
+                        "notes_limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 20, "default": 5, "description": "Most notes in one page. A page also stops at about 20,000 characters of note text, before a note that would pass it; a note is never cut, and one bigger than that comes alone." },
+                        "notes_query": { "type": ["string", "null"], "description": "Return only notes whose text contains this (each character lowercased, final sigma as sigma; not full case folding), paged the same way: the newest matches below notes_before (or the newest overall), oldest to newest, with next_before while older matches remain." },
                         "session_id": { "type": "string", "description": "Optional caller session id: related rulings this session's context already holds are left out. Without it, everything is sent." },
                         "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
                         "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
@@ -31046,6 +31049,41 @@ mod tests {
             ),
             "{description}"
         );
+    }
+
+    /// task_get's paging arguments accept null as left out, and the published
+    /// schema says so (neurostrata-7psu).
+    #[tokio::test]
+    async fn task_get_schema_allows_null_paging_arguments() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tool = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array")
+            .iter()
+            .find(|t| t["name"] == "neurostrata_task_get")
+            .expect("task_get is listed");
+        let properties = &tool["inputSchema"]["properties"];
+        for (name, kind) in [
+            ("notes_before", "integer"),
+            ("notes_limit", "integer"),
+            ("notes_query", "string"),
+        ] {
+            assert_eq!(
+                properties[name]["type"],
+                serde_json::json!([kind, "null"]),
+                "{name}: {tool}"
+            );
+        }
     }
 
     /// The list rows leave out the description and the prompt block, so the

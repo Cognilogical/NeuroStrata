@@ -1936,8 +1936,8 @@ pub(crate) fn dedup_excluded_memory_types() -> Vec<&'static str> {
     types
 }
 
-/// The Rust-side row filters of the raw-distance dedup lookup, stated once:
-/// the lookup and the fresh point read of a task row both call this.
+/// The shared Rust-side row filters of the raw-distance dedup lookup: the
+/// lookup and the task re-read both call this (the done check is beside them).
 pub(super) fn raw_distance_row_passes(
     id: &str,
     namespace: &str,
