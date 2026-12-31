@@ -69,15 +69,26 @@ pub(super) async fn drop_unreadable_evidence(
     // An id may name a row here and another in `global` (a custom store can
     // hold both): every row with it must be admitted, so a readable copy never
     // lets a restricted one through.
-    let admitted: Option<HashMap<String, bool>> =
-        store.get_many(&namespaces, &ids).await.ok().map(|rows| {
-            let mut admitted: HashMap<String, bool> = HashMap::new();
-            for (id, payload) in rows {
-                let visible = rule_hit_is_visible(visibility, &payload);
-                *admitted.entry(id).or_insert(true) &= visible;
-            }
-            admitted
-        });
+    let admitted: Option<HashMap<String, bool>> = match store.get_many(&namespaces, &ids).await {
+        Ok(rows) => Some(rows),
+        Err(err) => {
+            tracing::warn!(
+                namespace,
+                hits = hits.len(),
+                error = %err,
+                "evidence visibility lookup failed; dropping every path that names a row"
+            );
+            None
+        }
+    }
+    .map(|rows| {
+        let mut admitted: HashMap<String, bool> = HashMap::new();
+        for (id, payload) in rows {
+            let visible = rule_hit_is_visible(visibility, &payload);
+            *admitted.entry(id).or_insert(true) &= visible;
+        }
+        admitted
+    });
     for hit in hits.iter_mut() {
         let own = hit.id.clone();
         let Some(evidence) = hit.evidence.as_mut() else {
@@ -277,20 +288,19 @@ mod tests {
         mock.init("VisNs").await.expect("init");
         let store: Arc<dyn VectorStore> = mock.clone();
         mock.set_get_many_fails_for(Some(&["VisNs", "global"]));
-        let mut own = vec![hit_via("twin", "twin")];
-        drop_unreadable_evidence(
-            &store,
-            "VisNs",
-            RuleHitVisibility::Principal("bob"),
-            &mut own,
-        )
-        .await;
-        let paths = own[0].evidence.as_ref().expect("evidence");
-        assert!(
-            paths.iter().all(|ev| ev.path.is_empty()),
-            "failed lookup kept a path: {paths:?}"
-        );
-        assert!(paths.iter().any(|ev| ev.explanation == "direct"));
+        for (label, visibility) in [
+            ("bob", RuleHitVisibility::Principal("bob")),
+            ("public", RuleHitVisibility::Public),
+        ] {
+            let mut own = vec![hit_via("twin", "twin")];
+            drop_unreadable_evidence(&store, "VisNs", visibility, &mut own).await;
+            let paths = own[0].evidence.as_ref().expect("evidence");
+            assert!(
+                paths.iter().all(|ev| ev.path.is_empty()),
+                "{label}: failed lookup kept a path: {paths:?}"
+            );
+            assert!(paths.iter().any(|ev| ev.explanation == "direct"), "{label}");
+        }
 
         mock.set_get_many_fails_for(None);
         let mut missing = vec![hit_via("readable-rule", "never-stored")];
