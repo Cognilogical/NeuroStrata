@@ -3,13 +3,65 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { canonicalTempDir } from '../../tests/fixtures/root-marker-layout.mjs'
-import { trackedRules } from '../../tests/fixtures/golden-rules-daemon.mjs'
+import {
+  answerReport,
+  trackedRules
+} from '../../tests/fixtures/golden-rules-daemon.mjs'
 import { resetModuleState } from './test-support.mjs'
 import { NS, LINE, RULE, withDaemon, blockOf } from './golden-rules-support.mjs'
 import assert from 'node:assert/strict'
 
 beforeEach(() => resetModuleState())
 afterEach(() => resetModuleState())
+
+describe('the stub daemon keeps its record as the real one does', () => {
+  const ask = (state, session_id) =>
+    state.answer({
+      trigger: 'golden_rules',
+      request_id: `r-${state.calls.length}`,
+      reports_resets: true,
+      session_id
+    })
+  const owed = (state, session) => ask(state, session).golden_rules.length
+
+  it('an end that comes again after a resume ends nothing', () => {
+    const state = Object.assign(trackedRules([RULE]), { holdsClaim: true })
+    const end = { kind: 'end', session_id: 's1', event_id: 'e1' }
+    answerReport(state, end)
+    assert.deepEqual([owed(state, 's1'), owed(state, 's1')], [1, 1])
+    answerReport(state, { kind: 'start', reason: 'resume', session_id: 's1' })
+    assert.deepEqual([owed(state, 's1'), owed(state, 's1')], [1, 0])
+    answerReport(state, end)
+    assert.equal(owed(state, 's1'), 0)
+    answerReport(state, { ...end, event_id: 'e2' })
+    assert.equal(owed(state, 's1'), 1)
+  })
+
+  for (const [skipped, again] of [
+    ['session not evidenced in reporting folder', 1],
+    ['caller is not authorized for this session event', 1],
+    ['folder not authorized', 0]
+  ])
+    it(`a compaction skipped with "${skipped}" ${again ? 'starts over' : 'resets nothing'}`, () => {
+      const state = trackedRules([RULE])
+      ask(state, 's1')
+      state.reportReply = { ok: true, skipped }
+      answerReport(state, { kind: 'compact', session_id: 's1' })
+      assert.equal(owed(state, 's1'), again)
+    })
+
+  for (const session of [undefined, null, '', '  '])
+    it(`a call with the session ${JSON.stringify(session)} is not recorded`, () => {
+      const state = trackedRules([RULE])
+      for (let n = 0; n < 2; n++) {
+        const reply = ask(state, session)
+        assert.equal(reply.golden_rules.length, 1)
+        assert.equal(reply.tracked, false)
+        assert.equal(reply.give_backs_applied, false)
+      }
+      assert.deepEqual(state.recorded, [])
+    })
+})
 
 describe('Golden Rules asked from the daemon', () => {
   describe('rules for one hook', () => {

@@ -671,6 +671,8 @@ export function trackedRules(rules) {
     held: new Map(),
     // Sessions whose end was applied, until their next start or compaction.
     ended: new Set(),
+    // Ends applied so far, by session and event id.
+    pastEnds: new Set(),
     // An older daemon ignores `skip`.
     knowsSkip: true,
     // An older daemon refuses `whole_list` without `stateless`.
@@ -696,8 +698,9 @@ export function trackedRules(rules) {
           (args.stateless ? args.skip : !state.tracksWholeList)))
     )
       return { ok: false, trigger: 'golden_rules', give_backs_applied: false }
+    const opened = !args.stateless && !!args.session_id?.trim()
     // After its end a session holds nothing and nothing is recorded for it.
-    const tracked = !args.stateless && !state.ended.has(args.session_id)
+    const tracked = opened && !state.ended.has(args.session_id)
     const key = `${args.session_id}|${args.agent_id ?? ''}`
     const held = state.held.get(key) ?? new Map()
     state.held.set(key, held)
@@ -767,7 +770,7 @@ export function trackedRules(rules) {
       trigger: 'golden_rules',
       golden_rules: chosen.map((rule) => ({ ...rule, memory_type: 'rule' })),
       not_shown: notShown,
-      give_backs_applied: !args.stateless,
+      give_backs_applied: opened,
       tracked,
       ...(args.whole_list ? { whole_list: true } : {})
     }
@@ -776,13 +779,18 @@ export function trackedRules(rules) {
 }
 
 const NO_CLAIM = 'session not evidenced in reporting folder'
+/** The reasons that refuse only the claim part of a report. */
+const CLAIM_REFUSED = [
+  NO_CLAIM,
+  'caller is not authorized for this session event'
+]
 
 /** The daemon's reply to a session report, and what the report does to the
  *  record. Without `state.holdsClaim` the session holds no claim. A daemon
  *  with `state.oldCompact` starts nothing over for a compaction it skips.
  *  A report of a session in `state.failing` fails; `state.reportReply` answers
  *  in place of all that. */
-function answerReport(state, report) {
+export function answerReport(state, report) {
   const { kind, reason, session_id: sessionId, recall_only: only } = report
   const resets =
     kind === 'compact' ||
@@ -802,10 +810,16 @@ function answerReport(state, report) {
   // An error without `skipped` comes from a report that was partly applied.
   const refused =
     reply.skipped &&
-    (reply.skipped !== NO_CLAIM || kind !== 'compact' || state.oldCompact)
+    (!CLAIM_REFUSED.includes(reply.skipped) ||
+      kind !== 'compact' ||
+      state.oldCompact)
   if (resets && !refused) state.reset(sessionId)
-  if (kind === 'end' && !reply.skipped) state.ended.add(sessionId)
-  else if ((resets || kind === 'start') && !refused)
+  if (kind === 'end' && !reply.skipped) {
+    // A copy that comes after a resume must not end the session again.
+    const end = `${sessionId}|${report.event_id}`
+    if (!report.event_id || !state.pastEnds.has(end)) state.ended.add(sessionId)
+    state.pastEnds.add(end)
+  } else if ((resets || kind === 'start') && !refused)
     state.ended.delete(sessionId)
   return reply
 }
