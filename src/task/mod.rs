@@ -30948,6 +30948,33 @@ mod tests {
             assert_eq!(stored_task(&store, &id).await["status"], next);
         }
     }
+    /// Resuming a blocked row whose older claim went stale releases it; a
+    /// blank `assignee` on that call keeps the caller's token as the label.
+    #[tokio::test]
+    async fn a_blank_assignee_on_a_releasing_resume_stores_the_token() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("blocked");
+            t["claim"]["seen_at"] = stamp_secs_ago(gate::STALE_AFTER_SECS + 60);
+        })
+        .await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "assignee": "", "note": "go on" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(
+            task["assignee"],
+            json!(claim::opaque_session_token("ses_b")),
+            "{task}"
+        );
+    }
     /// Defines three actions on the store: `pause` blocks a task, `start`
     /// moves it to in progress and `release` moves it back to open.
     async fn define_task_actions(store: &Arc<dyn VectorStore>) {
