@@ -56,7 +56,7 @@ async fn golden_rules_end_then_resume_keeps_held() {
 }
 
 #[tokio::test]
-async fn golden_rules_records_only_meta_and_text_keys() {
+async fn golden_rules_records_only_hook_meta_and_text_keys() {
     let (_tmp, store) = temp_store().await;
     let content = "line one\nline two";
     let meta = json!({"pinned": true, "not_definition": BANNER_META});
@@ -69,8 +69,9 @@ async fn golden_rules_records_only_meta_and_text_keys() {
         .to_string();
     let r = row(&store, "gr-1").await;
     let s = scope();
-    let meta_key = golden_rule_meta_key(&golden_rule_entry(&r, false));
-    assert!(ledger.is_delivered(&s, &meta_key));
+    let entry = golden_rule_entry(&r, false);
+    assert!(ledger.is_delivered(&s, &golden_rule_hook_key(&entry)));
+    assert!(ledger.is_delivered(&s, &golden_rule_meta_key(&entry)));
     assert!(ledger.is_delivered(&s, &delivery_key("gr-1", &text)));
     assert!(!ledger.is_delivered(&s, &delivery_key("gr-1", content)));
     let claim_text = golden_rule_entry(&r, true)["snippet"]
@@ -133,8 +134,8 @@ async fn golden_rules_then_file_touch_leaves_rule_out() {
     assert_eq!(touched["already_delivered"], json!(["gr-1"]), "{touched}");
 }
 
-/// File touch records only a rule's text key, not the metadata key the
-/// trigger checks, so a rule file touch sent is still owed here.
+/// File touch records only a rule's text key, not the key the trigger
+/// checks, so a rule file touch sent is still owed here.
 #[cfg(test)]
 #[tokio::test]
 async fn golden_rules_after_file_touch_still_owed() {
@@ -159,7 +160,7 @@ async fn golden_rules_after_file_touch_still_owed() {
 }
 
 #[tokio::test]
-async fn golden_rules_and_claim_share_delivery() {
+async fn a_claim_leaves_out_what_the_trigger_sent_but_the_trigger_resends_a_claims_rule() {
     let gr1 = "gr-1".to_string();
     for full in [false, true] {
         let mode = json!({"include_metadata": full});
@@ -173,22 +174,24 @@ async fn golden_rules_and_claim_share_delivery() {
         assert!(!golden.contains(&gr1), "full={full}: {claimed}");
         assert!(held.contains(&gr1), "full={full}: {claimed}");
 
-        // Claim first: the trigger leaves it out.
+        // Claim first: the trigger still sends it, once.
         let (_tmp2, store, task_id) = store_with_task().await;
         let ledger = started();
         let claimed = claim_task(&store, &ledger, &task_id, mode).await;
         assert!(context_golden(&claimed).0.contains(&gr1), "{claimed}");
         let reply = call(&store, &ledger, tracked("r1")).await;
+        assert_eq!(shown(&reply), vec![gr1.clone()], "full={full}: {reply}");
+        let again = call(&store, &ledger, tracked("r2")).await;
         assert!(
-            shown(&reply).is_empty() && not_shown(&reply).is_empty(),
-            "full={full}: {reply}"
+            shown(&again).is_empty() && not_shown(&again).is_empty(),
+            "full={full}: {again}"
         );
     }
 }
 
 #[cfg(test)]
 #[tokio::test]
-async fn golden_rules_and_create_share_delivery() {
+async fn a_create_leaves_out_what_the_trigger_sent_but_the_trigger_resends_a_creates_rule() {
     let gr1 = "gr-1".to_string();
     let session = json!({"session_id": "s1"});
     for full in [false, true] {
@@ -202,15 +205,52 @@ async fn golden_rules_and_create_share_delivery() {
         let (golden, held) = context_golden(&created);
         assert!(!golden.contains(&gr1), "full={full}: {created}");
         assert!(held.contains(&gr1), "full={full}: {created}");
-        // Create first.
+        // Create first: the trigger still sends it, once.
         let (_tmp2, store) = temp_store().await;
         pinned(&store, "gr-1", "shared rule").await;
         let ledger = started();
         let created = create_task(&store, &ledger, tracked_create).await;
         assert!(context_golden(&created).0.contains(&gr1), "{created}");
         let reply = call(&store, &ledger, tracked("r1")).await;
-        assert!(shown(&reply).is_empty(), "full={full}: {reply}");
+        assert_eq!(shown(&reply), vec![gr1.clone()], "full={full}: {reply}");
+        let again = call(&store, &ledger, tracked("r2")).await;
+        assert!(shown(&again).is_empty(), "full={full}: {again}");
     }
+}
+
+/// Claude Code and Antigravity save a long tool reply to a file and show the
+/// model a preview, so a rule in a claim's reply may never be seen. The next
+/// hook sends it, once; later creations leave it out all along.
+#[cfg(test)]
+#[tokio::test]
+async fn a_rule_in_a_claim_reply_the_host_cut_is_sent_by_the_next_hook() {
+    let (_tmp, store, task_id) = store_with_task().await;
+    let ledger = started();
+    let one = strings(&["gr-1"]);
+    let hook = |request: &str, control: Value| {
+        let base = json!({"pending": true, "reports_resets": true});
+        merged(merged(tracked(request), base), control)
+    };
+    let claimed = claim_task(&store, &ledger, &task_id, json!({})).await;
+    assert_eq!(context_golden(&claimed).0, one, "{claimed}");
+    let session = json!({"session_id": "s1"});
+    let created = create_task(&store, &ledger, session.clone()).await;
+    let (golden, held) = context_golden(&created);
+    assert!(golden.is_empty() && held.contains(&one[0]), "{created}");
+
+    let lost = call(&store, &ledger, hook("h1", json!({}))).await;
+    assert_eq!(shown(&lost), one, "{lost}");
+    // The hook's reply never arrived: the rule is owed again, and the claim's
+    // own record stays.
+    let sent = call(&store, &ledger, hook("h2", json!({"forget_request": "h1"}))).await;
+    assert_eq!(shown(&sent), one, "{sent}");
+    let held = call(&store, &ledger, hook("h3", json!({"settled": "h2"}))).await;
+    assert!(shown(&held).is_empty(), "{held}");
+    let created = create_task(&store, &ledger, session).await;
+    let (golden, held) = context_golden(&created);
+    assert!(golden.is_empty() && held.contains(&one[0]), "{created}");
+    let last = call(&store, &ledger, hook("h4", json!({}))).await;
+    assert!(shown(&last).is_empty(), "{last}");
 }
 
 #[cfg(test)]
@@ -225,8 +265,8 @@ pub(super) async fn snapshot(store: &Arc<dyn VectorStore>, ledger: &DeliveredLed
 }
 
 /// A trigger delivery leaves the rule out of a later snapshot's body (one
-/// text key) while its Golden Rules section still quotes it; a snapshot
-/// records no metadata key, so the trigger still owes the rule after it.
+/// text key) while its Golden Rules section still quotes it; a snapshot does
+/// not record the trigger's key, so the trigger still owes the rule after it.
 #[tokio::test]
 async fn golden_rules_snapshot_interaction() {
     let rule = "RULE: snapshot shared rule";

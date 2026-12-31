@@ -7065,10 +7065,19 @@ pub(crate) fn golden_rule_meta_key(entry: &Value) -> String {
     crate::context::delivered::delivery_key(id, &metadata_fingerprint(entry))
 }
 
+/// The key only the `golden_rules` trigger records and checks. A claim or
+/// creation does not write it: some hosts cut a long tool reply, so a rule in
+/// one may never reach the model and the trigger still owes it.
+pub(crate) fn golden_rule_hook_key(entry: &Value) -> String {
+    let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+    crate::context::delivered::delivery_key(id, &golden_rule_meta_key(entry))
+}
+
 /// Every key a whole delivery of this version of a rule is held by: its
-/// metadata key, its text as this trigger and file touch show it, and its text
-/// as a claim shows it, the banner twice ([`golden_rule_entry`]).
-pub(crate) fn golden_rule_keys(entry: &Value) -> [String; 3] {
+/// metadata key, the trigger's own key, its text as the trigger and file touch
+/// show it, and its text as a claim shows it, the banner twice
+/// ([`golden_rule_entry`]).
+pub(crate) fn golden_rule_keys(entry: &Value) -> [String; 4] {
     use crate::context::delivered::delivery_key;
     let id = entry["id"].as_str().unwrap_or_default();
     let banner = crate::rdf::provenance::presentation_prefix(&entry["metadata"]);
@@ -7078,6 +7087,7 @@ pub(crate) fn golden_rule_keys(entry: &Value) -> [String; 3] {
     }
     [
         golden_rule_meta_key(entry),
+        golden_rule_hook_key(entry),
         delivery_key(id, &format!("{banner}{text}")),
         delivery_key(id, &format!("{banner}{banner}{text}")),
     ]

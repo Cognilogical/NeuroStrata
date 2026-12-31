@@ -155,7 +155,15 @@ async fn golden_rules_races_claim_both_orders() {
             shown(&last).is_empty(),
             "trigger_waits={trigger_waits}: {last}"
         );
-        assert_each_once(&[shown(&trigger), context_golden(&claimed).0, shown(&later)]);
+        // The trigger sends every rule once. The claim leaves out what the
+        // trigger sent before it; what it sent first, the trigger repeats.
+        assert_each_once(&[shown(&trigger), shown(&later)]);
+        let golden = context_golden(&claimed).0;
+        if trigger_waits {
+            assert_eq!(golden, shown(&trigger), "{claimed}");
+        } else {
+            assert_each_once(&[shown(&trigger), golden]);
+        }
     }
 }
 
@@ -186,7 +194,15 @@ async fn golden_rules_races_create_both_orders() {
             shown(&last).is_empty(),
             "trigger_waits={trigger_waits}: {last}"
         );
-        assert_each_once(&[shown(&trigger), context_golden(&created).0, shown(&later)]);
+        // The trigger sends every rule once. The creation leaves out what the
+        // trigger sent before it; what it sent first, the trigger repeats.
+        assert_each_once(&[shown(&trigger), shown(&later)]);
+        let golden = context_golden(&created).0;
+        if trigger_waits {
+            assert_eq!(golden, shown(&trigger), "{created}");
+        } else {
+            assert_each_once(&[shown(&trigger), golden]);
+        }
     }
 }
 

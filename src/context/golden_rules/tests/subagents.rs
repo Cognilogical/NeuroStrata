@@ -149,8 +149,8 @@ async fn a_rule_changed_back_is_sent_again() {
     assert!(shown(&reply).is_empty(), "{reply}");
 }
 
-/// The context got text B from a claim, which keeps the older version on
-/// record; the next call here finds B held and still drops A.
+/// The context got text B from a claim, so the next call here sends B too, and
+/// A again once the rule changes back.
 #[tokio::test]
 async fn a_rule_changed_back_after_a_claim_is_sent_again() {
     let (_tmp, store, task) = store_with_task().await;
@@ -162,8 +162,8 @@ async fn a_rule_changed_back_after_a_claim_is_sent_again() {
     let claimed = claim_task(&store, &ledger, &task, json!({})).await;
     let (got, _) = context_golden(&claimed);
     assert!(got.contains(&"gr-back".to_string()), "{claimed}");
-    let held = call(&store, &ledger, reporting("r3", &[])).await;
-    assert!(shown(&held).is_empty(), "{held}");
+    let sent = call(&store, &ledger, reporting("r3", &[])).await;
+    assert_eq!(texts(&sent), strings(&["text B"]), "{sent}");
     pinned(&store, "gr-back", "text A").await;
     let back = call(&store, &ledger, reporting("r4", &[])).await;
     assert_eq!(texts(&back), strings(&["text A"]), "{back}");
@@ -236,12 +236,12 @@ async fn a_rule_changed_back_right_after_a_call_without_the_flag_is_sent_again()
     changed_back_before_the_next_call("trigger").await;
 }
 
-/// Dropping older versions costs no second copy of an unchanged rule, banner
-/// and all: what a claim or this trigger sent stays held, whatever follows,
-/// also when no call is settled before the last one.
+/// Dropping older versions costs no extra copy of an unchanged rule, banner
+/// and all: this trigger sends it once, also after a claim or creation did,
+/// whatever follows and also when no call is settled before the last one.
 #[cfg(test)]
 #[tokio::test]
-async fn an_unchanged_rule_stays_held_whatever_shows_it_next() {
+async fn the_trigger_sends_an_unchanged_rule_once_whatever_shows_it_next() {
     for (first, pending) in ["claim", "create", "trigger"]
         .into_iter()
         .flat_map(|first| [(first, false), (first, true)])
@@ -270,7 +270,11 @@ async fn an_unchanged_rule_stays_held_whatever_shows_it_next() {
             let case = format!("{first}, {next:?}, pending {pending}");
             let settles: Vec<&str> = settles.iter().map(String::as_str).collect();
             let last = call(&store, &ledger, reporting("r9", &settles)).await;
-            assert!(shown(&last).is_empty(), "{case}: {last}");
+            let asked = first == "trigger" || next.contains(&"trigger");
+            let owed: &[&str] = if asked { &[] } else { &["gr-1"] };
+            assert_eq!(shown(&last), strings(owed), "{case}: {last}");
+            let after = call(&store, &ledger, reporting("r10", &["r9"])).await;
+            assert!(shown(&after).is_empty(), "{case}: {after}");
             let touched = show(&store, &ledger, &task, "touch", json!({})).await;
             assert!(!touched.contains("text A"), "{case}: {touched}");
         }

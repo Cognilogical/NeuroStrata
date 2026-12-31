@@ -21,7 +21,7 @@
 
 use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
 use crate::server::as_principal;
-use crate::task::{golden_rule_entry, golden_rule_meta_key};
+use crate::task::{golden_rule_entry, golden_rule_hook_key, golden_rule_meta_key};
 use crate::traits::{Embedder, MemoryPayload, VectorStore};
 use serde_json::{json, Value};
 use std::io::Write as _;
@@ -178,13 +178,17 @@ async fn seed_synth(store: &Arc<dyn VectorStore>) {
     }
 }
 
-/// The trigger's metadata keys in rank order: what "held" means.
-async fn ranked_meta_keys(store: &Arc<dyn VectorStore>, ns: &str) -> Vec<String> {
+/// Each rule's keys in rank order: what "held" means for the trigger and for
+/// a claim.
+async fn ranked_keys(store: &Arc<dyn VectorStore>, ns: &str) -> Vec<[String; 2]> {
     crate::task::try_collect_golden_rules_shown(store, ns, crate::task::GoldenReader::Public)
         .await
         .expect("collect")
         .iter()
-        .map(|r| golden_rule_meta_key(&golden_rule_entry(r, false)))
+        .map(|r| {
+            let entry = golden_rule_entry(r, false);
+            [golden_rule_hook_key(&entry), golden_rule_meta_key(&entry)]
+        })
         .collect()
 }
 
@@ -192,12 +196,12 @@ fn scope(ns: &str, session: &str) -> SessionScope {
     as_principal(PRINCIPAL, || SessionScope::new(ns, session, None))
 }
 
-/// A new epoch for `session` holding the first `held` keys.
-fn restore(ledger: &DeliveredLedger, ns: &str, session: &str, keys: &[String], held: usize) {
+/// A new epoch for `session` holding the first `held` rules.
+fn restore(ledger: &DeliveredLedger, ns: &str, session: &str, keys: &[[String; 2]], held: usize) {
     let s = scope(ns, session);
     ledger.begin_session_epoch(&s, EpochStart::Compact);
     if held > 0 {
-        ledger.mark_delivered(&s, &keys[..held]);
+        ledger.mark_delivered(&s, &keys[..held].concat());
     }
 }
 
@@ -432,6 +436,7 @@ fn recorded_keys(entries: &[Value], ids: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for e in entries {
         if ids.iter().any(|id| e["id"].as_str() == Some(id.as_str())) {
+            out.push(golden_rule_hook_key(e));
             out.push(golden_rule_meta_key(e));
             out.push(crate::context::delivered::delivery_key(
                 e["id"].as_str().unwrap_or_default(),
@@ -477,8 +482,8 @@ async fn golden_rules_latency_bench() {
     let mut failures_total = 0usize;
     let mut trigger_failures = 0usize;
 
-    let real_keys = ranked_meta_keys(&store, REAL_NS).await;
-    let synth_keys = ranked_meta_keys(&store, SYNTH_NS).await;
+    let real_keys = ranked_keys(&store, REAL_NS).await;
+    let synth_keys = ranked_keys(&store, SYNTH_NS).await;
     say(
         &mut report,
         format!(

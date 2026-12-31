@@ -228,8 +228,10 @@ fn plan_error(error: &str, applied: bool) -> String {
 }
 
 /// `neurostrata_context_plan` with `trigger: "golden_rules"`: the Golden
-/// Rules this context does not hold, each whole. Tracked calls share claim's
-/// delivery record (its metadata key) and file touch's (the text key).
+/// Rules this context does not hold, each whole. A tracked call checks a key
+/// only this trigger records, so a rule another tool sent is still owed. It
+/// also records claim's metadata key and file touch's text key, so those leave
+/// out what was sent here.
 ///
 /// `has_request_id` is false for a JSON-RPC notification, which is never
 /// answered: it then reads, applies and records nothing.
@@ -241,7 +243,8 @@ pub async fn golden_rules_plan(
 ) -> String {
     use crate::context::delivered::delivery_key;
     use crate::task::{
-        golden_rule_entry, golden_rule_keys, golden_rule_meta_key, select_golden_rules,
+        golden_rule_entry, golden_rule_hook_key, golden_rule_keys, golden_rule_meta_key,
+        select_golden_rules,
     };
 
     if !has_request_id {
@@ -366,10 +369,11 @@ pub async fn golden_rules_plan(
             // in between.
             let _turn = delivered.reply_turn();
             let chosen = select(&|e| {
-                !rc.ended && delivered.is_delivered(&rc.scope, &golden_rule_meta_key(e))
+                !rc.ended && delivered.is_delivered(&rc.scope, &golden_rule_hook_key(e))
             });
             let keys_of = |entry: &Value| {
                 [
+                    golden_rule_hook_key(entry),
                     golden_rule_meta_key(entry),
                     delivery_key(&id_of(entry), &text(entry)),
                 ]
