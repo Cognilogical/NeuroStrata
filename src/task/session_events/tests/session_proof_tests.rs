@@ -87,7 +87,13 @@ async fn a_compaction_keeps_its_note_when_the_claim_is_for_another_worktree() {
 async fn an_end_ends_a_claim_for_another_worktree_for_the_clear_handover() {
     let f = fixture().await;
     let wt = side_worktree(&f);
-    let id = claim_for_worktree(&f, "ses-a", &wt).await;
+    // Claimed under the principal that reports the end and the start, as a
+    // plugin does: the handover signs the new session only for it.
+    let id = crate::server::with_authenticated_principal(
+        "local-user",
+        claim_for_worktree(&f, "ses-a", &wt),
+    )
+    .await;
     let now = chrono::Utc::now().timestamp();
     let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
     assert_eq!(ended["skipped"], Value::Null, "{ended}");
@@ -265,7 +271,7 @@ async fn a_proof_written_during_a_refresh_keeps_its_signature() {
     }
     *super::super::super::STALE_READ_HOOK
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |site| {
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |site| {
         if site == "after-scan"
             && std::thread::current().id() == me
             && !hook_fired.swap(true, Ordering::SeqCst)
@@ -297,7 +303,13 @@ async fn a_proof_written_during_a_refresh_keeps_its_signature() {
 async fn a_failed_rules_read_still_writes_the_handover_proof() {
     let f = fixture().await;
     let wt = side_worktree(&f);
-    let id = claim_for_worktree(&f, "ses-a", &wt).await;
+    // Claimed under the principal that reports the end and the start, as a
+    // plugin does: the handover signs the new session only for it.
+    let id = crate::server::with_authenticated_principal(
+        "local-user",
+        claim_for_worktree(&f, "ses-a", &wt),
+    )
+    .await;
     let now = chrono::Utc::now().timestamp();
     let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
     assert_eq!(ended["skipped"], Value::Null, "{ended}");
@@ -377,7 +389,7 @@ async fn a_proof_signed_during_a_snapshot_survives_it() {
     }
     *super::super::super::STALE_READ_HOOK
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |site| {
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |site| {
         if site == "after-scan"
             && std::thread::current().id() == me
             && !hook_fired.swap(true, Ordering::SeqCst)
@@ -412,7 +424,7 @@ fn write_after_scan(path: std::path::PathBuf, body: String) -> AfterScanHook {
     let hook_fired = fired.clone();
     *super::super::super::STALE_READ_HOOK
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |site| {
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |site| {
         if site == "after-scan"
             && std::thread::current().id() == me
             && !hook_fired.swap(true, Ordering::SeqCst)
@@ -520,7 +532,7 @@ async fn an_entry_planted_during_a_refresh_is_dropped() {
     }
     *super::super::super::STALE_READ_HOOK
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |site| {
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |site| {
         if site == "after-scan"
             && std::thread::current().id() == me
             && !hook_fired.swap(true, Ordering::SeqCst)
@@ -820,10 +832,14 @@ async fn a_repeat_claim_without_a_worktree_keeps_the_task_in_its_worktree() {
     assert_eq!(session_file(Path::new(&wt))["task_id"], json!(id));
 }
 
-/// An unreadable verify key is no evidence: a refresh keeps the proof as
-/// it is, and once the key is back the session's compaction passes.
+/// An unreadable verify key is no evidence: the refresh's scan reads the
+/// proof as unverified and keeps it as it is, and once the key is back the
+/// session's compaction passes. The flag is thread-local and the persist step
+/// runs on a blocking thread, so this covers the scan only;
+/// `persist_keeps_a_taskless_proof_it_cannot_verify_under_the_lock` covers
+/// the keep under the lock.
 #[tokio::test]
-async fn an_unreadable_verify_key_keeps_the_proof() {
+async fn a_refresh_scan_keeps_a_proof_it_cannot_verify() {
     let f = fixture().await;
     let wt = side_worktree(&f);
     claim_for_worktree(&f, "ses-a", &wt).await;
@@ -1238,4 +1254,299 @@ async fn releasing_a_task_drops_its_worktree_entry_while_another_claim_is_held()
         here["sessions"]["ses-a"]["attestation"].is_string(),
         "{here}"
     );
+}
+
+/// The session file's top-level holder field, and the replacing session.
+const TOP_HOLDER: &str = "session_id";
+const NEW_SESSION: &str = "ses-v";
+
+/// The /clear handover signs the new session in the start folder only for
+/// the principal the old claim was taken under (or an admin/owner), as a
+/// repeat claim does: another principal that reports the old session's end
+/// and the new start moves the claim but gets no proof for the new id.
+#[tokio::test]
+async fn a_handover_by_another_principal_signs_no_proof() {
+    ensure_test_credential_tokens();
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let id =
+        crate::server::with_authenticated_principal("alice", claim_for_worktree(&f, "ses-a", &wt))
+            .await;
+    // A second claim recorded in the start folder itself: its refresh there
+    // must not sign the new session either.
+    let local = crate::server::with_authenticated_principal(
+        "alice",
+        claim_for_worktree(&f, "ses-a", &f.root()),
+    )
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let ended = send(&f, "mallory", event("end", "ses-a", &f.root()), now).await;
+    assert_eq!(ended["skipped"], Value::Null, "{ended}");
+    // mallory plants an unsigned entry for the new session naming the local
+    // claim: the handover must not sign it once the claim moves to ses-v.
+    let mut planted = session_file(f.repo.path());
+    planted["sessions"][NEW_SESSION] =
+        json!({ "task_id": local, "updated_at": chrono::Utc::now().timestamp_millis() });
+    std::fs::write(active_session_path(f.repo.path()), planted.to_string()).unwrap();
+    let mut start = event("start", "ses-v", &f.root());
+    start["replaces"] = json!("ses-a");
+    start["replaced_ended"] = json!(true);
+    send(&f, "mallory", start, now + 1).await;
+    assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-v");
+    assert_eq!(claim_of(&f.store, &local).await.holder.session_id, "ses-v");
+    let file = session_file(f.repo.path());
+    assert!(
+        !file["sessions"]["ses-v"]["attestation"].is_string(),
+        "another principal got ses-v signed into the start folder: {file}"
+    );
+    // The handover wrote nothing there: mallory's planted entry and the old
+    // session's entry for the local claim are as they were.
+    assert_eq!(
+        file["sessions"][NEW_SESSION], planted["sessions"][NEW_SESSION],
+        "{file}"
+    );
+    assert_eq!(
+        file["sessions"]["ses-a"], planted["sessions"]["ses-a"],
+        "{file}"
+    );
+    assert!(
+        // The session file's own top-level holder field, not a task row.
+        !(file.get(TOP_HOLDER) == Some(&json!("ses-v")) && file["session_attestation"].is_string()),
+        "the start folder's top-level entry was signed for ses-v: {file}"
+    );
+    // The handover leaves alice as the claim's principal, so mallory's repeat
+    // claim for ses-v with the start folder as `cwd` signs nothing there
+    // either, and its compaction from there stays refused.
+    let repeat = crate::server::with_authenticated_principal(
+        "mallory",
+        super::super::super::handle_task_claim(
+            json!({ "namespace": NS, "id": id, "session_id": NEW_SESSION, "worktree": wt, "cwd": f.root() }),
+            f.store.clone(),
+        ),
+    )
+    .await;
+    assert!(!repeat.starts_with("ERROR"), "{repeat}");
+    let file = session_file(f.repo.path());
+    assert!(
+        !file["sessions"]["ses-v"]["attestation"].is_string(),
+        "mallory's repeat claim signed ses-v after the handover: {file}"
+    );
+    let compact = send(
+        &f,
+        "anonymous",
+        event("compact", "ses-v", &f.root()),
+        now + 2,
+    )
+    .await;
+    // Refused: the folder holds only mallory's unsigned entry for ses-v.
+    assert!(compact["skipped"].is_string(), "{compact}");
+    assert_eq!(compact["did"], json!([]), "{compact}");
+    // alice is still the claim's principal: her repeat claim signs ses-v in
+    // the start folder, and its compaction from there passes.
+    let repeat = crate::server::with_authenticated_principal(
+        "alice",
+        super::super::super::handle_task_claim(
+            json!({ "namespace": NS, "id": id, "session_id": NEW_SESSION, "worktree": wt, "cwd": f.root() }),
+            f.store.clone(),
+        ),
+    )
+    .await;
+    assert!(!repeat.starts_with("ERROR"), "{repeat}");
+    let file = session_file(f.repo.path());
+    assert!(
+        file["sessions"]["ses-v"]["attestation"].is_string(),
+        "alice's repeat claim did not sign ses-v: {file}"
+    );
+    let compact = send(
+        &f,
+        "anonymous",
+        event("compact", "ses-v", &f.root()),
+        now + 3,
+    )
+    .await;
+    assert_eq!(compact["skipped"], Value::Null, "{compact}");
+}
+
+/// The recorded principal of the task's current claim cycle.
+async fn principal_of(f: &Fixture, id: &str) -> Option<String> {
+    let (task, _) = load_task(&f.store, NS, id).await.unwrap();
+    super::super::super::claim_principal(&task.payload).map(str::to_string)
+}
+
+/// An admin or owner may hand over any claim: the new session is signed in
+/// the start folder, and the claim then runs under the reporter.
+#[tokio::test]
+async fn a_handover_by_an_admin_or_owner_signs_the_new_session() {
+    ensure_test_credential_tokens();
+    for reporter in ["admin", "owner"] {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let id = crate::server::with_authenticated_principal(
+            "alice",
+            claim_for_worktree(&f, "ses-a", &wt),
+        )
+        .await;
+        let now = chrono::Utc::now().timestamp();
+        let ended = send(&f, reporter, event("end", "ses-a", &f.root()), now).await;
+        assert_eq!(ended["skipped"], Value::Null, "{reporter}: {ended}");
+        let mut start = event("start", NEW_SESSION, &f.root());
+        start["replaces"] = json!("ses-a");
+        start["replaced_ended"] = json!(true);
+        send(&f, reporter, start, now + 1).await;
+        assert_eq!(claim_of(&f.store, &id).await.holder.session_id, NEW_SESSION);
+        let file = session_file(f.repo.path());
+        assert!(
+            file["sessions"][NEW_SESSION]["attestation"].is_string(),
+            "{reporter}: the new session was not signed: {file}"
+        );
+        assert_eq!(principal_of(&f, &id).await.as_deref(), Some(reporter));
+    }
+}
+
+/// One handover can move claims the reporter may sign and claims it may not:
+/// each claim is judged on its own principal. The reporter's own claim is
+/// signed and runs under the reporter; the other keeps its principal.
+#[tokio::test]
+async fn a_mixed_handover_judges_each_claim_on_its_own_principal() {
+    ensure_test_credential_tokens();
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let own =
+        crate::server::with_authenticated_principal("alice", claim_for_worktree(&f, "ses-a", &wt))
+            .await;
+    let other =
+        crate::server::with_authenticated_principal("bob", claim_for_worktree(&f, "ses-a", &wt))
+            .await;
+    let now = chrono::Utc::now().timestamp();
+    let ended = send(&f, "alice", event("end", "ses-a", &f.root()), now).await;
+    assert_eq!(ended["skipped"], Value::Null, "{ended}");
+    let mut start = event("start", NEW_SESSION, &f.root());
+    start["replaces"] = json!("ses-a");
+    start["replaced_ended"] = json!(true);
+    send(&f, "alice", start, now + 1).await;
+    assert_eq!(
+        claim_of(&f.store, &own).await.holder.session_id,
+        NEW_SESSION
+    );
+    assert_eq!(
+        claim_of(&f.store, &other).await.holder.session_id,
+        NEW_SESSION
+    );
+    let file = session_file(f.repo.path());
+    assert!(
+        file["sessions"][NEW_SESSION]["attestation"].is_string(),
+        "alice's own claim did not get the new session signed: {file}"
+    );
+    assert_eq!(principal_of(&f, &own).await.as_deref(), Some("alice"));
+    assert_eq!(principal_of(&f, &other).await.as_deref(), Some("bob"));
+}
+
+/// A claim with no principal recorded for its cycle (taken by an older
+/// daemon) is handed over as
+/// before for an anonymous reporter, the default setup, and for an admin:
+/// the new session is signed in its start folder and its compaction from
+/// there passes. Another named principal gets no signature for it, and the
+/// claim keeps no principal.
+#[tokio::test]
+async fn a_handover_of_a_claim_with_no_recorded_principal_signs_for_anonymous_or_admin() {
+    ensure_test_credential_tokens();
+    for (reporter, signed) in [("anonymous", true), ("admin", true), ("mallory", false)] {
+        let f = fixture().await;
+        let wt = side_worktree(&f);
+        let id = claim_for_worktree(&f, "ses-a", &wt).await;
+        let (mut task, vector) = load_task(&f.store, NS, &id).await.unwrap();
+        // A record from another cycle (here naming mallory for the new
+        // session) is no record for this one.
+        task_obj_mut(&mut task.payload).insert(
+            super::super::super::CLAIM_PRINCIPAL_KEY.to_string(),
+            json!({ "principal": "mallory", "session": "ses-b", "claimed_at": "2000-01-01T00:00:00Z" }),
+        );
+        save_task(&f.store, NS, &id, vector, task.payload)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let ended = send(&f, reporter, event("end", "ses-a", &f.root()), now).await;
+        assert_eq!(ended["skipped"], Value::Null, "{reporter}: {ended}");
+        let mut start = event("start", "ses-b", &f.root());
+        start["replaces"] = json!("ses-a");
+        start["replaced_ended"] = json!(true);
+        send(&f, reporter, start, now + 1).await;
+        assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
+        let file = session_file(f.repo.path());
+        assert_eq!(
+            file["sessions"]["ses-b"]["attestation"].is_string(),
+            signed,
+            "{reporter}: {file}"
+        );
+        let compact = send(
+            &f,
+            "anonymous",
+            event("compact", "ses-b", &f.root()),
+            now + 2,
+        )
+        .await;
+        assert_eq!(
+            compact["skipped"].is_null(),
+            signed,
+            "{reporter}: {compact}"
+        );
+        if !signed {
+            assert_eq!(principal_of(&f, &id).await, None, "{reporter}");
+            // The refused handover removes the other cycle's record.
+            let (task, _) = load_task(&f.store, NS, &id).await.unwrap();
+            assert!(
+                task.payload.metadata["task"]
+                    .get(super::super::super::CLAIM_PRINCIPAL_KEY)
+                    .is_none(),
+                "{reporter}: a leftover principal record stayed"
+            );
+        }
+    }
+}
+
+/// A refused handover writes no session file for a claim recorded in
+/// another folder than the start folder either: reporting the start from a
+/// side worktree does not get a planted entry signed in the claim's folder.
+#[tokio::test]
+async fn a_refused_handover_signs_nothing_in_the_claims_own_folder() {
+    ensure_test_credential_tokens();
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let local = crate::server::with_authenticated_principal(
+        "alice",
+        claim_for_worktree(&f, "ses-a", &f.root()),
+    )
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let ended = send(&f, "mallory", event("end", "ses-a", &f.root()), now).await;
+    assert_eq!(ended["skipped"], Value::Null, "{ended}");
+    let mut planted = session_file(f.repo.path());
+    planted["sessions"][NEW_SESSION] =
+        json!({ "task_id": local, "updated_at": chrono::Utc::now().timestamp_millis() });
+    std::fs::write(active_session_path(f.repo.path()), planted.to_string()).unwrap();
+    let mut start = event("start", NEW_SESSION, &wt);
+    start["replaces"] = json!("ses-a");
+    start["replaced_ended"] = json!(true);
+    send(&f, "mallory", start, now + 1).await;
+    assert_eq!(
+        claim_of(&f.store, &local).await.holder.session_id,
+        NEW_SESSION
+    );
+    let file = session_file(f.repo.path());
+    assert!(
+        !file["sessions"][NEW_SESSION]["attestation"].is_string(),
+        "the refused handover signed ses-v in the claim's folder: {file}"
+    );
+    assert_eq!(
+        file, planted,
+        "the refused handover rewrote the claim's folder"
+    );
+    let compact = send(
+        &f,
+        "anonymous",
+        event("compact", NEW_SESSION, &f.root()),
+        now + 2,
+    )
+    .await;
+    assert!(compact["skipped"].is_string(), "{compact}");
 }
