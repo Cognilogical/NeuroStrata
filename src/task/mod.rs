@@ -24,6 +24,7 @@ pub mod routing;
 mod rule_reread;
 mod ruling_text;
 pub mod session_events;
+pub(crate) mod similar_tasks;
 
 use replacement::refuse_write_to_replaced;
 pub(crate) use replacement::{
@@ -9524,15 +9525,28 @@ pub async fn task_create_with_delivery(
     .await
     {
         Ok((id, mut payload)) => {
+            // The task is written first: the lookup only lists similar work
+            // and never stops the create.
+            let vector = emb.embed(&payload.content).await.unwrap_or_default();
+            let similar = similar_tasks::find(
+                store.as_ref(),
+                emb.as_ref(),
+                &namespace,
+                &id,
+                &vector,
+                &principal,
+            )
+            .await;
             if !include_context {
-                return encode_task_reply(json!({
+                let mut reply = json!({
                     "id": id,
                     "namespace": namespace,
                     "task": task_summary(&id, &payload, false),
                     "redactions": redactions_json(&redactions),
-                }));
+                });
+                similar.add_to(&mut reply);
+                return encode_task_reply(reply);
             }
-            let vector = emb.embed(&payload.content).await.unwrap_or_default();
             let (mut hits_json, subagent_prompt) =
                 build_task_graph_context_with_delivery_for_principal(
                     &store,
@@ -9726,14 +9740,16 @@ pub async fn task_create_with_delivery(
                     }
                 }
             }
-            encode_task_reply(json!({
+            let mut reply = json!({
                 "id": id,
                 "namespace": namespace,
                 "task": task_summary(&id, &payload, false),
                 "auto_retrieved_context": hits_for_reply,
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
-            }))
+            });
+            similar.add_to(&mut reply);
+            encode_task_reply(reply)
         }
         Err(e) => e,
     }
@@ -18191,6 +18207,7 @@ mod tests {
     mod ruling_nudge_text_tests;
     mod search_failed_tests;
     mod setup_reply_failure_tests;
+    mod similar_tasks_tests;
     mod task_setup_reader_tests;
     mod visibility_tests;
     use super::*;

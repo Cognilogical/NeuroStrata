@@ -1882,6 +1882,17 @@ pub struct HybridDomainSearchRequest<'a> {
 /// lives, or record that a machine operation happened, not what it says, so
 /// they carry no meaning for a similarity search: directory ingestion's nodes,
 /// and the thalamic bus's sentinel and audit rows.
+/// The query condition that drops done task rows before a task query's
+/// LIMIT, so they never take a row of the page. A task's status has no column
+/// of its own yet; it lives in the metadata JSON, matched as text by
+/// [`crate::task::machine::Status::metadata_text`].
+pub(super) fn task_not_done_sql() -> String {
+    format!(
+        "(m.metadata IS NULL OR NOT m.metadata CONTAINS '{}')",
+        escape_ladybug_string(&crate::task::machine::Status::Done.metadata_text())
+    )
+}
+
 pub(super) const STRUCTURAL_MEMORY_TYPES: [&str; 10] = [
     "directory",
     "file",
@@ -1927,6 +1938,14 @@ pub(super) fn raw_distance_row_passes(
     // A task row whose metadata could not be parsed has no readable
     // lifecycle, so it is not offered as a live task.
     if memory_type == "task" && crate::rebac::is_damaged_metadata(metadata) {
+        return false;
+    }
+    // Only work that is not done is offered. The query drops done rows
+    // already ([`task_not_done_sql`]); this also catches a metadata layout
+    // the text match cannot see.
+    if memory_type == "task"
+        && crate::task::gate::task_status_of(metadata) == crate::task::machine::Status::Done
+    {
         return false;
     }
     // ns-748: exclude superseded/staged-unpublished scoped rows.

@@ -5,10 +5,10 @@ use super::{
     guarded_checkpoint, is_archived, is_mesh_conflicting, is_retired_at, memory_payload_from_row,
     parse_metadata_or_warn, raw_distance_row_passes, reconcile_contains_parents_on,
     reconcile_declared_edges_on, reject_embedded_namespace, reject_quarantine_namespace,
-    search_inner, search_lexical_paged, vector_from_value, write_timeout, write_turn_budget,
-    ActiveGenerations, CheckpointRun, DomainSearchOutcome, DomainSearchRequest, HashMap, HashSet,
-    HybridDomainSearchRequest, LadybugStore, LexicalSearchRequest, MemoryPayload, ProvenancedEdge,
-    RelocateOutcome, RowResult, SearchInnerRequest, SearchResult, VectorStore,
+    search_inner, search_lexical_paged, task_not_done_sql, vector_from_value, write_timeout,
+    write_turn_budget, ActiveGenerations, CheckpointRun, DomainSearchOutcome, DomainSearchRequest,
+    HashMap, HashSet, HybridDomainSearchRequest, LadybugStore, LexicalSearchRequest, MemoryPayload,
+    ProvenancedEdge, RelocateOutcome, RowResult, SearchInnerRequest, SearchResult, VectorStore,
     QUARANTINE_NAMESPACE, READ_TURN_BUDGET, STRUCTURAL_MEMORY_TYPES,
 };
 use anyhow::Result;
@@ -346,7 +346,7 @@ impl VectorStore for LadybugStore {
             let type_filter = if is_procedure_scope {
                 "AND m.memory_type = 'procedure'".to_string()
             } else if is_task_scope {
-                "AND m.memory_type = 'task'".to_string()
+                format!("AND m.memory_type = 'task' AND {}", task_not_done_sql())
             } else {
                 format!("AND NOT m.memory_type IN [{}]", excluded_types_str)
             };
