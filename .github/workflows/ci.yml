@@ -920,6 +920,10 @@ jobs:
         shell: bash
         run: python3 -I scripts/test_check_zstd_match.py
 
+      - name: Linux ELF floor checker self-test
+        shell: bash
+        run: python3 -I scripts/test_check_linux_elf_floor.py
+
       # The store test split (#885): the checkers' self-tests, the cfg(test)
       # boundary rules, and the area index, which must match the tree.
       - name: Store test split checks
