@@ -5972,9 +5972,10 @@ mod tests {
         }
     }
 
-    /// HTTP `/sparql` runs a local query as the request principal: an admin
-    /// base sees a restricted row, and a principal named by the
-    /// `x-neurostrata-principal` header sees only what that principal may read.
+    /// HTTP `/sparql` and `/mcp` run a local query as the request principal:
+    /// an admin base sees a restricted row, and a principal named by the
+    /// `x-neurostrata-principal` header sees only what that principal may read,
+    /// even when it asks for `principal: "admin"`.
     #[test]
     fn http_sparql_runs_as_the_request_principal() {
         // The env lock is held around the runtime, never across an await.
@@ -6049,6 +6050,56 @@ mod tests {
         assert!(!stranger.contains("restricted-row"), "stranger: {stranger}");
         let reader = run(Some("owner-user")).await;
         assert!(reader.contains("restricted-row"), "reader: {reader}");
+
+        // The same tool reached through `/mcp` `tools/call`.
+        let mcp = |as_principal: Option<&'static str>, requested: Option<&'static str>| {
+            let state = state.clone();
+            async move {
+                let mut headers = axum::http::HeaderMap::new();
+                if let Some(p) = as_principal {
+                    headers.insert("x-neurostrata-principal", p.parse().unwrap());
+                }
+                let mut arguments = serde_json::json!({
+                    "query": "SELECT DISTINCT ?s WHERE { ?s ?p ?o }",
+                    "namespace": namespace,
+                });
+                if let Some(r) = requested {
+                    arguments["principal"] = serde_json::json!(r);
+                }
+                let body = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "neurostrata_sparql_query", "arguments": arguments }
+                });
+                let reply = with_authenticated_admin_transport(handle_mcp(
+                    State(state),
+                    headers,
+                    Json(body),
+                ))
+                .await;
+                let json: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(reply.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                json["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("MCP reply: {json}"))
+                    .to_string()
+            }
+        };
+        let admin = mcp(None, None).await;
+        assert!(admin.contains("restricted-row"), "mcp admin: {admin}");
+        let stranger = mcp(Some("stranger"), Some("admin")).await;
+        assert!(stranger.contains("results"), "mcp stranger: {stranger}");
+        assert!(
+            !stranger.contains("restricted-row"),
+            "mcp stranger: {stranger}"
+        );
+        let reader = mcp(Some("owner-user"), None).await;
+        assert!(reader.contains("restricted-row"), "mcp reader: {reader}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

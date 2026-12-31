@@ -456,3 +456,89 @@ async fn local_sparql_thesis_keeps_its_own_links_without_restricted_data() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// A readable twin's derived values come only from neighbors the caller may
+/// read: a restricted child adds nothing to a stranger's sum.
+#[tokio::test]
+async fn local_sparql_twin_reducer_leaves_out_a_restricted_neighbor() {
+    use crate::traits::MemoryPayload;
+    let tmp = std::env::temp_dir().join(format!("ns-sparql-read-reducer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+    store.init("sparql-read").await.expect("init");
+    let rows = [
+        (
+            "s-loop",
+            "digital_twin_schema",
+            json!({ "twin_schema": { "kind": "object_schema", "schema_id": "cooling-loop",
+                "reducers": { "total_power_kw": { "agg": "Sum", "relation": "CONTAINS",
+                    "direction": "outgoing", "target_interface_or_schema": "cooling-pump",
+                    "source_variable": "power_kw", "unit": "kW" } } } }),
+        ),
+        (
+            "s-pump",
+            "digital_twin_schema",
+            json!({ "twin_schema": { "kind": "object_schema", "schema_id": "cooling-pump",
+                "variables": { "power_kw": { "min": 0.0, "max": 500.0, "unit": "kW" } } } }),
+        ),
+        (
+            "r-loop",
+            "digital_twin",
+            json!({ "twin": { "id": "loop-1", "version": 1, "schema_id": "cooling-loop",
+                "variables": {} },
+                "bi_directional_anchors": { "contains": ["pump-open", "pump-secret"] } }),
+        ),
+        (
+            "r-open",
+            "digital_twin",
+            json!({ "twin": { "id": "pump-open", "version": 1, "schema_id": "cooling-pump",
+                "variables": { "power_kw": 10.0 } } }),
+        ),
+        (
+            "r-secret",
+            "digital_twin",
+            json!({ "twin": { "id": "pump-secret", "version": 1, "schema_id": "cooling-pump",
+                "variables": { "power_kw": 15.5 } }, "visible_to": ["owner-user"] }),
+        ),
+    ];
+    for (id, memory_type, metadata) in rows {
+        store
+            .upsert(
+                "sparql-read",
+                id,
+                vec![0.1, 0.2, 0.3, 0.4],
+                MemoryPayload {
+                    content: "twin reducer read check".to_string(),
+                    user_id: "u1".to_string(),
+                    memory_type: memory_type.to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .expect("upsert");
+    }
+    let store: Arc<dyn VectorStore> = Arc::new(store);
+    let total = |reply: String| -> f64 {
+        let reply: Value = serde_json::from_str(&reply).expect("reply json");
+        let results: Value = serde_json::from_str(reply["results"].as_str().expect("results"))
+            .expect("results json");
+        let bindings = results["results"]["bindings"].as_array().expect("bindings");
+        assert_eq!(bindings.len(), 1, "{results}");
+        bindings[0]["v"]["value"]
+            .as_str()
+            .expect("value")
+            .parse()
+            .expect("number")
+    };
+    let query = "SELECT ?v WHERE { <urn:neurostrata:memory:r-loop> ?p ?v \
+        FILTER(STRENDS(STR(?p), \"twinDerived_total_power_kw\")) }";
+    assert_eq!(total(query_as("stranger", None, query, &store).await), 10.0);
+    assert_eq!(
+        total(query_as("owner-user", None, query, &store).await),
+        25.5
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
