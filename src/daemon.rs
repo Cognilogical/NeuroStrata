@@ -2980,7 +2980,14 @@ async fn handle_http_sparql(
             body.to_string(),
         ));
     }
-    let body = crate::server::handle_sparql_query(&req, state.vector_store.clone()).await;
+    // The local query keeps only rows the request principal may read, so it
+    // runs under that principal, as /chat/ask does.
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::with_authenticated_principal(
+        &principal,
+        crate::server::handle_sparql_query(&req, state.vector_store.clone()),
+    )
+    .await;
     axum::response::IntoResponse::into_response((
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -5963,6 +5970,139 @@ mod tests {
         fn dimensions(&self) -> usize {
             4
         }
+    }
+
+    /// HTTP `/sparql` and `/mcp` run a local query as the request principal:
+    /// an admin base sees a restricted row, and a principal named by the
+    /// `x-neurostrata-principal` header sees only what that principal may read,
+    /// even when it asks for `principal: "admin"`.
+    #[test]
+    fn http_sparql_runs_as_the_request_principal() {
+        // The env lock is held around the runtime, never across an await.
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = crate::rebac::tests::HomeGuard::with_default_principal("admin");
+        let _principal = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(http_sparql_runs_as_the_request_principal_body());
+    }
+
+    async fn http_sparql_runs_as_the_request_principal_body() {
+        let root = scratch_root("http-sparql-principal");
+        std::fs::create_dir_all(&root).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(root.join("db"), 4).expect("open LadybugStore"),
+        );
+        let namespace = "http-sparql-ns";
+        store.init(namespace).await.unwrap();
+        store
+            .upsert(
+                namespace,
+                "restricted-row",
+                vec![0.125, 0.25, 0.5, 0.75],
+                crate::traits::MemoryPayload {
+                    content: "restricted SPARQL row".to_string(),
+                    user_id: "u1".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({ "visible_to": ["owner-user"] }),
+                },
+            )
+            .await
+            .unwrap();
+        let state = state_with_store(&root, vec![], store).await;
+
+        let run = |as_principal: Option<&'static str>| {
+            let state = state.clone();
+            async move {
+                let mut headers = axum::http::HeaderMap::new();
+                if let Some(p) = as_principal {
+                    headers.insert("x-neurostrata-principal", p.parse().unwrap());
+                }
+                let reply = with_authenticated_admin_transport(handle_http_sparql(
+                    State(state),
+                    headers,
+                    // Every caller asks for admin; only an admin base gets it.
+                    Json(serde_json::json!({
+                        "query": "SELECT DISTINCT ?s WHERE { ?s ?p ?o }",
+                        "namespace": namespace,
+                        "principal": "admin",
+                    })),
+                ))
+                .await;
+                String::from_utf8(
+                    axum::body::to_bytes(reply.into_body(), usize::MAX)
+                        .await
+                        .unwrap()
+                        .to_vec(),
+                )
+                .unwrap()
+            }
+        };
+
+        let admin = run(None).await;
+        assert!(admin.contains("restricted-row"), "admin: {admin}");
+        let stranger = run(Some("stranger")).await;
+        assert!(stranger.contains("results"), "stranger: {stranger}");
+        assert!(!stranger.contains("restricted-row"), "stranger: {stranger}");
+        let reader = run(Some("owner-user")).await;
+        assert!(reader.contains("restricted-row"), "reader: {reader}");
+
+        // The same tool reached through `/mcp` `tools/call`.
+        let mcp = |as_principal: Option<&'static str>, requested: Option<&'static str>| {
+            let state = state.clone();
+            async move {
+                let mut headers = axum::http::HeaderMap::new();
+                if let Some(p) = as_principal {
+                    headers.insert("x-neurostrata-principal", p.parse().unwrap());
+                }
+                let mut arguments = serde_json::json!({
+                    "query": "SELECT DISTINCT ?s WHERE { ?s ?p ?o }",
+                    "namespace": namespace,
+                });
+                if let Some(r) = requested {
+                    arguments["principal"] = serde_json::json!(r);
+                }
+                let body = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "neurostrata_sparql_query", "arguments": arguments }
+                });
+                let reply = with_authenticated_admin_transport(handle_mcp(
+                    State(state),
+                    headers,
+                    Json(body),
+                ))
+                .await;
+                let json: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(reply.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                json["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("MCP reply: {json}"))
+                    .to_string()
+            }
+        };
+        let admin = mcp(None, None).await;
+        assert!(admin.contains("restricted-row"), "mcp admin: {admin}");
+        let stranger = mcp(Some("stranger"), Some("admin")).await;
+        assert!(stranger.contains("results"), "mcp stranger: {stranger}");
+        assert!(
+            !stranger.contains("restricted-row"),
+            "mcp stranger: {stranger}"
+        );
+        let reader = mcp(Some("owner-user"), None).await;
+        assert!(reader.contains("restricted-row"), "mcp reader: {reader}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// remove_labels and the labels filter reach the task handlers through
