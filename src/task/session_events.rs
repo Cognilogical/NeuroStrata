@@ -917,7 +917,7 @@ fn task_has_event_note(task: &Value, session: &str, event_id: &str) -> bool {
                 && entry
                     .get("note")
                     .and_then(Value::as_str)
-                    .is_some_and(|note| note.starts_with("handoff (") && note.ends_with(&suffix))
+                    .is_some_and(|note| is_handoff_note(note) && note.ends_with(&suffix))
         })
 }
 
@@ -995,6 +995,16 @@ pub(super) fn handoff_parts(note: &str) -> Option<(&str, &str, &str)> {
     })
 }
 
+/// Whether `note` is a handoff note as [`Handoff::note`] writes it: the
+/// header with a reason and an RFC 3339 stamp. An ordinary note that merely
+/// starts with "handoff (" is not one: it is never replaced by a later
+/// report, never shown as a handoff, and never hides the real one. Writer and
+/// readers (`annotate_handoff`, `handoff_entry`, `latest_handoff`,
+/// `notes_page::put_recent`) all use this one test.
+pub(crate) fn is_handoff_note(note: &str) -> bool {
+    handoff_parts(note).is_some()
+}
+
 /// Whether a lifecycle report wrote this note: a session's end or compaction
 /// ([`Handoff::note`]), or its replacement ([`hand_over_session`]). Session
 /// start shows the former on its own, through [`handoffs_for`].
@@ -1041,7 +1051,7 @@ pub(crate) fn handoff_entry(task: &Value) -> Option<&Value> {
     task.get("history")?.as_array()?.iter().rev().find(|h| {
         h.get("note")
             .and_then(Value::as_str)
-            .is_some_and(|n| n.starts_with("handoff ("))
+            .is_some_and(is_handoff_note)
     })
 }
 
@@ -1308,7 +1318,8 @@ fn recovered_target(
 
 /// Replaces the task's latest automatic handoff entry in its history in place
 /// (or appends one when there is none), so repeated reports do not grow the
-/// history.
+/// history. Only a well-formed handoff ([`is_handoff_note`]) is replaced; an
+/// ordinary note that starts with "handoff (" is kept.
 fn annotate_handoff(task: &Task, ctx: &Ctx) -> Task {
     let existing = task_value(task)
         .get("history")
@@ -1317,7 +1328,7 @@ fn annotate_handoff(task: &Task, ctx: &Ctx) -> Task {
             history.iter().rposition(|h| {
                 h.get("note")
                     .and_then(Value::as_str)
-                    .is_some_and(|n| n.starts_with("handoff ("))
+                    .is_some_and(is_handoff_note)
             })
         });
     let mut noted = annotate(task, ctx);
@@ -2020,7 +2031,7 @@ pub(crate) fn latest_handoff(row: &SearchResult) -> Option<Value> {
         .find(|h| {
             h.get("note")
                 .and_then(Value::as_str)
-                .is_some_and(|n| n.starts_with("handoff ("))
+                .is_some_and(is_handoff_note)
         })?;
     let note = entry.get("note").and_then(Value::as_str)?;
     let reason = handoff_parts(note)

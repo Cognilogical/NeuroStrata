@@ -14,7 +14,7 @@
 
 use serde_json::{json, Map, Value};
 
-use super::session_events::handoff_parts;
+use super::session_events::is_handoff_note;
 
 /// Notes a read carries without paging arguments or `include_history`: the
 /// latest ones by index.
@@ -36,7 +36,7 @@ pub(crate) struct NotesPaging {
     /// Only notes with an index below this one.
     pub before: Option<usize>,
     pub limit: usize,
-    /// Case-folded ([`fold`]): only notes whose text contains it.
+    /// Lowercased by [`fold`]: only notes whose text contains it.
     pub query: Option<String>,
 }
 
@@ -98,9 +98,10 @@ pub(crate) fn with_index(note: &Value, index: usize) -> Value {
     note
 }
 
-/// A context-free case fold for `notes_query`: each character lowercased on
-/// its own (so a word-final capital sigma folds as any other), and the final
-/// sigma folded to the plain one, so the same text matches in any case.
+/// How `notes_query` compares text: each character lowercased on its own
+/// (`char::to_lowercase`, so a word-final capital sigma lowers as any other),
+/// then final sigma mapped to sigma. It is not full Unicode case folding:
+/// `STRASSE` does not find `Straße`.
 fn fold(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)
@@ -137,7 +138,7 @@ pub(crate) fn put_recent(task: &mut Map<String, Value>, notes: &[Value]) -> Opti
     let start = notes.len().saturating_sub(TASK_RECENT_NOTES);
     let handoff = notes
         .iter()
-        .rposition(|n| handoff_parts(note_text(n)).is_some())
+        .rposition(|n| is_handoff_note(note_text(n)))
         .filter(|&i| i < start);
     if let Some(i) = handoff {
         task.insert("last_handoff".to_string(), with_index(&notes[i], i));
@@ -167,8 +168,8 @@ pub(crate) fn older_notes_hint(older: usize, oldest_shown: usize) -> String {
 ///
 /// The candidates are the notes below `before` (every note when it is left
 /// out) and, with a query, only those whose text contains it
-/// (case-insensitive, by [`fold`]). The page takes the newest candidates first, up to
-/// `limit` notes and [`TASK_NOTES_PAGE_MAX_CHARS`] characters of note text;
+/// (both sides lowered by [`fold`]). The page takes the newest candidates
+/// first, up to `limit` notes and [`TASK_NOTES_PAGE_MAX_CHARS`] characters of note text;
 /// it stops before a note that would pass the budget, except that the first
 /// note always goes in whole, however big.
 pub(crate) fn put_page(task: &mut Map<String, Value>, notes: &[Value], paging: &NotesPaging) {

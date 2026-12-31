@@ -11780,8 +11780,11 @@ fn label_history_row(summary: &mut Value, payload: &MemoryPayload, retired: bool
 
 /// The task record a fresh claim returns: the latest notes with their index,
 /// `history_count`, `last_handoff` when the handoff's index is below theirs,
-/// and `older_notes` naming how to page back when older notes exist. A stored
-/// history that is not a list is returned as stored, with a count of 0.
+/// and `older_notes` naming how to page back when older notes exist. The
+/// claim transition has already replaced a stored history that is not a list
+/// with a new list holding only the claim (`machine::apply`, as before
+/// paging), so the claim reply never shows the old value; the non-list arm
+/// below only keeps such a value from reading as an empty history.
 fn fresh_claim_summary(id: &str, payload: &MemoryPayload) -> Value {
     let mut summary = task_summary(id, payload, true);
     let notes = summary.get("history").and_then(|h| h.as_array()).cloned();
