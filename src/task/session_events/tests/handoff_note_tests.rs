@@ -661,7 +661,7 @@ async fn a_successor_start_carries_the_predecessors_excerpt() {
 /// history does not grow (neurostrata-7psu).
 #[tokio::test]
 async fn a_replaced_handoff_keeps_its_index_in_paged_reads() {
-    use crate::task::notes_page::{put_page, put_recent, NotesPaging};
+    use crate::task::notes_page::{NotesPaging, put_page, put_recent};
     let f = fixture().await;
     seed(&f.store, "t-held", ("ses-a", None), &f.root(), NOW).await;
     let mut compact = event("compact", "ses-a", &f.root());
@@ -701,10 +701,12 @@ async fn a_replaced_handoff_keeps_its_index_in_paged_reads() {
     let task = task_of(&f.store, "t-held").await;
     let second = page_for(&task, "wrote the lexer");
     assert_eq!(second["history"][0]["index"], json!(index), "{second:?}");
-    assert!(page_for(&task, "wrote the parser")["history"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        page_for(&task, "wrote the parser")["history"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         second["history_count"].as_u64().unwrap(),
         count.as_u64().unwrap() + 6

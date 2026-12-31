@@ -32946,9 +32946,11 @@ mod tests {
             .collect();
         assert_eq!(fresh["task"]["history"], json!(recent), "{text}");
         assert_eq!(fresh["task"]["history_count"], json!(48));
-        assert!(fresh["task"]["older_notes"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("43 older notes:")));
+        assert!(
+            fresh["task"]["older_notes"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("43 older notes:"))
+        );
         let fresh_claim_sizes = (text.len(), size_with_history(&fresh, &history));
 
         // task_complete: the count.

@@ -741,11 +741,13 @@ async fn a_done_row_in_another_layout_is_dropped_after_the_query() {
         rows.is_empty(),
         "the query's text match misses it; the row check drops it"
     );
-    assert!(store
-        .task_row_still_eligible("probe", "t-spaced")
-        .await
-        .expect("re-read answers")
-        .is_none());
+    assert!(
+        store
+            .task_row_still_eligible("probe", "t-spaced")
+            .await
+            .expect("re-read answers")
+            .is_none()
+    );
 }
 
 #[tokio::test]

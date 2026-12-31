@@ -12,7 +12,7 @@
 //! character budget, and a single note bigger than the budget is a page of
 //! its own.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::session_events;
 
@@ -67,7 +67,7 @@ pub(crate) fn parse_paging(
             _ => {
                 return Err(format!(
                     "ERROR: 'notes_limit' must be an integer from 1 to {TASK_NOTES_MAX_LIMIT}."
-                ))
+                ));
             }
         },
     };
