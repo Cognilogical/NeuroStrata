@@ -48597,7 +48597,18 @@ mod tests {
                     clear_on_namespaces_call: call,
                     ..FaultStore::new(store.clone())
                 });
-                once_call(&clearing, &ledger, claim, main.clone()).await;
+                if let Some(id) = claim {
+                    // A fresh claim, which builds its context: a repeat claim
+                    // by the holder sends none and would prove nothing.
+                    release_for_real_claim(&store, id).await;
+                }
+                let first = once_call(&clearing, &ledger, claim, main.clone()).await;
+                if claim.is_some() {
+                    assert!(
+                        first["auto_retrieved_context"].is_object(),
+                        "a fresh claim: {first}"
+                    );
+                }
                 let reply = once_call(&store, &ledger, None, main.clone()).await;
                 assert_eq!(
                     sent_and_held(&reply),
