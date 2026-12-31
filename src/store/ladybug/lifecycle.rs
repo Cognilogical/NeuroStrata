@@ -35,6 +35,8 @@ use super::Result;
 use super::RowResult;
 use super::StoreLimits;
 use super::SystemConfig;
+#[cfg(test)]
+use super::TestCleanupDir;
 use super::WalSide;
 use super::ALIAS_MIGRATION_STATE_TABLE;
 use super::LATCHED_CLOSE_OPEN_HINT;
@@ -373,7 +375,7 @@ impl LadybugStore {
     /// its `.embed-config` folder) when the store is dropped.
     #[cfg(test)]
     pub(crate) fn removing_dir_on_drop(mut self, dir: PathBuf) -> Self {
-        self.test_cleanup_dir = Some(super::test_support::TestCleanupDir(dir));
+        self.test_cleanup_dir = Some(TestCleanupDir(dir));
         self
     }
 
