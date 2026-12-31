@@ -288,6 +288,29 @@ mod tests {
         mock.init("VisNs").await.expect("init");
         let store: Arc<dyn VectorStore> = mock.clone();
         mock.set_get_many_fails_for(Some(&["VisNs", "global"]));
+        // The failure is logged, not dropped silently.
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = logs.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || LogSink(sink.clone()))
+            .finish();
+        let guard = tracing::subscriber::set_default(sub);
+        let mut logged = vec![hit_via("twin", "twin")];
+        drop_unreadable_evidence(
+            &store,
+            "VisNs",
+            RuleHitVisibility::Principal("bob"),
+            &mut logged,
+        )
+        .await;
+        drop(guard);
+        let text = String::from_utf8_lossy(&logs.lock().expect("log lock")).to_string();
+        assert!(
+            text.contains("evidence visibility lookup failed") && text.contains("VisNs"),
+            "no warning logged: {text}"
+        );
         for (label, visibility) in [
             ("bob", RuleHitVisibility::Principal("bob")),
             ("public", RuleHitVisibility::Public),
@@ -313,6 +336,17 @@ mod tests {
         .await;
         let text = serde_json::to_string(&missing[0].evidence).expect("serialize");
         assert!(!text.contains("never-stored"), "missing id kept: {text}");
+    }
+
+    struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     /// A lookup that runs but finds no row with the hit's own id keeps the
