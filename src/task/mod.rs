@@ -17,12 +17,17 @@ pub mod precheck;
 pub mod push_namespaces;
 pub mod receipt;
 mod receipt_renewal;
+mod replacement;
 pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;
 mod ruling_text;
 pub mod session_events;
 
+use replacement::refuse_write_to_replaced;
+pub(crate) use replacement::{
+    changed_while_read, lock_task_supersede, refuse_other_row, replaced_by,
+};
 use ruling_text::ruling_nudge;
 pub mod snapshot_readiness;
 pub mod tool_receipts;
@@ -647,7 +652,10 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
         let statuses = task_statuses(&rows);
         let committed = committed_follow_ups(&rows);
         for row in rows {
-            if !follow_up_is_staged(&row.payload) || row.payload.metadata.get("task").is_none() {
+            if !follow_up_is_staged(&row.payload)
+                || row.payload.metadata.get("task").is_none()
+                || replacement::takes_no_work(&row.payload.metadata)
+            {
                 continue;
             }
             let ready = committed.contains(&row.id)
@@ -657,7 +665,8 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
                 continue;
             }
             match activate_staged_follow_up(store, &namespace, &row.id).await {
-                Ok(()) => activated.push(row.id),
+                Ok(true) => activated.push(row.id),
+                Ok(false) => {}
                 Err(e) => {
                     tracing::warn!("follow-up activation failed for {}: {}", row.id, e);
                     pending = true;
@@ -670,12 +679,13 @@ pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> 
 
 /// Clears the staged flag and returns a parked child to open work. The vector
 /// is reused -- activation changes metadata, not the title -- and the lock
-/// serialises with a completion still rolling the child back.
+/// serialises with a completion still rolling the child back. `false` when
+/// the row, read under the lock, needs nothing: no longer staged, or replaced.
 async fn activate_staged_follow_up(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let lock = claim_lock(id);
     let _guard = lock.lock().await;
     let (vector, mut payload) = store
@@ -683,8 +693,10 @@ async fn activate_staged_follow_up(
         .await
         .map_err(|e| format!("could not read follow-up {}: {}", id, e))?
         .ok_or_else(|| format!("follow-up {} no longer exists", id))?;
-    if !follow_up_is_staged(&payload) {
-        return Ok(());
+    // A replaced follow-up is history: its replacement carries the work, so
+    // the old row takes no write.
+    if !follow_up_is_staged(&payload) || replacement::takes_no_work(&payload.metadata) {
+        return Ok(false);
     }
     if let Some(obj) = payload.metadata.as_object_mut() {
         if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
@@ -709,7 +721,7 @@ async fn activate_staged_follow_up(
     store
         .upsert(namespace, id, vector, payload)
         .await
-        .map(|_| ())
+        .map(|_| true)
         .map_err(|e| format!("could not write follow-up {}: {}", id, e))
 }
 
@@ -4291,34 +4303,68 @@ fn run_ac4_commit_test_hook(namespace: &str, task_id: &str) {
 #[cfg(not(test))]
 fn run_ac4_commit_test_hook(_namespace: &str, _task_id: &str) {}
 
-/// A process-global test hook that fires only on the tokio runtime that
-/// installed it. libtest runs tests in parallel, each on its own runtime;
-/// without the runtime check every other test that reaches the seam runs the
-/// hook too, and a hook that calls `block_in_place` then panics inside an
-/// unrelated current-thread test.
+/// Completion seam hooks keyed by the Tokio runtime that installed them, as
+/// the task hooks below are: each `#[tokio::test]` owns a runtime, and its
+/// multi-threaded workers share that runtime's id, so a hook reaches only the
+/// completions of the test that set it (#1037).
 #[cfg(test)]
-type ScopedTestHookSlot =
-    std::sync::OnceLock<std::sync::Mutex<Option<(tokio::runtime::Id, Ac4CommitTestHookShared)>>>;
+type RuntimeSeamHooks = std::sync::Mutex<Vec<(tokio::runtime::Id, u64, Ac4CommitTestHookShared)>>;
 
+/// Removes the hook it installed when it drops, also when the test panics;
+/// a newer hook of the same runtime stays.
+/// It holds the runtime id, so dropping it needs no runtime.
 #[cfg(test)]
-fn set_scoped_test_hook(slot: &ScopedTestHookSlot, hook: Option<Ac4CommitTestHook>) {
-    let cell = slot.get_or_init(|| std::sync::Mutex::new(None));
-    *cell.lock().expect("hook lock") =
-        hook.map(|hook| (current_runtime_id(), std::sync::Arc::from(hook)));
+#[must_use = "the hook is removed when this guard drops"]
+struct SeamHookGuard {
+    hooks: &'static RuntimeSeamHooks,
+    runtime: tokio::runtime::Id,
+    install: u64,
 }
 
 #[cfg(test)]
-fn run_scoped_test_hook(slot: &ScopedTestHookSlot, namespace: &str, id: &str) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current().map(|h| h.id()) else {
+impl Drop for SeamHookGuard {
+    fn drop(&mut self) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(owner, install, _)| (*owner, *install) != (self.runtime, self.install));
+    }
+}
+
+#[cfg(test)]
+fn set_runtime_seam_hook(
+    hooks: &'static RuntimeSeamHooks,
+    hook: Ac4CommitTestHook,
+) -> SeamHookGuard {
+    let runtime = tokio::runtime::Handle::current().id();
+    let mut slots = hooks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Each guard removes only the hook it installed, so dropping an older
+    // guard leaves a newer hook of the same runtime in place.
+    static INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let install = INSTALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    slots.retain(|(owner, _, _)| *owner != runtime);
+    slots.push((runtime, install, std::sync::Arc::from(hook)));
+    SeamHookGuard {
+        hooks,
+        runtime,
+        install,
+    }
+}
+
+#[cfg(test)]
+fn run_runtime_seam_hook(hooks: &RuntimeSeamHooks, namespace: &str, id: &str) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let hook = slot.get().and_then(|m| {
-        m.lock()
-            .expect("hook lock")
-            .as_ref()
-            .filter(|(owner, _)| *owner == runtime)
-            .map(|(_, hook)| hook.clone())
-    });
+    let runtime = handle.id();
+    let hook = hooks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(owner, _, _)| *owner == runtime)
+        .map(|(_, _, hook)| hook.clone());
     if let Some(hook) = hook {
         hook(namespace, id);
     }
@@ -4326,32 +4372,32 @@ fn run_scoped_test_hook(slot: &ScopedTestHookSlot, namespace: &str, id: &str) {
 
 /// F0320 test seam: fires after precheck, before taking the completion claim lock.
 #[cfg(test)]
-static COMPLETE_PRECHECK_TEST_HOOK: ScopedTestHookSlot = std::sync::OnceLock::new();
+static COMPLETE_PRECHECK_TEST_HOOKS: RuntimeSeamHooks = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn set_complete_precheck_test_hook(hook: Option<Ac4CommitTestHook>) {
-    set_scoped_test_hook(&COMPLETE_PRECHECK_TEST_HOOK, hook);
+fn set_complete_precheck_test_hook(hook: Ac4CommitTestHook) -> SeamHookGuard {
+    set_runtime_seam_hook(&COMPLETE_PRECHECK_TEST_HOOKS, hook)
 }
 
 #[cfg(test)]
 fn run_complete_precheck_test_hook(namespace: &str, task_id: &str) {
-    run_scoped_test_hook(&COMPLETE_PRECHECK_TEST_HOOK, namespace, task_id);
+    run_runtime_seam_hook(&COMPLETE_PRECHECK_TEST_HOOKS, namespace, task_id);
 }
 
 /// #748 test seam: fires before replay takes the per-task claim lock, after
 /// it has snapshotted an outbox row. The hook may overwrite the row to
 /// simulate a concurrent re-completion.
 #[cfg(test)]
-static REPLAY_OUTBOX_BEFORE_LOCK_HOOK: ScopedTestHookSlot = std::sync::OnceLock::new();
+static REPLAY_OUTBOX_BEFORE_LOCK_HOOKS: RuntimeSeamHooks = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn set_replay_outbox_before_lock_hook(hook: Option<Ac4CommitTestHook>) {
-    set_scoped_test_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOK, hook);
+fn set_replay_outbox_before_lock_hook(hook: Ac4CommitTestHook) -> SeamHookGuard {
+    set_runtime_seam_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOKS, hook)
 }
 
 #[cfg(test)]
 fn run_replay_outbox_before_lock_hook(namespace: &str, row_id: &str) {
-    run_scoped_test_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOK, namespace, row_id);
+    run_runtime_seam_hook(&REPLAY_OUTBOX_BEFORE_LOCK_HOOKS, namespace, row_id);
 }
 
 #[cfg(not(test))]
@@ -5145,11 +5191,8 @@ async fn in_progress_task(
             return Err(());
         }
     };
-    let now = chrono::Utc::now().timestamp();
-    let expired = payload
-        .metadata
-        .get("valid_to")
-        .is_some_and(|v| !v.is_null() && v.as_i64().unwrap_or(0) <= now);
+    // Retired by an expiry or by a replacement named in `superseded_by`.
+    let expired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
     let task = Task {
         id: id.to_string(),
         payload,
@@ -6474,7 +6517,7 @@ fn run_stale_read_hook_in(slot: &std::sync::Mutex<Option<StaleReadHook>>, site: 
 type ClearPhaseHook = Box<dyn Fn(&std::path::Path) + Send + Sync>;
 
 /// Process-global like the completion seams, so the hook keeps the runtime
-/// that installed it and fires only there (see [`ScopedTestHookSlot`]).
+/// that installed it and fires only there (see [`RuntimeSeamHooks`]).
 #[cfg(test)]
 static CLEAR_PHASE_HOOK: std::sync::Mutex<Option<(tokio::runtime::Id, ClearPhaseHook)>> =
     std::sync::Mutex::new(None);
@@ -8895,15 +8938,24 @@ async fn record_graph_query_inner(
         };
         if let Some(r) = rows
             .iter()
-            .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
+            .filter(|r| {
+                gate::is_task(r)
+                    && !replacement::takes_no_work(&r.payload.metadata)
+                    && gate::task_status(r) == Status::InProgress
+            })
             .min_by(|a, b| a.id.cmp(&b.id))
         {
             let lock = claim_lock(&r.id);
             let _guard = lock.lock().await;
             if let Ok(Some((vec, mut payload))) = store.get(&ns, &r.id).await {
+                // Re-check under the lock: the task may have left in_progress,
+                // or been replaced. A replaced row is history and takes no count.
+                let replaced = replacement::takes_no_work(&payload.metadata);
                 let obj = task_obj_mut(&mut payload);
-                // Re-check under the lock: the task may have left in_progress.
-                if obj.get("status").and_then(Value::as_str) == Some(Status::InProgress.as_str()) {
+                if !replaced
+                    && obj.get("status").and_then(Value::as_str)
+                        == Some(Status::InProgress.as_str())
+                {
                     let count = obj
                         .get("graph_queries_count")
                         .and_then(|v| v.as_i64())
@@ -10521,6 +10573,13 @@ pub async fn task_claim_with_delivery(
         Err(e) => return e,
     };
     let id = task.id.clone();
+    // A replaced row names its replacement before any other refusal.
+    let read_at = chrono::Utc::now().timestamp();
+    if let Some(refused) =
+        refuse_write_to_replaced(&store, &namespace, &id, &task.payload, read_at, "Claim").await
+    {
+        return refused;
+    }
     // A follow-up is uncommitted until its parent's completion saves Done
     // with the child on its commit list. Refuse the claim rather than let a
     // worker pick up a row a failed completion may delete. The commit list,
@@ -11206,6 +11265,20 @@ pub async fn handle_task_update(
         Err(e) => return e,
     };
     let id = task.id.clone();
+    // The supersede closed this row: every write, a note or a release
+    // included, belongs on the replacement. Checked before the holder check,
+    // whose refusal would send the caller to wait for a task that is history.
+    let verb = if target == Some(Status::InProgress) && task.status() != Status::InProgress {
+        "Claim"
+    } else {
+        "Update"
+    };
+    let read_at = chrono::Utc::now().timestamp();
+    if let Some(refused) =
+        refuse_write_to_replaced(&store, &namespace, &id, &task.payload, read_at, verb).await
+    {
+        return refused;
+    }
     // A staged follow-up can still be deleted by its parent's rollback. Refuse
     // every mutation until that completion commits, so an update cannot turn
     // a child into active work (or a claimed row) underneath a rollback.
@@ -12734,6 +12807,24 @@ pub async fn handle_task_complete(
         .await
         .map_err(|e| format!("ERROR: could not load task '{}': {}", effective_id, e))?
     {
+        // Only a task row is checked for a replacement here; any other row
+        // keeps main's refusal below.
+        let replaced = if early_payload.memory_type == "task" {
+            refuse_write_to_replaced(
+                &store,
+                &namespace,
+                &effective_id,
+                &early_payload,
+                early_now,
+                "Complete",
+            )
+            .await
+        } else {
+            None
+        };
+        if let Some(refused) = replaced {
+            return Err(refused);
+        }
         if let Some(why) = claim::refuse_non_holder(
             early_payload.metadata.get("task").unwrap_or(&Value::Null),
             arg_str(&args, "session_id"),
@@ -12765,6 +12856,21 @@ pub async fn handle_task_complete(
 
     let (task, vector) = load_task(&store, &namespace, &id).await?;
     let id = task.id.clone();
+    // Checked again under the lock: a supersede may have closed the row since
+    // the early read.
+    let locked_at = chrono::Utc::now().timestamp();
+    if let Some(refused) = refuse_write_to_replaced(
+        &store,
+        &namespace,
+        &id,
+        &task.payload,
+        locked_at,
+        "Complete",
+    )
+    .await
+    {
+        return Err(refused);
+    }
     if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
         return Err(format!(
             "ERROR: task {} is a staged follow-up of {} and cannot be completed until that completion commits.",
@@ -14731,6 +14837,14 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
 
 // ── snapshot stickiness (section 6.1) ──────────────────────────────────────
 
+/// The long form of [`LASTING_INSTRUCTIONS_SHORT`], for AGENTS.md, the
+/// installed template and the skill (one line, without a leading `- `).
+pub const LASTING_INSTRUCTIONS_PARAGRAPH: &str = "**The user's lasting instructions.** When the user tells you directly a preference, rule, workflow or constraint meant to hold beyond the current task (\"always…\", \"never…\", \"from now on…\", or a correction of how you work), save it in the same turn as a `rule` with `neurostrata_add_memory`, keeping its meaning and the user's reason, or supersede the stored rule it changes with `neurostrata_supersede_memory`. Don't save one-off requests, choices, approvals or questions as rules.";
+
+/// One wording for saving the user's lasting instructions, on the compact
+/// surfaces (the add_memory tool description and the snapshot digest).
+pub const LASTING_INSTRUCTIONS_SHORT: &str = "Save lasting instructions the user gives you directly (always, never, from now on, a correction of how you work) as a rule in the same turn, with their meaning and reason, or supersede the rule they change; don't save one-off requests, choices, approvals or questions as rules.";
+
 /// The header `get_snapshot` prepends: the Zero-Action Start line plus the
 /// claimed and ready work. Every session starts inside the task system
 /// because the mandatory pre-flight tool carries it.
@@ -14768,6 +14882,8 @@ pub fn snapshot_prefix(memories: &[SearchResult]) -> String {
 
     let mut out = String::from("Zero-Action Start: claim or create a task before editing.\n");
     out.push_str("General-Purpose Project Memory: NeuroStrata is a general-purpose, project-oriented memory, knowledge-base, and ontology system — projects do not need to be coding or document-oriented. Store user-provided facts, domain knowledge, entities, digital twins, and rules directly via neurostrata_add_memory (`locations` are optional and only needed when anchoring to files/symbols).\n");
+    out.push_str(LASTING_INSTRUCTIONS_SHORT);
+    out.push('\n');
     out.push_str("Task recognition: a statement of future/deferred work ('TODO:', 'we should also', 'later we need to', 'remaining work:', ...) is a task, not a note — capture it with neurostrata_task_create.\n");
     out.push_str("Graph-First & Subagent Propagation: before blind grep/glob or editing files, query neurostrata_memories_for_file, neurostrata_related, neurostrata_search_memory (mode hybrid default, include_references true), or neurostrata_sparql_query for GOVERNS/DEPENDS_ON/calls/imports edges. Write this into your session plan and paste the `subagent_prompt_injection` block from neurostrata_task_claim into EVERY subagent prompt you spawn.\n");
     out.push_str("Formal Verification Reflex: when adding or modifying a state machine, gate, sovereignty/ACL rule, CRDT/merge rule, lease/claim rule, or conservation invariant, evaluate whether to factor the pure decision into src/formal_kernel.rs, prove its invariants in proofs/NeuroStrata/*.lean (zero sorry/axiom), and add parity rows in tests/lean_parity_test.rs.\n");
@@ -14849,6 +14965,7 @@ Domain facts, user-told knowledge, entities, digital twins, architectural rules,
 decisions, and fixes -> `neurostrata_add_memory` (`locations` are optional and
 used only when anchoring to specific files or code symbols; correct outdated
 records via `neurostrata_supersede_memory`; never bulk-delete).
+- {lasting}
 - **Graph-First Lookup:** Before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_trace_call_chain`, `neurostrata_impact_analysis`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` for `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window. Write the Graph-First rule into your session plan on init, and paste the `subagent_prompt_injection` block returned by `neurostrata_task_claim` into EVERY subagent prompt you spawn.
 - **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `query: "<task id>"` and `include_prompt_injection: true`; without `query` you get every active task's brief.
@@ -14889,7 +15006,8 @@ evaporate. The lexical detector surfaces these as `task_intent_signals` in
 - **Daemon Caller-Path Authority (`J6`):** Caller-supplied filesystem paths on `/ingest`, `/backup`, `/export-graph`, and `/tasks/import` must reside within the project root or `allowed_external_dirs` in `~/.config/neurostrata/config.json`.
 - **Tooling & Safety:** Never delete the shared LadybugDB directory or tables. Always use `podman` (never `docker`), strict JSON/JSON Schema, and non-interactive CLI flags.
 "#,
-        ns = namespace
+        ns = namespace,
+        lasting = LASTING_INSTRUCTIONS_PARAGRAPH
     )
 }
 
@@ -15213,12 +15331,45 @@ if [ ${#GATE_NAMESPACES[@]} -eq 0 ]; then
     exit 1
 fi
 
+# The commits this push sends: each pushed ref is gated as its own commit, so
+# `git push origin feat` from another branch checks feat, and an uncommitted
+# edit does not count (#1076). A delete (all-zero local sha) sends nothing.
+# With no refs on stdin (the hook run by hand), the checkout is gated.
+PUSH_SHAS=()
+PUSH_LOCAL_REFS=()
+while IFS= read -r push_line; do
+    # Split from the right: git passes a source such as `HEAD@{1 second ago}`
+    # as given, spaces and all; the other three fields never hold one.
+    rest=${push_line% *}
+    rest=${rest% *}
+    local_sha=${rest##* }
+    local_ref=${rest% *}
+    [ "$local_ref" != "$rest" ] || continue
+    [ -n "$local_sha" ] || continue
+    case "$local_sha" in *[!0]*) ;; *) continue ;; esac
+    # `git push origin HEAD` names HEAD: use its branch, so --ref finds the
+    # branch's upstream.
+    if [ "$local_ref" = HEAD ]; then
+        local_ref=$(git symbolic-ref -q HEAD) || local_ref=HEAD
+    fi
+    PUSH_SHAS[${#PUSH_SHAS[@]}]="$local_sha"
+    PUSH_LOCAL_REFS[${#PUSH_LOCAL_REFS[@]}]="$local_ref"
+done <<< "$PUSH_REFS"
+# The arguments that name one pushed ref: its commit, and its branch when it
+# is a branch.
+ref_args() {
+    REF_ARGS=(--rev "${PUSH_SHAS[$1]}")
+    case "${PUSH_LOCAL_REFS[$1]}" in
+        refs/heads/?*) REF_ARGS[${#REF_ARGS[@]}]=--ref; REF_ARGS[${#REF_ARGS[@]}]="${PUSH_LOCAL_REFS[$1]}" ;;
+    esac
+}
+
 # ── NeuroStrata gate (required) ────────────────────────────────────────────
 # --strict maps an unavailable database to a blocking exit too, so a 1
 # below is always a verdict: violations, or a database that could not be
 # checked under --strict. The hook blocks on the verdict code only.
-for GATE_NAMESPACE in "${GATE_NAMESPACES[@]}"; do
-    neurostrata-mcp task gate "$GATE_NAMESPACE" --strict
+run_gate() {
+    neurostrata-mcp task gate "$@" --strict
     code=$?
     if [ $code -eq 1 ]; then
         echo "Push blocked: resolve the tasks above" >&2
@@ -15226,7 +15377,25 @@ for GATE_NAMESPACE in "${GATE_NAMESPACES[@]}"; do
     fi
     if [ $code -ne 0 ]; then
         echo "error: neurostrata-mcp task gate exited $code — the gate could NOT run for this push" >&2
+        # An older binary refuses --rev as an unknown option (exit 2).
+        [ $# -gt 1 ] && echo "(if it does not know --rev, neurostrata-mcp is too old for this hook; upgrade it)" >&2
         exit 1
+    fi
+}
+# A push of deletes only sends no commit: there is nothing to gate.
+if [ -n "$PUSH_REFS" ] && [ ${#PUSH_SHAS[@]} -eq 0 ]; then
+    exit 0
+fi
+for GATE_NAMESPACE in "${GATE_NAMESPACES[@]}"; do
+    if [ ${#PUSH_SHAS[@]} -eq 0 ]; then
+        run_gate "$GATE_NAMESPACE"
+    else
+        i=0
+        while [ $i -lt ${#PUSH_SHAS[@]} ]; do
+            ref_args $i
+            run_gate "$GATE_NAMESPACE" "${REF_ARGS[@]}"
+            i=$((i + 1))
+        done
     fi
 done
 
@@ -15243,12 +15412,29 @@ PROJECT_GATES=(
 if [ ${#PROJECT_GATES[@]} -gt 0 ]; then
     for g in "${PROJECT_GATES[@]}"; do
         [ -f "$g" ] || { echo "task-coverage-gate: guard $g missing — skipping" >&2; continue; }
-        "$g" || { echo "Push blocked: $g failed" >&2; exit 1; }
+        # The task-coverage gate judges each pushed commit; other guards run
+        # once, as they always have.
+        # A checkout whose script predates --rev would ignore it and judge
+        # the checkout: say so, and run it as it always ran.
+        if [ "$g" = ./scripts/task-coverage-gate.sh ] && [ ${#PUSH_SHAS[@]} -gt 0 ] \
+            && ! grep -q -- '--rev)' "$g"; then
+            echo "task-coverage-gate: this checkout's script predates --rev; it checks the checkout, not the pushed commits" >&2
+            "$g" || { echo "Push blocked: $g failed" >&2; exit 1; }
+        elif [ "$g" = ./scripts/task-coverage-gate.sh ] && [ ${#PUSH_SHAS[@]} -gt 0 ]; then
+            i=0
+            while [ $i -lt ${#PUSH_SHAS[@]} ]; do
+                ref_args $i
+                "$g" "${REF_ARGS[@]}" || { echo "Push blocked: $g failed" >&2; exit 1; }
+                i=$((i + 1))
+            done
+        else
+            "$g" || { echo "Push blocked: $g failed" >&2; exit 1; }
+        fi
     done
 fi
 
 exit 0   # the gate passed and all project guards passed
-# neurostrata-hook-sha256: e959754763e6e392d7ba87078c4b2bad18f9110daec0b2684c3e194088c65f5c
+# neurostrata-hook-sha256: 35921482500434d7c07a1f3e289d9f0a975b2448787a05cbbd98d033511f99c5
 "#;
 
 /// SHA-256 of the scaffolded pre-push hook body (excluding the trailing
@@ -17618,6 +17804,7 @@ pub async fn import_beads(
 #[cfg(test)]
 mod tests {
     mod delivery_hook_tests;
+    mod replacement_tests;
     mod restricted_non_rule_tests;
     mod ruling_nudge_text_tests;
     mod search_failed_tests;
@@ -19181,6 +19368,169 @@ mod tests {
         let doc = read();
         assert_eq!(doc["namespace"], json!("alpha"));
         assert_eq!(doc["queries"], json!([{"tool": "t", "query": "src/a.rs"}]));
+    }
+
+    /// The pre-push hook gates each pushed ref as its own commit (#1076):
+    /// `task gate` gets `--rev <sha>` and, for a branch, `--ref`; a delete is
+    /// not gated; a binary without `--rev` blocks the push with an upgrade
+    /// message.
+    #[test]
+    fn pre_push_hook_gates_each_pushed_ref() {
+        let Some(bash) = hook_bash() else {
+            eprintln!("skipped: no bash to run the hook with");
+            return;
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(tmp.path())
+            .unwrap()
+            .join("example-project");
+        std::fs::create_dir_all(&root).unwrap();
+        git_stdout_in(&root, &["init", "-q"]);
+        let hook = root.join("pre-push");
+        std::fs::write(&hook, SCAFFOLDED_PRE_PUSH_HOOK).unwrap();
+        let stub_dir = tmp.path().join("stub-bin");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let calls = tmp.path().join("calls.txt");
+        write_exec_hook(
+            &stub_dir.join("neurostrata-mcp"),
+            "#!/bin/sh\nif [ \"$1\" = namespace ]; then cat >/dev/null; echo example-project; exit 0; fi\nif [ -n \"$STUB_OLD\" ]; then echo \"error: unexpected argument '--rev' found\" >&2; exit 2; fi\necho \"$*\" >> \"$STUB_CALLS\"\nexit 0\n",
+        );
+        let run = |stdin: &str, envs: &[(&str, &str)]| -> (Option<i32>, String) {
+            let _ = std::fs::remove_file(&calls);
+            let mut dirs = vec![stub_dir.clone()];
+            if let Some(bin) = bash.parent() {
+                dirs.push(bin.to_path_buf());
+            }
+            dirs.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            let mut cmd = std::process::Command::new(&bash);
+            cmd.arg(&hook)
+                .current_dir(&root)
+                .env("PATH", std::env::join_paths(dirs).expect("join PATH"))
+                .env("STUB_CALLS", &calls)
+                .env_remove("NEUROSTRATA_SKIP_GATE")
+                .env_remove("STUB_OLD")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            for (key, value) in envs {
+                cmd.env(key, value);
+            }
+            let mut child = cmd.spawn().expect("the hook runs");
+            {
+                use std::io::Write as _;
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(stdin.as_bytes())
+                    .unwrap();
+            }
+            let out = child.wait_with_output().expect("the hook finishes");
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        let feat = "1111111111111111111111111111111111111111";
+        let tag = "2222222222222222222222222222222222222222";
+        let zero = "0000000000000000000000000000000000000000";
+        let refs = format!(
+            "refs/heads/feat {feat} refs/heads/feat {zero}\n\
+             refs/tags/v1 {tag} refs/tags/v1 {zero}\n\
+             (delete) {zero} refs/heads/old {feat}\n"
+        );
+        let (code, stderr) = run(&refs, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        let gates: Vec<&str> = made
+            .lines()
+            .filter(|l| l.starts_with("task gate"))
+            .collect();
+        assert_eq!(
+            gates,
+            vec![
+                format!("task gate example-project --rev {feat} --ref refs/heads/feat --strict"),
+                format!("task gate example-project --rev {tag} --strict"),
+            ],
+            "one gate per sent ref, a branch with its --ref, no gate for the delete: {made}"
+        );
+
+        let (code, stderr) = run(&refs, &[("STUB_OLD", "1")]);
+        assert_eq!(code, Some(1), "a binary without --rev blocks the push");
+        assert!(stderr.contains("upgrade it"), "{stderr}");
+
+        // A push of deletes only sends no commit: nothing is gated.
+        let deletes = format!("(delete) {zero} refs/heads/old {feat}\n");
+        let (code, stderr) = run(&deletes, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            !made.contains("task gate"),
+            "a delete-only push gates nothing: {made}"
+        );
+
+        // git passes a source expression as given, spaces included: the
+        // record is split from the right.
+        let spaced = format!("HEAD@{{1 second ago}} {feat} refs/heads/x {zero}\n");
+        let (code, stderr) = run(&spaced, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        let gates: Vec<&str> = made
+            .lines()
+            .filter(|l| l.starts_with("task gate"))
+            .collect();
+        assert_eq!(
+            gates,
+            vec![format!("task gate example-project --rev {feat} --strict")],
+            "{made}"
+        );
+
+        // `git push origin HEAD` names HEAD: the hook uses its branch.
+        git_stdout_in(&root, &["symbolic-ref", "HEAD", "refs/heads/topic"]);
+        let head = format!("HEAD {feat} refs/heads/topic {zero}\n");
+        let (code, stderr) = run(&head, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            made.contains(&format!(
+                "task gate example-project --rev {feat} --ref refs/heads/topic --strict"
+            )),
+            "{made}"
+        );
+
+        // The task-coverage guard runs once per sent ref with that ref's args.
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        write_exec_hook(
+            &root.join("scripts").join("task-coverage-gate.sh"),
+            "#!/bin/sh\ncase \"$1\" in --rev) ;; esac\necho \"coverage $*\" >> \"$STUB_CALLS\"\nexit 0\n",
+        );
+        let (code, stderr) = run(&refs, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        let coverage: Vec<&str> = made.lines().filter(|l| l.starts_with("coverage")).collect();
+        assert_eq!(
+            coverage,
+            vec![
+                format!("coverage --rev {feat} --ref refs/heads/feat"),
+                format!("coverage --rev {tag}"),
+            ],
+            "{made}"
+        );
+
+        // A checkout whose script predates --rev: the hook says so and runs
+        // it once, as before.
+        write_exec_hook(
+            &root.join("scripts").join("task-coverage-gate.sh"),
+            "#!/bin/sh\necho \"coverage $*\" >> \"$STUB_CALLS\"\nexit 0\n",
+        );
+        let (code, stderr) = run(&refs, &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stderr.contains("predates --rev"), "{stderr}");
+        let made = std::fs::read_to_string(&calls).unwrap_or_default();
+        let coverage: Vec<&str> = made.lines().filter(|l| l.starts_with("coverage")).collect();
+        assert_eq!(coverage, vec!["coverage "], "{made}");
     }
 
     /// The pre-push hook stays fail-closed around `namespace resolve`: with
@@ -34339,28 +34689,186 @@ mod tests {
         }
     }
 
-    /// Clears the F0320 completion-precheck seam even when an assertion panics.
-    struct CompletePrecheckTestHookGuard;
+    /// #1097 review: a seam hook goes when its test ends, even when the test
+    /// panics while holding it, and dropping it needs no runtime.
+    #[test]
+    fn a_seam_hook_goes_with_its_guard_even_on_panic_and_outside_a_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let id = rt.handle().id();
+        let held = || {
+            COMPLETE_PRECHECK_TEST_HOOKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|(owner, _, _)| *owner == id)
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(async {
+                let _hook = set_complete_precheck_test_hook(Box::new(|_, _| {}));
+                panic!("the test fails while it holds the hook");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert!(!held(), "a failed test leaves its hook behind");
 
-    impl Drop for CompletePrecheckTestHookGuard {
-        fn drop(&mut self) {
-            set_complete_precheck_test_hook(None);
-        }
+        let hook = rt.block_on(async { set_complete_precheck_test_hook(Box::new(|_, _| {})) });
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(hook)));
+        assert!(
+            dropped.is_ok(),
+            "dropping the hook outside a runtime panics"
+        );
+        assert!(!held(), "the dropped hook is gone");
+
+        // A newer hook of the same runtime outlives the older guard.
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = fired.clone();
+        rt.block_on(async {
+            let older = set_complete_precheck_test_hook(Box::new(|_, _| {}));
+            let _newer = set_complete_precheck_test_hook(Box::new(move |_, _| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            drop(older);
+            run_complete_precheck_test_hook("MyProj", "t");
+        });
+        assert_eq!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "dropping the older guard removed the newer hook"
+        );
     }
 
-    /// The precheck seam is process-global, so tests that drive it take turns.
-    fn complete_precheck_hook_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    /// #1037: a seam hook belongs to the test (runtime) that installed it. A
+    /// completion in another test's runtime must not run it: that runtime may
+    /// be current-thread, where the hook's `block_in_place` panics.
+    #[test]
+    fn completion_seam_hooks_fire_only_in_the_runtime_that_set_them() {
+        let installer = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let other = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let precheck = std::sync::Arc::new(AtomicUsize::new(0));
+        let replay = std::sync::Arc::new(AtomicUsize::new(0));
+        let (a, b) = (precheck.clone(), replay.clone());
+        let fired = || {
+            (
+                precheck.load(Ordering::SeqCst),
+                replay.load(Ordering::SeqCst),
+            )
+        };
+        let (precheck_hook, replay_hook) = installer.block_on(async {
+            (
+                set_complete_precheck_test_hook(Box::new(move |_, _| {
+                    a.fetch_add(1, Ordering::SeqCst);
+                })),
+                set_replay_outbox_before_lock_hook(Box::new(move |_, _| {
+                    b.fetch_add(1, Ordering::SeqCst);
+                })),
+            )
+        });
+        other.block_on(async {
+            run_complete_precheck_test_hook("MyProj", "t-other");
+            run_replay_outbox_before_lock_hook("MyProj", "row-other");
+        });
+        assert_eq!(fired(), (0, 0), "another test's runtime ran the hooks");
+        installer.block_on(async {
+            run_complete_precheck_test_hook("MyProj", "t-own");
+            assert_eq!(
+                fired(),
+                (1, 0),
+                "the precheck seam did not run exactly its own hook"
+            );
+            run_replay_outbox_before_lock_hook("MyProj", "row-own");
+            assert_eq!(
+                fired(),
+                (1, 1),
+                "the replay seam did not run exactly its own hook"
+            );
+            drop(precheck_hook);
+            drop(replay_hook);
+            run_complete_precheck_test_hook("MyProj", "t-own");
+            run_replay_outbox_before_lock_hook("MyProj", "row-own");
+        });
+        assert_eq!(fired(), (1, 1), "a dropped hook still fired");
+    }
+
+    /// Two tests that hold hooks at the same time each keep their own: a
+    /// second runtime's hook does not replace the first's, and dropping
+    /// either guard leaves the other hook in place.
+    #[test]
+    fn hooks_of_two_live_runtimes_fire_independently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SLOT: RuntimeSeamHooks = std::sync::Mutex::new(Vec::new());
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+        };
+        let (a, b) = (runtime(), runtime());
+        let (fired_a, fired_b) = (
+            std::sync::Arc::new(AtomicUsize::new(0)),
+            std::sync::Arc::new(AtomicUsize::new(0)),
+        );
+        let (count_a, count_b) = (fired_a.clone(), fired_b.clone());
+        let hook_a = a.block_on(async {
+            set_runtime_seam_hook(
+                &SLOT,
+                Box::new(move |_, _| {
+                    count_a.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+        });
+        let hook_b = b.block_on(async {
+            set_runtime_seam_hook(
+                &SLOT,
+                Box::new(move |_, _| {
+                    count_b.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+        });
+        let fired = || {
+            (
+                fired_a.load(Ordering::SeqCst),
+                fired_b.load(Ordering::SeqCst),
+            )
+        };
+        a.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
+        assert_eq!(
+            fired(),
+            (1, 0),
+            "A's hook did not fire, was replaced by B's, or B's hook fired in A"
+        );
+        b.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
+        assert_eq!(
+            fired(),
+            (1, 1),
+            "runtime B did not run exactly its own hook"
+        );
+
+        drop(hook_a);
+        a.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
+        assert_eq!(fired(), (1, 1), "A's dropped hook still fired");
+        b.block_on(async { run_runtime_seam_hook(&SLOT, "ns", "id") });
+        assert_eq!(
+            fired(),
+            (1, 2),
+            "dropping one guard removed the other runtime's hook"
+        );
+        drop(hook_b);
     }
 
     /// A scoped seam stays silent on every other runtime and outside any
     /// runtime, and still fires for its owner from the test body, a spawned
     /// task and the blocking pool.
     #[test]
-    fn scoped_test_hook_fires_only_on_the_runtime_that_set_it() {
+    fn runtime_seam_hook_fires_only_on_the_runtime_that_set_it() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        static SLOT: ScopedTestHookSlot = std::sync::OnceLock::new();
+        static SLOT: RuntimeSeamHooks = std::sync::Mutex::new(Vec::new());
         let runtime = || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -34370,22 +34878,22 @@ mod tests {
         let (owner, other) = (runtime(), runtime());
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
-        owner.block_on(async {
-            set_scoped_test_hook(
+        let hook = owner.block_on(async {
+            set_runtime_seam_hook(
                 &SLOT,
-                Some(Box::new(move |_ns, _id| {
+                Box::new(move |_ns, _id| {
                     counter.fetch_add(1, Ordering::SeqCst);
-                })),
-            );
+                }),
+            )
         });
 
         other.block_on(async {
-            run_scoped_test_hook(&SLOT, "ns", "id");
-            tokio::task::spawn_blocking(|| run_scoped_test_hook(&SLOT, "ns", "id"))
+            run_runtime_seam_hook(&SLOT, "ns", "id");
+            tokio::task::spawn_blocking(|| run_runtime_seam_hook(&SLOT, "ns", "id"))
                 .await
                 .expect("blocking task");
         });
-        run_scoped_test_hook(&SLOT, "ns", "id");
+        run_runtime_seam_hook(&SLOT, "ns", "id");
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
@@ -34393,16 +34901,16 @@ mod tests {
         );
 
         owner.block_on(async {
-            run_scoped_test_hook(&SLOT, "ns", "id");
-            tokio::spawn(async { run_scoped_test_hook(&SLOT, "ns", "id") })
+            run_runtime_seam_hook(&SLOT, "ns", "id");
+            tokio::spawn(async { run_runtime_seam_hook(&SLOT, "ns", "id") })
                 .await
                 .expect("spawned task");
-            tokio::task::spawn_blocking(|| run_scoped_test_hook(&SLOT, "ns", "id"))
+            tokio::task::spawn_blocking(|| run_runtime_seam_hook(&SLOT, "ns", "id"))
                 .await
                 .expect("blocking task");
         });
         assert_eq!(calls.load(Ordering::SeqCst), 3, "the owner runs the hook");
-        set_scoped_test_hook(&SLOT, None);
+        drop(hook);
     }
 
     /// The stale-read slot is free while its hook runs, so a hook that waits
@@ -37909,9 +38417,7 @@ mod tests {
     /// F0320: precheck runs outside claim lock, so a concurrent claimant is not
     /// blocked for the whole precheck duration.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)] // holds the serial guard across awaits on purpose
     async fn completion_precheck_does_not_hold_claim_lock() {
-        let _serial = complete_precheck_hook_lock();
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim(&store, &id).await;
@@ -37919,11 +38425,11 @@ mod tests {
         let (hit_tx, hit_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
-        set_complete_precheck_test_hook(Some(Box::new(move |_ns, _id| {
+        let precheck_hook = set_complete_precheck_test_hook(Box::new(move |_ns, _id| {
             let _ = hit_tx.send(());
             let rx = release_rx.lock().expect("release rx lock");
             let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
-        })));
+        }));
 
         let store_c = store.clone();
         let id_c = id.clone();
@@ -37969,7 +38475,7 @@ mod tests {
 
         let _ = release_tx.send(());
         let _out = complete.await.expect("complete join");
-        set_complete_precheck_test_hook(None);
+        drop(precheck_hook);
     }
 
     /// F0559: a stale task target head (same status, changed updated_at) must be
@@ -43295,6 +43801,68 @@ mod tests {
             "a retired row is not work in flight: {}",
             prefix
         );
+    }
+
+    #[test]
+    fn the_agents_template_carries_the_lasting_instructions_paragraph_in_section_four() {
+        let text = agents_template("probe");
+        let bullet = format!("- {LASTING_INSTRUCTIONS_PARAGRAPH}");
+        assert_eq!(
+            text.matches(LASTING_INSTRUCTIONS_PARAGRAPH).count(),
+            1,
+            "{text}"
+        );
+        let four = text.find("## 4. Memory, Knowledge Base").unwrap();
+        let five = text.find("## 5.").unwrap();
+        let at = text.find(&bullet).unwrap();
+        assert!(four < at && at < five, "{text}");
+    }
+
+    #[test]
+    fn authored_files_carry_the_lasting_instructions_paragraph_after_their_anchor() {
+        let bullet = format!("- {LASTING_INSTRUCTIONS_PARAGRAPH}");
+        for (name, text, anchor) in [
+            (
+                "AGENTS.md",
+                include_str!("../../AGENTS.md"),
+                "When a user tells the agent",
+            ),
+            (
+                "SKILL.md",
+                include_str!("../../.agents/skills/neurostrata/SKILL.md"),
+                "- **Pointer-Wiki Engrams & Anchors:**",
+            ),
+        ] {
+            assert_eq!(
+                text.matches(LASTING_INSTRUCTIONS_PARAGRAPH).count(),
+                1,
+                "{name}"
+            );
+            let lines: Vec<&str> = text.lines().collect();
+            let at = lines.iter().position(|l| l.contains(anchor)).unwrap();
+            let next = lines[at + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .unwrap();
+            assert_eq!(*next, bullet, "{name}");
+        }
+    }
+
+    #[test]
+    fn snapshot_prefix_carries_the_lasting_instructions_line_once() {
+        let prefix = snapshot_prefix(&[]);
+        assert!(prefix.starts_with("Zero-Action Start: claim or create a task before editing."));
+        assert_eq!(
+            prefix.matches(LASTING_INSTRUCTIONS_SHORT).count(),
+            1,
+            "{prefix}"
+        );
+        let lines: Vec<&str> = prefix.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("General-Purpose Project Memory:"))
+            .unwrap();
+        assert_eq!(lines[at + 1], LASTING_INSTRUCTIONS_SHORT, "{prefix}");
     }
 
     #[test]
@@ -49814,7 +50382,7 @@ mod tests {
         let hook_store = store.clone();
         let hook_row_b = row_b.clone();
         let hook_outbox_id = outbox_id.clone();
-        set_replay_outbox_before_lock_hook(Some(Box::new(move |_ns, row_id| {
+        let replay_hook = set_replay_outbox_before_lock_hook(Box::new(move |_ns, row_id| {
             if row_id == hook_outbox_id {
                 let store = hook_store.clone();
                 let payload = hook_row_b.clone();
@@ -49828,11 +50396,11 @@ mod tests {
                     })
                 });
             }
-        })));
+        }));
 
         let (good_bus, seen) = recording_bus();
         let pass = replay_pending_completion_events(&store, &good_bus).await;
-        set_replay_outbox_before_lock_hook(None);
+        drop(replay_hook);
 
         // Must NOT emit A and must NOT delete B's row.
         assert!(
@@ -51449,9 +52017,7 @@ mod tests {
     /// lock makes the completion refuse at the authoritative check; the
     /// seeded declaration must still be unnormalized afterwards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::await_holding_lock)] // holds the serial guard across awaits on purpose
     async fn completion_precheck_before_authorization_does_not_normalize_declarations() {
-        let _serial = complete_precheck_hook_lock();
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim(&store, &id).await; // ses_a holds it
@@ -51495,7 +52061,7 @@ mod tests {
 
         let hook_store = store.clone();
         let hook_id = id.clone();
-        set_complete_precheck_test_hook(Some(Box::new(move |_ns, _id| {
+        let _precheck_hook = set_complete_precheck_test_hook(Box::new(move |_ns, _id| {
             let store = hook_store.clone();
             let id = hook_id.clone();
             tokio::task::block_in_place(|| {
@@ -51519,8 +52085,7 @@ mod tests {
                     assert!(!out.starts_with("ERROR"), "takeover: {out}");
                 });
             });
-        })));
-        let _guard = CompletePrecheckTestHookGuard;
+        }));
 
         let err = handle_task_complete(
             json!({

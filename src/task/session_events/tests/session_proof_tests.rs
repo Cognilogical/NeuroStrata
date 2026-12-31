@@ -349,14 +349,9 @@ async fn a_failed_rules_read_still_writes_the_handover_proof() {
     let now = chrono::Utc::now().timestamp();
     let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
     assert_eq!(ended["skipped"], Value::Null, "{ended}");
-    let flaky: Arc<dyn VectorStore> = Arc::new(FlakyStore {
-        fail_lookup: Default::default(),
-        inner: f.store.clone(),
-        fail_writes: AtomicBool::new(false),
-        fail_list: AtomicBool::new(false),
-        fail_write_id: std::sync::Mutex::new(None),
-        fail_list_global: AtomicBool::new(true),
-    });
+    let flaky = FlakyStore::over(f.store.clone());
+    flaky.fail_list_global.store(true, Ordering::SeqCst);
+    let flaky: Arc<dyn VectorStore> = Arc::new(flaky);
     let mut start = event("start", "ses-b", &f.root());
     start["replaces"] = json!("ses-a");
     start["replaced_ended"] = json!(true);
@@ -1428,6 +1423,7 @@ async fn mallory_repeat_into_other_worktree(fail_rules: bool) -> (Value, bool) {
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(false),
         fail_write_id: std::sync::Mutex::new(None),
+        stale_list: std::sync::Mutex::new(None),
         fail_list_global: AtomicBool::new(fail_rules),
     });
     let folder = other.to_string_lossy().into_owned();
@@ -2070,6 +2066,7 @@ async fn a_failed_rule_read_beside_an_oversized_kept_note_keeps_whole_rules() {
             fail_writes: AtomicBool::new(false),
             fail_list: AtomicBool::new(false),
             fail_write_id: std::sync::Mutex::new(None),
+            stale_list: std::sync::Mutex::new(None),
             fail_list_global: AtomicBool::new(true),
         });
         super::super::super::refresh_active_session_file(&flaky, &root, NS, None, None).await;
