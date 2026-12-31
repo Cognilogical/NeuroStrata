@@ -289,10 +289,10 @@ async fn session_report_compact_refused_for_its_claim_still_resets() {
     }
 }
 
-/// A failed read of the namespace list (unless the report names the namespace
-/// exactly) or of the namespace's registry row is a passing failure: the report
-/// applies nothing and carries an `error`, so the plugin sends it again and its
-/// reset is not lost.
+/// A failed read of the namespace list (unless the report has the exact name of
+/// a namespace with a registered project root) or of the namespace's registry
+/// row is a passing failure: the report applies nothing and carries an `error`,
+/// so the plugin sends it again and its reset is not lost.
 #[tokio::test]
 async fn session_report_failed_registry_read_is_retried() {
     let f = fixture().await;

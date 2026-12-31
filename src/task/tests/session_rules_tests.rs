@@ -1109,7 +1109,7 @@ fn an_odd_memory_type_keeps_its_rule_readable() {
         let file = stored_session(root.path());
         let lines = file["golden_rules"].as_array().unwrap();
         // The reader's pattern in plugins/core/index.ts.
-        let reader = regex::Regex::new(r"^\[[^\]]+\] (\S+): ((?s:.+))$").unwrap();
+        let reader = regex::Regex::new(r"(?s)^\[.*?\] (\S+|.+?): (.+)$").unwrap();
         for id in ["p-1", "p-2", "p-3", "p-4", "p-5"] {
             let read = lines.iter().filter_map(|line| {
                 let line = reader.captures(line.as_str().unwrap())?;
