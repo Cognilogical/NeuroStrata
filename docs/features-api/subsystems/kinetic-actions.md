@@ -40,4 +40,8 @@ No online training, no autonomous self-modification, and no unimplemented trigge
 
 Implementation note: `ActionApplyOutcome::Applied` stores its receipt in a `Box<ActionReceiptPayload>` to keep the outcome enum compact; the `receipt()` accessor still returns `Option<&ActionReceiptPayload>`, and the validation/revert guards are explicit boolean conditionals with unchanged behavior.
 
+## Concurrency Test Note
+
+`concurrent_define_action_same_slug_rejects_duplicate_atomically` scopes the test-only write-queue wait budget (`TURN_WAIT`) to 5s so slow CI runners do not trip the 250ms production fail-fast default while the two defines contend on the write turn. Production queue-wait default/cap remain unchanged in `src/store/ladybug/limits.rs`.
+
 Source of truth: `src/rdf/action.rs`.
