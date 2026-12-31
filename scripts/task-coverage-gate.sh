@@ -13,39 +13,84 @@ fi
 
 command -v git >/dev/null 2>&1 || { echo "task-coverage-gate: no git — skipping"; exit 0; }
 
+# Path lists come back unquoted, so a non-ASCII Markdown name still ends in .md
+# and is scanned (task neurostrata-c40q).
+# --literal-pathspecs: a file name such as `:notes.md` is a name, not
+# pathspec magic.
+# No colour: the scan reads raw `+` lines.
+git() { command git -c core.quotePath=false -c color.ui=never -c color.diff=never --literal-pathspecs "$@"; }
+
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 cd "$ROOT" || exit 0
 
-# Determine diff range: upstream if tracking branch exists, else the default
-# branch on origin (main, master or develop) ..HEAD, or HEAD~1..HEAD
-if git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
-    RANGE="@{u}..HEAD"
-else
-    RANGE="HEAD~1..HEAD"
+# Determine diff range: the branch's own changes, from its merge-base with the
+# default branch on origin (main, master or develop). Not @{u}..HEAD: after a
+# merge of main that range holds main's own docs, and it misses the branch's
+# earlier commits. Without a merge base, fall back to @{u}..HEAD, then the
+# default branch's tree against HEAD (as before this range change; a shallow
+# or unrelated history may have no merge base), then HEAD~1..HEAD, then (a
+# first commit) the empty tree.
+RANGE=""
+for branch in main master develop; do
+    if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+        base=$(git merge-base "refs/remotes/origin/$branch" HEAD 2>/dev/null) || base=""
+        if [ -n "$base" ]; then
+            RANGE="$base..HEAD"
+            break
+        fi
+    fi
+done
+if [ -z "$RANGE" ]; then
+    if git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
+        RANGE="@{u}..HEAD"
+    fi
+fi
+if [ -z "$RANGE" ]; then
     for branch in main master develop; do
-        if git rev-parse --verify --quiet "origin/$branch" >/dev/null 2>&1; then
-            RANGE="origin/$branch..HEAD"
+        if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+            RANGE="refs/remotes/origin/$branch..HEAD"
             break
         fi
     done
 fi
+if [ -z "$RANGE" ]; then
+    if git rev-parse --verify --quiet 'HEAD~1' >/dev/null 2>&1; then
+        RANGE="HEAD~1..HEAD"
+    elif [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
+        # A shallow boundary is not a first commit: the history needed to find
+        # the branch's own changes is missing. Say so and scan an empty range;
+        # the doc-manifest check below still runs.
+        echo "task-coverage-gate: history is shallow and has no baseline — Markdown and Lean checks skipped"
+        RANGE="HEAD..HEAD"
+    else
+        # A first commit has no parent: judge it against the empty tree, and
+        # say so, since every Markdown file then counts as added.
+        echo "task-coverage-gate: first commit with no baseline — checking the whole tree"
+        RANGE="$(git hash-object -t tree /dev/null)..HEAD"
+    fi
+fi
 
 # Include renames so modified renames expose additions; R100 diffs have no added lines.
-CHANGED=$(git diff -M --name-only --diff-filter=AMR "$RANGE" | grep -E '\.md$' || true)
+# NUL-delimited (-z) names are never quoted or split, and they stay whole in
+# an indexed array, so an added, modified or renamed .md file outside
+# docs/archive/ is scanned whatever its name.
+CHANGED=()
+while IFS= read -r -d '' file; do
+    case "$file" in *.md) CHANGED[${#CHANGED[@]}]="$file" ;; esac
+done < <(git diff -M -z --name-only --diff-filter=AMR "$RANGE")
 # Parallel indexed arrays instead of `declare -A`: stock macOS Bash 3.2 has no
 # associative arrays, and a rejected declaration used to skip the Markdown scan
 # while still exiting 0 (#320).
 RENAME_NEW=()
 RENAME_OLD=()
-while IFS=$'\t' read -r _status old new; do
+while IFS= read -r -d '' _status && IFS= read -r -d '' old && IFS= read -r -d '' new; do
     RENAME_NEW[${#RENAME_NEW[@]}]="$new"
     RENAME_OLD[${#RENAME_OLD[@]}]="$old"
-done < <(git diff -M --name-status --diff-filter=R "$RANGE")
+done < <(git diff -M -z --name-status --diff-filter=R "$RANGE")
 
 COUNT=0
-if [ -n "$CHANGED" ]; then
-while IFS= read -r file; do
-    [ -n "$file" ] || continue
+if [ "${#CHANGED[@]}" -gt 0 ]; then
+for file in "${CHANGED[@]}"; do
     # Only inspect added lines (+...), never context (-) or unchanged text,
     # so the gate never blocks on legacy prose already in the repo.
     # Skip the archive directory — it contains historical records whose prose
@@ -66,7 +111,7 @@ while IFS= read -r file; do
             COUNT=$((COUNT + 1))
         fi
     done < <(git diff -M "$RANGE" -- "${diff_paths[@]}" | grep -E '^\+' | grep -vE '^\+\+\+' | grep -iE '(next move|todo:|todo :|fixme:|action item:|deferred:|open item|follow-up|remaining|next step|we should also|later we need to|still need to|must also fix|need to follow up)' || true)
-done <<< "$CHANGED"
+done
 else
     echo "task-coverage-gate: no markdown files changed — markdown check skipped"
 fi
