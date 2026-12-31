@@ -161,6 +161,7 @@ impl VectorStore for LadybugStore {
         let outcome = search_inner(
             self,
             SearchInnerRequest {
+                principal: "admin",
                 namespace,
                 vector,
                 limit,
@@ -171,6 +172,9 @@ impl VectorStore for LadybugStore {
                 query_text: None,
                 exact: true,
                 search_mode: crate::traits::SearchMode::Default,
+                shown: None,
+                keeps: None,
+                asked_domain_keys: None,
             },
         )
         .await?;
@@ -190,8 +194,10 @@ impl VectorStore for LadybugStore {
             domains,
             query_text,
             exact,
+            principal,
         } = request;
         self.search_hybrid_with_domain(HybridDomainSearchRequest {
+            principal,
             namespace,
             vector,
             limit,
@@ -202,6 +208,8 @@ impl VectorStore for LadybugStore {
             query_text,
             exact,
             search_mode: crate::traits::SearchMode::Default,
+            shown: None,
+            keeps: None,
         })
         .await
     }

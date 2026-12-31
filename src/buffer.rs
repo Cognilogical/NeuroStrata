@@ -473,9 +473,13 @@ pub async fn handle_append_log(
             return success_response(&outcome, &tags, vec![], None, signals, root_hint);
         }
 
-        // Run the recall search
+        // Run the recall search for the caller: it lists only rows they may read.
+        let principal = crate::server::resolve_request_principal(
+            arguments.get("principal").and_then(Value::as_str),
+        );
         let search_outcome = match store
             .search_with_domain(crate::traits::DomainSearchRequest {
+                principal: &principal,
                 namespace: &namespace,
                 vector: vec,
                 limit: 3,                // limit = 3
@@ -508,6 +512,15 @@ pub async fn handle_append_log(
             .results
             .into_iter()
             .filter(|res| crate::traits::is_direct_match(&res.evidence))
+            // The store checks reads too; a custom store may not, so the
+            // recall checks each row itself, as the search handler does.
+            .filter(|res| {
+                crate::rebac::can_read_memory(
+                    &principal,
+                    &res.payload.user_id,
+                    &res.payload.metadata,
+                )
+            })
             .take(3)
             .map(|res| {
                 let domain = crate::domain::domain_key(&res.payload.metadata);
@@ -843,6 +856,61 @@ mod tests {
             parsed.get("recalled_from").and_then(|v| v.as_str()),
             Some("domain")
         );
+    }
+
+    /// The recall reads for the caller: a row restricted with `visible_to`
+    /// reaches the listed reader and never another principal.
+    #[tokio::test]
+    async fn the_recall_lists_only_rows_the_caller_may_read() {
+        let root = scratch("recall-reader");
+        let store = Arc::new(MockStore::new());
+        store.init("probe").await.unwrap();
+        let payload = crate::traits::MemoryPayload {
+            content: "Use connection pooling for database access".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "domain": "database-access", "visible_to": ["alice"] }),
+        };
+        store
+            .upsert("probe", "secret-fact", vec![0.1, 0.2, 0.3, 0.4], payload)
+            .await
+            .unwrap();
+        // The second pass hands back rows unchecked, as a custom store might:
+        // the recall's own check still hides the row from bob.
+        for (principal, expected, ignores) in [
+            ("bob", false, false),
+            ("alice", true, false),
+            ("bob", false, true),
+            ("alice", true, true),
+        ] {
+            store.set_search_ignores_reader(ignores);
+            let args = json!({
+                "content": "working on db",
+                "project_root": root.display().to_string(),
+                "tags": ["database-access"],
+                "namespace": "probe",
+            });
+            let reply = crate::server::with_authenticated_principal_for_test(
+                principal,
+                handle_append_log(args, Arc::new(StubEmbedder), store.clone()),
+            )
+            .await;
+            let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            let ids: Vec<&str> = parsed["recalled"]
+                .as_array()
+                .expect("recalled field must be present")
+                .iter()
+                .filter_map(|r| r["id"].as_str())
+                .collect();
+            assert_eq!(
+                ids.contains(&"secret-fact"),
+                expected,
+                "{principal} (store ignores reader: {ignores}): {reply}"
+            );
+        }
     }
 
     #[tokio::test]

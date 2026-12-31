@@ -250,6 +250,25 @@ fn task_setup_marks_a_suggestion_whose_search_was_cut_short() {
     assert!(error.contains("hit its bound"), "{failed}");
 }
 
+/// A full window the store's own filters cut short may hide rows past it,
+/// so the check widens to the bound and reports it, as for a cut-short scan.
+#[test]
+fn task_setup_widens_past_a_full_window_cut_short() {
+    let failed = setup_reply(
+        |inner| async move {
+            Arc::new(FaultStore {
+                report_window_filled: true,
+                ..FaultStore::new(inner)
+            }) as Arc<dyn VectorStore>
+        },
+        emb(),
+    );
+    let suggestion = js_suggestion(&failed);
+    assert_eq!(suggestion["similarity_checked"], json!(false), "{failed}");
+    let error = suggestion["similarity_error"].as_str().unwrap_or_default();
+    assert!(error.contains("hit its bound"), "{failed}");
+}
+
 /// Runs `record_setup_doctor_state` for `webproj` on a current-thread runtime.
 fn recorded_setup_state<F, Fut>(store: F) -> Value
 where

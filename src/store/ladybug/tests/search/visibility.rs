@@ -438,3 +438,44 @@ async fn is_archived_recognizes_unsigned_tombstone_beyond_i64() {
     assert!(is_archived(&json!({"archived": u64::MAX})));
     assert!(!is_archived(&json!({"archived": 0_u64})));
 }
+
+/// The query naming a memory id brings that row back through the reasoning
+/// merge alone; the merge applies the caller's read check like every pass.
+#[tokio::test]
+async fn the_inferred_merge_keeps_a_row_from_a_caller_who_may_not_read_it() {
+    let store = retired_test_store().await;
+    let vec4 = vec![0.1; 4];
+    // At equal distance the anchor sorts first, so with limit 1 it is the
+    // only primary and `secret-row` can surface only through the merge.
+    let restricted = json!({"visible_to": ["alice"]});
+    for (id, metadata) in [("a-anchor", json!({})), ("secret-row", restricted)] {
+        let payload = retired_test_payload("fact", "agent", metadata);
+        store
+            .upsert("probe", id, vec4.clone(), payload)
+            .await
+            .unwrap();
+    }
+    for (principal, expected) in [("bob", false), ("alice", true)] {
+        let outcome = store
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                principal,
+                namespace: "probe",
+                vector: vec4.clone(),
+                limit: 1,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                query_text: Some("secret-row"),
+                exact: false,
+            })
+            .await
+            .unwrap();
+        let ids: Vec<&str> = outcome.results.iter().map(|r| r.id.as_str()).collect();
+        assert!(ids.contains(&"a-anchor"), "{principal}: {ids:?}");
+        assert_eq!(
+            ids.contains(&"secret-row"),
+            expected,
+            "{principal}: {ids:?}"
+        );
+    }
+}
