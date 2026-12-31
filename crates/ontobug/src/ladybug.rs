@@ -950,6 +950,7 @@ impl LadybugSchemaStore {
     /// equivalence, domain and range edges. Returns `(classes, properties, edges)`.
     /// Callers clear the graph's projection first (see
     /// [`Self::clear_content_projection`]).
+    #[allow(clippy::collapsible_if)] // the RDFS_COMMENT arms must not be collapsed (see below)
     pub fn project_ontology(
         &self,
         graph: &GraphName,
@@ -1002,14 +1003,20 @@ impl LadybugSchemaStore {
                 {
                     pr.1 = v;
                 }
-            } else if let Some(c) = classes.get_mut(&s)
-                && c.1.is_empty()
-            {
-                c.1 = v;
-            } else if let Some(pr) = props.get_mut(&s)
-                && pr.2.is_empty()
-            {
-                pr.2 = v;
+            } else if let Some(c) = classes.get_mut(&s) {
+                // A punned IRI that is a class owns the comment slot even when
+                // it already holds one: its second rdfs:comment is dropped,
+                // never handed to the property. Folding this test into the
+                // `else if` condition above makes the class arm fail and fall
+                // through to the property arm, so the nesting stays and
+                // `clippy::collapsible_if` is allowed on this function.
+                if c.1.is_empty() {
+                    c.1 = v;
+                }
+            } else if let Some(pr) = props.get_mut(&s) {
+                if pr.2.is_empty() {
+                    pr.2 = v;
+                }
             }
         }
         // Edges: (predicate-group, from-iri, to-iri).
@@ -2764,6 +2771,7 @@ impl LadybugSchemaStore {
         Ok(())
     }
 
+    #[allow(clippy::collapsible_if)] // the RDFS_COMMENT arms must not be collapsed (see below)
     pub fn project_ontology_on(
         &self,
         conn: &Connection<'_>,
@@ -2818,14 +2826,20 @@ impl LadybugSchemaStore {
                 {
                     pr.1 = v;
                 }
-            } else if let Some(c) = classes.get_mut(&s)
-                && c.1.is_empty()
-            {
-                c.1 = v;
-            } else if let Some(pr) = props.get_mut(&s)
-                && pr.2.is_empty()
-            {
-                pr.2 = v;
+            } else if let Some(c) = classes.get_mut(&s) {
+                // A punned IRI that is a class owns the comment slot even when
+                // it already holds one: its second rdfs:comment is dropped,
+                // never handed to the property. Folding this test into the
+                // `else if` condition above makes the class arm fail and fall
+                // through to the property arm, so the nesting stays and
+                // `clippy::collapsible_if` is allowed on this function.
+                if c.1.is_empty() {
+                    c.1 = v;
+                }
+            } else if let Some(pr) = props.get_mut(&s) {
+                if pr.2.is_empty() {
+                    pr.2 = v;
+                }
             }
         }
         let mut subclass = Vec::new();
