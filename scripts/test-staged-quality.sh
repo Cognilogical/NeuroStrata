@@ -2153,13 +2153,36 @@ test_ci_caches_are_pinned_and_scoped() {
 
     local release_workflow="$REPO_ROOT/.github/workflows/release.yml"
     [ -f "$release_workflow" ] || { echo "missing $release_workflow" >&2; return 1; }
-    grep -Eq '^[[:space:]]*-[[:space:]]+os:[[:space:]]*macos-15([[:space:]]|#|$)' "$release_workflow" \
-        || { echo "release.yml must keep macos-15 target" >&2; return 1; }
-    local release_macos_override release_macos_build
-    release_macos_override=$(grep -En '^[[:space:]]*echo "RUSTC_WRAPPER="' "$release_workflow" | head -1 | cut -d: -f1)
-    release_macos_build=$(grep -En '^[[:space:]]*run:[[:space:]]*cargo build' "$release_workflow" | head -1 | cut -d: -f1)
-    [ -n "$release_macos_override" ] && [ -n "$release_macos_build" ] && [ "$release_macos_override" -lt "$release_macos_build" ] \
-        || { echo "release.yml must disable RUSTC_WRAPPER before cargo build" >&2; return 1; }
+    local release_build_job
+    release_build_job=$(awk '
+        /^  build:/ { found = 1 }
+        found && /^  [a-z][a-z0-9-]*:/ && !/^  build:/ { exit }
+        found { print }
+    ' "$release_workflow")
+    [ -n "$release_build_job" ] || { echo "could not extract release.yml build job" >&2; return 1; }
+    printf '%s\n' "$release_build_job" | grep -Eq '^[[:space:]]*-[[:space:]]+os:[[:space:]]*macos-15([[:space:]]|#|$)' \
+        || { echo "release.yml build job must include macos-15 matrix entry" >&2; return 1; }
+
+    local release_macos_wrapper_line release_build_line
+    release_macos_wrapper_line=$(printf '%s\n' "$release_build_job" | awk '
+        /^      - / {
+            if (in_step && has_if_macos && has_wrapper) { print step_line; found=1; exit }
+            in_step=1; has_if_macos=0; has_wrapper=0; step_line=NR
+        }
+        in_step && /^[[:space:]]*if:.*startsWith\(matrix\.os/ && /macos/ { has_if_macos=1 }
+        in_step && /echo "RUSTC_WRAPPER="/ { has_wrapper=1 }
+        END { if (!found && in_step && has_if_macos && has_wrapper) print step_line }
+    ' | head -1)
+    release_build_line=$(printf '%s\n' "$release_build_job" | awk '
+        /^      - / { in_step=1 }
+        in_step && /^[[:space:]]*run:[[:space:]]*cargo build([[:space:]]|$)/ { print NR; exit }
+    ' | head -1)
+    [ -n "$release_macos_wrapper_line" ] \
+        || { echo "release.yml build job must contain a step whose if condition includes startsWith(matrix.os, 'macos') and whose run sets RUSTC_WRAPPER=" >&2; return 1; }
+    [ -n "$release_build_line" ] \
+        || { echo "release.yml build job must contain a cargo build run step" >&2; return 1; }
+    [ "$release_macos_wrapper_line" -lt "$release_build_line" ] \
+        || { echo "release.yml build job must disable RUSTC_WRAPPER in the macOS-conditional step before cargo build (wrapper line $release_macos_wrapper_line, build line $release_build_line)" >&2; return 1; }
 
     return 0
 }

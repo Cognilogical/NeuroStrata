@@ -189,9 +189,10 @@ Tested here:
 | Ninja     | 1.11.1, 1.13.2                      | —     |
 | Clang     | Apple clang, macOS 15 arm64 and x64 | —     |
 
-The Good column is what CI builds on every push and pull request, across four
-runners. The Bad column comes from local machines — CI has never been handed a
-GCC 12 or an MSVC 14.37 to fail on.
+The Good column is what CI builds on every push and pull request. The `ci.yml`
+`build` matrix runs 2 runners (`ubuntu-latest` and `windows-latest`); macOS
+arm64 is built in `release.yml` only. The Bad column comes from local machines
+— CI has never been handed a GCC 12 or an MSVC 14.37 to fail on.
 
 The container route needs none of this on the host: `Dockerfile.build` pins
 Debian trixie (GCC 14, CMake 3.31) and proves `<format>` at image build time. If
@@ -202,11 +203,11 @@ of memory; the file's header covers that and the named-volume setup.
 
 ## CI
 
-| Workflow      | Trigger        | Publishes                                                                                                                                                                                                                             |
-| ------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci.yml`      | push, PR       | nothing — a `--release --locked` build on linux, windows, and macOS arm64, plus a version assertion (there is no macOS x64 runner: `ort` rc.13, pinned by `fastembed >= 5`, ships no prebuilt ONNX Runtime for `x86_64-apple-darwin`) |
-| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease                                                                                                                                                                                 |
-| `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64)                                                                                                                                                  |
+| Workflow      | Trigger        | Publishes                                                                                                                                                                                                              |
+| ------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ci.yml`      | push, PR       | nothing — a `--release --locked` build on Linux and Windows (`ubuntu-latest`, `windows-latest`), plus a version assertion                                                                                              |
+| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease                                                                                                                                                                  |
+| `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64); there is no macOS x64 target (`ort` rc.13, pinned by `fastembed >= 5`, ships no prebuilt ONNX Runtime for `x86_64-apple-darwin`) |
 
 Both publishing workflows attach `SHA256SUMS`, and they target separate tags;
 the nightly archives also carry `nightly` in their filenames. Each archive and
@@ -271,10 +272,13 @@ and runs the smoke/extract checks. Cache keys are scoped to
 toolchain/lockfile/proof inputs; caches are subject to GitHub Actions' 10 GiB
 per-repository cache eviction (least-recently-used).
 
-Observed cold-run timings on GitHub-hosted runners (no cache hit): macOS arm64
-~20 min, linux ~18-24 min, windows ~61 min. The four run concurrently, so a full
-CI cycle is bounded by Windows. Warm-cache runs should be materially faster, but
-cold timings remain the reference for cache misses and eviction.
+Observed cold-run timings on GitHub-hosted runners (no cache hit): Linux
+~18-24 min, Windows ~61 min, and macOS arm64 ~20 min. In `ci.yml`, the 2 build
+runners (Linux and Windows) run concurrently, so a full CI build cycle is
+bounded by Windows. `release.yml` builds 4 targets (Linux amd64, Linux arm64,
+macOS arm64, Windows amd64), including macOS arm64 at ~20 min. Warm-cache runs
+should be materially faster, but cold timings remain the reference for cache
+misses and eviction.
 
 ---
 
