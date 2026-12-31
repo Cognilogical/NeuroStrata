@@ -50647,9 +50647,18 @@ mod tests {
                 "release {release}: {reply}"
             );
             let file = stored_session(root.path());
+            // `stored_session` reads an unreadable file as `{}`: the file
+            // must still parse before its lack of the task means anything.
+            assert_eq!(
+                file["namespace"],
+                json!("MyProj"),
+                "release {release}: {file}"
+            );
             if release {
                 assert_eq!(stored_task(&inner, &child).await["status"], json!("open"));
                 assert_ne!(file.get("task_id"), Some(&json!(child)), "{file}");
+                let entry_tasks = session_entry_task_ids(&file["sessions"]["ses_a"]);
+                assert!(!entry_tasks.contains(&child), "{file}");
             } else {
                 assert_eq!(
                     file["handoff_note"],
