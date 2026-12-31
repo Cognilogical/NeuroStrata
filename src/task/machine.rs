@@ -27,6 +27,15 @@ impl Status {
         }
     }
 
+    /// The text a task row's stored metadata holds for this status. The store
+    /// writes metadata with `serde_json::to_string` (compact, no spaces), so a
+    /// query can match a status with `metadata CONTAINS` while the status has
+    /// no column of its own. A string value that contains this text is
+    /// escaped (`\"`), so it cannot match.
+    pub fn metadata_text(self) -> String {
+        format!("\"status\":\"{}\"", self.as_str())
+    }
+
     /// Parses a stored status string; unknown values read as no status.
     pub fn parse(s: &str) -> Option<Status> {
         match s {

@@ -288,6 +288,27 @@ mod tests {
         mock.init("VisNs").await.expect("init");
         let store: Arc<dyn VectorStore> = mock.clone();
         mock.set_get_many_fails_for(Some(&["VisNs", "global"]));
+        // The failure is logged, not dropped silently.
+        let logs = crate::util::CapturedLogs::default();
+        let guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
+        let mut logged = vec![hit_via("twin", "twin")];
+        drop_unreadable_evidence(
+            &store,
+            "VisNs",
+            RuleHitVisibility::Principal("bob"),
+            &mut logged,
+        )
+        .await;
+        drop(guard);
+        let text = logs.text();
+        let line = text
+            .lines()
+            .find(|l| l.contains("evidence visibility lookup failed"))
+            .unwrap_or_else(|| panic!("no warning logged: {text}"));
+        assert!(
+            line.contains(" WARN ") && line.contains("VisNs"),
+            "not a warning naming the namespace: {line}"
+        );
         for (label, visibility) in [
             ("bob", RuleHitVisibility::Principal("bob")),
             ("public", RuleHitVisibility::Public),

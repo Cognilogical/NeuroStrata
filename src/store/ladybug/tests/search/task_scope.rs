@@ -175,6 +175,36 @@ async fn task_scope_sql_cut_before_filters_not_exhausted() {
 }
 
 #[tokio::test]
+async fn task_scope_drops_done_rows_before_the_sql_cut() {
+    let store = retired_test_store().await;
+    let near = vec![1.0, 0.0, 0.0, 0.0];
+    // limit 11 -> SQL fetches 110 rows. 120 done rows sit nearer than the one
+    // open task; only a query that drops them leaves room for it.
+    for i in 0..120 {
+        put_task_row(
+            &store,
+            &format!("t-done-{i:03}"),
+            near.clone(),
+            json!({"task": {"status": "done"}}),
+        )
+        .await;
+    }
+    put_task_row(
+        &store,
+        "t-open",
+        vec![0.9, 0.1, 0.0, 0.0],
+        json!({"task": {"status": "open"}}),
+    )
+    .await;
+    let rows = store
+        .nearest_by_raw_distance("probe", near, task_scope_query(11))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["t-open"]);
+}
+
+#[tokio::test]
 async fn task_row_still_eligible_applies_store_filters() {
     let store = retired_test_store().await;
     let v = vec![1.0, 0.0, 0.0, 0.0];
@@ -231,6 +261,13 @@ async fn task_row_still_eligible_applies_store_filters() {
         .unwrap();
     put_task_row(&store, "t-retired", v.clone(), json!({"valid_to": 1})).await;
     put_task_row(&store, "t-archived", v.clone(), json!({"archived": true})).await;
+    put_task_row(
+        &store,
+        "t-done",
+        v.clone(),
+        json!({"task": {"status": "done"}}),
+    )
+    .await;
 
     for id in [
         "t-conflict",
@@ -239,6 +276,7 @@ async fn task_row_still_eligible_applies_store_filters() {
         "t-ingestor",
         "t-retired",
         "t-archived",
+        "t-done",
     ] {
         assert!(
             store
@@ -679,6 +717,35 @@ async fn task_scope_short_fetch_of_only_filtered_rows_is_exhausted() {
         page.exhausted,
         "SQL came back short and every row was filtered: nothing further"
     );
+}
+
+#[tokio::test]
+async fn a_done_row_in_another_layout_is_dropped_after_the_query() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    put_task_row(&store, "t-spaced", v.clone(), json!({})).await;
+    store
+        .with_conn(|conn| {
+            conn.query(
+                "MATCH (m:Memory) WHERE m.id = 't-spaced' SET m.metadata = '{\"task\": {\"status\": \"done\"}}'",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("rewrite the metadata with spaces");
+    let rows = store
+        .nearest_by_raw_distance("probe", v, task_scope_query(5))
+        .await
+        .expect("task lookup answers");
+    assert!(
+        rows.is_empty(),
+        "the query's text match misses it; the row check drops it"
+    );
+    assert!(store
+        .task_row_still_eligible("probe", "t-spaced")
+        .await
+        .expect("re-read answers")
+        .is_none());
 }
 
 #[tokio::test]

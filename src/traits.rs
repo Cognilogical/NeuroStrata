@@ -598,8 +598,6 @@ pub struct RawDistanceCandidate {
     /// metadata-only write) comes back with 0, so a caller that divides by it
     /// must skip such rows. Filled for `Task` scope only; `None` for
     /// `Domain` and `Procedure`.
-    // Read only by tests until a caller uses the Task scope.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub stored_norm: Option<f32>,
 }
 
@@ -641,9 +639,7 @@ pub enum DedupCandidateScope {
     Procedure {
         trigger: String,
     },
-    /// Live task rows (`memory_type = 'task'`).
-    // Built only by tests until a caller uses the Task scope.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Live task rows (`memory_type = 'task'`) that are not done.
     Task,
 }
 
@@ -819,7 +815,8 @@ pub trait VectorStore: Send + Sync + AsAny {
     }
 
     /// Re-read one task row by exact id, in one store turn, under the same
-    /// store filters as the `Task` scope lookup. `None` when the row is
+    /// store filters as the `Task` scope lookup, except the lookup query's
+    /// done-status text match (see the providers doc). `None` when the row is
     /// missing or filtered out.
     // Called only by tests until a caller re-reads task rows.
     #[cfg_attr(not(test), allow(dead_code))]
