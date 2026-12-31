@@ -76,11 +76,8 @@ struct UnionFind {
 
 impl UnionFind {
     fn new(n: usize) -> Self {
-        let mut parent = vec![0; n];
+        let parent = (0..n).collect();
         let rank = vec![0; n];
-        for i in 0..n {
-            parent[i] = i;
-        }
         Self { parent, rank }
     }
 
@@ -320,9 +317,19 @@ mod tests {
             &governance_targets,
             &time_windows,
         );
-        // For now, just verify the function compiles and returns splits
-        let _splits = result.expect("split observations");
-        assert!(_splits.train.contains("obs-1") || _splits.train.contains("obs-2"));
+        let splits = result.expect("split observations");
+        for obs in &obs_ids {
+            let memberships = usize::from(splits.train.contains(obs))
+                + usize::from(splits.calibration.contains(obs))
+                + usize::from(splits.eval.contains(obs));
+            assert_eq!(memberships, 1, "{obs} must belong to exactly one split");
+        }
+        assert_eq!(
+            splits.train.len() + splits.calibration.len() + splits.eval.len(),
+            obs_ids.len()
+        );
+        verify_no_group_leakage(&obs_ids, &[0, 1], &splits)
+            .expect("disjoint observations must pass group leakage check");
     }
 
     #[test]
@@ -456,8 +463,7 @@ mod tests {
         splits.insert("c", Split::Eval);
         // a, b, c all belong to group 7.
         let err = verify_no_group_leakage(&obs_ids, &[7, 7, 7], &splits)
-            .err()
-            .expect("group spanning multiple splits must bail");
+            .expect_err("group spanning multiple splits must bail");
         assert!(
             err.to_string()
                 .contains("Component-disjoint constraint violations"),
@@ -570,8 +576,7 @@ mod tests {
         let mut splits = DatasetSplits::new();
         splits.insert("a", Split::Train);
         let err = verify_no_group_leakage(&obs_ids, &[0, 1], &splits)
-            .err()
-            .expect("unassigned observation must bail");
+            .expect_err("unassigned observation must bail");
         assert!(err.to_string().contains("unassigned"), "err={}", err);
     }
 }

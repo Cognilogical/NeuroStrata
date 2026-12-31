@@ -51,6 +51,8 @@ pub struct ThesisSpec {
     pub evaluation_axes: Vec<String>,
     #[serde(default)]
     pub non_goals: Vec<String>,
+    #[serde(default)]
+    pub open_questions: Vec<String>,
 }
 
 impl ThesisSpec {
@@ -305,6 +307,8 @@ pub struct TaxonomyRequest {
     pub evaluation_axes: Option<Vec<String>>,
     #[serde(default)]
     pub non_goals: Option<Vec<String>>,
+    #[serde(default)]
+    pub open_questions: Option<Vec<String>>,
 
     // upsert_concept fields
     #[serde(default)]
@@ -1556,6 +1560,14 @@ async fn execute_set_thesis(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let open_questions: Vec<String> = req
+        .open_questions
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     let eligibility = resolve_eligibility(
         req.eligibility.as_deref(),
@@ -1661,6 +1673,7 @@ async fn execute_set_thesis(
         adjacent_domains: adjacent_domains.clone(),
         evaluation_axes: evaluation_axes.clone(),
         non_goals: non_goals.clone(),
+        open_questions: open_questions.clone(),
     };
 
     let content = req
@@ -1685,6 +1698,7 @@ async fn execute_set_thesis(
             "adjacent_domains": adjacent_domains,
             "evaluation_axes": evaluation_axes,
             "non_goals": non_goals,
+            "open_questions": open_questions,
             "project_purpose": thesis_spec.mission,
             "domain_summary": thesis_spec.primary_domain,
             "target_outcomes": thesis_spec.core_pillars,
@@ -14664,5 +14678,58 @@ mod tests {
             .map(|a| a.iter().filter_map(|c| c["slug"].as_str()).collect())
             .unwrap_or_default();
         assert_eq!(slugs, vec!["orbit-a"], "{briefing}");
+    }
+
+    #[tokio::test]
+    async fn set_thesis_and_briefing_round_trip_open_questions_and_legacy_deserializes() {
+        let legacy: ThesisSpec = serde_json::from_value(json!({
+            "primary_domain": "memory",
+            "mission": "store facts",
+            "direction": "graph first",
+            "core_pillars": ["ontology"]
+        }))
+        .expect("legacy thesis without open_questions must deserialize");
+        assert_eq!(legacy.primary_domain, "memory");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+        let ns = "tax-open-q";
+        store.init(ns).await.unwrap();
+        let req: TaxonomyRequest = serde_json::from_value(json!({
+            "operation": "set_thesis",
+            "namespace": ns,
+            "primary_domain": "memory",
+            "mission": "store facts",
+            "direction": "graph first",
+            "core_pillars": ["ontology"],
+            "open_questions": ["How should old rules expire?"]
+        }))
+        .expect("deserialize request");
+        let res = execute_taxonomy(&store, &DummyEmbedder(4), req, &sec("alice"))
+            .await
+            .expect("set_thesis");
+        assert_eq!(
+            res["thesis"]["open_questions"],
+            json!(["How should old rules expire?"]),
+            "{res}"
+        );
+
+        let briefing = execute_taxonomy(
+            &store,
+            &DummyEmbedder(4),
+            TaxonomyRequest {
+                operation: "briefing".to_string(),
+                namespace: ns.to_string(),
+                ..Default::default()
+            },
+            &sec("alice"),
+        )
+        .await
+        .expect("briefing");
+        assert_eq!(
+            briefing["thesis"]["open_questions"],
+            json!(["How should old rules expire?"]),
+            "{briefing}"
+        );
     }
 }

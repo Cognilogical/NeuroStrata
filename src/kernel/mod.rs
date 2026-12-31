@@ -270,33 +270,50 @@ impl AgentKernel {
         let mut matched: Option<(DataPoolSchema, String)> = None;
         for (schema, records) in persisted {
             let scoped_id = Self::scoped_connector_pool_id(namespace, &schema.pool_id);
-            let mut connector_schema = schema.clone();
-            connector_schema.pool_id = scoped_id.clone();
-            let _ = connector.register_pool(connector_schema).await;
+            let effective_pool_id = if connector.supports_pool_registration() {
+                let mut connector_schema = schema.clone();
+                connector_schema.pool_id = scoped_id.clone();
+                connector.register_pool(connector_schema).await?;
+                scoped_id
+            } else {
+                schema.pool_id.clone()
+            };
             let key = (
                 namespace.to_string(),
                 schema.connector_id.clone(),
                 schema.pool_id.clone(),
             );
-            let should_seed = self.hydrated_pools.lock().unwrap().insert(key);
-            if should_seed {
+            let already_hydrated = self
+                .hydrated_pools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&key);
+            if !already_hydrated {
                 if let Some(recs) = records {
                     for (uri, values) in recs {
-                        let _ = connector.seed_records(&scoped_id, &uri, values).await;
+                        connector
+                            .seed_records(&effective_pool_id, &uri, values)
+                            .await?;
                     }
                 }
                 // Review 14c61663#r4650345073: retries through a fresh kernel
                 // must see the persisted receipts, not re-apply the effect.
-                // Review 0fce913e#r4650457720: a receipt-load failure must
-                // fail the request, not silently hydrate without receipts
+                // Review 0fce913e#r4650457720: a receipt-load or hydration failure
+                // must fail the request, not silently hydrate without receipts
                 // and let a retry duplicate the effect.
                 let receipts = self.memory.pool_idempotency(namespace, &schema).await?;
                 if !receipts.is_empty() {
-                    let _ = connector.hydrate_idempotency(&scoped_id, &receipts).await;
+                    connector
+                        .hydrate_idempotency(&effective_pool_id, &receipts)
+                        .await?;
                 }
+                self.hydrated_pools
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key);
             }
             if schema.pool_id == pool_id {
-                matched = Some((schema, scoped_id));
+                matched = Some((schema, effective_pool_id));
             }
         }
         if let Some((schema, scoped_id)) = matched {
@@ -4671,6 +4688,189 @@ mod tests {
         assert!(
             retry.is_err(),
             "a rejected receipt must not replay as success: {retry:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn describe_pool_with_hydration_fails_closed_when_idempotency_hydration_errors() {
+        struct FailHydrateConnector {
+            pools: std::sync::Mutex<HashMap<String, DataPoolSchema>>,
+        }
+        #[async_trait]
+        impl DataConnector for FailHydrateConnector {
+            fn connector_id(&self) -> &str {
+                "fail_hydrate"
+            }
+            fn supports_pool_registration(&self) -> bool {
+                true
+            }
+            async fn describe_pool(&self, pool_id: &str) -> Result<DataPoolSchema> {
+                self.pools
+                    .lock()
+                    .unwrap()
+                    .get(pool_id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("pool '{pool_id}' not found"))
+            }
+            async fn register_pool(&self, schema: DataPoolSchema) -> Result<DataPoolSchema> {
+                self.pools
+                    .lock()
+                    .unwrap()
+                    .insert(schema.pool_id.clone(), schema.clone());
+                Ok(schema)
+            }
+            async fn resolve_slice(
+                &self,
+                _pool_id: &str,
+                _pointer_uri: &str,
+                _offset: u32,
+                _limit: u32,
+                _max_bytes: u32,
+            ) -> Result<DataSlicePayload> {
+                anyhow::bail!("unexpected resolve_slice")
+            }
+            async fn apply_external_effect(
+                &self,
+                _pool_id: &str,
+                _pointer_uri: &str,
+                _req: &ExternalEffectRequest,
+            ) -> Result<ExternalEffectReceipt> {
+                anyhow::bail!("unexpected apply_external_effect")
+            }
+            async fn hydrate_idempotency(
+                &self,
+                _pool_id: &str,
+                _receipts: &HashMap<String, ExternalEffectReceipt>,
+            ) -> Result<()> {
+                anyhow::bail!("hydration failed")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ns = "hydrate_err_ns";
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        store.init(ns).await.expect("init");
+        let schema = DataPoolSchema {
+            connector_id: "memory_pool".to_string(),
+            pool_id: "p_hydr".to_string(),
+            access_mode: DataPoolAccessMode::ReadWrite,
+            entity_types: vec!["item".to_string()],
+            max_slice_rows: 10,
+            max_slice_bytes: 4096,
+            description: "hydration test".to_string(),
+        };
+        let bus = Arc::new(ThalamicBus::new(16));
+        let kernel1 = AgentKernel::new(store.clone(), bus.clone(), dir.path().to_path_buf());
+        kernel1
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "register_pool",
+                    "schema": schema,
+                    "records": { "items": [{ "v": 1 }] }
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("register pool");
+        kernel1
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "register_pointer",
+                    "record": {
+                        "pointer_id": "ptr_hydr",
+                        "connector_id": "memory_pool",
+                        "pool_id": "p_hydr",
+                        "pointer_uri": "items",
+                        "entity_type": "item",
+                        "expected_source_sha256": null,
+                        "captured_at_secs": 1000,
+                        "max_staleness_secs": 3600
+                    }
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("register pointer");
+        // Seed an active action receipt and apply once so pool_idempotency is non-empty.
+        seed_receipt(&store_impl, ns, "rcpt_h1", "ptr_hydr", "p_hydr", false).await;
+        kernel1
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "apply_effect",
+                    "req": {
+                        "pointer_id": "ptr_hydr",
+                        "operation": "append",
+                        "payload": { "v": 2 },
+                        "action_receipt_id": "rcpt_h1",
+                        "idempotency_key": "idem-h1"
+                    },
+                    "now_secs": 1000
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("initial apply");
+
+        let persisted = kernel1
+            .memory
+            .list_data_pools(ns, Some("memory_pool"), None)
+            .await
+            .expect("list pools");
+        let receipts = kernel1
+            .memory
+            .pool_idempotency(ns, &persisted[0].0)
+            .await
+            .expect("receipts");
+        assert!(
+            !receipts.is_empty(),
+            "test setup must persist at least one idempotency receipt"
+        );
+        let reg = DataConnectorRegistry::new();
+        reg.register(Arc::new(FailHydrateConnector {
+            pools: std::sync::Mutex::new(HashMap::new()),
+        }))
+        .unwrap();
+        let fail_conn = reg.get("fail_hydrate").unwrap();
+        let mut kernel2 = AgentKernel::new(store.clone(), bus, dir.path().to_path_buf());
+        kernel2.connectors = Arc::new(reg);
+        let mut fail_pool = persisted[0].0.clone();
+        fail_pool.connector_id = "fail_hydrate".to_string();
+        let mut fail_records = HashMap::new();
+        fail_records.insert("items".to_string(), vec![json!({ "v": 1 })]);
+        kernel2
+            .memory
+            .register_data_pool(ns, &fail_pool, Some(&fail_records), Some(ns))
+            .await
+            .expect("register fail_hydrate pool");
+        let first_receipt = receipts.values().next().unwrap().clone();
+        let first_key = receipts.keys().next().unwrap().clone();
+        kernel2
+            .memory
+            .register_pool_effect_receipt(ns, &fail_pool, &first_key, &first_receipt, Some(ns))
+            .await
+            .expect("persist receipt for fail_hydrate");
+
+        let err = kernel2
+            .describe_pool_with_hydration(ns, &fail_conn, &fail_pool.pool_id)
+            .await
+            .expect_err("hydration failure must propagate");
+        assert!(
+            err.to_string().contains("hydration failed"),
+            "unexpected error: {err}"
+        );
+        let key = (
+            ns.to_string(),
+            fail_pool.connector_id.clone(),
+            fail_pool.pool_id.clone(),
+        );
+        assert!(
+            !kernel2.hydrated_pools.lock().unwrap().contains(&key),
+            "pool must not be marked hydrated after hydrate_idempotency failure"
         );
     }
 }

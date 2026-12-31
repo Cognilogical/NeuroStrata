@@ -11845,9 +11845,16 @@ pub async fn handle_task_update(
             // invariant, and task_update may be the only claim action a
             // session makes. `claim_into` judges the row's existing claim
             // (idempotent, live refusal, stale takeover) before any move. An
-            // Open row that still carries another holder's attribution is
-            // left to the bare move below, which keeps that attribution.
-            if claiming && caller_session.is_some() && (from_blocked || unclaimed) {
+            // Open legacy row with holder fields but no branch/worktree scope
+            // also takes a claim so the strict push gate can scope it; an Open
+            // row that already carries another holder's branch/worktree
+            // attribution is left to the bare move below.
+            let legacy_unscoped = from == Status::Open
+                && claim::is_legacy_unscoped(task.payload.metadata.get("task"));
+            if claiming
+                && caller_session.is_some()
+                && (from_blocked || unclaimed || legacy_unscoped)
+            {
                 new_claim = true;
                 let session = caller_session.clone().expect("checked above");
                 // The resolution note is the unblock's reason; the claim then
@@ -15081,7 +15088,7 @@ pub async fn handle_task_complete(
             .unwrap_or("")
             .to_string()
     });
-    {
+    let receipt_retention_verified = {
         let mut r = TASK_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
         let binding =
             crate::task::receipt::Receipt::capture(&id, &crate::daemon::resolve_project_root());
@@ -15104,7 +15111,8 @@ pub async fn handle_task_complete(
         if !retention_ok {
             tracing::warn!("AC5 receipt retention check failed for task {}", id);
         }
-    }
+        retention_ok
+    };
 
     let extracted: Vec<String> = memories
         .iter()
@@ -15156,6 +15164,7 @@ pub async fn handle_task_complete(
         "follow_up_tasks_created": follow_up_created_ids,
         "task_intent_signals": signals,
         "transition": { "from": from_status.as_str(), "to": "done" },
+        "receipt_retention_verified": receipt_retention_verified,
         "redactions": redactions_json(&redactions),
     });
     if !waiting.is_empty() {
@@ -15493,7 +15502,7 @@ records via `neurostrata_supersede_memory`; never bulk-delete).
 - **Graph-First Lookup:** Before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_trace_call_chain`, `neurostrata_impact_analysis`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` for `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window. Write the Graph-First rule into your session plan on init, and paste the `subagent_prompt_injection` block returned by `neurostrata_task_claim` into EVERY subagent prompt you spawn.
 - **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `query: "<task id>"` and `include_prompt_injection: true`; without `query` you get every active task's brief.
-- **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`), installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`, and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`.
+- **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`) and installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`. `neurostrata_get_snapshot` self-heals `.git/hooks/pre-push` and `pre-commit`; `neurostrata_bootstrap` and `neurostrata_task_setup` return the `neurostrata-mcp hooks install` command that must be run.
 
 ## 5. Task vs procedure (do not confuse)
 A `task` is a unit of work that finishes (it must reach `done` via
@@ -17727,44 +17736,52 @@ pub async fn handle_task_setup(
     }
 
     if let Some(beads_rel) = &scan.beads_path {
-        let count = std::fs::read_to_string(root.join(beads_rel))
-            .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count())
-            .unwrap_or_else(|e| {
+        match std::fs::read_to_string(root.join(beads_rel)) {
+            Ok(text) => {
+                let count = text.lines().filter(|l| !l.trim().is_empty()).count();
+                let title = format!("Migrate {} beads issues into NeuroStrata tasks", count);
+                let import_cmd = format!(
+                    "neurostrata-mcp task import {} --from-beads {}",
+                    namespace, beads_rel
+                );
+                match new_setup_task(
+                    &store,
+                    &emb,
+                    &namespace,
+                    &title,
+                    Some("One-shot import, idempotent on bead_id: re-running it skips what is already imported."),
+                    1,
+                )
+                .await
+                {
+                    Ok((id, _)) => {
+                        tasks_created.push(json!({
+                            "id": id,
+                            "title": title,
+                            "metadata_hint": format!("run: {}", import_cmd),
+                        }));
+                    }
+                    Err(e) => setup_errors.push(json!({ "step": "beads_migration_task", "error": e })),
+                }
+                // The import does not depend on the tracking task, so a failed task
+                // write still leaves the command in the instructions.
+                instructions.push(
+                    json!({ "step": step, "kind": "action", "action": "run", "cmd": import_cmd }),
+                );
+                step += 1;
+            }
+            Err(e) => {
                 tracing::warn!(
                     "failed to read beads file {}: {e}",
                     root.join(beads_rel).display()
                 );
-                0
-            });
-        let title = format!("Migrate {} beads issues into NeuroStrata tasks", count);
-        let import_cmd = format!(
-            "neurostrata-mcp task import {} --from-beads {}",
-            namespace, beads_rel
-        );
-        match new_setup_task(
-            &store,
-            &emb,
-            &namespace,
-            &title,
-            Some("One-shot import, idempotent on bead_id: re-running it skips what is already imported."),
-            1,
-        )
-        .await
-        {
-            Ok((id, _)) => {
-                tasks_created.push(json!({
-                    "id": id,
-                    "title": title,
-                    "metadata_hint": format!("run: {}", import_cmd),
+                setup_errors.push(json!({
+                    "step": "beads_read",
+                    "path": beads_rel,
+                    "error": e.to_string(),
                 }));
             }
-            Err(e) => setup_errors.push(json!({ "step": "beads_migration_task", "error": e })),
         }
-        // The import does not depend on the tracking task, so a failed task
-        // write still leaves the command in the instructions.
-        instructions
-            .push(json!({ "step": step, "kind": "action", "action": "run", "cmd": import_cmd }));
-        step += 1;
     }
 
     let rules = suggested_rules(&scan);
@@ -17985,11 +18002,22 @@ pub async fn handle_task_setup(
     // Completing the setup tasks forces the first extractions (section 8).
     for created in &tasks_created {
         if let Some(id) = created.get("id").and_then(|v| v.as_str()) {
+            let title = created
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("setup task");
             instructions.push(json!({
                 "step": step,
                 "action": "call_tool",
                 "tool": "neurostrata_task_complete",
-                "params": { "id": id, "namespace": namespace.as_str() },
+                "params": {
+                    "id": id,
+                    "namespace": namespace.as_str(),
+                    "memory": {
+                        "content": format!("Completed setup task: {}", title),
+                        "memory_type": "fact",
+                    },
+                },
             }));
             step += 1;
         }
@@ -35049,6 +35077,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn task_update_open_legacy_row_with_holder_records_claim_branch_and_worktree() {
+        run_under_env_lock(
+            task_update_open_legacy_row_with_holder_records_claim_branch_and_worktree_body(),
+        );
+    }
+
+    async fn task_update_open_legacy_row_with_holder_records_claim_branch_and_worktree_body() {
+        let store = store_with_namespace("MyProj").await;
+        let (repo, _wt) = registry_checkout_with_side_worktree(&store).await;
+        let id = create_task(&store, "MyProj", "legacy open holder", 2).await;
+        let (vec, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]["session_id"] = json!("legacy-ses");
+        payload.metadata["task"]["assignee"] = json!("legacy-agent");
+        if let Some(obj) = payload.metadata["task"].as_object_mut() {
+            obj.remove("claim");
+        }
+        store.upsert("MyProj", &id, vec, payload).await.unwrap();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "status": "in_progress",
+                "session_id": "new-ses",
+                "worktree": repo.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let expected = gate::GateScope::capture(repo.path());
+        let (_, updated) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(updated.metadata["task"]["status"], json!("in_progress"));
+        assert!(
+            updated.metadata["task"].get("claim").is_some(),
+            "open legacy row must acquire a claim: {}",
+            updated.metadata["task"]
+        );
+        assert_eq!(
+            updated.metadata["task"]["branch"],
+            json!(expected.branch),
+            "{}",
+            updated.metadata["task"]
+        );
+        assert_eq!(
+            updated.metadata["task"]["worktree"],
+            json!(expected.worktree),
+            "{}",
+            updated.metadata["task"]
+        );
+    }
+
     /// A note-only update leaves the claim's recorded scope as it is,
     /// whatever `worktree` and `branch` it names.
     #[test]
@@ -45285,8 +45367,87 @@ mod tests {
     // ── task_setup (sections 3.2 and 8) ─────────────────────────────────
 
     #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
+    async fn setup_instructions_carry_memory_param_for_lock_2() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let root = std::env::temp_dir().join(format!("ns-setup-lock2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(root.join(".beads")).unwrap();
+        std::fs::write(
+            root.join(".beads/issues.jsonl"),
+            "{\"_type\":\"issue\",\"id\":\"s-1\",\"title\":\"One\"}\n",
+        )
+        .unwrap();
+        let store = store_with_namespace("proj").await;
+        let reply = handle_task_setup(
+            json!({ "namespace": "proj", "project_root": root.to_string_lossy() }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert!(
+            parsed["instructions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["tool"] == "neurostrata_task_complete")
+                .all(|i| i["params"].get("memory").is_some()),
+            "setup task_complete instructions must carry memory param for Lock 2: {}",
+            parsed["instructions"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn setup_reports_non_utf8_beads_without_zero_issue_task() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let root =
+            std::env::temp_dir().join(format!("ns-setup-bad-beads-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".beads")).unwrap();
+        std::fs::write(root.join(".beads/issues.jsonl"), [0xff_u8, 0xfe, 0xfd]).unwrap();
+        let store = store_with_namespace("proj").await;
+        let reply = handle_task_setup(
+            json!({ "namespace": "proj", "project_root": root.to_string_lossy() }),
+            emb(),
+            store,
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert!(
+            parsed["setup_errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["step"] == "beads_read"),
+            "expected beads_read error: {parsed}"
+        );
+        assert!(
+            !parsed["tasks_created"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["title"].as_str().is_some_and(|s| s.contains("beads"))),
+            "must not create 0-issue beads task: {parsed}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn onboarding_agents_text_does_not_claim_setup_self_heals_hooks() {
+        let text = agents_template("proj");
+        assert!(
+            text.contains("`neurostrata_bootstrap` and `neurostrata_task_setup` return the `neurostrata-mcp hooks install` command")
+                && text.contains("`neurostrata_get_snapshot` self-heals `.git/hooks/pre-push` and `pre-commit`")
+                && !text.contains("and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`"),
+            "check onboarding hook wording: {text}"
+        );
+    }
+
+    #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn setup_detects_a_legacy_hook_and_beads_and_creates_the_migration_tasks() {
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is

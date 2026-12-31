@@ -95,7 +95,12 @@ pub async fn tee_taxonomy_pulse_to_project_outbox(
         namespace,
         ts: chrono::Utc::now().timestamp(),
     };
-    let _ = sub.handle(pulse, &RecursionToken::root(), &ctx).await;
+    if let Err(e) = sub.handle(pulse, &RecursionToken::root(), &ctx).await {
+        tracing::warn!(
+            namespace = %namespace,
+            "tee_taxonomy_pulse_to_project_outbox failed to enqueue mesh pulse: {e}"
+        );
+    }
 }
 
 /// Dispatch a `neurostrata_taxonomy` request with the runtime-authenticated principal and optional `ThalamicBus`.
