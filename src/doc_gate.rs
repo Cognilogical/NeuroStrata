@@ -1631,6 +1631,46 @@ mod tests {
     }
 
     #[test]
+    fn a_pushed_commit_reads_added_lines_past_an_external_diff_or_textconv() {
+        // A textconv filter and an external diff tool that both print
+        // nothing: without --no-textconv and --no-ext-diff the new trait
+        // would go unchecked.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        run_git(root, &["config", "diff.blank.textconv", "sh -c :"]);
+        run_git(root, &["config", "diff.external", "true"]);
+        std::fs::write(root.join(".gitattributes"), "src/server.rs diff=blank\n").unwrap();
+        run_git(root, &["add", ".gitattributes"]);
+        run_git(root, &["commit", "-q", "-m", "textconv"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(
+            root.join("src").join("server.rs"),
+            "pub trait HiddenByFilter {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface, v2.",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "trait"]);
+        let at = GateRev {
+            rev: head_sha(root),
+            branch: None,
+        };
+        let report = evaluate_doc_gate_at(root, None, Some(&at));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.kind == "undocumented_public_identifier"),
+            "{:?}",
+            report.violations
+        );
+    }
+
+    #[test]
     fn a_pushed_branch_that_is_not_checked_out_is_judged() {
         // `git push origin feat` from another branch: the gate judges feat's
         // commit, not the checkout (#1076).
