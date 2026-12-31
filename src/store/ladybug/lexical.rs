@@ -57,8 +57,8 @@ pub(super) async fn take_lexical_row(
 
 /// Upper bound on how many ranked hits one lexical search may examine while
 /// backing up a page whose top hits were dropped during hydration (#404).
-/// The window doubles from `limit` until the page is full, the index is
-/// exhausted, or this cap is reached. Widening stops here so a query whose
+/// The window starts at four times `limit` (within this cap) and doubles
+/// until the page is full, the index is exhausted, or this cap is reached. Widening stops here so a query whose
 /// hits are all rejected cannot scan the whole index.
 pub(super) const MAX_LEXICAL_SCAN_ROWS: usize = 1024;
 
@@ -704,6 +704,7 @@ impl LadybugStore {
     /// a slot another memory could have filled.
     pub async fn search_with_code_ast(
         &self,
+        principal: &str,
         namespace: &str,
         vector: Vec<f32>,
         limit: usize,
@@ -712,6 +713,7 @@ impl LadybugStore {
         let outcome = search_inner(
             self,
             SearchInnerRequest {
+                principal,
                 namespace,
                 vector,
                 limit,
@@ -722,6 +724,9 @@ impl LadybugStore {
                 query_text: None,
                 exact: true,
                 search_mode: crate::traits::SearchMode::Default,
+                shown: None,
+                keeps: None,
+                asked_domain_keys: None,
             },
         )
         .await?;
@@ -745,6 +750,9 @@ impl LadybugStore {
             query_text,
             exact,
             search_mode,
+            principal,
+            shown,
+            keeps,
         } = request;
         self.refresh_ontology(namespace).await;
         let ontology = self.get_ontology(namespace);
@@ -761,10 +769,25 @@ impl LadybugStore {
             }
         }
         let domain_keys: HashSet<String> = expanded;
+        // The same keys the reply narrows to when it leaves child domains out.
+        let asked_domain_keys = keeps
+            .as_ref()
+            .filter(|k| k.asked_domains_only && !domains.is_empty())
+            .map(|_| {
+                domains
+                    .iter()
+                    .filter_map(|d| {
+                        ontology
+                            .canonical_slug(d)
+                            .or_else(|| crate::domain::normalize_domain_slug(d))
+                    })
+                    .collect::<HashSet<String>>()
+            });
         let query_owned = query_text.map(|s| s.to_string());
         let outcome = search_inner(
             self,
             SearchInnerRequest {
+                principal,
                 namespace,
                 vector,
                 limit,
@@ -775,12 +798,15 @@ impl LadybugStore {
                 query_text: query_owned,
                 exact,
                 search_mode,
+                shown,
+                keeps,
+                asked_domain_keys,
             },
         )
         .await?;
         if outcome.incomplete {
             tracing::debug!(
-                "search_with_domain in '{}' reached fetch_limit ({} results); outcome.incomplete=true",
+                "search_with_domain in '{}' stopped short of a full page of kept rows ({} results); outcome.incomplete=true",
                 namespace,
                 outcome.results.len()
             );

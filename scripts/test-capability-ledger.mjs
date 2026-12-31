@@ -1029,6 +1029,120 @@ test('mutate with empty ledger returns explicit zero result', () => {
   assert.match(r.stdout, /mutate ok \(0 capability mutation/)
 })
 
+test('mutate --shard partitions 4 rust and 2 node capabilities evenly with 2 rust per shard', () => {
+  const repo = mkrepo()
+  const { dir } = repo
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true })
+  fs.mkdirSync(path.join(dir, 'tests/capability-mutations'), {
+    recursive: true
+  })
+  fs.mkdirSync(path.join(dir, 'docs'), { recursive: true })
+  fs.writeFileSync(
+    path.join(dir, 'src/lib.rs'),
+    'pub fn entry() -> String { write_it(); read_it() }\npub fn write_it() {}\npub fn read_it() -> String { "ok".into() }\n#[cfg(test)] mod t { #[test] fn it_works() { super::entry(); } }\n'
+  )
+  fs.writeFileSync(path.join(dir, 'docs/capabilities-ledger.md'), '# x\n')
+  const makeCap = (id, runner, testName) => {
+    const patchRel = `tests/capability-mutations/${id}.patch`
+    fs.writeFileSync(
+      path.join(dir, patchRel),
+      `diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,4 @@\n-pub fn entry() -> String { write_it(); read_it() }\n+pub fn entry() -> String { read_it() }\n pub fn write_it() {}\n pub fn read_it() -> String { "ok".into() }\n #[cfg(test)] mod t { #[test] fn it_works() { super::entry(); } }\n`
+    )
+    return {
+      id,
+      claim: `Claim ${id}`,
+      entrypoints: [{ kind: 'rust_fn', file: 'src/lib.rs', symbol: 'entry' }],
+      write_path: [{ kind: 'rust_fn', file: 'src/lib.rs', symbol: 'write_it' }],
+      read_path: [{ kind: 'rust_fn', file: 'src/lib.rs', symbol: 'read_it' }],
+      witness: {
+        runner,
+        target: runner === 'rust-bin' ? 'demo' : 'plugins/core',
+        test: testName
+      },
+      persistence: null,
+      mutation: {
+        patch: patchRel,
+        expected_failure: 'CAPABILITY_FIXTURE_SENTINEL'
+      },
+      docs: ['docs/capabilities-ledger.md']
+    }
+  }
+  const caps = [
+    makeCap('node-1', 'node-test', 't::it_works'),
+    makeCap('rust-1', 'rust-bin', 't::it_works'),
+    makeCap('rust-2', 'rust-bin', 't::it_works'),
+    makeCap('node-2', 'node-test', 't::it_works'),
+    makeCap('rust-3', 'rust-bin', 't::it_works'),
+    makeCap('rust-4', 'rust-bin', 't::it_works')
+  ]
+  writeJson(path.join(dir, 'docs/capabilities.json'), {
+    schema_version: 1,
+    capabilities: caps
+  })
+  repo.runGit('add', '.')
+  repo.runGit('commit', '-m', 'mixed')
+
+  const bin = installMutationCargo(repo)
+  const npm = path.join(bin, 'npm')
+  fs.writeFileSync(
+    npm,
+    [
+      '#!/usr/bin/env bash',
+      'echo "test t::it_works ... FAILED" >&2',
+      'echo "CAPABILITY_FIXTURE_SENTINEL" >&2',
+      'exit 1',
+      ''
+    ].join('\n')
+  )
+  fs.chmodSync(npm, 0o755)
+
+  const seen = []
+  for (let s = 1; s <= 2; s += 1) {
+    const r = spawnSync(
+      process.execPath,
+      [script, 'mutate', '--root', '.', '--shard', `${s}/2`],
+      {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }
+      }
+    )
+    assert.equal(r.status, 0, `shard ${s}: ${r.stderr + r.stdout}`)
+    assert.match(r.stdout, new RegExp(`shard ${s}/2\\)`))
+    const ids = [...r.stderr.matchAll(/mutate capability=([a-z0-9-]+)/g)].map(
+      (m) => m[1]
+    )
+    const rustCount = ids.filter((id) => id.startsWith('rust-')).length
+    assert.equal(rustCount, 2, `shard ${s} must run 2 rust caps, got ${ids}`)
+    seen.push(...ids)
+  }
+  assert.deepEqual(seen.sort(), caps.map((c) => c.id).sort())
+})
+
+test('mutate --shard rejects invalid values with exit 2', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  for (const args of [
+    ['mutate', '--root', '.', '--shard', '0/4'],
+    ['mutate', '--root', '.', '--shard', '5/4'],
+    ['mutate', '--root', '.', '--shard', '1/0'],
+    ['mutate', '--root', '.', '--shard', 'abc'],
+    ['mutate', '--root', '.', '--shard']
+  ]) {
+    const r = run(args, repo.dir)
+    assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr + r.stdout}`)
+    assert.match(r.stderr, /invalid --shard/)
+  }
+})
+
+test('mutate --shard handles empty shard cleanly', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const r = run(['mutate', '--root', '.', '--shard', '3/3'], repo.dir)
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+  assert.match(r.stdout, /mutate ok \(0 capability mutation\(s\), shard 3\/3\)/)
+})
+
 for (const branch of ['main', 'master', 'develop']) {
   test(`base falls back to origin/${branch}`, () => {
     const { dir, runGit } = mkrepo()

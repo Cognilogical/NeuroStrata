@@ -216,7 +216,7 @@ pub(crate) fn is_retired(metadata: &Value, now: i64) -> bool {
 
 /// The chain bound: a namespace is written by many hands, so a loop in the
 /// lineage is data, not a hang.
-const MAX_CHAIN: usize = 32;
+pub(crate) const MAX_CHAIN: usize = 32;
 
 /// The rows a row replaced, as borrowed ids. `supersedes` is written as one
 /// id, but a hand-edited row may carry a list, and a list is read as a list.

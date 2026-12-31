@@ -345,19 +345,52 @@ else
     pass "ci.yml: verification loop entry present in test: job"
   fi
 
-  # Invariants: rust-cache count = 5, actions/cache count = 5, continue-on-error count = 1
-  rust_cache_count=$(grep -c 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0' "$WORKFLOW" || true)
-  if [ "$rust_cache_count" -ne 5 ]; then
-    fail "ci.yml: expected 5 rust-cache pins, got $rust_cache_count"
+  # Invariants: rust-cache count = 6 (per job), actions/cache count = 6 (per job), continue-on-error count = 1
+  rust_cache_pin='Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
+  rust_cache_count=$(grep -c "$rust_cache_pin" "$WORKFLOW" || true)
+  if [ "$rust_cache_count" -ne 6 ]; then
+    fail "ci.yml: expected 6 rust-cache pins, got $rust_cache_count"
   else
-    pass "ci.yml: rust-cache pin count = 5"
+    pass "ci.yml: rust-cache pin count = 6"
+  fi
+  actual_rust_jobs=$(awk -v pat="$rust_cache_pin" '
+    /^  [a-z][a-z0-9-]*:$/ { job = $1; sub(/:$/, "", job) }
+    index($0, pat) { counts[job]++ }
+    END { for (j in counts) print j ":" counts[j] }
+  ' "$WORKFLOW" | LC_ALL=C sort)
+  expected_rust_jobs=$(printf '%s\n' \
+    'build-tests:1' \
+    'build:1' \
+    'capability-ledger-mutate:1' \
+    'capability-ledger:1' \
+    'remediation-evals:1' \
+    'test-report:1')
+  if [ "$actual_rust_jobs" != "$expected_rust_jobs" ]; then
+    fail "ci.yml: unexpected rust-cache placement: $actual_rust_jobs"
+  else
+    pass "ci.yml: rust-cache placement matches expected 6 jobs"
   fi
 
-  actions_cache_count=$(grep -c 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9' "$WORKFLOW" || true)
-  if [ "$actions_cache_count" -ne 5 ]; then
-    fail "ci.yml: expected 5 actions/cache pins, got $actions_cache_count"
+  actions_cache_pin='actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
+  actions_cache_count=$(grep -c "$actions_cache_pin" "$WORKFLOW" || true)
+  if [ "$actions_cache_count" -ne 6 ]; then
+    fail "ci.yml: expected 6 actions/cache pins, got $actions_cache_count"
   else
-    pass "ci.yml: actions/cache pin count = 5"
+    pass "ci.yml: actions/cache pin count = 6"
+  fi
+  actual_actions_jobs=$(awk -v pat="$actions_cache_pin" '
+    /^  [a-z][a-z0-9-]*:$/ { job = $1; sub(/:$/, "", job) }
+    index($0, pat) { counts[job]++ }
+    END { for (j in counts) print j ":" counts[j] }
+  ' "$WORKFLOW" | LC_ALL=C sort)
+  expected_actions_jobs=$(printf '%s\n' \
+    'formal:3' \
+    'lean-parity:2' \
+    'staged-production:1')
+  if [ "$actual_actions_jobs" != "$expected_actions_jobs" ]; then
+    fail "ci.yml: unexpected actions/cache placement: $actual_actions_jobs"
+  else
+    pass "ci.yml: actions/cache placement matches expected 3 jobs"
   fi
 
   coe_count=$(grep -c 'continue-on-error: true' "$WORKFLOW" || true)

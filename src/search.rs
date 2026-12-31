@@ -252,10 +252,8 @@ pub fn passes_filters(
     }
     if memory_type == "fact" {
         if let Some(shape) = &filters.fact_shape {
-            if !shape.is_empty() && shape != "any" {
-                if !fact_shape_matches(metadata, shape) {
-                    return false;
-                }
+            if !shape.is_empty() && shape != "any" && !fact_shape_matches(metadata, shape) {
+                return false;
             }
         }
     }
@@ -272,10 +270,7 @@ pub fn passes_filters(
             return false;
         }
     }
-    if filters.exclude_stale && is_stale_for_filter(metadata) {
-        return false;
-    }
-    true
+    !(filters.exclude_stale && is_stale_for_filter(metadata))
 }
 
 /// Exact warning emitted when the removed `include_related` alias is used.
@@ -343,10 +338,55 @@ pub fn append_search_contract_line(
     report
 }
 
+/// The line a hybrid or vector reply carries when the store's widened scan
+/// reached its bound before it held a full page of rows the caller may read
+/// and the request keeps, or a row it picked was removed or stopped passing
+/// its checks before the reply. A
+/// reply showing a full page (`shown` rows of a `page`-row page) holds every
+/// row it can show, so it does not carry the line, unless the asked domain
+/// `fell_back` to other domains' rows: rows of the asked domain may lie past
+/// the bound, or be the row that was lost.
+pub fn append_scan_incomplete_line(
+    mut report: String,
+    incomplete: bool,
+    shown: usize,
+    page: usize,
+    fell_back: bool,
+) -> String {
+    if incomplete && (shown < page || fell_back) {
+        report.push_str(
+            "\n\nsearch_scan: incomplete — the scan reached its bound, or a row changed while the search ran, before a full page of rows you may read was found; narrow the query to see further matches",
+        );
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_full_page_never_carries_the_scan_line() {
+        let line = "search_scan: incomplete";
+        let short = append_scan_incomplete_line(String::new(), true, 4, 5, false);
+        assert!(short.contains(line), "{short}");
+        assert_eq!(
+            append_scan_incomplete_line(String::new(), true, 5, 5, false),
+            ""
+        );
+        assert_eq!(
+            append_scan_incomplete_line(String::new(), false, 0, 5, false),
+            ""
+        );
+        // A full page that fell back from the asked domain still says so.
+        let fell_back = append_scan_incomplete_line(String::new(), true, 5, 5, true);
+        assert!(fell_back.contains(line), "{fell_back}");
+        assert_eq!(
+            append_scan_incomplete_line(String::new(), false, 5, 5, true),
+            ""
+        );
+    }
 
     #[test]
     fn default_filters() {

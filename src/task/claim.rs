@@ -34,9 +34,6 @@ impl Holder {
     }
 }
 
-// HandedOver and SessionEnded are written once hand over and session end
-// record their reason; until then only tests and older rows carry them.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
@@ -1029,8 +1026,6 @@ fn archive(claim: &mut Claim, ended: Ended) {
 }
 
 /// Moves the claim to `to`, recording the previous holder as handed over.
-// Called once the hand-over tool lands; tested here so its record is fixed.
-#[allow(dead_code)]
 pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
     let ended = Ended {
         reason: EndReason::HandedOver,
@@ -1208,6 +1203,98 @@ pub fn touch(task: &mut Map<String, Value>, session: &str, now: i64, at: &str) -
     true
 }
 
+/// The token a history entry records for `session`: `None` unless it
+/// names a real session (see [`is_session`]).
+pub fn history_token(session: Option<&str>) -> Option<String> {
+    let s = session?.trim();
+    is_session(Some(s)).then(|| opaque_session_token(s))
+}
+
+/// The `by` of a new history entry: the first of `names` that is a name,
+/// else the token of the real `session`, else `"unknown"`; never the
+/// caller's own raw session id. A blank value, `unknown`, `session` itself
+/// or its token is not a name.
+/// Task tools pass only the names given in the call (owner rule B); the
+/// daemon's own entries pass [`stored_name`].
+pub fn history_actor(names: &[Option<&str>], session: Option<&str>) -> String {
+    let trimmed = session.map(str::trim);
+    let token = history_token(session);
+    names
+        .iter()
+        .flatten()
+        .map(|n| n.trim())
+        .find(|n| {
+            !n.is_empty()
+                && *n != ABSENT_IDENTITY_SENTINEL
+                && Some(*n) != trimmed
+                && Some(*n) != token.as_deref()
+        })
+        .map(String::from)
+        .or(token)
+        .unwrap_or_else(|| ABSENT_IDENTITY_SENTINEL.to_string())
+}
+
+/// The stored assignee when it is an agent's name: not blank, `unknown`, a
+/// generated session token, or the raw session id of the claim's holder or
+/// of an earlier one. Older rows stored a claimer's raw session id there,
+/// and a handover carries it to the next holder.
+pub fn stored_name(task: Option<&Value>) -> Option<String> {
+    let view = legacy_view_of(task);
+    let name = view.assignee.map(str::trim)?;
+    if name.is_empty() || name == ABSENT_IDENTITY_SENTINEL || is_session_token(name) {
+        return None;
+    }
+    let a_holder = view.session_id.map(str::trim) == Some(name)
+        || task.and_then(read_claim).is_some_and(|c| {
+            c.holder.session_id.trim() == name
+                || c.history.iter().any(|h| h.holder.session_id.trim() == name)
+        })
+        || recorded_holder_sessions(task).any(|s| s.trim() == name);
+    (!a_holder).then(|| name.to_string())
+}
+
+/// Every holder session the stored claim object names, read from the raw
+/// JSON: a claim that no longer parses (newer or damaged) still tells which
+/// ids were sessions.
+fn recorded_holder_sessions(task: Option<&Value>) -> impl Iterator<Item = &str> {
+    let claim = task.and_then(|t| t.get("claim"));
+    let current = claim.and_then(|c| c.pointer("/holder/session_id"));
+    let past = claim
+        .and_then(|c| c.get("history"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|h| h.pointer("/holder/session_id"));
+    current.into_iter().chain(past).filter_map(Value::as_str)
+}
+
+/// Whether `value` has the exact shape [`opaque_session_token`] writes.
+pub fn is_session_token(value: &str) -> bool {
+    value.strip_prefix("sid:").is_some_and(|hex| {
+        hex.len() == 16
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Whether a history `entry` was written by `caller_session`: by its token,
+/// or, for an entry written before tokens, by its raw `session`. An entry
+/// with a token is never matched by a raw `session` beside it, and a caller
+/// that is not a real session matches nothing.
+pub fn entry_is_from(entry: &Value, caller_session: &str) -> bool {
+    let Some(token) = history_token(Some(caller_session)) else {
+        return false;
+    };
+    match entry.get("session_token") {
+        Some(stored) => stored.as_str() == Some(token.as_str()),
+        None => entry
+            .get("session")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim() == caller_session.trim()),
+    }
+}
+
 /// Deterministic opaque token for a session id. Lets callers compare session
 /// identity without exposing the raw id in task responses.
 pub fn opaque_session_token(session_id: &str) -> String {
@@ -1252,7 +1339,7 @@ fn redacted_history_view(history: &[PastClaim]) -> Vec<Value> {
 }
 
 /// `{holder, live, claimed_at, seen_at, ended, history, corrupt_downgraded}`
-/// for `task_get`.
+/// for `task_get`; [`leave_out_history`] trims it for the default replies.
 pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
     json!({
         "holder": redacted_holder_view(&c.holder),
@@ -1267,9 +1354,112 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
     })
 }
 
+/// Replaces a claim view's `history` (past holders) with `history_count`.
+/// task_claim and task_get send the view this way by default: agents did not
+/// use the past holders, which cost every reply (owner, 29 Dec 2026;
+/// task neurostrata-bmdc). task_get with `include_history: true` returns them.
+pub fn leave_out_history(view: &mut Value) {
+    if let Some(obj) = view.as_object_mut() {
+        let count = obj
+            .remove("history")
+            .and_then(|h| h.as_array().map(Vec::len))
+            .unwrap_or(0);
+        obj.insert("history_count".to_string(), json!(count));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_is_from_matches_token_or_old_raw_session_and_never_blank() {
+        let tok = opaque_session_token("ses-1");
+        assert!(entry_is_from(&json!({"session_token": tok}), "ses-1"));
+        assert!(entry_is_from(&json!({"session": "ses-1"}), " ses-1"));
+        assert!(!entry_is_from(&json!({"session_token": tok}), "ses-2"));
+        // A token decides alone, whatever raw session sits beside it.
+        let both = json!({"session_token": tok, "session": "ses-2"});
+        assert!(entry_is_from(&both, "ses-1"));
+        assert!(!entry_is_from(&both, "ses-2"));
+        for anon in ["", "  ", "unknown"] {
+            let t = opaque_session_token(anon);
+            assert!(
+                !entry_is_from(&json!({"session_token": t}), anon),
+                "{anon:?}"
+            );
+            assert!(!entry_is_from(&json!({"session": anon}), anon), "{anon:?}");
+        }
+    }
+
+    #[test]
+    fn history_actor_is_the_name_else_the_token_else_unknown() {
+        let tok = opaque_session_token("ses-1");
+        assert_eq!(history_actor(&[Some("agent-a")], Some("ses-1")), "agent-a");
+        assert_eq!(history_actor(&[], Some("ses-1")), tok);
+        for not_a_name in ["", "  ", "unknown", "ses-1", tok.as_str()] {
+            assert_eq!(
+                history_actor(&[Some(not_a_name)], Some("ses-1")),
+                tok,
+                "{not_a_name:?}"
+            );
+            // An unusable first name does not hide a valid later one.
+            assert_eq!(
+                history_actor(&[Some(not_a_name), Some("sub-1")], Some("ses-1")),
+                "sub-1",
+                "{not_a_name:?}"
+            );
+        }
+        assert_eq!(
+            history_actor(&[None, Some("sub-1")], Some("ses-1")),
+            "sub-1"
+        );
+        assert_eq!(history_actor(&[], None), "unknown");
+        assert_eq!(history_actor(&[], Some("unknown")), "unknown");
+        assert_eq!(history_actor(&[Some("agent-a")], None), "agent-a");
+    }
+
+    #[test]
+    fn stored_name_skips_placeholders_and_holder_sessions() {
+        let row = |assignee: &str| {
+            json!({
+                "assignee": assignee,
+                "claim": {
+                    "holder": { "session_id": "ses-c" },
+                    "claimed_at": "2026-12-30T00:00:00Z",
+                    "history": [{
+                        "holder": { "session_id": "ses-a" },
+                        "ended": { "reason": "handed_over", "at": "2026-12-30T00:00:00Z" }
+                    }]
+                }
+            })
+        };
+        assert_eq!(stored_name(Some(&row("agent-a"))), Some("agent-a".into()));
+        // A name that only starts like a token is still a name.
+        assert_eq!(
+            stored_name(Some(&row("sid:reviewer"))),
+            Some("sid:reviewer".into())
+        );
+        // Tokens are lowercase hex; an uppercase look-alike is a name.
+        assert_eq!(
+            stored_name(Some(&row("sid:ABCDEF0123456789"))),
+            Some("sid:ABCDEF0123456789".into())
+        );
+        // A raw id of a session that never held the claim cannot be told
+        // from a name: it is kept as one.
+        assert_eq!(stored_name(Some(&row("ses-z"))), Some("ses-z".into()));
+        // A claim object that no longer parses still marks its sessions.
+        let mut damaged = row("ses-a");
+        damaged["claim"]["history"][0]["ended"]["reason"] = json!("from_the_future");
+        assert_eq!(stored_name(Some(&damaged)), None);
+        for placeholder in ["", "unknown", "ses-a", "ses-c", "sid:0123456789abcdef"] {
+            assert_eq!(
+                stored_name(Some(&row(placeholder))),
+                None,
+                "{placeholder:?}"
+            );
+        }
+    }
 
     const NOW: i64 = 1_800_000_000;
 
@@ -2276,7 +2466,7 @@ mod tests {
     fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.is_dir() {
+            if path.is_dir() && !path.ends_with("tests") {
                 rust_files(&path, out);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 out.push(path);
@@ -2316,6 +2506,11 @@ mod tests {
             "src/synaptic_mesh/attention.rs",
             r#"arguments.get("session_id")"#,
             "tool arguments of a recorded MCP call",
+        ),
+        (
+            "src/context/golden_rules.rs",
+            r#"object.get("session_id")"#,
+            "tool arguments: the golden_rules trigger refuses a non-string session_id (arg_str would read it as absent)",
         ),
         (
             "src/task/mod.rs",
@@ -2597,8 +2792,8 @@ mod tests {
         (
             "src/task/mod.rs",
             "\"agent_id\"",
-            7,
-            "three tool schemas declare it and four paths read it (claim, update's claim, update's takeover, update's caller-context actor)",
+            9,
+            "three tool schemas declare it and six paths read it (claim, update's claim, update's takeover, and the caller-context actor of claim, update and completion)",
         ),
         (
             "src/task/receipt_renewal.rs",
@@ -2674,6 +2869,12 @@ mod tests {
             "s.agent_id",
             1,
             "a lifecycle report reaches its principal's subagent scopes",
+        ),
+        (
+            "src/context/golden_rules.rs",
+            "\"agent_id\"",
+            1,
+            "the golden_rules trigger refuses a blank or non-string agent argument before open_reply reads it",
         ),
         (
             "src/server.rs",

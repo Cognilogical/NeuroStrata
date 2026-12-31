@@ -962,11 +962,6 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
         ),
         (
             "src/task/mod.rs",
-            "let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });",
-            "embedding a note",
-        ),
-        (
-            "src/task/mod.rs",
             "match tokio::time::timeout(budget, tokio::task::spawn_blocking(work)).await {",
             "the bounded blocking helper: its callers pass compute closures",
         ),
@@ -1021,14 +1016,54 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "the blocking producer walks and parses files",
         ),
         (
-            "src/task/tests/ruling_nudge_tests.rs",
-            "std::thread::spawn(move || {",
-            "a test thread with its own runtime, to show hooks stay per runtime",
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held at a gate while a claim races it",
         ),
         (
-            "src/task/tests/ruling_nudge_tests.rs",
-            "tokio::spawn(async move {",
-            "a test double that clears its busy flag after a delay",
+            "src/server/tests/task_supersede.rs",
+            "let other = tokio::spawn(crate::task::handle_task_update(",
+            "a test update that waits on the supersede's locks",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let moves = tokio::spawn(async move {",
+            "a test parent move that waits on the supersede's locks",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held during its embed",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let claim = tokio::spawn(claim_as(store.clone(), id.clone(), \"ses_b\"));",
+            "a test claim made while the supersede embeds",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held at a gate",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let supersede = tokio::spawn(handle_supersede_memory(",
+            "a test supersede held at a gate",
+        ),
+        (
+            "src/server/tests/task_supersede.rs",
+            "let slow = tokio::spawn(handle_supersede_memory(",
+            "a test supersede slowed at a gate",
+        ),
+        (
+            "src/task/tests/replacement_tests.rs",
+            "let complete = tokio::spawn(async move {",
+            "a test completion held at the precheck seam while a supersede lands",
+        ),
+        (
+            "src/task/tests/delivery_hook_tests.rs",
+            "std::thread::spawn(move || {",
+            "a test thread with its own runtime, to show hooks stay per runtime",
         ),
     ];
 

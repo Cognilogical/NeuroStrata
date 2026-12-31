@@ -999,19 +999,46 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
                       "test: job verification loop missing source-size-ratchet entry")
 
     def test_ci_workflow_cache_and_continue_on_error_invariants(self):
-        # rust-cache pin count must stay at 5
-        rust_count = self.text.count(
-            "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
-        )
-        self.assertEqual(rust_count, 5,
-                         f"expected 5 rust-cache pins, got {rust_count}")
+        rust_pin = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
+        actions_pin = "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
 
-        # actions/cache pin count must stay at 5
-        cache_count = self.text.count(
-            "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+        rust_by_job = {}
+        actions_by_job = {}
+        current_job = None
+        for line in self.text.splitlines():
+            job_match = re.match(r"^  ([a-z][a-z0-9-]*):$", line)
+            if job_match:
+                current_job = job_match.group(1)
+                continue
+            if rust_pin in line:
+                rust_by_job[current_job] = rust_by_job.get(current_job, 0) + 1
+            if actions_pin in line:
+                actions_by_job[current_job] = actions_by_job.get(current_job, 0) + 1
+
+        expected_rust_by_job = {
+            "build": 1,
+            "build-tests": 1,
+            "capability-ledger": 1,
+            "capability-ledger-mutate": 1,
+            "remediation-evals": 1,
+            "test-report": 1,
+        }
+        self.assertEqual(
+            rust_by_job,
+            expected_rust_by_job,
+            f"unexpected rust-cache placement: {rust_by_job}",
         )
-        self.assertEqual(cache_count, 5,
-                         f"expected 5 actions/cache pins, got {cache_count}")
+
+        expected_actions_by_job = {
+            "lean-parity": 2,
+            "formal": 3,
+            "staged-production": 1,
+        }
+        self.assertEqual(
+            actions_by_job,
+            expected_actions_by_job,
+            f"unexpected actions/cache placement: {actions_by_job}",
+        )
 
         # continue-on-error: true count must stay at 1 (platform_tests only)
         coe_count = self.text.count("continue-on-error: true")

@@ -635,7 +635,13 @@ reason. A session's end ends its claims `session_ended`, and a handover ends
 them `handed_over`.
 
 **Session end and handover.** The harness plugins report a session's start,
-end and compaction to `POST /session/event` (`src/task/session_events.rs`).
+end and compaction through `POST /mcp` as the unlisted
+`neurostrata_session_report` tool (`src/task/session_events.rs`); the
+`POST /session/event` route it replaced was removed in #1000. The rest of
+this paragraph is the original design; the code has since changed which
+task gets the handoff note, which claims move and what `replaced_ended`
+does. The current behavior is the `neurostrata_session_report` section of
+`docs/features-api/mcp-and-http-api.md`.
 End writes a handoff note on each task the session holds (status, an excerpt
 of the last assistant message, the paths the session looked up) and ends its
 claims; compaction writes the note and keeps the claims. The looked-up paths

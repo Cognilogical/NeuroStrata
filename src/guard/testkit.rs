@@ -44,12 +44,18 @@ pub struct MockStore {
     rows: Mutex<Vec<Row>>,
     /// Toggle to make search/search_with_domain return an error.
     search_fails: Mutex<bool>,
+    /// Toggle to make `search_with_domain` leave `principal` unread, like a
+    /// store that does not check the reader.
+    search_ignores_reader: Mutex<bool>,
     /// Toggle to make `get` return an error.
     get_fails: Mutex<bool>,
     /// `get_many` fails when asked for exactly these namespaces, in order.
     get_many_fails_for: Mutex<Option<Vec<String>>>,
     /// The listing that fails, how, and how many more times.
     list_failure: Mutex<Option<(String, String, ListFailure, usize)>>,
+    /// A `(namespace, memory_type)` listing `list_typed_pairs` leaves out of
+    /// its answer, as an incomplete store answer would.
+    typed_pair_omitted: Mutex<Option<(String, String)>>,
     /// Track which (namespace, id) pairs have had increment_access_count called.
     incremented_ids: Mutex<Vec<(String, String)>>,
     /// How many times `list_namespaces` was called. Handlers that must reject
@@ -100,6 +106,11 @@ pub struct MockStore {
     /// without consulting rows; `None` computes from rows (the default). Used
     /// to model a stale or unanswerable existence probe deterministically.
     any_metadata_contains_result: Mutex<Option<Option<bool>>>,
+    /// The `exclude` list of each `list_excluding_types` call, in order, so a
+    /// handler test can check that the type filter went to the store.
+    excluding_types_calls: Mutex<Vec<Vec<String>>>,
+    /// Toggle to make `list_excluding_types` fail as a store read error would.
+    excluding_types_fails: Mutex<bool>,
 }
 
 impl MockStore {
@@ -107,9 +118,11 @@ impl MockStore {
         Self {
             rows: Mutex::new(Vec::new()),
             search_fails: Mutex::new(false),
+            search_ignores_reader: Mutex::new(false),
             get_fails: Mutex::new(false),
             get_many_fails_for: Mutex::new(None),
             list_failure: Mutex::new(None),
+            typed_pair_omitted: Mutex::new(None),
             incremented_ids: Mutex::new(Vec::new()),
             list_namespaces_calls: AtomicUsize::new(0),
             upsert_calls: AtomicUsize::new(0),
@@ -125,6 +138,8 @@ impl MockStore {
             snapshot_fails: Mutex::new(false),
             snapshot_failures_remaining: AtomicUsize::new(0),
             any_metadata_contains_result: Mutex::new(None),
+            excluding_types_calls: Mutex::new(Vec::new()),
+            excluding_types_fails: Mutex::new(false),
         }
     }
 
@@ -217,9 +232,23 @@ impl MockStore {
         self.get_calls.load(Ordering::SeqCst)
     }
 
-    /// The number of `list` calls this store has served.
+    /// The number of whole-namespace reads (`list` and
+    /// `list_excluding_types`) this store has served.
     pub fn list_calls(&self) -> usize {
         self.list_calls.load(Ordering::SeqCst)
+    }
+
+    /// The `exclude` list of each `list_excluding_types` call so far.
+    pub(crate) fn excluding_types_calls(&self) -> Vec<Vec<String>> {
+        self.excluding_types_calls
+            .lock()
+            .expect("mock store lock")
+            .clone()
+    }
+
+    /// Configure whether `list_excluding_types` should fail.
+    pub(crate) fn set_excluding_types_fails(&self, fails: bool) {
+        *self.excluding_types_fails.lock().expect("mock store lock") = fails;
     }
 
     /// The number of `upsert` calls this store has served.
@@ -262,7 +291,15 @@ impl MockStore {
             .clone()
     }
 
+    /// Make `list_typed_pairs` leave the `(namespace, memory_type)` listing
+    /// out of its answer.
+    pub(crate) fn omit_typed_pair(&self, namespace: &str, memory_type: &str) {
+        *self.typed_pair_omitted.lock().expect("mock store lock") =
+            Some((namespace.to_string(), memory_type.to_string()));
+    }
+
     /// Make the next `times` listings of `memory_type` in `namespace` fail.
+    /// An empty `memory_type` fails the untyped listings (all types).
     pub(crate) fn fail_list(
         &self,
         namespace: &str,
@@ -276,6 +313,11 @@ impl MockStore {
             failure,
             times,
         ));
+    }
+
+    /// Configure whether `search_with_domain` leaves `principal` unread.
+    pub(crate) fn set_search_ignores_reader(&self, ignores: bool) {
+        *self.search_ignores_reader.lock().expect("mock store lock") = ignores;
     }
 
     /// Configure whether `search` and `search_with_domain` should fail.
@@ -367,6 +409,45 @@ impl VectorStore for MockStore {
             .collect())
     }
 
+    /// Rows whose content holds a query word, as a lexical index would find
+    /// them; `set_search_ignores_reader` hands them back unchecked too.
+    async fn search_lexical(
+        &self,
+        request: crate::traits::LexicalSearchRequest<'_>,
+    ) -> Result<crate::traits::LexicalSearchOutcome> {
+        let words: Vec<String> = request
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let ignores_reader = *self.search_ignores_reader.lock().expect("mock store lock");
+        let rows = self.rows.lock().expect("mock store lock");
+        let results: Vec<SearchResult> = rows
+            .iter()
+            .filter(|r| r.namespace == request.namespace)
+            .filter(|r| {
+                let content = r.payload.content.to_lowercase();
+                words.iter().any(|w| content.contains(w.as_str()))
+            })
+            .filter(|r| {
+                ignores_reader
+                    || crate::rebac::can_read_memory(
+                        request.principal,
+                        &r.payload.user_id,
+                        &r.payload.metadata,
+                    )
+            })
+            .take(request.limit)
+            .map(|r| SearchResult {
+                id: r.id.clone(),
+                score: 0.0,
+                payload: r.payload.clone(),
+                evidence: None,
+            })
+            .collect();
+        Ok(crate::traits::LexicalSearchOutcome::new(results, false))
+    }
+
     async fn search_with_domain(
         &self,
         request: DomainSearchRequest<'_>,
@@ -375,6 +456,7 @@ impl VectorStore for MockStore {
             namespace,
             domains,
             limit,
+            principal,
             ..
         } = request;
         if *self.search_fails.lock().expect("mock store lock") {
@@ -393,7 +475,17 @@ impl VectorStore for MockStore {
         let mut all_primaries = Vec::new();
         let mut filtered_primaries = Vec::new();
 
-        for r in rows.iter().filter(|r| r.namespace == namespace) {
+        // Like a real store, rows the principal may not read take no slot.
+        let ignores_reader = *self.search_ignores_reader.lock().expect("mock store lock");
+        let readable = |r: &&Row| {
+            ignores_reader
+                || crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+        };
+        for r in rows
+            .iter()
+            .filter(|r| r.namespace == namespace)
+            .filter(readable)
+        {
             // Domain filter check: happens BEFORE we consider the row for the filtered set.
             // The domain_keys set is already normalized (lowercase-kebab).
             let domain_match = if domain_keys.is_empty() {
@@ -458,6 +550,7 @@ impl VectorStore for MockStore {
             results: chosen_primaries,
             mode,
             incomplete: false,
+            window_filled: false,
         })
     }
 
@@ -568,6 +661,91 @@ impl VectorStore for MockStore {
         })))
     }
 
+    /// The trait default's filter, without going through `list`; it records
+    /// each call's `exclude` list and can fail, either by its own switch or by
+    /// a [`Self::fail_list`] failure armed for a type this read can return: one
+    /// not in `exclude`, or any type when `unless_metadata_mentions` can bring
+    /// excluded rows back. It
+    /// still counts in [`Self::list_calls`], since it reads the whole
+    /// namespace as the default's `list` call did.
+    async fn list_excluding_types(
+        &self,
+        namespace: &str,
+        exclude: &[&str],
+        unless_metadata_mentions: &[&str],
+    ) -> Result<Vec<SearchResult>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        self.excluding_types_calls
+            .lock()
+            .expect("mock store lock")
+            .push(exclude.iter().map(|t| t.to_string()).collect());
+        if *self.excluding_types_fails.lock().expect("mock store lock") {
+            anyhow::bail!("mock list_excluding_types failure");
+        }
+        if let Some((ns, listed_type, failure, left)) =
+            self.list_failure.lock().expect("mock store lock").as_mut()
+        {
+            let can_return =
+                !exclude.contains(&listed_type.as_str()) || !unless_metadata_mentions.is_empty();
+            if ns == namespace && can_return && *left > 0 {
+                *left -= 1;
+                return Err(match failure {
+                    ListFailure::Busy => {
+                        crate::store::ladybug::StoreBusy::for_tests("listing rows", false)
+                    }
+                    ListFailure::Other => anyhow::anyhow!("mock list failure"),
+                });
+            }
+        }
+        let rows = self.rows.lock().expect("mock store lock");
+        Ok(rows
+            .iter()
+            .filter(|r| r.namespace == namespace)
+            .filter(|r| {
+                if !exclude.contains(&r.payload.memory_type.as_str()) {
+                    return true;
+                }
+                let text = r.payload.metadata.to_string();
+                unless_metadata_mentions.iter().any(|n| text.contains(n))
+            })
+            .map(|r| SearchResult {
+                id: r.id.clone(),
+                score: 0.0,
+                payload: r.payload.clone(),
+                evidence: None,
+            })
+            .collect())
+    }
+
+    /// The trait default, one `list` per pair, less the pair
+    /// `omit_typed_pair` names.
+    async fn list_typed_pairs(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> Result<Vec<crate::traits::TypedListing>> {
+        let omitted = self
+            .typed_pair_omitted
+            .lock()
+            .expect("mock store lock")
+            .clone();
+        let mut out = Vec::with_capacity(pairs.len());
+        for &(namespace, memory_type) in pairs {
+            let rows = self.list(namespace, None, Some(memory_type)).await?;
+            if omitted
+                .as_ref()
+                .is_some_and(|(n, t)| n == namespace && t == memory_type)
+            {
+                continue;
+            }
+            out.push(crate::traits::TypedListing {
+                namespace: namespace.to_string(),
+                memory_type: memory_type.to_string(),
+                rows,
+            });
+        }
+        Ok(out)
+    }
+
     async fn list(
         &self,
         namespace: &str,
@@ -578,7 +756,12 @@ impl VectorStore for MockStore {
         if let Some((ns, listed_type, failure, left)) =
             self.list_failure.lock().expect("mock store lock").as_mut()
         {
-            if ns == namespace && Some(listed_type.as_str()) == memory_type && *left > 0 {
+            let type_matches = if listed_type.is_empty() {
+                memory_type.is_none()
+            } else {
+                Some(listed_type.as_str()) == memory_type
+            };
+            if ns == namespace && type_matches && *left > 0 {
                 *left -= 1;
                 return Err(match failure {
                     ListFailure::Busy => {

@@ -112,8 +112,16 @@ pub async fn retrieve_context_with_egress(
         .embed(query)
         .await
         .map_err(|e| ChatError::Retrieval(format!("embed: {}", e)))?;
+    let principal = if principal.is_empty() {
+        "admin"
+    } else {
+        principal
+    };
+    // The search reads for the caller, so rows it may not read take none of
+    // the `limit` places; the check below stays as a second guard.
     let outcome = store
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal,
             namespace,
             vector,
             limit,
@@ -132,11 +140,6 @@ pub async fn retrieve_context_with_egress(
             outcome.results.len()
         );
     }
-    let principal = if principal.is_empty() {
-        "admin"
-    } else {
-        principal
-    };
     let mut results: Vec<crate::traits::SearchResult> = Vec::new();
     for r in outcome.results {
         let owner = crate::rebac::extract_resource_owner(&r.payload.user_id, &r.payload.metadata);
@@ -739,5 +742,89 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, ChatError::Disabled));
+    }
+
+    /// Every row the search finds for the query.
+    struct FixedEmbedder;
+
+    #[async_trait::async_trait]
+    impl crate::traits::Embedder for FixedEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0, 0.0])
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    /// Three rows only alice may read lie closer than the one row bob may
+    /// read: with a limit of three they would take every place, so the search
+    /// reads for bob and his context still holds the readable row.
+    #[test]
+    fn unreadable_rows_take_no_place_in_the_chat_context() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build a runtime")
+            .block_on(async {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+                    crate::store::LadybugStore::for_testing(dir.path().join("db"), 4)
+                        .expect("open"),
+                );
+                store.init("probe").await.unwrap();
+                let row =
+                    |user_id: &str, metadata: serde_json::Value| crate::traits::MemoryPayload {
+                        content: "release checklist".into(),
+                        user_id: user_id.into(),
+                        memory_type: "fact".into(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata,
+                    };
+                let secret = serde_json::json!({ "visible_to": ["alice"] });
+                for i in 0..3 {
+                    let id = format!("secret-{i}");
+                    let p = row("kenton", secret.clone());
+                    store
+                        .upsert("probe", &id, vec![1.0, 0.0, 0.0, 0.0], p)
+                        .await
+                        .unwrap();
+                }
+                let open = row("agent", serde_json::json!({}));
+                store
+                    .upsert("probe", "open-row", vec![1.0, 0.5, 0.0, 0.0], open)
+                    .await
+                    .unwrap();
+                let options = || RetrievalOptions {
+                    limit: 3,
+                    include_tasks: false,
+                    include_archived: false,
+                    snippet_max_chars: 80,
+                };
+                let ids = |ctx: &RagContext| {
+                    ctx.hits
+                        .iter()
+                        .map(|h| h.memory_id.clone())
+                        .collect::<Vec<_>>()
+                };
+                let emb = Arc::new(FixedEmbedder);
+                let bob =
+                    retrieve_context(store.clone(), emb.clone(), "probe", "bob", "q", options())
+                        .await
+                        .unwrap();
+                assert_eq!(ids(&bob), ["open-row"]);
+                let alice = retrieve_context(store, emb, "probe", "alice", "q", options())
+                    .await
+                    .unwrap();
+                // The listed reader's three places are the three closer rows.
+                assert_eq!(ids(&alice).len(), 3, "{:?}", ids(&alice));
+                assert!(
+                    ids(&alice).iter().all(|id| id.starts_with("secret-")),
+                    "{:?}",
+                    ids(&alice)
+                );
+            });
     }
 }

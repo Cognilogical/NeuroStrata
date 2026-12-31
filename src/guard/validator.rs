@@ -141,8 +141,9 @@ impl GuardValidator {
             .await
     }
 
-    /// [`Self::validate`] for a caller that already read the store in this
-    /// call: its rule reads share the caller's busy-retry window.
+    /// [`Self::validate`] with the caller's busy-retry window for its one rule
+    /// read. A caller that already holds the rule listings passes them to
+    /// [`Self::validate_listed`] instead of reading again.
     pub(crate) async fn validate_within(
         &self,
         action_type: &str,
@@ -155,11 +156,52 @@ impl GuardValidator {
             "Validating action: {} in namespace: {}",
             action_type, self.namespace
         );
-
-        // Step 1: Semantic evaluation - find matching behavioral rules
         // Busy reads are retried within `retry`; a store still busy after that
-        // rejects below, as any rule-listing error does.
-        let matching_rules = match self.semantic.candidate_rules_within(retry).await {
+        // rejects in `validate_candidates`, as any rule-listing error does.
+        let candidates = self.semantic.candidate_rules_within(retry).await;
+        self.validate_candidates(action_type, payload, cwd, use_sandbox, candidates)
+            .await
+    }
+
+    /// [`Self::validate`] on rules the caller already listed: `listed` is one
+    /// `list_typed_pairs` read that covers [`Self::rule_pairs`], started at
+    /// `read_at` (Unix seconds, for rule expiry), so a caller that reads
+    /// other listings in the same turn waits for the store once.
+    pub(crate) async fn validate_listed(
+        &self,
+        action_type: &str,
+        payload: &str,
+        cwd: &str,
+        use_sandbox: bool,
+        listed: anyhow::Result<Vec<crate::traits::TypedListing>>,
+        read_at: i64,
+    ) -> (ValidateVerdict, Vec<String>) {
+        info!(
+            "Validating action: {} in namespace: {}",
+            action_type, self.namespace
+        );
+        let candidates = self.semantic.candidate_rules_from(listed, read_at);
+        self.validate_candidates(action_type, payload, cwd, use_sandbox, candidates)
+            .await
+    }
+
+    /// The `(namespace, memory_type)` listings this validator's rules come
+    /// from, for a caller that lists them itself before
+    /// [`Self::validate_listed`].
+    pub(crate) fn rule_pairs(&self) -> Vec<(&str, &str)> {
+        self.semantic.rule_pairs()
+    }
+
+    async fn validate_candidates(
+        &self,
+        action_type: &str,
+        payload: &str,
+        cwd: &str,
+        use_sandbox: bool,
+        candidates: anyhow::Result<Vec<BehavioralRule>>,
+    ) -> (ValidateVerdict, Vec<String>) {
+        // Step 1: Semantic evaluation - find matching behavioral rules
+        let matching_rules = match candidates {
             Ok(rules) => rules,
             Err(e) => {
                 tracing::error!("Semantic evaluation failed: {e:#}");
