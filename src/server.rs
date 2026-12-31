@@ -413,6 +413,18 @@ async fn _with_watch_inner(call: McpCall) -> Value {
             // Spec §6 R6.2: latency is measured around the real dispatch and
             // read only AFTER the handler returns.
             let dispatch_started = std::time::Instant::now();
+            // The golden_rules trigger is a hook asking for owed rules: it
+            // records no graph query, leaves the mesh working set alone (it
+            // ignores or refuses most arguments) and drains no mesh notice
+            // (the plugin reads only the reply's JSON fields, so a notice
+            // appended to it would be lost).
+            let is_golden_rules = request.params.as_ref().is_some_and(|p| {
+                p.get("name").and_then(Value::as_str) == Some("neurostrata_context_plan")
+                    && p.get("arguments")
+                        .and_then(|a| a.get("trigger"))
+                        .and_then(Value::as_str)
+                        == Some("golden_rules")
+            });
             if let Some(params) = &request.params {
                 if let Some(name) = params.get("name").and_then(|n| n.as_str()) {
                     let arguments = params
@@ -425,7 +437,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     // A session report is a plugin's lifecycle call, not agent
                     // work: its top-level arguments never touch the working
                     // set (the nested report names the session).
-                    if name != SESSION_REPORT_TOOL {
+                    if name != SESSION_REPORT_TOOL && !is_golden_rules {
                         crate::synaptic_mesh::attention::global_attention_filter()
                             .record_mcp_tool_call(name, &arguments);
                     }
@@ -852,7 +864,17 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 handle_export_wasm_snapshot(&arguments, store.clone()).await;
                         }
                         "neurostrata_context_plan" => {
-                            result_text = if is_file_touch {
+                            result_text = if is_golden_rules {
+                                // A notification (no id) is never answered:
+                                // it then reads, applies and records nothing.
+                                crate::context::golden_rules::golden_rules_plan(
+                                    &arguments,
+                                    &store,
+                                    &delivered,
+                                    id.is_some(),
+                                )
+                                .await
+                            } else if is_file_touch {
                                 file_touch_plan(&arguments, &store, &delivered).await
                             } else {
                                 handle_context_plan(&arguments, emb.clone(), store.clone()).await
@@ -1128,6 +1150,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                             | "neurostrata_context_plan"
                             | "neurostrata_provenance_for"
                     ) && !is_file_touch
+                        && !is_golden_rules
                     {
                         // A file touch records each file it looks up, as
                         // memories_for_file does; its control calls record
@@ -1191,7 +1214,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                 .params
                 .as_ref()
                 .and_then(|p| p.get("arguments"))
-                .filter(|_| !is_session_report)
+                .filter(|_| !is_session_report && !is_golden_rules)
                 .map(|args| {
                     crate::synaptic_mesh::attention::global_attention_filter()
                         .drain_notices_for_mcp_call(args)
@@ -2005,12 +2028,12 @@ fn file_touch_path_key(path: &str) -> String {
 /// memories are dealt in turns, every file's first before any file's
 /// second, whole within `max_bytes` characters or as pointers. Each file's
 /// entry has the shape of a `neurostrata_memories_for_file` reply.
-async fn file_touch_plan(
+pub(crate) async fn file_touch_plan(
     arguments: &Value,
     store: &Arc<dyn VectorStore>,
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
-    use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+    use crate::context::delivered::{delivery_key, SessionScope};
     use crate::graph_read::memories_for_file::{DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES};
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
@@ -2020,10 +2043,6 @@ async fn file_touch_plan(
     if let Err(e) = check_namespace_arg(namespace) {
         return refuse(e);
     }
-    // As memories_for_file does (#514): a case variant of the namespace
-    // reads, and is remembered as, the stored one.
-    let resolved_namespace = resolve_namespace(store, namespace).await;
-    let namespace = resolved_namespace.as_str();
     let text_arg = |key: &str| {
         arguments
             .get(key)
@@ -2043,6 +2062,11 @@ async fn file_touch_plan(
         }
     };
     let request = text_arg("request_id");
+    // "*" is the wildcard give-back: a touch recorded under it could never be
+    // given back on its own, only with everything else.
+    if request == Some("*") {
+        return refuse("request_id \"*\" is reserved for the wildcard give-back".to_string());
+    }
     let known_epoch = match arguments.get("known_epoch") {
         None | Some(Value::Null) => None,
         Some(value) => match value.as_u64() {
@@ -2060,7 +2084,9 @@ async fn file_touch_plan(
     // The ledger scope binds the request principal inside SessionScope::new
     // (#794), so a caller-supplied session/agent id can only reach scopes
     // under its own principal; within one principal those ids are trusted as
-    // sent, as documented for the snapshot's session_id.
+    // sent, as documented for the snapshot's session_id. It is built from
+    // the caller's spelling: a scope folds case, so it is the stored
+    // namespace's scope, and the reply is opened before any await.
     let scope = text_arg("session_id")
         .filter(|_| !stateless)
         .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
@@ -2084,42 +2110,49 @@ async fn file_touch_plan(
             Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
         };
-        for request in given_back
+        let given_back: Vec<&str> = given_back
             .into_iter()
             .map(str::trim)
             .filter(|r| !r.is_empty())
-        {
-            if request == "*" {
-                delivered.forget_all(scope);
-            } else {
-                delivered.forget_request(scope, request);
-            }
-        }
+            .collect();
         // Pending calls the guard allowed: their keys now count.
-        match arguments.get("settled") {
-            Some(Value::String(r)) if !r.trim().is_empty() => delivered.settle(scope, r.trim()),
-            Some(Value::Array(settled)) => {
-                for request in settled
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|r| !r.is_empty())
-                {
-                    delivered.settle(scope, request);
-                }
-            }
-            _ => {}
-        }
+        let settled: Vec<&str> = match arguments.get("settled") {
+            Some(Value::String(r)) => vec![r.as_str()],
+            Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let settled: Vec<&str> = settled
+            .into_iter()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .collect();
         // A new epoch begins with the session's lifecycle report
         // (`neurostrata_session_report`); here the epoch is kept, or a session's
         // first one opened. A call with nothing to look up and nothing to
         // give back records nothing, so it must not open (and LRU-evict)
-        // a scope either (F0386).
-        if has_files || has_give_back {
-            epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
-            forget_generation = Some(delivered.forget_generation(scope));
+        // a scope either (F0386). The give-backs, settlements, epoch and
+        // wildcard generation share one lock, so another call's wildcard
+        // cannot land between them and be adopted by this touch.
+        if let Some((opened, generation)) =
+            delivered.open_touch(scope, &given_back, &settled, has_files || has_give_back)
+        {
+            epoch = Some(opened);
+            forget_generation = Some(generation);
         }
     }
+    // As memories_for_file does (#514): a case variant of the namespace
+    // reads, and is remembered as, the stored one. Looked up after the
+    // reply is opened, so a wildcard recovery during this await refuses the
+    // touch's record instead of being adopted by it. The test hook sits in
+    // the lookup's own block, so it moves wherever the lookup moves.
+    let resolved_namespace = {
+        #[cfg(test)]
+        if let Some(hook) = crate::task::take_file_touch_before_lookup_hook() {
+            hook();
+        }
+        resolve_namespace(store, namespace).await
+    };
+    let namespace = resolved_namespace.as_str();
     // A pending touch holds its memories back from other touches; without a
     // request id nothing could ever settle or give it back, so it would
     // silently become a settled record (#702). Refuse only when the call
@@ -3873,7 +3906,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "file_path": { "type": "string", "description": "Optional governed file path." },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths. With trigger file_touch: the files the tool call touches, as neurostrata_memories_for_file takes a path." },
                         "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
-                        "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown." },
+                        "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown. For golden_rules: an integer 1-6500, a hard limit on the rules chosen, charging each rule's id bytes + text bytes + 8 (memory types, delivery keys and the JSON around them are not counted); a rule that does not fit is left out and named in not_shown, so a rule over max_bytes is never sent under it. Without it the budget is 6,500 bytes of rule text and the first owed rule is sent whole at any size: when a reply with max_bytes sends nothing but not_shown is not empty, call again without max_bytes." },
                         "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale from the context plan." },
                         "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
                         "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
@@ -3884,15 +3917,16 @@ pub fn mcp_tools_list_result() -> Value {
                         "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
                         "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
                         "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
-                        "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless are read." },
-                        "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. Without it the call is stateless." },
-                        "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
+                        "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Its handler reads only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless (the receipt and the mesh recorder read their usual arguments). \"golden_rules\": the Golden Rules (the global rules and the project's pinned rules) this context does not hold yet, each whole, as JSON data: golden_rules (id, memory_type, text, delivery_key) in rank order; not_shown, the id of each owed rule left out because it did not fit (read it whole with neurostrata_get_memory and its id: an id that names its namespace (<namespace>::...) with that namespace, since any other namespace refuses it; any other id first with namespace \"global\", then with the request's namespace if global has no such row: when both hold the id, the reply chose the global row); give_backs_applied; and trigger. Rules are those the authenticated principal may read, through neurostrata_task_claim's access check (unlike a claim, a principal argument is not read). A tracked call shares the delivery record of neurostrata_task_claim and neurostrata_task_create both ways: a rule one of them sent this context is not sent again here, and the other way round in their golden_rules (their subagent_prompt_injection still quotes every Golden Rule whole). A rule sent here is also left out of a later file_touch and a later snapshot's body, but a rule file_touch or a snapshot sent is still owed here (they record no metadata key). namespace is required (no default to global). Only trigger, namespace, session_id, agent_id, request_id, pending, settled, forget_request, stateless, give_back_only and max_bytes are read; a value of the wrong kind refuses the call with nothing applied. A JSON-RPC notification (no id) reads, applies and records nothing." },
+                        "session_id": { "type": "string", "description": "file_touch and golden_rules: the caller's session; without it the call is stateless. file_touch: the daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now; the reply names the epoch in context_epoch. golden_rules: rules this session's context already holds are left out and not listed; a session whose start or compaction the daemon was not told about is untracked (every call gets the same first batch and nothing is recorded); a blank one is untracked too." },
+                        "agent_id": { "type": "string", "description": "file_touch and golden_rules: a subagent's id. file_touch: a subagent has its own context, so its own delivered set. golden_rules: a subagent's call is untracked (it gets the rules, nothing is recorded); a blank or non-string one is refused." },
                         "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
-                        "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless." },
-                        "stateless": { "type": "boolean", "description": "file_touch only: nothing is left out or recorded as delivered. session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
-                        "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls whose reply reached the agent; what they sent now counts as delivered." },
-                        "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
-                        "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
+                        "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless. golden_rules: the same, and pending is checked before stateless, so pending without request_id is refused even when stateless." },
+                        "stateless": { "type": "boolean", "description": "file_touch and golden_rules: nothing is left out or recorded as delivered. file_touch: session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
+                        "settled": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) of pending calls whose reply reached the agent; what they sent now counts as delivered." },
+                        "request_id": { "type": "string", "description": "file_touch and golden_rules: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments. golden_rules: required when pending is true, stateless or not; this id and every settled and forget_request entry is trimmed of spaces and tabs and must then be non-blank printable ASCII without spaces (0x21-0x7E) of at most 128 bytes, with at most 64 entries per array; request_id may not be \"*\" (file_touch too: \"*\" is the wildcard give-back)." },
+                        "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session and refuses the record of a call still in flight, a recovery path when a caller lost a request_id." },
+                        "give_back_only": { "type": "boolean", "default": false, "description": "golden_rules only: apply settled and forget_request, then return an empty reply without reading or recording any rule." }
                     },
                     "required": ["namespace"]
                 }
@@ -8237,7 +8271,7 @@ async fn handle_get_snapshot(
     .await
 }
 
-async fn get_snapshot_with_delivery(
+pub(crate) async fn get_snapshot_with_delivery(
     arguments: Value,
     store: Arc<dyn VectorStore>,
     delivered: crate::context::delivered::DeliveredLedger,
@@ -15811,50 +15845,69 @@ pub(crate) async fn lookup_effective_row(
 }
 
 pub(crate) async fn resolve_namespace(store: &Arc<dyn VectorStore>, requested: &str) -> String {
-    match store.list_namespaces().await {
-        Ok(existing) => {
-            // An exact name always wins. Only when nothing matches exactly does
-            // case decide, so a caller naming a namespace that really exists is
-            // never redirected to a differently-cased neighbour.
-            if existing.iter().any(|known| known == requested) {
-                return requested.to_string();
-            }
-            let mut candidates: Vec<String> = existing
-                .into_iter()
-                .filter(|known| known.eq_ignore_ascii_case(requested))
-                .collect();
+    // A catalog that cannot be read leaves the namespace as given: refusing
+    // the write would be worse than writing it where the caller asked. A
+    // case-variant candidate whose rows cannot be read counts as empty.
+    resolve_namespace_reads(store, requested, false)
+        .await
+        .unwrap_or_else(|_| requested.to_string())
+}
 
-            match candidates.len() {
-                0 => requested.to_string(),
-                1 => candidates.remove(0),
-                _ => {
-                    // Two spellings already exist. Row order is not a decision,
-                    // so take the fuller namespace and say what was passed over.
-                    candidates.sort();
-                    let mut best = candidates[0].clone();
-                    let mut best_len = 0usize;
-                    for candidate in &candidates {
-                        let held = store
-                            .list(candidate, None, None)
-                            .await
-                            .map(|m| m.len())
-                            .unwrap_or(0);
-                        if held > best_len {
-                            best_len = held;
-                            best = candidate.clone();
-                        }
-                    }
-                    eprintln!(
-                        "WARNING: '{}' matches {:?}; using '{}', which holds the most memories. Merge them with: neurostrata-mcp move <from> <id> <to>",
-                        requested, candidates, best
-                    );
-                    best
+/// [`resolve_namespace`] that fails on any catalog or candidate read error
+/// instead of guessing, for a reply that must not be built from a namespace
+/// it could not verify (the `golden_rules` trigger).
+pub(crate) async fn try_resolve_namespace(
+    store: &Arc<dyn VectorStore>,
+    requested: &str,
+) -> anyhow::Result<String> {
+    resolve_namespace_reads(store, requested, true).await
+}
+
+/// With `strict`, a failed candidate read is an error; without it, the
+/// candidate counts as empty.
+async fn resolve_namespace_reads(
+    store: &Arc<dyn VectorStore>,
+    requested: &str,
+    strict: bool,
+) -> anyhow::Result<String> {
+    let existing = store.list_namespaces().await?;
+    // An exact name always wins. Only when nothing matches exactly does
+    // case decide, so a caller naming a namespace that really exists is
+    // never redirected to a differently-cased neighbour.
+    if existing.iter().any(|known| known == requested) {
+        return Ok(requested.to_string());
+    }
+    let mut candidates: Vec<String> = existing
+        .into_iter()
+        .filter(|known| known.eq_ignore_ascii_case(requested))
+        .collect();
+
+    match candidates.len() {
+        0 => Ok(requested.to_string()),
+        1 => Ok(candidates.remove(0)),
+        _ => {
+            // Two spellings already exist. Row order is not a decision,
+            // so take the fuller namespace and say what was passed over.
+            candidates.sort();
+            let mut best = candidates[0].clone();
+            let mut best_len = 0usize;
+            for candidate in &candidates {
+                let held = match store.list(candidate, None, None).await {
+                    Ok(m) => m.len(),
+                    Err(e) if strict => return Err(e),
+                    Err(_) => 0,
+                };
+                if held > best_len {
+                    best_len = held;
+                    best = candidate.clone();
                 }
             }
+            eprintln!(
+                "WARNING: '{}' matches {:?}; using '{}', which holds the most memories. Merge them with: neurostrata-mcp move <from> <id> <to>",
+                requested, candidates, best
+            );
+            Ok(best)
         }
-        // A namespace that cannot be verified is used as given: refusing the
-        // write would be worse than writing it where the caller asked.
-        Err(_) => requested.to_string(),
     }
 }
 
@@ -39565,6 +39618,35 @@ mod context_plan_tests {
         );
     }
 
+    /// A wildcard recovery that lands at the namespace lookup's await
+    /// refuses the touch's record: the reply's epoch and generation are
+    /// taken before that await, under one lock. Were the lookup moved back
+    /// ahead of the open, this wildcard would be adopted and the key held.
+    #[tokio::test]
+    async fn file_touch_wildcard_during_namespace_lookup_refuses_record() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let hook_ledger = ledger.clone();
+        let _hook = crate::task::set_file_touch_before_lookup_hook(move || {
+            hook_ledger.forget_all(&touch_scope("s1"));
+        });
+        let in_flight = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        assert_ids(&in_flight, "memories", &["rule:a"]);
+        let key = in_flight["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        assert!(
+            !ledger.is_delivered(&touch_scope("s1"), &key),
+            "a wildcard during the lookup refuses the touch's record"
+        );
+    }
+
     /// Wildcard recovery invalidates a request already in flight: a touch
     /// whose lookup finished after the wildcard must not re-record its keys,
     /// or later touches would suppress memories the recovery released.
@@ -39913,6 +39995,45 @@ mod context_plan_tests {
         );
     }
 
+    /// `request_id` "*", padded or not, is refused before its give-back runs.
+    #[tokio::test]
+    async fn file_touch_refuses_the_wildcard_as_request_id() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        assert!(
+            !first["files"][0]["memories"].as_array().unwrap().is_empty(),
+            "{first}"
+        );
+        for id in ["*", " * "] {
+            let refused = touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s1", "request_id": id, "forget_request": ["r1"]}),
+            )
+            .await;
+            assert_eq!(refused["ok"], false, "{refused}");
+        }
+        // r1 was not given back: its memory is still held.
+        let again = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert!(
+            again["files"][0]["memories"].as_array().unwrap().is_empty(),
+            "{again}"
+        );
+    }
+
     /// #716 P3-2: request ids are trimmed, and a blank one names no request:
     /// with pending it is refused instead of opening a key.
     #[tokio::test]
@@ -40151,6 +40272,444 @@ mod context_plan_tests {
             Some("task-1"),
         );
         assert!(targets.contains("rule:a"), "{targets:?}");
+    }
+
+    // ── golden_rules through tools/call ───────────────────────────────────
+
+    /// A store with a global Golden Rule and a project one pinned in
+    /// `namespace`.
+    async fn golden_fixture(namespace: &str) -> (tempfile::TempDir, Arc<dyn VectorStore>) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"),
+        );
+        store.init("global").await.expect("init global");
+        store.init(namespace).await.expect("init ns");
+        for (ns, id, content, metadata) in [
+            (
+                namespace,
+                "gr:project",
+                "RULE: project golden",
+                json!({"pinned": true}),
+            ),
+            ("global", "gr:global", "RULE: global golden", json!({})),
+        ] {
+            let payload = crate::traits::MemoryPayload {
+                content: content.to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            };
+            store
+                .upsert(ns, id, vec![0.5f32; 4], payload)
+                .await
+                .expect("seed golden rule");
+        }
+        (tmp, store)
+    }
+
+    /// `session` on `namespace` as `principal`, reported started.
+    fn golden_started(
+        ledger: &crate::context::delivered::DeliveredLedger,
+        principal: &str,
+        namespace: &str,
+        session: &str,
+    ) {
+        let scope = as_principal(principal, || SessionScope::new(namespace, session, None));
+        ledger.begin_session_epoch(&scope, EpochStart::Startup);
+    }
+
+    /// One request through the principal-aware dispatcher the daemon uses.
+    async fn golden_request(
+        store: &Arc<dyn VectorStore>,
+        ledger: &crate::context::delivered::DeliveredLedger,
+        principal: &str,
+        id: Option<Value>,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id,
+            method: method.to_string(),
+            params: Some(params),
+        };
+        process_mcp_request_with_watch_and_principal(
+            request,
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            Arc::new(crate::ingest_jobs::IngestJobs::new()),
+            None,
+            Arc::new(crate::events::ThalamicBus::new(16)),
+            None,
+            ledger.clone(),
+            principal.to_string(),
+        )
+        .await
+    }
+
+    /// A `golden_rules` tools/call with id 1 and `arguments`.
+    async fn golden_call(
+        store: &Arc<dyn VectorStore>,
+        ledger: &crate::context::delivered::DeliveredLedger,
+        principal: &str,
+        arguments: Value,
+    ) -> Value {
+        golden_call_with_id(store, ledger, principal, Some(json!(1)), arguments).await
+    }
+
+    async fn golden_call_with_id(
+        store: &Arc<dyn VectorStore>,
+        ledger: &crate::context::delivered::DeliveredLedger,
+        principal: &str,
+        id: Option<Value>,
+        arguments: Value,
+    ) -> Value {
+        let mut args = json!({"trigger": "golden_rules"});
+        if let (Some(args), Some(extra)) = (args.as_object_mut(), arguments.as_object()) {
+            args.extend(extra.clone());
+        }
+        let params = json!({"name": "neurostrata_context_plan", "arguments": args});
+        golden_request(store, ledger, principal, id, "tools/call", params).await
+    }
+
+    /// The handler's reply: the response's one and only text block.
+    fn golden_reply(response: &Value) -> Value {
+        let content = response["result"]["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("content: {response}"));
+        assert_eq!(content.len(), 1, "one block, no notice: {response}");
+        let text = content[0]["text"].as_str().expect("text block");
+        serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text}"))
+    }
+
+    fn golden_ids(reply: &Value) -> Vec<String> {
+        reply["golden_rules"]
+            .as_array()
+            .unwrap_or_else(|| panic!("golden_rules: {reply}"))
+            .iter()
+            .map(|r| r["id"].as_str().expect("id").to_string())
+            .collect()
+    }
+
+    const BOTH_GOLDEN: [&str; 2] = ["gr:project", "gr:global"];
+
+    /// tools/call routes the trigger to the handler with the daemon's shared
+    /// ledger, per principal.
+    #[tokio::test]
+    async fn golden_rules_tools_call_routes() {
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let untracked =
+            golden_reply(&golden_call(&store, &ledger, "alice", json!({"namespace": "ns"})).await);
+        assert_eq!(untracked["ok"], json!(true), "{untracked}");
+        assert_eq!(untracked["trigger"], json!("golden_rules"), "{untracked}");
+        assert_eq!(golden_ids(&untracked), BOTH_GOLDEN, "{untracked}");
+        golden_started(&ledger, "alice", "ns", "s1");
+        let tracked =
+            |request: &str| json!({"namespace": "ns", "session_id": "s1", "request_id": request});
+        let first = golden_reply(&golden_call(&store, &ledger, "alice", tracked("r1")).await);
+        assert_eq!(golden_ids(&first), BOTH_GOLDEN, "{first}");
+        assert_eq!(first["give_backs_applied"], json!(true), "{first}");
+        let held = golden_reply(&golden_call(&store, &ledger, "alice", tracked("r2")).await);
+        assert!(golden_ids(&held).is_empty(), "{held}");
+        // Bob names the same session: his scope was never reported.
+        let bob = golden_reply(&golden_call(&store, &ledger, "bob", tracked("r3")).await);
+        assert_eq!(golden_ids(&bob), BOTH_GOLDEN, "{bob}");
+        assert_eq!(bob["give_backs_applied"], json!(false), "{bob}");
+    }
+
+    /// A hook asking for rules is not a graph query: no queries[] row, no
+    /// events[] receipt, no task count.
+    #[tokio::test]
+    async fn golden_rules_no_graph_query_entry() {
+        let (tmp, store) = golden_fixture("ns").await;
+        let task = crate::traits::MemoryPayload {
+            content: "task".to_string(),
+            user_id: "test".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task": {"status": "in_progress", "title": "t"}}),
+        };
+        store
+            .upsert("ns", "task-1", vec![0.1f32; 4], task)
+            .await
+            .expect("seed task");
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        golden_started(&ledger, "alice", "ns", "s1");
+        let root = tmp.path().to_string_lossy().to_string();
+        for args in [
+            json!({"namespace": "ns", "project_root": root, "session_id": "s1", "request_id": "r1"}),
+            json!({"namespace": "ns", "project_root": root, "query": "rules"}),
+            json!({"namespace": "ns", "project_root": root, "max_bytes": 0}),
+        ] {
+            golden_call(&store, &ledger, "alice", args).await;
+        }
+        let (_, task) = store.get("ns", "task-1").await.unwrap().expect("task");
+        assert!(
+            task.metadata["task"]["graph_queries_count"].is_null(),
+            "{:?}",
+            task.metadata
+        );
+        let ledger_file = tmp.path().join(".NeuroStrata/session_queries.json");
+        if let Ok(text) = std::fs::read_to_string(&ledger_file) {
+            let doc: Value = serde_json::from_str(&text).unwrap();
+            for list in ["queries", "events"] {
+                let rows = doc[list].as_array().cloned().unwrap_or_default();
+                assert!(rows.is_empty(), "{list}: {doc}");
+            }
+        }
+    }
+
+    /// A unique namespace, initialised in `store`: the mesh filter is
+    /// process-global, and other tests drain notices by namespace.
+    async fn mesh_namespace(store: &Arc<dyn VectorStore>) -> String {
+        let ns = format!("gr-mesh-{}", uuid::Uuid::new_v4().simple());
+        store.init(&ns).await.expect("init mesh ns");
+        ns
+    }
+
+    /// Queues one `[NeuroMesh Δ]` notice for `session` in `namespace`.
+    fn queue_mesh_notice(namespace: &str, session: &str) {
+        use crate::synaptic_mesh::attention::{global_attention_filter, SessionWorkingSet};
+        use crate::synaptic_mesh::frame::{MeshFrame, MeshPayloadKind, TaskLease};
+        let task = format!("task-{session}");
+        let filter = global_attention_filter();
+        filter.register_or_update_session(SessionWorkingSet {
+            session_id: session.to_string(),
+            namespace: namespace.to_string(),
+            active_task_ids: [task.clone()].into_iter().collect(),
+            ..Default::default()
+        });
+        let frame = MeshFrame {
+            mesh_id: "m-gr".into(),
+            epoch: 1,
+            origin_node_id: "did:key:z6MkpPeerNode9999".into(),
+            seq: 1,
+            lamport_ts: 778,
+            timestamp_ms: 1000,
+            namespace: namespace.to_string(),
+            visible_to: vec![],
+            kind: MeshPayloadKind::TaskLeaseDelta {
+                lease: TaskLease {
+                    task_id: task,
+                    holder_node_id: "did:key:z6MkpPeerNode9999".into(),
+                    session_id: "peer-ses".into(),
+                    lamport_ts: 778,
+                    ttl_ms: 60_000,
+                    expires_at_ms: 99_999,
+                },
+            },
+            signature: "sig".into(),
+        };
+        let hits = filter.evaluate_inbound_frame(&frame);
+        assert!(hits.iter().any(|(sid, _)| sid == session), "{hits:?}");
+    }
+
+    /// The plugin reads only this reply's JSON fields, so a notice appended
+    /// to it would be lost: the trigger leaves queued notices for the next
+    /// call, whether it succeeds, is refused or is untracked.
+    #[tokio::test]
+    async fn golden_rules_keeps_mesh_notices() {
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ns = mesh_namespace(&store).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        for (case, extra) in [
+            ("successful", json!({"request_id": "r1"})),
+            ("refused", json!({"max_bytes": 0})),
+            ("untracked", json!({"stateless": true})),
+        ] {
+            let session = format!("gr-mesh-{case}-{}", uuid::Uuid::new_v4().simple());
+            golden_started(&ledger, "alice", &ns, &session);
+            queue_mesh_notice(&ns, &session);
+            let mut args = json!({"namespace": ns, "session_id": session});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let response = golden_call(&store, &ledger, "alice", args).await;
+            let reply = golden_reply(&response);
+            let ok = case != "refused";
+            assert_eq!(reply["ok"], json!(ok), "{case}: {reply}");
+            assert!(
+                !response.to_string().contains("[NeuroMesh"),
+                "{case}: {response}"
+            );
+            let left = crate::synaptic_mesh::attention::global_attention_filter()
+                .drain_session_notices(&session);
+            assert_eq!(left.len(), 1, "{case}: {left:?}");
+        }
+    }
+
+    /// The mesh attention recorder reads paths and ids from the arguments;
+    /// this trigger skips it, so ignored or refused arguments never change
+    /// the mesh working set.
+    #[tokio::test]
+    async fn golden_rules_mesh_working_set_unchanged() {
+        use crate::synaptic_mesh::attention::global_attention_filter;
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ns = mesh_namespace(&store).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let stray = json!({"path": "src/x.rs", "twin_id": "twin-1", "concept_iri": "urn:c", "id": "task-9"});
+        let mut sessions = Vec::new();
+        for (case, extra) in [
+            ("successful", json!({"request_id": "r1"})),
+            ("refused", json!({"max_bytes": 0})),
+            ("untracked", json!({"stateless": true})),
+            ("sessionless", json!({})),
+        ] {
+            let mut args = json!({"namespace": ns});
+            let object = args.as_object_mut().unwrap();
+            object.extend(stray.as_object().unwrap().clone());
+            object.extend(extra.as_object().unwrap().clone());
+            if case != "sessionless" {
+                let session = format!("gr-ws-{case}-{}", uuid::Uuid::new_v4().simple());
+                golden_started(&ledger, "alice", &ns, &session);
+                object.insert("session_id".to_string(), json!(session));
+                sessions.push(session);
+            }
+            golden_call(&store, &ledger, "alice", args).await;
+        }
+        let filter = global_attention_filter();
+        for session in sessions.iter().cloned().chain([format!("ns:{ns}")]) {
+            assert_eq!(filter.working_set(&session), None, "{session}");
+        }
+    }
+
+    /// tools/list names the trigger, how the session fields act there, and
+    /// its new property; `required` is unchanged.
+    #[tokio::test]
+    async fn tools_list_describes_golden_rules() {
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let response = golden_request(
+            &store,
+            &ledger,
+            "alice",
+            Some(json!(1)),
+            "tools/list",
+            json!({}),
+        )
+        .await;
+        let tools = response["result"]["tools"].as_array().expect("tools");
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == "neurostrata_context_plan")
+            .expect("context_plan listed");
+        let schema = &tool["inputSchema"];
+        let props = &schema["properties"];
+        let text = |field: &str| {
+            props[field]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let trigger = text("trigger");
+        for needle in [
+            "\"golden_rules\"",
+            "not_shown",
+            "give_backs_applied",
+            "give_back_only",
+            "namespace is required",
+            "first with namespace \"global\"",
+        ] {
+            assert!(
+                trigger.contains(needle),
+                "trigger lacks {needle}: {trigger}"
+            );
+        }
+        for field in [
+            "session_id",
+            "agent_id",
+            "pending",
+            "stateless",
+            "settled",
+            "request_id",
+            "forget_request",
+        ] {
+            assert!(
+                text(field).contains("golden_rules"),
+                "{field}: {}",
+                text(field)
+            );
+        }
+        assert!(
+            text("agent_id").contains("untracked"),
+            "{}",
+            text("agent_id")
+        );
+        assert!(
+            text("session_id").contains("untracked"),
+            "{}",
+            text("session_id")
+        );
+        assert!(
+            text("pending").contains("before stateless"),
+            "{}",
+            text("pending")
+        );
+        // The reply holds the rules the authenticated principal may read,
+        // through claim's access check.
+        assert!(
+            trigger.contains("the authenticated principal may read")
+                && !trigger.contains("without access restrictions"),
+            "{trigger}"
+        );
+        // Only the directions that hold: file touch and snapshot record no
+        // metadata key, so their rules stay owed here.
+        assert!(
+            trigger.contains("still owed here") && !trigger.contains("and file_touch,"),
+            "{trigger}"
+        );
+        assert!(trigger.contains("namespace \"global\""), "{trigger}");
+        // already_delivered and context_epoch are file_touch's alone: not in
+        // the shared sentence, not in the golden_rules one.
+        let session = text("session_id");
+        let shared = session
+            .split("file_touch and golden_rules: ")
+            .nth(1)
+            .and_then(|rest| rest.split(" file_touch: ").next())
+            .unwrap_or_default();
+        let golden_part = session.rsplit(" golden_rules: ").next().unwrap_or_default();
+        for part in [shared, golden_part] {
+            assert!(
+                !part.is_empty()
+                    && !part.contains("already_delivered")
+                    && !part.contains("context_epoch"),
+                "{session}"
+            );
+        }
+        assert_eq!(props["give_back_only"]["type"], json!("boolean"), "{props}");
+        assert_eq!(props["give_back_only"]["default"], json!(false), "{props}");
+        assert!(text("give_back_only").contains("golden_rules"), "{props}");
+        let max_bytes = text("max_bytes");
+        assert!(
+            max_bytes.contains("golden_rules") && max_bytes.contains("6500"),
+            "{max_bytes}"
+        );
+        assert_eq!(schema["required"], json!(["namespace"]), "{schema}");
+    }
+
+    /// An explicit `"id": null` is a request, not a notification: it is
+    /// answered and records what it sent.
+    #[tokio::test]
+    async fn golden_rules_null_id_answered() {
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        golden_started(&ledger, "alice", "ns", "s1");
+        let tracked =
+            |request: &str| json!({"namespace": "ns", "session_id": "s1", "request_id": request});
+        let response =
+            golden_call_with_id(&store, &ledger, "alice", Some(Value::Null), tracked("r1")).await;
+        assert!(response.get("id").is_some_and(Value::is_null), "{response}");
+        assert_eq!(golden_ids(&golden_reply(&response)), BOTH_GOLDEN);
+        let next = golden_reply(&golden_call(&store, &ledger, "alice", tracked("r2")).await);
+        assert!(golden_ids(&next).is_empty(), "recorded: {next}");
     }
 }
 

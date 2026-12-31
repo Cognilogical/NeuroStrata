@@ -6071,6 +6071,123 @@ mod tests {
         }
     }
 
+    /// A `golden_rules` call sent as a JSON-RPC notification (no `id`)
+    /// through /mcp is answered 202 with no body and reads, applies and
+    /// records nothing: the next real call gets every owed rule, and a
+    /// give-back sent as a notification is not applied.
+    #[test]
+    fn golden_rules_notification_through_mcp() {
+        use crate::context::delivered::{EpochStart, SessionScope};
+        // The lock is taken before the runtime runs, so no guard is held
+        // across an await.
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let root = scratch_root("golden-rules-notification");
+                std::fs::create_dir_all(&root).unwrap();
+                let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+                    crate::store::LadybugStore::for_testing(root.join("db"), 4).expect("open"),
+                );
+                store.init("global").await.unwrap();
+                store.init("NS").await.unwrap();
+                for (ns, id, metadata) in [
+                    ("NS", "gr-1", serde_json::json!({"pinned": true})),
+                    ("global", "g-1", serde_json::json!({})),
+                ] {
+                    store
+                        .upsert(
+                            ns,
+                            id,
+                            vec![0.5f32; 4],
+                            crate::traits::MemoryPayload {
+                                content: format!("RULE: {id}"),
+                                user_id: "owner".to_string(),
+                                memory_type: "rule".to_string(),
+                                agent_name: None,
+                                location: String::new(),
+                                location_lines: String::new(),
+                                metadata,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+                let state = state_with_store(&root, vec![], store).await;
+                let caller = request_authenticated_principal(&axum::http::HeaderMap::new());
+                let scope =
+                    crate::server::as_principal(&caller, || SessionScope::new("NS", "s1", None));
+                state
+                    .delivered
+                    .begin_session_epoch(&scope, EpochStart::Startup);
+                let post = |id: Option<serde_json::Value>, extra: serde_json::Value| {
+                    let mut arguments = serde_json::json!({
+                        "trigger": "golden_rules", "namespace": "NS", "session_id": "s1"
+                    });
+                    arguments
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(extra.as_object().unwrap().clone());
+                    let mut body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "tools/call",
+                        "params": {"name": "neurostrata_context_plan", "arguments": arguments}
+                    });
+                    if let Some(id) = id {
+                        body["id"] = id;
+                    }
+                    let state = state.clone();
+                    async move {
+                        let reply =
+                            handle_mcp(State(state), axum::http::HeaderMap::new(), Json(body))
+                                .await;
+                        let status = reply.status();
+                        let bytes = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                            .await
+                            .unwrap();
+                        (status, bytes)
+                    }
+                };
+                let shown = |bytes: &[u8]| -> Vec<String> {
+                    let response: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                    let text = response["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("reply: {response}"));
+                    let reply: serde_json::Value = serde_json::from_str(text).unwrap();
+                    reply["golden_rules"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("golden_rules: {reply}"))
+                        .iter()
+                        .map(|r| r["id"].as_str().unwrap().to_string())
+                        .collect()
+                };
+                let both = vec!["gr-1".to_string(), "g-1".to_string()];
+
+                let (status, bytes) = post(None, serde_json::json!({"request_id": "n1"})).await;
+                assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+                assert!(bytes.is_empty(), "a notification is not answered");
+                let (status, bytes) = post(
+                    Some(serde_json::json!(1)),
+                    serde_json::json!({"request_id": "r1"}),
+                )
+                .await;
+                assert_eq!(status, axum::http::StatusCode::OK);
+                assert_eq!(shown(&bytes), both, "the notification recorded nothing");
+
+                let give_back = serde_json::json!({"request_id": "n2", "forget_request": ["r1"]});
+                let (status, _) = post(None, give_back).await;
+                assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+                let (_, bytes) = post(
+                    Some(serde_json::json!(2)),
+                    serde_json::json!({"request_id": "r2"}),
+                )
+                .await;
+                assert!(shown(&bytes).is_empty(), "the give-back was not applied");
+            });
+    }
+
     /// A lifecycle report through the `neurostrata_session_report` call empties the very ledger
     /// the /mcp file touch reads, for the session and its subagents, and
     /// leaves another session alone; a case variant of the stored namespace
