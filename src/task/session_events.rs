@@ -2050,12 +2050,22 @@ async fn hand_over_session(
             did.failed.push(format!("{}: {e}", task.id));
             continue;
         }
-        did.did
-            .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
+        let mut entry = json!({ "task_id": task.id, "action": "handed_over", "from": old });
+        // A claim the reporter may not sign for still moves, but the
+        // handover writes no session file for it: mark the entry, so a caller
+        // can tell the move was not a full handover (the new session may
+        // still be signed through another claim the same handover moved).
+        // The mark follows the principal rule; it does not report whether a
+        // later folder refresh succeeds.
+        if !may_sign {
+            entry["signed"] = json!(false);
+        }
+        did.did.push(entry);
         // Another principal's handover moves the claim but writes no session
-        // file for it, in the start folder or the claim's own: any write or
-        // refresh there would sign an entry for `new` that names the claim,
-        // whoever wrote it.
+        // file for it, in the start folder or the claim's own: a claim write
+        // would sign an entry for `new` that names the claim, and a refresh in
+        // the folder the claim is recorded for can (when the file already
+        // names it for `new`, or the refresh picks that task).
         if !may_sign {
             if recorded {
                 tracing::warn!(
