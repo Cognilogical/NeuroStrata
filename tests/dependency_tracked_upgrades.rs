@@ -1942,6 +1942,46 @@ fn issue_1068_disposition_record_names_all_groups() {
         );
     }
 
+    let ontobug_manifest: toml::Value =
+        toml::from_str(&read_relative("crates/ontobug/Cargo.toml"))
+            .expect("parse crates/ontobug/Cargo.toml");
+    let ontobug_dependencies = ontobug_manifest
+        .get("dependencies")
+        .and_then(|value| value.as_table())
+        .expect("crates/ontobug/Cargo.toml has a [dependencies] table");
+    for (name, requirement) in [
+        ("rudof_rdf", "0.3.21"),
+        ("rudof_iri", "0.3.21"),
+        ("shacl", "0.3.42"),
+        ("shex_ast", "0.3.21"),
+        ("shex_validation", "0.3.21"),
+    ] {
+        let manifest_requirement = match ontobug_dependencies.get(name) {
+            Some(toml::Value::String(value)) => value.clone(),
+            Some(toml::Value::Table(table)) => table
+                .get("version")
+                .and_then(|value| value.as_str())
+                .unwrap_or_else(|| panic!("crates/ontobug/Cargo.toml {name} has no version"))
+                .to_owned(),
+            other => panic!("crates/ontobug/Cargo.toml has unexpected {name} entry: {other:?}"),
+        };
+        assert_eq!(
+            manifest_requirement, requirement,
+            "crates/ontobug/Cargo.toml requires {name} {manifest_requirement}; the decision record must record {requirement}"
+        );
+        let paired = tables.iter().flatten().any(|row| {
+            let cells = table_cells(row);
+            cells.iter().any(|cell| cell == name)
+                && cells.iter().any(|cell| cell == "crates/ontobug/Cargo.toml")
+                && cells.iter().any(|cell| cell == requirement)
+                && cells.iter().any(|cell| cell == "0.3.53")
+        });
+        assert!(
+            paired,
+            "no decision table in {ISSUE_1068_SPEC} pairs {name} with manifest crates/ontobug/Cargo.toml requirement {requirement} and target 0.3.53"
+        );
+    }
+
     for plugin in ["plugins/claude", "plugins/kiro", "plugins/openclaw"] {
         let paired = tables.iter().flatten().any(|row| {
             let cells = table_cells(row);
