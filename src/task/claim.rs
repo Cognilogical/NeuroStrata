@@ -2327,6 +2327,11 @@ mod tests {
             "tool arguments of a recorded MCP call",
         ),
         (
+            "src/context/golden_rules.rs",
+            r#"object.get("session_id")"#,
+            "tool arguments: the golden_rules trigger refuses a non-string session_id (arg_str would read it as absent)",
+        ),
+        (
             "src/task/mod.rs",
             r#"args.get("assignee")"#,
             "tool arguments (task_list's assignee filter), not a task row",
@@ -2683,6 +2688,12 @@ mod tests {
             "s.agent_id",
             1,
             "a lifecycle report reaches its principal's subagent scopes",
+        ),
+        (
+            "src/context/golden_rules.rs",
+            "\"agent_id\"",
+            1,
+            "the golden_rules trigger refuses a blank or non-string agent argument before open_reply reads it",
         ),
         (
             "src/server.rs",
