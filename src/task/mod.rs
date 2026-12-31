@@ -32246,7 +32246,7 @@ mod tests {
             .to_string();
         let token = claim::opaque_session_token("ses_a");
         assert!(note.contains(&token), "{note}");
-        assert!(!note.contains("by ses_b"), "{note}");
+        assert!(!note.contains("ses_b"), "{note}");
 
         // An old holder that recorded no session has no token: `unknown`.
         let other = create_task(&store, "MyProj", "other work", 2).await;
@@ -32268,6 +32268,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no takeover note: {task}"))
             .to_string();
         assert!(note.ends_with("by unknown)"), "{note}");
+        assert!(!note.contains("ses_b"), "{note}");
     }
 
     #[tokio::test]
