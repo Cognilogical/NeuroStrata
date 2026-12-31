@@ -921,7 +921,7 @@ fn task_has_event_note(task: &Value, session: &str, event_id: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|entry| {
-            entry.get("session").and_then(Value::as_str) == Some(session)
+            claim::entry_is_from(entry, session)
                 && entry
                     .get("note")
                     .and_then(Value::as_str)
@@ -1024,7 +1024,7 @@ pub(super) fn is_lifecycle_note(note: &str) -> bool {
 fn handoff_note_entry<'a>(task: &'a Value, session: &str, note: &str) -> Option<&'a Value> {
     let untimed = untimed_handoff(note)?;
     task.get("history")?.as_array()?.iter().find(|h| {
-        h.get("session").and_then(Value::as_str) == Some(session)
+        claim::entry_is_from(h, session)
             && h.get("note")
                 .and_then(Value::as_str)
                 .and_then(untimed_handoff)
@@ -1129,7 +1129,7 @@ fn last_activity(
         .into_iter()
         .flatten()
         .filter(|h| {
-            h.get("session").and_then(Value::as_str) == Some(session)
+            claim::entry_is_from(h, session)
                 && h.get("note")
                     .and_then(Value::as_str)
                     .is_some_and(|n| !super::is_automatic_note(h, n))
@@ -1290,7 +1290,7 @@ fn recovered_target(
             .into_iter()
             .flatten()
             .any(|entry| {
-                entry.get("session").and_then(Value::as_str) == Some(session)
+                claim::entry_is_from(entry, session)
                     && entry
                         .get("note")
                         .and_then(Value::as_str)
@@ -1474,8 +1474,14 @@ fn note_ctx(task: &Task, session: &str, note: String) -> Ctx {
     Ctx {
         reason: note,
         extraction_edge_exists: false,
-        actor: task.claim_fields().assignee.unwrap_or(session).to_string(),
-        session: session.to_string(),
+        // The daemon's own entry for the holder's session: its stored name,
+        // else that session's token, never a holder's raw session id.
+        actor: claim::history_actor(
+            &[claim::stored_name(task.payload.metadata.get("task")).as_deref()],
+            Some(session),
+        ),
+        caller_session: Some(session.to_string()),
+        via: None,
     }
 }
 
@@ -1996,7 +2002,12 @@ async fn hand_over_session(
             continue;
         };
         let at = utc(now);
-        let raw_note = format!("session {old} replaced by {new} ({reason})");
+        let token = |s: &str| claim::history_actor(&[], Some(s));
+        let raw_note = format!(
+            "session {} replaced by {} ({reason})",
+            token(old),
+            token(new)
+        );
         let note = redact_into(&raw_note, &mut Vec::new());
         let to = Holder {
             session_id: new.to_string(),
