@@ -394,6 +394,7 @@ pub(crate) fn checkpoint_unflushed_note(store: &dyn crate::traits::VectorStore) 
 mod edges;
 mod export;
 mod files;
+mod generation_reads;
 mod generations;
 mod graph_read;
 mod identity;
@@ -404,7 +405,6 @@ mod lexical;
 mod lifecycle;
 mod limits;
 mod link_types;
-mod list_rows;
 mod meaning_ranks;
 mod migration;
 mod normative;
@@ -770,12 +770,14 @@ use self::generations::active_generations_of;
 use self::generations::all_active_generations;
 pub(crate) use self::generations::checked_generations_by_source_of;
 pub(crate) use self::generations::is_active_scoped_row;
+use self::generations::list_rows_in;
 #[cfg(test)]
 use self::generations::publication_phase_barrier;
 pub(crate) use self::generations::row_source_key;
 #[cfg(test)]
 use self::generations::snapshot_generation_of;
 pub use self::generations::GenerationScope;
+use self::generations::ListScope;
 use self::generations::NORMATIVE_RELEVANCE_FLOOR;
 #[cfg(test)]
 use self::graph_read::links_by_key;
@@ -809,8 +811,6 @@ use self::link_types::resolved_link_types;
 #[cfg(test)]
 use self::link_types::resolved_link_types_with;
 use self::link_types::LinkTargets;
-use self::list_rows::list_rows_in;
-use self::list_rows::ListScope;
 use self::migration::db_alias_state;
 use self::ontology::active_index_row;
 use self::ontology::add_managed_ontology_graph_on_conn;
@@ -857,6 +857,17 @@ use self::vector_store::legacy_row_still_present;
 use self::vector_store::materialize_stub_file_node;
 use self::vector_store::retire_replaced_stubs;
 use self::vector_store::zero_vector_str;
+
+#[cfg(test)]
+use self::generation_reads::clear_abandoned_staging;
+#[cfg(test)]
+use self::generation_reads::ingest_pointers_of;
+#[cfg(test)]
+use self::generation_reads::previous_generations_of;
+#[cfg(test)]
+use self::generation_reads::staging_generations_at;
+#[cfg(test)]
+use self::generation_reads::staging_generations_of;
 
 /// Test-only instrumentation at the real managed-projection helper: how many
 /// graphs a namespace projected, and in what order. Keyed by the projection
