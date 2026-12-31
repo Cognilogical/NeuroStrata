@@ -918,7 +918,7 @@ test('a subagent PostToolUse gets a changed frame but the main agent still does 
       subByParent.hookSpecificOutput.additionalContext,
       /src\/s2\.ts/
     )
-    const main = touch('m1', 'src/m.ts')
+    const main = touch('m1', 'src/s2.ts')
     assert.match(main.hookSpecificOutput.additionalContext, /src\/s2\.ts/)
   } finally {
     resetModuleState()

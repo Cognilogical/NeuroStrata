@@ -1190,7 +1190,9 @@ describe('Golden Rules asked from the daemon', () => {
           assert.match(named, /Not Shown\].*r1/)
           await core.hookReplyWritten()
           core.deferHookReplyConfirmation(false)
-          assert.ok(!daemon.givenBack.includes('mem-1#a'))
+          const touched = calls.find((call) => call.files?.length).request_id
+          assert.ok(daemon.settled.includes(touched))
+          assert.ok(!daemon.givenBack.includes(touched))
         },
         { giveBack: touch }
       )

@@ -926,7 +926,7 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       }
     })
 
-  it("one other session's hanging report does not hold back a healthy session's own", async () => {
+  it("behind another session's hanging report, a healthy session's own goes out with its next call", async () => {
     const d = await daemon(200)
     const root = folder()
     try {
@@ -940,6 +940,7 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         client.queueSessionEvent(report('compact', id), root)
       )
       for (const send of sends) await send()
+      assert.deepEqual(d.reports, [], 'each waits behind the hanging one')
       for (const id of ['ses-a', 'ses-b'])
         assert.equal(await client.recallEpochUnsure(id), false)
       assert.deepEqual(

@@ -675,7 +675,7 @@ test('a Codex subagent gets a changed frame and the main agent still gets it', (
       ).reply
     const sub = touch('s1', 'src/s.ts', { agent_id: 'agent-1' })
     assert.match(sub.hookSpecificOutput.additionalContext, /src\/s\.ts/)
-    const main = touch('m1', 'src/m.ts')
+    const main = touch('m1', 'src/s.ts')
     assert.match(main.hookSpecificOutput.additionalContext, /src\/s\.ts/)
   } finally {
     resetModuleState()

@@ -9,7 +9,10 @@ import {
   WORKING_SET_TIER0_CLOSE
 } from './dist/index.js'
 import { resetModuleState } from './test-support.mjs'
+import { canonicalTempDir } from '../../tests/fixtures/root-marker-layout.mjs'
+import { mkdirSync, rmSync } from 'node:fs'
 import http from 'node:http'
+import { join } from 'node:path'
 
 export const NS = 'rules-ns'
 export const LINE =
@@ -42,12 +45,15 @@ export const ids = (count) =>
  *  `{ rpcError }` for a JSON-RPC error, or null to never answer.
  *  `giveBack` answers the other context_plan calls the same way. Lifecycle
  *  reports get what `state.answerReport(report)` returns, else a 503, or no
- *  answer while `state.stallReports` is set. */
+ *  answer while `state.stallReports` is set. Without `projectDir` the project is
+ *  a new folder, so that no session file of this checkout is read. */
 export async function withDaemon(
   answer,
   run,
   { projectDir, giveBack = () => ({ files: [] }) } = {}
 ) {
+  const ownDir = projectDir ? null : canonicalTempDir('ns-rules-project-')
+  if (ownDir) mkdirSync(join(ownDir, '.git'))
   const calls = []
   const state = { stallReports: false }
   const server = http.createServer((req, res) => {
@@ -123,7 +129,7 @@ export async function withDaemon(
         strictMode: false,
         requestTimeoutMs: 2000
       },
-      ...(projectDir ? { projectDir } : {}),
+      projectDir: projectDir ?? ownDir,
       tool: { hook: async () => {} },
       hooks: {}
     })
@@ -134,6 +140,7 @@ export async function withDaemon(
     giveBacks.failed().clear()
     giveBacks.resetEvicted()
     resetModuleState()
+    if (ownDir) rmSync(ownDir, { recursive: true, force: true })
   }
 }
 
