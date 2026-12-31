@@ -45,6 +45,7 @@ Resolver-required duplicate rules:
 - `thiserror` moves only the 2.x line; the allowed locked set is exactly `1.0.69` and `2.0.24`.
 - `thiserror-impl` accompanies it at `2.0.24`; the allowed locked set is exactly `1.0.69` and `2.0.24`.
 - `tracing-attributes` may move only if the resolver requires it; unrelated spanning-range churn (`windows-sys`, `thiserror` 1.x, `sha2`, `getrandom`, and the like) is restored from `HEAD` rather than kept.
+- `tree-sitter 0.27.3` no longer requests `preserve_order` for its build script, so `serde_json 1.0.157` keeps its version but drops the `foldhash` and `indexmap` dependency edges; this is dependency-edge fallout, not a `serde_json` version or source change.
 
 `zstd 0.14.6` is **Deferred** (see Guard invariants and Follow-up tracks; tracked as neurostrata-xvm5).
 
@@ -162,14 +163,14 @@ Each disposition has an offline witness that fails if the state drifts, plus the
 | Surface | Failure witness |
 | --- | --- |
 | Group A | `issue_1068_group_a_compatible_cargo_updates_are_locked` fails if any of the ten target versions is absent, if `rand` loses `0.8.8` or `0.9.5` or keeps `0.10.4`, if `thiserror` or `thiserror-impl` loses `1.0.69` or misses `2.0.24`, or if any unexpected duplicate version appears. |
-| Group B | `issue_1068_group_b_rudof_family_is_at_0_3_53` fails if any of `rudof_rdf`, `rudof_iri`, `shacl`, `shex_ast`, or `shex_validation` is not exactly `0.3.53` (including a mixed 0.3.50/0.3.53 family). |
+| Group B | `issue_1068_group_b_rudof_family_is_at_0_3_53` fails if any of the fourteen direct and transitive family crates (`rudof_rdf`, `rudof_iri`, `shacl`, `shex_ast`, `shex_validation`, `mie`, `prefixmap`, `rbe`, `rudof_config`, `rudof_typing`, `rudof_viz`, `shape_path`, `rudof_rdf_sink`, `sparql_service`) is not exactly `0.3.53` (including a mixed 0.3.50/0.3.53 family). |
 | Group C | `issue_1068_guarded_upgrades_stay_deferred` fails if `openssl` moves from `0.10.82`, `openssl-sys` from `0.9.118`, or `openssl-src` from `300.6.1+3.6.3` (for example a move to `0.10.83` / `4.1.0`). |
 | Group D | `issue_1068_group_d_plugin_node_types_are_at_26_6_12` fails if any of the three plugin lockfiles (`plugins/claude`, `plugins/kiro`, `plugins/openclaw`) lacks `node_modules/@types/node` version `26.6.12`, if its lock's `node_modules/typescript` is not `6.0.3`, or if its `package.json` devDependency `@types/node` is not `^26.6.6`. |
 | Disposition record | `issue_1068_disposition_record_names_all_groups` fails if the committed spec is missing a group heading, a disposition row, a required crate/version pairing, an already-current row, an exact guard string, or a required explanation string. |
 | `zstd` guard | `issue_1068_guarded_upgrades_stay_deferred` fails if `zstd`, `zstd-safe`, `zstd-sys`, or `lbug` moves; `python3 scripts/check-zstd-match.py --root .` fails if `zstd-sys` builds a zstd other than the `zstd 1.5.7` bundled by `lbug 0.24.1`, and `python3 -I scripts/test_check_zstd_match.py` covers that script. |
 | `#1031` `tokio` | `issue_1068_guarded_upgrades_stay_deferred` fails if `tokio` is anything other than `1.54.1`. |
 
-A red test on the Task 1 head is the expected pre-landing witness for Group A, Group B, and Group D; it turns green only on the commit that lands the matching group. The guard and disposition tests are green from Task 1 onward and fail on any guard or record drift.
+A red test on the Task 1 head is the expected pre-landing witness for Group A, Group B, and Group D; it turns green only on the commit that lands the matching group. The guard and disposition tests are green from Task 1 onward and fail on any guard or record drift. These assertions pin the current issue #1068 state; future dependency upgrades update the assertions and this record together.
 
 ---
 
