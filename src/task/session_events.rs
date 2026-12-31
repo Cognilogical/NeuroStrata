@@ -920,7 +920,7 @@ fn task_has_event_note(task: &Value, session: &str, event_id: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|entry| {
-            entry.get("session").and_then(Value::as_str) == Some(session)
+            claim::entry_is_from(entry, session)
                 && entry
                     .get("note")
                     .and_then(Value::as_str)
@@ -1023,7 +1023,7 @@ pub(super) fn is_lifecycle_note(note: &str) -> bool {
 fn handoff_note_entry<'a>(task: &'a Value, session: &str, note: &str) -> Option<&'a Value> {
     let untimed = untimed_handoff(note)?;
     task.get("history")?.as_array()?.iter().find(|h| {
-        h.get("session").and_then(Value::as_str) == Some(session)
+        claim::entry_is_from(h, session)
             && h.get("note")
                 .and_then(Value::as_str)
                 .and_then(untimed_handoff)
@@ -1128,7 +1128,7 @@ fn last_activity(
         .into_iter()
         .flatten()
         .filter(|h| {
-            h.get("session").and_then(Value::as_str) == Some(session)
+            claim::entry_is_from(h, session)
                 && h.get("note")
                     .and_then(Value::as_str)
                     .is_some_and(|n| !super::is_automatic_note(h, n))
@@ -1289,7 +1289,7 @@ fn recovered_target(
             .into_iter()
             .flatten()
             .any(|entry| {
-                entry.get("session").and_then(Value::as_str) == Some(session)
+                claim::entry_is_from(entry, session)
                     && entry
                         .get("note")
                         .and_then(Value::as_str)
@@ -1473,8 +1473,14 @@ fn note_ctx(task: &Task, session: &str, note: String) -> Ctx {
     Ctx {
         reason: note,
         extraction_edge_exists: false,
-        actor: task.claim_fields().assignee.unwrap_or(session).to_string(),
-        session: session.to_string(),
+        // The daemon's own entry for the holder's session: its stored name,
+        // else that session's token, never a holder's raw session id.
+        actor: claim::history_actor(
+            &[claim::stored_name(task.payload.metadata.get("task")).as_deref()],
+            Some(session),
+        ),
+        caller_session: Some(session.to_string()),
+        via: None,
     }
 }
 
@@ -1989,7 +1995,12 @@ async fn hand_over_session(
             continue;
         };
         let at = utc(now);
-        let raw_note = format!("session {old} replaced by {new} ({reason})");
+        let token = |s: &str| claim::history_actor(&[], Some(s));
+        let raw_note = format!(
+            "session {} replaced by {} ({reason})",
+            token(old),
+            token(new)
+        );
         let note = redact_into(&raw_note, &mut Vec::new());
         let to = Holder {
             session_id: new.to_string(),
@@ -2043,12 +2054,22 @@ async fn hand_over_session(
             did.failed.push(format!("{}: {e}", task.id));
             continue;
         }
-        did.did
-            .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
+        let mut entry = json!({ "task_id": task.id, "action": "handed_over", "from": old });
+        // A claim the reporter may not sign for still moves, but the
+        // handover writes no session file for it: mark the entry, so a caller
+        // can tell the move was not a full handover (the new session may
+        // still be signed through another claim the same handover moved).
+        // The mark follows the principal rule; it does not report whether a
+        // later folder refresh succeeds.
+        if !may_sign {
+            entry["signed"] = json!(false);
+        }
+        did.did.push(entry);
         // Another principal's handover moves the claim but writes no session
-        // file for it, in the start folder or the claim's own: any write or
-        // refresh there would sign an entry for `new` that names the claim,
-        // whoever wrote it.
+        // file for it, in the start folder or the claim's own: a claim write
+        // would sign an entry for `new` that names the claim, and a refresh in
+        // the folder the claim is recorded for can (when the file already
+        // names it for `new`, or the refresh picks that task).
         if !may_sign {
             if recorded {
                 tracing::warn!(

@@ -274,11 +274,15 @@ impl Drop for LadybugStore {
             crate::util::stderr_line(format_args!("{}", self.checkpoints.close_warning()));
             return;
         }
-        if dirty && let Ok(conn) = Connection::new(&self.db) {
-            // Through the latch, so a failure that latches also turns off
-            // the engine's own checkpoint on close instead of retrying it.
-            if let CheckpointRun::Attempted(Err(e)) = guarded_checkpoint(&conn, &self.checkpoints) {
-                tracing::warn!("LadybugStore drop CHECKPOINT failed: {e}");
+        if dirty {
+            if let Ok(conn) = Connection::new(&self.db) {
+                // Through the latch, so a failure that latches also turns off
+                // the engine's own checkpoint on close instead of retrying it.
+                if let CheckpointRun::Attempted(Err(e)) =
+                    guarded_checkpoint(&conn, &self.checkpoints)
+                {
+                    tracing::warn!("LadybugStore drop CHECKPOINT failed: {e}");
+                }
             }
         }
     }
@@ -399,6 +403,7 @@ mod known_ids;
 mod lexical;
 mod lifecycle;
 mod limits;
+mod link_types;
 mod meaning_ranks;
 mod migration;
 mod normative;
@@ -630,10 +635,11 @@ use self::files::set_linked_files;
 #[cfg(test)]
 use self::files::set_linked_files_batched;
 #[cfg(test)]
-use self::graph_read::RELATED_FETCH_LIMIT;
-#[cfg(test)]
 use self::graph_read::fetch_related_subgraph;
 use self::graph_read::is_active_id;
+
+#[cfg(test)]
+use self::graph_read::RELATED_FETCH_LIMIT;
 #[cfg(test)]
 use self::lexical::LEXICAL_ROWS_PER_TURN;
 #[cfg(test)]
@@ -705,9 +711,13 @@ use self::rows::row_flag_true;
 use self::edges::EdgeCitations;
 use self::edges::EdgeProvenanceSource;
 use self::edges::EdgeReplay;
-#[cfg(test)]
 pub use self::edges::EdgeSpec;
+#[cfg(test)]
+use self::edges::LinkedNode;
+use self::edges::LinkedNodes;
 use self::edges::ProvenancedEdge;
+#[cfg(test)]
+use self::edges::TARGET_LOOKUP_BATCH;
 #[cfg(test)]
 use self::edges::TOPOLOGY_KEYS;
 pub(crate) use self::edges::TRUSTED_VAULT_IMPORT_MARKER;
@@ -721,16 +731,26 @@ use self::edges::declared_target_candidates;
 pub use self::edges::edge_specs;
 use self::edges::emit_write_shape_warning;
 use self::edges::exact_target_in_namespace_exists;
+use self::edges::failed_id_ref;
 pub use self::edges::has_exact_edge_targets;
 #[cfg(test)]
 pub use self::edges::is_legacy_exact_only_vault_row;
 use self::edges::is_trusted_vault_import;
+#[cfg(test)]
+use self::edges::keyed_lookup_query;
+use self::edges::linked_nodes;
+#[cfg(test)]
+use self::edges::linked_nodes_with;
 use self::edges::metadata_claims_vault_provenance;
 #[cfg(test)]
 use self::edges::parse_edge_specs;
 use self::edges::pick_declared_target;
 use self::edges::reconcile_contains_parents_on;
 use self::edges::reconcile_declared_edges_on;
+use self::edges::relation_key;
+use self::edges::resolve_declared_targets;
+#[cfg(test)]
+use self::edges::resolve_declared_targets_with;
 use self::edges::strip_vault_provenance;
 use self::edges::write_shape_warnings;
 #[cfg(test)]
@@ -738,6 +758,7 @@ use self::export::append_suffix;
 #[cfg(test)]
 use self::export::copy_file_bracketed_with;
 pub use self::generations::GenerationScope;
+use self::generations::ListScope;
 use self::generations::NORMATIVE_RELEVANCE_FLOOR;
 use self::generations::active_generation_of;
 use self::generations::active_generation_of_source;
@@ -751,6 +772,7 @@ use self::generations::active_generations_of;
 use self::generations::all_active_generations;
 pub(crate) use self::generations::checked_generations_by_source_of;
 pub(crate) use self::generations::is_active_scoped_row;
+use self::generations::list_rows_in;
 #[cfg(test)]
 use self::generations::publication_phase_barrier;
 pub(crate) use self::generations::row_source_key;
@@ -768,6 +790,9 @@ use self::hygiene::hygiene_repair_chunk;
 use self::hygiene::hygiene_target_resolves;
 use self::hygiene::non_quarantine_predicate;
 use self::hygiene::plan_hygiene_row;
+use self::hygiene::short_id_names_one;
+#[cfg(test)]
+use self::hygiene::short_id_names_one_by;
 use self::identity_marker::MentionSymbolIdCache;
 pub use self::known_ids::KnownIds;
 pub use self::limits::ENGINE_CALLS_FINISHED;
@@ -781,6 +806,10 @@ pub use self::limits::WRITES_ABANDONED;
 #[cfg(test)]
 pub use self::limits::engine_in_flight;
 pub use self::limits::engine_stats;
+use self::link_types::LinkTargets;
+use self::link_types::resolved_link_types;
+#[cfg(test)]
+use self::link_types::resolved_link_types_with;
 use self::migration::db_alias_state;
 #[cfg(test)]
 pub(crate) use self::ontology::OntobugCatalogOnConn;

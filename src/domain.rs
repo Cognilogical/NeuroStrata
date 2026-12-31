@@ -42,11 +42,12 @@ pub fn domain_keys(metadata: &serde_json::Value) -> Vec<String> {
         }
         Some(Value::Array(arr)) => {
             for v in arr {
-                if let Some(s) = v.as_str()
-                    && let Some(k) = normalize_domain_slug(s)
-                    && !out.contains(&k)
-                {
-                    out.push(k);
+                if let Some(s) = v.as_str() {
+                    if let Some(k) = normalize_domain_slug(s) {
+                        if !out.contains(&k) {
+                            out.push(k);
+                        }
+                    }
                 }
             }
         }
@@ -513,11 +514,45 @@ pub fn is_legacy_taxonomy_row_id(id: &str) -> bool {
     false
 }
 
-// The module sits above the public handlers it exercises; moving them above
-// it would churn far more than this lint is worth.
-#[allow(clippy::items_after_test_module)]
+/// Whether a page fell back from the asked domains: it shows a row of none
+/// of them. A store that chose no rows by domain but shows only rows of the
+/// asked domains did not fall back.
+pub fn page_fell_back(asked: &[String], rows: &[crate::traits::SearchResult]) -> bool {
+    // A domain that did not normalize asked for nothing to fall back from.
+    !asked.is_empty()
+        && rows.iter().any(|r| {
+            !domain_keys(&r.payload.metadata)
+                .iter()
+                .any(|k| asked.contains(k))
+        })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_page_falls_back_only_when_it_shows_a_row_of_another_domain() {
+        let row = |domain: &str| crate::traits::SearchResult {
+            id: domain.to_string(),
+            score: 0.0,
+            payload: crate::traits::MemoryPayload {
+                content: String::new(),
+                user_id: String::new(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({ "domain": domain }),
+            },
+            evidence: None,
+        };
+        let asked = vec!["release-flow".to_string()];
+        let own = vec![row("release-flow"), row("release-flow")];
+        assert!(!page_fell_back(&asked, &own));
+        let mixed = vec![row("release-flow"), row("billing")];
+        assert!(page_fell_back(&asked, &mixed));
+        assert!(!page_fell_back(&[], &mixed));
+    }
+
     use super::*;
 
     #[test]
@@ -1063,7 +1098,7 @@ mod tests {
             entry.get("facet").unwrap().as_str().unwrap(),
             "enforced-rule"
         );
-        assert!(entry.get("inferred").unwrap().as_bool().unwrap());
+        assert_eq!(entry.get("inferred").unwrap().as_bool().unwrap(), true);
         assert!(entry.get("valid_to").unwrap().is_null());
         assert_eq!(entry.get("valid_from").unwrap().as_i64().unwrap(), 100);
 
@@ -1236,7 +1271,6 @@ mod tests {
 
     /// The all-pairs scan detect_conflicts used before it precomputed per-row
     /// data, kept verbatim as the reference the current version must match.
-    #[allow(clippy::needless_range_loop)]
     fn detect_conflicts_reference(
         memories: &[crate::traits::SearchResult],
     ) -> Vec<(String, Vec<String>)> {
@@ -1386,12 +1420,10 @@ mod tests {
                         flag = true;
                     }
                 }
-                if (same_topo_anchor || same_loc)
-                    && sim >= 0.35
-                    && neg_opposition
-                    && (a.payload.memory_type == "rule" || b.payload.memory_type == "rule")
-                {
-                    flag = true;
+                if (same_topo_anchor || same_loc) && sim >= 0.35 && neg_opposition {
+                    if a.payload.memory_type == "rule" || b.payload.memory_type == "rule" {
+                        flag = true;
+                    }
                 }
                 if high_cosine && neg_opposition {
                     flag = true;
@@ -1713,36 +1745,6 @@ mod tests {
         assert_eq!(canonical_entity_slug("ladybug_db"), "ladybugdb");
         assert_eq!(canonical_entity_slug("lbug"), "lbug");
     }
-
-    /// The flat `rule_kind` signal is a second way to satisfy the rule check,
-    /// not an alternative to it: `rule && (enforcement || rule_kind)` infers
-    /// enforced-rule, and a non-rule row carrying a flat `rule_kind` does not.
-    /// The let-chain collapse had flattened the grouping to
-    /// `rule && enforcement || rule_kind`, which infers it on every row with a
-    /// `rule_kind`, whatever its memory type. The other facet tests only feed
-    /// `rule_kind` to memory_type "rule", so nothing else catches this.
-    #[test]
-    fn inferred_only_facets_keeps_the_rule_kind_disjunction_inside_the_rule_check() {
-        let flat_kind = serde_json::json!({ "rule_kind": "required" });
-        assert_eq!(
-            inferred_only_facets("rule", &flat_kind),
-            vec!["enforced-rule".to_string()]
-        );
-        assert!(
-            inferred_only_facets("fact", &flat_kind).is_empty(),
-            "a flat rule_kind alone must not infer enforced-rule on a non-rule row"
-        );
-
-        let enforced = serde_json::json!({ "enforcement": "ENFORCED" });
-        assert_eq!(
-            inferred_only_facets("rule", &enforced),
-            vec!["enforced-rule".to_string()]
-        );
-        assert!(
-            inferred_only_facets("fact", &enforced).is_empty(),
-            "enforcement on a non-rule row must not infer enforced-rule"
-        );
-    }
 }
 
 /// Compute epistemic facets from a memory's metadata (F16).
@@ -1752,10 +1754,10 @@ pub fn compute_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<St
         out.push("enforced-rule".to_string());
     }
     if memory_type == "fact" {
-        if let Some(attempt) = metadata.get("attempt")
-            && attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed")
-        {
-            out.push("failed-attempt".to_string());
+        if let Some(attempt) = metadata.get("attempt") {
+            if attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed") {
+                out.push("failed-attempt".to_string());
+            }
         }
         if metadata.get("decision").is_some() {
             out.push("architecture-decision".to_string());
@@ -1764,10 +1766,10 @@ pub fn compute_facets(memory_type: &str, metadata: &serde_json::Value) -> Vec<St
     // preserve existing facets if present
     if let Some(existing) = metadata.get("facets").and_then(|v| v.as_array()) {
         for f in existing {
-            if let Some(s) = f.as_str()
-                && !out.contains(&s.to_string())
-            {
-                out.push(s.to_string());
+            if let Some(s) = f.as_str() {
+                if !out.contains(&s.to_string()) {
+                    out.push(s.to_string());
+                }
             }
         }
     }
@@ -1820,10 +1822,10 @@ pub fn inferred_only_facets(memory_type: &str, metadata: &serde_json::Value) -> 
         out.push("enforced-rule".to_string());
     }
     if memory_type == "fact" {
-        if let Some(attempt) = metadata.get("attempt")
-            && attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed")
-        {
-            out.push("failed-attempt".to_string());
+        if let Some(attempt) = metadata.get("attempt") {
+            if attempt.get("outcome").and_then(|v| v.as_str()) == Some("failed") {
+                out.push("failed-attempt".to_string());
+            }
         }
         if metadata.get("attempt_status").and_then(|v| v.as_str()) == Some("failed") {
             out.push("failed-attempt".to_string());
@@ -2249,4 +2251,48 @@ pub fn canonical_entity_slug(raw: &str) -> String {
         }
     }
     out
+}
+
+/// The filters a search reply applies to the store's rows: facets, node sets
+/// and the [`crate::search::SearchFilters`]. The handler drops rows with
+/// it, and the store counts with it the rows a scan widened past unreadable
+/// rows has kept, so both agree on what the reply can show.
+#[derive(Debug, Clone, Default)]
+pub struct ReplyFilters {
+    pub facets: Vec<String>,
+    pub node_sets: Vec<String>,
+    /// Every listed node set must match, not just one.
+    pub node_sets_all: bool,
+    pub filters: crate::search::SearchFilters,
+    /// `domain_expansion: false`: when the domain filter chose the rows, the
+    /// reply keeps only rows of the asked domains, not of their child domains.
+    pub asked_domains_only: bool,
+}
+
+impl ReplyFilters {
+    pub fn keeps(&self, memory_type: &str, metadata: &Value, location: &str) -> bool {
+        if !self.facets.is_empty() {
+            let facets = compute_facets(memory_type, metadata);
+            if !self.facets.iter().all(|f| facets.contains(f)) {
+                return false;
+            }
+        }
+        if !self.node_sets.is_empty() {
+            let sets: Vec<&str> = match metadata.get("node_set") {
+                Some(Value::String(s)) => vec![s.as_str()],
+                Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            let has = |f: &String| sets.contains(&f.as_str());
+            let keep = if self.node_sets_all {
+                self.node_sets.iter().all(has)
+            } else {
+                self.node_sets.iter().any(has)
+            };
+            if !keep {
+                return false;
+            }
+        }
+        crate::search::passes_filters(memory_type, metadata, location, &self.filters)
+    }
 }

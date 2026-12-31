@@ -567,3 +567,24 @@ fn a_config_path_that_is_a_file_is_refused() {
         .expect_err("a file at the config path must be refused");
     assert!(format!("{err:#}").contains("is not a folder"), "{err:#}");
 }
+
+/// A store set to remove its folder on drop takes its database and its
+/// embedder config folder with it.
+#[tokio::test]
+async fn a_store_removing_its_folder_on_drop_leaves_nothing() {
+    let parent = tempfile::tempdir().expect("tempdir");
+    let dir = parent.path().join("ns-task-x");
+    std::fs::create_dir_all(&dir).expect("folder");
+    let store = LadybugStore::for_testing(dir.join("db"), 4)
+        .expect("open")
+        .removing_dir_on_drop(dir.clone());
+    store.init("global").await.expect("schema");
+    assert_eq!(
+        store.embed_config_dir,
+        dunce::canonicalize(&dir)
+            .expect("canonical")
+            .join("db.embed-config")
+    );
+    drop(store);
+    assert!(!dir.exists(), "the folder goes with the store");
+}

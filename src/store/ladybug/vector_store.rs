@@ -1,15 +1,16 @@
 use super::{
     ActiveGenerations, CheckpointRun, DomainSearchOutcome, DomainSearchRequest, HashMap, HashSet,
-    HybridDomainSearchRequest, LadybugStore, LexicalSearchRequest, MemoryPayload, ProvenancedEdge,
-    QUARANTINE_NAMESPACE, READ_TURN_BUDGET, RelocateOutcome, RowResult, STRUCTURAL_MEMORY_TYPES,
-    SearchInnerRequest, SearchResult, VectorStore, active_generation_of_source,
-    active_generation_snapshot_of, async_trait, bounded, bump_access_count, cypher_float_array,
-    escape_ladybug_string, estimate_bulk_delete_bytes, estimate_edge_targets_bytes,
-    estimate_field_row_bytes, estimate_maintenance_wal_bytes, guarded_checkpoint, is_archived,
-    is_mesh_conflicting, is_retired_at, memory_payload_from_row, parse_metadata_or_warn,
-    raw_distance_row_passes, reconcile_contains_parents_on, reconcile_declared_edges_on,
-    reject_embedded_namespace, reject_quarantine_namespace, search_inner, search_lexical_paged,
-    vector_from_value, write_timeout, write_turn_budget,
+    HybridDomainSearchRequest, LadybugStore, LexicalSearchRequest, ListScope, MemoryPayload,
+    ProvenancedEdge, QUARANTINE_NAMESPACE, READ_TURN_BUDGET, RelocateOutcome, RowResult,
+    STRUCTURAL_MEMORY_TYPES, SearchInnerRequest, SearchResult, VectorStore,
+    active_generation_of_source, active_generation_snapshot_of, async_trait, bounded,
+    bump_access_count, cypher_float_array, escape_ladybug_string, estimate_bulk_delete_bytes,
+    estimate_edge_targets_bytes, estimate_field_row_bytes, estimate_maintenance_wal_bytes,
+    guarded_checkpoint, is_archived, is_mesh_conflicting, is_retired_at, list_rows_in,
+    memory_payload_from_row, parse_metadata_or_warn, raw_distance_row_passes,
+    reconcile_contains_parents_on, reconcile_declared_edges_on, reject_embedded_namespace,
+    reject_quarantine_namespace, search_inner, search_lexical_paged, vector_from_value,
+    write_timeout, write_turn_budget,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -161,6 +162,7 @@ impl VectorStore for LadybugStore {
         let outcome = search_inner(
             self,
             SearchInnerRequest {
+                principal: "admin",
                 namespace,
                 vector,
                 limit,
@@ -171,6 +173,9 @@ impl VectorStore for LadybugStore {
                 query_text: None,
                 exact: true,
                 search_mode: crate::traits::SearchMode::Default,
+                shown: None,
+                keeps: None,
+                asked_domain_keys: None,
             },
         )
         .await?;
@@ -190,8 +195,10 @@ impl VectorStore for LadybugStore {
             domains,
             query_text,
             exact,
+            principal,
         } = request;
         self.search_hybrid_with_domain(HybridDomainSearchRequest {
+            principal,
             namespace,
             vector,
             limit,
@@ -202,6 +209,8 @@ impl VectorStore for LadybugStore {
             query_text,
             exact,
             search_mode: crate::traits::SearchMode::Default,
+            shown: None,
+            keeps: None,
         })
         .await
     }
@@ -418,11 +427,11 @@ impl VectorStore for LadybugStore {
                         continue;
                     }
                     // spent?
-                    if let Some(rf) = metadata_val.get("remaining_fires")
-    && !rf.is_null() && rf.as_i64() == Some(0) {
-
+                    if let Some(rf) = metadata_val.get("remaining_fires") {
+                        if !rf.is_null() && rf.as_i64() == Some(0) {
                             continue;
                         }
+                    }
                 }
 
                 let stored_norm = if is_task_scope {
@@ -585,11 +594,11 @@ impl VectorStore for LadybugStore {
                     if is_retired_at(&metadata_val, now) {
                         continue;
                     }
-                    if let Some(rf) = metadata_val.get("remaining_fires")
-    && !rf.is_null() && rf.as_i64() == Some(0) {
-
+                    if let Some(rf) = metadata_val.get("remaining_fires") {
+                        if !rf.is_null() && rf.as_i64() == Some(0) {
                             continue;
                         }
+                    }
                 }
 
                 out.push(crate::traits::ExactContentCandidate {
@@ -1146,6 +1155,90 @@ impl VectorStore for LadybugStore {
         self.list_rows(namespace, user_id, memory_type, None).await
     }
 
+    /// One store turn and one scan for every pair: the scan costs about the
+    /// same however few rows match, so one scan filtered to all the pairs
+    /// costs about one listing. Each pair's rows are what
+    /// `list(namespace, None, Some(memory_type))` returns: `list_rows_in`
+    /// gives each namespace its own generation filter and dedups and
+    /// shadow-checks each type on its own, as a listing of that type alone
+    /// would (a shadow check per type, only when generation-scoped rows were
+    /// listed; it may run more than one query, as in `list`). A repeated
+    /// pair gets its own copy of the rows.
+    async fn list_typed_pairs(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> Result<Vec<crate::traits::TypedListing>> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect();
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let asked = pairs.clone();
+        let listed = self
+            .with_conn(move |conn| {
+                let pairs = asked;
+                // One scope per namespace, with the distinct types asked of it.
+                // `_quarantine` is reachable only through the explicit recovery
+                // path, as in `list_rows_where`: its pairs get empty listings.
+                let mut scopes: Vec<ListScope> = Vec::new();
+                for (namespace, memory_type) in &pairs {
+                    if namespace == QUARANTINE_NAMESPACE {
+                        continue;
+                    }
+                    let at = match scopes.iter().position(|s| s.namespace == *namespace) {
+                        Some(at) => at,
+                        None => {
+                            scopes.push(ListScope {
+                                namespace: namespace.clone(),
+                                memory_types: Vec::new(),
+                            });
+                            scopes.len() - 1
+                        }
+                    };
+                    if !scopes[at].memory_types.contains(memory_type) {
+                        scopes[at].memory_types.push(memory_type.clone());
+                    }
+                }
+                let listed = list_rows_in(conn, &scopes, Vec::new())?;
+                let namespaces: Vec<String> = scopes.into_iter().map(|s| s.namespace).collect();
+                Ok((namespaces, listed))
+            })
+            .await?;
+        // Split the rows per pair after the turn is released. Each row moves
+        // to its pair's listing; only a repeated pair copies an earlier one.
+        let (namespaces, listed) = listed;
+        let mut by_pair: HashMap<(String, String), Vec<SearchResult>> = HashMap::new();
+        for (namespace, rows) in namespaces.into_iter().zip(listed) {
+            for row in rows {
+                by_pair
+                    .entry((namespace.clone(), row.payload.memory_type.clone()))
+                    .or_default()
+                    .push(row);
+            }
+        }
+        let mut out: Vec<crate::traits::TypedListing> = Vec::with_capacity(pairs.len());
+        for (namespace, memory_type) in pairs {
+            let key = (namespace, memory_type);
+            let rows = match by_pair.remove(&key) {
+                Some(rows) => rows,
+                None => out
+                    .iter()
+                    .find(|l| l.namespace == key.0 && l.memory_type == key.1)
+                    .map(|l| l.rows.clone())
+                    .unwrap_or_default(),
+            };
+            let (namespace, memory_type) = key;
+            out.push(crate::traits::TypedListing {
+                namespace,
+                memory_type,
+                rows,
+            });
+        }
+        Ok(out)
+    }
+
     async fn list_pinned(&self, namespace: &str) -> Result<Vec<SearchResult>> {
         self.list_rows(namespace, None, None, Some("pinned")).await
     }
@@ -1361,14 +1454,14 @@ impl VectorStore for LadybugStore {
                 .or_default()
                 .push(id.clone());
             for namespace in &namespaces {
-                if let Some(aliased) = self.resolve_legacy_alias(namespace, id).await?
-                    && aliased != *id
-                {
-                    requested_for
-                        .entry(aliased.clone())
-                        .or_default()
-                        .push(id.clone());
-                    lookup_ids.push(aliased);
+                if let Some(aliased) = self.resolve_legacy_alias(namespace, id).await? {
+                    if aliased != *id {
+                        requested_for
+                            .entry(aliased.clone())
+                            .or_default()
+                            .push(id.clone());
+                        lookup_ids.push(aliased);
+                    }
                 }
             }
         }

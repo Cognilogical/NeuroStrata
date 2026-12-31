@@ -8,5 +8,6 @@ mod declaration_resolution;
 mod known_ids;
 mod provenance;
 mod support;
+mod targets_together;
 mod vocabulary;
 mod write_shape;

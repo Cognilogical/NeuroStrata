@@ -97,9 +97,9 @@ async fn open_store() -> (tempfile::TempDir, Arc<dyn VectorStore>) {
         std::env::set_var(
             "NEUROSTRATA_TEST_BUFFER_POOL_SIZE",
             (384u64 << 20).to_string(),
-        );
-        std::env::set_var("NEUROSTRATA_TEST_MAX_DB_SIZE", (8u64 << 30).to_string());
+        )
     };
+    unsafe { std::env::set_var("NEUROSTRATA_TEST_MAX_DB_SIZE", (8u64 << 30).to_string()) };
     let tmp = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn VectorStore> =
         Arc::new(crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"));

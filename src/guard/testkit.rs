@@ -44,12 +44,18 @@ pub struct MockStore {
     rows: Mutex<Vec<Row>>,
     /// Toggle to make search/search_with_domain return an error.
     search_fails: Mutex<bool>,
+    /// Toggle to make `search_with_domain` leave `principal` unread, like a
+    /// store that does not check the reader.
+    search_ignores_reader: Mutex<bool>,
     /// Toggle to make `get` return an error.
     get_fails: Mutex<bool>,
     /// `get_many` fails when asked for exactly these namespaces, in order.
     get_many_fails_for: Mutex<Option<Vec<String>>>,
     /// The listing that fails, how, and how many more times.
     list_failure: Mutex<Option<(String, String, ListFailure, usize)>>,
+    /// A `(namespace, memory_type)` listing `list_typed_pairs` leaves out of
+    /// its answer, as an incomplete store answer would.
+    typed_pair_omitted: Mutex<Option<(String, String)>>,
     /// Track which (namespace, id) pairs have had increment_access_count called.
     incremented_ids: Mutex<Vec<(String, String)>>,
     /// How many times `list_namespaces` was called. Handlers that must reject
@@ -112,9 +118,11 @@ impl MockStore {
         Self {
             rows: Mutex::new(Vec::new()),
             search_fails: Mutex::new(false),
+            search_ignores_reader: Mutex::new(false),
             get_fails: Mutex::new(false),
             get_many_fails_for: Mutex::new(None),
             list_failure: Mutex::new(None),
+            typed_pair_omitted: Mutex::new(None),
             incremented_ids: Mutex::new(Vec::new()),
             list_namespaces_calls: AtomicUsize::new(0),
             upsert_calls: AtomicUsize::new(0),
@@ -283,6 +291,13 @@ impl MockStore {
             .clone()
     }
 
+    /// Make `list_typed_pairs` leave the `(namespace, memory_type)` listing
+    /// out of its answer.
+    pub(crate) fn omit_typed_pair(&self, namespace: &str, memory_type: &str) {
+        *self.typed_pair_omitted.lock().expect("mock store lock") =
+            Some((namespace.to_string(), memory_type.to_string()));
+    }
+
     /// Make the next `times` listings of `memory_type` in `namespace` fail.
     /// An empty `memory_type` fails the untyped listings (all types).
     pub(crate) fn fail_list(
@@ -298,6 +313,11 @@ impl MockStore {
             failure,
             times,
         ));
+    }
+
+    /// Configure whether `search_with_domain` leaves `principal` unread.
+    pub(crate) fn set_search_ignores_reader(&self, ignores: bool) {
+        *self.search_ignores_reader.lock().expect("mock store lock") = ignores;
     }
 
     /// Configure whether `search` and `search_with_domain` should fail.
@@ -389,6 +409,45 @@ impl VectorStore for MockStore {
             .collect())
     }
 
+    /// Rows whose content holds a query word, as a lexical index would find
+    /// them; `set_search_ignores_reader` hands them back unchecked too.
+    async fn search_lexical(
+        &self,
+        request: crate::traits::LexicalSearchRequest<'_>,
+    ) -> Result<crate::traits::LexicalSearchOutcome> {
+        let words: Vec<String> = request
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let ignores_reader = *self.search_ignores_reader.lock().expect("mock store lock");
+        let rows = self.rows.lock().expect("mock store lock");
+        let results: Vec<SearchResult> = rows
+            .iter()
+            .filter(|r| r.namespace == request.namespace)
+            .filter(|r| {
+                let content = r.payload.content.to_lowercase();
+                words.iter().any(|w| content.contains(w.as_str()))
+            })
+            .filter(|r| {
+                ignores_reader
+                    || crate::rebac::can_read_memory(
+                        request.principal,
+                        &r.payload.user_id,
+                        &r.payload.metadata,
+                    )
+            })
+            .take(request.limit)
+            .map(|r| SearchResult {
+                id: r.id.clone(),
+                score: 0.0,
+                payload: r.payload.clone(),
+                evidence: None,
+            })
+            .collect();
+        Ok(crate::traits::LexicalSearchOutcome::new(results, false))
+    }
+
     async fn search_with_domain(
         &self,
         request: DomainSearchRequest<'_>,
@@ -397,6 +456,7 @@ impl VectorStore for MockStore {
             namespace,
             domains,
             limit,
+            principal,
             ..
         } = request;
         if *self.search_fails.lock().expect("mock store lock") {
@@ -415,7 +475,17 @@ impl VectorStore for MockStore {
         let mut all_primaries = Vec::new();
         let mut filtered_primaries = Vec::new();
 
-        for r in rows.iter().filter(|r| r.namespace == namespace) {
+        // Like a real store, rows the principal may not read take no slot.
+        let ignores_reader = *self.search_ignores_reader.lock().expect("mock store lock");
+        let readable = |r: &&Row| {
+            ignores_reader
+                || crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+        };
+        for r in rows
+            .iter()
+            .filter(|r| r.namespace == namespace)
+            .filter(readable)
+        {
             // Domain filter check: happens BEFORE we consider the row for the filtered set.
             // The domain_keys set is already normalized (lowercase-kebab).
             let domain_match = if domain_keys.is_empty() {
@@ -480,6 +550,7 @@ impl VectorStore for MockStore {
             results: chosen_primaries,
             mode,
             incomplete: false,
+            window_filled: false,
         })
     }
 
@@ -644,6 +715,35 @@ impl VectorStore for MockStore {
                 evidence: None,
             })
             .collect())
+    }
+
+    /// The trait default, one `list` per pair, less the pair
+    /// `omit_typed_pair` names.
+    async fn list_typed_pairs(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> Result<Vec<crate::traits::TypedListing>> {
+        let omitted = self
+            .typed_pair_omitted
+            .lock()
+            .expect("mock store lock")
+            .clone();
+        let mut out = Vec::with_capacity(pairs.len());
+        for &(namespace, memory_type) in pairs {
+            let rows = self.list(namespace, None, Some(memory_type)).await?;
+            if omitted
+                .as_ref()
+                .is_some_and(|(n, t)| n == namespace && t == memory_type)
+            {
+                continue;
+            }
+            out.push(crate::traits::TypedListing {
+                namespace: namespace.to_string(),
+                memory_type: memory_type.to_string(),
+                rows,
+            });
+        }
+        Ok(out)
     }
 
     async fn list(

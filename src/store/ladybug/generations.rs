@@ -1,5 +1,6 @@
 use super::ActiveGenerations;
 use super::Connection;
+use super::EdgeSpec;
 use super::HYGIENE_EDGE_KEYS;
 use super::HashMap;
 use super::HashSet;
@@ -7,6 +8,7 @@ use super::HygieneRow;
 use super::HygieneTarget;
 use super::HygieneWrite;
 use super::LadybugStore;
+use super::LinkTargets;
 use super::MemoryPayload;
 use super::PrefetchedView;
 use super::QUARANTINE_NAMESPACE;
@@ -34,8 +36,12 @@ use super::parse_metadata_or_warn;
 use super::plan_hygiene_row;
 use super::reject_embedded_namespace;
 use super::reject_quarantine_namespace;
-use super::resolve_target_on_write;
+use super::relation_key;
+use super::resolve_declared_targets;
+use super::resolved_link_types;
+use super::short_id_names_one;
 use super::split_scoped_id;
+use super::table_exists_checked;
 
 impl ActiveGenerations {
     #[cfg(test)]
@@ -455,14 +461,14 @@ impl LadybugStore {
                             &format!("{}", row[1]),
                             "metadata",
                         );
-                        if let Some(source) = row_source_key(&metadata)
-    && !source.is_empty() {
-
+                        if let Some(source) = row_source_key(&metadata) {
+                            if !source.is_empty() {
                                 by_source
                                     .entry(source.to_string())
                                     .or_default()
                                     .insert(generation);
                             }
+                        }
                     }
                 }
                 Ok((generations, by_source))
@@ -525,11 +531,11 @@ impl LadybugStore {
         for (source, active, previous) in &pointers {
             if *previous > 0 {
                 retained.insert(*previous);
-            } else if let Some(history) = by_source.get(source)
-                && let Some(generation) = history.range(..*active).next_back()
-            {
-                retained.insert(*generation);
-                backfill.push((source.clone(), *generation));
+            } else if let Some(history) = by_source.get(source) {
+                if let Some(generation) = history.range(..*active).next_back() {
+                    retained.insert(*generation);
+                    backfill.push((source.clone(), *generation));
+                }
             }
         }
         // Persist the recovered targets before deleting, with a CAS on
@@ -601,8 +607,8 @@ impl LadybugStore {
                 continue;
             }
             match crate::parser::ingest::split_scoped_id(&m.id) {
-                Some((_, generation_no, _)) => {
-                    if !gens.is_empty() && !gens.contains(&generation_no) {
+                Some((_, generation, _)) => {
+                    if !gens.is_empty() && !gens.contains(&generation) {
                         continue;
                     }
                 }
@@ -621,10 +627,10 @@ impl LadybugStore {
         let gens = self.active_generations_public(namespace).await?;
         {
             let guard = self.mention_symbol_ids.read().await;
-            if let Some((cached_gens, vec)) = guard.get(namespace)
-                && *cached_gens == gens
-            {
-                return Ok(vec.clone());
+            if let Some((cached_gens, vec)) = guard.get(namespace) {
+                if *cached_gens == gens {
+                    return Ok(vec.clone());
+                }
             }
         }
         // Only a complete list is cached: a busy read must not replace a good
@@ -644,101 +650,64 @@ impl LadybugStore {
 
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
-            // Collect active memory ids + metadata.
+            // Ids of the memories that are neither archived nor retired, and the
+            // links they declare.
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' RETURN m.id, m.metadata",
                 escape_ladybug_string(&namespace)
             );
-            let res = conn.query(&query)?;
-            let mut rows: Vec<(String, String)> = Vec::new();
             let now = chrono::Utc::now().timestamp();
-            for row in res {
+            let mut known_ids = std::collections::BTreeSet::new();
+            let mut declared: Vec<(String, EdgeSpec)> = Vec::new();
+            for row in conn.query(&query)? {
                 let row = row.row_result()?;
-                let id = if let lbug::Value::String(s) = &row[0] {
-                    s.clone()
-                } else {
+                let (lbug::Value::String(id), lbug::Value::String(meta)) = (&row[0], &row[1])
+                else {
                     continue;
                 };
-                let meta = if let lbug::Value::String(s) = &row[1] {
-                    s.clone()
-                } else {
-                    continue;
-                };
-                let parsed_meta: serde_json::Value =
-                    serde_json::from_str(&meta).unwrap_or(serde_json::json!({}));
-                if is_archived(&parsed_meta) || is_retired_at(&parsed_meta, now) {
-                    continue;
-                }
-                rows.push((id, meta));
-            }
-
-            let mut known_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for (id, _) in &rows {
-                known_ids.insert(id.clone());
-            }
-
-            let mut out: Vec<serde_json::Value> = Vec::new();
-            for (declaring_id, meta_str) in &rows {
                 let meta: serde_json::Value =
-                    serde_json::from_str(meta_str).unwrap_or(serde_json::json!({}));
-                // Skip registry rows.
-                if meta.get("domain_registry").is_some() {
+                    serde_json::from_str(meta).unwrap_or(serde_json::json!({}));
+                if is_archived(&meta) || is_retired_at(&meta, now) {
                     continue;
                 }
-                let specs = edge_specs(&meta);
-                for spec in specs {
-                    let mut resolution = if spec
-                        .target_id
-                        .contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                    {
-                        match exact_target_exists(conn, &spec.target_id) {
-                            Ok(true) => {
-                                crate::traits::TargetResolution::Resolved(spec.target_id.clone())
-                            }
-                            Ok(false) => {
-                                if let Some(stripped) = spec.target_id.strip_prefix(&format!(
-                                    "{}{}",
-                                    namespace,
-                                    crate::parser::ingest::NAMESPACE_SEPARATOR
-                                )) {
-                                    resolve_target_on_write(conn, &namespace, stripped)
-                                } else {
-                                    crate::traits::TargetResolution::Missing
-                                }
-                            }
-                            Err(e) => crate::traits::TargetResolution::Failed(e.to_string()),
-                        }
-                    } else {
-                        resolve_target_on_write(conn, &namespace, &spec.target_id)
-                    };
-                    // Unambiguous prefix resolution for short (>=7 char) IDs.
-                    if matches!(resolution, crate::traits::TargetResolution::Missing)
-                        && spec.target_id.len() >= 7
-                    {
-                        let matches: Vec<String> = known_ids
-                            .iter()
-                            .filter(|id| id.starts_with(&spec.target_id))
-                            .cloned()
-                            .collect();
-                        if matches.len() == 1 {
-                            resolution =
-                                crate::traits::TargetResolution::Resolved(matches[0].clone());
-                        }
-                    }
-                    let reason = match resolution {
-                        crate::traits::TargetResolution::Missing => "missing",
-                        crate::traits::TargetResolution::Ambiguous(_) => "ambiguous",
-                        crate::traits::TargetResolution::Failed(_) => "unresolvable",
-                        crate::traits::TargetResolution::Resolved(_) => continue,
-                    };
-                    out.push(serde_json::json!({
-                        "rel_type": spec.rel_type,
-                        "declaring_id": declaring_id,
-                        "declaration_index": spec.declaration_index,
-                        "declared_target": spec.target_id,
-                        "reason": reason,
-                    }));
+                known_ids.insert(id.clone());
+                // Skip registry rows.
+                if meta.get("domain_registry").is_none() {
+                    declared.extend(edge_specs(&meta).into_iter().map(|spec| (id.clone(), spec)));
                 }
+            }
+
+            let active_gen = link_check_generation(conn, &namespace);
+            let resolutions = resolve_declared_targets(
+                conn,
+                &namespace,
+                active_gen,
+                declared.iter().map(|(_, spec)| spec.target_id.as_str()),
+            );
+            let mut out: Vec<serde_json::Value> = Vec::new();
+            for (declaring_id, spec) in &declared {
+                let target = spec.target_id.as_str();
+                let reason = match &resolutions[target] {
+                    crate::traits::TargetResolution::Resolved(_) => continue,
+                    // When ordinary resolution found nothing, a short id still counts if
+                    // it is the start of exactly one known id. Known ids are the rows
+                    // read above: string id, string metadata, not archived or retired.
+                    crate::traits::TargetResolution::Missing
+                        if short_id_names_one(&known_ids, target) =>
+                    {
+                        continue;
+                    }
+                    crate::traits::TargetResolution::Missing => "missing",
+                    crate::traits::TargetResolution::Ambiguous(_) => "ambiguous",
+                    crate::traits::TargetResolution::Failed(_) => "unresolvable",
+                };
+                out.push(serde_json::json!({
+                    "rel_type": spec.rel_type,
+                    "declaring_id": declaring_id,
+                    "declaration_index": spec.declaration_index,
+                    "declared_target": target,
+                    "reason": reason,
+                }));
             }
             // Sort by (rel_type, declaring_id, declaration_index, declared_target, reason).
             out.sort_by(|a, b| {
@@ -833,126 +802,8 @@ impl LadybugStore {
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(Vec::new());
         }
-        self.with_conn(move |conn| {
-            let safe_ns = escape_ladybug_string(&namespace);
-
-            // The active generations for this namespace, resolved per source so a
-            // row is validated against the source that owns it (not just any
-            // active generation in the namespace). Read once per search.
-            let (by_source, active_set, max_code_gen) =
-                checked_generations_by_source_of(conn, &namespace)?;
-
-            let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
-
-            let filtered = !conditions.is_empty();
-            let mut where_parts = vec![format!("m.namespace = '{}'", safe_ns)];
-            where_parts.extend(conditions);
-            let where_clause = where_parts.join(" AND ");
-
-            let query = format!("MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", where_clause);
-
-            let result = conn.query(&query)?;
-            let mut results = Vec::new();
-
-            for row in result {
-                let row = row.row_result()?;
-                let id: String = format!("{}", row[0]);
-                let content: String = format!("{}", row[1]);
-                let uid: String = format!("{}", row[2]);
-                let memory_type: String = format!("{}", row[3]);
-                let agent_name: String = format!("{}", row[4]);
-                let location: String = format!("{}", row[5]);
-                let location_lines: String = format!("{}", row[6]);
-                let metadata_str: String = format!("{}", row[7]);
-
-                let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
-
-                // Wave 2.1 row filter: same generation-scoped reachability the
-                // search path applies, so diagnostics never see superseded rows.
-                if is_active_scoped_row(
-                    &id,
-                    &namespace,
-                    &memory_type,
-                    &metadata_val,
-                    &by_source,
-                    &active_set,
-                    max_code_gen,
-                ).is_none() {
-                    continue;
-                }
-
-                let sr = SearchResult {
-                    id: id.clone(),
-                    score: 0.0,
-                    payload: MemoryPayload {
-                        content,
-                        user_id: uid,
-                        memory_type,
-                        agent_name: Some(agent_name),
-                        location,
-                        location_lines,
-                        metadata: metadata_val,
-                    },
-                    evidence: None,
-                };
-
-                // Dedup by bare_id across generations: keep the highest
-                // generation for each logical id. Unscoped rows (bare_id_of
-                // returns None) are never deduped.
-                if let Some(bare) = bare_id_of(&id) {
-                    let generation_no = split_scoped_id(&id)
-                        .map(|(_, g, _)| g)
-                        .unwrap_or(0);
-                    match best_by_bare.get(&bare) {
-                        Some(&(existing_gen, idx)) if generation_no > existing_gen => {
-                            results[idx] = sr.clone();
-                            best_by_bare.insert(bare, (generation_no, idx));
-                        }
-                        Some(_) => {
-                            // existing entry has higher or equal gen; skip.
-                            continue;
-                        }
-                        None => {
-                            let idx = results.len();
-                            best_by_bare.insert(bare, (generation_no, idx));
-                            results.push(sr);
-                        }
-                    }
-                } else {
-                    results.push(sr);
-                }
-            }
-
-            // The filter ran before the dedup above, so a row can survive it
-            // while a newer active generation of the same bare id, the row the
-            // unfiltered list keeps, did not. Drop those rows: a filtered list
-            // is the unfiltered list's rows that match, never a shadowed one.
-            if filtered && !best_by_bare.is_empty() {
-                let shadowed = bare_ids_with_a_newer_active_twin(
-                    conn,
-                    &namespace,
-                    &best_by_bare,
-                    &by_source,
-                    &active_set,
-                    max_code_gen,
-                )?;
-                if !shadowed.is_empty() {
-                    let drop: HashSet<usize> = shadowed
-                        .iter()
-                        .filter_map(|bare| best_by_bare.get(bare).map(|&(_, idx)| idx))
-                        .collect();
-                    results = results
-                        .into_iter()
-                        .enumerate()
-                        .filter(|(idx, _)| !drop.contains(idx))
-                        .map(|(_, row)| row)
-                        .collect();
-                }
-            }
-
-            Ok(results)
-        })
-        .await
+        self.with_conn(move |conn| list_rows_on(conn, &namespace, conditions))
+            .await
     }
 
     /// Repairs row shape and dangling refs.
@@ -1207,10 +1058,48 @@ impl LadybugStore {
     }
 
     /// Advisory shape warnings for every row in the namespace (F18). Never blocks.
-    pub async fn shape_warnings(&self, namespace: &str) -> Result<Vec<serde_json::Value>> {
+    #[cfg(test)]
+    pub(super) async fn shape_warnings(&self, namespace: &str) -> Result<Vec<serde_json::Value>> {
         let rows = self.list(namespace, None, None).await?;
-        let mut out = Vec::new();
+        self.shape_warnings_for(namespace, &rows).await
+    }
+
+    /// `shape_warnings` for a caller that already listed the namespace.
+    pub(crate) async fn shape_warnings_for(
+        &self,
+        namespace: &str,
+        rows: &[SearchResult],
+    ) -> Result<Vec<serde_json::Value>> {
+        // The links each row declares, read by `edge_specs` as the broken-link
+        // check reads them: the metadata key, the relation, and the target as
+        // written. A blank target, or a qualified one with an empty half, is
+        // no link to either check.
+        let links = |row: &SearchResult| {
+            edge_specs(&row.payload.metadata)
+                .into_iter()
+                .filter_map(|spec| {
+                    relation_key(spec.rel_type).map(|key| (key, spec.rel_type, spec.target_id))
+                })
+                .collect::<Vec<_>>()
+        };
+        // Each row's links are read once, in a loop that yields as the one
+        // below does, and reused there.
+        let mut row_links = Vec::with_capacity(rows.len());
         for r in rows {
+            tokio::task::yield_now().await;
+            row_links.push(links(r));
+        }
+        let targets = row_links
+            .iter()
+            .flatten()
+            .map(|(_, _, target)| target.clone())
+            .collect();
+        let LinkTargets { types, unread } = self.link_target_types(namespace, targets).await?;
+        let mut out = Vec::new();
+        for (r, links) in rows.iter().zip(row_links) {
+            // Nothing below awaits, so give other tasks on this worker a turn
+            // before each row; a yield is cheap next to the validation.
+            tokio::task::yield_now().await;
             // shacl validate
             for v in crate::rdf::validate_memory(&r.payload) {
                 out.push(serde_json::json!({
@@ -1220,57 +1109,82 @@ impl LadybugStore {
                 }));
             }
             // edge endpoint roles
-            let source_type = r.payload.memory_type.clone();
-            let meta = r.payload.metadata.clone();
-            for (key, rel_type) in [
-                ("related_to", "RELATES_TO"),
-                ("contained_by", "CONTAINS"),
-                ("governs", "GOVERNS"),
-                ("extracted_from", "EXTRACTED_FROM"),
-                ("depends_on", "DEPENDS_ON"),
-            ] {
-                if let Some(arr) = meta.get(key).and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(target) = item.as_str() {
-                            // resolve target namespace
-                            let (ns, tid) =
-                                if target.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
-                                    let pos = target
-                                        .find(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                                        .unwrap();
-                                    let ns = &target[..pos];
-                                    let id = &target
-                                        [pos + crate::parser::ingest::NAMESPACE_SEPARATOR.len()..];
-                                    (ns.to_string(), id.to_string())
-                                } else {
-                                    (namespace.to_string(), target.to_string())
-                                };
-                            // A target that does not exist contributes no
-                            // warning, but a read that failed -- a busy turn
-                            // above all -- must not be read as "no target".
-                            let Some((_, tpayload)) = self.get(&ns, &tid).await? else {
-                                continue;
-                            };
-                            let target_type = tpayload.memory_type;
-                            if !crate::rdf::shacl::endpoint_role_allowed(
-                                rel_type,
-                                &source_type,
-                                &target_type,
-                            ) {
-                                out.push(serde_json::json!({
-                                    "id": r.id,
-                                    "field": format!("metadata.{}", key),
-                                    "why": format!("endpoint role mismatch: {} (source={} target={})", rel_type, source_type, target_type),
-                                }));
-                            }
-                        }
-                    }
+            let source_type = &r.payload.memory_type;
+            for (key, rel_type, target) in links {
+                // A target that could not be resolved, or whose type could
+                // not be read, gets its own warning; the rest of the report
+                // stands.
+                if let Some(why) = unread.get(&target) {
+                    out.push(serde_json::json!({
+                        "id": r.id,
+                        "field": format!("metadata.{}", key),
+                        "why": why,
+                    }));
+                    continue;
+                }
+                // A missing or ambiguous target contributes no warning. The
+                // broken-link check reports it, except a missing short id (at
+                // least 7 bytes, the start of exactly one known id) and a
+                // link of a row it does not read: archived, retired or
+                // registry rows. This check judges every row it is given.
+                let Some(target_type) = types.get(&target) else {
+                    continue;
+                };
+                if !crate::rdf::shacl::endpoint_role_allowed(rel_type, source_type, target_type) {
+                    out.push(serde_json::json!({
+                        "id": r.id,
+                        "field": format!("metadata.{}", key),
+                        "why": format!("endpoint role mismatch: {} (source={} target={})", rel_type, source_type, target_type),
+                    }));
                 }
             }
         }
         Ok(out)
     }
 
+    /// The memory type of each declared target that resolves, keyed by the
+    /// target as written. Targets resolve by the same rules as the broken-link
+    /// check (`dangling_edges`), so against the same stored rows both checks
+    /// judge the same row. Each check reads in its own store turn, so a
+    /// generation published between two calls can change what they read. A
+    /// target that is missing or ambiguous has no type here. A target whose
+    /// resolution failed (a failed generation read included), or a resolved
+    /// target whose type cannot be read, is in `unread` with the reason. Only
+    /// the store turn itself failing fails the call. The short-id rule is not
+    /// applied: it only keeps a link off the broken list and names no row,
+    /// and a write makes no edge for it.
+    ///
+    /// Quarantine rows are never found. Nothing to read takes no turn, so
+    /// when no row of the list declares a link, a busy store cannot hold up
+    /// the warnings. One row that does link makes the read wait for the turn.
+    /// Resolution and the type read share that one turn.
+    pub(super) async fn link_target_types(
+        &self,
+        namespace: &str,
+        targets: std::collections::BTreeSet<String>,
+    ) -> Result<LinkTargets> {
+        // `#8`: quarantine has no graph to judge, as in `dangling_edges`.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(LinkTargets::default());
+        }
+        // Nothing to read takes no turn. Every target, however it is
+        // spelled, resolves as in `dangling_edges`.
+        if targets.is_empty() {
+            return Ok(LinkTargets::default());
+        }
+        let namespace = namespace.to_string();
+        self.with_conn(move |conn| {
+            let active_gen = link_check_generation(conn, &namespace);
+            let resolutions = resolve_declared_targets(
+                conn,
+                &namespace,
+                active_gen,
+                targets.iter().map(String::as_str),
+            );
+            Ok(resolved_link_types(conn, resolutions))
+        })
+        .await
+    }
     /// Advisory ontology warnings for a namespace (F21). Never blocks.
     pub async fn ontology_warnings(&self, namespace: &str) -> Vec<serde_json::Value> {
         // `#8`: quarantine rows are not tenant facts to validate.
@@ -1278,6 +1192,26 @@ impl LadybugStore {
             return Vec::new();
         }
         crate::ontology_grounding::ontology_warnings(self, namespace).await
+    }
+}
+
+/// The namespace's latest active generation, for the link checks, by the
+/// write path's rule (`active_generation_of`): a NULL or non-positive pointer
+/// is skipped, the highest valid one counts, and none reads as 0. A store with
+/// no `IngestGeneration` table reads as 0 too. Any other read failure is
+/// returned, so the targets that need the generation are reported.
+pub(super) fn link_check_generation(
+    conn: &Connection,
+    namespace: &str,
+) -> std::result::Result<u64, String> {
+    match active_generations_checked(conn, namespace) {
+        Ok(gens) => Ok(gens.into_iter().max().unwrap_or(0)),
+        // The catalog says whether the table is there, in the same turn; a
+        // failed probe keeps the read's own error.
+        Err(error) => match table_exists_checked(conn, "IngestGeneration") {
+            Ok(false) => Ok(0),
+            _ => Err(format!("{error:#}")),
+        },
     }
 }
 
@@ -1309,10 +1243,10 @@ pub(super) fn active_generation_of(conn: &Connection, namespace: &str) -> u64 {
                         return 0;
                     }
                 };
-                if let Ok(g) = format!("{}", row[0]).parse::<i64>()
-                    && g > 0
-                {
-                    latest = latest.max(g as u64);
+                if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
+                    if g > 0 {
+                        latest = latest.max(g as u64);
+                    }
                 }
             }
             latest
@@ -1505,10 +1439,10 @@ pub(super) fn all_active_generations(
                 } else {
                     continue;
                 };
-                if let Ok(g) = format!("{}", row[1]).parse::<i64>()
-                    && g > 0
-                {
-                    pairs.insert((ns, g as u64));
+                if let Ok(g) = format!("{}", row[1]).parse::<i64>() {
+                    if g > 0 {
+                        pairs.insert((ns, g as u64));
+                    }
                 }
             }
         }
@@ -1546,11 +1480,10 @@ fn bare_ids_with_a_newer_active_twin(
         for row in conn.query(&query)? {
             let row = row.row_result()?;
             let id = format!("{}", row[0]);
-            if let Some((ns, generation, bare)) = split_scoped_id(&id)
-                && ns == namespace
-                && kept.get(&bare).is_some_and(|&(g, _)| generation > g)
-            {
-                shadowed.insert(bare);
+            if let Some((ns, generation, bare)) = split_scoped_id(&id) {
+                if ns == namespace && kept.get(&bare).is_some_and(|&(g, _)| generation > g) {
+                    shadowed.insert(bare);
+                }
             }
         }
         return Ok(shadowed);
@@ -1590,9 +1523,10 @@ fn bare_ids_with_a_newer_active_twin(
                 max_code_gen,
             )
             .is_some()
-                && let Some(bare) = bare_id_of(&id)
             {
-                shadowed.insert(bare);
+                if let Some(bare) = bare_id_of(&id) {
+                    shadowed.insert(bare);
+                }
             }
         }
     }
@@ -1614,14 +1548,14 @@ pub(crate) fn checked_generations_by_source_of(
     for row in conn.query(&query)? {
         let row = row.row_result()?;
         let source_key = format!("{}", row[0]);
-        let generation_no = match format!("{}", row[1]).parse::<i64>() {
+        let generation = match format!("{}", row[1]).parse::<i64>() {
             Ok(g) if g > 0 => g,
             _ => continue,
         };
-        by_source.insert(source_key.clone(), generation_no);
-        active_set.insert(generation_no);
+        by_source.insert(source_key.clone(), generation);
+        active_set.insert(generation);
         if source_key != "docs" {
-            max_non_doc = Some(max_non_doc.unwrap_or(0).max(generation_no));
+            max_non_doc = Some(max_non_doc.unwrap_or(0).max(generation));
         }
     }
     Ok((by_source, active_set, max_non_doc))
@@ -1672,7 +1606,7 @@ fn ingest_pointers_of(conn: &Connection, namespace: &str) -> Result<Vec<(String,
 ///   namespace set. `doc_section` rows fall back to the namespace's `docs`
 ///   pointer (or any active doc generation when no pointer exists).
 /// - Deduplication of equal `bare_id` across active generations (keep highest
-///   `gen`) is the caller's job; this predicate is stateless per row.
+///   `generation`) is the caller's job; this predicate is stateless per row.
 pub(crate) fn is_active_scoped_row(
     id: &str,
     namespace: &str,
@@ -1702,14 +1636,14 @@ fn is_active_scoped_row_with_source(
     active_set: &std::collections::HashSet<i64>,
     _max_non_doc_gen: Option<i64>,
 ) -> Option<String> {
-    let Some((scoped_ns, generation_no, _bare_id)) = split_scoped_id(id) else {
+    let Some((scoped_ns, generation, _bare_id)) = split_scoped_id(id) else {
         // Unscoped (normative or legacy): always reachable.
         return Some(id.to_string());
     };
     if scoped_ns != namespace {
         return None;
     }
-    let gen_i = generation_no as i64;
+    let gen_i = generation as i64;
     if by_source.is_empty() && active_set.is_empty() {
         // No generation table entries yet: nothing is superseded.
         return Some(id.to_string());
@@ -1752,10 +1686,10 @@ fn previous_generations_of(
     let mut gens = std::collections::HashSet::new();
     for row in conn.query(&query)? {
         let row = row.row_result()?;
-        if let Ok(g) = format!("{}", row[0]).parse::<i64>()
-            && g > 0
-        {
-            gens.insert(g as u64);
+        if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
+            if g > 0 {
+                gens.insert(g as u64);
+            }
         }
     }
     Ok(gens)
@@ -1835,10 +1769,10 @@ fn staging_generations_at(
             continue;
         }
         for index in [0usize, 1usize] {
-            if let Ok(g) = format!("{}", row[index]).parse::<i64>()
-                && g > 0
-            {
-                gens.insert(g as u64);
+            if let Ok(g) = format!("{}", row[index]).parse::<i64>() {
+                if g > 0 {
+                    gens.insert(g as u64);
+                }
             }
         }
     }
@@ -1892,4 +1826,226 @@ pub(super) fn active_generation_of_source(
             0
         }
     }
+}
+
+/// The body of [`LadybugStore::list_rows_where`] on a connection the caller
+/// already holds. The caller keeps `_quarantine` out.
+pub(super) fn list_rows_on(
+    conn: &Connection,
+    namespace: &str,
+    conditions: Vec<String>,
+) -> Result<Vec<SearchResult>> {
+    let scope = ListScope {
+        namespace: namespace.to_string(),
+        memory_types: Vec::new(),
+    };
+    Ok(list_rows_in(conn, &[scope], conditions)?
+        .pop()
+        .unwrap_or_default())
+}
+
+/// One namespace of a [`list_rows_in`] read, limited to `memory_types`
+/// (every type when empty).
+pub(super) struct ListScope {
+    pub(super) namespace: String,
+    pub(super) memory_types: Vec<String>,
+}
+
+/// Several namespaces' rows in one scan: element `i` holds the rows of
+/// `scopes[i]` that `list_rows_on` would return. A scan costs about the same
+/// however few rows match, so one scan for all of them is cheaper than one
+/// per namespace. Each namespace's rows keep the scan's relative order and go
+/// through that namespace's own generation filter, dedup and shadow check.
+///
+/// A scope limited to types is deduped and shadow-checked per type, exactly
+/// as one `list_rows_on` call per type would be, so its rows of each type are
+/// what `list(namespace, None, Some(memory_type))` returns. The shadow check
+/// reads the namespace's generation-scoped ids, as `list_rows_on` does, only
+/// when generation-scoped rows were listed. The caller keeps `_quarantine`
+/// out.
+pub(super) fn list_rows_in(
+    conn: &Connection,
+    scopes: &[ListScope],
+    conditions: Vec<String>,
+) -> Result<Vec<Vec<SearchResult>>> {
+    struct Listing {
+        by_source: HashMap<String, i64>,
+        active_set: HashSet<i64>,
+        max_code_gen: Option<i64>,
+        by_type: bool,
+        // Keyed by bare id, or by type and bare id for a typed scope.
+        best_by_bare: HashMap<(String, String), (u64, usize)>,
+        results: Vec<SearchResult>,
+    }
+    if scopes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // The active generations for each namespace, resolved per source so a
+    // row is validated against the source that owns it (not just any
+    // active generation in the namespace). Read once per listing.
+    let mut listings = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        let (by_source, active_set, max_code_gen) =
+            checked_generations_by_source_of(conn, &scope.namespace)?;
+        listings.push(Listing {
+            by_source,
+            active_set,
+            max_code_gen,
+            by_type: !scope.memory_types.is_empty(),
+            best_by_bare: HashMap::new(),
+            results: Vec::new(),
+        });
+    }
+
+    let conditioned = !conditions.is_empty();
+    let scope_clauses: Vec<String> = scopes
+        .iter()
+        .map(|scope| {
+            let mut clause = format!(
+                "m.namespace = '{}'",
+                escape_ladybug_string(&scope.namespace)
+            );
+            if !scope.memory_types.is_empty() {
+                let types = scope
+                    .memory_types
+                    .iter()
+                    .map(|t| format!("'{}'", escape_ladybug_string(t)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                clause.push_str(&format!(" AND m.memory_type IN [{types}]"));
+            }
+            clause
+        })
+        .collect();
+    let scope_clause = if scope_clauses.len() == 1 {
+        scope_clauses[0].clone()
+    } else {
+        format!("(({}))", scope_clauses.join(") OR ("))
+    };
+    let mut where_parts = vec![scope_clause];
+    where_parts.extend(conditions);
+    let where_clause = where_parts.join(" AND ");
+
+    let query = format!(
+        "MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata, m.namespace",
+        where_clause
+    );
+
+    let result = conn.query(&query)?;
+
+    for row in result {
+        let row = row.row_result()?;
+        let text = |index: usize| format!("{}", row[index]);
+        let row_namespace = text(8);
+        let Some(i) = scopes.iter().position(|s| s.namespace == row_namespace) else {
+            continue;
+        };
+        let namespace = &scopes[i].namespace;
+        let listing = &mut listings[i];
+        let (id, memory_type) = (text(0), text(3));
+        let metadata_val: Value = parse_metadata_or_warn(&text(7), "metadata");
+
+        // Wave 2.1 row filter: same generation-scoped reachability the
+        // search path applies, so diagnostics never see superseded rows.
+        if is_active_scoped_row(
+            &id,
+            namespace,
+            &memory_type,
+            &metadata_val,
+            &listing.by_source,
+            &listing.active_set,
+            listing.max_code_gen,
+        )
+        .is_none()
+        {
+            continue;
+        }
+
+        let dedup_type = if listing.by_type {
+            memory_type.clone()
+        } else {
+            String::new()
+        };
+        let sr = SearchResult {
+            id: id.clone(),
+            score: 0.0,
+            payload: MemoryPayload {
+                content: text(1),
+                user_id: text(2),
+                memory_type,
+                agent_name: Some(text(4)),
+                location: text(5),
+                location_lines: text(6),
+                metadata: metadata_val,
+            },
+            evidence: None,
+        };
+
+        // Dedup by bare_id across generations: keep the highest
+        // generation for each logical id. Unscoped rows (bare_id_of
+        // returns None) are never deduped.
+        if let Some(bare) = bare_id_of(&id) {
+            let generation = split_scoped_id(&id).map(|(_, g, _)| g).unwrap_or(0);
+            let key = (dedup_type, bare);
+            match listing.best_by_bare.get(&key) {
+                Some(&(existing_gen, idx)) if generation > existing_gen => {
+                    listing.results[idx] = sr.clone();
+                    listing.best_by_bare.insert(key, (generation, idx));
+                }
+                // The kept entry has a higher or equal generation.
+                Some(_) => continue,
+                None => {
+                    let idx = listing.results.len();
+                    listing.best_by_bare.insert(key, (generation, idx));
+                    listing.results.push(sr);
+                }
+            }
+        } else {
+            listing.results.push(sr);
+        }
+    }
+
+    let mut out = Vec::with_capacity(listings.len());
+    for (scope, listing) in scopes.iter().zip(listings) {
+        let mut results = listing.results;
+        // The filter ran before the dedup above, so a row can survive it while
+        // a newer active twin, the row the unfiltered list keeps, did not.
+        // Drop those rows: a filtered list never holds a row a strictly newer
+        // active twin shadows. Equal-generation twins resolve per dedup key
+        // (first scanned wins), so twins of different types are each kept by
+        // their own type's listing. A typed scope is checked type by type.
+        if (conditioned || listing.by_type) && !listing.best_by_bare.is_empty() {
+            let mut per_type: HashMap<String, HashMap<String, (u64, usize)>> = HashMap::new();
+            for ((memory_type, bare), kept) in listing.best_by_bare {
+                per_type.entry(memory_type).or_default().insert(bare, kept);
+            }
+            let mut drop: HashSet<usize> = HashSet::new();
+            for kept in per_type.values() {
+                let shadowed = bare_ids_with_a_newer_active_twin(
+                    conn,
+                    &scope.namespace,
+                    kept,
+                    &listing.by_source,
+                    &listing.active_set,
+                    listing.max_code_gen,
+                )?;
+                drop.extend(
+                    shadowed
+                        .iter()
+                        .filter_map(|bare| kept.get(bare).map(|&(_, idx)| idx)),
+                );
+            }
+            if !drop.is_empty() {
+                results = results
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !drop.contains(idx))
+                    .map(|(_, row)| row)
+                    .collect();
+            }
+        }
+        out.push(results);
+    }
+    Ok(out)
 }

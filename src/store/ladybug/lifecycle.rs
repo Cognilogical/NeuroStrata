@@ -7,6 +7,8 @@ use super::HashMap;
 use super::LATCHED_CLOSE_OPEN_HINT;
 use super::LadybugStore;
 use super::LegacyPrimaryKeyMigrationError;
+#[cfg(test)]
+use super::MemoryPayload;
 use super::MigrationReport;
 use super::OpenProvenance;
 use super::PathBuf;
@@ -16,8 +18,12 @@ use super::RowResult;
 use super::STAGING_TTL_SECS;
 use super::StoreLimits;
 use super::SystemConfig;
+#[cfg(test)]
+use super::TestCleanupDir;
 use super::WalSide;
 use super::alias_migration_complete;
+#[cfg(test)]
+use super::cypher_float_array;
 use super::db_alias_state;
 use super::escape_ladybug_string;
 use super::exact_prefixed_bare_row;
@@ -186,6 +192,41 @@ impl LadybugStore {
                 escape_ladybug_string(&id),
                 escape_ladybug_string(&metadata)
             );
+            conn.query(&query)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Test-only: create `count` rows `{prefix}-{i}` in one statement, each
+    /// with the same vector, owner and metadata, for scans too large to seed
+    /// one upsert at a time.
+    #[cfg(test)]
+    pub(crate) async fn create_rows_for_test(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        count: usize,
+        vector: &[f32],
+        payload: &MemoryPayload,
+    ) -> Result<()> {
+        // `range` is inclusive, so a count of 0 would still create one row.
+        if count == 0 {
+            return Ok(());
+        }
+        let query = format!(
+            "UNWIND range(0, {}) AS i CREATE (:Memory {{id: concat('{}-', CAST(i AS STRING)), namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}', embedding: CAST({} AS FLOAT[{}])}})",
+            count.saturating_sub(1),
+            escape_ladybug_string(prefix),
+            escape_ladybug_string(namespace),
+            escape_ladybug_string(&payload.content),
+            escape_ladybug_string(&payload.user_id),
+            escape_ladybug_string(&payload.memory_type),
+            escape_ladybug_string(&serde_json::to_string(&payload.metadata)?),
+            cypher_float_array(vector),
+            vector.len()
+        );
+        self.write_with_deadline_unmetered("test bulk rows", move |conn| {
             conn.query(&query)?;
             Ok(())
         })
@@ -369,6 +410,14 @@ impl LadybugStore {
         !self.open_provenance.is_verified()
     }
 
+    /// Test-only: remove `dir` (the folder holding this store's database and
+    /// its `.embed-config` folder) when the store is dropped.
+    #[cfg(test)]
+    pub(crate) fn removing_dir_on_drop(mut self, dir: PathBuf) -> Self {
+        self.test_cleanup_dir = Some(TestCleanupDir(dir));
+        self
+    }
+
     /// Override the directory the configured embedding model is resolved
     /// from. Production processes use `crate::embed::config_dir()`; tests
     /// point the store at a fixture config dir to control which model
@@ -446,17 +495,18 @@ impl LadybugStore {
     ) -> Result<Option<String>> {
         if let Some((scoped_namespace, generation, _)) =
             crate::parser::generation::split_scoped_id(requested_id)
-            && scoped_namespace == namespace
         {
-            if self.is_staging_generation(namespace, generation).await {
-                return Ok(None);
-            }
-            let namespace = namespace.to_string();
-            if self
-                .with_conn(move |conn| generation_is_closed(conn, &namespace, generation))
-                .await?
-            {
-                return Ok(None);
+            if scoped_namespace == namespace {
+                if self.is_staging_generation(namespace, generation).await {
+                    return Ok(None);
+                }
+                let namespace = namespace.to_string();
+                if self
+                    .with_conn(move |conn| generation_is_closed(conn, &namespace, generation))
+                    .await?
+                {
+                    return Ok(None);
+                }
             }
         }
         let canonical_id = crate::parser::ingest::qualified_id(

@@ -748,6 +748,70 @@ mod tests {
         assert_eq!(skipped, expected_skips.concat());
     }
 
+    /// The skip rule reads only `sh:targetClass` IRIs; every other target kind
+    /// falls to its catch-all and means "never skip". Pin the kinds the test
+    /// above does not reach, one row each: implicit class, objects-of, where.
+    #[test]
+    fn shapes_with_other_target_kinds_are_never_skipped() {
+        let prefixes = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             @prefix ex: <http://example.org/> .\n";
+        let name = "sh:property ex:P . ex:P sh:path ex:name ; sh:minCount 1 .";
+        type Case = (
+            &'static str,
+            String,
+            fn(&shacl::ir::IRTarget) -> bool,
+            [(&'static str, bool); 2],
+        );
+        let cases: [Case; 3] = [
+            (
+                "implicit class",
+                format!("{prefixes}ex:S a sh:NodeShape, rdfs:Class ; {name}"),
+                |target| matches!(target, Target::ImplicitClass(_)),
+                [("ex:a a ex:S .", false), ("ex:a a ex:Robot .", true)],
+            ),
+            (
+                "objects of",
+                format!("{prefixes}ex:S a sh:NodeShape ; sh:targetObjectsOf ex:knows ; {name}"),
+                |target| matches!(target, Target::ObjectsOf(_)),
+                [
+                    ("ex:x a ex:Robot ; ex:knows ex:a .", false),
+                    ("ex:x a ex:Robot .", true),
+                ],
+            ),
+            (
+                "where",
+                format!(
+                    "{prefixes}ex:S a sh:NodeShape ; sh:targetWhere ex:W ; {name}\n\
+                     ex:W a sh:NodeShape ; sh:class ex:Robot ."
+                ),
+                |target| matches!(target, Target::Where(_)),
+                [("ex:a a ex:Robot .", false), ("ex:a a ex:Person .", true)],
+            ),
+        ];
+        for (kind, shapes, has_kind, data) in &cases {
+            let compiled = CompiledShapes::from_turtle(shapes).expect("shapes compile");
+            let has_kind = compiled
+                .schema
+                .iter_with_targets()
+                .flat_map(|(_, shape)| shape.targets())
+                .any(has_kind);
+            assert!(has_kind, "{kind}: target kind not parsed");
+            assert_eq!(compiled.target_classes, None, "{kind}: classes only?");
+            for (data, conforms) in data {
+                let data = format!("{prefixes}{data}");
+                let always_run = shacl_turtle(&data, shapes, &Mode::Native).expect("validates");
+                let graph = DataGraph::from_turtle(&data).expect("data parses");
+                let checked = graph
+                    .validate_if_targeted(&compiled, &Mode::Native)
+                    .expect("validates");
+                let report = checked.unwrap_or_else(|| panic!("{kind}: skipped\n{data}"));
+                assert_eq!(report, always_run, "{kind}\n{data}");
+                assert_eq!(report.conforms, *conforms, "{kind}\n{data}");
+            }
+        }
+    }
+
     const NT_SHAPES: &str = "\
         <http://example.org/S> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#NodeShape> .\n\
         <http://example.org/S> <http://www.w3.org/ns/shacl#targetClass> <http://example.org/Person> .\n\

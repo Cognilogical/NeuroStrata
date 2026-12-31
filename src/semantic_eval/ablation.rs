@@ -546,6 +546,7 @@ async fn search_arm(
     let started = Instant::now();
     let outcome = store
         .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+            principal: "admin",
             namespace: NAMESPACE,
             vector,
             limit: TOP_K,
@@ -556,6 +557,8 @@ async fn search_arm(
             query_text: Some(query.text.as_str()),
             exact,
             search_mode: SearchMode::Default,
+            shown: None,
+            keeps: None,
         })
         .await?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;

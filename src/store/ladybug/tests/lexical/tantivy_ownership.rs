@@ -240,6 +240,7 @@ async fn par02_inferred_merge_excludes_rows_hidden_from_vector_passes() {
     ] {
         let outcome = store
             .search_with_domain(crate::traits::DomainSearchRequest {
+                principal: "admin",
                 namespace: "probe",
                 vector: vec4.clone(),
                 limit: 1,
@@ -266,6 +267,7 @@ async fn par02_inferred_merge_excludes_rows_hidden_from_vector_passes() {
     // queried by id must not re-enter through the inferred merge.
     let outcome = store
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace: "probe",
             vector: vec4.clone(),
             limit: 1,
@@ -287,6 +289,7 @@ async fn par02_inferred_merge_excludes_rows_hidden_from_vector_passes() {
     // (limit 1 kept it out of the primaries).
     let outcome = store
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace: "probe",
             vector: vec4.clone(),
             limit: 1,
@@ -311,6 +314,7 @@ async fn par02_inferred_merge_excludes_rows_hidden_from_vector_passes() {
     {
         let outcome = store
             .search_with_domain(crate::traits::DomainSearchRequest {
+                principal: "admin",
                 namespace: "probe",
                 vector: vec4.clone(),
                 limit: 1,

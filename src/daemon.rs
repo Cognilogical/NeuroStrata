@@ -7168,6 +7168,15 @@ mod tests {
         let (_, payload) = rig.store.get("ns", "t-1").await.unwrap().unwrap();
         let held = crate::task::claim::read_claim(&payload.metadata["task"]).unwrap();
         assert_eq!(held.holder.session_id, "ses-c");
+        // An admin start may sign for the claim: its entry reaches the MCP
+        // reply as `handed_over` with no `signed` key.
+        let moved = body["did"]
+            .as_array()
+            .expect("did array")
+            .iter()
+            .find(|e| e["task_id"] == "t-1" && e["action"] == "handed_over")
+            .unwrap_or_else(|| panic!("a handed_over entry for t-1: {body}"));
+        assert!(moved.get("signed").is_none(), "{body}");
         let handoffs = body["handoffs"].as_array().expect("handoffs array");
         assert!(!handoffs.is_empty(), "{body}");
         assert!(handoffs.iter().all(serde_json::Value::is_object), "{body}");
