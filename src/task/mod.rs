@@ -5984,7 +5984,16 @@ async fn refresh_session_files_of(
     namespace: &str,
     arguments: &Value,
 ) {
-    let explicit_root = explicit_root_arg(arguments).map(std::path::PathBuf::from);
+    // The call may come from a subfolder, or from a folder that is gone: the
+    // file is the one at the project's top, and no folder is made for it.
+    let explicit_root = explicit_root_arg(arguments)
+        .map(
+            |dir| match crate::root_marker::find_root_marker(dir.as_ref()) {
+                Ok(Some(found)) => resolve_session_root_dir(&found.root),
+                _ => std::path::PathBuf::from(dir),
+            },
+        )
+        .filter(|root| root.is_dir());
     let registry_root = match registry_project_root(store, namespace).await {
         Ok(r) => r,
         Err(e) => {

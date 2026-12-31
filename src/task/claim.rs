@@ -73,7 +73,7 @@ pub struct PastClaim {
 const EARLIER_CLAIMS_MAX: usize = 16;
 
 /// How many end-report event ids a claim keeps for untimed replay checks.
-const END_EVENT_IDS_MAX: usize = 16;
+pub(crate) const END_EVENT_IDS_MAX: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim {

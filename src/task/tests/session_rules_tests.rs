@@ -1051,6 +1051,36 @@ fn a_global_change_refreshes_the_callers_project() {
     });
 }
 
+/// A call can come from a subfolder, or from a folder that is gone: the file at
+/// the checkout's top is written, the one the plugins read, and no other.
+#[test]
+fn a_change_from_a_subfolder_writes_the_file_at_the_top() {
+    with_store(|store, root| async move {
+        let (main, linked) = main_and_worktree(root.path());
+        let marker = crate::root_marker::RootConfig::new(NS);
+        crate::root_marker::write_new_marker(&main, &marker).unwrap();
+        for top in [&main, &linked] {
+            std::fs::create_dir_all(top.join("src")).unwrap();
+            for ns in ["global", NS] {
+                for sub in ["src", "gone/deep"] {
+                    let step = format!("{ns} from {}", top.join(sub).display());
+                    put_old_fields(top);
+                    let args = json!({ "cwd": top.join(sub).to_string_lossy() });
+                    refresh_session_file_after_memory_mutation(&store, ns, &args).await;
+                    assert!(!top.join("src/.NeuroStrata").exists(), "{step}");
+                    assert!(!top.join("gone").exists(), "{step}");
+                    assert_rules_saved(top, None, &step);
+                }
+            }
+        }
+        // No project above it: nothing is written there either.
+        let gone = root.path().join("no-project");
+        let args = json!({ "cwd": gone.to_string_lossy() });
+        refresh_session_file_after_memory_mutation(&store, "global", &args).await;
+        assert!(!gone.exists());
+    });
+}
+
 /// The plugins read a line as `[<type>] <id>: <text>`: a type that is empty or
 /// holds a bracket or a line break must not hide its rule.
 #[test]

@@ -1810,8 +1810,9 @@ type WireHooks = fn(&Path, &str, &mut Vec<String>) -> Option<String>;
 /// `root`, and of the shared core, whether or not the harness is in use.
 /// Outside the plugins folder it rewrites a Hermes plugin the project has
 /// ([`HERMES_PROJECT_PLUGIN`]), repairs an existing hooks file of Copilot,
-/// Cursor, Kiro or Antigravity and lists that file in the checkout's
-/// `.git/info/exclude`; it makes no harness config and changes no other.
+/// Cursor, Kiro (whose file is ours and is written whole) or Antigravity and
+/// lists that file in the checkout's `.git/info/exclude`; it makes no harness
+/// config and changes no other.
 pub(crate) fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
     if root == Path::new("/tmp") {

@@ -193,8 +193,8 @@ async fn a_write_wires_post_tool_use_for_an_old_copilot_installation() {
 }
 
 /// Cursor, Kiro and Antigravity installations from before their last hook
-/// change are repaired the same way. The user's entries stay, and a project
-/// without the hooks file gets none.
+/// change are repaired the same way. The user's entries stay, except in Kiro's
+/// file, which is written whole. A project without the hooks file gets none.
 #[test]
 fn a_refresh_wires_the_missing_hooks_of_other_old_installations() {
     use crate::task::harness_plugins::{
@@ -220,10 +220,11 @@ fn a_refresh_wires_the_missing_hooks_of_other_old_installations() {
                 old["hooks"].as_object_mut().unwrap().remove(event);
                 old["hooks"]["stop"].as_array_mut().unwrap().push(own);
             }
-            "kiro" => old["hooks"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|hook| hook["trigger"] != event),
+            "kiro" => {
+                let hooks = old["hooks"].as_array_mut().unwrap();
+                hooks.retain(|hook| hook["trigger"] != event);
+                hooks.push(json!({ "name": "mine", "trigger": "Stop", "action": own }));
+            }
             _ => {
                 old = serde_json::from_str(&current.replace(event, "")).unwrap();
                 old["mine"] = own;

@@ -305,9 +305,9 @@ struct ScopeState {
     /// after a daemon restart. Apart from `ended`, because file touch still
     /// tracks such a session: only [`DeliveredLedger::open_reporting`] reads it.
     ended_unknown: bool,
-    /// The event id of the last end that [`DeliveredLedger::end_session_once`]
-    /// applied. Kept across epochs, so a resume does not forget it.
-    last_end: Option<String>,
+    /// The event ids of the last ends that [`DeliveredLedger::end_session_once`]
+    /// applied, newest first. Kept across epochs, so a resume keeps them.
+    past_ends: Vec<String>,
 }
 
 impl ScopeState {
@@ -844,26 +844,31 @@ impl DeliveredLedger {
     /// existing scopes, and a base end every named principal's, subagents
     /// included. A session the ledger does not hold gets only a mark, which
     /// [`Self::open_reporting`] reads and no other caller sees.
-    pub fn end_session(&self, scope: &SessionScope) {
+    ///
+    /// `event_id` names the report. One that was already applied here does
+    /// nothing: a copy that arrives after a resume must not end the resumed
+    /// session.
+    pub fn end_session_once(&self, scope: &SessionScope, event_id: Option<&str>) {
         let mut inner = self.lock();
+        let past = inner.scopes.get(scope).map(|s| s.past_ends.as_slice());
+        if event_id.is_some_and(|id| past.unwrap_or_default().iter().any(|past| past == id)) {
+            return;
+        }
         for s in inner.session_scopes(scope, true) {
             inner.end(&s);
         }
         inner.end(scope);
+        if let (Some(id), Some(state)) = (event_id, inner.scopes.get_mut(scope)) {
+            state.past_ends.insert(0, id.to_owned());
+            state
+                .past_ends
+                .truncate(crate::task::claim::END_EVENT_IDS_MAX);
+        }
     }
 
-    /// [`Self::end_session`] for the end report `event_id`, unless that report
-    /// was the last end applied here: a copy of it that arrives after a resume
-    /// must not end the resumed session.
-    pub fn end_session_once(&self, scope: &SessionScope, event_id: Option<&str>) {
-        let last = |inner: &Inner| inner.scopes.get(scope).and_then(|s| s.last_end.clone());
-        if event_id.is_some() && last(&self.lock()).as_deref() == event_id {
-            return;
-        }
-        self.end_session(scope);
-        if let Some(state) = self.lock().scopes.get_mut(scope) {
-            state.last_end = event_id.map(str::to_owned);
-        }
+    #[cfg(test)]
+    pub fn end_session(&self, scope: &SessionScope) {
+        self.end_session_once(scope, None);
     }
 
     /// The scope a tool reply is planned in, and its epoch, from the call's
@@ -2542,6 +2547,26 @@ mod tests {
             l.suppresses_delivery(&s, "m#b"),
             "a request begun after the wildcard records normally"
         );
+    }
+
+    /// Not only a copy of the last end is known: one of an earlier end that
+    /// arrives after two resumes leaves the session open too.
+    #[test]
+    fn a_copy_of_an_earlier_end_leaves_a_resumed_session_open() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        l.begin_session_epoch(&s, EpochStart::Startup);
+        let ended = |l: &DeliveredLedger| l.lock().has_ended(&s);
+        for end in ["end-1", "end-2"] {
+            l.end_session_once(&s, Some(end));
+            assert!(ended(&l), "{end}");
+            l.begin_session_epoch(&s, EpochStart::Resume);
+        }
+        for copy in ["end-1", "end-2"] {
+            l.end_session_once(&s, Some(copy));
+            assert!(!ended(&l), "{copy}");
+        }
+        l.end_session_once(&s, None);
+        assert!(ended(&l), "an end without an id");
     }
 
     #[test]
