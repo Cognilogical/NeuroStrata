@@ -2054,8 +2054,9 @@ async fn hand_over_session(
         // A claim the reporter may not sign for still moves, but the
         // handover writes no session file for it: mark the entry, so a caller
         // can tell the move was not a full handover (the new session may
-        // still be signed through another claim the same handover moved). The mark follows the principal
-        // rule; it does not report whether a later folder refresh succeeds.
+        // still be signed through another claim the same handover moved).
+        // The mark follows the principal rule; it does not report whether a
+        // later folder refresh succeeds.
         if !may_sign {
             entry["signed"] = json!(false);
         }
