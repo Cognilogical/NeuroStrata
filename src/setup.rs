@@ -90,6 +90,8 @@ fn run_setup_linux(
     addr: &crate::daemon_addr::DaemonAddr,
     addr_flag: Option<&str>,
 ) -> Result<SetupReport> {
+    use std::fs;
+
     let unit_dir = unit_dir_linux()?;
     fs::create_dir_all(&unit_dir).with_context(|| format!("create {}", unit_dir.display()))?;
 
