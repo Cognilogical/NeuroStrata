@@ -12106,8 +12106,8 @@ pub async fn handle_task_update(
     }
     // Reconcile containment edges whenever parent_id was supplied, even when
     // the logical parent did not change, so a retry after a failed cleanup
-    // converges by removing stale old edges. A failure is reported after the
-    // session file is refreshed: the update, a claim included, is saved.
+    // converges by removing stale old edges. A failure is reported after any
+    // session-file work the update calls for: the update itself is saved.
     let mut reconcile_error = None;
     if let Some((_, new_parent, _)) = &parent_plan {
         let keep: Vec<String> = new_parent.iter().cloned().collect();
@@ -50173,13 +50173,19 @@ mod tests {
         assert_eq!(task["status"], json!("in_progress"), "{reply}");
     }
 
-    /// A repeat claim in a later second is saved again (claimed again).
+    /// A repeat claim by the same session and agent in a later second saves
+    /// the row again (claimed again).
     #[tokio::test]
     async fn task_claim_repeat_claim_is_not_refused_after_it_committed() {
         let inner = store_with_namespace("MyProj").await;
         let id = create_task(&inner, "MyProj", "claim me", 2).await;
         let first = handle_task_claim(claim_args(&id), inner.clone()).await;
-        assert!(!first.starts_with("ERROR"), "{first}");
+        let held = stored_task(&inner, &id).await;
+        assert_eq!(
+            held["claim"]["holder"]["session_id"],
+            json!("ses_a"),
+            "{first}"
+        );
         let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         let mut fault = FaultStore::new(inner.clone());
@@ -50195,9 +50201,36 @@ mod tests {
         assert!(!reply.starts_with("ERROR"), "repeat claim: {reply}");
     }
 
+    /// task_claim reads the registry root before it saves: when that read
+    /// fails, a new or repeat claim is refused and nothing is stored. The
+    /// first registry read is the claim's scope, the second the root.
+    #[tokio::test]
+    async fn task_claim_refused_before_save_commits_nothing() {
+        for repeat in [false, true] {
+            let inner = store_with_namespace("MyProj").await;
+            let id = create_task(&inner, "MyProj", "claim me", 2).await;
+            if repeat {
+                handle_task_claim(claim_args(&id), inner.clone()).await;
+                let held = stored_task(&inner, &id).await;
+                assert_eq!(held["claim"]["holder"]["session_id"], json!("ses_a"));
+            }
+            let (_, before) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            let mut fault = FaultStore::new(inner.clone());
+            fault.fail_registry_on_call = Some(2);
+            let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+            let reply = handle_task_claim(claim_args(&id), store).await;
+            assert!(
+                reply.starts_with("BLOCKED (Registry Ambiguity): task_claim refuses"),
+                "repeat {repeat}: {reply}"
+            );
+            let (_, after) = inner.get("MyProj", &id).await.unwrap().unwrap();
+            assert_eq!(after.metadata, before.metadata, "repeat {repeat}: {reply}");
+        }
+    }
+
     /// The session root is read before the claim is saved: when that read
-    /// fails, the update is refused and nothing is committed. The first
-    /// registry read is the claim's scope; the second is the session root.
+    /// fails, the update is refused and nothing is committed.
     #[tokio::test]
     async fn task_update_claim_refused_before_save_commits_nothing() {
         // Registry reads, in order: the claim's scope, the registry root,
