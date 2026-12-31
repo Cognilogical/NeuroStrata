@@ -94,8 +94,8 @@ session_id || "\0" || canonical_root || "\0" || issued_at`, where
   folder evidence from the anonymous bypass — replace it with verified
   attestation. An anonymous caller with a planted, unattested file cannot end
   a victim's claims even when the victim has live claims.
-- Compact: no identity gate exists; it relies on the attestation-aware
-  mutation gate only. Admin/owner can still act through the held-claim path.
+- Compact: the same identity gate as End applies: admin/owner, the
+  session's own principal, or a valid daemon attestation for the session.
 - Legacy files without `session_attestation`: fail closed for anonymous
   End/Compact. Automatic migration on the next daemon session-file write.
   Document this in the PR body; do not weaken the gate for legacy rows.
@@ -132,7 +132,7 @@ at that point; do not add it in this PR.
    directly with the raw `daemon.token` bytes (the pre-delta verifier's key,
    so this leg is the one that fails on the vulnerable code), and (b) the
    message signed with a subkey mistakenly derived from `daemon.token`. Both
-   verify false, read as `NamedButUnattested`, and anonymous End and Compact
+   verify false, read as `InvalidAttestation`, and anonymous End and Compact
    refuse while the victim claim stays `in_progress`. A positive control shows
    the operator-derived attestation verifies and authorizes End.
 9. `in_process_session_persist_creates_operator_token_when_absent`: persisting a
@@ -170,8 +170,9 @@ at that point; do not add it in this PR.
     subkey variant. All are refused, no token is created or replaced, and the
     victim's claim stays live. A fallback that engages only when the operator
     token is unusable accepts one and fails this test.
-15. `session_event_route_ignores_body_session_id_for_the_principal`
-    (`src/daemon.rs`): through the real `/session/event` handler over a store
+15. `session_report_ignores_body_session_id_for_the_principal`
+    (`src/daemon.rs`): through `/mcp` (`neurostrata_session_report`, which
+    replaced the `/session/event` route in #1000) over a store
     holding one live claim, an anonymous caller whose body names that claim's
     session is refused at the End identity gate and the claim is left live.
     Deriving the principal from the parsed body instead of the headers passes
