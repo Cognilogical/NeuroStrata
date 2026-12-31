@@ -2682,23 +2682,27 @@ async fn a_resumed_session_ends_again() {
     );
 }
 
-/// A session id is no credential: a call under another principal than the
-/// claim's may revive the claim it names, but signs no folder for it, so that
-/// principal cannot end the session from there.
+/// A session id is no credential: a call under an unprivileged principal
+/// other than the claim's may revive the claim it names, but signs no folder
+/// for it, so that principal cannot end the session from there.
 #[tokio::test]
 async fn a_revive_under_another_principal_signs_nothing() {
-    let f = fixture().await;
-    let root = f.root();
-    let id = crate::server::with_authenticated_principal(
-        "local-user",
-        claim_from(&f, "ses-a", &root, &root),
-    )
-    .await;
-    let now = chrono::Utc::now().timestamp();
-    let first = send(&f, "local-user", event("end", "ses-a", &root), now).await;
-    assert_eq!(first["skipped"], Value::Null, "{first}");
     for principal in ["intruder", "anonymous"] {
-        crate::server::with_authenticated_principal(
+        let f = fixture().await;
+        let root = f.root();
+        let id = crate::server::with_authenticated_principal(
+            "local-user",
+            claim_from(&f, "ses-a", &root, &root),
+        )
+        .await;
+        let now = chrono::Utc::now().timestamp();
+        let first = send(&f, "local-user", event("end", "ses-a", &root), now).await;
+        assert_eq!(first["skipped"], Value::Null, "{first}");
+        assert!(
+            !attested_in(f.repo.path(), "ses-a"),
+            "the end drops the entry"
+        );
+        let revived = crate::server::with_authenticated_principal(
             principal,
             crate::task::resolve::renew_seen_at(
                 &f.store,
@@ -2711,6 +2715,11 @@ async fn a_revive_under_another_principal_signs_nothing() {
             ),
         )
         .await;
+        assert!(revived, "{principal}: the call revives");
+        assert!(
+            claim_of(&f.store, &id).await.ended.is_none(),
+            "{principal}: revived"
+        );
         assert!(
             !attested_in(f.repo.path(), "ses-a"),
             "{principal}: {}",
@@ -2723,4 +2732,108 @@ async fn a_revive_under_another_principal_signs_nothing() {
             "{principal}: {end}"
         );
     }
+}
+
+/// A session that claimed its task for another worktree and is resumed in
+/// the folder it runs in: the file lookup that revives the claim names no
+/// folder, so only the proxy's `cwd` says where the session runs. The revive
+/// signs the session there, and its end from there passes.
+#[tokio::test]
+async fn a_revive_signs_the_folder_the_session_runs_in() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let root = f.root();
+    let id = crate::server::with_authenticated_principal(
+        "anonymous",
+        claim_for_worktree(&f, "ses-a", &wt),
+    )
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let first = send(&f, "anonymous", event("end", "ses-a", &root), now).await;
+    assert_eq!(first["skipped"], Value::Null, "{first}");
+    // The folder's proof from the claim is gone (aged out, or the file was
+    // replaced): only the revive can sign the session here again.
+    std::fs::remove_file(active_session_path(f.repo.path())).unwrap();
+    let fields = crate::task::tool_receipts::build_dispatch_receipt(
+        "evt-resume".to_string(),
+        now + 30,
+        "ses-a".to_string(),
+        NS.to_string(),
+        "neurostrata_memories_for_file".to_string(),
+        "src/lib.rs",
+        &json!({ "memories": [] }).to_string(),
+        false,
+        1,
+    );
+    crate::server::with_authenticated_principal(
+        "anonymous",
+        crate::task::record_tool_receipt_renewing_from(
+            &f.store,
+            fields,
+            Some(root.as_str()),
+            None,
+            Some(root.as_str()),
+        ),
+    )
+    .await;
+    assert!(claim_of(&f.store, &id).await.ended.is_none(), "revived");
+    assert!(
+        attested_in(f.repo.path(), "ses-a"),
+        "{}",
+        session_file(f.repo.path())
+    );
+    let second = send(&f, "anonymous", event("end", "ses-a", &root), now + 40).await;
+    assert_eq!(second["skipped"], Value::Null, "{second}");
+    assert!(claim_of(&f.store, &id).await.ended.is_some(), "{second}");
+}
+
+/// A revive that signed nothing (another principal's call) is repaired by the
+/// holder's next renewal: it finds no valid proof in the folder the session
+/// runs in and signs the session there, so the session's end passes.
+#[tokio::test]
+async fn the_holders_next_renewal_signs_an_unsigned_revive() {
+    let f = fixture().await;
+    let root = f.root();
+    let id = crate::server::with_authenticated_principal(
+        "anonymous",
+        claim_from(&f, "ses-a", &root, &root),
+    )
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let first = send(&f, "anonymous", event("end", "ses-a", &root), now).await;
+    assert_eq!(first["skipped"], Value::Null, "{first}");
+    let renew = |principal: &'static str, at: i64| {
+        let store = f.store.clone();
+        let id = id.clone();
+        let root = root.clone();
+        async move {
+            crate::server::with_authenticated_principal(
+                principal,
+                crate::task::resolve::renew_seen_at_signing(
+                    &store,
+                    NS,
+                    &id,
+                    "ses-a",
+                    at,
+                    [Some(root.as_str()), Some(root.as_str())],
+                    crate::task::claim::ReviveCall::Write,
+                ),
+            )
+            .await
+        }
+    };
+    assert!(
+        renew("intruder", now + 30).await,
+        "another principal revives"
+    );
+    assert!(!attested_in(f.repo.path(), "ses-a"), "and signs nothing");
+    assert!(renew("anonymous", now + 400).await, "the holder renews");
+    assert!(
+        attested_in(f.repo.path(), "ses-a"),
+        "{}",
+        session_file(f.repo.path())
+    );
+    let second = send(&f, "anonymous", event("end", "ses-a", &root), now + 410).await;
+    assert_eq!(second["skipped"], Value::Null, "{second}");
+    assert!(claim_of(&f.store, &id).await.ended.is_some(), "{second}");
 }

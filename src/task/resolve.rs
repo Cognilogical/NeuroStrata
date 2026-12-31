@@ -183,6 +183,31 @@ pub(crate) async fn renew_seen_at(
     folder: Option<&str>,
     call: claim::ReviveCall,
 ) -> bool {
+    renew_seen_at_signing(
+        store,
+        namespace,
+        task_id,
+        caller_session,
+        now,
+        [folder, None],
+        call,
+    )
+    .await
+}
+
+/// [`renew_seen_at`] with `[folder, session_folder]`: `folder` binds the
+/// renewal as there, and `session_folder` is the folder the session runs in
+/// (the stdio proxy's `cwd`), which its end reports come from. A revive signs
+/// the session there too when it is another folder than the claim's.
+pub(crate) async fn renew_seen_at_signing(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    caller_session: &str,
+    now: i64,
+    [folder, session_folder]: [Option<&str>; 2],
+    call: claim::ReviveCall,
+) -> bool {
     if !claim::is_session(Some(caller_session)) {
         return false;
     }
@@ -241,7 +266,20 @@ pub(crate) async fn renew_seen_at(
         tracing::warn!("renewing the claim on {task_id} failed: {e}");
         return false;
     }
-    if revived {
+    // A live renewal by the holder signs again only when the folder the
+    // session runs in has no valid proof for it (a revive's write that failed,
+    // or one that expired), so its next end report from there passes.
+    let unproven = || {
+        session_folder
+            .filter(|f| !f.trim().is_empty())
+            .is_some_and(|f| {
+                let root = super::resolve_session_root_dir(std::path::Path::new(f));
+                super::session_events::session_proof_valid_in(&root, namespace, caller_session)
+                    == Some(false)
+            })
+    };
+    if revived || unproven() {
+        let folders = [session_folder, folder];
         sign_revived_session(
             store,
             namespace,
@@ -249,7 +287,7 @@ pub(crate) async fn renew_seen_at(
             caller_session,
             &payload,
             &value,
-            folder,
+            &folders,
         )
         .await;
     }
@@ -257,12 +295,14 @@ pub(crate) async fn renew_seen_at(
 }
 
 /// The session's end dropped its signed entry from the session file, so a
-/// revived claim signs the session again, as a repeat claim does: in the
+/// revived claim (or a live one whose session has no valid proof where it
+/// runs) signs the session again, as a repeat claim does: in the
 /// folder the claim is recorded for, and in the caller's folder when that is
-/// another one. A session id is no credential: only the principal the claim
-/// was taken under (or an admin/owner) has a folder signed. Runs under the
-/// claim's guard, before the file lock (the lock order of `SESSION_FILE_LOCK`).
-/// A failed write is logged and leaves the revived claim as it is.
+/// another one (where the session runs, or the folder the call named). A
+/// session id is no credential: only the principal the claim was taken under
+/// (or an admin/owner) has a folder signed. Runs under the claim's guard,
+/// before the file lock (the lock order of `SESSION_FILE_LOCK`). A failed or
+/// refused write is logged and leaves the revived claim as it is.
 async fn sign_revived_session(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -270,7 +310,7 @@ async fn sign_revived_session(
     session: &str,
     payload: &crate::traits::MemoryPayload,
     value: &Value,
-    folder: Option<&str>,
+    folders: &[Option<&str>],
 ) {
     let principal = crate::server::current_authenticated_principal();
     if !super::may_act_for_claim(&principal, payload) {
@@ -294,28 +334,23 @@ async fn sign_revived_session(
         .filter(|w| !w.trim().is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| registry_root.clone());
-    if let Some(folder) = folder.filter(|f| !f.trim().is_empty()) {
+    // The caller's folders (where the session runs, and the folder the call
+    // named), each signed once, as a repeat claim signs its caller's folder.
+    let mut signed: Vec<std::path::PathBuf> = root.iter().cloned().collect();
+    for folder in folders.iter().flatten().filter(|f| !f.trim().is_empty()) {
         let caller = super::resolve_session_root_dir(std::path::Path::new(folder));
-        let same = root.as_deref().is_some_and(|r| {
-            crate::paths::same_location(&r.to_string_lossy(), &caller.to_string_lossy())
-        });
-        if !same {
+        let seen = signed
+            .iter()
+            .any(|s| crate::paths::same_location(&s.to_string_lossy(), &caller.to_string_lossy()));
+        if !seen {
             super::write_session_proof(store, &caller, namespace, &[task_id], session).await;
+            signed.push(caller);
         }
     }
+    // The refresh checks the root itself, and logs a refusal.
     let Some(root) = root else {
         return;
     };
-    if super::session_root_denied(
-        &root,
-        namespace,
-        registry_root.as_deref(),
-        &super::session_home_dirs(),
-    )
-    .is_some()
-    {
-        return;
-    }
     let golden = match super::try_collect_golden_rules_public(store, namespace).await {
         Ok(golden) => Some(golden),
         Err(err) => {

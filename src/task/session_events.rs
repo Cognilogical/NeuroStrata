@@ -398,6 +398,15 @@ enum SessionFileEvidence {
     Evidenced,
 }
 
+/// Whether `root`'s session file carries a valid daemon attestation for
+/// `session`; `None` when the file could not be read.
+pub(crate) fn session_proof_valid_in(root: &Path, namespace: &str, session: &str) -> Option<bool> {
+    match session_file_evidence(root, namespace, session) {
+        SessionFileEvidence::Unreadable => None,
+        evidence => Some(matches!(evidence, SessionFileEvidence::Evidenced)),
+    }
+}
+
 fn session_file_evidence(
     root: &Path,
     expected_namespace: &str,
