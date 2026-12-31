@@ -700,13 +700,13 @@ fn score_namespace(
         if apply_domains && !domain_matches(doc, &opts.domains) {
             continue;
         }
-        if let Some(score) = eval_query(ns, key, parsed, n) {
-            if score > 0.0 {
-                scored.push(ScoredDoc {
-                    id: doc.id.clone(),
-                    score: score as f32,
-                });
-            }
+        if let Some(score) = eval_query(ns, key, parsed, n)
+            && score > 0.0
+        {
+            scored.push(ScoredDoc {
+                id: doc.id.clone(),
+                score: score as f32,
+            });
         }
     }
     scored

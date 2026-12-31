@@ -181,15 +181,15 @@ impl NamespaceProjectionScope {
         if g.starts_with(Self::EMBEDDED_PREFIX) {
             return Self::new("_embedded");
         }
-        if let Some(rest) = g.strip_prefix(Self::GRAPH_PREFIX) {
-            if let Some((ns, _)) = rest.split_once(':') {
-                // ns is already the encoded namespace key from the graph IRI.
-                return Self {
-                    namespace_key: ns.to_owned(),
-                    graph_prefix: format!("{}{}:", Self::GRAPH_PREFIX, ns),
-                    embedded_prefix: Self::EMBEDDED_PREFIX.to_owned(),
-                };
-            }
+        if let Some(rest) = g.strip_prefix(Self::GRAPH_PREFIX)
+            && let Some((ns, _)) = rest.split_once(':')
+        {
+            // ns is already the encoded namespace key from the graph IRI.
+            return Self {
+                namespace_key: ns.to_owned(),
+                graph_prefix: format!("{}{}:", Self::GRAPH_PREFIX, ns),
+                embedded_prefix: Self::EMBEDDED_PREFIX.to_owned(),
+            };
         }
         Self::new(&format!("__graph__:{g}"))
     }
@@ -370,10 +370,10 @@ fn auto_prefix(iri: &str, taken: &mut std::collections::BTreeSet<String>) -> Str
     let no_scheme = iri.split("://").nth(1).unwrap_or(iri);
     let mut base = String::new();
     let trimmed = no_scheme.trim_end_matches(['#', '/']);
-    if trimmed.contains('/') || trimmed.contains('#') {
-        if let Some(seg) = trimmed.rsplit(['#', '/']).next() {
-            base = sanitize_prefix(seg);
-        }
+    if (trimmed.contains('/') || trimmed.contains('#'))
+        && let Some(seg) = trimmed.rsplit(['#', '/']).next()
+    {
+        base = sanitize_prefix(seg);
     }
     if base.is_empty() {
         let host = no_scheme.split('/').next().unwrap_or("");
@@ -997,19 +997,19 @@ impl LadybugSchemaStore {
                     if c.0.is_empty() {
                         c.0 = v;
                     }
-                } else if let Some(pr) = props.get_mut(&s) {
-                    if pr.1.is_empty() {
-                        pr.1 = v;
-                    }
+                } else if let Some(pr) = props.get_mut(&s)
+                    && pr.1.is_empty()
+                {
+                    pr.1 = v;
                 }
-            } else if let Some(c) = classes.get_mut(&s) {
-                if c.1.is_empty() {
-                    c.1 = v;
-                }
-            } else if let Some(pr) = props.get_mut(&s) {
-                if pr.2.is_empty() {
-                    pr.2 = v;
-                }
+            } else if let Some(c) = classes.get_mut(&s)
+                && c.1.is_empty()
+            {
+                c.1 = v;
+            } else if let Some(pr) = props.get_mut(&s)
+                && pr.2.is_empty()
+            {
+                pr.2 = v;
             }
         }
         // Edges: (predicate-group, from-iri, to-iri).
@@ -2813,19 +2813,19 @@ impl LadybugSchemaStore {
                     if c.0.is_empty() {
                         c.0 = v;
                     }
-                } else if let Some(pr) = props.get_mut(&s) {
-                    if pr.1.is_empty() {
-                        pr.1 = v;
-                    }
+                } else if let Some(pr) = props.get_mut(&s)
+                    && pr.1.is_empty()
+                {
+                    pr.1 = v;
                 }
-            } else if let Some(c) = classes.get_mut(&s) {
-                if c.1.is_empty() {
-                    c.1 = v;
-                }
-            } else if let Some(pr) = props.get_mut(&s) {
-                if pr.2.is_empty() {
-                    pr.2 = v;
-                }
+            } else if let Some(c) = classes.get_mut(&s)
+                && c.1.is_empty()
+            {
+                c.1 = v;
+            } else if let Some(pr) = props.get_mut(&s)
+                && pr.2.is_empty()
+            {
+                pr.2 = v;
             }
         }
         let mut subclass = Vec::new();

@@ -142,10 +142,10 @@ pub fn problems(entries: &[SchemaGraph]) -> Vec<String> {
         if matches!(e.graph, GraphName::BlankNode(_)) {
             out.push(format!("{node}: a blank node cannot name a graph"));
         }
-        if let Some(h) = &e.sha256 {
-            if h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-                out.push(format!("{node}: sha256 {h} is not 64 lowercase hex digits"));
-            }
+        if let Some(h) = &e.sha256
+            && (h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            out.push(format!("{node}: sha256 {h} is not 64 lowercase hex digits"));
         }
         if e.version.as_ref().is_some_and(|v| v.is_empty()) {
             out.push(format!("{node}: version is empty"));

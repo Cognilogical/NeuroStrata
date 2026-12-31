@@ -248,10 +248,10 @@ fn parse_turtle(ttl: &str) -> Result<OntologySnapshot> {
         }
         // XSD datatype ranges are intentional non-edges: no class node exists to stub.
         let datatype_range = matches!(p, RDFS_RANGE | SDO_RANGE_INCLUDES);
-        if let Some(o) = object_iri(&q.object) {
-            if !(datatype_range && o.starts_with(XSD_NS)) {
-                snap.classes.entry(o).or_default();
-            }
+        if let Some(o) = object_iri(&q.object)
+            && !(datatype_range && o.starts_with(XSD_NS))
+        {
+            snap.classes.entry(o).or_default();
         }
     }
 
@@ -264,32 +264,32 @@ fn parse_turtle(ttl: &str) -> Result<OntologySnapshot> {
         let o_iri = object_iri(&q.object);
         let o_lit = literal_value(&q.object);
 
-        if p == RDFS_LABEL {
-            if let Some(ref v) = o_lit {
-                if let Some(e) = snap.classes.get_mut(&s) {
-                    if e.0.is_none() {
-                        e.0 = Some(v.clone());
-                    }
-                }
-                if let Some(e) = snap.properties.get_mut(&s) {
-                    if e.0.is_none() {
-                        e.0 = Some(v.clone());
-                    }
-                }
+        if p == RDFS_LABEL
+            && let Some(ref v) = o_lit
+        {
+            if let Some(e) = snap.classes.get_mut(&s)
+                && e.0.is_none()
+            {
+                e.0 = Some(v.clone());
+            }
+            if let Some(e) = snap.properties.get_mut(&s)
+                && e.0.is_none()
+            {
+                e.0 = Some(v.clone());
             }
         }
-        if p == RDFS_COMMENT {
-            if let Some(ref v) = o_lit {
-                if let Some(e) = snap.classes.get_mut(&s) {
-                    if e.1.is_none() {
-                        e.1 = Some(v.clone());
-                    }
-                }
-                if let Some(e) = snap.properties.get_mut(&s) {
-                    if e.1.is_none() {
-                        e.1 = Some(v.clone());
-                    }
-                }
+        if p == RDFS_COMMENT
+            && let Some(ref v) = o_lit
+        {
+            if let Some(e) = snap.classes.get_mut(&s)
+                && e.1.is_none()
+            {
+                e.1 = Some(v.clone());
+            }
+            if let Some(e) = snap.properties.get_mut(&s)
+                && e.1.is_none()
+            {
+                e.1 = Some(v.clone());
             }
         }
 
