@@ -51,7 +51,7 @@ pub(crate) fn is_meaning_top(r: &SearchResult) -> bool {
 /// Two-pool slot reservation (`neurostrata-5xjo` §4.3), backed by the formally
 /// verified `crate::formal_kernel::allocate_hybrid_slots` allocator:
 /// 0. The `MEANING_KEPT` candidates with the best recorded meaning rank
-///    (`annotate_meaning_ranks`) come first and are tagged
+///    (`annotate_meaning_ranks`) take their places first and are tagged
 ///    `MEANING_TOP_DERIVATION`; a kept normative row counts against quota 1,
 ///    and the quotas below fill what is left of `limit`.
 /// 1. Primary Normative Quota (`normative_slot_limit(limit)`) for `DirectMatch`
@@ -60,6 +60,9 @@ pub(crate) fn is_meaning_top(r: &SearchResult) -> bool {
 ///    (`OneHop`, `EpisodeSibling`, `Governs2hop`), prioritizing `GOVERNS` edges.
 /// 3. Remaining Slots filled in ascending hybrid distance order across all leftover
 ///    candidates, deduplicated by logical ID (`bare_id_of`).
+///
+/// The returned page is sorted by blended score, so a kept row is sure of a
+/// place but not of the first one.
 pub(super) fn reserve(candidates: Vec<SearchResult>, limit: usize) -> Vec<SearchResult> {
     if limit == 0 {
         return Vec::new();

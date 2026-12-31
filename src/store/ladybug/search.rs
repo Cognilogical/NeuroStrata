@@ -33,6 +33,18 @@ use anyhow::Result;
 use lbug::Connection;
 use serde_json::Value;
 
+mod expansion;
+mod hybrid;
+mod rows;
+
+use self::expansion::expansion_queries;
+use self::expansion::path_rows;
+use self::hybrid::hybrid_distance;
+use self::hybrid::record_search_metrics;
+use self::rows::PrimaryPool;
+use self::rows::ReplyScope;
+pub(super) use self::rows::MIN_WIDENED_SCAN_ROWS;
+
 /// Whether a vector is unit length within float tolerance. The optional
 /// exact dot-product prefilter is only meaningful for unit vectors.
 pub(super) fn is_unit_vector(v: &[f32]) -> bool {
@@ -42,6 +54,43 @@ pub(super) fn is_unit_vector(v: &[f32]) -> bool {
 /// Whether a vector length is 1 within the store's tolerance (1e-3).
 pub(super) fn is_unit_norm(norm: f32) -> bool {
     (norm - 1.0).abs() <= 1e-3
+}
+
+/// The payload of a row returned as `m.id, m.content, m.user_id,
+/// m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata`.
+fn payload_of_row(row: &[lbug::Value]) -> MemoryPayload {
+    MemoryPayload {
+        content: format!("{}", row[1]),
+        user_id: format!("{}", row[2]),
+        memory_type: format!("{}", row[3]),
+        agent_name: Some(format!("{}", row[4])),
+        location: format!("{}", row[5]),
+        location_lines: format!("{}", row[6]),
+        metadata: parse_metadata_or_warn(&format!("{}", row[7]), "metadata"),
+    }
+}
+
+/// The stored id a qualified id reads from when no row carries that id itself:
+/// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
+/// (`legacy_alias_in_conn` refuses protected rows, which a read must find.)
+fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result<Option<String>> {
+    if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
+        if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
+            return Ok(None);
+        }
+    }
+    let canonical_id =
+        crate::parser::ingest::qualified_id(namespace, logical_path_in_namespace(id, namespace));
+    if legacy_alias_exists(conn, &canonical_id)? {
+        let query = format!(
+            "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) RETURN a.id",
+            escape_ladybug_string(&canonical_id)
+        );
+        if let Some(row) = conn.query(&query)?.next() {
+            return Ok(Some(format!("{}", row.row_result()?[0])));
+        }
+    }
+    exact_prefixed_bare_row(conn, namespace, id)
 }
 
 /// Dot product of two equal-width vectors; `None` on width mismatch or a
@@ -137,23 +186,30 @@ pub(super) fn prefilter_query(safe_ns: &str, excluded_types_str: &str, scan_cap:
     )
 }
 
-/// What a search leaves out whatever was asked, unless the caller opted in.
-#[derive(Clone, Copy)]
+/// What a search leaves out whatever was asked, unless the caller opted in,
+/// and the rows the principal the search runs for may not read.
+#[derive(Clone)]
 struct SearchRowFilter {
     include_tasks: bool,
     include_archived: bool,
     include_code_ast: bool,
+    principal: std::sync::Arc<str>,
 }
 
 impl SearchRowFilter {
-    fn excludes(self, payload: &MemoryPayload, now: i64) -> bool {
+    fn excludes(&self, payload: &MemoryPayload, now: i64) -> bool {
         self.reasons(payload, now).contains(&true)
     }
 
+    fn unreadable(&self, payload: &MemoryPayload) -> bool {
+        !crate::rebac::can_read_memory(&self.principal, &payload.user_id, &payload.metadata)
+    }
+
     /// Each reason on its own, for a recheck that must see a new one appear.
-    fn reasons(self, payload: &MemoryPayload, now: i64) -> [bool; 6] {
+    fn reasons(&self, payload: &MemoryPayload, now: i64) -> [bool; 7] {
         let metadata = &payload.metadata;
         [
+            self.unreadable(payload),
             is_retired_at(metadata, now),
             !self.include_archived && is_archived(metadata),
             is_mesh_conflicting(metadata),
@@ -162,20 +218,6 @@ impl SearchRowFilter {
             !self.include_code_ast
                 && (payload.memory_type == "code_ast" || payload.memory_type == "doc_section"),
         ]
-    }
-}
-
-/// The payload of a row returned as `m.id, m.content, m.user_id,
-/// m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata`.
-fn payload_of_row(row: &[lbug::Value]) -> MemoryPayload {
-    MemoryPayload {
-        content: format!("{}", row[1]),
-        user_id: format!("{}", row[2]),
-        memory_type: format!("{}", row[3]),
-        agent_name: Some(format!("{}", row[4])),
-        location: format!("{}", row[5]),
-        location_lines: format!("{}", row[6]),
-        metadata: parse_metadata_or_warn(&format!("{}", row[7]), "metadata"),
     }
 }
 
@@ -207,30 +249,6 @@ pub(super) fn rows_by_id<'a>(
         rows.insert(format!("{}", row[0]), payload_of_row(&row));
     }
     Ok(rows)
-}
-
-/// The stored id a qualified id reads from when no row carries that id itself:
-/// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
-/// `legacy_alias_in_conn` is the writer's form and refuses protected rows,
-/// which a read must still find.
-fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result<Option<String>> {
-    if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
-        if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
-            return Ok(None);
-        }
-    }
-    let canonical_id =
-        crate::parser::ingest::qualified_id(namespace, logical_path_in_namespace(id, namespace));
-    if legacy_alias_exists(conn, &canonical_id)? {
-        let query = format!(
-            "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) RETURN a.id",
-            escape_ladybug_string(&canonical_id)
-        );
-        if let Some(row) = conn.query(&query)?.next() {
-            return Ok(Some(format!("{}", row.row_result()?[0])));
-        }
-    }
-    exact_prefixed_bare_row(conn, namespace, id)
 }
 
 /// Brings rows picked in an earlier store turn up to date: each gets its
@@ -287,6 +305,16 @@ pub(super) struct SearchInnerRequest<'a> {
     pub(super) query_text: Option<String>,
     pub(super) exact: bool,
     pub(super) search_mode: crate::traits::SearchMode,
+    /// Rows this principal may not read are dropped before any page is cut.
+    pub(super) principal: &'a str,
+    /// See [`HybridDomainSearchRequest::shown`].
+    pub(super) shown: Option<usize>,
+    /// See [`HybridDomainSearchRequest::keeps`].
+    pub(super) keeps: Option<std::sync::Arc<crate::domain::ReplyFilters>>,
+    /// The asked domains themselves, not expanded to their child domains,
+    /// when the reply keeps only rows of those (`domain_expansion: false`).
+    /// A row of a child domain only then takes no place in the page.
+    pub(super) asked_domain_keys: Option<HashSet<String>>,
 }
 
 /// Whether a search may return task rows and archived rows.
@@ -339,6 +367,10 @@ pub(super) async fn search_inner_with_prefilter(
         query_text,
         exact,
         search_mode,
+        principal,
+        shown,
+        keeps,
+        asked_domain_keys,
     } = request;
     // The reserved `__neurostrata_migration_quarantine_408_b76e9591`
     // namespace is recovery-only: no ordinary vector search path may scan or
@@ -348,6 +380,7 @@ pub(super) async fn search_inner_with_prefilter(
             results: Vec::new(),
             mode: crate::traits::DomainMatchMode::Vector,
             incomplete: false,
+            window_filled: false,
         });
     }
     // Every vector search funnels through
@@ -466,7 +499,7 @@ pub(super) async fn search_inner_with_prefilter(
                         include_tasks,
                         include_archived,
                         domains: &domain_vec,
-                        principal: "admin",
+                        principal,
                         include_code_ast,
                     })
                     .await
@@ -482,7 +515,7 @@ pub(super) async fn search_inner_with_prefilter(
                             include_tasks,
                             include_archived,
                             domains: &domain_vec,
-                            principal: "admin",
+                            principal,
                             fuzzy_max_distance: 1,
                         })
                         .await
@@ -513,6 +546,7 @@ pub(super) async fn search_inner_with_prefilter(
         include_tasks,
         include_archived,
         include_code_ast,
+        principal: principal.into(),
     };
     let primary_keep_cap = if search_mode == crate::traits::SearchMode::Hybrid {
         (limit.max(5) * 4).max(20)
@@ -520,16 +554,22 @@ pub(super) async fn search_inner_with_prefilter(
         limit
     };
     // LadybugDB (the embedder) has no OFFSET, so we over-fetch with a larger LIMIT and
-    // filter/trim in Rust. The multiplier bounds cost: at most
-    // FETCH_MULTIPLIER * limit rows are scanned from the engine.
+    // filter/trim in Rust. The first window reads FETCH_MULTIPLIER * limit
+    // rows; a widened scan reads larger windows, each one in full (below).
     const FETCH_MULTIPLIER: usize = 10;
+    // A widened scan reads up to this many first windows (or MIN_WIDENED_SCAN_ROWS).
+    const MAX_SCAN_WIDENING: usize = 4;
     let fetch_limit = limit * FETCH_MULTIPLIER;
-    let (turn_namespace, turn_domain_keys, turn_query_text) =
-        (namespace.clone(), domain_keys.clone(), query_text.clone());
+    let (turn_namespace, turn_domain_keys, turn_query_text, turn_row_filter) = (
+        namespace.clone(),
+        domain_keys.clone(),
+        query_text.clone(),
+        row_filter.clone(),
+    );
     let picked = store
         .with_conn(move |conn| {
-            let (namespace, domain_keys, query_text) =
-                (turn_namespace, turn_domain_keys, turn_query_text);
+            let (namespace, domain_keys, query_text, row_filter) =
+                (turn_namespace, turn_domain_keys, turn_query_text, turn_row_filter);
             // Atomic with the query: no other writer can change the marker
             // between validation and scoring.
             identity_gate.check(conn, true)?;
@@ -722,71 +762,162 @@ pub(super) async fn search_inner_with_prefilter(
                 }
                 prefilter_scores = finalize_prefilter(scored, unit_contract, fetch_limit);
             }
-            let vector_path = if prefilter_scores.is_some() {
-                "exact_dot_prefilter"
-            } else {
-                "ladybug_array_distance_scan"
-            };
-            let prefilter_clause = match &prefilter_scores {
-                Some(scores) if scores.is_empty() => " AND m.id IN []".to_string(),
-                Some(scores) => format!(
+            let id_clause = |scores: &HashMap<String, f32>| {
+                format!(
                     " AND m.id IN [{}]",
                     scores
                         .keys()
                         .map(|id| format!("'{}'", escape_ladybug_string(id)))
                         .collect::<Vec<_>>()
                         .join(", ")
-                ),
-                None => String::new(),
+                )
             };
+            let mut prefilter_clause = prefilter_scores.as_ref().map_or(String::new(), id_clause);
 
-            let search_query = format!(
-                "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}]{} RETURN m.id, array_distance(m.embedding, {}) AS dist ORDER BY dist ASC, m.id ASC LIMIT {}",
-                safe_ns, excluded_types_str, prefilter_clause, vec_str, fetch_limit
-            );
+            // Unreadable rows still fill the engine's LIMIT: a full window with
+            // one and too few kept rows drops the opt-in prefilter and doubles
+            // up to `max_window`; still short there, it reports incomplete.
+            let max_window = fetch_limit
+                .saturating_mul(MAX_SCAN_WIDENING)
+                .max(MIN_WIDENED_SCAN_ROWS);
+            let target = shown.map_or(limit, |shown| shown.min(limit));
+            let scope = ReplyScope {
+                domain_keys: &domain_keys,
+                asked: asked_domain_keys.as_ref(),
+                keeps: keeps.as_deref(),
+            };
+            let in_domain = |p: &MemoryPayload| scope.in_domain(p);
+            let reply_keeps = |p: &MemoryPayload| scope.keeps(p);
+            let mut window = fetch_limit;
+            let mut hydrated: HashMap<String, MemoryPayload> = HashMap::new();
+            let (budget_exhausted, window_filled, ranked) = loop {
+                let search_query = format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}]{} RETURN m.id, array_distance(m.embedding, {}) AS dist ORDER BY dist ASC, m.id ASC LIMIT {}",
+                    safe_ns, excluded_types_str, prefilter_clause, vec_str, window
+                );
 
-            let result = conn.query(&search_query)?;
-            let result_count = result.get_num_tuples() as usize;
-            let mut all_primaries = Vec::new();
-            let mut filtered_primaries = Vec::new();
-            let mut normative_count: usize = 0;
-            // Dedup by bare_id across generations: keep the highest generation
-            // for each logical id. Maps bare_id -> (generation, index in all_primaries).
-            let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
-
-            let mut ranked: Vec<(String, f32)> = Vec::with_capacity(result_count);
-            for row in result {
-                let row = row.row_result()?;
-                let id: String = format!("{}", row[0]);
-                let sql_distance: Option<f32> = match &row[1] {
-                    lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f),
-                    lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => Some(*d as f32),
-                    _ => None,
-                };
-                // The prefilter owns the distance when active: map the exact
-                // dot product to `1 - dot` (unit vectors), never the SQL value.
-                let distance: f32 = if let Some(scores) = &prefilter_scores {
-                    match scores.get(&id) {
-                        Some(dot) => 1.0 - dot.clamp(-1.0, 1.0),
-                        None => continue,
+                let result = conn.query(&search_query)?;
+                let result_count = result.get_num_tuples() as usize;
+                let mut ranked: Vec<(String, f32)> = Vec::with_capacity(result_count);
+                for row in result {
+                    let row = row.row_result()?;
+                    let id: String = format!("{}", row[0]);
+                    let sql_distance: Option<f32> = match &row[1] {
+                        lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f),
+                        lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => Some(*d as f32),
+                        _ => None,
+                    };
+                    // The prefilter owns the distance when active: map the exact
+                    // dot product to `1 - dot` (unit vectors), never the SQL value.
+                    let distance: f32 = if let Some(scores) = &prefilter_scores {
+                        match scores.get(&id) {
+                            Some(dot) => 1.0 - dot.clamp(-1.0, 1.0),
+                            None => continue,
+                        }
+                    } else {
+                        match sql_distance {
+                            Some(d) => d,
+                            None => continue,
+                        }
+                    };
+                    ranked.push((id, distance));
+                }
+                if result_count < window {
+                    break (false, false, ranked);
+                }
+                // An unreadable asked-domain row keeps the scan widening for
+                // readable rows of that domain; with none up to the bound the
+                // page falls back to other domains and reports incomplete.
+                let (mut unreadable, mut any_in_domain) = (0usize, false);
+                let (mut kept_in_domain, mut kept_any) = (0usize, 0usize);
+                for page in ranked.chunks(primary_keep_cap.max(20)) {
+                    let missing: Vec<&str> = page
+                        .iter()
+                        .map(|(id, _)| id.as_str())
+                        .filter(|id| !hydrated.contains_key(*id))
+                        .collect();
+                    if !missing.is_empty() {
+                        hydrated.extend(rows_by_id(conn, Some(&namespace), missing)?);
                     }
+                    for (id, _) in page {
+                        let Some(p) = hydrated.get(id) else { continue };
+                        if row_filter.unreadable(p) {
+                            unreadable += 1;
+                            any_in_domain |= !domain_keys.is_empty() && in_domain(p);
+                            continue;
+                        }
+                        if row_filter.excludes(p, now)
+                            || !active.reaches(id, &namespace, &p.memory_type, &p.metadata)
+                        {
+                            continue;
+                        }
+                        let matched = in_domain(p);
+                        any_in_domain |= matched;
+                        if reply_keeps(p) {
+                            kept_any += 1;
+                            kept_in_domain += usize::from(matched);
+                        }
+                    }
+                    if kept_in_domain >= target {
+                        break;
+                    }
+                }
+                let kept = if any_in_domain { kept_in_domain } else { kept_any };
+                if kept >= target || unreadable == 0 {
+                    break (false, true, ranked);
+                }
+                if prefilter_scores.take().is_some() {
+                    prefilter_clause.clear();
+                    continue;
+                }
+                if window >= max_window {
+                    break (true, true, ranked);
+                }
+                window = window.saturating_mul(2).min(max_window);
+            };
+            let vector_path = if prefilter_scores.is_some() {
+                "exact_dot_prefilter"
+            } else {
+                "ladybug_array_distance_scan"
+            };
+            // `shown`: rows the reply keeps. `seeds`: every row in scan order,
+            // which seeds graph expansion, so a dropped match still leads on.
+            let (mut shown, mut seeds) = (PrimaryPool::default(), PrimaryPool::default());
+            let (mut shown_full, mut seeds_full) = (false, false);
+            let pool_full = |pool: &PrimaryPool| {
+                let count = if domain_keys.is_empty() {
+                    pool.all.len()
                 } else {
-                    match sql_distance {
-                        Some(d) => d,
-                        None => continue,
-                    }
+                    pool.filtered.len()
                 };
-                ranked.push((id, distance));
-            }
+                count >= primary_keep_cap
+                    && (limit < 3 || pool.normative >= normative_slot_limit(limit))
+            };
+            // A dropped row of an asked domain still means the filter chose the rows.
+            let mut domain_row_dropped = false;
+            // Scan places before the reply's filters, so kept rows rank as scanned.
+            let (mut scan_all, mut scan_domain) = (0usize, 0usize);
+            let mut scan_place: HashMap<String, (usize, usize)> = HashMap::new();
 
             // The loop below usually stops well before the last ranked row, so
             // whole rows are read a page at a time, as it reaches them.
             let pages = ranked.chunks(primary_keep_cap.max(20)).flat_map(|page| {
-                match rows_by_id(conn, Some(&namespace), page.iter().map(|(id, _)| id.as_str())) {
+                let missing: Vec<&str> = page
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .filter(|id| !hydrated.contains_key(*id))
+                    .collect();
+                let fetched = if missing.is_empty() {
+                    Ok(HashMap::new())
+                } else {
+                    rows_by_id(conn, Some(&namespace), missing)
+                };
+                match fetched {
                     Ok(mut rows) => page
                         .iter()
                         .filter_map(|(id, distance)| {
-                            Some(Ok((id.clone(), *distance, rows.remove(id)?)))
+                            let payload = hydrated.remove(id).or_else(|| rows.remove(id))?;
+                            Some(Ok((id.clone(), *distance, payload)))
                         })
                         .collect(),
                     Err(e) => vec![Err(e)],
@@ -816,6 +947,20 @@ pub(super) async fn search_inner_with_prefilter(
                 if !active.reaches(&id, &namespace, &payload.memory_type, metadata_val) {
                     continue;
                 }
+                // A row the reply drops takes no place in `shown`, so the cap
+                // counts only rows the reply can show.
+                let kept = reply_keeps(&payload);
+                if !kept {
+                    domain_row_dropped |= !domain_keys.is_empty() && domain_match;
+                }
+                scan_all += 1;
+                scan_domain += usize::from(domain_match);
+                if kept {
+                    scan_place.entry(id.clone()).or_insert((scan_all, scan_domain));
+                }
+                if (shown_full || !kept) && seeds_full {
+                    continue;
+                }
 
                 // Usage boost: ln(1+n) gives a real gain even at n=1, and the
                 // cap at half distance preserves semantic ranking order.
@@ -836,7 +981,7 @@ pub(super) async fn search_inner_with_prefilter(
                     .unwrap_or(0.0);
                 let capped_gain = (gain + source_gain + feedback_gain)
                     .clamp(-FEEDBACK_RANK_GAIN.min(0.5 * distance), 0.5 * distance);
-                let mut boosted_distance = if distance == 0.0 {
+                let base_distance = if distance == 0.0 {
                     0.0
                 } else {
                     distance - capped_gain
@@ -846,9 +991,10 @@ pub(super) async fn search_inner_with_prefilter(
                 // closeness to the top-ranked primary earns a small distance
                 // bonus, scaled by the model's own weight and a tenth of the
                 // raw distance so the tie-breaker stays a tie-breaker.
-                if let Some(ref model) = kge_model {
-                    if let Some(first_primary_id) = all_primaries.first().map(|p: &SearchResult| p.id.clone()) {
-                        let kge_norm = model.normalized_structural_distance(&first_primary_id, &id);
+                let boosted = |pool: &PrimaryPool| {
+                    let mut boosted_distance = base_distance;
+                    if let (Some(model), Some(first)) = (kge_model.as_ref(), pool.all.first()) {
+                        let kge_norm = model.normalized_structural_distance(&first.id, &id);
                         if kge_norm < 1.0 {
                             let boost = (1.0 - kge_norm)
                                 * model.kge_weight.clamp(0.0, crate::kge::DEFAULT_KGE_WEIGHT)
@@ -857,12 +1003,12 @@ pub(super) async fn search_inner_with_prefilter(
                             boosted_distance -= boost;
                         }
                     }
-                }
-
-                let sr = SearchResult {
+                    boosted_distance
+                };
+                let result = |score: f32| SearchResult {
                     id: id.clone(),
-                    score: boosted_distance,
-                    payload,
+                    score,
+                    payload: payload.clone(),
                     evidence: Some(vec![crate::traits::SearchEvidence {
                         kind: crate::traits::EvidenceKind::DirectMatch,
                         path: vec![],
@@ -870,78 +1016,38 @@ pub(super) async fn search_inner_with_prefilter(
                         derivation: vec![format!("vector_path={vector_path}")],
                     }]),
                 };
-
-                // Dedup by bare_id across generations: keep the highest
-                // generation for each logical id. Unscoped rows (bare_id_of
-                // returns None) are never deduped.
-                let is_normative_primary =
-                    NORMATIVE_MEMORY_TYPES.contains(&sr.payload.memory_type.as_str())
-                        && boosted_distance <= MAX_NORMATIVE_DISTANCE;
-                if let Some(bare) = bare_id_of(&id) {
-                    let gen = split_scoped_id(&id)
-                        .map(|(_, g, _)| g)
-                        .unwrap_or(0);
-                    match best_by_bare.get(&bare) {
-                        Some(&(existing_gen, idx)) if gen > existing_gen => {
-                            // Supersede the lower-generation entry in place.
-                            all_primaries[idx] = sr.clone();
-                            if domain_match {
-                                if let Some(pos) = filtered_primaries.iter().position(|r: &SearchResult| {
-                                    bare_id_of(&r.id).as_deref() == Some(bare.as_str())
-                                }) {
-                                    filtered_primaries[pos] = sr;
-                                } else {
-                                    filtered_primaries.push(sr);
-                                }
-                            }
-                            best_by_bare.insert(bare, (gen, idx));
-                        }
-                        Some(_) => {
-                            // Existing entry has higher or equal gen; skip.
-                            continue;
-                        }
-                        None => {
-                            let idx = all_primaries.len();
-                            best_by_bare.insert(bare, (gen, idx));
-                            all_primaries.push(sr.clone());
-                            if domain_match {
-                                filtered_primaries.push(sr);
-                            }
-                            if is_normative_primary && (domain_keys.is_empty() || domain_match) {
-                                normative_count += 1;
-                            }
-                        }
-                    }
-                } else {
-                    all_primaries.push(sr.clone());
-                    if domain_match {
-                        filtered_primaries.push(sr);
-                    }
-                    if is_normative_primary && (domain_keys.is_empty() || domain_match) {
-                        normative_count += 1;
-                    }
+                let normative = |score: f32| {
+                    NORMATIVE_MEMORY_TYPES.contains(&payload.memory_type.as_str())
+                        && score <= MAX_NORMATIVE_DISTANCE
+                        && (domain_keys.is_empty() || domain_match)
                 };
-
-                // Stop condition counts filtered_primaries when filter is active,
-                // otherwise counts all_primaries (which is the same as filtered when empty).
+                if !seeds_full {
+                    let score = boosted(&seeds);
+                    seeds.push(result(score), domain_match, normative(score));
+                    seeds_full = pool_full(&seeds);
+                }
                 // Normative rows ranked beyond the limit still need to enter
-                // `all_primaries` / `filtered_primaries` so the slot reservation
-                // below can promote them: only break early once the reserved
-                // normative slots are satisfied or the candidate list is exhausted.
-                let stop_count = if domain_keys.is_empty() {
-                    all_primaries.len()
-                } else {
-                    filtered_primaries.len()
-                };
-                if stop_count >= primary_keep_cap
-                    && (limit < 3 || normative_count >= normative_slot_limit(limit))
-                {
+                // the pool so the slot reservation below can promote them:
+                // only stop once the reserved normative slots are satisfied
+                // or the candidate list is exhausted.
+                if kept && !shown_full {
+                    let score = boosted(&shown);
+                    shown.push(result(score), domain_match, normative(score));
+                    shown_full = pool_full(&shown);
+                }
+                if shown_full && seeds_full {
                     break;
                 }
             }
-
-            let active_vec_pool: &[SearchResult] = if domain_keys.is_empty()
-                || (filtered_primaries.is_empty() && !all_primaries.is_empty())
+            let PrimaryPool {
+                all: all_primaries,
+                filtered: filtered_primaries,
+                ..
+            } = shown;
+            let domain_filter_skipped = filtered_primaries.is_empty()
+                && !domain_row_dropped
+                && !all_primaries.is_empty();
+            let active_vec_pool: &[SearchResult] = if domain_keys.is_empty() || domain_filter_skipped
             {
                 &all_primaries
             } else {
@@ -965,15 +1071,49 @@ pub(super) async fn search_inner_with_prefilter(
             let (chosen_primaries, mode) = if domain_keys.is_empty() {
                 // No filter asked for: all rows go to both lists, mode is Vector
                 (reserve_normative_slots(all_primaries, primary_keep_cap), DomainMatchMode::Vector)
-            } else if filtered_primaries.is_empty() && !all_primaries.is_empty() {
+            } else if domain_filter_skipped {
                 // Filter would empty the candidates: skip it, use unfiltered, mode is Vector
                 (reserve_normative_slots(all_primaries, primary_keep_cap), DomainMatchMode::Vector)
             } else {
                 // Filter applied successfully
                 (reserve_normative_slots(filtered_primaries, primary_keep_cap), DomainMatchMode::Domain)
             };
+            // The rows the page held before rows the reply drops were left out
+            // of it. Those the reply drops seed graph expansion only, ranked
+            // where that page ranked them.
+            let seeds_skip_domain = seeds.filtered.is_empty() && !seeds.all.is_empty();
+            let seeds_rank_all = domain_keys.is_empty() || seeds_skip_domain;
+            let seed_pool = if seeds_rank_all {
+                seeds.all
+            } else {
+                seeds.filtered
+            };
+            let seed_page_len = seed_pool.len();
+            let seed_vec_rank: HashMap<String, usize> = seed_pool
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| (r.id.clone(), idx + 1))
+                .collect();
+            let seed_rank = |id: &str| {
+                let lex = lex_rank_by_id.get(id).map(|(rank, _)| *rank);
+                match (seed_vec_rank.get(id).copied(), lex) {
+                    (Some(v), Some(l)) => v.min(l),
+                    (v, l) => v.or(l).unwrap_or(1),
+                }
+            };
+            let mut seed_only: Vec<(usize, SearchResult)> =
+                reserve_normative_slots(seed_pool, primary_keep_cap)
+                    .into_iter()
+                    .filter(|r| !reply_keeps(&r.payload))
+                    .map(|r| (seed_rank(&r.id), r))
+                    .collect();
 
-            let mut all_primaries_with_exact: Vec<SearchResult> = exact_matches.clone();
+            // Exact and keyword matches the reply drops take no place either.
+            let reply_shows = |p: &MemoryPayload| scope.shows(p, mode);
+            let (exact_shown, exact_dropped): (Vec<SearchResult>, Vec<SearchResult>) =
+                exact_matches.iter().cloned().partition(|r| reply_shows(&r.payload));
+            seed_only.extend(exact_dropped.into_iter().map(|r| (seed_rank(&r.id), r)));
+            let mut all_primaries_with_exact = exact_shown;
             for cp in chosen_primaries {
                 if !all_primaries_with_exact.iter().any(|r| r.id == cp.id) {
                     all_primaries_with_exact.push(cp);
@@ -997,6 +1137,12 @@ pub(super) async fn search_inner_with_prefilter(
                             &lp.payload.metadata,
                         );
                     if already_present {
+                        continue;
+                    }
+                    if !reply_shows(&lp.payload) {
+                        if !stale {
+                            seed_only.push((seed_rank(&lp.id), lp));
+                        }
                         continue;
                     }
                     if stale {
@@ -1036,13 +1182,33 @@ pub(super) async fn search_inner_with_prefilter(
                     }
                 }
             }
+            let mut seen: HashSet<String> =
+                all_primaries_with_exact.iter().map(|r| r.id.clone()).collect();
+            seed_only.retain(|(_, r)| seen.insert(r.id.clone()));
+            // Kept rows rank where the page ranked them, as the dropped seeds
+            // do, so both share one scale when expansion seeds are picked.
+            // Rows past that page rank at their place in the scan.
+            let page_vec_rank: HashMap<String, usize> = all_primaries_with_exact
+                .iter()
+                .filter_map(|r| {
+                    let rank = seed_vec_rank.get(&r.id).copied().or_else(|| {
+                        let &(all, domain) = scan_place.get(&r.id)?;
+                        let place = if seeds_rank_all { all } else { domain };
+                        Some(place.max(seed_page_len + 1))
+                    })?;
+                    Some((r.id.clone(), rank))
+                })
+                .collect();
             Ok((
                 all_primaries_with_exact,
+                seed_only,
+                page_vec_rank,
                 lost_a_hit,
                 vec_rank_by_id,
                 lex_rank_by_id,
                 mode,
-                result_count >= fetch_limit,
+                budget_exhausted,
+                window_filled,
                 active,
                 now,
             ))
@@ -1053,11 +1219,14 @@ pub(super) async fn search_inner_with_prefilter(
         .with_conn(move |conn| {
             let (
                 all_primaries_with_exact,
+                seed_only,
+                page_vec_rank,
                 lost_a_hit,
                 vec_rank_by_id,
                 lex_rank_by_id,
                 mode,
                 budget_exhausted,
+                window_filled,
                 picked_active,
                 picked_at,
             ) = picked;
@@ -1077,9 +1246,10 @@ pub(super) async fn search_inner_with_prefilter(
                     metadata,
                     ..
                 } = &row.payload;
-                let [retired, archived, conflicting, registry, task, code] =
+                let [unreadable, retired, archived, conflicting, registry, task, code] =
                     row_filter.reasons(&row.payload, at);
                 [
+                    unreadable,
                     retired,
                     archived,
                     conflicting,
@@ -1108,24 +1278,35 @@ pub(super) async fn search_inner_with_prefilter(
                 lost_ids.remove(&row.id);
             }
             let lost_a_row = lost_a_hit || !lost_ids.is_empty();
+            // Seeds the reply drops: rechecked like the page's rows, never
+            // returned, and kept out of the expansion like them.
+            let seed_rank_by_id: HashMap<String, usize> =
+                seed_only.iter().map(|(rank, r)| (r.id.clone(), *rank)).collect();
+            let seed_only = recheck_rows(
+                conn,
+                &namespace,
+                seed_only.into_iter().map(|(_, r)| r).collect(),
+                rejections,
+            )?;
 
             let primary_rank_by_id: std::collections::HashMap<String, usize> =
                 all_primaries_with_exact
                     .iter()
                     .enumerate()
                     .map(|(idx, r)| {
-                        let best_r =
-                            match (vec_rank_by_id.get(&r.id), lex_rank_by_id.get(&r.id)) {
-                                (Some((vr, _)), Some((lr, _))) => (*vr).min(*lr),
-                                (Some((vr, _)), None) => *vr,
-                                (None, Some((lr, _))) => *lr,
-                                (None, None) => idx + 1,
-                            };
+                        let best_r = match (page_vec_rank.get(&r.id), lex_rank_by_id.get(&r.id)) {
+                            (Some(vr), Some((lr, _))) => (*vr).min(*lr),
+                            (Some(vr), None) => *vr,
+                            (None, Some((lr, _))) => *lr,
+                            (None, None) => idx + 1,
+                        };
                         (r.id.clone(), best_r)
                     })
+                    .chain(seed_only.iter().map(|r| (r.id.clone(), seed_rank_by_id[&r.id])))
                     .collect();
             let mut sorted_primary_ids: Vec<(usize, String)> = all_primaries_with_exact
                 .iter()
+                .chain(&seed_only)
                 .map(|r| {
                     let rk = primary_rank_by_id.get(&r.id).copied().unwrap_or(999);
                     (rk, r.id.clone())
@@ -1142,8 +1323,11 @@ pub(super) async fn search_inner_with_prefilter(
                 .take(expansion_seed_cap)
                 .map(|(_, id)| id)
                 .collect();
-            let all_primary_id_set: std::collections::HashSet<String> =
-                all_primaries_with_exact.iter().map(|r| r.id.clone()).collect();
+            let all_primary_id_set: std::collections::HashSet<String> = all_primaries_with_exact
+                .iter()
+                .chain(&seed_only)
+                .map(|r| r.id.clone())
+                .collect();
             let mut results = all_primaries_with_exact;
             let mut expansion_meta_by_id: std::collections::HashMap<
                 String,
@@ -1166,68 +1350,12 @@ pub(super) async fn search_inner_with_prefilter(
                 let primary_set: std::collections::HashSet<&str> =
                     all_primary_id_set.iter().map(|s| s.as_str()).collect();
 
-                // One-hop neighbor queries (outgoing and incoming)
-                let neighbor_out_q = format!(
-                    "MATCH (a:Memory)-[e]->(b:Memory) WHERE a.id IN [{}] AND b.namespace = '{}' AND NOT b.id IN [{}] RETURN DISTINCT b.id, a.id, label(e) AS relation, e.extractor AS extractor, true AS outgoing ORDER BY b.id ASC, a.id ASC, relation ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-                let neighbor_in_q = format!(
-                    "MATCH (a:Memory)<-[e]-(b:Memory) WHERE a.id IN [{}] AND b.namespace = '{}' AND NOT b.id IN [{}] RETURN DISTINCT b.id, a.id, label(e) AS relation, e.extractor AS extractor, false AS outgoing ORDER BY b.id ASC, a.id ASC, relation ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-
-                // Two-hop governing queries (outgoing and incoming)
-                let govern_out_q = format!(
-                    "MATCH (a:Memory)-[e]->(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, label(e) AS relation, f.id, true AS outgoing ORDER BY r.id ASC, f.id ASC, a.id ASC, relation ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-                let govern_in_q = format!(
-                    "MATCH (a:Memory)<-[e]-(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, label(e) AS relation, f.id, false AS outgoing ORDER BY r.id ASC, f.id ASC, a.id ASC, relation ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-
-                let govern_out_cont_q = format!(
-                    "MATCH (a:Memory)-[:CONTAINS]->(f1:Memory)-[:CONTAINS]->(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, 'CONTAINS' AS relation, f.id, f1.id, true AS outgoing ORDER BY r.id ASC, f.id ASC, f1.id ASC, a.id ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-                let govern_in_cont_q = format!(
-                    "MATCH (a:Memory)<-[:CONTAINS]-(f1:Memory)<-[:CONTAINS]-(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, 'CONTAINS' AS relation, f.id, f1.id, false AS outgoing ORDER BY r.id ASC, f.id ASC, f1.id ASC, a.id ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-
-                // Episode-sibling query: memories extracted from the same task.
-                // Symmetric through the task: (m:Memory)-[:EXTRACTED_FROM]->(t:Memory)<-[:EXTRACTED_FROM]-(s:Memory)
-                // m = originating primary, t = intermediate task, s = sibling candidate.
-                let episode_sibling_q = format!(
-                    "MATCH (m:Memory)-[:EXTRACTED_FROM]->(t:Memory)<-[:EXTRACTED_FROM]-(s:Memory) WHERE m.id IN [{}] AND s.namespace = '{}' AND NOT s.id IN [{}] RETURN DISTINCT s.id, m.id, t.id ORDER BY s.id ASC, m.id ASC, t.id ASC LIMIT {}",
-                    id_list, safe_ns, id_list, fetch_limit
-                );
-
-                // Content and metadata are left out of the queries above: the
-                // engine reads such a column for the whole table, not only for
-                // the rows that match. The rows they name are read by key here.
-                let path_rows = |q: &String| {
-                    let mut found: Vec<Vec<lbug::Value>> = Vec::new();
-                    match conn.query(q) {
-                        Ok(rows) => {
-                            for row in rows {
-                                match row.row_result() {
-                                    Ok(row) => found.push(row),
-                                    Err(e) => {
-                                        tracing::warn!("query failed: {e}");
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => tracing::warn!("query failed: {e}"),
-                    }
-                    found
-                };
-                let neighbor_rows = [&neighbor_out_q, &neighbor_in_q].map(path_rows);
-                let govern_rows = [&govern_out_q, &govern_in_q].map(path_rows);
-                let govern_cont_rows = [&govern_out_cont_q, &govern_in_cont_q].map(path_rows);
-                let sibling_rows = path_rows(&episode_sibling_q);
+                let q = expansion_queries(&id_list, &safe_ns, fetch_limit);
+                let read_path = |q: &String| path_rows(conn, q);
+                let neighbor_rows = [&q.neighbor_out, &q.neighbor_in].map(read_path);
+                let govern_rows = [&q.govern_out, &q.govern_in].map(read_path);
+                let govern_cont_rows = [&q.govern_out_cont, &q.govern_in_cont].map(read_path);
+                let sibling_rows = read_path(&q.episode_sibling);
                 let column = |rows: &[Vec<lbug::Value>], at: usize| {
                     rows.iter()
                         .map(|row| format!("{}", row[at]))
@@ -1262,11 +1390,14 @@ pub(super) async fn search_inner_with_prefilter(
                         && (reaches(&active, id, payload)
                             || !(ranked || reaches(&picked_active, id, payload)))
                 });
-                // A retired node in the middle of a path invalidates only that path.
+                // A retired node in the middle of a path invalidates only that path,
+                // and so does one the caller may not read: its id would be shown.
                 let live_via: std::collections::HashSet<String> =
                     rows_by_id(conn, None, via_ids.iter().map(String::as_str))?
                         .into_iter()
-                        .filter(|(_, payload)| !is_retired_at(&payload.metadata, now))
+                        .filter(|(_, payload)| {
+                            !is_retired_at(&payload.metadata, now) && !row_filter.unreadable(payload)
+                        })
                         .map(|(id, _)| id)
                         .collect();
 
@@ -1623,6 +1754,9 @@ pub(super) async fn search_inner_with_prefilter(
                 if inferred.payload.content.is_empty() {
                     continue;
                 }
+                if row_filter.unreadable(&inferred.payload) {
+                    continue;
+                }
                 let metadata_val = &inferred.payload.metadata;
                 if is_retired_at(metadata_val, now) {
                     continue;
@@ -1680,14 +1814,10 @@ pub(super) async fn search_inner_with_prefilter(
                 }
             });
 
-            // Incomplete marker: set when the full 10x budget was consumed by the
-// Cypher LIMIT, meaning more matching rows beyond the page may exist and
-// must be fetched via pagination to avoid losing live matches hidden behind
-// rows filtered out after LIMIT. Heuristic: if result_count == fetch_limit
-// the engine's LIMIT was hit, indicating the multiplier exhausted and pages
-// beyond remain.
-// A row lost between the two turns left a slot that no other row filled.
-let incomplete = budget_exhausted || lost_a_row;
+            // Incomplete: the widened scan reached its cap before it held
+            // `limit` rows the page keeps, so such rows may lie past it; or a
+            // row lost between the two turns left a slot no other row filled.
+            let incomplete = budget_exhausted || lost_a_row;
 
             // Hybrid scoring: combine vector, graph, and symbol distances.
             // When search_mode is Hybrid, replace the default search score with the
@@ -1700,107 +1830,21 @@ let incomplete = budget_exhausted || lost_a_row;
                     .unwrap_or((0.5, 0.3, 0.2));
                 let mut hybrid_results: Vec<SearchResult> = results.clone();
                 for sr in &mut hybrid_results {
-                    let fb_gain = sr
-                        .payload
-                        .metadata
-                        .get("feedback_score")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0) as f32;
-                    let vec_info = vec_rank_by_id.get(&sr.id).copied();
+                    // Fusion uses the row's rank in the scan before the
+                    // reply's filters dropped rows, so filtering never moves
+                    // a kept row up the vector track.
+                    let vec_info = vec_rank_by_id.get(&sr.id).map(|&(rank, distance)| {
+                        (page_vec_rank.get(&sr.id).copied().unwrap_or(rank), distance)
+                    });
                     let lex_info = lex_rank_by_id.get(&sr.id).copied();
                     let exp_info = expansion_meta_by_id.get(&sr.id).copied();
-
-                    let co_from_meta = sr
-                        .payload
-                        .metadata
-                        .get("co_occurrence_count")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let co_count = if let Some((exp_co, _, _, _)) = exp_info {
-                        exp_co as u64
-                    } else if co_from_meta > 0 {
-                        co_from_meta as u64
-                    } else {
-                        let declared_edges: usize = ["governs", "relates_to", "contained_by"]
-                            .iter()
-                            .filter_map(|k| {
-                                sr.payload
-                                    .metadata
-                                    .get(*k)
-                                    .and_then(|v| v.as_array())
-                                    .map(|a| a.len())
-                            })
-                            .sum();
-                        let access = sr
-                            .payload
-                            .metadata
-                            .get("access_count")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
-                        (declared_edges as i64 + access).max(0) as u64
-                    };
-
-                    let mut candidate_symbols: Vec<String> = Vec::new();
-                    if let Some(sym) = sr.payload.metadata.get("symbol").and_then(|v| v.as_str()) {
-                        candidate_symbols.push(sym.to_string());
-                    }
-                    if let Some(syms) = sr
-                        .payload
-                        .metadata
-                        .get("symbols")
-                        .and_then(|v| v.as_array())
-                    {
-                        for s in syms {
-                            if let Some(st) = s.as_str() {
-                                candidate_symbols.push(st.to_string());
-                            }
-                        }
-                    }
-                    if let Some(governs) = sr
-                        .payload
-                        .metadata
-                        .get("governs")
-                        .and_then(|v| v.as_array())
-                    {
-                        for g in governs {
-                            if let Some(gt) = g.as_str() {
-                                candidate_symbols.push(gt.to_string());
-                            }
-                        }
-                    }
-                    if !sr.payload.location.is_empty() {
-                        candidate_symbols.push(sr.payload.location.clone());
-                    }
-                    candidate_symbols.push(sr.id.clone());
-                    let sym_grade = crate::graph_read::hybrid::compute_symbol_match(
+                    sr.score = hybrid_distance(
+                        sr,
+                        vec_info,
+                        lex_info,
+                        exp_info,
                         query_text.as_deref().unwrap_or(""),
-                        &candidate_symbols,
-                    );
-                    let decision_boost =
-                        crate::search::decision_shape_boost(&sr.payload.metadata);
-                    let (parent_best_rank, edge_priority_weight, hop_decay) =
-                        if let Some((_, p_rank, edge_w, decay)) = exp_info {
-                            (p_rank, edge_w, decay)
-                        } else {
-                            (None, 0.0, 1.0)
-                        };
-                    let ranked_cand = crate::graph_read::hybrid::RankedCandidate {
-                        id: sr.id.clone(),
-                        vec_rank: vec_info.map(|(r, _)| r),
-                        vec_distance: vec_info.map(|(_, d)| d),
-                        lex_rank: lex_info.map(|(r, _)| r),
-                        lex_score: lex_info.map(|(_, s)| s),
-                        sym_grade,
-                        graph_co_occurrence: co_count,
-                        parent_best_rank,
-                        edge_priority_weight,
-                        feedback_gain: fb_gain,
-                    };
-                    sr.score = crate::graph_read::hybrid::compute_rrf_distance(
-                        &ranked_cand,
                         hybrid_weights,
-                        decision_boost,
-                        hop_decay,
                     );
                 }
                 // Sort ASC by hybrid score, tie-break MemoryId ASC.
@@ -1813,42 +1857,16 @@ let incomplete = budget_exhausted || lost_a_row;
                 results = reserve_normative_and_expansion_slots(hybrid_results, limit);
             }
 
-            Ok(DomainSearchOutcome { results, mode, incomplete })
+            Ok(DomainSearchOutcome {
+                results,
+                mode,
+                incomplete,
+                window_filled,
+            })
         })
         .await;
     let outcome = outcome?;
-    // Time-series metrics for this search: REAL measurements rather than the
-    // old hardcoded placeholders (0.0 distance / 1.0 latency). The best
-    // (lowest) retrieval distance across the final result set and the
-    // search's measured wall-clock latency in ms. Flushed periodically into
-    // the MemoryMetric table; anomalies pass through the detector + callback.
-    let top_distance = outcome
-        .results
-        .iter()
-        .map(|r| r.score as f64)
-        .fold(f64::INFINITY, f64::min);
-    let top_distance = if top_distance.is_finite() {
-        top_distance
-    } else {
-        0.0
-    };
-    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-    store.metrics.record(
-        &metric_ns,
-        crate::telemetry::anomaly::MetricKind::RetrievalDistance,
-        "search",
-        chrono::Utc::now().timestamp(),
-        top_distance,
-        std::collections::BTreeMap::new(),
-    );
-    store.metrics.record(
-        &metric_ns,
-        crate::telemetry::anomaly::Latency,
-        "search",
-        chrono::Utc::now().timestamp(),
-        latency_ms,
-        std::collections::BTreeMap::new(),
-    );
+    record_search_metrics(store, &metric_ns, &outcome.results, started);
     Ok(outcome)
 }
 
@@ -1876,6 +1894,20 @@ pub struct HybridDomainSearchRequest<'a> {
     pub query_text: Option<&'a str>,
     pub exact: bool,
     pub search_mode: crate::traits::SearchMode,
+    /// The principal the search reads for; rows it may not read are left
+    /// out before the page is cut. Internal callers that see every row pass
+    /// `"admin"`.
+    pub principal: &'a str,
+    /// How many of the `limit` rows the caller shows. A scan widened past
+    /// unreadable rows stops once it holds this many rows the caller may
+    /// read, and reports itself incomplete only when it holds fewer. `None`
+    /// means all `limit` rows.
+    pub shown: Option<usize>,
+    /// The filters the caller applies to the returned rows. A direct match
+    /// that fails them takes no place in the page, and a widened scan counts
+    /// only rows that pass them, so what the store counts and returns is
+    /// what the reply keeps. Graph-expanded rows are not filtered here.
+    pub keeps: Option<std::sync::Arc<crate::domain::ReplyFilters>>,
 }
 
 /// The query condition that drops done task rows before a task query's

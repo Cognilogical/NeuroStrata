@@ -2438,7 +2438,12 @@ async fn a_handover_by_an_admin_or_owner_signs_the_new_session() {
         let mut start = event("start", NEW_SESSION, &f.root());
         start["replaces"] = json!("ses-a");
         start["replaced_ended"] = json!(true);
-        send(&f, reporter, start, now + 1).await;
+        let started = send(&f, reporter, start, now + 1).await;
+        let entry = started["did"]
+            .as_array()
+            .and_then(|d| d.iter().find(|e| e["task_id"] == json!(id)))
+            .unwrap_or_else(|| panic!("{reporter}: no entry for {id}: {started}"));
+        assert!(entry.get("signed").is_none(), "{reporter}: {started}");
         assert_eq!(claim_of(&f.store, &id).await.holder.session_id, NEW_SESSION);
         let file = session_file(f.repo.path());
         assert!(
@@ -2469,7 +2474,21 @@ async fn a_mixed_handover_judges_each_claim_on_its_own_principal() {
     let mut start = event("start", NEW_SESSION, &f.root());
     start["replaces"] = json!("ses-a");
     start["replaced_ended"] = json!(true);
-    send(&f, "alice", start, now + 1).await;
+    let started = send(&f, "alice", start, now + 1).await;
+    // The reply marks only the claim alice may not sign for.
+    let entry = |id: &str| {
+        started["did"]
+            .as_array()
+            .and_then(|d| d.iter().find(|e| e["task_id"] == id))
+            .cloned()
+            .unwrap_or_else(|| panic!("no handover entry for {id}: {started}"))
+    };
+    let own_entry = entry(&own);
+    assert_eq!(own_entry["action"], "handed_over", "{started}");
+    assert!(own_entry.get("signed").is_none(), "{started}");
+    let other_entry = entry(&other);
+    assert_eq!(other_entry["action"], "handed_over", "{started}");
+    assert_eq!(other_entry["signed"], json!(false), "{started}");
     assert_eq!(
         claim_of(&f.store, &own).await.holder.session_id,
         NEW_SESSION
@@ -2516,7 +2535,17 @@ async fn a_handover_of_a_claim_with_no_recorded_principal_signs_for_anonymous_or
         let mut start = event("start", "ses-b", &f.root());
         start["replaces"] = json!("ses-a");
         start["replaced_ended"] = json!(true);
-        send(&f, reporter, start, now + 1).await;
+        let started = send(&f, reporter, start, now + 1).await;
+        let entry = started["did"]
+            .as_array()
+            .and_then(|d| d.iter().find(|e| e["task_id"] == json!(id)))
+            .unwrap_or_else(|| panic!("{reporter}: no entry for {id}: {started}"));
+        assert_eq!(entry["action"], "handed_over", "{reporter}: {started}");
+        if signed {
+            assert!(entry.get("signed").is_none(), "{reporter}: {started}");
+        } else {
+            assert_eq!(entry["signed"], json!(false), "{reporter}: {started}");
+        }
         assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
         let file = session_file(f.repo.path());
         assert_eq!(

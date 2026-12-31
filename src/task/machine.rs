@@ -141,7 +141,11 @@ pub struct Ctx {
     pub reason: String,
     pub extraction_edge_exists: bool,
     pub actor: String,
-    pub session: String,
+    /// The caller's raw session; history records its opaque token, and only
+    /// for a real session, never the raw id.
+    pub caller_session: Option<String>,
+    /// What wrote the entry when it was not a session, e.g. `action:<slug>`.
+    pub via: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,14 +265,7 @@ pub fn apply(task: &Task, to: Status, ctx: &Ctx) -> Result<Task, TransitionError
         Some(entries) => entries.clone(),
         None => Vec::new(),
     };
-    history.push(serde_json::json!({
-        "from": from.as_str(),
-        "to": to.as_str(),
-        "at": at,
-        "by": ctx.actor.as_str(),
-        "session": ctx.session.as_str(),
-        "note": ctx.reason.as_str(),
-    }));
+    history.push(history_entry(from.as_str(), to.as_str(), &at, ctx));
     task_obj.insert("history".into(), serde_json::Value::Array(history));
     meta.insert("task".into(), serde_json::Value::Object(task_obj));
 
@@ -276,6 +273,25 @@ pub fn apply(task: &Task, to: Status, ctx: &Ctx) -> Result<Task, TransitionError
         id: task.id.clone(),
         payload,
     })
+}
+
+/// One history entry. `session_token` only for a real caller session and
+/// `via` only when something other than a session wrote it.
+fn history_entry(from: &str, to: &str, at: &str, ctx: &Ctx) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "from": from,
+        "to": to,
+        "at": at,
+        "by": ctx.actor.as_str(),
+        "note": ctx.reason.as_str(),
+    });
+    if let Some(token) = super::claim::history_token(ctx.caller_session.as_deref()) {
+        entry["session_token"] = serde_json::json!(token);
+    }
+    if let Some(via) = ctx.via.as_deref().filter(|v| !v.is_empty()) {
+        entry["via"] = serde_json::json!(via);
+    }
+    entry
 }
 
 /// Appends a history entry without moving the state, and stamps `updated_at`:
@@ -302,14 +318,7 @@ pub fn annotate(task: &Task, ctx: &Ctx) -> Task {
         Some(entries) => entries.clone(),
         None => Vec::new(),
     };
-    history.push(serde_json::json!({
-        "from": from.as_str(),
-        "to": from.as_str(),
-        "at": at,
-        "by": ctx.actor.as_str(),
-        "session": ctx.session.as_str(),
-        "note": ctx.reason.as_str(),
-    }));
+    history.push(history_entry(from.as_str(), from.as_str(), &at, ctx));
     task_obj.insert("history".into(), serde_json::Value::Array(history));
     meta.insert("task".into(), serde_json::Value::Object(task_obj));
 
@@ -359,7 +368,8 @@ mod tests {
             reason: String::new(),
             extraction_edge_exists: false,
             actor: "agent-a".to_string(),
-            session: "ses_abc".to_string(),
+            caller_session: Some("ses_abc".to_string()),
+            via: None,
         }
     }
 

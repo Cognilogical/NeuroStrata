@@ -22,7 +22,7 @@ sha2 = "0.10"
 thiserror = "2"
 rudof_rdf = "0.3.21"
 rudof_iri = "0.3.21"
-shacl = "0.3.21"
+shacl = "0.3.42"
 shex_ast = "0.3.21"
 shex_validation = "0.3.21"
 clap = { version = "4", features = ["derive", "env"], optional = true }

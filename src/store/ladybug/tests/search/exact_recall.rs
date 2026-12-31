@@ -73,6 +73,7 @@ async fn test_f1_exact_name_recall_five_identifier_classes() {
     ] {
         let outcome = store
             .search_with_domain(crate::traits::DomainSearchRequest {
+                principal: "admin",
                 namespace: "probe",
                 vector: vec![0.9, 0.0, 0.0, 0.0],
                 limit: 5,
@@ -119,6 +120,7 @@ async fn test_f1_exact_name_recall_five_identifier_classes() {
     // Negative probe: non-existent identifier should not get an exact-name 0.0 score
     let neg = store
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace: "probe",
             vector: vec![0.9, 0.0, 0.0, 0.0],
             limit: 5,

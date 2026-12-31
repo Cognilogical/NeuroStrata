@@ -136,20 +136,21 @@ fn suggested_rule_page(reply: &Value) -> (Vec<Value>, Vec<Value>) {
 }
 
 /// Fleet: a page of twelve rows the caller may not read is not the answer to
-/// a request for three readable ones. The fetch widens until three readable
-/// rows are found, and no unreadable row, id or text appears anywhere.
+/// a request for three readable ones. The store leaves out rows the caller may
+/// not read before it cuts the page, so three readable rows come back past
+/// twelve unreadable ones, and no unreadable row, id or text appears anywhere.
 #[tokio::test]
 // The process-global test lock must stay held across the whole async test;
 // dropping it at an await would let parallel tests race the environment.
 #[allow(clippy::await_holding_lock)]
-async fn task_setup_widens_past_twelve_unreadable_hits() {
+async fn task_setup_finds_readable_hits_past_twelve_unreadable_ones() {
     let _env_guard = crate::daemon::project_root_env_test_lock();
     let root = suggested_rule_root();
 
     let store = store_with_namespace("webproj").await;
     let q = StubEmbedder.embed(JS_SUGGESTED_RULE).await.unwrap();
     // Fifteen rows the caller may not read, each an exact vector match for
-    // the suggestion, so one round of twelve is entirely unreadable.
+    // the suggestion; the store leaves them out before it cuts the page.
     for i in 0..15 {
         store
             .upsert(
@@ -164,8 +165,8 @@ async fn task_setup_widens_past_twelve_unreadable_hits() {
             .await
             .expect("seed restricted rule");
     }
-    // Four readable Golden Rules far outside a page of exact matches, so only
-    // a widened round reaches them.
+    // Four readable Golden Rules behind the exact matches; the store-side
+    // reader check lets the first round reach them.
     let mut readable: Vec<(String, String)> = Vec::new();
     for i in 0..4u32 {
         let content = format!(
@@ -197,7 +198,7 @@ async fn task_setup_widens_past_twelve_unreadable_hits() {
     assert_eq!(
         similar.len(),
         3,
-        "the widened rounds fill the page with readable rules: {bob}"
+        "the page holds three readable rules: {bob}"
     );
     let ids: std::collections::HashSet<&str> = similar
         .iter()
@@ -258,44 +259,50 @@ async fn task_setup_deduplicates_readable_hits_across_widening_rounds() {
     let _env_guard = crate::daemon::project_root_env_test_lock();
     let root = suggested_rule_root();
 
-    let store = store_with_namespace("webproj").await;
+    let base = store_with_namespace("webproj").await;
     let q = StubEmbedder.embed(JS_SUGGESTED_RULE).await.unwrap();
-    // Eleven unreadable rows leave exactly one slot in the first round for
-    // `readable-0`, which the second round returns again.
+    // The store leaves out unreadable rows, so one readable rule and the
+    // fixture's own rule make a short page; a scan window that came back
+    // full widens the search, and every wider round returns them again.
     for i in 0..11 {
-        store
-            .upsert(
-                "webproj",
-                &format!("restricted-{i:02}"),
-                q.clone(),
-                setup_rule_payload(
-                    JS_SUGGESTED_RULE,
-                    json!({ "pinned": true, "visible_to": ["alice"] }),
-                ),
-            )
-            .await
-            .expect("seed restricted rule");
+        base.upsert(
+            "webproj",
+            &format!("restricted-{i:02}"),
+            q.clone(),
+            setup_rule_payload(
+                JS_SUGGESTED_RULE,
+                json!({ "pinned": true, "visible_to": ["alice"] }),
+            ),
+        )
+        .await
+        .expect("seed restricted rule");
     }
     let mut readable: Vec<(String, String)> = Vec::new();
-    for i in 0..4u32 {
+    for i in 0..1u32 {
         let content = format!(
             "Readable project rule {i}: install dependencies cleanly {} and keep scripts green.",
             "with full lockfile verification ".repeat(8)
         );
         assert!(content.chars().count() > 160, "{content}");
         let id = format!("readable-{i}");
-        store
-            .upsert(
-                "webproj",
-                &id,
-                vec![q[0] + 500.0 + (i as f32 * 100.0), q[1], q[2], q[3]],
-                setup_rule_payload(&content, json!({ "pinned": true })),
-            )
-            .await
-            .expect("seed readable rule");
+        base.upsert(
+            "webproj",
+            &id,
+            vec![q[0] + 500.0 + (i as f32 * 100.0), q[1], q[2], q[3]],
+            setup_rule_payload(&content, json!({ "pinned": true })),
+        )
+        .await
+        .expect("seed readable rule");
         readable.push((id, content));
     }
 
+    let store: Arc<dyn VectorStore> = Arc::new(FaultStore {
+        report_window_filled: true,
+        // Rounds of 12 and 48 rows run; the round of 192 fails, so the reply
+        // shows the second round ran and re-read the first round's rows.
+        fail_search_over_limit: Some(48),
+        ..FaultStore::new(base)
+    });
     let bob = setup_reply_for_reader(&store, &root, "bob").await;
     let bob_text = bob.to_string();
     assert!(
@@ -304,42 +311,52 @@ async fn task_setup_deduplicates_readable_hits_across_widening_rounds() {
     );
 
     let (similar, conflicts) = suggested_rule_page(&bob);
-    assert_eq!(similar.len(), 3, "the page holds three rows: {bob}");
+    let suggestion = bob["suggested_rules"]
+        .as_array()
+        .expect("suggested rules")
+        .iter()
+        .find(|r| r["content"].as_str() == Some(JS_SUGGESTED_RULE))
+        .expect("the suggestion");
+    let error = suggestion["similarity_error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("injected search failure"),
+        "a third round ran: {bob}"
+    );
+    assert_eq!(
+        similar.len(),
+        2,
+        "the page holds the two readable rows: {bob}"
+    );
     let ids: std::collections::HashSet<&str> = similar
         .iter()
         .filter_map(|hit| hit["id"].as_str())
         .collect();
     assert_eq!(
         ids.len(),
-        3,
-        "a row found in two rounds fills one slot, not two: {bob}"
+        2,
+        "a row found in several rounds fills one slot, not several: {bob}"
     );
-    for id in &ids {
-        assert!(
-            id.starts_with("readable-"),
-            "only readable hits fill the page: {bob}"
-        );
-        let expected = readable
-            .iter()
-            .find(|(row, _)| row == *id)
-            .map(|(_, content)| content.as_str())
-            .unwrap_or_else(|| panic!("a seeded readable rule: {id}"));
-        let hit = similar
-            .iter()
-            .find(|hit| hit["id"].as_str() == Some(*id))
-            .expect("the hit for the id");
-        assert_eq!(hit["content"].as_str(), Some(expected), "sent whole: {hit}");
-    }
+    assert!(ids.contains("readable-0"), "{bob}");
+    let (_, expected) = &readable[0];
+    let hit = similar
+        .iter()
+        .find(|hit| hit["id"].as_str() == Some("readable-0"))
+        .expect("the readable hit");
+    assert_eq!(
+        hit["content"].as_str(),
+        Some(expected.as_str()),
+        "sent whole: {hit}"
+    );
     assert_eq!(
         conflicts.len(),
-        3,
+        2,
         "an overlap recorded twice would show here: {bob}"
     );
     let overlap_ids: std::collections::HashSet<&str> = conflicts
         .iter()
         .filter_map(|c| c["existing_id"].as_str())
         .collect();
-    assert_eq!(overlap_ids.len(), 3, "three distinct overlaps: {bob}");
+    assert_eq!(overlap_ids.len(), 2, "two distinct overlaps: {bob}");
     assert_eq!(overlap_ids, ids, "the same rows, once each: {bob}");
 
     std::fs::remove_dir_all(&root).ok();
@@ -360,8 +377,10 @@ fn task_setup_keeps_first_round_rows_when_a_wider_round_fails() {
     let bob = runtime.block_on(async {
         let base = store_with_namespace("webproj").await;
         let q = StubEmbedder.embed(JS_SUGGESTED_RULE).await.unwrap();
-        // Eleven unreadable rows leave one slot of the first page of twelve
-        // for `readable-0`; the page is full, so the search widens.
+        // The store leaves out the eleven unreadable rows, so the first
+        // page holds `readable-0` and the fixture's own rule, short of
+        // three; its scan window came back full, so the search widens, and
+        // the wider round fails.
         for i in 0..11 {
             base.upsert(
                 "webproj",
@@ -375,7 +394,7 @@ fn task_setup_keeps_first_round_rows_when_a_wider_round_fails() {
             .await
             .expect("seed restricted rule");
         }
-        for i in 0..2u32 {
+        for i in 0..1u32 {
             base.upsert(
                 "webproj",
                 &format!("readable-{i}"),
@@ -387,6 +406,7 @@ fn task_setup_keeps_first_round_rows_when_a_wider_round_fails() {
         }
         let store: Arc<dyn VectorStore> = Arc::new(FaultStore {
             fail_search_over_limit: Some(12),
+            report_window_filled: true,
             ..FaultStore::new(base)
         });
         setup_reply_for_reader(&store, &root, "bob").await
@@ -395,12 +415,16 @@ fn task_setup_keeps_first_round_rows_when_a_wider_round_fails() {
 
     let (similar, conflicts) = suggested_rule_page(&bob);
     let ids: Vec<&str> = similar.iter().filter_map(|h| h["id"].as_str()).collect();
-    assert_eq!(ids, ["readable-0"], "{bob}");
+    // `readable-0` and the fixture's own rule: a short first page.
+    assert_eq!(ids.len(), 2, "{bob}");
+    assert!(ids.contains(&"readable-0"), "{bob}");
+    assert!(!ids.iter().any(|id| id.starts_with("restricted-")), "{bob}");
     let overlaps: Vec<&str> = conflicts
         .iter()
         .filter_map(|c| c["existing_id"].as_str())
         .collect();
-    assert_eq!(overlaps, ["readable-0"], "{bob}");
+    assert!(overlaps.contains(&"readable-0"), "{bob}");
+    assert_eq!(overlaps.len(), ids.len(), "{bob}");
     let suggestion = bob["suggested_rules"]
         .as_array()
         .expect("suggested rules")
@@ -412,11 +436,11 @@ fn task_setup_keeps_first_round_rows_when_a_wider_round_fails() {
     assert!(error.contains("injected search failure"), "{bob}");
 }
 
-/// A full page of unreadable rows at the search bound is not a clean empty
-/// comparison: a readable overlapping rule past the bound was never read, so
-/// the suggestion says the comparison is incomplete and why.
+/// Rows the caller may not read take no place in the search, so a readable
+/// rule behind a bound's worth of unreadable ones is still found and the
+/// comparison is complete.
 #[test]
-fn task_setup_marks_a_search_that_hit_its_bound_unchecked() {
+fn task_setup_finds_a_readable_rule_behind_unreadable_ones() {
     let _env_guard = crate::daemon::project_root_env_test_lock_blocking();
     let root = suggested_rule_root();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -455,16 +479,16 @@ fn task_setup_marks_a_search_that_hit_its_bound_unchecked() {
     std::fs::remove_dir_all(&root).ok();
 
     let (similar, _) = suggested_rule_page(&bob);
-    assert_eq!(similar, Vec::<Value>::new(), "{bob}");
+    let ids: Vec<&str> = similar.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert!(ids.contains(&"readable-past-bound"), "{bob}");
+    assert!(!ids.iter().any(|id| id.starts_with("restricted-")), "{bob}");
     let suggestion = bob["suggested_rules"]
         .as_array()
         .expect("suggested rules")
         .iter()
         .find(|r| r["content"].as_str() == Some(JS_SUGGESTED_RULE))
         .expect("the suggestion");
-    assert_eq!(suggestion["similarity_checked"], json!(false), "{bob}");
-    let error = suggestion["similarity_error"].as_str().unwrap_or_default();
-    assert!(error.contains("hit its bound"), "{bob}");
+    assert!(suggestion["similarity_error"].is_null(), "{bob}");
 }
 /// Fleet P3 (`4ee42395`): three unreadable rules used to fill the whole
 /// `similar_existing` page before the visibility filter ran, so a fourth

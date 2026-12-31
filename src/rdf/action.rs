@@ -2667,7 +2667,7 @@ pub async fn stage_action(
                         &note,
                         &crate::task::TransitionBy {
                             actor: &eval.effective_principal,
-                            session: &session_tag,
+                            via: &session_tag,
                             caller_session: eval.caller_session.as_deref(),
                         },
                         now_ts,
@@ -3990,7 +3990,7 @@ pub async fn revert_action(
                     &note,
                     &crate::task::TransitionBy {
                         actor: &effective_principal,
-                        session: &format!("action:{}", active_receipt.action_slug),
+                        via: &format!("action:{}", active_receipt.action_slug),
                         caller_session: invocation.security.session_id.as_deref(),
                     },
                     now_ts,
@@ -7713,7 +7713,7 @@ mod tests {
                     namespace: "ns-all-five".to_string(),
                     slug: "all-five-op".to_string(),
                     security: ActionSecurityContext {
-                        session_id: None,
+                        session_id: Some("ses-apply".to_string()),
                         authenticated_principal: "alice".to_string(),
                         requested_principal: None,
                     },
@@ -7749,11 +7749,32 @@ mod tests {
                 json!(if with_task { "in_progress" } else { "open" })
             );
 
+            // The action's task entry is by the principal, names the
+            // action in `via`, and carries the caller's token, no raw id.
+            let action_entry = |e: &serde_json::Value, principal: &str, session: &str| {
+                assert_eq!(e["by"], json!(principal), "{e}");
+                assert_eq!(e["via"], json!("action:all-five-op"), "{e}");
+                assert_eq!(
+                    e["session_token"],
+                    json!(crate::task::claim::opaque_session_token(session)),
+                    "{e}"
+                );
+                assert!(e.get("session").is_none(), "{e}");
+            };
+            if with_task {
+                let entry = task_after_apply.metadata["task"]["history"]
+                    .as_array()
+                    .and_then(|h| h.iter().rev().find(|e| e["to"] == "in_progress"))
+                    .cloned()
+                    .expect("apply entry");
+                action_entry(&entry, "alice", "ses-apply");
+            }
+
             let revert = |force: bool, principal: &str| RevertInvocation {
                 namespace: "ns-all-five".to_string(),
                 receipt_id: receipt_id.clone(),
                 security: ActionSecurityContext {
-                    session_id: None,
+                    session_id: Some("ses-revert".to_string()),
                     authenticated_principal: principal.to_string(),
                     requested_principal: None,
                 },
@@ -7778,7 +7799,8 @@ mod tests {
                     .await
                     .unwrap();
 
-                let rev_out = revert_action(&store, &revert(false, "alice"), &DummyActionEmbedder)
+                // Reverted by another principal than the one that applied.
+                let rev_out = revert_action(&store, &revert(false, "admin"), &DummyActionEmbedder)
                     .await
                     .expect("task-step undo succeeds in one call");
                 assert_eq!(rev_out.reverted_receipt_id, receipt_id);
@@ -7805,6 +7827,7 @@ mod tests {
                 );
                 let last = history.last().unwrap();
                 assert_eq!(last["to"], json!("open"));
+                action_entry(last, "admin", "ses-revert");
 
                 // Twin/rule/upsert/edges also reverted in the same call.
                 let active_twin =
