@@ -238,6 +238,17 @@ Local verification evidence recorded for the branch (Tasks 1-5):
 - `ontobug` tests: 68 passed; SHACL 114; ShEx 15; RDFS5 1.
 - zstd-match script tests: 23 passed.
 - governed `cargo check --offline --locked --workspace --all-targets`: exit 0.
-- plugin checks: 33 / 44 / 44 tests passed for `plugins/claude`, `plugins/hermes`, and `plugins/openclaw`; core plugin `node --test plugins/core/test.mjs` passed 716 with 3 skipped and 0 failed; plugin dist drift check passed.
+- pre-sync plugin checks (M4, before main rename): 33 / 44 / 44 tests passed for `plugins/claude`, `plugins/hermes`, and `plugins/openclaw`; core plugin `node --test plugins/core/test.mjs` passed 716 with 3 skipped and 0 failed; plugin dist drift check passed.
 
 PR and CI status at this M4 commit: **not yet run**. Task 6 (tracked as neurostrata-frg7) pushes the branch, opens the draft PR, and records the actual GitHub Actions results on that PR. Follow-ups remain tracked as neurostrata-xvm5 (`zstd` re-evaluation with the next `lbug` upgrade) and neurostrata-avze (OpenSSL 4.1 cross-platform evaluation).
+
+---
+
+## Post-main-sync reconciliation (2026-12-31)
+
+After draft PR #1101 opened, upstream `main` advanced from `59da7ae5` to `b202422e`. The branch merged main in `3fc778644bcaa4293d9ab695f4ca255f275a50b0`.
+
+- Upstream renamed `plugins/hermes` to `plugins/kiro` and split out `plugins/nous-hermes`; `plugins/kiro/package-lock.json` already locks `@types/node 26.6.12`. On synced main, Group D's branch delta is `plugins/claude/package-lock.json` and `plugins/openclaw/package-lock.json`, while the eval test asserts `plugins/claude`, `plugins/kiro`, and `plugins/openclaw`.
+- Test hardening commit `e3346c7219645c8e92d0686133e3982c9fc31eb5` makes Group A assert exact single-version vectors for all eight single-version targets, Group B assert all five direct plus nine transitive family crates at `0.3.53`, and the disposition test check the `Eval and test evidence requirements` and `Final execution record` headings.
+- Post-sync local evidence on `e3346c721`: `dependency-issue-1068` eval suite PASS 5/5 (receipt run_id `20261231T213554Z-8575-26586`, 0 failed, 0 ignored); `dependency_tracked_upgrades` 34/34 passed; `cargo check --offline --locked --workspace --all-targets` exit 0; zstd-match self-test 23 passed; `zstd-match: OK` with zstd `1.5.7`; plugin dist drift check passed; core plugin tests 726 passed, 3 skipped, 0 failed; `plugins/claude` 33, `plugins/kiro` 11, `plugins/openclaw` 44 typecheck and tests passed; `Cargo.lock` parses with 587 packages and zero unresolved references; working tree clean.
+- The earlier PR head `4437449` had its macOS build job cancelled rather than fail a test; the synced branch is the head for subsequent CI.
