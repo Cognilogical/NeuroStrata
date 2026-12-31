@@ -1992,8 +1992,8 @@ test_ci_caches_are_pinned_and_scoped() {
     rust_cache_count=$(grep -c "$rust_cache_pin" "$workflow" || true)
     actions_cache_count=$(grep -c "$actions_cache_pin" "$workflow" || true)
 
-    # Seven Rust jobs pin rust-cache (shared keys, saving on main only).
-    [ "$rust_cache_count" -eq 7 ] || { echo "expected 7 rust-cache pins, got $rust_cache_count" >&2; return 1; }
+    # Six Rust jobs pin rust-cache (shared keys, saving on main only).
+    [ "$rust_cache_count" -eq 6 ] || { echo "expected 6 rust-cache pins, got $rust_cache_count" >&2; return 1; }
     # Six actions/cache steps: lean-parity (2), formal (3), staged-production (1).
     [ "$actions_cache_count" -eq 6 ] || { echo "expected 6 actions/cache pins, got $actions_cache_count" >&2; return 1; }
 
@@ -2008,7 +2008,6 @@ test_ci_caches_are_pinned_and_scoped() {
         'build:1' \
         'capability-ledger-mutate:1' \
         'capability-ledger:1' \
-        'macos-watcher:1' \
         'remediation-evals:1' \
         'test-report:1')
     [ "$actual_rust_jobs" = "$expected_rust_jobs" ] \
@@ -2106,7 +2105,7 @@ test_ci_caches_are_pinned_and_scoped() {
     # The platform test job must disable the Bash rustc wrapper before Cargo:
     # macOS runners ship no flock and Windows Cargo cannot execute the .sh, so
     # the wrapper dies before rustc and the report-only step hides the failure.
-    local platform_job override_line test_line watch_step
+    local platform_job override_line test_line
     platform_job=$(awk '
         /^  test-report:/ { found = 1 }
         found && /^  [a-z][a-z-]*:/ && !/^  test-report:/ { exit }
@@ -2118,33 +2117,72 @@ test_ci_caches_are_pinned_and_scoped() {
     [ -n "$override_line" ] && [ -n "$test_line" ] && [ "$override_line" -lt "$test_line" ] \
         || { echo "platform test job does not disable the rustc wrapper before cargo test" >&2; return 1; }
 
-    # The macOS watcher path is a dedicated gating job, not report-only:
-    # kqueue/FSEvents exists on no other CI platform, so it must disable the
-    # Bash rustc wrapper before Cargo and must not carry continue-on-error.
-    local macos_watcher_job
-    macos_watcher_job=$(awk '
-        /^  macos-watcher:/ { found = 1 }
-        found && /^  [a-z][a-z0-9-]*:/ && !/^  macos-watcher:/ { exit }
+    # PR/push CI keeps macOS off ci.yml; release.yml still carries macOS builds.
+    if grep -q '^  macos-watcher:' "$workflow"; then
+        echo "ci.yml must not define macos-watcher job" >&2; return 1
+    fi
+
+    local build_job test_report_job bash32_job
+    build_job=$(awk '
+        /^  build:/ { found = 1 }
+        found && /^  [a-z][a-z0-9-]*:/ && !/^  build:/ { exit }
         found { print }
     ' "$workflow")
-    [ -n "$macos_watcher_job" ] || { echo "could not extract macos-watcher job" >&2; return 1; }
-    printf '%s\n' "$macos_watcher_job" | grep -q 'runs-on: macos-15' \
-        || { echo "macos-watcher job does not run on macos-15" >&2; return 1; }
-    override_line=$(printf '%s\n' "$macos_watcher_job" | grep -n 'RUSTC_WRAPPER=' | head -1 | cut -d: -f1)
-    test_line=$(printf '%s\n' "$macos_watcher_job" | grep -n 'cargo test' | head -1 | cut -d: -f1)
-    [ -n "$override_line" ] && [ -n "$test_line" ] && [ "$override_line" -lt "$test_line" ] \
-        || { echo "macos-watcher job does not disable the rustc wrapper before cargo test" >&2; return 1; }
-    watch_step=$(printf '%s\n' "$macos_watcher_job" | awk '
-        /Test macOS watcher path \(gating\)/ { found = 1 }
-        found && /^      - / && !/Test macOS watcher path \(gating\)/ { exit }
+    test_report_job=$(awk '
+        /^  test-report:/ { found = 1 }
+        found && /^  [a-z][a-z0-9-]*:/ && !/^  test-report:/ { exit }
         found { print }
-    ')
-    [ -n "$watch_step" ] || { echo "missing gating macOS watcher step" >&2; return 1; }
-    printf '%s\n' "$watch_step" | grep -q 'ingest_watch' \
-        || { echo "macOS watcher step does not run the ingest_watch tests" >&2; return 1; }
-    if printf '%s\n' "$watch_step" | grep -q 'continue-on-error'; then
-        echo "macOS watcher step is report-only" >&2; return 1
+    ' "$workflow")
+    bash32_job=$(awk '
+        /^  staged-quality-bash32:/ { found = 1 }
+        found && /^  [a-z][a-z0-9-]*:/ && !/^  staged-quality-bash32:/ { exit }
+        found { print }
+    ' "$workflow")
+    [ -n "$build_job" ] || { echo "could not extract build job" >&2; return 1; }
+    [ -n "$test_report_job" ] || { echo "could not extract test-report job" >&2; return 1; }
+    [ -n "$bash32_job" ] || { echo "could not extract staged-quality-bash32 job" >&2; return 1; }
+
+    if printf '%s\n' "$build_job" | grep -q 'os: macos-15'; then
+        echo "ci.yml build job must not include macos-15" >&2; return 1
     fi
+    if printf '%s\n' "$test_report_job" | grep -q 'os: macos-15'; then
+        echo "ci.yml test-report job must not include macos-15" >&2; return 1
+    fi
+    printf '%s\n' "$bash32_job" | grep -q "if: github.event_name != 'pull_request'" \
+        || { echo "staged-quality-bash32 must be gated off pull_request" >&2; return 1; }
+
+    local release_workflow="$REPO_ROOT/.github/workflows/release.yml"
+    [ -f "$release_workflow" ] || { echo "missing $release_workflow" >&2; return 1; }
+    local release_build_job
+    release_build_job=$(awk '
+        /^  build:/ { found = 1 }
+        found && /^  [a-z][a-z0-9-]*:/ && !/^  build:/ { exit }
+        found { print }
+    ' "$release_workflow")
+    [ -n "$release_build_job" ] || { echo "could not extract release.yml build job" >&2; return 1; }
+    printf '%s\n' "$release_build_job" | grep -Eq '^[[:space:]]*-[[:space:]]+os:[[:space:]]*macos-15([[:space:]]|#|$)' \
+        || { echo "release.yml build job must include macos-15 matrix entry" >&2; return 1; }
+
+    local release_macos_wrapper_line release_build_line
+    release_macos_wrapper_line=$(printf '%s\n' "$release_build_job" | awk '
+        /^      - / {
+            if (in_step && has_if_macos && has_wrapper) { print step_line; found=1; exit }
+            in_step=1; has_if_macos=0; has_wrapper=0; step_line=NR
+        }
+        in_step && /^[[:space:]]*if:.*startsWith\(matrix\.os/ && /macos/ { has_if_macos=1 }
+        in_step && /echo "RUSTC_WRAPPER="/ { has_wrapper=1 }
+        END { if (!found && in_step && has_if_macos && has_wrapper) print step_line }
+    ' | head -1)
+    release_build_line=$(printf '%s\n' "$release_build_job" | awk '
+        /^      - / { in_step=1 }
+        in_step && /^[[:space:]]*run:[[:space:]]*cargo build([[:space:]]|$)/ { print NR; exit }
+    ' | head -1)
+    [ -n "$release_macos_wrapper_line" ] \
+        || { echo "release.yml build job must contain a step whose if condition includes startsWith(matrix.os, 'macos') and whose run sets RUSTC_WRAPPER=" >&2; return 1; }
+    [ -n "$release_build_line" ] \
+        || { echo "release.yml build job must contain a cargo build run step" >&2; return 1; }
+    [ "$release_macos_wrapper_line" -lt "$release_build_line" ] \
+        || { echo "release.yml build job must disable RUSTC_WRAPPER in the macOS-conditional step before cargo build (wrapper line $release_macos_wrapper_line, build line $release_build_line)" >&2; return 1; }
 
     return 0
 }

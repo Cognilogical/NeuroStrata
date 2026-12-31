@@ -2,18 +2,7 @@
 
 #![allow(dead_code)]
 
-#[path = "../../src/context/freshness.rs"]
-mod freshness;
-#[path = "../../src/context/model.rs"]
-mod model;
-#[path = "../../src/context/plan.rs"]
-mod plan;
-#[path = "../../src/context/render.rs"]
-mod render;
-#[path = "../../src/context/service.rs"]
-mod service;
-#[path = "../../src/context/source.rs"]
-mod source;
+use neurostrata_core::context::{freshness, model, plan, render, service, source};
 
 use model::{ContextPlan, ContextRequest, Degradation, EgressPolicy, SourceIdentity};
 use service::ContextService;

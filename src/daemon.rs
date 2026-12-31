@@ -2973,7 +2973,7 @@ async fn handle_http_sparql(
                 "timed_out": r.timed_out,
                 "warnings": r.warnings,
             }),
-            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+            Err(e) => crate::rdf::federation::federation_error_reply(&e),
         };
         return axum::response::IntoResponse::into_response((
             [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -5965,6 +5965,112 @@ mod tests {
         }
     }
 
+    /// remove_labels and the labels filter reach the task handlers through
+    /// the daemon's /mcp route.
+    #[test]
+    fn task_labels_work_through_daemon_mcp_route() {
+        // The env lock is held around the runtime, not across an await.
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-user");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(task_labels_work_through_daemon_mcp_route_body());
+    }
+
+    async fn task_labels_work_through_daemon_mcp_route_body() {
+        let root = scratch_root("p1g4-task-labels");
+        std::fs::create_dir_all(&root).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(root.join("db"), 8).expect("open LadybugStore"),
+        );
+        let ns = "labels-ns";
+        store.init(ns).await.unwrap();
+        // A namespace exists once it holds a row.
+        store
+            .upsert(
+                ns,
+                "labels-seed",
+                vec![0.125; 8],
+                MemoryPayload {
+                    content: "seed".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let state = state_with_store(&root, vec![], store.clone()).await;
+        let call = |name: &str, arguments: serde_json::Value| {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            let state = state.clone();
+            async move {
+                let reply =
+                    handle_mcp(State(state), axum::http::HeaderMap::new(), Json(body)).await;
+                let json: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(reply.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                json["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("MCP reply: {json}"))
+                    .to_string()
+            }
+        };
+        let mut ids = Vec::new();
+        for (title, labels) in [
+            ("tagged", serde_json::json!(["upstream", "temp"])),
+            ("other", serde_json::json!(["local"])),
+        ] {
+            let reply = call(
+                "neurostrata_task_create",
+                serde_json::json!({ "namespace": ns, "title": title, "labels": labels }),
+            )
+            .await;
+            let parsed: serde_json::Value =
+                serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply}: {e}"));
+            ids.push(parsed["id"].as_str().expect("id").to_string());
+        }
+        let reply = call(
+            "neurostrata_task_update",
+            serde_json::json!({ "namespace": ns, "id": ids[0], "remove_labels": ["temp"] }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, payload) = store.get(ns, &ids[0]).await.unwrap().unwrap();
+        assert_eq!(
+            payload.metadata["task"]["labels"],
+            serde_json::json!(["upstream"])
+        );
+        let reply = call(
+            "neurostrata_task_list",
+            serde_json::json!({ "namespace": ns, "labels": ["upstream"],
+                "include_prompt_injection": false }),
+        )
+        .await;
+        let listed: serde_json::Value =
+            serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{reply}: {e}"));
+        let listed: Vec<&str> = listed["tasks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(listed, vec![ids[0].as_str()], "{reply}");
+    }
+
     /// F0012 entry-path census: the MCP tool, HTTP `/chat/ask` and CLI chat
     /// body all resolve the same principal from the same env/config, and none
     /// of them honors a non-admin `principal: "admin"` argument.
@@ -6069,6 +6175,123 @@ mod tests {
                 "{path} must resolve config-user and ignore the non-admin principal argument: {body}"
             );
         }
+    }
+
+    /// A `golden_rules` call sent as a JSON-RPC notification (no `id`)
+    /// through /mcp is answered 202 with no body and reads, applies and
+    /// records nothing: the next real call gets every owed rule, and a
+    /// give-back sent as a notification is not applied.
+    #[test]
+    fn golden_rules_notification_through_mcp() {
+        use crate::context::delivered::{EpochStart, SessionScope};
+        // The lock is taken before the runtime runs, so no guard is held
+        // across an await.
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let root = scratch_root("golden-rules-notification");
+                std::fs::create_dir_all(&root).unwrap();
+                let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+                    crate::store::LadybugStore::for_testing(root.join("db"), 4).expect("open"),
+                );
+                store.init("global").await.unwrap();
+                store.init("NS").await.unwrap();
+                for (ns, id, metadata) in [
+                    ("NS", "gr-1", serde_json::json!({"pinned": true})),
+                    ("global", "g-1", serde_json::json!({})),
+                ] {
+                    store
+                        .upsert(
+                            ns,
+                            id,
+                            vec![0.5f32; 4],
+                            crate::traits::MemoryPayload {
+                                content: format!("RULE: {id}"),
+                                user_id: "owner".to_string(),
+                                memory_type: "rule".to_string(),
+                                agent_name: None,
+                                location: String::new(),
+                                location_lines: String::new(),
+                                metadata,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+                let state = state_with_store(&root, vec![], store).await;
+                let caller = request_authenticated_principal(&axum::http::HeaderMap::new());
+                let scope =
+                    crate::server::as_principal(&caller, || SessionScope::new("NS", "s1", None));
+                state
+                    .delivered
+                    .begin_session_epoch(&scope, EpochStart::Startup);
+                let post = |id: Option<serde_json::Value>, extra: serde_json::Value| {
+                    let mut arguments = serde_json::json!({
+                        "trigger": "golden_rules", "namespace": "NS", "session_id": "s1"
+                    });
+                    arguments
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(extra.as_object().unwrap().clone());
+                    let mut body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "tools/call",
+                        "params": {"name": "neurostrata_context_plan", "arguments": arguments}
+                    });
+                    if let Some(id) = id {
+                        body["id"] = id;
+                    }
+                    let state = state.clone();
+                    async move {
+                        let reply =
+                            handle_mcp(State(state), axum::http::HeaderMap::new(), Json(body))
+                                .await;
+                        let status = reply.status();
+                        let bytes = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                            .await
+                            .unwrap();
+                        (status, bytes)
+                    }
+                };
+                let shown = |bytes: &[u8]| -> Vec<String> {
+                    let response: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                    let text = response["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("reply: {response}"));
+                    let reply: serde_json::Value = serde_json::from_str(text).unwrap();
+                    reply["golden_rules"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("golden_rules: {reply}"))
+                        .iter()
+                        .map(|r| r["id"].as_str().unwrap().to_string())
+                        .collect()
+                };
+                let both = vec!["gr-1".to_string(), "g-1".to_string()];
+
+                let (status, bytes) = post(None, serde_json::json!({"request_id": "n1"})).await;
+                assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+                assert!(bytes.is_empty(), "a notification is not answered");
+                let (status, bytes) = post(
+                    Some(serde_json::json!(1)),
+                    serde_json::json!({"request_id": "r1"}),
+                )
+                .await;
+                assert_eq!(status, axum::http::StatusCode::OK);
+                assert_eq!(shown(&bytes), both, "the notification recorded nothing");
+
+                let give_back = serde_json::json!({"request_id": "n2", "forget_request": ["r1"]});
+                let (status, _) = post(None, give_back).await;
+                assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+                let (_, bytes) = post(
+                    Some(serde_json::json!(2)),
+                    serde_json::json!({"request_id": "r2"}),
+                )
+                .await;
+                assert!(shown(&bytes).is_empty(), "the give-back was not applied");
+            });
     }
 
     /// A lifecycle report through the `neurostrata_session_report` call empties the very ledger
@@ -6816,13 +7039,10 @@ mod tests {
     async fn session_report_partial_compact_through_mcp() {
         use std::sync::atomic::Ordering;
         let mut rig = ReportRig::new("report-partial-mcp").await;
-        let flaky = Arc::new(crate::task::session_events::tests::FlakyStore {
-            inner: rig.store.clone(),
-            fail_writes: std::sync::atomic::AtomicBool::new(true),
-            fail_list: std::sync::atomic::AtomicBool::new(false),
-            fail_write_id: std::sync::Mutex::new(None),
-            fail_list_global: std::sync::atomic::AtomicBool::new(false),
-        });
+        let flaky = Arc::new(crate::task::session_events::tests::FlakyStore::over(
+            rig.store.clone(),
+        ));
+        flaky.fail_writes.store(true, Ordering::SeqCst);
         rig.state = state_with_store(&rig.root, vec![], flaky.clone()).await;
         rig.deliver();
         let reply = rig

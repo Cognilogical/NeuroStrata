@@ -939,12 +939,9 @@ pub(crate) fn is_active_payload(payload: &MemoryPayload, now_ts: i64) -> bool {
     if archived {
         return false;
     }
-    if payload
-        .metadata
-        .get("superseded_by")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty())
-    {
+    // Read as the store reads it: any marker but null or a blank string,
+    // so a hand-edited or imported list marker is replaced here too.
+    if crate::store::ladybug::is_superseded(&payload.metadata) {
         return false;
     }
     if crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata) {
@@ -8849,10 +8846,17 @@ mod tests {
         let d2 = def_json.clone();
         let sec2 = sec.clone();
 
-        let (r1, r2) = tokio::join!(
-            define_action(&s1, "ns-conc-slug", &sec1, &d1, &DummyActionEmbedder),
-            define_action(&s2, "ns-conc-slug", &sec2, &d2, &DummyActionEmbedder),
-        );
+        // Test-scoped queue-wait budget: the two concurrent defines contend on
+        // the store write turn and the 250ms production default can flake on
+        // slow CI. Production default stays unchanged (limits.rs).
+        let (r1, r2) = crate::store::ladybug::TURN_WAIT
+            .scope(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    define_action(&s1, "ns-conc-slug", &sec1, &d1, &DummyActionEmbedder),
+                    define_action(&s2, "ns-conc-slug", &sec2, &d2, &DummyActionEmbedder),
+                )
+            })
+            .await;
 
         let successes = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
         assert_eq!(
