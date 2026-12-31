@@ -74,10 +74,11 @@ fn payload_of_row(row: &[lbug::Value]) -> MemoryPayload {
 /// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
 /// (`legacy_alias_in_conn` refuses protected rows, which a read must find.)
 fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result<Option<String>> {
-    if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
-        if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
-            return Ok(None);
-        }
+    if let Some((scoped_namespace, generation, _)) = split_scoped_id(id)
+        && scoped_namespace == namespace
+        && generation_is_closed(conn, namespace, generation)?
+    {
+        return Ok(None);
     }
     let canonical_id =
         crate::parser::ingest::qualified_id(namespace, logical_path_in_namespace(id, namespace));

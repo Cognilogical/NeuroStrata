@@ -58,10 +58,10 @@ pub(super) fn previous_generations_of(
     let mut gens = std::collections::HashSet::new();
     for row in conn.query(&query)? {
         let row = row.row_result()?;
-        if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
-            if g > 0 {
-                gens.insert(g as u64);
-            }
+        if let Ok(g) = format!("{}", row[0]).parse::<i64>()
+            && g > 0
+        {
+            gens.insert(g as u64);
         }
     }
     Ok(gens)
@@ -85,10 +85,10 @@ fn staging_generations_at(
             continue;
         }
         for index in [0usize, 1usize] {
-            if let Ok(g) = format!("{}", row[index]).parse::<i64>() {
-                if g > 0 {
-                    gens.insert(g as u64);
-                }
+            if let Ok(g) = format!("{}", row[index]).parse::<i64>()
+                && g > 0
+            {
+                gens.insert(g as u64);
             }
         }
     }

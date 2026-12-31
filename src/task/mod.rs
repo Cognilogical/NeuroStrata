@@ -50323,10 +50323,10 @@ mod tests {
                 .namespace_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 + 1;
-            if let Some((ledger, scope)) = &self.clear_on_namespaces {
-                if call == self.clear_on_namespaces_call {
-                    ledger.begin_session_epoch(scope, crate::context::delivered::EpochStart::Clear);
-                }
+            if let Some((ledger, scope)) = &self.clear_on_namespaces
+                && call == self.clear_on_namespaces_call
+            {
+                ledger.begin_session_epoch(scope, crate::context::delivered::EpochStart::Clear);
             }
             self.inner.list_namespaces().await
         }
