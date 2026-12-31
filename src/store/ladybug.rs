@@ -754,12 +754,14 @@ use self::generations::active_generations_of;
 use self::generations::all_active_generations;
 pub(crate) use self::generations::checked_generations_by_source_of;
 pub(crate) use self::generations::is_active_scoped_row;
+use self::generations::list_rows_in;
 #[cfg(test)]
 use self::generations::publication_phase_barrier;
 pub(crate) use self::generations::row_source_key;
 #[cfg(test)]
 use self::generations::snapshot_generation_of;
 pub use self::generations::GenerationScope;
+use self::generations::ListScope;
 use self::generations::NORMATIVE_RELEVANCE_FLOOR;
 #[cfg(test)]
 use self::graph_read::links_by_key;

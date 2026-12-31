@@ -53,6 +53,9 @@ pub struct MockStore {
     get_many_fails_for: Mutex<Option<Vec<String>>>,
     /// The listing that fails, how, and how many more times.
     list_failure: Mutex<Option<(String, String, ListFailure, usize)>>,
+    /// A `(namespace, memory_type)` listing `list_typed_pairs` leaves out of
+    /// its answer, as an incomplete store answer would.
+    typed_pair_omitted: Mutex<Option<(String, String)>>,
     /// Track which (namespace, id) pairs have had increment_access_count called.
     incremented_ids: Mutex<Vec<(String, String)>>,
     /// How many times `list_namespaces` was called. Handlers that must reject
@@ -119,6 +122,7 @@ impl MockStore {
             get_fails: Mutex::new(false),
             get_many_fails_for: Mutex::new(None),
             list_failure: Mutex::new(None),
+            typed_pair_omitted: Mutex::new(None),
             incremented_ids: Mutex::new(Vec::new()),
             list_namespaces_calls: AtomicUsize::new(0),
             upsert_calls: AtomicUsize::new(0),
@@ -285,6 +289,13 @@ impl MockStore {
             .lock()
             .expect("mock store lock")
             .clone()
+    }
+
+    /// Make `list_typed_pairs` leave the `(namespace, memory_type)` listing
+    /// out of its answer.
+    pub(crate) fn omit_typed_pair(&self, namespace: &str, memory_type: &str) {
+        *self.typed_pair_omitted.lock().expect("mock store lock") =
+            Some((namespace.to_string(), memory_type.to_string()));
     }
 
     /// Make the next `times` listings of `memory_type` in `namespace` fail.
@@ -704,6 +715,35 @@ impl VectorStore for MockStore {
                 evidence: None,
             })
             .collect())
+    }
+
+    /// The trait default, one `list` per pair, less the pair
+    /// `omit_typed_pair` names.
+    async fn list_typed_pairs(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> Result<Vec<crate::traits::TypedListing>> {
+        let omitted = self
+            .typed_pair_omitted
+            .lock()
+            .expect("mock store lock")
+            .clone();
+        let mut out = Vec::with_capacity(pairs.len());
+        for &(namespace, memory_type) in pairs {
+            let rows = self.list(namespace, None, Some(memory_type)).await?;
+            if omitted
+                .as_ref()
+                .is_some_and(|(n, t)| n == namespace && t == memory_type)
+            {
+                continue;
+            }
+            out.push(crate::traits::TypedListing {
+                namespace: namespace.to_string(),
+                memory_type: memory_type.to_string(),
+                rows,
+            });
+        }
+        Ok(out)
     }
 
     async fn list(

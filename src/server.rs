@@ -16386,8 +16386,9 @@ async fn handle_guard_validate(
     handle_guard_validate_within(arguments, store, embedder, bus, retry).await
 }
 
-/// [`handle_guard_validate`] with `retry` as the one window for every busy
-/// read of the call, the task list and the rules.
+/// [`handle_guard_validate`] with `retry` as the window for the call's one
+/// store read (the tasks and the rules of a mutating call, the rules of an
+/// exempt one).
 async fn handle_guard_validate_within(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -16434,6 +16435,10 @@ async fn handle_guard_validate_within(
             | "grep"
             | "glob"
     ) && !is_zero_action_exempt_shell_payload(action_type, payload);
+    // A mutating call lists its tasks and the rules in one store read, and
+    // the rule check below reuses those rule listings: one wait for the store
+    // instead of one per listing.
+    let mut prelisted: Option<(Vec<crate::traits::TypedListing>, i64)> = None;
     if mutating {
         // Determine whether this namespace is task-enabled. Only task rows
         // matter here, so the type filter goes into the query: listing the
@@ -16441,13 +16446,28 @@ async fn handle_guard_validate_within(
         // on each mutating call grew the daemon by hundreds of MB and made
         // the pre-edit hook time out. A busy turn that dispatched nothing is
         // retried a few times first, so a short wait is not a refusal.
+        let read_at = chrono::Utc::now().timestamp();
+        let mut pairs = vec![(namespace.as_str(), "task")];
+        pairs.extend(validator.rule_pairs());
         let listed = retry
-            .read("guard task list", || {
-                store.list(&namespace, None, Some("task"))
+            .read("guard task and rule listing", || {
+                store.list_typed_pairs(&pairs)
             })
-            .await;
-        let memories = match listed {
-            Ok(memories) => memories,
+            .await
+            .and_then(|listings| {
+                // A read that left out the task listing must not pass as a
+                // namespace with no tasks.
+                if listings
+                    .iter()
+                    .any(|l| l.namespace == namespace && l.memory_type == "task")
+                {
+                    Ok(listings)
+                } else {
+                    Err(anyhow::anyhow!("the read did not return the task listing"))
+                }
+            });
+        let listings = match listed {
+            Ok(listings) => listings,
             Err(e) => {
                 // Fail closed: a store read error must never silently
                 // bypass Zero-Action Start for a mutating action. That
@@ -16474,6 +16494,11 @@ async fn handle_guard_validate_within(
                 );
             }
         };
+        let memories: &[SearchResult] = listings
+            .iter()
+            .find(|l| l.namespace == namespace && l.memory_type == "task")
+            .map(|l| l.rows.as_slice())
+            .expect("the read was checked to return the task listing");
         let has_any_task = memories.iter().any(|m| crate::task::gate::is_task(m));
         if has_any_task {
             // A replaced or expired row is history: its claim is no active
@@ -16545,14 +16570,14 @@ async fn handle_guard_validate_within(
                     named_row
                         .filter(|m| {
                             crate::task::resolve::accepts_named(
-                                &memories,
+                                memories,
                                 &caller,
                                 in_progress,
                                 &m.id,
                             )
                         })
                         .or_else(|| {
-                            crate::task::resolve::active_task_for(&memories, &caller, in_progress)
+                            crate::task::resolve::active_task_for(memories, &caller, in_progress)
                         })
                 }
                 None => named_row.or_else(|| {
@@ -16642,6 +16667,7 @@ async fn handle_guard_validate_within(
                 );
             }
         }
+        prelisted = Some((listings, read_at));
     }
 
     let trace_id = format!(
@@ -16649,9 +16675,25 @@ async fn handle_guard_validate_within(
         std::process::id(),
         chrono::Utc::now().timestamp_millis()
     );
-    let (verdict, rule_ids_triggered) = validator
-        .validate_within(action_type, payload, cwd, use_sandbox, retry)
-        .await;
+    let (verdict, rule_ids_triggered) = match prelisted {
+        Some((listings, read_at)) => {
+            validator
+                .validate_listed(
+                    action_type,
+                    payload,
+                    cwd,
+                    use_sandbox,
+                    Ok(listings),
+                    read_at,
+                )
+                .await
+        }
+        None => {
+            validator
+                .validate_within(action_type, payload, cwd, use_sandbox, retry)
+                .await
+        }
+    };
 
     let response = ValidateResponse {
         trace_id: trace_id.clone(),
@@ -18218,22 +18260,144 @@ mod tests {
         assert_eq!(guard_bucket(&reply), idle_bucket, "{reply}");
     }
 
-    /// The task-list read and the rule reads use the call's window, not one of
-    /// their own: with the window over a busy listing rejects, with time left
-    /// the same listing is retried and the call continues, and a listing that
-    /// stays busy past the attempt limit is finite exhaustion. A fresh window
-    /// per read would ignore the passed window and let the window-zero cases
-    /// through.
+    /// A guard call waits for the store once: a mutating call reads its tasks
+    /// and every rule listing in one read turn, an exempt call its rule
+    /// listings in one, and a rule in `global` read in that turn still fires.
+    #[tokio::test]
+    async fn guard_validate_reads_the_store_once_per_call() {
+        let (store, mut args, _dir) = guard_store_with_claimed_task().await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        // No session: the call renews no claim, so every read it makes is a
+        // guard read.
+        args.as_object_mut().unwrap().remove("session_id");
+
+        for (action_type, payload) in [("write", "/tmp/scratch.txt"), ("read", "/tmp/scratch.txt")]
+        {
+            let mut call = args.clone();
+            call["action_type"] = serde_json::json!(action_type);
+            call["payload"] = serde_json::json!(payload);
+            let before = store.read_attempts_for_tests();
+            let reply = handle_guard_validate(
+                call,
+                dyn_store.clone(),
+                Arc::new(StubEmbedder),
+                recording_bus().0,
+            )
+            .await;
+            assert!(
+                !matches!(
+                    guard_bucket(&reply).as_str(),
+                    "DeterministicReject" | "SandboxReject"
+                ),
+                "{action_type}: {reply}"
+            );
+            assert_eq!(
+                store.read_attempts_for_tests() - before,
+                1,
+                "{action_type}: one read turn per call: {reply}"
+            );
+        }
+
+        let mut rule = payload("never write");
+        rule.memory_type = "guard_rule".to_string();
+        rule.metadata = serde_json::json!({
+            "id": "global-rule", "version": 1, "rule_class": "blocking",
+            "trigger_pattern": "write", "hit_count": 0, "status": "active"
+        });
+        store
+            .upsert("global", "global-rule", vec![0.0; 4], rule)
+            .await
+            .expect("seed the global rule");
+        let reply =
+            handle_guard_validate(args, dyn_store, Arc::new(StubEmbedder), recording_bus().0).await;
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(reply.contains("global-rule"), "{reply}");
+    }
+
+    /// A read that comes back without the caller's task listing rejects a
+    /// mutating call, as a failed read does: it must not pass as a namespace
+    /// with no tasks, which would skip Zero-Action Start.
+    #[tokio::test]
+    async fn guard_validate_rejects_a_read_without_the_task_listing() {
+        use crate::guard::testkit::MockStore;
+        let mock = Arc::new(MockStore::new());
+        let mut task = payload("open task");
+        task.memory_type = "task".to_string();
+        task.metadata = serde_json::json!({ "task": { "status": "open" } });
+        mock.upsert("probe", "task-1", vec![0.0; 4], task)
+            .await
+            .expect("seed the task");
+        let args = serde_json::json!({
+            "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+        });
+        let with_tasks = handle_guard_validate(
+            args.clone(),
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert!(
+            with_tasks.contains("no claimed (in_progress) task"),
+            "{with_tasks}"
+        );
+
+        mock.omit_typed_pair("probe", "task");
+        let reply = handle_guard_validate(
+            args,
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(
+            reply.contains("Zero-Action Start check failed: store error: the read did not return the task listing"),
+            "{reply}"
+        );
+    }
+
+    /// A mutating call whose read fails on a rule listing, after its task
+    /// listing was read, rejects with the Zero-Action Start text: the tasks
+    /// and the rules are one read, so any part failing fails it.
+    #[tokio::test]
+    async fn guard_validate_rejects_a_write_when_a_rule_listing_fails() {
+        use crate::guard::testkit::{ListFailure, MockStore};
+        let mock = Arc::new(MockStore::new());
+        mock.fail_list("global", "guard_rule", ListFailure::Other, usize::MAX);
+        let args = serde_json::json!({
+            "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+        });
+        let reply = handle_guard_validate(
+            args,
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(
+            reply.contains("Zero-Action Start check failed: store error: mock list failure"),
+            "{reply}"
+        );
+    }
+
+    /// The call's one read uses the call's window, not one of its own: with
+    /// the window over a busy listing rejects, with time left the read is
+    /// retried whole and the call continues, and a read that stays busy past
+    /// the attempt limit is finite exhaustion. A fresh window would ignore
+    /// the passed window and let the window-zero cases through.
     #[tokio::test]
     async fn guard_validate_gives_its_retry_window_to_the_rule_reads() {
         use crate::guard::testkit::{ListFailure, MockStore};
 
-        // Task-list read (mutating call): window 0 => busy rejects on the
-        // first attempt; wide window => one busy attempt + one successful
-        // retry, then the empty task list falls through to rule validation,
-        // which performs four rule listings (probe then global; rule then
-        // guard_rule), for six calls total. A fresh window per read would
-        // retry despite the passed zero window.
+        // Task-list read (mutating call): the tasks and the rules are one
+        // read of five listings, the probe tasks first, then rule and
+        // guard_rule in probe and in global. Window 0 => busy rejects on the
+        // first attempt (the probe task listing); wide window => that busy
+        // attempt + one successful retry of all five listings, and rule
+        // validation reuses them, for six calls total. A fresh window per
+        // read would retry despite the passed zero window.
         for (window_secs, rejected, expected_list_calls) in [(0u64, true, 1usize), (3600, false, 6)]
         {
             let mock = Arc::new(MockStore::new());
@@ -18297,11 +18461,11 @@ mod tests {
             "exhausted task list: list call count"
         );
 
-        // Rule read: same window contract on the guard-rule listing. Listing
-        // order is fixed (probe then global; rule then guard_rule), so the
-        // global/guard_rule busy slot is reached at call 4 and, when retried,
-        // completes at call 5.
-        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 4usize), (3600, false, 5)]
+        // Rule read: same window contract on the guard-rule listing. The four
+        // listings are one read in a fixed order (probe then global; rule
+        // then guard_rule), so the global/guard_rule busy slot is reached at
+        // call 4 and the retry lists all four again, to call 8.
+        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 4usize), (3600, false, 8)]
         {
             let mock = Arc::new(MockStore::new());
             let mut rule = payload("never use docker");
