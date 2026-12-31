@@ -456,8 +456,7 @@ mod tests {
         splits.insert("c", Split::Eval);
         // a, b, c all belong to group 7.
         let err = verify_no_group_leakage(&obs_ids, &[7, 7, 7], &splits)
-            .err()
-            .expect("group spanning multiple splits must bail");
+            .expect_err("group spanning multiple splits must bail");
         assert!(
             err.to_string()
                 .contains("Component-disjoint constraint violations"),
@@ -570,8 +569,7 @@ mod tests {
         let mut splits = DatasetSplits::new();
         splits.insert("a", Split::Train);
         let err = verify_no_group_leakage(&obs_ids, &[0, 1], &splits)
-            .err()
-            .expect("unassigned observation must bail");
+            .expect_err("unassigned observation must bail");
         assert!(err.to_string().contains("unassigned"), "err={}", err);
     }
 }

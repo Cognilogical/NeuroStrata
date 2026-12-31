@@ -78,7 +78,7 @@ pub struct GateReport {
     pub violations: Vec<GateViolation>,
 }
 
-fn unique_ranked<'a>(ranked: &'a [String], k: usize) -> Vec<&'a str> {
+fn unique_ranked(ranked: &[String], k: usize) -> Vec<&str> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(ranked.len().min(k));
     for id in ranked {

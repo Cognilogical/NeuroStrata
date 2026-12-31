@@ -428,10 +428,11 @@ impl VectorStore for LadybugStore {
                     }
                     // spent?
                     if let Some(rf) = metadata_val.get("remaining_fires")
-    && !rf.is_null() && rf.as_i64() == Some(0) {
-
-                            continue;
-                        }
+                        && !rf.is_null()
+                        && rf.as_i64() == Some(0)
+                    {
+                        continue;
+                    }
                 }
 
                 let stored_norm = if is_task_scope {
@@ -595,10 +596,11 @@ impl VectorStore for LadybugStore {
                         continue;
                     }
                     if let Some(rf) = metadata_val.get("remaining_fires")
-    && !rf.is_null() && rf.as_i64() == Some(0) {
-
-                            continue;
-                        }
+                        && !rf.is_null()
+                        && rf.as_i64() == Some(0)
+                    {
+                        continue;
+                    }
                 }
 
                 out.push(crate::traits::ExactContentCandidate {
