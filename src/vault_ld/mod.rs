@@ -522,7 +522,7 @@ Hello World
         let result = scan_secrets(secret_content, "test.md");
         assert!(
             result.is_err(),
-            "expected secret scanner to reject 40+ char sk- token, got: {result:?}"
+            "expected secret scanner to reject 40+ char sk- token"
         );
     }
 
