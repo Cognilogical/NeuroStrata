@@ -10,6 +10,8 @@ pub mod claim;
 pub mod gate;
 pub mod graph_advisories;
 pub mod harness_plugins;
+mod hit_visibility;
+use hit_visibility::{rule_hit_is_visible, RuleHitVisibility};
 pub mod intake;
 pub mod intent;
 pub mod machine;
@@ -7525,28 +7527,6 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
     .await
 }
 
-/// Visibility a row/hit must satisfy before a task reply or its saved copy quotes
-/// or derives from it: search hits, related edges, conceptual bridges and
-/// `task_decisions` all pass this one check. Caller-facing replies/blocks check
-/// the caller's read access, while
-/// saved/shared copies admit only unrestricted rows (`admin` bypasses
-/// `can_read_memory`, so it must not be used to decide what a stored copy may
-/// contain).
-#[derive(Clone, Copy)]
-enum RuleHitVisibility<'a> {
-    Principal(&'a str),
-    Public,
-}
-
-fn rule_hit_is_visible(visibility: RuleHitVisibility<'_>, payload: &MemoryPayload) -> bool {
-    match visibility {
-        RuleHitVisibility::Principal(principal) => {
-            crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
-        }
-        RuleHitVisibility::Public => !crate::rebac::is_restricted(&payload.metadata),
-    }
-}
-
 /// Golden rules already read for this block plus the visibility a row must
 /// satisfy before the block quotes it.
 struct TaskContextRules<'a> {
@@ -7627,10 +7607,9 @@ async fn build_task_graph_context_with_rules(
     // vector `store.search`, so graph-expanded IDs are available as seeds.
     const TASK_CONTEXT_HIT_LIMIT: usize = 5;
     const TASK_CONTEXT_FETCH_INITIAL: usize = 12;
-    // A page of rows the block cannot show is not the answer to a request for
-    // five it can: the fetch widens while eligible rows fall short of the
-    // limit. Bounded, because one task reply may not scan a whole namespace:
-    // 12 -> 48 -> 192 -> 768.
+    // The fetch widens (12 -> 48 -> 192 -> 768) while eligible rows fall short
+    // of the limit: a page of rows the block cannot show does not answer a
+    // request for five it can, and one task reply may not scan a namespace.
     const TASK_CONTEXT_FETCH_MAX: usize = 768;
     let mut fetch = TASK_CONTEXT_FETCH_INITIAL;
     let mut previous_raw_hits = 0usize;
@@ -7639,6 +7618,7 @@ async fn build_task_graph_context_with_rules(
         let round: anyhow::Result<(Vec<crate::traits::SearchResult>, bool)> =
             if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
                 lb.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                    principal: "admin",
                     namespace,
                     vector: vector.to_vec(),
                     limit: fetch,
@@ -7649,16 +7629,21 @@ async fn build_task_graph_context_with_rules(
                     query_text: Some(&payload.content),
                     exact: false,
                     search_mode: crate::traits::SearchMode::Hybrid,
+                    shown: None,
+                    keeps: None,
                 })
                 .await
-                .map(|o| (o.results, o.incomplete))
+                // Cut short, not exhausted: the last window was full (rows
+                // past it, filtered after the engine's LIMIT, were never
+                // read) or the scan stopped short of a full page.
+                .map(|o| (o.results, o.window_filled || o.incomplete))
             } else {
                 store
                     .search(namespace, vector.to_vec(), fetch, false, false)
                     .await
                     .map(|results| (results, false))
             };
-        let (raw_hits, incomplete) = match round {
+        let (raw_hits, cut_short) = match round {
             Ok(pair) => pair,
             Err(e) => {
                 // A failed wider round keeps the eligible rows the earlier
@@ -7682,9 +7667,9 @@ async fn build_task_graph_context_with_rules(
         eligible_hits = raw_hits
             .into_iter()
             .filter(|r| {
-                // Hybrid search runs its lexical legs as admin and its vector leg
-                // without an ACL, so every hit is held to the reader here before
-                // it can reach the reply, the saved block or a derived edge.
+                // This search runs as admin, so every hit is held to the reader
+                // here before it can reach the reply, the saved block or a
+                // derived edge.
                 !(r.id == task_id
                     || seen_ids.contains(&r.id)
                     || r.payload.memory_type == "task"
@@ -7701,9 +7686,9 @@ async fn build_task_graph_context_with_rules(
             || fetch >= TASK_CONTEXT_FETCH_MAX
             // A short page, or one that repeated the previous round because the
             // store returned no more rows, is the end of what this search can
-            // reach. `incomplete` overrides the short page: the store was cut
+            // reach. `cut_short` overrides the short page: the store was cut
             // short, not exhausted.
-            || (!incomplete && (raw_len < fetch || raw_len <= previous_raw_hits))
+            || (!cut_short && (raw_len < fetch || raw_len <= previous_raw_hits))
         {
             break;
         }
@@ -7716,6 +7701,15 @@ async fn build_task_graph_context_with_rules(
     let mut kept_hits: Vec<(bool, String)> = Vec::new();
     // The cut to five below must not drop the rows closest by meaning.
     crate::traits::put_meaning_kept_first(&mut eligible_hits);
+    let shown = eligible_hits.len().min(TASK_CONTEXT_HIT_LIMIT);
+    let visibility = rules.visibility;
+    hit_visibility::drop_unreadable_evidence(
+        store,
+        namespace,
+        visibility,
+        &mut eligible_hits[..shown],
+    )
+    .await;
     for r in eligible_hits {
         let snippet: String = r.payload.content.chars().take(140).collect();
         let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
@@ -17637,9 +17631,10 @@ pub async fn handle_task_setup(
     // overlapping rule from `similar_existing` and `conflicts`. The stored
     // list still caps at the limit, but only after a row is known readable.
     const TASK_SETUP_SIMILAR_LIMIT: usize = 3;
-    // Widen past a page of unreadable rows rather than give up at it: the
-    // request asks for a page of readable rules, so the fetch grows while the
-    // rows the caller may read are still short of it. Bounded, because a
+    // The store leaves out rows the caller may not read, but its scan window
+    // can still fill with rows it drops (retired, archived), so the fetch
+    // grows while the readable rows are short of a page and the store says
+    // its window came back full or was cut short. Bounded, because a
     // namespace cannot be scanned in full on one setup call: 12 -> 48 -> 192
     // -> 768.
     const TASK_SETUP_SIMILAR_FETCH_INITIAL: usize = TASK_SETUP_SIMILAR_LIMIT * 4;
@@ -17681,6 +17676,10 @@ pub async fn handle_task_setup(
                     // store's scan budget, which a short page alone hides.
                     let outcome = store
                         .search_with_domain(crate::traits::DomainSearchRequest {
+                            // The store reads for the caller, so rows it may
+                            // not read take no place; an unscoped caller sees
+                            // every row, as before.
+                            principal: reply_principal.unwrap_or("admin"),
                             namespace: &namespace,
                             vector: vec.clone(),
                             limit: fetch,
@@ -17691,8 +17690,12 @@ pub async fn handle_task_setup(
                             exact: true,
                         })
                         .await;
+                    // A full window the store's own filters cut short may
+                    // hide rows past it, as in the task context's loop.
                     let (hits, incomplete) = match outcome {
-                        Ok(outcome) => (outcome.results, outcome.incomplete),
+                        Ok(outcome) => {
+                            (outcome.results, outcome.window_filled || outcome.incomplete)
+                        }
                         Err(e) => {
                             // A failed wider round keeps the readable rows the
                             // earlier rounds found instead of discarding them.
@@ -17740,7 +17743,7 @@ pub async fn handle_task_setup(
                             break;
                         }
                     }
-                    // A full page, or one the store cut short, at the bound
+                    // At the bound, a full page or a scan the store cut short
                     // may hide readable rows past it: not a clean comparison.
                     if similar.len() < TASK_SETUP_SIMILAR_LIMIT
                         && fetch >= max_fetch
@@ -18185,6 +18188,7 @@ pub async fn import_beads(
 
 #[cfg(test)]
 mod tests {
+    mod context_widening_tests;
     mod delivery_hook_tests;
     mod replacement_tests;
     mod restricted_non_rule_tests;
@@ -49757,6 +49761,7 @@ mod tests {
         fail_search_over_limit: Option<usize>,
         /// Mark every outcome search as cut short by the scan budget.
         report_incomplete_search: bool,
+        report_window_filled: bool,
         /// Fail an upsert whose payload records setup's doctor state (the
         /// registry write of `record_setup_doctor_state`).
         fail_doctor_state_upsert: bool,
@@ -49795,6 +49800,7 @@ mod tests {
                 fail_search: false,
                 fail_search_over_limit: None,
                 report_incomplete_search: false,
+                report_window_filled: false,
                 fail_doctor_state_upsert: false,
                 fail_upsert_content_prefix: None,
                 clear_on_namespaces: None,
@@ -49864,19 +49870,20 @@ mod tests {
             &self,
             request: crate::traits::DomainSearchRequest<'_>,
         ) -> anyhow::Result<crate::traits::DomainSearchOutcome> {
-            let results = self
-                .search(
-                    request.namespace,
-                    request.vector,
-                    request.limit,
-                    request.include_tasks,
-                    request.include_archived,
-                )
-                .await?;
+            if self.fail_search
+                || self
+                    .fail_search_over_limit
+                    .is_some_and(|max| request.limit > max)
+            {
+                anyhow::bail!("injected search failure");
+            }
+            // The inner store applies the reader check before it cuts the
+            // page, as the contract asks; only the fault flags are added here.
+            let inner = self.inner.search_with_domain(request).await?;
             Ok(crate::traits::DomainSearchOutcome {
-                results,
-                mode: crate::traits::DomainMatchMode::Vector,
-                incomplete: self.report_incomplete_search,
+                incomplete: inner.incomplete || self.report_incomplete_search,
+                window_filled: inner.window_filled || self.report_window_filled,
+                ..inner
             })
         }
         async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {

@@ -349,9 +349,16 @@ pub enum SearchMode {
 pub struct DomainSearchOutcome {
     pub results: Vec<SearchResult>,
     pub mode: DomainMatchMode,
-    /// Set true when the FETCH_MULTIPLIER budget was exhausted and more
-    /// candidates remain — callers must paginate to avoid losing matches.
+    /// Set true when the page may be short of rows the caller can use: a
+    /// scan widened past rows the caller may not read reached its bound
+    /// before it held a full page of them, or a row the search picked
+    /// changed before the reply. Drives the reply's `search_scan` line.
     pub incomplete: bool,
+    /// Set true when the last scan window came back full, so rows past it
+    /// were never read: rows filtered out after the engine's LIMIT (retired,
+    /// archived, other classes) may have left a short page that a wider
+    /// fetch would fill. A caller that widens its own fetch reads this.
+    pub window_filled: bool,
 }
 
 /// The request one domain-filtered search carries. Borrowed so a caller keeps
@@ -367,6 +374,10 @@ pub struct DomainSearchRequest<'a> {
     pub domains: &'a [String],
     pub query_text: Option<&'a str>,
     pub exact: bool,
+    /// The principal the search reads for. A store must leave out rows this
+    /// principal may not read (`crate::rebac::can_read_memory`) before it cuts
+    /// the page. Internal callers that see every row pass `"admin"`.
+    pub principal: &'a str,
 }
 
 /// The outcome of an in-house lexical search.
@@ -1304,19 +1315,36 @@ pub trait VectorStore: Send + Sync + AsAny {
         &self,
         request: DomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
-        let results = self
+        // Over-fetch so rows the principal may not read do not crowd out
+        // readable ones, then cut the page after the read check.
+        let fetch = request
+            .limit
+            .saturating_mul(4)
+            .min(request.limit.saturating_add(256));
+        let mut results = self
             .search(
                 request.namespace,
                 request.vector,
-                request.limit,
+                fetch,
                 request.include_tasks,
                 request.include_archived,
             )
             .await?;
+        let filled = results.len() >= fetch;
+        results.retain(|r| {
+            crate::rebac::can_read_memory(
+                request.principal,
+                &r.payload.user_id,
+                &r.payload.metadata,
+            )
+        });
+        let incomplete = filled && results.len() < request.limit;
+        results.truncate(request.limit);
         Ok(DomainSearchOutcome {
             results,
             mode: DomainMatchMode::Vector,
-            incomplete: false,
+            incomplete,
+            window_filled: filled,
         })
     }
 
@@ -1996,3 +2024,6 @@ mod tests {
         assert!(!is_reserved_ingest_destination("project__neurostrata"));
     }
 }
+
+#[cfg(test)]
+mod search_with_domain_default_tests;

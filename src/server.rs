@@ -1617,6 +1617,8 @@ async fn handle_context_plan(
         }
     }
     let effective_ns = target_ns.unwrap_or(namespace);
+    // The search reads for the caller, as neurostrata_search_memory does.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(Value::as_str));
 
     let mut had_backend_error = false;
     // Ingested code and document rows (code_ast, doc_section) fill the plan
@@ -1643,6 +1645,7 @@ async fn handle_context_plan(
                 let found = match ladybug {
                     Some(ls) => {
                         ls.search_with_code_ast(
+                            &principal,
                             effective_ns,
                             vector,
                             max_items.max(1),
@@ -1650,10 +1653,22 @@ async fn handle_context_plan(
                         )
                         .await
                     }
+                    // The store applies the read check before it cuts the page.
                     None => store
-                        .search(effective_ns, vector, max_items.max(1), false, false)
+                        .search_with_domain(crate::traits::DomainSearchRequest {
+                            principal: &principal,
+                            namespace: effective_ns,
+                            vector,
+                            limit: max_items.max(1),
+                            include_tasks: false,
+                            include_archived: false,
+                            domains: &[],
+                            query_text: None,
+                            exact: false,
+                        })
                         .await
-                        .map(|mut hits| {
+                        .map(|outcome| {
+                            let mut hits = outcome.results;
                             if !include_code_ast {
                                 hits.retain(|hit| {
                                     !matches!(
@@ -1688,6 +1703,11 @@ async fn handle_context_plan(
         .to_string_lossy()
         .to_string();
     for res in results {
+        // The store checks reads too; a custom store may not, so the plan
+        // checks each hit itself, as the search handler does.
+        if !crate::rebac::can_read_memory(&principal, &res.payload.user_id, &res.payload.metadata) {
+            continue;
+        }
         let freshness = context_item_freshness(
             &res.payload.metadata,
             !res.payload.location.is_empty(),
@@ -2960,7 +2980,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain filter. A slug, or a list of slugs. Normalized to lowercase-kebab. A filter that matches nothing is skipped rather than emptying the results, and the report says which happened." },
                         "exact": { "type": "boolean", "description": "Run a deterministic exact-name pre-pass before the vector scan. Default true." },
                         "mode": { "type": "string", "enum": ["hybrid", "vector", "lexical", "lexical-inhouse"], "description": "Search track. 'hybrid' (default) fuses exact vector distance scan (array_distance, no ANN/HNSW index), code-aware Tantivy BM25, symbol grades, and 1-2 hop graph expansion via Reciprocal Rank Fusion; 'vector' uses embedding distance with lexical blend; 'lexical' uses disk-backed Tantivy full-text; 'lexical-inhouse' uses deterministic in-memory lexical engine." },
-                        "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks. The local surface defaults to 'admin'." },
+                        "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the results. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
                         "facets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter results by epistemic facet (e.g. failed-attempt, enforced-rule, architecture-decision)." },
                         "domains": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by domain slug(s) (OR)." },
                         "node_sets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by node_set tag(s)." },
@@ -3353,7 +3373,8 @@ pub fn mcp_tools_list_result() -> Value {
                         "content": { "type": "string", "description": "The log entry: what just happened, what changed, what was decided." },
                         "project_root": { "type": "string", "description": "Absolute path to the project root; the buffer lives at <project_root>/.NeuroStrata/sessions/." },
                         "tags": { "type": "array", "items": { "type": "string" }, "description": "Topic tags for this turn (e.g. ['auth', 'database']). When present, a Topic Switch marker is injected." },
-                        "namespace": { "type": "string", "description": "The exact project name. Optional: defaults to the project root's directory name, resolved against the known namespaces." }
+                        "namespace": { "type": "string", "description": "The exact project name. Optional: defaults to the project root's directory name, resolved against the known namespaces." },
+                        "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the results. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." }
                     },
                     "required": ["content", "project_root"]
                 }
@@ -3918,6 +3939,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
                         "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
                         "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
+                        "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the `query` search hits (the rows found through `files` are not checked yet). Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
                         "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
                         "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
                         "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
@@ -14821,56 +14843,6 @@ fn lexical_load_snapshot(token: &str, signature: u64) -> Option<(Vec<SearchResul
         .map(|s| (s.rows.clone(), s.domain_filter_applied, s.index_exhausted))
 }
 
-/// Handler-side filters are applied to the frozen ranking before the page is
-/// chosen, so the continuation never skips a row the caller never saw.
-fn lexical_row_passes(
-    result: &SearchResult,
-    facets_filter: &[String],
-    node_sets_filter: &[String],
-    node_set_mode: &str,
-    search_filters: &crate::search::SearchFilters,
-) -> bool {
-    if !facets_filter.is_empty() {
-        let facets =
-            crate::domain::compute_facets(&result.payload.memory_type, &result.payload.metadata);
-        if !facets_filter.iter().all(|f| facets.contains(f)) {
-            return false;
-        }
-    }
-    if !node_sets_filter.is_empty() {
-        let sets: Vec<String> = result
-            .payload
-            .metadata
-            .get("node_set")
-            .map(|v| {
-                if let Some(s) = v.as_str() {
-                    vec![s.to_string()]
-                } else if let Some(arr) = v.as_array() {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                } else {
-                    vec![]
-                }
-            })
-            .unwrap_or_default();
-        let ok = if node_set_mode == "all" {
-            node_sets_filter.iter().all(|f| sets.contains(f))
-        } else {
-            node_sets_filter.iter().any(|f| sets.contains(f))
-        };
-        if !ok {
-            return false;
-        }
-    }
-    crate::search::passes_filters(
-        &result.payload.memory_type,
-        &result.payload.metadata,
-        &result.payload.location,
-        search_filters,
-    )
-}
-
 /// Decide whether a lexical page over a frozen ranking owes a continuation.
 /// True only while unread frozen rows remain below the page cursor
 /// (`next_offset < ranked_len`). At a snapshot boundary — a short page
@@ -15140,14 +15112,15 @@ async fn handle_search_memory(
         };
         search_filters.path_prefix_forms = prefix_forms;
     }
-    let has_upgraded_filters = !search_filters.memory_types.is_empty()
-        || search_filters.fact_shape.is_some()
-        || search_filters.path_prefix.is_some()
-        || !search_filters.path_prefix_forms.is_empty()
-        || search_filters.exclude_stale
-        || !search_filters.include_code_ast;
     // domains filter (OR) - thread into search_with_domain? Store filters by domains already via `domain` param.
     // For now, merge domains into the existing `domains` variable handling below.
+    let reply_filters = std::sync::Arc::new(crate::domain::ReplyFilters {
+        facets: facets_filter,
+        node_sets: node_sets_filter,
+        node_sets_all: node_set_mode == "all",
+        filters: search_filters,
+        asked_domains_only: !domain_expansion,
+    });
 
     // The store now applies row-class filters and returns `limit` primaries
     // plus their bounded expansions. We ask for 5 primaries (the default page).
@@ -15221,7 +15194,7 @@ async fn handle_search_memory(
                                 domains: &slugs,
                                 principal: &principal,
                             },
-                            search_filters.include_code_ast,
+                            reply_filters.filters.include_code_ast,
                         )
                         .await
                     } else {
@@ -15326,13 +15299,14 @@ async fn handle_search_memory(
         while cursor < ranked.len() && page.len() < DEFAULT_LIMIT {
             let candidate = ranked[cursor].clone();
             cursor += 1;
-            if lexical_row_passes(
-                &candidate,
-                &facets_filter,
-                &node_sets_filter,
-                &node_set_mode,
-                &search_filters,
-            ) {
+            // Applied to the frozen ranking before the page is chosen, so the
+            // continuation never skips a row the caller never saw.
+            let p = &candidate.payload;
+            // The store checks reads too; a custom store may not, so the
+            // handler checks each row itself, as the vector path does.
+            if crate::rebac::can_read_memory(&principal, &p.user_id, &p.metadata)
+                && reply_filters.keeps(&p.memory_type, &p.metadata, &p.location)
+            {
                 page.push(candidate);
             }
         }
@@ -15353,7 +15327,7 @@ async fn handle_search_memory(
                     &principal,
                     include_tasks,
                     include_archived,
-                    search_filters.include_code_ast,
+                    reply_filters.filters.include_code_ast,
                     &slugs,
                     domain_filter_applied,
                 )
@@ -15366,7 +15340,7 @@ async fn handle_search_memory(
                     &principal,
                     include_tasks,
                     include_archived,
-                    search_filters.include_code_ast,
+                    reply_filters.filters.include_code_ast,
                     &slugs,
                     domain_filter_applied,
                 )
@@ -15383,13 +15357,8 @@ async fn handle_search_memory(
                 }
             };
             results.retain(|row| {
-                lexical_row_passes(
-                    row,
-                    &facets_filter,
-                    &node_sets_filter,
-                    &node_set_mode,
-                    &search_filters,
-                )
+                let p = &row.payload;
+                reply_filters.keeps(&p.memory_type, &p.metadata, &p.location)
             });
         }
         let more_rows = lexical_has_unread_rows(ranked.len(), lexical_next_offset);
@@ -15533,21 +15502,25 @@ async fn handle_search_memory(
             crate::traits::SearchMode::Default
         };
         ls.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+            principal: &principal,
             namespace,
             vector: vec,
             limit: FETCH_LIMIT,
             include_tasks,
             include_archived,
-            include_code_ast: search_filters.include_code_ast,
+            include_code_ast: reply_filters.filters.include_code_ast,
             domains: &slugs,
             query_text: Some(query),
             exact,
             search_mode: store_mode,
+            shown: Some(DEFAULT_LIMIT),
+            keeps: Some(reply_filters.clone()),
         })
         .await
     } else {
         store
             .search_with_domain(crate::traits::DomainSearchRequest {
+                principal: &principal,
                 namespace,
                 vector: vec,
                 limit: FETCH_LIMIT,
@@ -15562,67 +15535,42 @@ async fn handle_search_memory(
     if let Ok(outcome) = outcome_res {
         let mode = outcome.mode;
         let mut results = outcome.results;
-        if !domain_expansion && !slugs.is_empty() && mode == crate::traits::DomainMatchMode::Domain
-        {
-            let unexpanded: std::collections::HashSet<String> = if let Some(ls) =
-                crate::traits::VectorStore::as_any(store.as_ref())
+        // With `domain_expansion: false`, when the domain filter chose the
+        // rows, only rows of the asked domains themselves stay.
+        let unexpanded: Option<std::collections::HashSet<String>> = (reply_filters
+            .asked_domains_only
+            && !slugs.is_empty()
+            && mode == crate::traits::DomainMatchMode::Domain)
+            .then(|| {
+                match crate::traits::VectorStore::as_any(store.as_ref())
                     .downcast_ref::<crate::store::LadybugStore>()
-            {
-                let ont = ls.get_ontology(namespace);
-                slugs
-                    .iter()
-                    .map(|s| ont.canonical_slug(s).unwrap_or_else(|| s.clone()))
-                    .collect()
-            } else {
-                slugs.iter().cloned().collect()
-            };
-            results.retain(|r| {
-                let row_keys = crate::domain::domain_keys(&r.payload.metadata);
-                row_keys.iter().any(|k| unexpanded.contains(k))
-            });
-        }
-        if !facets_filter.is_empty() {
-            results.retain(|r| {
-                let facets =
-                    crate::domain::compute_facets(&r.payload.memory_type, &r.payload.metadata);
-                facets_filter.iter().all(|f| facets.contains(f))
-            });
-        }
-        if !node_sets_filter.is_empty() {
-            results.retain(|r| {
-                let sets: Vec<String> = r
-                    .payload
-                    .metadata
-                    .get("node_set")
-                    .map(|v| {
-                        if let Some(s) = v.as_str() {
-                            vec![s.to_string()]
-                        } else if let Some(arr) = v.as_array() {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        } else {
-                            vec![]
-                        }
-                    })
-                    .unwrap_or_default();
-                if node_set_mode == "all" {
-                    node_sets_filter.iter().all(|f| sets.contains(f))
-                } else {
-                    node_sets_filter.iter().any(|f| sets.contains(f))
+                {
+                    Some(ls) => {
+                        let ont = ls.get_ontology(namespace);
+                        slugs
+                            .iter()
+                            .map(|s| ont.canonical_slug(s).unwrap_or_else(|| s.clone()))
+                            .collect()
+                    }
+                    None => slugs.iter().cloned().collect(),
                 }
             });
-        }
-        if has_upgraded_filters {
-            results.retain(|r| {
-                crate::search::passes_filters(
+        // The store checks the reader too; this second check holds for a
+        // store that leaves `principal` unread, as chat's does.
+        let reply_keeps = |r: &crate::traits::SearchResult| {
+            crate::rebac::can_read_memory(&principal, &r.payload.user_id, &r.payload.metadata)
+                && unexpanded.as_ref().is_none_or(|asked| {
+                    crate::domain::domain_keys(&r.payload.metadata)
+                        .iter()
+                        .any(|k| asked.contains(k))
+                })
+                && reply_filters.keeps(
                     &r.payload.memory_type,
                     &r.payload.metadata,
                     &r.payload.location,
-                    &search_filters,
                 )
-            });
-        }
+        };
+        results.retain(|r| reply_keeps(r));
         // In-house lexical blend: merge the lexical candidate set into the vector
         // result set and re-score with the documented single rule. Vector-only rows
         // substitute worst-case lexical distance 1.0; lexical-only rows
@@ -15662,51 +15610,9 @@ async fn handle_search_memory(
                     if vector_ids.contains(&lex.id) {
                         continue;
                     }
-                    // Apply the same facet/node-set filters as the
-                    // vector candidates so the merged set stays consistent.
-                    if !facets_filter.is_empty() {
-                        let facets = crate::domain::compute_facets(
-                            &lex.payload.memory_type,
-                            &lex.payload.metadata,
-                        );
-                        if !facets_filter.iter().all(|f| facets.contains(f)) {
-                            continue;
-                        }
-                    }
-                    if !node_sets_filter.is_empty() {
-                        let sets: Vec<String> = lex
-                            .payload
-                            .metadata
-                            .get("node_set")
-                            .map(|v| {
-                                if let Some(s) = v.as_str() {
-                                    vec![s.to_string()]
-                                } else if let Some(arr) = v.as_array() {
-                                    arr.iter()
-                                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                        .collect()
-                                } else {
-                                    vec![]
-                                }
-                            })
-                            .unwrap_or_default();
-                        let keep = if node_set_mode == "all" {
-                            node_sets_filter.iter().all(|f| sets.contains(f))
-                        } else {
-                            node_sets_filter.iter().any(|f| sets.contains(f))
-                        };
-                        if !keep {
-                            continue;
-                        }
-                    }
-                    if has_upgraded_filters
-                        && !crate::search::passes_filters(
-                            &lex.payload.memory_type,
-                            &lex.payload.metadata,
-                            &lex.payload.location,
-                            &search_filters,
-                        )
-                    {
+                    // The same filters as the vector candidates, so the
+                    // merged set stays consistent.
+                    if !reply_keeps(&lex) {
                         continue;
                     }
                     let blended = 0.7 + 0.3 * lex.score;
@@ -15753,12 +15659,25 @@ async fn handle_search_memory(
                 single_domain,
             );
         }
-        if results.is_empty() {
-            finalize_search_report(
-                "No relevant memories found.".to_string(),
-                &arguments,
-                &results,
+        let empty = "No relevant memories found.".to_string();
+        let shown = results.len();
+        // The page fell back when it shows a row outside the asked domain: a
+        // store that chose no rows by domain still shows a full page of the
+        // asked domain's rows without falling back.
+        let fell_back = domain_requested
+            && mode == crate::traits::DomainMatchMode::Vector
+            && crate::domain::page_fell_back(&slugs, &results);
+        let scan_line = |report| {
+            crate::search::append_scan_incomplete_line(
+                report,
+                outcome.incomplete,
+                shown,
+                DEFAULT_LIMIT,
+                fell_back,
             )
+        };
+        if results.is_empty() {
+            finalize_search_report(scan_line(empty), &arguments, &results)
         } else {
             // Increment access_count ONLY for direct hits (EvidenceKind::DirectMatch)
             for res in &results {
@@ -15781,7 +15700,7 @@ async fn handle_search_memory(
 
             // F10: surface conflict candidates in recall as a warning badge.
             let conflicts = crate::domain::detect_conflicts(&results);
-            let mut report = render_search_results(&results);
+            let mut report = scan_line(render_search_results(&results));
             if include_references {
                 let refs: Vec<serde_json::Value> = results
                     .iter()
@@ -20474,66 +20393,6 @@ mod tests {
             text, "Failed to search database.",
             "the search path no longer hits ARRAY_DISTANCE's integer-array binder error: {text}"
         );
-    }
-
-    /// Through the handler with a type filter: the rule closest by meaning,
-    /// with no keyword match, survives rows found by both lists, and the reply
-    /// shows no ranking tag.
-    #[tokio::test]
-    async fn search_handler_keeps_the_closest_rule_by_meaning_after_type_filter() {
-        let ns = "probe";
-        let dir = std::env::temp_dir().join(format!("ns-meaning-{}", uuid::Uuid::new_v4()));
-        let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
-        );
-        store.init(ns).await.expect("create the schema");
-        let query = "deploy pipeline checklist";
-        let q = StubEmbedder.embed(query).await.unwrap();
-        let norm = |v: Vec<f32>| {
-            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            v.into_iter().map(|x| x / n).collect::<Vec<f32>>()
-        };
-        let qn = norm(q);
-        let e = [0.0f32, 0.0, 0.0, 1.0];
-        let dot: f32 = qn.iter().zip(e).map(|(a, b)| a * b).sum();
-        let o = norm(e.iter().zip(&qn).map(|(b, a)| b - dot * a).collect());
-        let tilt = |theta: f32| -> Vec<f32> {
-            qn.iter()
-                .zip(&o)
-                .map(|(a, b)| theta.cos() * a + theta.sin() * b)
-                .collect()
-        };
-        for i in 0..12 {
-            let mut p = payload(&format!("deploy pipeline checklist step {i}"));
-            if i % 2 == 0 {
-                p.memory_type = "fact".to_string();
-            }
-            store
-                .upsert(ns, &format!("both-{i}"), tilt(0.3 + 0.02 * i as f32), p)
-                .await
-                .expect("seed a dual-track row");
-        }
-        store
-            .upsert(
-                ns,
-                "closest-rule",
-                tilt(0.01),
-                payload("Ship releases only after the owner signs off."),
-            )
-            .await
-            .expect("seed the closest rule");
-        let text = handle_search_memory(
-            serde_json::json!({
-                "namespace": ns,
-                "query": query,
-                "memory_types": ["rule"],
-            }),
-            Arc::new(StubEmbedder),
-            store,
-        )
-        .await;
-        assert!(text.contains("closest-rule"), "{text}");
-        assert!(!text.contains("meaning-"), "{text}");
     }
 
     #[tokio::test]
@@ -38083,48 +37942,6 @@ mod context_plan_tests {
     }
 
     #[tokio::test]
-    async fn test_handle_context_plan_returns_budgeted_plan() {
-        use crate::context::model::{ContextPlan, Degradation, CONTEXT_PLAN_SCHEMA_VERSION};
-        let args_json =
-            serde_json::json!({"namespace":"test","max_items":2,"format":"json","query":"test"});
-        let embedder = Arc::new(LocalStubEmbedder);
-        let dir = tempfile::tempdir().expect("temp dir");
-        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4).expect("open"),
-        );
-        store.init("test").await.unwrap();
-        let seed = vec![0.1f32; 4];
-        store
-            .upsert(
-                "test",
-                "plan-seed",
-                seed,
-                crate::traits::MemoryPayload {
-                    content: "SHACL validation".to_string(),
-                    user_id: "test".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: serde_json::json!({}),
-                },
-            )
-            .await
-            .expect("insert seed");
-        let result_json = handle_context_plan(&args_json, embedder.clone(), store.clone()).await;
-        let plan: ContextPlan = serde_json::from_str(&result_json).expect("json parses");
-        assert_eq!(plan.schema_version, CONTEXT_PLAN_SCHEMA_VERSION);
-        assert!(plan.event_id.contains("context-plan") || plan.event_id == "context-plan");
-        assert_eq!(plan.degradation, Degradation::Supported);
-        let val: serde_json::Value = serde_json::from_str(&result_json).unwrap();
-        assert!(!val["items"].as_array().unwrap().is_empty());
-        // Text format
-        let args_text = serde_json::json!({"namespace":"test","format":"text"});
-        let text_result = handle_context_plan(&args_text, embedder.clone(), store.clone()).await;
-        assert!(text_result.contains("context-plan") || text_result.contains("(no items)"));
-    }
-
-    #[tokio::test]
     async fn test_handle_context_plan_honors_legacy_and_token_key_aliases() {
         use crate::traits::MemoryPayload;
         let embedder = Arc::new(LocalStubEmbedder);
@@ -43206,6 +43023,14 @@ mod domain_registry_handler_tests {
     }
 }
 
+#[cfg(test)]
+mod context_plan_reader_tests;
+#[cfg(test)]
+mod search_keep_cap_tests;
+#[cfg(test)]
+mod search_reader_tests;
+#[cfg(test)]
+mod search_scan_page_tests;
 #[cfg(test)]
 mod search_tests;
 #[cfg(test)]

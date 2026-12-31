@@ -166,6 +166,7 @@ async fn par02_tantivy_hydration_excludes_retired_rows() {
     // Control: the vector/domain path already excludes both retired rows.
     let control = store
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace: "probe",
             vector: vec![1.0, 0.0, 0.0, 0.0],
             limit: 10,
