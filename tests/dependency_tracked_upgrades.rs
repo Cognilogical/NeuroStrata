@@ -1942,9 +1942,8 @@ fn issue_1068_disposition_record_names_all_groups() {
         );
     }
 
-    let ontobug_manifest: toml::Value =
-        toml::from_str(&read_relative("crates/ontobug/Cargo.toml"))
-            .expect("parse crates/ontobug/Cargo.toml");
+    let ontobug_manifest: toml::Value = toml::from_str(&read_relative("crates/ontobug/Cargo.toml"))
+        .expect("parse crates/ontobug/Cargo.toml");
     let ontobug_dependencies = ontobug_manifest
         .get("dependencies")
         .and_then(|value| value.as_table())
