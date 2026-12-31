@@ -12626,6 +12626,15 @@ async fn task_list_with_warnings(
         .filter(|q| !q.is_empty()),
         Some(_) => return "ERROR: 'query' must be a string.".to_string(),
     };
+    // Exact task id match. Unlike `query` (substring over id/title/description),
+    // this matches only the row whose id is identical. Applied before building
+    // `subagent_prompt_injection` blocks so an older caller's broad query cannot
+    // force block construction for unrelated in_progress rows.
+    let id_filter = match args.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => return "ERROR: 'id' must be a string.".to_string(),
+    };
     let include_description = match optional_bool(&args, "include_description") {
         Ok(v) => v.unwrap_or(false),
         Err(e) => return e,
@@ -12745,6 +12754,10 @@ async fn task_list_with_warnings(
                 && is_ready(&m.id, &m.payload, &statuses, &committed)
         });
     }
+    // Exact id before text matching and before building prompt blocks.
+    if let Some(id) = &id_filter {
+        tasks.retain(|m| m.id == *id);
+    }
     // Last, because it lowercases each remaining row's text.
     if let Some(query) = &query {
         tasks.retain(|m| {
@@ -12805,6 +12818,14 @@ async fn task_list_with_warnings(
                 obj.insert("ready".to_string(), json!(ready));
                 if !include_description {
                     obj.remove("description");
+                }
+                let corrupt_downgraded = m
+                    .payload
+                    .metadata
+                    .get("task")
+                    .is_some_and(claim::corrupt_claim_object);
+                if corrupt_downgraded {
+                    obj.insert("corrupt_downgraded".to_string(), json!(true));
                 }
             }
             label_history_row(&mut summary, &m.payload, retired);
@@ -34581,6 +34602,194 @@ mod tests {
         assert_eq!(file["session_id"], json!("ses_wt"), "{file}");
     }
 
+    /// Runs an async test body on its own runtime while holding the
+    /// process-wide env lock, so the guard never lives across an await.
+    fn run_under_env_lock<F: std::future::Future<Output = ()>>(body: F) {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(body);
+    }
+
+    /// A registry checkout with a linked worktree on its own branch, for the
+    /// claiming-update scope tests (#1063).
+    async fn registry_checkout_with_side_worktree(
+        store: &Arc<dyn VectorStore>,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        let repo = git_checkout_with_commit();
+        crate::registry::cache_project_root(
+            store,
+            Some(&emb()),
+            "MyProj",
+            repo.path().to_str().unwrap(),
+        )
+        .await;
+        let worktree = repo.path().join("side-worktree");
+        let added = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["worktree", "add", "-b", "side", worktree.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(added.success());
+        (repo, worktree)
+    }
+
+    /// A claiming update that names `worktree` records that worktree and its
+    /// branch, as task_claim does, even when `project_root` and the proxy's
+    /// `cwd` name the registry checkout (#1063).
+    #[test]
+    fn a_claiming_update_records_the_worktree_it_names() {
+        run_under_env_lock(a_claiming_update_records_the_worktree_it_names_body());
+    }
+
+    async fn a_claiming_update_records_the_worktree_it_names_body() {
+        let store = store_with_namespace("MyProj").await;
+        let (repo, worktree) = registry_checkout_with_side_worktree(&store).await;
+        let id = create_task(&store, "MyProj", "update claim elsewhere", 2).await;
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_upd", "worktree": worktree.to_string_lossy(),
+                "project_root": repo.path().to_string_lossy(),
+                "cwd": repo.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+
+        let expected = gate::GateScope::capture(&worktree);
+        assert_eq!(expected.branch.as_deref(), Some("side"));
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(payload.metadata["task"]["branch"], json!(expected.branch));
+        assert_eq!(
+            payload.metadata["task"]["worktree"],
+            json!(expected.worktree)
+        );
+        assert_eq!(stored_session(&worktree)["task_id"], json!(id));
+    }
+
+    /// An explicit `branch` on a claiming update overrides the folder's branch.
+    #[test]
+    fn a_claiming_update_records_the_branch_it_names() {
+        run_under_env_lock(a_claiming_update_records_the_branch_it_names_body());
+    }
+
+    async fn a_claiming_update_records_the_branch_it_names_body() {
+        let store = store_with_namespace("MyProj").await;
+        let (_repo, worktree) = registry_checkout_with_side_worktree(&store).await;
+        let id = create_task(&store, "MyProj", "update claim branch", 2).await;
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_br", "worktree": worktree.to_string_lossy(),
+                "branch": "feature/named"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(payload.metadata["task"]["branch"], json!("feature/named"));
+    }
+
+    /// A claim from `blocked` through an update records the folder named by
+    /// `project_root` over the proxy's `cwd` (#1063).
+    #[test]
+    fn a_claiming_update_from_blocked_records_the_project_root_it_names() {
+        run_under_env_lock(a_claiming_update_from_blocked_records_the_project_root_it_names_body());
+    }
+
+    async fn a_claiming_update_from_blocked_records_the_project_root_it_names_body() {
+        let store = store_with_namespace("MyProj").await;
+        let (repo, worktree) = registry_checkout_with_side_worktree(&store).await;
+        let id = create_task(&store, "MyProj", "blocked then claimed", 2).await;
+        for (status, note) in [("in_progress", None), ("blocked", Some("waiting"))] {
+            let mut args = json!({
+                "namespace": "MyProj", "id": id, "status": status,
+                "session_id": "ses_blk", "worktree": repo.path().to_string_lossy()
+            });
+            if let Some(note) = note {
+                args["note"] = json!(note);
+            }
+            let reply = handle_task_update(args, emb(), store.clone()).await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+        }
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_blk", "project_root": worktree.to_string_lossy(),
+                "cwd": repo.path().to_string_lossy(), "note": "unblocked"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let expected = gate::GateScope::capture(&worktree);
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(payload.metadata["task"]["status"], json!("in_progress"));
+        assert_eq!(payload.metadata["task"]["branch"], json!(expected.branch));
+        assert_eq!(
+            payload.metadata["task"]["worktree"],
+            json!(expected.worktree)
+        );
+    }
+
+    /// A note-only update leaves the claim's recorded scope as it is,
+    /// whatever `worktree` and `branch` it names.
+    #[test]
+    fn a_note_update_keeps_the_recorded_scope() {
+        run_under_env_lock(a_note_update_keeps_the_recorded_scope_body());
+    }
+
+    async fn a_note_update_keeps_the_recorded_scope_body() {
+        let store = store_with_namespace("MyProj").await;
+        let (repo, worktree) = registry_checkout_with_side_worktree(&store).await;
+        let id = create_task(&store, "MyProj", "note keeps scope", 2).await;
+        let claimed = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_note", "worktree": repo.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!claimed.starts_with("ERROR"), "{claimed}");
+        let (_, before) = store.get("MyProj", &id).await.unwrap().unwrap();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "note": "still here",
+                "session_id": "ses_note", "worktree": worktree.to_string_lossy(),
+                "branch": "feature/ignored"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(
+            after.metadata["task"]["worktree"],
+            before.metadata["task"]["worktree"]
+        );
+        assert_eq!(
+            after.metadata["task"]["branch"],
+            before.metadata["task"]["branch"]
+        );
+        assert_ne!(after.metadata["task"]["branch"], json!("feature/ignored"));
+    }
+
     /// A refresh from a different git checkout than the namespace's registry
     /// root must be refused before it creates any state there, while a linked
     /// worktree of the same repository is still allowed.
@@ -43562,6 +43771,83 @@ mod tests {
         )
         .await;
         assert_eq!(blocked["count"], json!(0), "{blocked}");
+    }
+
+    /// Exact `id` narrows before prompt-block building; `query` keeps its
+    /// substring match for older daemons that do not send `id`.
+    #[tokio::test]
+    async fn task_list_exact_id_filters_before_prompt_injection() {
+        let store = store_with_namespace("MyProj").await;
+        let a = "MyProj-aaaa";
+        let b = "MyProj-bbbb";
+        upsert_task_row(
+            &store,
+            "MyProj",
+            a,
+            "task A",
+            json!({ "status": "in_progress", "priority": 1, "assignee": "agent-a",
+                "description": "owns the exact-id lane" }),
+            json!({}),
+        )
+        .await;
+        upsert_task_row(
+            &store,
+            "MyProj",
+            b,
+            &format!("mentions {a} in title"),
+            json!({ "status": "in_progress", "priority": 2, "assignee": "agent-b",
+                "description": format!("cross references {a} in description") }),
+            json!({}),
+        )
+        .await;
+
+        let both = listed(
+            &store,
+            json!({ "namespace": "MyProj", "status": "in_progress", "query": a }),
+        )
+        .await;
+        assert_eq!(listed_ids(&both), vec![a, b]);
+
+        let exact = listed(
+            &store,
+            json!({
+                "namespace": "MyProj",
+                "status": "in_progress",
+                "id": a,
+                "query": a,
+                "include_prompt_injection": true
+            }),
+        )
+        .await;
+        assert_eq!(listed_ids(&exact), vec![a], "{exact}");
+        assert_eq!(exact["count"], json!(1));
+        assert!(
+            exact["tasks"][0]["subagent_prompt_injection"].is_string(),
+            "exact in_progress row should carry prompt block: {exact}"
+        );
+
+        // corrupt_downgraded is surfaced on list rows when claim object is corrupt.
+        let corrupt = "MyProj-cccc";
+        upsert_task_row(
+            &store,
+            "MyProj",
+            corrupt,
+            "corrupt claim row",
+            json!({ "status": "in_progress", "priority": 3, "assignee": "agent-c",
+                "claim": "not-an-object" }),
+            json!({}),
+        )
+        .await;
+        let listed_corrupt = listed(
+            &store,
+            json!({ "namespace": "MyProj", "status": "in_progress", "id": corrupt }),
+        )
+        .await;
+        assert_eq!(listed_ids(&listed_corrupt), vec![corrupt]);
+        assert_eq!(
+            listed_corrupt["tasks"][0]["corrupt_downgraded"],
+            json!(true)
+        );
     }
 
     /// Rows from before claims were recorded have the four holder fields and

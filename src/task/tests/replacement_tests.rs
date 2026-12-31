@@ -185,7 +185,7 @@ async fn replaced_after_the_early_read() {
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = std::sync::Mutex::new(release_rx);
     let target = id.clone();
-    let _precheck_hook = set_complete_precheck_test_hook(Box::new(move |ns, task_id| {
+    let _hook = set_complete_precheck_test_hook(Box::new(move |ns, task_id| {
         // Another test's completion passes through untouched.
         if ns != "MyProj" || task_id != target {
             return;
