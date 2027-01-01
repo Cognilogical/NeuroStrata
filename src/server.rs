@@ -11094,7 +11094,7 @@ pub(crate) async fn handle_twin_get(arguments: &Value, store: Arc<dyn VectorStor
     match crate::digital_twin::get_twin_state_with_reducers(store.as_ref(), &namespace, twin_id)
         .await
     {
-        Some(full_state) => {
+        Ok(Some(full_state)) => {
             let summaries = crate::digital_twin::list_twins(store.as_ref(), &namespace).await;
             let latest_version = summaries
                 .into_iter()
@@ -11113,7 +11113,8 @@ pub(crate) async fn handle_twin_get(arguments: &Value, store: Arc<dyn VectorStor
             })
             .to_string()
         }
-        None => {
+        Err(e) => serde_json::json!({"ok":false,"error":e}).to_string(),
+        Ok(None) => {
             // Fallback to the rows channel: `require_twin_state_from_rows`
             // reports absence as `TwinError::NotFound` instead of an empty
             // state, so a missed typed listing still degrades honestly.
@@ -11362,12 +11363,16 @@ pub(crate) async fn handle_twin_set(
     );
 
     let id = uuid::Uuid::new_v4().to_string();
-    let vec = emb.embed(&base_payload.content).await.unwrap_or_else(|e| {
-        tracing::warn!(
-            "handle_twin_set embed failed for '{namespace}:{twin_id}', using fallback vector: {e}"
-        );
-        vec![0.0; emb.dimensions()]
-    });
+    let vec = match emb.embed(&base_payload.content).await {
+        Ok(v) => v,
+        Err(e) => {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("embed failed for '{namespace}:{twin_id}': {e}")
+            })
+            .to_string();
+        }
+    };
     if let Err(e) = store.upsert(&namespace, &id, vec, base_payload).await {
         return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
     }
