@@ -1636,4 +1636,95 @@ mod tests {
             "unreachable seed must fail join: {dead_join}"
         );
     }
+
+    #[cfg(feature = "nats-mesh")]
+    #[tokio::test]
+    async fn daemon_mesh_up_and_join_fail_closed_on_non_nats_and_auth_err() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        async fn spawn_http_like() -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                }
+            });
+            addr
+        }
+
+        async fn spawn_auth_err() -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = stream
+                        .write_all(
+                            b"INFO {\"server_id\":\"bad\"}\r\n-ERR 'Authorization Violation'\r\n",
+                        )
+                        .await;
+                }
+            });
+            addr
+        }
+
+        let (pkey, _did, _) = crate::did::generate_keypair().unwrap();
+
+        for nats_url in [
+            format!("nats://{}", spawn_http_like().await),
+            format!("nats://{}", spawn_auth_err().await),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base_root = tmp.path().join("cli-nats-up");
+            let err = daemon_mesh_up_at(
+                &base_root,
+                "127.0.0.1:0",
+                Some(&nats_url),
+                "test-mesh",
+                "mesh-1".into(),
+                1,
+                "node-1",
+                None,
+            )
+            .await
+            .err()
+            .expect("expected daemon_mesh_up_at to fail closed");
+            assert!(
+                err.contains("NATS") || err.contains("unexpected") || err.contains("Authorization"),
+                "expected NATS handshake failure, got: {err}"
+            );
+            assert!(
+                get_active_mesh_node(&base_root).is_none(),
+                "failed up must not retain node"
+            );
+
+            let token = crate::synaptic_mesh::frame::InviteToken::issue(
+                "mesh-1",
+                1,
+                &[7u8; 32],
+                vec![nats_url.clone()],
+                &pkey,
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            let join_base = tmp.path().join("cli-nats-join");
+            let err = daemon_mesh_join_token_at(token, &join_base, None)
+                .await
+                .err()
+                .expect("expected daemon_mesh_join_token_at to fail closed");
+            assert!(
+                err.contains("NATS")
+                    || err.contains("unexpected")
+                    || err.contains("Authorization")
+                    || err.contains("closed"),
+                "expected NATS join failure, got: {err}"
+            );
+            assert!(
+                get_active_mesh_node(&join_base).is_none(),
+                "failed join must not retain node"
+            );
+        }
+    }
 }

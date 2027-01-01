@@ -99,10 +99,26 @@ async fn nats_connect(
         if trimmed.starts_with("-ERR") {
             return Err(MeshTransportError::Auth(trimmed.to_string()));
         }
+        if trimmed == "PING" {
+            writer
+                .write_all(b"PONG\r\n")
+                .await
+                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+            writer
+                .flush()
+                .await
+                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+            continue;
+        }
         if trimmed == "PONG" {
             break;
         }
-        // INFO (and any pre-PONG chatter): keep reading.
+        if trimmed.starts_with("INFO") || trimmed == "+OK" {
+            continue;
+        }
+        return Err(MeshTransportError::Io(format!(
+            "unexpected NATS handshake line from {endpoint}: {trimmed}"
+        )));
     }
     Ok(NatsConn { reader, writer })
 }
@@ -220,6 +236,114 @@ async fn read_nats_message(
         }
         // Anything else is protocol chatter; keep reading.
     }
+}
+
+/// Handle one NATS subscription control/data line. Returns `Ok(true)` when the
+/// line was consumed (PING answered, MSG/HMSG processed), `Ok(false)` when the
+/// caller should handle it (e.g. PONG/INFO/+OK during handshake), and `Err` on
+/// malformed data that should terminate the reader.
+async fn handle_nats_subscription_line(
+    trimmed: &str,
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    tx: &broadcast::Sender<MeshFrame>,
+    frames_rejected: &Arc<AtomicUsize>,
+    outbox: &Arc<Outbox>,
+) -> Result<bool, MeshTransportError> {
+    if trimmed.starts_with("PING") {
+        writer
+            .write_all(b"PONG\r\n")
+            .await
+            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        return Ok(true);
+    }
+    if let Some(rest) = trimmed.strip_prefix("MSG ") {
+        // MSG <subject> <sid> [reply] <size>
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() == 3 || parts.len() == 4 {
+            let subject = parts[0].to_string();
+            let reply = (parts.len() == 4).then(|| parts[2].to_string());
+            let size: usize = parts[parts.len() - 1].parse().unwrap_or(0);
+            if size > MAX_MESH_FRAME_BYTES {
+                // Drain payload to keep stream aligned, then drop.
+                let mut buf = vec![0u8; size + 2];
+                reader
+                    .read_exact(&mut buf)
+                    .await
+                    .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+                frames_rejected.fetch_add(1, Ordering::Relaxed);
+                return Ok(true);
+            }
+            let mut buf = vec![0u8; size + 2];
+            reader
+                .read_exact(&mut buf)
+                .await
+                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+            let payload = &buf[..size];
+            if subject.ends_with(".catchup") {
+                if let Some(reply) = reply {
+                    if let Ok(hello) = serde_json::from_slice::<SyncHello>(payload) {
+                        if let Ok(missing) = catchup_frames_for_hello(outbox, &hello) {
+                            for frame in missing {
+                                let Ok(bytes) = serde_json::to_vec(&frame) else {
+                                    continue;
+                                };
+                                if bytes.len() > MAX_MESH_FRAME_BYTES {
+                                    continue;
+                                }
+                                let cmd = format!("PUB {reply} {}\r\n", bytes.len());
+                                if writer.write_all(cmd.as_bytes()).await.is_ok()
+                                    && writer.write_all(&bytes).await.is_ok()
+                                    && writer.write_all(b"\r\n").await.is_ok()
+                                {
+                                    let _ = writer.flush().await;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let _ = deliver_validated_nats_frame(tx, frames_rejected, &subject, payload);
+            }
+        }
+        return Ok(true);
+    }
+    if let Some(rest) = trimmed.strip_prefix("HMSG ") {
+        // HMSG <subject> <sid> [reply] <hdr size> <total size>
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() == 4 || parts.len() == 5 {
+            let subject = parts[0].to_string();
+            let hdr_len = parts[parts.len() - 2].parse::<usize>().unwrap_or(0);
+            let total_len = parts[parts.len() - 1].parse::<usize>().unwrap_or(0);
+            if total_len >= hdr_len && (total_len - hdr_len) <= MAX_MESH_FRAME_BYTES {
+                let mut buf = vec![0u8; total_len + 2];
+                reader
+                    .read_exact(&mut buf)
+                    .await
+                    .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+                let _ = deliver_validated_nats_frame(
+                    tx,
+                    frames_rejected,
+                    &subject,
+                    &buf[hdr_len..total_len],
+                );
+            } else {
+                // Drain payload to keep stream aligned.
+                let mut buf = vec![0u8; total_len + 2];
+                reader
+                    .read_exact(&mut buf)
+                    .await
+                    .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+                frames_rejected.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// A unique NATS inbox subject (`_INBOX.<hex>`), random per call.
@@ -449,148 +573,111 @@ impl MeshTransport for NatsMeshTransport {
             }
         }
 
-        // Honest WAL: a frame that went out over the wire is queued in the
-        // outbox, so a later outbox replay reproduces it.
-        if let Err(e) = self.outbox.append_frame(frame) {
-            return Err(MeshTransportError::Io(e.to_string()));
-        }
-
+        // WAL ownership belongs to MeshReactor::publish_payload, which appends
+        // each signed frame to frames.wal before calling transport.publish.
         Ok(PublishReceipt {
             delivered_peers: 1,
-            queued_in_wal: true,
+            queued_in_wal: false,
         })
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<MeshFrame>, MeshTransportError> {
         let endpoint = parse_nats_endpoint(&self.server_url)?;
-        let mut stream =
-            tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&endpoint))
-                .await
-                .map_err(|_| {
-                    MeshTransportError::Io(format!("NATS subscribe connect timeout to {endpoint}"))
-                })?
-                .map_err(|e| {
-                    MeshTransportError::Io(format!(
-                        "NATS subscribe connect failed to {endpoint}: {e}"
-                    ))
-                })?;
-
-        stream
-            .write_all(
-                b"CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"protocol\":1}\r\nSUB neuromesh.> 1\r\nPING\r\n",
-            )
+        // 1. Subscribe to the broadcast channel FIRST so frames delivered during
+        // the handshake (immediately after SUB) are not missed.
+        let rx = self.inbound_tx.subscribe();
+        // 2. Verify TCP + CONNECT + PING->PONG.
+        let mut conn = nats_connect(&endpoint, None).await?;
+        // 3. Subscribe and ask for an explicit PONG confirmation.
+        conn.writer
+            .write_all(b"SUB neuromesh.> 1\r\nPING\r\n")
             .await
             .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        stream
+        conn.writer
             .flush()
             .await
             .map_err(|e| MeshTransportError::Io(e.to_string()))?;
 
-        let rx = self.inbound_tx.subscribe();
         let tx = self.inbound_tx.clone();
         let peers_connected = self.peers_connected.clone();
         let frames_rejected = self.frames_rejected.clone();
         let outbox = self.outbox.clone();
-        peers_connected.fetch_add(1, Ordering::Relaxed);
 
+        // 4. Read until PONG confirms both CONNECT and SUB. Preserve MSG/HMSG
+        // frames sent immediately on SUB by processing them through the shared
+        // helper (needed by reject/drop tests that deliver frames on SUB).
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = tokio::time::timeout(NATS_OP_TIMEOUT, conn.reader.read_line(&mut line))
+                .await
+                .map_err(|_| {
+                    MeshTransportError::Io(format!(
+                        "NATS subscribe handshake timeout to {endpoint} (no PONG)"
+                    ))
+                })?
+                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+            if n == 0 {
+                return Err(MeshTransportError::Io(
+                    "NATS broker closed connection during subscribe handshake".into(),
+                ));
+            }
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+            if trimmed.starts_with("-ERR") {
+                return Err(MeshTransportError::Auth(trimmed));
+            }
+            if trimmed == "PONG" {
+                break;
+            }
+            if trimmed.starts_with("INFO") || trimmed == "+OK" {
+                continue;
+            }
+            let handled = handle_nats_subscription_line(
+                &trimmed,
+                &mut conn.reader,
+                &mut conn.writer,
+                &tx,
+                &frames_rejected,
+                &outbox,
+            )
+            .await?;
+            if handled {
+                continue;
+            }
+            return Err(MeshTransportError::Io(format!(
+                "unexpected NATS subscribe handshake line from {endpoint}: {trimmed}"
+            )));
+        }
+
+        // 5. Only after PONG confirms CONNECT+SUB: count peer and spawn reader.
+        peers_connected.fetch_add(1, Ordering::Relaxed);
+        let mut reader = conn.reader;
+        let mut writer = conn.writer;
         tokio::spawn(async move {
-            let (read_half, mut write_half) = stream.into_split();
-            let mut reader = BufReader::new(read_half);
             let mut line = String::new();
-            while let Ok(n) = reader.read_line(&mut line).await {
+            loop {
+                line.clear();
+                let n = match reader.read_line(&mut line).await {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
                 if n == 0 {
                     break;
                 }
-                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                if trimmed.starts_with("PING") {
-                    let _ = write_half.write_all(b"PONG\r\n").await;
-                    let _ = write_half.flush().await;
-                } else if let Some(rest) = trimmed.strip_prefix("MSG ") {
-                    // MSG <subject> <sid> [reply] <size>
-                    let parts: Vec<&str> = rest.split_whitespace().collect();
-                    if parts.len() == 3 || parts.len() == 4 {
-                        let subject = parts[0].to_string();
-                        let reply = (parts.len() == 4).then(|| parts[2].to_string());
-                        let size: usize = parts[parts.len() - 1].parse().unwrap_or(0);
-                        if size <= MAX_MESH_FRAME_BYTES {
-                            let mut buf = vec![0u8; size + 2];
-                            if reader.read_exact(&mut buf).await.is_ok() {
-                                let payload = &buf[..size];
-                                if subject.ends_with(".catchup") {
-                                    // Catch-up responder duty: a peer's hello
-                                    // asks for the frames it is missing, so
-                                    // replay them from our outbox (WAL) to
-                                    // the requester's reply inbox. Replays
-                                    // are never re-appended to the WAL.
-                                    if let Some(reply) = reply {
-                                        if let Ok(hello) =
-                                            serde_json::from_slice::<SyncHello>(payload)
-                                        {
-                                            if let Ok(missing) =
-                                                catchup_frames_for_hello(&outbox, &hello)
-                                            {
-                                                for frame in missing {
-                                                    let Ok(bytes) = serde_json::to_vec(&frame)
-                                                    else {
-                                                        continue;
-                                                    };
-                                                    if bytes.len() > MAX_MESH_FRAME_BYTES {
-                                                        continue;
-                                                    }
-                                                    let cmd =
-                                                        format!("PUB {reply} {}\r\n", bytes.len());
-                                                    if write_half
-                                                        .write_all(cmd.as_bytes())
-                                                        .await
-                                                        .is_ok()
-                                                        && write_half
-                                                            .write_all(&bytes)
-                                                            .await
-                                                            .is_ok()
-                                                        && write_half
-                                                            .write_all(b"\r\n")
-                                                            .await
-                                                            .is_ok()
-                                                    {
-                                                        let _ = write_half.flush().await;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if !deliver_validated_nats_frame(
-                                    &tx,
-                                    &frames_rejected,
-                                    &subject,
-                                    payload,
-                                ) {
-                                    // Rejected: counter already incremented,
-                                    // frame dropped without entering the reactor.
-                                }
-                            }
-                        }
-                    }
-                } else if let Some(rest) = trimmed.strip_prefix("HMSG ") {
-                    // HMSG <subject> <sid> [reply] <hdr size> <total size>
-                    let parts: Vec<&str> = rest.split_whitespace().collect();
-                    if parts.len() == 4 || parts.len() == 5 {
-                        let subject = parts[0].to_string();
-                        let hdr_len = parts[parts.len() - 2].parse::<usize>().unwrap_or(0);
-                        let total_len = parts[parts.len() - 1].parse::<usize>().unwrap_or(0);
-                        if total_len >= hdr_len && (total_len - hdr_len) <= MAX_MESH_FRAME_BYTES {
-                            let mut buf = vec![0u8; total_len + 2];
-                            if reader.read_exact(&mut buf).await.is_ok() {
-                                deliver_validated_nats_frame(
-                                    &tx,
-                                    &frames_rejected,
-                                    &subject,
-                                    &buf[hdr_len..total_len],
-                                );
-                            }
-                        }
-                    }
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                match handle_nats_subscription_line(
+                    &trimmed,
+                    &mut reader,
+                    &mut writer,
+                    &tx,
+                    &frames_rejected,
+                    &outbox,
+                )
+                .await
+                {
+                    Ok(true) | Ok(false) => {}
+                    Err(_) => break,
                 }
-                line.clear();
             }
             peers_connected.fetch_sub(1, Ordering::Relaxed);
         });
@@ -694,10 +781,10 @@ impl MeshTransport for NatsMeshTransport {
         let mut conn = nats_connect(&endpoint, Some((format!("{inbox_prefix}.*"), 1))).await?;
 
         // 1. Read the current lease row via JetStream direct message GET
-        //    (`last_by_subject`), so arbitration sees the true cluster state.
+        //    (`last_by_subj`), so arbitration sees the true cluster state.
         let get_subject = format!("$JS.API.STREAM.MSG.GET.{NEUROMESH_LEASES_STREAM}");
         let get_request = serde_json::json!({
-            "last_by_subject": { "subject": lease_kv_subject(&lease.task_id) }
+            "last_by_subj": lease_kv_subject(&lease.task_id)
         });
         let get_payload =
             serde_json::to_vec(&get_request).map_err(|e| MeshTransportError::Io(e.to_string()))?;
@@ -976,12 +1063,10 @@ mod tests {
         let mut rx = client.subscribe().await.unwrap();
         let receipt = client.publish(&frame).await.unwrap();
         assert_eq!(receipt.delivered_peers, 1);
-        // Honest WAL queueing: publish appends the frame to the outbox.
-        assert_eq!(outbox.max_seq_for(&frame.origin_node_id).unwrap(), 1);
-        let replayed = outbox
-            .replay_frames_range(&frame.origin_node_id, 1, 1)
-            .unwrap();
-        assert_eq!(replayed, vec![frame.clone()]);
+        assert!(!receipt.queued_in_wal);
+        // WAL ownership belongs to MeshReactor::publish_payload; transport
+        // publish alone must not touch frames.wal.
+        assert_eq!(outbox.max_seq_for(&frame.origin_node_id).unwrap(), 0);
 
         let received = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -1164,32 +1249,49 @@ mod tests {
                             }
                             let req: serde_json::Value =
                                 serde_json::from_slice(&buf[..len]).unwrap_or_default();
-                            let subject = req
-                                .pointer("/last_by_subject/subject")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            let guard = kv.lock().await;
-                            let response = match guard.get(&subject) {
-                                Some((seq, data)) => serde_json::json!({
-                                    "type":
-                                        "io.nats.jetstream.api.v1.stream_msg_get_response",
-                                    "message": {
-                                        "subject": subject,
-                                        "seq": seq,
-                                        "data": crate::did::encode_base64(data),
-                                    }
-                                }),
-                                None => serde_json::json!({
-                                    "type":
-                                        "io.nats.jetstream.api.v1.stream_msg_get_response",
+                            let bad_last_by_subj = req.get("last_by_subject").is_some()
+                                || req
+                                    .get("last_by_subj")
+                                    .and_then(|s| s.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .is_none();
+                            let response = if bad_last_by_subj {
+                                serde_json::json!({
+                                    "type": "io.nats.jetstream.api.v1.stream_msg_get_response",
                                     "error": {
-                                        "code": 404,
-                                        "description": "no message found",
+                                        "code": 400,
+                                        "description": "bad request: expected last_by_subj string",
                                     }
-                                }),
+                                })
+                            } else {
+                                let subject = req
+                                    .get("last_by_subj")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let guard = kv.lock().await;
+                                let r = match guard.get(&subject) {
+                                    Some((seq, data)) => serde_json::json!({
+                                        "type":
+                                            "io.nats.jetstream.api.v1.stream_msg_get_response",
+                                        "message": {
+                                            "subject": subject,
+                                            "seq": seq,
+                                            "data": crate::did::encode_base64(data),
+                                        }
+                                    }),
+                                    None => serde_json::json!({
+                                        "type":
+                                            "io.nats.jetstream.api.v1.stream_msg_get_response",
+                                        "error": {
+                                            "code": 404,
+                                            "description": "no message found",
+                                        }
+                                    }),
+                                };
+                                drop(guard);
+                                r
                             };
-                            drop(guard);
                             let payload = serde_json::to_vec(&response).unwrap();
                             let _ = w
                                 .write_all(
@@ -1480,6 +1582,171 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[tokio::test]
+    async fn nats_subscribe_fails_closed_and_keeps_peer_count_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // (a) TCP listener immediately closes.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let outbox = Arc::new(Outbox::open(&tmp.path().join("closed.outbox")).unwrap());
+        let transport = NatsMeshTransport::new(format!("nats://{addr}"), outbox);
+        let err = transport.subscribe().await.unwrap_err();
+        assert!(matches!(err, MeshTransportError::Io(_)), "{err:?}");
+        assert_eq!(transport.status().peers_connected, 0);
+
+        // (b) Non-NATS TCP listener returns HTTP.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            }
+        });
+        let outbox = Arc::new(Outbox::open(&tmp.path().join("http.outbox")).unwrap());
+        let transport = NatsMeshTransport::new(format!("nats://{addr}"), outbox);
+        let err = transport.subscribe().await.unwrap_err();
+        assert!(matches!(err, MeshTransportError::Io(_)), "{err:?}");
+        assert_eq!(transport.status().peers_connected, 0);
+
+        // (c) Broker replies -ERR to CONNECT.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream
+                    .write_all(
+                        b"INFO {\"server_id\":\"bad\"}\r\n-ERR 'Authorization Violation'\r\n",
+                    )
+                    .await;
+            }
+        });
+        let outbox = Arc::new(Outbox::open(&tmp.path().join("auth.outbox")).unwrap());
+        let transport = NatsMeshTransport::new(format!("nats://{addr}"), outbox);
+        let err = transport.subscribe().await.unwrap_err();
+        assert!(matches!(err, MeshTransportError::Auth(_)), "{err:?}");
+        assert_eq!(transport.status().peers_connected, 0);
+
+        // (d) Broker replies -ERR to SUB (after successful CONNECT handshake).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                // Complete CONNECT+PING/PONG handshake.
+                loop {
+                    line.clear();
+                    let Ok(n) = reader.read_line(&mut line).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                    if trimmed == "PING" {
+                        let _ = write_half
+                            .write_all(b"INFO {\"server_id\":\"suberr\"}\r\nPONG\r\n")
+                            .await;
+                        let _ = write_half.flush().await;
+                        break;
+                    }
+                }
+                // Then reject SUB.
+                loop {
+                    line.clear();
+                    let Ok(n) = reader.read_line(&mut line).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                    if trimmed.starts_with("SUB ") {
+                        let _ = write_half
+                            .write_all(b"-ERR 'Permissions Violation'\r\n")
+                            .await;
+                        let _ = write_half.flush().await;
+                        return;
+                    }
+                }
+            }
+        });
+        let outbox = Arc::new(Outbox::open(&tmp.path().join("suberr.outbox")).unwrap());
+        let transport = NatsMeshTransport::new(format!("nats://{addr}"), outbox);
+        let err = transport.subscribe().await.unwrap_err();
+        assert!(matches!(err, MeshTransportError::Auth(_)), "{err:?}");
+        assert_eq!(transport.status().peers_connected, 0);
+    }
+
+    #[tokio::test]
+    async fn nats_reactor_publish_appends_single_wal_line() {
+        use crate::synaptic_mesh::attention::AttentionFilter;
+        use crate::synaptic_mesh::reactor::MeshReactor;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outbox_dir = tmp.path().join("nats-reactor.outbox");
+        let outbox = Arc::new(Outbox::open(&outbox_dir).unwrap());
+        let (pkey, did, _) = generate_keypair().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker_addr = listener.local_addr().unwrap();
+        spawn_router_broker(listener).await;
+
+        let transport: Arc<dyn MeshTransport> = Arc::new(NatsMeshTransport::new(
+            format!("nats://{broker_addr}"),
+            outbox.clone(),
+        ));
+        let mut rx = transport.subscribe().await.unwrap();
+        let reactor = MeshReactor::new(
+            "m-reactor".into(),
+            1,
+            did,
+            pkey,
+            outbox.clone(),
+            transport,
+            Arc::new(AttentionFilter::new()),
+            tmp.path().join("conflicts"),
+        );
+
+        let frame = reactor
+            .publish_payload(
+                "ns",
+                vec![],
+                MeshPayloadKind::SyncHello(SyncHello {
+                    node_id: "node-a".into(),
+                    mesh_id: "m-reactor".into(),
+                    epoch: 1,
+                    peer_cursors: BTreeMap::new(),
+                    endpoint: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.seq, frame.seq);
+        assert_eq!(received.mesh_id, "m-reactor");
+
+        let wal = std::fs::read_to_string(outbox_dir.join("frames.wal")).unwrap();
+        let non_empty: Vec<&str> = wal.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            non_empty.len(),
+            1,
+            "WAL must contain exactly one frame: {wal:?}"
+        );
+        assert_eq!(outbox.max_seq_for(&frame.origin_node_id).unwrap(), 1);
     }
 
     fn catchup_test_frame(

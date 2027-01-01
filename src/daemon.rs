@@ -3266,7 +3266,7 @@ async fn handle_http_mesh_realtime(
         &authenticated,
         req.get("principal").and_then(|v| v.as_str()),
     );
-    if matches!(action, "up" | "join_token") && effective != "admin" && effective != "anonymous" {
+    if matches!(action, "up" | "join_token") && effective != "admin" {
         return bad(
             axum::http::StatusCode::FORBIDDEN,
             format!(
@@ -8944,7 +8944,77 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn mesh_realtime_http_strict_rebac_denies_anonymous_on_mutating_actions() {
+        use tower::ServiceExt;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _strict = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let root = scratch_root("mesh-realtime-http-strict-rebac-anon");
+        std::fs::create_dir_all(&root).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> =
+            Arc::new(crate::store::LadybugStore::for_testing(root.join("db"), 8).expect("open"));
+        let state = mesh_realtime_state(&root, store).await;
+        let app = mesh_realtime_app(state);
+        let base_root = dunce::canonicalize(&root).unwrap().join("mesh");
+
+        for body in [
+            serde_json::json!({
+                "action": "up",
+                "base_root": base_root.display().to_string(),
+                "bind": "127.0.0.1:0"
+            }),
+            serde_json::json!({
+                "action": "join_token",
+                "token": "nsmesh1-invalid-token",
+                "base_root": base_root.display().to_string()
+            }),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(axum::http::Method::POST)
+                        .uri("/mesh/realtime")
+                        .header("authorization", "Bearer test-daemon-token")
+                        .header("host", "127.0.0.1:34343")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "strict rebac anonymous must be denied on {body}"
+            );
+            let text = response_body(response).await;
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["ok"], false, "{json}");
+            let err = json["error"].as_str().unwrap_or_default();
+            assert!(
+                err.contains("anonymous"),
+                "error must mention anonymous: {json}"
+            );
+        }
+
+        let (status, json) = mesh_realtime_post(
+            &app,
+            serde_json::json!({ "action": "peers", "base_root": base_root.display().to_string() }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{json}");
+        assert_eq!(json["ok"], true, "{json}");
+        assert_eq!(json["principal"], "anonymous", "{json}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn mesh_realtime_http_up_join_peers_persists_ladybug_rows() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
         use crate::synaptic_mesh::frame::MeshPayloadKind;
         use crate::synaptic_mesh::manifest::Trust;
         use crate::synaptic_mesh::record::{
