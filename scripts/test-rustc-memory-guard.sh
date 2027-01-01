@@ -193,9 +193,9 @@ EOF
     out=$(PATH="" "$timeout_bin" 10 /bin/bash "$WRAPPER_PATH" "$fakec" 2>&1)
     exit_code=$?
     set -e
-    [ "$exit_code" -ne 0 ] || { echo "Expected nonzero exit when flock and python3 are missing, got $exit_code"; echo "$out"; rm -rf "$tmpdir"; return 1; }
-    [ "$exit_code" -ne 124 ] || { echo "Wrapper looped on missing flock until timeout (124)"; rm -rf "$tmpdir"; return 1; }
-    [[ "$out" == *"flock is unavailable and python3 is missing"* ]] || { echo "Diagnostic did not name both missing tools: $out"; rm -rf "$tmpdir"; return 1; }
+    [ "$exit_code" -ne 0 ] || { echo "Expected nonzero exit when flock/setsid and python3 are missing, got $exit_code"; echo "$out"; rm -rf "$tmpdir"; return 1; }
+    [ "$exit_code" -ne 124 ] || { echo "Wrapper looped on missing flock/setsid until timeout (124)"; rm -rf "$tmpdir"; return 1; }
+    [[ "$out" == *"flock or setsid is unavailable and python3 is missing"* ]] || { echo "Diagnostic did not name both missing tools: $out"; rm -rf "$tmpdir"; return 1; }
     [[ "$out" != *"fake compiler invoked"* ]] || { echo "Fake compiler was invoked despite missing flock"; rm -rf "$tmpdir"; return 1; }
     rm -rf "$tmpdir"
     return 0
@@ -559,6 +559,47 @@ EOF
     return 0
 }
 
+# Test 12b: a host can have a standalone flock binary but no setsid command (the
+# macOS shape when Homebrew flock is installed). The wrapper must not take the
+# flock path without setsid; it must hand off to the python3 helper instead.
+test_flock_without_setsid_uses_python_fallback() {
+    local tmpdir lockdir fakec out exit_code bin tool path
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    bin="$tmpdir/bin"
+    mkdir -p "$lockdir" "$bin"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/usr/bin/env bash
+echo "fake compiler invoked" >&2
+exit 0
+EOF
+    chmod +x "$fakec"
+    for tool in bash env python3 mkdir chmod sleep readlink; do
+        path=$(command -v "$tool" 2>/dev/null) && ln -sf "$path" "$bin/$tool"
+    done
+    cat > "$bin/flock" <<'EOF'
+#!/usr/bin/env bash
+echo "flock path must not be used without setsid" >&2
+exit 99
+EOF
+    chmod +x "$bin/flock"
+    if [ ! -e "$bin/python3" ]; then
+        echo "SKIP: python3 unavailable on this host"
+        rm -rf "$tmpdir"
+        return 0
+    fi
+    set +e
+    out=$(PATH="$bin" NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" "$bin/bash" "$WRAPPER_PATH" "$fakec" 2>&1)
+    exit_code=$?
+    set -e
+    rm -rf "$tmpdir"
+    [ "$exit_code" -eq 0 ] || { echo "fallback exited $exit_code: $out"; return 1; }
+    [[ "$out" == *"fake compiler invoked"* ]] || { echo "fallback never ran the compiler: $out"; return 1; }
+    [[ "$out" != *"flock path must not be used"* ]] || { echo "flock path was taken without setsid: $out"; return 1; }
+    return 0
+}
+
 # Runs the wrapper the way macOS does, with python3 but no flock on PATH, using a
 # single slot. The Python in $2 runs inside the helper at startup, so a test can
 # force one syscall failure or land a signal in one exact window; the prelude
@@ -755,7 +796,7 @@ test_build_guide_keeps_wrapper_on_macos() {
     text=$(tr '\n' ' ' < "$guide")
     [[ "$text" != *"export RUSTC_WRAPPER="* ]] || { echo "guide tells a Unix shell to blank RUSTC_WRAPPER"; return 1; }
     [[ "$text" != *"on Windows or macOS must disable the wrapper"* ]] || { echo "guide tells macOS users to disable the wrapper"; return 1; }
-    [[ "$text" == *"without \`flock\`, such as macOS, the wrapper takes the same lock through \`python3\`"* ]] || { echo "guide does not describe the python3 fallback"; return 1; }
+    [[ "$text" == *"without \`flock\` or \`setsid\`, such as macOS, the wrapper takes the same lock through \`python3\`"* ]] || { echo "guide does not describe the python3 fallback"; return 1; }
     [[ "$text" == *"The CI jobs clear \`RUSTC_WRAPPER\`"* ]] || { echo "guide lost the CI override"; return 1; }
     return 0
 }
@@ -836,6 +877,7 @@ EOF
 
 run_test "No flock and no python3 fails closed" test_missing_flock_and_python_fails_closed
 run_test "No flock uses the python3 fallback" test_missing_flock_uses_python_fallback
+run_test "Flock without setsid uses the python3 fallback" test_flock_without_setsid_uses_python_fallback
 run_test "Fallback lock error fails closed" test_fallback_lock_error_fails_closed
 run_test "Fallback cancellation during startup" test_fallback_cancellation_during_startup
 run_test "Fallback compiler signal dispositions" test_fallback_compiler_signal_dispositions

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Slot lock for the rustc memory guard on platforms without the flock binary.
+"""Slot lock for the rustc memory guard when flock or setsid is unavailable.
 
 ``scripts/rustc-memory-guard.sh`` caps concurrent rustc processes with the
-util-linux ``flock`` command. That command does not exist on macOS, so the
-wrapper could only fail closed there (issue: local builds and the macOS CI legs
+util-linux ``flock`` and ``setsid`` commands. Those commands are not part of
+macOS, and a standalone Homebrew flock can exist without setsid, so the wrapper
+hands off to this helper whenever either command is missing instead of failing
+closed or taking an unsafe shell path (issue: local builds and the macOS CI legs
 both had to blank ``RUSTC_WRAPPER`` to compile anything).
 
 This helper takes the *same* slot files with the *same* BSD lock through

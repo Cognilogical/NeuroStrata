@@ -36,8 +36,9 @@ rustc invocations behind a file-lock semaphore under
 lock directory. The default is 2 slots, which is the measured OOM-safety bound.
 Concurrent `cargo build` and `cargo test` runs across worktrees therefore never
 exceed the configured number of rustc processes at once. The wrapper locks with
-the `flock` command. On a host without `flock`, such as macOS, the wrapper takes the
-same lock through `python3` instead. A host with neither fails closed rather than
+the `flock` command and starts each compiler in a new session with `setsid`. On
+a host without `flock` or `setsid`, such as macOS, the wrapper takes the same
+lock through `python3` instead. A host without `python3` fails closed rather than
 running an unbounded compiler. The cap covers one host; do not rely on a shared
 lock directory to extend it to a VM or another machine.
 
@@ -56,11 +57,11 @@ and OOM risk. Example for a larger host:
 NEUROSTRATA_RUSTC_SLOTS=4 CARGO_BUILD_JOBS=8 cargo build --release --locked
 ```
 
-The wrapper creates a missing lock directory. It fails closed when both `flock`
-and `python3` are unavailable, when an existing path is not a directory, or when
-the slot files cannot be opened and locked, so an unusable lock location stops
-the build rather than spawning unbounded compilers. Slot files persist so lock
-state is not a build artifact.
+The wrapper creates a missing lock directory. It fails closed when `python3` is
+unavailable and either `flock` or `setsid` is missing, when an existing path is
+not a directory, or when the slot files cannot be opened and locked, so an
+unusable lock location stops the build rather than spawning unbounded compilers.
+Slot files persist so lock state is not a build artifact.
 
 Adding the wrapper changes Cargo's artifact fingerprints, so the first build
 after rollout may recompile dependencies; normal incremental behavior resumes
