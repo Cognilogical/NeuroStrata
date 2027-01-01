@@ -42,6 +42,9 @@ const NATS_SUB_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Hard cap on NATS message header bytes (HMSG header block).
 const MAX_NATS_HEADER_BYTES: usize = 64 * 1024;
 
+/// Hard cap on one NATS control line (INFO/PING/PONG/MSG/HMSG preamble).
+const MAX_NATS_CONTROL_LINE_BYTES: usize = 16 * 1024;
+
 /// How long a catch-up requester waits for the first reply on its inbox
 /// before concluding no responder is on the mesh.
 const CATCHUP_FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -74,6 +77,50 @@ async fn write_nats_timed(
     .map_err(|e| MeshTransportError::Io(e.to_string()))
 }
 
+/// Read one CRLF/LF-terminated control line into `pending` without losing
+/// partial bytes if the future is cancelled by `tokio::time::timeout`.
+/// Consumes only through the terminating `\n`, leaving any payload bytes
+/// untouched in `reader`'s buffer.
+async fn read_line_cancel_safe(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    pending: &mut Vec<u8>,
+) -> Result<Option<String>, MeshTransportError> {
+    loop {
+        if let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = pending.drain(..=nl).collect();
+            while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8(line_bytes)
+                .map_err(|e| MeshTransportError::Io(format!("invalid UTF-8 in NATS line: {e}")))?;
+            return Ok(Some(line));
+        }
+        let avail = reader
+            .fill_buf()
+            .await
+            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        if avail.is_empty() {
+            if pending.is_empty() {
+                return Ok(None);
+            }
+            return Err(MeshTransportError::Io(
+                "NATS broker closed connection mid-line".into(),
+            ));
+        }
+        let take = match avail.iter().position(|&b| b == b'\n') {
+            Some(nl) => nl + 1,
+            None => avail.len(),
+        };
+        if pending.len().saturating_add(take) > MAX_NATS_CONTROL_LINE_BYTES {
+            return Err(MeshTransportError::FrameTooLarge(
+                pending.len().saturating_add(take),
+            ));
+        }
+        pending.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+    }
+}
+
 /// Open a NATS TCP connection and complete the real protocol handshake:
 /// CONNECT, optional SUB, then PING -> PONG (draining the server's INFO
 /// greeting). Fails closed with an explicit error naming the endpoint on
@@ -98,19 +145,19 @@ async fn nats_connect(
     preamble.extend_from_slice(b"PING\r\n");
     write_nats_timed(&mut writer, &[&preamble], "handshake").await?;
 
+    let mut pending = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = tokio::time::timeout(NATS_OP_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .map_err(|_| {
-                MeshTransportError::Io(format!("NATS handshake timeout to {endpoint} (no PONG)"))
-            })?
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        if n == 0 {
-            return Err(MeshTransportError::Io(
-                "NATS broker closed connection during handshake".into(),
-            ));
-        }
+        let line = tokio::time::timeout(
+            NATS_OP_TIMEOUT,
+            read_line_cancel_safe(&mut reader, &mut pending),
+        )
+        .await
+        .map_err(|_| {
+            MeshTransportError::Io(format!("NATS handshake timeout to {endpoint} (no PONG)"))
+        })??
+        .ok_or_else(|| {
+            MeshTransportError::Io("NATS broker closed connection during handshake".into())
+        })?;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.starts_with("-ERR") {
             return Err(MeshTransportError::Auth(trimmed.to_string()));
@@ -151,17 +198,15 @@ async fn read_nats_message(
     conn: &mut NatsConn,
     per_message_timeout: Duration,
 ) -> Result<NatsDelivered, MeshTransportError> {
+    let mut pending = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = tokio::time::timeout(per_message_timeout, conn.reader.read_line(&mut line))
-            .await
-            .map_err(|_| MeshTransportError::Io("NATS message read timeout".into()))?
-            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-        if n == 0 {
-            return Err(MeshTransportError::Io(
-                "NATS broker closed connection".into(),
-            ));
-        }
+        let line = tokio::time::timeout(
+            per_message_timeout,
+            read_line_cancel_safe(&mut conn.reader, &mut pending),
+        )
+        .await
+        .map_err(|_| MeshTransportError::Io("NATS message read timeout".into()))??
+        .ok_or_else(|| MeshTransportError::Io("NATS broker closed connection".into()))?;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
         if trimmed == "PING" {
             write_nats_timed(&mut conn.writer, &[b"PONG\r\n"], "pong").await?;
@@ -261,105 +306,108 @@ async fn handle_nats_subscription_line(
     frames_rejected: &Arc<AtomicUsize>,
     outbox: &Arc<Outbox>,
 ) -> Result<bool, MeshTransportError> {
-    if trimmed.starts_with("PING") {
+    if trimmed == "PING" {
         write_nats_timed(writer, &[b"PONG\r\n"], "subscription pong").await?;
         return Ok(true);
     }
     if let Some(rest) = trimmed.strip_prefix("MSG ") {
         // MSG <subject> <sid> [reply] <size>
         let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() == 3 || parts.len() == 4 {
-            let subject = parts[0].to_string();
-            let reply = (parts.len() == 4).then(|| parts[2].to_string());
-            let size: usize = parts[parts.len() - 1]
-                .parse()
-                .map_err(|_| MeshTransportError::Io(format!("bad MSG size: {trimmed}")))?;
-            let wire_len = match size.checked_add(2) {
-                Some(v) => v,
-                None => {
-                    frames_rejected.fetch_add(1, Ordering::Relaxed);
-                    return Err(MeshTransportError::FrameTooLarge(size));
-                }
-            };
-            if size > MAX_MESH_FRAME_BYTES {
+        if parts.len() != 3 && parts.len() != 4 {
+            frames_rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(MeshTransportError::Io(format!(
+                "malformed NATS MSG line: {trimmed}"
+            )));
+        }
+        let subject = parts[0].to_string();
+        let reply = (parts.len() == 4).then(|| parts[2].to_string());
+        let size: usize = parts[parts.len() - 1].parse().map_err(|_| {
+            frames_rejected.fetch_add(1, Ordering::Relaxed);
+            MeshTransportError::Io(format!("bad MSG size: {trimmed}"))
+        })?;
+        let wire_len = match size.checked_add(2) {
+            Some(v) => v,
+            None => {
                 frames_rejected.fetch_add(1, Ordering::Relaxed);
                 return Err(MeshTransportError::FrameTooLarge(size));
             }
-            let mut buf = vec![0u8; wire_len];
-            tokio::time::timeout(NATS_OP_TIMEOUT, reader.read_exact(&mut buf))
-                .await
-                .map_err(|_| {
-                    MeshTransportError::Io("NATS subscription payload read timeout".into())
-                })?
-                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-            let payload = &buf[..size];
-            if subject.ends_with(".catchup") {
-                if let Some(reply) = reply {
-                    if let Ok(hello) = serde_json::from_slice::<SyncHello>(payload) {
-                        if let Ok(missing) = catchup_frames_for_hello(outbox, &hello) {
-                            for frame in missing {
-                                let Ok(bytes) = serde_json::to_vec(&frame) else {
-                                    continue;
-                                };
-                                if bytes.len() > MAX_MESH_FRAME_BYTES {
-                                    continue;
-                                }
-                                let cmd = format!("PUB {reply} {}\r\n", bytes.len());
-                                write_nats_timed(
-                                    writer,
-                                    &[cmd.as_bytes(), &bytes, b"\r\n"],
-                                    "catchup reply",
-                                )
-                                .await?;
+        };
+        if size > MAX_MESH_FRAME_BYTES {
+            frames_rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(MeshTransportError::FrameTooLarge(size));
+        }
+        let mut buf = vec![0u8; wire_len];
+        tokio::time::timeout(NATS_OP_TIMEOUT, reader.read_exact(&mut buf))
+            .await
+            .map_err(|_| MeshTransportError::Io("NATS subscription payload read timeout".into()))?
+            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        let payload = &buf[..size];
+        if subject.ends_with(".catchup") {
+            if let Some(reply) = reply {
+                if let Ok(hello) = serde_json::from_slice::<SyncHello>(payload) {
+                    if let Ok(missing) = catchup_frames_for_hello(outbox, &hello) {
+                        for frame in missing {
+                            let Ok(bytes) = serde_json::to_vec(&frame) else {
+                                continue;
+                            };
+                            if bytes.len() > MAX_MESH_FRAME_BYTES {
+                                continue;
                             }
+                            let cmd = format!("PUB {reply} {}\r\n", bytes.len());
+                            write_nats_timed(
+                                writer,
+                                &[cmd.as_bytes(), &bytes, b"\r\n"],
+                                "catchup reply",
+                            )
+                            .await?;
                         }
                     }
                 }
-            } else {
-                let _ = deliver_validated_nats_frame(tx, frames_rejected, &subject, payload);
             }
+        } else {
+            let _ = deliver_validated_nats_frame(tx, frames_rejected, &subject, payload);
         }
         return Ok(true);
     }
     if let Some(rest) = trimmed.strip_prefix("HMSG ") {
         // HMSG <subject> <sid> [reply] <hdr size> <total size>
         let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() == 4 || parts.len() == 5 {
-            let subject = parts[0].to_string();
-            let hdr_len: usize = parts[parts.len() - 2]
-                .parse()
-                .map_err(|_| MeshTransportError::Io(format!("bad HMSG size: {trimmed}")))?;
-            let total_len: usize = parts[parts.len() - 1]
-                .parse()
-                .map_err(|_| MeshTransportError::Io(format!("bad HMSG size: {trimmed}")))?;
-            let wire_len = match total_len.checked_add(2) {
-                Some(v) => v,
-                None => {
-                    frames_rejected.fetch_add(1, Ordering::Relaxed);
-                    return Err(MeshTransportError::FrameTooLarge(total_len));
-                }
-            };
-            if hdr_len > MAX_NATS_HEADER_BYTES
-                || total_len < hdr_len
-                || (total_len - hdr_len) > MAX_MESH_FRAME_BYTES
-            {
+        if parts.len() != 4 && parts.len() != 5 {
+            frames_rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(MeshTransportError::Io(format!(
+                "malformed NATS HMSG line: {trimmed}"
+            )));
+        }
+        let subject = parts[0].to_string();
+        let hdr_len: usize = parts[parts.len() - 2].parse().map_err(|_| {
+            frames_rejected.fetch_add(1, Ordering::Relaxed);
+            MeshTransportError::Io(format!("bad HMSG size: {trimmed}"))
+        })?;
+        let total_len: usize = parts[parts.len() - 1].parse().map_err(|_| {
+            frames_rejected.fetch_add(1, Ordering::Relaxed);
+            MeshTransportError::Io(format!("bad HMSG size: {trimmed}"))
+        })?;
+        let wire_len = match total_len.checked_add(2) {
+            Some(v) => v,
+            None => {
                 frames_rejected.fetch_add(1, Ordering::Relaxed);
                 return Err(MeshTransportError::FrameTooLarge(total_len));
             }
-            let mut buf = vec![0u8; wire_len];
-            tokio::time::timeout(NATS_OP_TIMEOUT, reader.read_exact(&mut buf))
-                .await
-                .map_err(|_| {
-                    MeshTransportError::Io("NATS subscription payload read timeout".into())
-                })?
-                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-            let _ = deliver_validated_nats_frame(
-                tx,
-                frames_rejected,
-                &subject,
-                &buf[hdr_len..total_len],
-            );
+        };
+        if hdr_len > MAX_NATS_HEADER_BYTES
+            || total_len < hdr_len
+            || (total_len - hdr_len) > MAX_MESH_FRAME_BYTES
+        {
+            frames_rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(MeshTransportError::FrameTooLarge(total_len));
         }
+        let mut buf = vec![0u8; wire_len];
+        tokio::time::timeout(NATS_OP_TIMEOUT, reader.read_exact(&mut buf))
+            .await
+            .map_err(|_| MeshTransportError::Io("NATS subscription payload read timeout".into()))?
+            .map_err(|e| MeshTransportError::Io(e.to_string()))?;
+        let _ =
+            deliver_validated_nats_frame(tx, frames_rejected, &subject, &buf[hdr_len..total_len]);
         return Ok(true);
     }
     Ok(false)
@@ -554,18 +602,17 @@ impl MeshTransport for NatsMeshTransport {
         )
         .await?;
 
-        let mut line = String::new();
+        let mut pending = Vec::new();
         loop {
-            line.clear();
-            let n = tokio::time::timeout(NATS_OP_TIMEOUT, conn.reader.read_line(&mut line))
-                .await
-                .map_err(|_| MeshTransportError::Io("NATS publish ACK timeout".into()))?
-                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-            if n == 0 {
-                return Err(MeshTransportError::Io(
-                    "NATS broker closed connection before PONG".into(),
-                ));
-            }
+            let line = tokio::time::timeout(
+                NATS_OP_TIMEOUT,
+                read_line_cancel_safe(&mut conn.reader, &mut pending),
+            )
+            .await
+            .map_err(|_| MeshTransportError::Io("NATS publish ACK timeout".into()))??
+            .ok_or_else(|| {
+                MeshTransportError::Io("NATS broker closed connection before PONG".into())
+            })?;
             let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
             if trimmed.starts_with("-ERR") {
                 return Err(MeshTransportError::Auth(trimmed.to_string()));
@@ -616,22 +663,23 @@ impl MeshTransport for NatsMeshTransport {
         // 4. Read until PONG confirms both CONNECT and SUB. Preserve MSG/HMSG
         // frames sent immediately on SUB by processing them through the shared
         // helper (needed by reject/drop tests that deliver frames on SUB).
-        let mut line = String::new();
+        let mut pending = Vec::new();
         loop {
-            line.clear();
-            let n = tokio::time::timeout(NATS_OP_TIMEOUT, conn.reader.read_line(&mut line))
-                .await
-                .map_err(|_| {
-                    MeshTransportError::Io(format!(
-                        "NATS subscribe handshake timeout to {endpoint} (no PONG)"
-                    ))
-                })?
-                .map_err(|e| MeshTransportError::Io(e.to_string()))?;
-            if n == 0 {
-                return Err(MeshTransportError::Io(
+            let line = tokio::time::timeout(
+                NATS_OP_TIMEOUT,
+                read_line_cancel_safe(&mut conn.reader, &mut pending),
+            )
+            .await
+            .map_err(|_| {
+                MeshTransportError::Io(format!(
+                    "NATS subscribe handshake timeout to {endpoint} (no PONG)"
+                ))
+            })??
+            .ok_or_else(|| {
+                MeshTransportError::Io(
                     "NATS broker closed connection during subscribe handshake".into(),
-                ));
-            }
+                )
+            })?;
             let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
             if trimmed.starts_with("-ERR") {
                 return Err(MeshTransportError::Auth(trimmed));
@@ -670,18 +718,22 @@ impl MeshTransport for NatsMeshTransport {
         let mut reader = conn.reader;
         let mut writer = conn.writer;
         tokio::spawn(async move {
-            let mut line = String::new();
+            let mut pending = Vec::new();
             let mut awaiting_pong = false;
             loop {
-                line.clear();
                 let wait = if awaiting_pong {
                     NATS_OP_TIMEOUT
                 } else {
                     NATS_SUB_KEEPALIVE_INTERVAL
                 };
-                let n = match tokio::time::timeout(wait, reader.read_line(&mut line)).await {
-                    Ok(Ok(0)) | Ok(Err(_)) => break,
-                    Ok(Ok(n)) => n,
+                let trimmed = match tokio::time::timeout(
+                    wait,
+                    read_line_cancel_safe(&mut reader, &mut pending),
+                )
+                .await
+                {
+                    Ok(Ok(None)) | Ok(Err(_)) => break,
+                    Ok(Ok(Some(trimmed))) => trimmed,
                     Err(_) => {
                         if awaiting_pong {
                             break;
@@ -696,10 +748,6 @@ impl MeshTransport for NatsMeshTransport {
                         continue;
                     }
                 };
-                if n == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
                 if trimmed == "PONG" {
                     awaiting_pong = false;
                     continue;
@@ -717,10 +765,13 @@ impl MeshTransport for NatsMeshTransport {
                 )
                 .await
                 {
-                    Ok(true) | Ok(false) => {
+                    Ok(true) => {
                         awaiting_pong = false;
                     }
-                    Err(_) => break,
+                    Ok(false) if trimmed.starts_with("INFO") || trimmed == "+OK" => {
+                        awaiting_pong = false;
+                    }
+                    Ok(false) | Err(_) => break,
                 }
             }
             peers_connected.fetch_sub(1, Ordering::Relaxed);
@@ -975,6 +1026,49 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn nats_read_line_cancel_safe_preserves_partial_line_across_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(b"MSG neuromesh.m.1.ns.fact.1 1 5")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            let _ = sent_tx.send(());
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            stream.write_all(b"\r\nhello\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (read_half, _write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut pending = Vec::new();
+        sent_rx.await.unwrap();
+        let first = tokio::time::timeout(
+            Duration::from_millis(50),
+            read_line_cancel_safe(&mut reader, &mut pending),
+        )
+        .await;
+        assert!(matches!(first, Err(_)));
+        assert!(!pending.is_empty());
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_line_cancel_safe(&mut reader, &mut pending),
+        )
+        .await;
+        assert!(
+            matches!(second, Ok(Ok(Some(ref line))) if line == "MSG neuromesh.m.1.ns.fact.1 1 5")
+        );
+        assert!(pending.is_empty());
+        let mut payload = [0u8; 7];
+        reader.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"hello\r\n");
+    }
+
+    #[tokio::test]
     async fn nats_transport_fails_when_broker_unreachable_and_delivers_frames_over_wire() {
         let tmp = tempfile::tempdir().unwrap();
         let outbox = Arc::new(Outbox::open(&tmp.path().join("nats.outbox")).unwrap());
@@ -1053,6 +1147,7 @@ mod tests {
                         .await;
                     let mut reader = BufReader::new(read_half);
                     let mut line = String::new();
+                    let mut subscribed = false;
                     loop {
                         tokio::select! {
                             res = reader.read_line(&mut line) => {
@@ -1060,7 +1155,9 @@ mod tests {
                                 if n == 0 { break; }
                                 let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
                                 line.clear();
-                                if trimmed.starts_with("PING") {
+                                if trimmed.starts_with("SUB ") {
+                                    subscribed = true;
+                                } else if trimmed.starts_with("PING") {
                                     let _ = write_half.write_all(b"PONG\r\n").await;
                                     let _ = write_half.flush().await;
                                 } else if trimmed.starts_with("HPUB ") {
@@ -1073,7 +1170,7 @@ mod tests {
                                     let _ = b_tx.send((subj, buf[..total_len].to_vec(), hdr_len));
                                 }
                             }
-                            Ok((subj, data, hdr_len)) = b_rx.recv() => {
+                            Ok((subj, data, hdr_len)) = b_rx.recv(), if subscribed => {
                                 let header_line = format!("HMSG {subj} 1 {hdr_len} {}\r\n", data.len());
                                 let _ = write_half.write_all(header_line.as_bytes()).await;
                                 let _ = write_half.write_all(&data).await;
@@ -1583,6 +1680,7 @@ mod tests {
                         .await;
                     let mut reader = BufReader::new(read_half);
                     let mut line = String::new();
+                    let mut subscribed = false;
                     loop {
                         tokio::select! {
                             res = reader.read_line(&mut line) => {
@@ -1591,7 +1689,9 @@ mod tests {
                                 let trimmed =
                                     line.trim_end_matches(&['\r', '\n'][..]).to_string();
                                 line.clear();
-                                if trimmed == "PING" {
+                                if trimmed.starts_with("SUB ") {
+                                    subscribed = true;
+                                } else if trimmed == "PING" {
                                     let _ = w.write_all(b"PONG\r\n").await;
                                 } else if let Some(rest) = trimmed.strip_prefix("PUB ") {
                                     // PUB <subject> [reply] <size>
@@ -1648,7 +1748,7 @@ mod tests {
                                     ));
                                 }
                             }
-                            relay = rx.recv() => {
+                            relay = rx.recv(), if subscribed => {
                                 let Ok((subj, reply, hdr_len, data)) = relay else { break };
                                 // Relay in real NATS token order:
                                 // MSG/HMSG <subject> <sid> [reply] <sizes>.
@@ -1852,6 +1952,81 @@ mod tests {
             assert!(
                 matches!(err, MeshTransportError::FrameTooLarge(_)),
                 "{name}: {err:?}"
+            );
+            assert!(transport.status().frames_rejected >= 1, "{name}");
+            assert_eq!(transport.status().peers_connected, 0, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nats_subscribe_fails_closed_on_malformed_msg_and_hmsg_arity() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, bad_line, expected_substr) in [
+            (
+                "msg-arity",
+                "MSG neuromesh.m.1.ns.fact.1 1\r\nhello\r\n",
+                "malformed NATS MSG line",
+            ),
+            (
+                "hmsg-arity",
+                "HMSG neuromesh.m.1.ns.fact.1 1 0\r\n",
+                "malformed NATS HMSG line",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let bad_line = bad_line.to_string();
+            tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if trimmed == "PING" {
+                            let _ = write_half
+                                .write_all(b"INFO {\"server_id\":\"arity\"}\r\nPONG\r\n")
+                                .await;
+                            let _ = write_half.flush().await;
+                            break;
+                        }
+                    }
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                        if trimmed.starts_with("SUB ") {
+                            let _ = write_half.write_all(bad_line.as_bytes()).await;
+                            let _ = write_half.flush().await;
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            return;
+                        }
+                        if trimmed == "PING" {
+                            let _ = write_half.write_all(b"PONG\r\n").await;
+                            let _ = write_half.flush().await;
+                        }
+                    }
+                }
+            });
+            let outbox =
+                Arc::new(Outbox::open(&tmp.path().join(format!("{name}.outbox"))).unwrap());
+            let transport = NatsMeshTransport::new(format!("nats://{addr}"), outbox);
+            let err = transport.subscribe().await.unwrap_err();
+            assert!(
+                matches!(err, MeshTransportError::Io(ref msg) if msg.contains(expected_substr)),
+                "{name}: expected {expected_substr}, got {err:?}"
             );
             assert!(transport.status().frames_rejected >= 1, "{name}");
             assert_eq!(transport.status().peers_connected, 0, "{name}");

@@ -65,9 +65,10 @@ const CATCHUP_CHUNK_BYTES: usize = MAX_MESH_FRAME_BYTES - 2048;
 const LEASE_PREPARE_TTL_MS: i64 = 2_000;
 /// How many times a `Contended` 2PC attempt retries before failing closed.
 const MAX_LEASE_CONTENTION_RETRIES: usize = 24;
-/// Cap on the per-task committed-lease rollback stack (oldest entries drain
-/// first so the stack stays bounded under repeated renewals).
-const MAX_COMMIT_HISTORY_PER_TASK: usize = 32;
+/// Hard safety cap on simultaneous unexpired commit owners per task; expired
+/// entries are pruned on prepare/commit and unexpired owners are never
+/// silently evicted — hitting the cap fails closed.
+const MAX_ACTIVE_COMMIT_OWNERS_PER_TASK: usize = 1024;
 /// Linear backoff base between contention retries (`BASE * (attempt + 1)`).
 const LEASE_CONTENTION_RETRY_BASE_MS: u64 = 10;
 
@@ -135,17 +136,23 @@ enum LeaseCommitVerdict {
     NotPrepared,
 }
 
-/// One committed-lease stack entry: the lease plus the proposal that
-/// installed it. Every same-holder commit (equal, older, or stronger) records
+/// One committed-lease stack entry: the effective frontier lease owned by this
+/// proposal plus the original requested lease for exact duplicate-delivery
+/// idempotency. Every same-holder commit (equal, older, or stronger) records
 /// its own per-proposal entry so aborts pop only the aborting proposal's
 /// entries and never steal another proposal's rollback ownership. The stack
 /// stays sorted by `(expires_at_ms, lamport_ts, proposal_id.is_none())` so
 /// `stack.last()` is always the maximum unexpired frontier (equal/older
 /// commits never regress it) and ownerless `None` entries sort right of equal
-/// owner entries (never evicted first).
+/// owner entries (never evicted first). Expired entries are pruned on
+/// prepare/commit; unexpired owners are never silently evicted — hitting
+/// `MAX_ACTIVE_COMMIT_OWNERS_PER_TASK` fails closed.
 #[derive(Debug, Clone)]
 struct CommittedEntry {
+    /// Effective frontier lease returned to and owned by this proposal.
     lease: TaskLease,
+    /// Original requested lease for exact duplicate-delivery idempotency.
+    requested_lease: TaskLease,
     proposal_id: Option<String>,
 }
 
@@ -530,8 +537,10 @@ impl P2pMeshTransport {
         }
     }
 
-    /// Drop prepare reservations that have outlived their TTL.
-    fn evict_expired_prepares(table: &mut LeaseTable, now_ms: i64) {
+    /// Drop prepare reservations that have outlived their TTL, and prune
+    /// expired committed entries (plus empty stacks) so the frontier stays
+    /// unexpired.
+    fn evict_expired_entries(table: &mut LeaseTable, now_ms: i64) {
         let expired: Vec<String> = table
             .prepared
             .iter()
@@ -541,6 +550,10 @@ impl P2pMeshTransport {
         for key in expired {
             table.prepared.remove(&key);
         }
+        table.committed.retain(|_, stack| {
+            stack.retain(|e| e.lease.expires_at_ms > now_ms);
+            !stack.is_empty()
+        });
     }
 
     /// Phase-1 local decision. Records a prepare reservation unless a
@@ -556,7 +569,7 @@ impl P2pMeshTransport {
             .lease_table
             .lock()
             .map_err(|_| MeshTransportError::Io("lease_table lock poisoned".into()))?;
-        Self::evict_expired_prepares(&mut table, now_ms);
+        Self::evict_expired_entries(&mut table, now_ms);
         if let Some(existing) = active_committed(&table, &lease.task_id) {
             if existing.lease.expires_at_ms > now_ms
                 && existing.lease.holder_node_id != lease.holder_node_id
@@ -570,6 +583,17 @@ impl P2pMeshTransport {
             }
             return Ok(LeasePrepareVerdict::Prepared);
         }
+        if table.committed.get(&lease.task_id).is_some_and(|s| {
+            s.len() >= MAX_ACTIVE_COMMIT_OWNERS_PER_TASK
+                && !s.iter().any(|e| {
+                    e.proposal_id.as_deref() == Some(proposal_id) && e.requested_lease == *lease
+                })
+        }) {
+            return Err(MeshTransportError::Io(format!(
+                "lease commit owner table for task {} reached cap of {} unexpired proposals; failing closed",
+                lease.task_id, MAX_ACTIVE_COMMIT_OWNERS_PER_TASK
+            )));
+        }
         table.prepared.insert(
             lease.task_id.clone(),
             PreparedLease {
@@ -581,14 +605,20 @@ impl P2pMeshTransport {
         Ok(LeasePrepareVerdict::Prepared)
     }
 
-    /// Phase-2 local decision. Commits only under a matching active prepare
-    /// (or a per-proposal idempotent retry already recorded in the stack);
-    /// a different holder's unexpired committed lease is never displaced, and
-    /// every same-holder commit — equal, older, or stronger — records its own
-    /// per-proposal stack entry. The stack stays sorted by
+    /// Phase-2 local decision. Per-proposal idempotent retries (matching
+    /// `requested_lease`) return the owning proposal's effective frontier lease
+    /// before any prepare check, so a rival's prepare is never dropped or
+    /// reported as `Contended` on a duplicate delivery; otherwise commits only
+    /// under a matching active prepare. A different holder's unexpired
+    /// committed lease is never displaced, and every same-holder commit —
+    /// equal, older, or stronger — records its own per-proposal stack entry
+    /// holding the effective frontier lease (`max(existing, requested)` by
+    /// `(expires_at_ms, lamport_ts)`). The stack stays sorted by
     /// `(expires_at_ms, lamport_ts, proposal_id.is_none())` so
     /// `stack.last()` is always the maximum unexpired frontier and
-    /// equal/older commits never regress it.
+    /// equal/older commits never regress it. Expired entries are pruned on
+    /// entry; unexpired owners are never silently evicted — hitting
+    /// `MAX_ACTIVE_COMMIT_OWNERS_PER_TASK` fails closed.
     fn commit_lease_local(
         &self,
         proposal_id: &str,
@@ -599,7 +629,7 @@ impl P2pMeshTransport {
             .lease_table
             .lock()
             .map_err(|_| MeshTransportError::Io("lease_table lock poisoned".into()))?;
-        Self::evict_expired_prepares(&mut table, now_ms);
+        Self::evict_expired_entries(&mut table, now_ms);
         if let Some(existing) = active_committed(&table, &lease.task_id) {
             if existing.lease.expires_at_ms > now_ms
                 && existing.lease.holder_node_id != lease.holder_node_id
@@ -615,6 +645,21 @@ impl P2pMeshTransport {
                 return Ok(LeaseCommitVerdict::HeldByPeer(held));
             }
         }
+        if let Some(entry) = table.committed.get(&lease.task_id).and_then(|stack| {
+            stack.iter().find(|e| {
+                e.proposal_id.as_deref() == Some(proposal_id) && e.requested_lease == *lease
+            })
+        }) {
+            let owned = entry.lease.clone();
+            let drop_own_prepare = table
+                .prepared
+                .get(&lease.task_id)
+                .is_some_and(|p| p.proposal_id == proposal_id && p.lease == *lease);
+            if drop_own_prepare {
+                table.prepared.remove(&lease.task_id);
+            }
+            return Ok(LeaseCommitVerdict::Committed(owned));
+        }
         match table.prepared.get(&lease.task_id) {
             Some(prepared) if prepared.proposal_id == proposal_id && prepared.lease == *lease => {
                 table.prepared.remove(&lease.task_id);
@@ -622,40 +667,34 @@ impl P2pMeshTransport {
             Some(prepared) => {
                 return Ok(LeaseCommitVerdict::Contended(prepared.lease.clone()));
             }
-            None => {
-                if let Some(stack) = table.committed.get(&lease.task_id) {
-                    if stack
-                        .iter()
-                        .any(|e| e.proposal_id.as_deref() == Some(proposal_id) && e.lease == *lease)
-                    {
-                        let active = stack
-                            .last()
-                            .map(|e| e.lease.clone())
-                            .unwrap_or_else(|| lease.clone());
-                        return Ok(LeaseCommitVerdict::Committed(active));
-                    }
-                }
-                return Ok(LeaseCommitVerdict::NotPrepared);
-            }
+            None => return Ok(LeaseCommitVerdict::NotPrepared),
         }
-        if let Some(existing) = active_committed(&table, &lease.task_id) {
+        if let Some(existing) = active_committed(&table, &lease.task_id).cloned() {
             if existing.lease.expires_at_ms > now_ms
                 && existing.lease.holder_node_id == lease.holder_node_id
             {
+                let effective_lease = if (existing.lease.expires_at_ms, existing.lease.lamport_ts)
+                    >= (lease.expires_at_ms, lease.lamport_ts)
+                {
+                    existing.lease.clone()
+                } else {
+                    lease.clone()
+                };
                 let stack = table
                     .committed
                     .get_mut(&lease.task_id)
                     .expect("active committed implies stack exists");
-                stack.retain(|e| e.lease.expires_at_ms > now_ms);
-                if !stack
-                    .iter()
-                    .any(|e| e.proposal_id.as_deref() == Some(proposal_id) && e.lease == *lease)
-                {
-                    stack.push(CommittedEntry {
-                        lease: lease.clone(),
-                        proposal_id: Some(proposal_id.to_string()),
-                    });
+                if stack.len() >= MAX_ACTIVE_COMMIT_OWNERS_PER_TASK {
+                    return Err(MeshTransportError::Io(format!(
+                        "lease commit owner table for task {} reached cap of {} unexpired proposals; failing closed",
+                        lease.task_id, MAX_ACTIVE_COMMIT_OWNERS_PER_TASK
+                    )));
                 }
+                stack.push(CommittedEntry {
+                    lease: effective_lease.clone(),
+                    requested_lease: lease.clone(),
+                    proposal_id: Some(proposal_id.to_string()),
+                });
                 stack.sort_by_key(|e| {
                     (
                         e.lease.expires_at_ms,
@@ -663,19 +702,14 @@ impl P2pMeshTransport {
                         e.proposal_id.is_none(),
                     )
                 });
-                if stack.len() > MAX_COMMIT_HISTORY_PER_TASK {
-                    let drop_n = stack.len() - MAX_COMMIT_HISTORY_PER_TASK;
-                    stack.drain(0..drop_n);
-                }
-                return Ok(LeaseCommitVerdict::Committed(
-                    stack.last().expect("non-empty stack").lease.clone(),
-                ));
+                return Ok(LeaseCommitVerdict::Committed(effective_lease));
             }
         }
         table.committed.insert(
             lease.task_id.clone(),
             vec![CommittedEntry {
                 lease: lease.clone(),
+                requested_lease: lease.clone(),
                 proposal_id: Some(proposal_id.to_string()),
             }],
         );
@@ -1510,6 +1544,7 @@ mod tests {
             lease.task_id.clone(),
             vec![CommittedEntry {
                 lease: lease.clone(),
+                requested_lease: lease.clone(),
                 proposal_id: None,
             }],
         );
@@ -2444,9 +2479,9 @@ mod tests {
         node_p.abort_lease_local(&task_multi, "P_a").unwrap();
         assert_eq!(committed_lease(&node_p, &task_multi), None);
 
-        // (c) Nested same-holder renewals: P1 commits L1, P2 commits strictly
-        // stronger L2; aborting P2 pops only L2 (L1 restored), then aborting
-        // P1 empties the stack.
+        // (c1) Pure nested same-holder renewals: P1 commits L1, P2 commits
+        // strictly stronger L2; aborting P2 pops only L2 (L1 restored), then
+        // aborting P1 empties the stack.
         let task_id2 = "task-nested".to_string();
         let l1 = TaskLease {
             task_id: task_id2.clone(),
@@ -2480,22 +2515,125 @@ mod tests {
             node_p.commit_lease_local("P2", &l2, now_ms),
             Ok(LeaseCommitVerdict::Committed(ref c)) if c == &l2
         ));
-        // An older same-holder commit records its own entry but never
-        // regresses the frontier: the verdict still reports L2.
-        assert!(matches!(
-            node_p.prepare_lease_local("P_old", &l1, now_ms),
-            Ok(LeasePrepareVerdict::Prepared)
-        ));
-        assert!(matches!(
-            node_p.commit_lease_local("P_old", &l1, now_ms),
-            Ok(LeaseCommitVerdict::Committed(ref c)) if c == &l2
-        ));
         node_p.abort_lease_local(&task_id2, "P2").unwrap();
         assert_eq!(committed_lease(&node_p, &task_id2), Some(l1.clone()));
         node_p.abort_lease_local(&task_id2, "P1").unwrap();
-        assert_eq!(committed_lease(&node_p, &task_id2), Some(l1.clone()));
-        node_p.abort_lease_local(&task_id2, "P_old").unwrap();
         assert_eq!(committed_lease(&node_p, &task_id2), None);
+
+        // (c2) Older same-holder commit under a stronger frontier plus
+        // rival-prepare idempotency: P1 commits L1, P2 commits L2, P_old
+        // commits L1 and owns the L2 frontier; aborting P2 must NOT regress
+        // below P_old's returned verdict, and a duplicate P_old commit under
+        // a rival prepare returns P_old's owned frontier (never Contended)
+        // without touching the rival prepare.
+        let task_older = "task-older-frontier".to_string();
+        let ol1 = TaskLease {
+            task_id: task_older.clone(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 1,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_000_000,
+        };
+        let ol2 = TaskLease {
+            task_id: task_older.clone(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 2,
+            ttl_ms: 60_000,
+            expires_at_ms: 2_500_000,
+        };
+        let ol3 = TaskLease {
+            task_id: task_older.clone(),
+            holder_node_id: "did:key:z6MkAAA".into(),
+            session_id: "ses-1".into(),
+            lamport_ts: 3,
+            ttl_ms: 60_000,
+            expires_at_ms: 3_000_000,
+        };
+        assert!(matches!(
+            node_p.prepare_lease_local("P1", &ol1, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        assert!(matches!(
+            node_p.commit_lease_local("P1", &ol1, now_ms),
+            Ok(LeaseCommitVerdict::Committed(_))
+        ));
+        assert!(matches!(
+            node_p.prepare_lease_local("P2", &ol2, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        assert!(matches!(
+            node_p.commit_lease_local("P2", &ol2, now_ms),
+            Ok(LeaseCommitVerdict::Committed(ref c)) if c == &ol2
+        ));
+        assert!(matches!(
+            node_p.prepare_lease_local("P_old", &ol1, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        assert!(matches!(
+            node_p.commit_lease_local("P_old", &ol1, now_ms),
+            Ok(LeaseCommitVerdict::Committed(ref c)) if c == &ol2
+        ));
+        node_p.abort_lease_local(&task_older, "P2").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_older), Some(ol2.clone()));
+        assert!(matches!(
+            node_p.prepare_lease_local("P_rival", &ol3, now_ms),
+            Ok(LeasePrepareVerdict::Prepared)
+        ));
+        assert!(matches!(
+            node_p.commit_lease_local("P_old", &ol1, now_ms),
+            Ok(LeaseCommitVerdict::Committed(ref c)) if c == &ol2
+        ));
+        assert!(has_prepare(&node_p, &task_older));
+        node_p.abort_lease_local(&task_older, "P_rival").unwrap();
+        node_p.abort_lease_local(&task_older, "P_old").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_older), Some(ol1.clone()));
+        node_p.abort_lease_local(&task_older, "P1").unwrap();
+        assert_eq!(committed_lease(&node_p, &task_older), None);
+
+        // (d) Busy task: >32 unexpired same-holder commits are never silently
+        // evicted — the fail-closed owner cap replaces the old 32-entry drain.
+        let task_busy = "task-busy-40".to_string();
+        let mut busy_leases = Vec::new();
+        for i in 0..40u64 {
+            let li = TaskLease {
+                task_id: task_busy.clone(),
+                holder_node_id: "did:key:z6MkAAA".into(),
+                session_id: "ses-1".into(),
+                lamport_ts: i,
+                ttl_ms: 60_000,
+                expires_at_ms: 2_000_000 + (i as i64) * 10_000,
+            };
+            let pid = format!("P{i}");
+            assert!(
+                matches!(
+                    node_p.prepare_lease_local(&pid, &li, now_ms),
+                    Ok(LeasePrepareVerdict::Prepared)
+                ),
+                "prepare {pid} must succeed"
+            );
+            assert!(
+                matches!(
+                    node_p.commit_lease_local(&pid, &li, now_ms),
+                    Ok(LeaseCommitVerdict::Committed(_))
+                ),
+                "commit {pid} must succeed"
+            );
+            busy_leases.push(li);
+        }
+        let l0 = &busy_leases[0];
+        let l39 = &busy_leases[39];
+        assert!(matches!(
+            node_p.commit_lease_local("P0", l0, now_ms),
+            Ok(LeaseCommitVerdict::Committed(ref c)) if c == l0
+        ));
+        node_p.abort_lease_local(&task_busy, "P0").unwrap();
+        assert!(matches!(
+            node_p.commit_lease_local("P0", l0, now_ms),
+            Ok(LeaseCommitVerdict::NotPrepared)
+        ));
+        assert_eq!(committed_lease(&node_p, &task_busy), Some(l39.clone()));
     }
 
     #[tokio::test]
@@ -2737,13 +2875,10 @@ mod tests {
                                 stack.retain(|e| e.lease.expires_at_ms > now_ms);
                                 stack.push(CommittedEntry {
                                     lease: lease.clone(),
+                                    requested_lease: lease.clone(),
                                     proposal_id: Some(proposal_id.clone()),
                                 });
                                 commits_applied.fetch_add(1, Ordering::Relaxed);
-                                if stack.len() > MAX_COMMIT_HISTORY_PER_TASK {
-                                    let drop_n = stack.len() - MAX_COMMIT_HISTORY_PER_TASK;
-                                    stack.drain(0..drop_n);
-                                }
                             }
                         }
                         // Commit-then-ack-lost: drop without answering.
