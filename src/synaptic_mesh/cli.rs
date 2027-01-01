@@ -487,7 +487,10 @@ pub fn spawn_on_mesh_runtime<F>(fut: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    mesh_runtime().spawn(fut);
+    mesh_runtime().spawn(crate::store::ladybug::in_background(
+        "neuromesh_realtime",
+        fut,
+    ));
 }
 
 fn run_on_mesh_runtime<F, T>(fut: F) -> T
@@ -586,12 +589,15 @@ async fn start_active_mesh_node_with_transport_backend(
         ),
     });
     let reactor_loop = reactor.clone();
-    let pump = tokio::spawn(async move {
-        while let Ok(frame) = rx.recv().await {
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            let _ = reactor_loop.apply_inbound_frame(frame, now_ms).await;
-        }
-    });
+    let pump = tokio::spawn(crate::store::ladybug::in_background(
+        "neuromesh_reactor_pump",
+        async move {
+            while let Ok(frame) = rx.recv().await {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let _ = reactor_loop.apply_inbound_frame(frame, now_ms).await;
+            }
+        },
+    ));
     Ok(std::sync::Arc::new(ActiveMeshNode {
         mesh_id,
         epoch,

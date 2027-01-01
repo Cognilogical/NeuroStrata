@@ -113,6 +113,7 @@ async fn nats_connect(
 /// publish with `NATS/1.0 400 ...`, not with a protocol error).
 struct NatsDelivered {
     subject: String,
+    #[allow(dead_code)]
     reply: Option<String>,
     status: Option<u16>,
     payload: Vec<u8>,
@@ -364,6 +365,7 @@ impl NatsMeshTransport {
         }
     }
 
+    #[cfg(test)]
     pub fn server_url(&self) -> &str {
         &self.server_url
     }
@@ -449,7 +451,7 @@ impl MeshTransport for NatsMeshTransport {
 
         // Honest WAL: a frame that went out over the wire is queued in the
         // outbox, so a later outbox replay reproduces it.
-        if let Err(e) = self.outbox.append_frame(&frame) {
+        if let Err(e) = self.outbox.append_frame(frame) {
             return Err(MeshTransportError::Io(e.to_string()));
         }
 
@@ -678,7 +680,7 @@ impl MeshTransport for NatsMeshTransport {
         }
         // Zero responders is the degenerate hub-only case: the local replay
         // above still carries everything this node's outbox knows about.
-        frames.sort_by(|a, b| (a.lamport_ts, a.seq).cmp(&(b.lamport_ts, b.seq)));
+        frames.sort_by_key(|f| (f.lamport_ts, f.seq));
         Ok(frames)
     }
 
