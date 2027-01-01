@@ -449,6 +449,40 @@ fn split_disjoint_calibration(
     (shuffled[..split].to_vec(), shuffled[split..].to_vec())
 }
 
+fn safe_candidate_bundle_dir(model_cache: &Path, version: &str) -> Result<std::path::PathBuf> {
+    let trimmed = version.trim();
+    if trimmed.is_empty()
+        || trimmed == ".."
+        || trimmed == "."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || Path::new(trimmed).is_absolute()
+    {
+        return Err(anyhow!(
+            "candidate bundle path refused: version '{trimmed}' is not a safe single path component"
+        ));
+    }
+    Ok(model_cache.join("candidates").join(trimmed))
+}
+
+fn copy_bundle_to_root_cache(cand_bundle: &Path, root_cache: &Path) -> Result<()> {
+    for name in [
+        "model.onnx",
+        "manifest.json",
+        "calibration.json",
+        "tokenizer.json",
+    ] {
+        let src = cand_bundle.join(name);
+        if src.exists() {
+            let dst = root_cache.join(name);
+            std::fs::copy(&src, &dst)
+                .map_err(|e| anyhow!("failed to copy {} to root cache: {}", name, e))?;
+        }
+    }
+    Ok(())
+}
+
 impl Trainer {
     pub fn new(runtime: Arc<LocalTrainingRuntime>) -> Self {
         Self { runtime }
@@ -849,46 +883,31 @@ impl Trainer {
         if version.is_empty() {
             return Err(anyhow!("Promotion refused: empty candidate version"));
         }
+        let cand_bundle = safe_candidate_bundle_dir(&self.runtime.model_cache, version)?;
+        let root_cache = &self.runtime.model_cache;
+        copy_bundle_to_root_cache(&cand_bundle, root_cache)?;
         tracing::debug!(candidate = %version, score = score, "promoting candidate report");
         manifest.previous_good_version = manifest.active_version.clone();
         manifest.active_version = Some(version.to_string());
         manifest.candidate_version = None;
         manifest.shadow_version = Some(version.to_string());
-        // Copy active bundle to root cache so it stays in sync.
-        let cand_bundle = self.runtime.model_cache.join("candidates").join(version);
-        let root_model = self.runtime.model_cache.join("model.onnx");
-        let root_manifest = self.runtime.model_cache.join("manifest.json");
-        if cand_bundle.join("model.onnx").exists() && cand_bundle.join("manifest.json").exists() {
-            if let Err(e) = std::fs::copy(cand_bundle.join("model.onnx"), &root_model) {
-                tracing::warn!(?e, "failed to copy model onnx to root cache");
-            }
-            if let Err(e) = std::fs::copy(cand_bundle.join("manifest.json"), &root_manifest) {
-                tracing::warn!(?e, "failed to copy manifest.json to root cache");
-            }
-        }
         Ok(())
     }
 
     /// Rollback to previous good version on failure (preserves history).
     pub fn rollback(&self, manifest: &mut ActiveManifest) -> Result<()> {
+        if let Some(prev) = manifest.previous_good_version.as_ref() {
+            let prev = prev.trim();
+            if prev.is_empty() {
+                return Err(anyhow!("Rollback refused: previous_good_version is empty"));
+            }
+            let cand_bundle = safe_candidate_bundle_dir(&self.runtime.model_cache, prev)?;
+            let root_cache = &self.runtime.model_cache;
+            copy_bundle_to_root_cache(&cand_bundle, root_cache)?;
+        }
         manifest.active_version = manifest.previous_good_version.clone();
         manifest.candidate_version = None;
         manifest.shadow_version = None;
-        // Copy previous version bundle to root cache if available.
-        if let Some(prev) = manifest.previous_good_version.as_ref() {
-            let cand_bundle = self.runtime.model_cache.join("candidates").join(prev);
-            let root_model = self.runtime.model_cache.join("model.onnx");
-            let root_manifest = self.runtime.model_cache.join("manifest.json");
-            if cand_bundle.join("model.onnx").exists() && cand_bundle.join("manifest.json").exists()
-            {
-                if let Err(e) = std::fs::copy(cand_bundle.join("model.onnx"), &root_model) {
-                    tracing::warn!(?e, "failed to copy rollback bundle file to root cache");
-                }
-                if let Err(e) = std::fs::copy(cand_bundle.join("manifest.json"), &root_manifest) {
-                    tracing::warn!(?e, "failed to copy rollback bundle file to root cache");
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -1434,10 +1453,11 @@ mod tests {
         };
         let judgments = provider.judge_duplicates(&mem, &[cand]).await.unwrap();
         assert!(!judgments.is_empty());
-        assert!(judgments.iter().any(|j| j
-            .reason
-            .as_ref()
-            .is_some_and(|r| r.contains("laya-onnx-model-logit"))));
+        assert!(judgments.iter().any(|j| {
+            j.reason
+                .as_ref()
+                .is_some_and(|r| r.contains("laya-onnx-model-logit"))
+        }));
     }
 
     #[test]
@@ -1843,5 +1863,73 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(cand.join("calibration.json")).unwrap())
                 .unwrap();
         assert_eq!(calibration["source"], "builtin_proxy_fixture");
+    }
+
+    #[test]
+    fn promote_fails_closed_on_root_cache_copy_failure_and_keeps_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join("model_cache");
+        let version = "v-copy-fail";
+        let cand_bundle = model_cache.join("candidates").join(version);
+        std::fs::create_dir_all(&cand_bundle).unwrap();
+        std::fs::write(cand_bundle.join("model.onnx"), b"onnx").unwrap();
+        std::fs::create_dir_all(model_cache.join("model.onnx")).unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("python"),
+            laya_train: PathBuf::from("laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        let mut manifest = ActiveManifest {
+            active_version: Some("prev".to_string()),
+            previous_good_version: Some("older".to_string()),
+            candidate_version: Some(version.to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let before = manifest.clone();
+        let err = t
+            .promote(&mut manifest, &version.to_string(), 0.9)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to copy model.onnx"),
+            "{err}"
+        );
+        assert_eq!(manifest.active_version, before.active_version);
+        assert_eq!(manifest.previous_good_version, before.previous_good_version);
+        assert_eq!(manifest.candidate_version, before.candidate_version);
+        assert_eq!(manifest.shadow_version, before.shadow_version);
+    }
+
+    #[test]
+    fn rollback_fails_closed_on_root_cache_copy_failure_and_keeps_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join("model_cache");
+        let prev = "v-prev-good";
+        let cand_bundle = model_cache.join("candidates").join(prev);
+        std::fs::create_dir_all(&cand_bundle).unwrap();
+        std::fs::write(cand_bundle.join("model.onnx"), b"onnx").unwrap();
+        std::fs::create_dir_all(model_cache.join("model.onnx")).unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("python"),
+            laya_train: PathBuf::from("laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        let mut manifest = ActiveManifest {
+            active_version: Some("broken".to_string()),
+            previous_good_version: Some(prev.to_string()),
+            candidate_version: Some("cand".to_string()),
+            shadow_version: Some("shadow".to_string()),
+            ..Default::default()
+        };
+        let before = manifest.clone();
+        let err = t.rollback(&mut manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("failed to copy model.onnx"),
+            "{err}"
+        );
+        assert_eq!(manifest.active_version, before.active_version);
+        assert_eq!(manifest.previous_good_version, before.previous_good_version);
+        assert_eq!(manifest.candidate_version, before.candidate_version);
+        assert_eq!(manifest.shadow_version, before.shadow_version);
     }
 }
