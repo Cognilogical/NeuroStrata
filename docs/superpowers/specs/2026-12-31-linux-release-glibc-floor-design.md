@@ -34,7 +34,7 @@ glibc levels are 2.39 (Ubuntu 24.04 and Rocky Linux 10) and 2.41 (Debian 13);
 satisfies the symbols already required by the arm64 24.04 build.
 
 **Out of scope:** Ubuntu 22.04, Debian 12, Rocky Linux 9, and musl. Supporting
-them requires a separate follow-up; #1143 remains open until a new release
+them requires a separate follow-up (neurostrata-fbv3); #1143 remains open until a new release
 publishes working artifacts because `v1.19.1` stays the current latest release
 until then.
 
@@ -55,11 +55,11 @@ the runtime floor.
 
 Published Linux binaries must satisfy the highest required versions:
 
-| Family | Maximum allowed | Rationale |
-| --- | --- | --- |
-| `GLIBC_` | `2.39` | Lowest glibc in the supported distro set (Ubuntu 24.04 / Rocky 10) |
-| `GLIBCXX_` | `3.4.31` | Highest requirement of today's arm64 24.04 build |
-| `CXXABI_` | `1.3.15` | Highest requirement of today's arm64 24.04 build |
+| Family     | Maximum allowed | Rationale                                                          |
+| ---------- | --------------- | ------------------------------------------------------------------ |
+| `GLIBC_`   | `2.39`          | Lowest glibc in the supported distro set (Ubuntu 24.04 / Rocky 10) |
+| `GLIBCXX_` | `3.4.31`        | Highest requirement of today's arm64 24.04 build                   |
+| `CXXABI_`  | `1.3.15`        | Highest requirement of today's arm64 24.04 build                   |
 
 The C++ ceilings reflect the current build's requirements, not the maximum
 available in target distros; a future increase must be evaluated and recorded
@@ -171,7 +171,7 @@ operation.
   supported floor (2.39/3.4.31/1.3.15, measured actuals recorded), older distro
   non-support; release floor applies to builds after this fix.
 - `docs/features-api/ops/smoke-test.md`: **keep `FROM
-  docker.io/library/ubuntu:26.04`** in the existing upgrade smoke harness
+docker.io/library/ubuntu:26.04`** in the existing upgrade smoke harness
   because it loads the old `v1.19.1` amd64 binary (`GLIBC_2.43`). Reword the
   line "The published Linux builds need glibc 2.43" to "The v1.19.1
   linux-amd64 binary needs glibc 2.43", keep the 26.04 `FROM`, and add a note that published builds after this
@@ -183,45 +183,45 @@ operation.
 ## Acceptance criteria
 
 - [ ] Owner sign-off for the supported Linux floor is recorded in #1143/PR
-  before implementation starts.
+      before implementation starts.
 - [ ] `release.yml` Linux amd64 uses `ubuntu-24.04`; arm64 uses
-  `ubuntu-24.04-arm`; `nightly.yml` Linux amd64 uses `ubuntu-24.04`; no Linux
-  publishing job uses `ubuntu-latest`.
+      `ubuntu-24.04-arm`; `nightly.yml` Linux amd64 uses `ubuntu-24.04`; no Linux
+      publishing job uses `ubuntu-latest`.
 - [ ] `scripts/check-linux-elf-floor.py` and
-  `scripts/test_check_linux_elf_floor.py` pass; fail-closed fixtures cover
-  non-numeric names, `.gnu.version_d` exclusion, numeric comparison, missing
-  `readelf`, malformed output, and missing `GLIBC_`; negative tests assert
-  specific `FAIL:` text.
+      `scripts/test_check_linux_elf_floor.py` pass; fail-closed fixtures cover
+      non-numeric names, `.gnu.version_d` exclusion, numeric comparison, missing
+      `readelf`, malformed output, and missing `GLIBC_`; negative tests assert
+      specific `FAIL:` text.
 - [ ] Self-test is wired into the `scripts (ubuntu)` job (not
-  `source-size-ratchet`), and required check names are unchanged.
+      `source-size-ratchet`), and required check names are unchanged.
 - [ ] Linux release/nightly builds run the ELF checker (release uses the
-  `github.workflow_sha` checker checkout) and the `podman` load checks for
-  `docker.io/library/ubuntu:24.04`, `docker.io/library/debian:13`, and
-  `docker.io/rockylinux/rockylinux:10`, comparing exact
-  version output.
+      `github.workflow_sha` checker checkout) and the `podman` load checks for
+      `docker.io/library/ubuntu:24.04`, `docker.io/library/debian:13`, and
+      `docker.io/rockylinux/rockylinux:10`, comparing exact
+      version output.
 - [ ] `release.yml` dry-run on the PR branch (with `dry_run: true`, no `tag`)
-  builds both Linux architectures, passes floor + container checks, skips
-  publish, and is recorded before merge; guard-negative dispatches
-  (`dry_run=true -f tag=v1.19.1` and `dry_run=false` with no tag) fail in
-  `verify` without publishing; normal tag/non-dry-run publishing remains
-  documented (older-tag dispatch behavior documented, never dispatched as a
-  test).
+      builds both Linux architectures, passes floor + container checks, skips
+      publish, and is recorded before merge; guard-negative dispatches
+      (`dry_run=true -f tag=v1.19.1` and `dry_run=false` with no tag) fail in
+      `verify` without publishing; normal tag/non-dry-run publishing remains
+      documented (older-tag dispatch behavior documented, never dispatched as a
+      test).
 - [ ] `scripts/test_release_linux_floor.py` workflow guard tests pass and are
-  wired into `scripts (ubuntu)`, enforcing runner pins, ELF/podman gates,
-  dry-run/publish ref guards, and nightly concurrency isolation.
+      wired into `scripts (ubuntu)`, enforcing runner pins, ELF/podman gates,
+      dry-run/publish ref guards, and nightly concurrency isolation.
 - [ ] `nightly.yml` branch dry-run is run and recorded (publish skipped);
-  a separate branch dispatch cannot publish (publish requires
-  `refs/heads/main`); after merge the first nightly run and its asset floor
-  check are observed.
+      a separate branch dispatch cannot publish (publish requires
+      `refs/heads/main`); after merge the first nightly run and its asset floor
+      check are observed.
 - [ ] Playbook §7.2 gap-family review on the pinned pre-merge commit (code
-  analyst + adversarial panel, read-only) is recorded before a merge
-  recommendation.
+      analyst + adversarial panel, read-only) is recorded before a merge
+      recommendation.
 - [ ] Real checksum-verified `v1.19.1` assets are checked on Linux: amd64
-  fails with `GLIBC_2.43` (exit 1), arm64 passes (exit 0); measured maxima for
-  both new architectures are ≤ ceilings and recorded. If exceeded, implementation
-  stops and reports rather than changing ceilings.
+      fails with `GLIBC_2.43` (exit 1), arm64 passes (exit 0); measured maxima for
+      both new architectures are ≤ ceilings and recorded. If exceeded, implementation
+      stops and reports rather than changing ceilings.
 - [ ] Docs (`building.md`, `smoke-test.md`, `1.20.0.md`) match the verified
-  behavior; `smoke-test.md` keeps the Ubuntu 26.04 old-binary harness and
-  explains why.
+      behavior; `smoke-test.md` keeps the Ubuntu 26.04 old-binary harness and
+      explains why.
 - [ ] Issue #1143 stays open until a new release's archives pass the new
-  workflow checks; it is not auto-closed by the PR merge.
+      workflow checks; it is not auto-closed by the PR merge.

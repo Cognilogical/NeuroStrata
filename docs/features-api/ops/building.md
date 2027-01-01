@@ -203,10 +203,10 @@ of memory; the file's header covers that and the named-volume setup.
 
 ## CI
 
-| Workflow      | Trigger        | Publishes                                                                                                                                                                                                              |
-| ------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci.yml`      | push, PR       | nothing — a `--release --locked` build on Linux and Windows (`ubuntu-latest`, `windows-latest`), plus a version assertion                                                                                              |
-| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease (Linux built on `ubuntu-24.04`)                                                                                                                                  |
+| Workflow      | Trigger        | Publishes                                                                                                                                                                                                                                                                                |
+| ------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ci.yml`      | push, PR       | nothing — a `--release --locked` build on Linux and Windows (`ubuntu-latest`, `windows-latest`), plus a version assertion                                                                                                                                                                |
+| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease (Linux built on `ubuntu-24.04`)                                                                                                                                                                                                    |
 | `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64); Linux amd64 built on `ubuntu-24.04`, arm64 on `ubuntu-24.04-arm`; there is no macOS x64 target (`ort` rc.13, pinned by `fastembed >= 5`, ships no prebuilt ONNX Runtime for `x86_64-apple-darwin`) |
 
 Both publishing workflows attach `SHA256SUMS`, and they target separate tags;
@@ -220,7 +220,7 @@ Linux build jobs run `scripts/check-linux-elf-floor.py` and load-test the
 binary with podman in `docker.io/library/ubuntu:24.04`,
 `docker.io/library/debian:13`, and `docker.io/rockylinux/rockylinux:10`.
 Ubuntu 22.04, Debian 12, and Rocky Linux 9 are not supported by these builds
-(follow-up). The v1.19.1 `linux-amd64` archive predates this floor and remains
+(follow-up: neurostrata-fbv3). The v1.19.1 `linux-amd64` archive predates this floor and remains
 broken on Ubuntu 24.04/Debian 13; the v1.19.1 arm64 archive already runs there.
 
 Verify a downloaded release archive (and the checksum file) against the workflow
