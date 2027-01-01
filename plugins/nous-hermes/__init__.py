@@ -187,6 +187,12 @@ def register(ctx: Any, config: dict[str, Any] | None = None) -> None:
                 return _allow({"warning": msg, "message": msg})
 
             extra: dict[str, Any] = {}
+            # Advisory mode: the bridge allows a guard deny and says why.
+            warning = bridge_result.get("warning")
+            if isinstance(warning, str) and warning:
+                print(f"[neurostrata] {warning}", file=sys.stderr)
+                extra["warning"] = warning
+                extra["message"] = warning
             if isinstance(bridge_result.get("context"), str) and bridge_result["context"]:
                 extra["additionalContext"] = bridge_result["context"]
                 extra["context"] = bridge_result["context"]

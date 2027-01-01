@@ -242,7 +242,9 @@ describe('nous-hermes canonical bridge contract', () => {
       }
       return textRpc({})
     })
-    const dir = mkdtempSync(join(tmpdir(), 'ns-hermes-bridge-default-advisory-'))
+    const dir = mkdtempSync(
+      join(tmpdir(), 'ns-hermes-bridge-default-advisory-')
+    )
     try {
       const out = await runBridge({
         v: 1,

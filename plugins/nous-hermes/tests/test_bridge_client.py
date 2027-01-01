@@ -492,14 +492,19 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
         with patch.object(bridge_client, "_probe_version", return_value=(22, 13, "22.13.0")):
             mock_proc = MagicMock()
             mock_proc.communicate.return_value = (
-                '{"ok": true, "result": {"decision": "block", "message": "No active task claimed"}}',
+                '{"ok": true, "result": {"decision": "allow", "warning": "No active task claimed", "message": "No active task claimed"}}',
                 "",
             )
             mock_popen.return_value = mock_proc
             with patch("pathlib.Path.exists", return_value=True):
                 nous_hermes_shim.register(ctx)
                 hook = registered["pre_tool_call"]
-                hook(payload={"tool": "write"})
+                buf = io.StringIO()
+                with patch("sys.stderr", buf):
+                    result = hook(payload={"tool": "write"})
+                self.assertEqual(result.get("action"), "allow")
+                self.assertIn("No active task claimed", result.get("warning", ""))
+                self.assertIn("No active task claimed", buf.getvalue())
                 sent = json.loads(mock_proc.communicate.call_args.kwargs.get("input") or mock_proc.communicate.call_args.args[0])
                 self.assertIs(sent["config"]["strictMode"], False)
 
@@ -522,7 +527,8 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
                 nous_hermes_shim.register(ctx)
                 hook = registered["pre_tool_call"]
                 result = hook(payload={"tool": "write"})
-                self.assertNotEqual((result or {}).get("action"), "block")
+                self.assertEqual(result.get("action"), "allow")
+                self.assertIn("BRIDGE_TIMEOUT", result.get("warning", ""))
 
     def test_register_hook_failure_logs_to_stderr(self):
         bad_ctx = MagicMock()

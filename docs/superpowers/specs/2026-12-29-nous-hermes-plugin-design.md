@@ -78,7 +78,7 @@ Detection: on plugin load and before first bridge call, run `node --version` (or
 If Node missing/too-old:
 
 - emit explicit actionable message: `NeuroStrata Hermes plugin requires Node.js runtime (node not found in PATH). Install Node.js and restart Hermes.` (or version-specific variant).
-- **Guard-path (`pre_tool_call` mutating / policy-relevant):** fail-closed in strict mode with same message (no black hole). In non-strict mode, allow with loud warning (configurable; default strict).
+- **Guard-path (`pre_tool_call` mutating / policy-relevant):** fail-closed in strict mode with same message (no black hole). In non-strict mode, allow with loud warning (configurable; default non-strict).
 - **Non-guard paths (recall/lifecycle/telemetry/working-set):** fail-soft, one-time visible warning per session/process, no hang.
 - Never silently swallow missing-node errors. `ENOENT` at spawn is treated as runtime-unavailable.
 
