@@ -47,6 +47,8 @@ Taxonomy writes build their action security context with no caller session (`ses
 
 Migration conflict/failure details are recorded through central report helpers that flatten control characters and Unicode line/paragraph separators (U+2028/U+2029) to spaces at push time, so raw ids or error chains cannot inject line structure (no raw hand-rolled counter/detail writes, F0449/F0451).
 
+`ThesisSpec` and `TaxonomyRequest` now support an optional `open_questions` list (`#[serde(default)]`, defaulting to `[]` for legacy rows without the field). `set_thesis` trims, filters empty entries, and persists `open_questions` on both `thesis_spec` and `metadata.thesis.open_questions`, and `briefing` round-trips the stored list.
+
 ## Verification Note — Rust Edition 2024
 
 The workspace moved from Rust edition 2021 to edition 2024. `src/rdf/taxonomy.rs`

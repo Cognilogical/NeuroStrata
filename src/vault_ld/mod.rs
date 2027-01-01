@@ -14,10 +14,6 @@ use sha2::{Digest, Sha256};
 /// W3C YAML-LD 1.0 context IRI
 pub const YAML_LD_CONTEXT: &str = "https://w3id.org/yaml/vocab";
 
-/// JSON Canvas 1.0 schema namespace
-#[allow(dead_code)]
-pub const CANVAS_SCHEMA: &str = "https://jsoncanvas.org";
-
 /// Separates user-authored body content from the parser-generated edge
 /// block. Only lines after this marker are stripped on re-import.
 pub const STRUCTURAL_EDGE_MARKER: &str = "<!-- vault-ld:structural-edges -->";
@@ -136,7 +132,7 @@ impl VaultNote {
     }
 
     /// Render to YAML-LD 1.0 Markdown with frontmatter
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn to_markdown(&self) -> String {
         self.render_markdown(None)
     }
@@ -524,9 +520,12 @@ Hello World
     fn test_scan_secrets() {
         assert!(scan_secrets("clean content", "test").is_ok());
 
-        let secret_content = "api_key = \"sk-1234567890abcdef\"";
+        let secret_content = "api_key = \"sk-1234567890abcdef1234567890abcdef1234567890\"";
         let result = scan_secrets(secret_content, "test.md");
-        assert!(result.is_ok() || result.is_err());
+        assert!(
+            result.is_err(),
+            "expected secret scanner to reject 40+ char sk- token"
+        );
     }
 
     #[test]

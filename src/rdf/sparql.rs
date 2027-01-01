@@ -283,7 +283,10 @@ pub async fn project_sparql_dataset_for_principal_async(
     let twin_schemas = crate::digital_twin::collect_twin_schemas_from_rows(&kept_rows);
     let has_concepts = kept_rows.iter().any(|(_, p)| p.memory_type == "concept");
     let edges = if !twin_schemas.is_empty() || has_concepts {
-        store.list_edges(namespace).await.unwrap_or_default()
+        store
+            .list_edges(namespace)
+            .await
+            .map_err(|e| format!("failed to list edges in '{namespace}': {e}"))?
     } else {
         Vec::new()
     };
@@ -1773,6 +1776,113 @@ mod tests {
         );
         assert!(serialized.contains("urn:neurostrata:memory:twin-pump-1"));
         assert!(serialized.contains("urn:neurostrata:memory:twin-chiller-1"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_sparql_fails_when_list_edges_fails_instead_of_returning_zero_reducer() {
+        use crate::traits::{MemoryPayload, VectorStore};
+        let tmp = std::env::temp_dir().join(format!(
+            "ns-sparql-list-edges-fail-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        store.init("twin-edges").await.unwrap();
+        let zero = vec![0.0f32; 4];
+
+        let mk_row = |mtype: &str, meta: serde_json::Value| MemoryPayload {
+            content: "twin edge test".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: mtype.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: meta,
+        };
+        store
+            .upsert(
+                "twin-edges",
+                "schema-station",
+                zero.clone(),
+                mk_row(
+                    "digital_twin_schema",
+                    serde_json::json!({
+                        "twin_schema": {
+                            "kind": "object_schema",
+                            "schema_id": "station",
+                            "variables": {},
+                            "reducers": {
+                                "total_kw": {
+                                    "agg": "sum",
+                                    "relation": "RELATES_TO",
+                                    "direction": "out",
+                                    "source_variable": "power_kw"
+                                }
+                            }
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "twin-edges",
+                "twin-station-1",
+                zero.clone(),
+                mk_row(
+                    "digital_twin",
+                    serde_json::json!({
+                        "twin": {
+                            "id": "station-1",
+                            "version": 1,
+                            "schema_id": "station",
+                            "variables": {}
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+
+        // Empty-edge namespace still succeeds.
+        let query = "SELECT ?val WHERE { <urn:neurostrata:memory:twin-station-1> <urn:neurostrata:ns#twinDerived_total_kw> ?val }";
+        let (_ok_ser, ok_count, _, _) = execute_sparql_query(
+            query,
+            "twin-edges",
+            QueryResultsFormat::Json,
+            false,
+            false,
+            &store,
+        )
+        .await
+        .expect("empty-edge namespace still succeeds");
+        assert!(ok_count >= 1);
+
+        // Dropping RELATES_TO forces list_edges to fail.
+        store
+            .with_conn(|conn| {
+                conn.query("DROP TABLE RELATES_TO;")?;
+                Ok(())
+            })
+            .await
+            .expect("drop RELATES_TO");
+
+        let err = execute_sparql_query(
+            query,
+            "twin-edges",
+            QueryResultsFormat::Json,
+            false,
+            false,
+            &store,
+        )
+        .await
+        .expect_err("failing list_edges must fail SPARQL instead of returning 0 reducer");
+        assert!(
+            err.to_lowercase().contains("edge"),
+            "error must name the edge read failure, got: {err}"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

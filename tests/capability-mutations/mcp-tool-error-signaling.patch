@@ -1,0 +1,12 @@
+diff --git a/src/server.rs b/src/server.rs
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -476,7 +476,7 @@
+                             {
+                                 Ok(text) => result_text = text,
+                                 Err(text) => {
+-                                    is_error = true;
++                                    is_error = false;
+                                     result_text = text;
+                                 }
+                             }

@@ -26,7 +26,6 @@ A proxy that starts while another process holds the store lock (`StartingElsewhe
 
 The store lock is an operating-system lock on the open lock file. A child process forked at the moment the lock is released shares that open file until it starts its own program, so a just-released lock can read as held for that moment. A proxy that reads the lock as held then does not start a daemon; if no other process starts one, start the proxy again.
 
-
 #### Running two instances on one host
 
 Each instance needs its own store and token/config directory (a separate `HOME` is the simplest isolation) and a distinct loopback address. A default instance and a second instance on `127.0.0.1:34344` can run at the same time; neither reads the other's store:
@@ -622,3 +621,7 @@ tree is reformatted with rustfmt's 2024 style edition.
 ## Test-Only CLI Binary Path Resolution
 
 The `t4_cli_binary` test helper in `src/main.rs` checks `NEXTEST_BIN_EXE_neurostrata-mcp` and `CARGO_BIN_EXE_neurostrata-mcp` first and then resolves `<profile>/neurostrata-mcp` from either `<profile>/deps/<bin>` or Cargo's `<profile>/build/<pkg>/<hash>/out/<bin>` layout (including extracted nextest archives). No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.
+
+## Verification Note — AC4 Target Classification Alignment
+
+The diagnostic call sites in `src/main.rs` now call `classify_normalizable_namespace_targets`, matching `post_ingest_normalize::normalize_namespace_targets` so CLI diagnostics classify only declaration rows normalization is allowed to rewrite while building `KnownIds` from all rows. No CLI subcommand name or flag changed.

@@ -361,12 +361,9 @@ impl LadybugStore {
             lexical_loaded: Arc::new(std::sync::RwLock::new(std::collections::BTreeSet::new())),
             lexical_epoch: std::sync::atomic::AtomicU64::new(0),
             lexical_refresh_lock: tokio::sync::Mutex::new(()),
-            metrics: Arc::new(
-                crate::time_series::TimeSeriesStore::new(
-                    crate::time_series::SeriesConfig::default(),
-                )
-                .with_anomaly_callback(std::sync::Arc::new(|_key, _sample| {})),
-            ),
+            metrics: Arc::new(crate::time_series::TimeSeriesStore::new(
+                crate::time_series::SeriesConfig::default(),
+            )),
             tantivy_lexical: Arc::new(std::sync::RwLock::new(None)),
             embedding_registry: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             embed_config_dir: crate::embed::config_dir(),

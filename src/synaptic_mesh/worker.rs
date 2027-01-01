@@ -1196,7 +1196,14 @@ fn load_existing(path: &Path) -> Result<Option<MeshRecord>, String> {
     };
     match serde_json::from_str(&text) {
         Ok(record) => Ok(Some(record)),
-        Err(_) => Ok(None),
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "ignoring corrupt synaptic mesh record JSON"
+            );
+            Ok(None)
+        }
     }
 }
 

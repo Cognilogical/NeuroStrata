@@ -103,6 +103,11 @@ pub struct WriteBackSnapshot {
 #[async_trait]
 pub trait DataConnector: Send + Sync {
     fn connector_id(&self) -> &str;
+    /// Whether this connector accepts dynamic `register_pool` calls during kernel hydration.
+    /// Fixed-schema connectors return `false` so hydration reuses their existing `pool_id`.
+    fn supports_pool_registration(&self) -> bool {
+        false
+    }
     async fn describe_pool(&self, pool_id: &str) -> Result<DataPoolSchema>;
     async fn register_pool(&self, schema: DataPoolSchema) -> Result<DataPoolSchema> {
         let _ = schema;
@@ -325,7 +330,7 @@ impl InMemoryPoolConnector {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn seed_records(&self, pool_id: &str, pointer_uri: &str, records: Vec<Value>) {
         let mut pools = self.pools.write().unwrap();
         let pool = pools
@@ -401,6 +406,10 @@ impl DataConnector for InMemoryPoolConnector {
         &self.id
     }
 
+    fn supports_pool_registration(&self) -> bool {
+        true
+    }
+
     async fn describe_pool(&self, pool_id: &str) -> Result<DataPoolSchema> {
         let pools = self.pools.read().unwrap();
         match pools.get(pool_id) {
@@ -446,7 +455,7 @@ impl DataConnector for InMemoryPoolConnector {
         pointer_uri: &str,
         offset: u32,
         limit: u32,
-        _max_bytes: u32,
+        max_bytes: u32,
     ) -> Result<DataSlicePayload> {
         let pools = self.pools.read().unwrap();
         let pool = pools
@@ -468,7 +477,22 @@ impl DataConnector for InMemoryPoolConnector {
             all_records[start..std::cmp::min(end, all_records.len())].to_vec()
         };
         let slice_sha = InMemoryPoolConnector::compute_slice_sha256(&slice);
-        let payload_bytes = serde_json::to_vec(&slice).map(|v| v.len()).unwrap_or(0) as u32;
+        let payload_bytes_usize = serde_json::to_vec(&slice)
+            .map_err(|e| anyhow!("failed to serialize slice: {e}"))?
+            .len();
+        let payload_bytes = u32::try_from(payload_bytes_usize).map_err(|_| {
+            anyhow!(
+                "slice payload size {} exceeds u32::MAX",
+                payload_bytes_usize
+            )
+        })?;
+        if payload_bytes > max_bytes {
+            return Err(anyhow!(
+                "slice payload size {} exceeds requested max_bytes {}",
+                payload_bytes,
+                max_bytes
+            ));
+        }
         Ok(DataSlicePayload {
             pointer_id: pointer_uri.to_string(),
             connector_id: self.connector_id().to_string(),
@@ -721,7 +745,6 @@ impl JsonFilePoolConnector {
                 let parent_canonical = parent
                     .canonicalize()
                     .unwrap_or_else(|_| parent.to_path_buf());
-
                 parent_canonical.join(file_name)
             }
         };
@@ -785,6 +808,10 @@ impl DataConnector for JsonFilePoolConnector {
         &self.id
     }
 
+    fn supports_pool_registration(&self) -> bool {
+        true
+    }
+
     async fn describe_pool(&self, pool_id: &str) -> Result<DataPoolSchema> {
         let pools = self.pools.read().unwrap();
         match pools.get(pool_id) {
@@ -816,7 +843,7 @@ impl DataConnector for JsonFilePoolConnector {
         pointer_uri: &str,
         offset: u32,
         limit: u32,
-        _max_bytes: u32,
+        max_bytes: u32,
     ) -> Result<DataSlicePayload> {
         if !self.pools.read().unwrap().contains_key(pool_id) {
             return Err(anyhow!("pool '{}' not found", pool_id));
@@ -832,7 +859,22 @@ impl DataConnector for JsonFilePoolConnector {
             all_records[start..std::cmp::min(end, all_records.len())].to_vec()
         };
         let slice_sha = JsonFilePoolConnector::compute_sha(&slice);
-        let payload_bytes = serde_json::to_vec(&slice).map(|v| v.len()).unwrap_or(0) as u32;
+        let payload_bytes_usize = serde_json::to_vec(&slice)
+            .map_err(|e| anyhow!("failed to serialize slice: {e}"))?
+            .len();
+        let payload_bytes = u32::try_from(payload_bytes_usize).map_err(|_| {
+            anyhow!(
+                "slice payload size {} exceeds u32::MAX",
+                payload_bytes_usize
+            )
+        })?;
+        if payload_bytes > max_bytes {
+            return Err(anyhow!(
+                "slice payload size {} exceeds requested max_bytes {}",
+                payload_bytes,
+                max_bytes
+            ));
+        }
         Ok(DataSlicePayload {
             pointer_id: pointer_uri.to_string(),
             connector_id: self.connector_id().to_string(),
@@ -947,7 +989,6 @@ impl JsonFilePoolConnector {
 mod tests {
     use super::*;
     use serde_json::json;
-
     use tokio::runtime::Runtime;
 
     fn rt() -> Runtime {
@@ -1384,5 +1425,60 @@ mod tests {
         let mem_conn = reg.get("memory_pool").unwrap();
         let mem_default = rt.block_on(mem_conn.describe_pool("default")).unwrap();
         assert_eq!(mem_default.access_mode, DataPoolAccessMode::ReadWrite);
+    }
+
+    #[test]
+    fn test_inmemory_resolve_slice_rejects_payload_exceeding_max_bytes() {
+        let rt = rt();
+        let c = InMemoryPoolConnector::new();
+        c.upsert_pool(DataPoolSchema {
+            connector_id: "memory_pool".into(),
+            pool_id: "p".into(),
+            access_mode: DataPoolAccessMode::ReadWrite,
+            entity_types: vec![],
+            max_slice_rows: 10,
+            max_slice_bytes: 1024,
+            description: "test".into(),
+        });
+        c.seed_records(
+            "p",
+            "uri",
+            vec![json!({"data": "abcdefghijklmnopqrstuvwxyz"})],
+        );
+        let err = rt
+            .block_on(c.resolve_slice("p", "uri", 0, 1, 8))
+            .expect_err("payload exceeding max_bytes must fail");
+        assert!(
+            err.to_string().contains("exceeds requested max_bytes"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_json_file_resolve_slice_rejects_payload_exceeding_max_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("items.json"),
+            serde_json::to_string(&json!([{"data": "abcdefghijklmnopqrstuvwxyz"}])).unwrap(),
+        )
+        .unwrap();
+        let rt = rt();
+        let c = JsonFilePoolConnector::new(dir.path().to_path_buf());
+        c.register_pool(DataPoolSchema {
+            connector_id: "json_file".into(),
+            pool_id: "jp".into(),
+            access_mode: DataPoolAccessMode::ReadOnly,
+            entity_types: vec![],
+            max_slice_rows: 10,
+            max_slice_bytes: 1024,
+            description: "test".into(),
+        });
+        let err = rt
+            .block_on(c.resolve_slice("jp", "items.json", 0, 1, 8))
+            .expect_err("payload exceeding max_bytes must fail");
+        assert!(
+            err.to_string().contains("exceeds requested max_bytes"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -212,6 +212,7 @@ impl TimeSeriesStore {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_anomaly_callback(mut self, cb: AnomalyCallback) -> Self {
         self.anomaly_cb = Some(cb);
         self

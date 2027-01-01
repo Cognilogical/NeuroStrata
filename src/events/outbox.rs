@@ -1253,38 +1253,57 @@ impl EventOutbox {
         seq: u64,
         attempts: u32,
     ) -> Result<bool, EventOutboxError> {
-        let Some(entry) = self
-            .pending_limited(class, usize::MAX)
-            .into_iter()
-            .find(|entry| entry.seq == seq)
-        else {
-            return Ok(false);
-        };
-        let record = serde_json::json!({
-            "v": entry.v,
-            "seq": entry.seq,
-            "class": class.as_str(),
-            "at": entry.at,
-            "attempts": attempts,
-            "dead_lettered_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "pulse": entry.pulse,
-        });
-        let mut file = open_private_append(&self.dir.join(Self::DEAD_LETTER_FILE))?;
-        use std::io::Write;
-        writeln!(file, "{record}")?;
-        file.sync_data()?;
-        // The directory entry for a newly created dead-letter log must be
-        // durable before advance() can return early on a concurrent no-op ack
-        // (another handle already advanced). Otherwise a crash can lose the
-        // first dead-letter file while the offset is already past this seq.
-        sync_dir(&self.dir);
-        self.advance(class, seq)?;
-        Ok(true)
+        self.with_instance_lock(|| {
+            let mut inner = self.lock()?;
+            self.merge_disk_state(&mut inner);
+            let current = inner.offsets.get(class);
+            let acked = inner.acked(class);
+            let Some(entry) = inner
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.class == class
+                        && entry.seq == seq
+                        && entry.seq > current
+                        && !acked.contains(&entry.seq)
+                })
+                .cloned()
+            else {
+                return Ok(false);
+            };
+            let record = serde_json::json!({
+                "v": entry.v,
+                "seq": entry.seq,
+                "class": class.as_str(),
+                "at": entry.at,
+                "attempts": attempts,
+                "dead_lettered_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "pulse": entry.pulse,
+            });
+            let mut file = open_private_append(&self.dir.join(Self::DEAD_LETTER_FILE))?;
+            use std::io::Write;
+            writeln!(file, "{record}")?;
+            file.sync_data()?;
+            // The directory entry for a newly created dead-letter log must be
+            // durable before advance moves the offset past this seq.
+            sync_dir(&self.dir);
+            self.advance_locked(inner, class, seq)?;
+            Ok(true)
+        })
     }
 
     fn advance_inner(&self, class: EventClass, seq: u64) -> Result<(), EventOutboxError> {
         let mut inner = self.lock()?;
         self.merge_disk_state(&mut inner);
+        self.advance_locked(inner, class, seq)
+    }
+
+    fn advance_locked(
+        &self,
+        mut inner: std::sync::MutexGuard<'_, Inner>,
+        class: EventClass,
+        seq: u64,
+    ) -> Result<(), EventOutboxError> {
         let current = inner.offsets.get(class);
         if seq <= current {
             return Ok(());
@@ -2609,5 +2628,74 @@ mod tests {
             matches!(refused_again, EventOutboxError::BacklogFull { .. }),
             "the refusal is the documented BacklogFull error: {refused_again:?}"
         );
+    }
+
+    #[test]
+    fn dead_letter_two_handles_retiring_same_seq_write_one_line() {
+        let dir = scratch("dead-letter-dedupe");
+        let h1 = EventOutbox::open(&dir).expect("open h1");
+        let seq = h1.append(EventClass::Mesh, &created("m1")).expect("append");
+        let h2 = EventOutbox::open(&dir).expect("open h2");
+        let r1 = h1
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("h1 dead_letter");
+        let r2 = h2
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("h2 dead_letter");
+        assert!(r1 || r2, "at least one handle must retire seq");
+        let text = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter file");
+        assert_eq!(text.lines().count(), 1, "expected 1 line, got: {text}");
+    }
+
+    #[test]
+    fn dead_letter_finds_entry_appended_by_another_handle() {
+        let dir = scratch("dead-letter-cross-handle");
+        let h1 = EventOutbox::open(&dir).expect("open h1");
+        let h2 = EventOutbox::open(&dir).expect("open h2");
+        let seq = h2.append(EventClass::Mesh, &created("m1")).expect("append");
+        let retired = h1
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("h1 dead_letter");
+        assert!(retired, "entry appended via h2 must be found and retired");
+        let text = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter file");
+        assert_eq!(text.lines().count(), 1, "expected 1 line, got: {text}");
+    }
+
+    #[test]
+    fn dead_letter_times_out_when_lock_held_without_writing_then_succeeds() {
+        let dir = scratch("dead-letter-lock-timeout");
+        let h1 = EventOutbox::open(&dir).expect("open h1");
+        let h2 = EventOutbox::open(&dir).expect("open h2");
+        let seq = h1.append(EventClass::Mesh, &created("m1")).expect("append");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+            .expect("open lock");
+        lock_instance_until(
+            &lock_file,
+            std::time::Instant::now() + std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(50),
+        )
+        .expect("hold instance lock");
+        let err = h2.dead_letter(EventClass::Mesh, seq, 3);
+        let dl_exists_while_locked = dir.join(EventOutbox::DEAD_LETTER_FILE).exists();
+        let _ = fs2::FileExt::unlock(&lock_file);
+        assert!(err.is_err(), "dead_letter must time out while lock is held");
+        assert!(
+            !dl_exists_while_locked,
+            "dead_letter must not write while lock is held"
+        );
+        let retired = h2
+            .dead_letter(EventClass::Mesh, seq, 3)
+            .expect("retry after unlock");
+        assert!(retired, "retry after unlock must retire the entry");
+        let text = std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE))
+            .expect("dead-letter file");
+        assert_eq!(text.lines().count(), 1, "expected 1 line, got: {text}");
     }
 }

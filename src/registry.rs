@@ -1114,9 +1114,23 @@ async fn cache_project_root_locked(
     true
 }
 
+/// Prefer the namespace's active registry row; fall back to a stored
+/// (archived/inactive) canonical row only when no active row exists.
+async fn find_doctor_registry_row(
+    store: &dyn VectorStore,
+    namespace: &str,
+) -> anyhow::Result<Option<(String, Vec<f32>, MemoryPayload)>> {
+    let now_ts = chrono::Utc::now().timestamp();
+    if let Some(active) = find_active_registry_row(store, namespace, now_ts).await? {
+        return Ok(Some(active));
+    }
+    find_stored_registry_row(store, namespace).await
+}
+
 /// Merge `doctor_state` into the registry row, re-reading the row under the
 /// row lock so a concurrent write to another field (project_root, domain
 /// slugs) is kept. A missing row is left missing.
+#[cfg(test)]
 pub async fn write_doctor_state(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -1124,7 +1138,7 @@ pub async fn write_doctor_state(
 ) {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
     let (registry_id, vector, mut payload) =
-        match find_stored_registry_row(store.as_ref(), namespace).await {
+        match find_doctor_registry_row(store.as_ref(), namespace).await {
             Ok(Some(found)) => found,
             Ok(None) => return,
             Err(e) => {
@@ -1153,7 +1167,7 @@ pub async fn merge_doctor_state_fields(
 ) -> Result<Option<Value>, DoctorStateMergeError> {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
     let (registry_id, vector, mut payload) =
-        match find_stored_registry_row(store.as_ref(), namespace).await {
+        match find_doctor_registry_row(store.as_ref(), namespace).await {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(None),
             Err(e) => {
@@ -1177,8 +1191,15 @@ pub async fn merge_doctor_state_fields(
         });
     };
     let mut state = match previous.clone() {
+        Value::Null => serde_json::Map::new(),
         Value::Object(map) => map,
-        _ => serde_json::Map::new(),
+        _ => {
+            return Err(DoctorStateMergeError {
+                previous: Some(previous),
+                error: "existing doctor_state is not an object; preserving it untouched"
+                    .to_string(),
+            });
+        }
     };
     state.extend(fields);
     obj.insert("doctor_state".to_string(), Value::Object(state));
@@ -3650,5 +3671,89 @@ pub(crate) mod tests {
         assert!(err.error.contains("not an object"), "{}", err.error);
         let (_v, landed) = store.get(ns, &cid).await.unwrap().unwrap();
         assert_eq!(landed.metadata, serde_json::json!(["not", "an", "object"]));
+    }
+
+    #[tokio::test]
+    async fn doctor_state_merge_prefers_active_relocated_row_over_archived_canonical() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-doctor-active-vs-archived";
+        let cid = registry_row_id(ns);
+        let relocated = "relocated-active-reg";
+        store
+            .upsert(
+                ns,
+                &cid,
+                vec![0.0; 4],
+                reg_payload(ns, serde_json::json!({"archived": true})),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                ns,
+                relocated,
+                vec![0.0; 4],
+                reg_payload(
+                    ns,
+                    serde_json::json!({"domain_registry": {"version": 1, "domains": []}}),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let res = merge_doctor_state_fields(
+            &store,
+            ns,
+            serde_json::Map::from_iter([(
+                "configured_wires".to_string(),
+                serde_json::json!(["w1"]),
+            )]),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        let (_v, active_after) = store.get(ns, relocated).await.unwrap().unwrap();
+        let (_v2, archived_after) = store.get(ns, &cid).await.unwrap().unwrap();
+        assert_eq!(
+            active_after.metadata["doctor_state"]["configured_wires"],
+            serde_json::json!(["w1"])
+        );
+        assert!(
+            archived_after.metadata.get("doctor_state").is_none(),
+            "archived canonical row must stay untouched when active row exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_state_merge_refuses_to_overwrite_non_object_doctor_state() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-doctor-bad-state";
+        let cid = registry_row_id(ns);
+        store
+            .upsert(
+                ns,
+                &cid,
+                vec![0.0; 4],
+                reg_payload(ns, serde_json::json!({"doctor_state": "corrupt"})),
+            )
+            .await
+            .unwrap();
+
+        let err = merge_doctor_state_fields(
+            &store,
+            ns,
+            serde_json::Map::from_iter([("x".to_string(), serde_json::json!(1))]),
+        )
+        .await
+        .expect_err("non-object doctor_state must not be overwritten");
+        assert!(err.error.contains("not an object"), "{}", err.error);
+        let (_v, landed) = store.get(ns, &cid).await.unwrap().unwrap();
+        assert_eq!(
+            landed.metadata["doctor_state"],
+            serde_json::json!("corrupt")
+        );
     }
 }

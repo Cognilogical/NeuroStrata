@@ -611,7 +611,7 @@ pub async fn collect_merged_scenario_rows_and_edges(
     let mut merged_edges: Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)> = store
         .list_edges(namespace)
         .await
-        .unwrap_or_default()
+        .map_err(|e| format!("failed to list edges in '{namespace}': {e}"))?
         .into_iter()
         .filter(|(s, _r, t, _prov)| {
             !scenario.staged_retirements.contains(s) && !scenario.staged_retirements.contains(t)
@@ -3401,6 +3401,46 @@ mod tests {
         assert_eq!(
             live.content, "live edit after staging",
             "the commit must not write over the live edit"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scenario_projection_fails_when_list_edges_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4)
+            .expect("store");
+        let ns = "scen-edges-fail";
+        store.init(ns).await.unwrap();
+        let now_ts = chrono::Utc::now().timestamp();
+        let sec = admin_sec();
+        create_scenario(
+            &store,
+            ns,
+            Some("s-edge-fail".to_string()),
+            Some("edge fail".to_string()),
+            None,
+            &sec,
+        )
+        .expect("create scenario");
+        let scenario = store
+            .scenarios()
+            .get(ns, "s-edge-fail", now_ts)
+            .expect("scenario");
+
+        store
+            .with_conn(|conn| {
+                conn.query("DROP TABLE RELATES_TO;")?;
+                Ok(())
+            })
+            .await
+            .expect("drop RELATES_TO");
+
+        let err = collect_merged_scenario_rows_and_edges(&store, ns, &scenario, now_ts)
+            .await
+            .expect_err("scenario projection must fail when list_edges fails");
+        assert!(
+            err.to_lowercase().contains("edge"),
+            "error must name the edge read failure, got: {err}"
         );
     }
 }
