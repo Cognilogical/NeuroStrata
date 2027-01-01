@@ -60,7 +60,11 @@ def _config_strict_mode(ctx: Any, config: dict[str, Any] | None) -> bool:
     if callable(getter):
         try:
             return bool(getter("strictMode", False))
-        except Exception:
+        except Exception as e:
+            print(
+                f"[neurostrata] could not read strictMode ({e}); strict mode is off",
+                file=sys.stderr,
+            )
             return False
     cfg = getattr(ctx, "config", None)
     if isinstance(cfg, dict):
