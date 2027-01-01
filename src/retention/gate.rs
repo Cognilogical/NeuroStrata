@@ -30,7 +30,8 @@ static LAST_UPSERT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 /// Read the last-observed latency slots (AO-11). The atomics store
 /// `f64::to_bits`, so the raw slots are returned as `(u64, u64)` bit
-/// patterns — exposed so production and tests can genuinely observe them.
+/// patterns.
+#[cfg(test)]
 pub fn last_observed_latencies_ms() -> (u64, u64) {
     (
         LAST_PLAN_MS.load(std::sync::atomic::Ordering::Relaxed),
@@ -81,20 +82,38 @@ pub fn current_p95_upsert_ms() -> f64 {
     p95_ms(window_guard(&UPSERT_SAMPLES).iter().copied().collect())
 }
 
-/// Record one latency sample pair (milliseconds). Stored as `f64::to_bits` in
-/// the last-observed slot and pushed into the rolling p95 windows.
+/// Record one plan-latency measurement (milliseconds) from a real
+/// `neurostrata_context_plan` execution.
+pub fn record_plan_latency_ms(plan_ms: f64) {
+    if !plan_ms.is_finite() {
+        return;
+    }
+    LAST_PLAN_MS.store(plan_ms.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    push_sample(&PLAN_SAMPLES, plan_ms);
+}
+
+/// Record one upsert-latency measurement (milliseconds) from a real
+/// `handle_add_memory` write.
+pub fn record_upsert_latency_ms(upsert_ms: f64) {
+    if !upsert_ms.is_finite() {
+        return;
+    }
+    LAST_UPSERT_MS.store(upsert_ms.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    push_sample(&UPSERT_SAMPLES, upsert_ms);
+}
+
+/// Record one latency sample pair (milliseconds). Delegates to
+/// [`record_plan_latency_ms`] and [`record_upsert_latency_ms`].
 ///
 /// A verify-only call passes `upsert_ms == 0.0` (no upsert leg ran); pushing
 /// that would drown the real measured upsert latencies with zeros, so a 0.0
 /// only primes the empty window and never replaces real samples.
+#[cfg(test)]
 pub fn record_latency_sample(plan_ms: f64, upsert_ms: f64) {
-    use std::sync::atomic::Ordering;
-    LAST_PLAN_MS.store(plan_ms.to_bits(), Ordering::Relaxed);
-    LAST_UPSERT_MS.store(upsert_ms.to_bits(), Ordering::Relaxed);
-    push_sample(&PLAN_SAMPLES, plan_ms);
+    record_plan_latency_ms(plan_ms);
     let upsert_empty = window_guard(&UPSERT_SAMPLES).is_empty();
     if upsert_ms > 0.0 || upsert_empty {
-        push_sample(&UPSERT_SAMPLES, upsert_ms);
+        record_upsert_latency_ms(upsert_ms);
     }
 }
 
@@ -155,52 +174,26 @@ pub fn verify_task_receipt_retention(
 }
 
 /// Whether the receipt is present and, when bound, still matches its
-/// worktree. Records the latency samples the gate's budget check reads, but
-/// does not consult them itself.
+/// worktree. Does not fabricate plan/upsert latency samples — those slots are
+/// populated only by real context-plan and memory-upsert executions.
 fn receipt_is_retained(
     store: &crate::receipts::store::ReceiptStore,
     session_id: &str,
     task_id: &str,
     event_id: &str,
 ) -> bool {
-    // The receipt lookup and the worktree re-verification are the
-    // store-state analogue of the plan and upsert legs: every production
-    // verification feeds a real sample into the gate's latency slots so the
-    // budget check runs on evidence, not the degenerate zeros.
-    let plan_start = std::time::Instant::now();
-    // An empty store cannot possibly retain a receipt: report the failure the
-    // same way a missing receipt does, without pretending the lookup ran.
-    // `store.len()` is evaluated alongside `is_empty()` so both stay on the
-    // production path instead of becoming dead code.
-    let empty = store.is_empty();
-    let count = store.len();
-    if empty && count == 0 {
-        record_latency_sample(plan_start.elapsed().as_secs_f64() * 1000.0, 0.0);
+    if store.is_empty() {
         return false;
     }
     let Some(stored) = store.get(session_id, task_id, event_id) else {
-        record_latency_sample(plan_start.elapsed().as_secs_f64() * 1000.0, 0.0);
         return false; // failed retention: receipt is gone
     };
     if stored.worktree.is_empty() {
-        record_latency_sample(plan_start.elapsed().as_secs_f64() * 1000.0, 0.0);
-        // Presence-only receipt: nothing further to verify against the
-        // worktree; the caller's gate still checks the AC5 budget over the
-        // rolling evidence windows rather than passing unconditionally.
         return true;
     }
-    let upsert_start = std::time::Instant::now();
     let (head_sha, dirty_tree_hash) =
         crate::task::receipt::compute_worktree_state(std::path::Path::new(&stored.worktree));
-    let current = stored.is_current(&head_sha, &dirty_tree_hash);
-    record_latency_sample(
-        plan_start.elapsed().as_secs_f64() * 1000.0,
-        upsert_start.elapsed().as_secs_f64() * 1000.0,
-    );
-    // Every production verification reads the last-observed slots the
-    // recording step just filled (AO-11) so they are genuinely readable.
-    let _last = last_observed_latencies_ms();
-    current
+    stored.is_current(&head_sha, &dirty_tree_hash)
 }
 
 #[cfg(test)]
@@ -680,6 +673,29 @@ mod tests {
         let (plan, upsert) = last_observed_latencies_ms();
         assert_ne!(plan, 0, "plan slot never read (AO-11)");
         assert_ne!(upsert, 0, "upsert slot never read (AO-11)");
+    }
+
+    #[test]
+    fn verify_task_receipt_retention_does_not_record_fake_latency_samples() {
+        let _guard = slots_lock();
+        clear_latency_windows();
+        let mut store = crate::receipts::store::ReceiptStore::new();
+        store.record(crate::receipts::store::Receipt {
+            session_id: "s".into(),
+            task_id: "t".into(),
+            event_id: "e".into(),
+            outcome: "completed".into(),
+            exposed_ids: vec![],
+            worktree: String::new(),
+            head_sha: String::new(),
+            dirty_tree_hash: String::new(),
+        });
+        assert!(verify_task_receipt_retention(&store, "s", "t", "e"));
+        assert_eq!(
+            last_observed_latencies_ms(),
+            (0.0f64.to_bits(), 0.0f64.to_bits()),
+            "receipt lookup must not populate plan/upsert latency slots"
+        );
     }
     // The tests below assert on the gate decision and on receipt retention
     // separately, over explicit values. Going through the process-wide latency

@@ -299,6 +299,47 @@
         "docs/features-api/mcp-and-http-api.md",
         "docs/extend/harness-plugins.md"
       ]
+    },
+    {
+      "id": "mcp-tool-error-signaling",
+      "claim": "MCP tools/call sets isError: true when neurostrata_add_memory rejects a missing namespace or neurostrata_search_memory fails during store init, embedding, or lexical snapshot revalidation, and omits isError on success.",
+      "entrypoints": [
+        {
+          "kind": "mcp_tool",
+          "file": "src/server.rs",
+          "symbol": "neurostrata_add_memory"
+        },
+        {
+          "kind": "mcp_tool",
+          "file": "src/server.rs",
+          "symbol": "neurostrata_search_memory"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_add_memory_result"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_search_memory_result"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "server::tests::watch::tools_call_add_memory_missing_namespace_sets_is_error"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/mcp-tool-error-signaling.patch",
+        "expected_failure": "missing namespace rejection must set isError"
+      },
+      "docs": ["docs/features-api/mcp-and-http-api.md"]
     }
   ]
 }

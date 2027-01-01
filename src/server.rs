@@ -410,6 +410,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
             // and the error must surface as a -32603, not as a success
             // payload containing an error string.
             let mut error_response: Option<Value> = None;
+            let mut is_error = false;
             // Spec §6 R6.2: latency is measured around the real dispatch and
             // read only AFTER the handler returns.
             let dispatch_started = std::time::Instant::now();
@@ -451,22 +452,48 @@ async fn _with_watch_inner(call: McpCall) -> Value {
 
                     match name {
                         "neurostrata_list_namespaces" => {
-                            result_text =
-                                crate::handlers::memory::handle_list_namespaces(store.clone())
-                                    .await;
+                            match crate::handlers::memory::handle_list_namespaces_result(
+                                store.clone(),
+                            )
+                            .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_add_memory" => {
-                            result_text = handle_add_memory(
+                            match handle_add_memory_result(
                                 arguments,
                                 emb.clone(),
                                 store.clone(),
                                 deduplication_checker.clone(),
                                 bus.clone(),
                             )
-                            .await;
+                            .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_get_memory" => {
-                            result_text = handle_get_memory(arguments, store.clone()).await;
+                            match crate::handlers::memory::handle_get_memory_result(
+                                arguments,
+                                store.clone(),
+                            )
+                            .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_get_snapshot" => {
                             match get_snapshot_with_delivery(
@@ -518,17 +545,21 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
                             if crate::traits::is_reserved_ingest_destination(ns_raw) {
+                                is_error = true;
                                 result_text = format!(
                                     "Error: ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
                                     ns_raw
                                 );
                             } else if scip_path.is_empty() {
+                                is_error = true;
                                 result_text = "Error: scip_path is required".to_string();
                             } else if let Err(e) = check_namespace_arg(ns_raw) {
+                                is_error = true;
                                 result_text = e;
                             } else {
                                 let ns = resolve_namespace(&store, ns_raw).await;
                                 if crate::traits::is_reserved_ingest_destination(&ns) {
+                                    is_error = true;
                                     result_text = format!(
                                         "Error: ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
                                         ns
@@ -546,6 +577,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                                 .unwrap_or_else(|_| format!("{:?}", report));
                                         }
                                         Err(e) => {
+                                            is_error = true;
                                             result_text =
                                                 format!("Error ingesting SCIP index: {e}");
                                         }
@@ -558,36 +590,83 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 handle_ingest_bounded(&arguments, emb.clone(), store.clone()).await;
                         }
                         "neurostrata_search_memory" => {
-                            result_text =
-                                handle_search_memory(arguments, emb.clone(), store.clone()).await;
+                            match handle_search_memory_result(arguments, emb.clone(), store.clone())
+                                .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_rebuild_lexical_index" => {
-                            result_text =
-                                handle_rebuild_lexical_index(arguments, store.clone()).await;
+                            match handle_rebuild_lexical_index_result(arguments, store.clone())
+                                .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_rebuild_communities" => {
-                            result_text =
-                                handle_rebuild_communities(arguments, emb.clone(), store.clone())
-                                    .await;
+                            match handle_rebuild_communities_result(
+                                arguments,
+                                emb.clone(),
+                                store.clone(),
+                            )
+                            .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_find_duplicate_candidates" => {
-                            result_text =
-                                handle_find_duplicate_candidates(arguments, store.clone()).await;
+                            match handle_find_duplicate_candidates_result(arguments, store.clone())
+                                .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_memories_for_file" => {
                             result_text = handle_memories_for_file(arguments, store.clone()).await;
+                            is_error = result_text.starts_with("ERROR [")
+                                || result_text.starts_with("Missing 'path'")
+                                || serde_json::from_str::<Value>(&result_text).is_ok_and(|v| {
+                                    v.get("status").and_then(Value::as_str) == Some("failed")
+                                });
                         }
                         "neurostrata_related" => {
                             result_text = handle_related(arguments, store.clone()).await;
+                            is_error = result_text.starts_with("ERROR [")
+                                || result_text.starts_with("Missing 'id'")
+                                || serde_json::from_str::<Value>(&result_text)
+                                    .is_ok_and(|v| v.get("error").is_some());
                         }
                         "neurostrata_supersede_memory" => {
-                            result_text = handle_supersede_memory(
+                            match handle_supersede_memory_result(
                                 arguments,
                                 emb.clone(),
                                 store.clone(),
                                 bus.clone(),
                             )
-                            .await;
+                            .await
+                            {
+                                Ok(text) => result_text = text,
+                                Err(text) => {
+                                    is_error = true;
+                                    result_text = text;
+                                }
+                            }
                         }
                         "neurostrata_procedure_perform" => {
                             result_text = crate::tools::procedure::handle_procedure_perform(
@@ -845,6 +924,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                     .to_string();
                                 }
                                 Err(e) => {
+                                    is_error = true;
                                     result_text = serde_json::json!({"ok": false, "error": crate::server::annotate_daemon_memory_error(&format!("{}", e))}).to_string();
                                 }
                             }
@@ -952,10 +1032,12 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                         .to_string();
                                     }
                                     Err(e) => {
+                                        is_error = true;
                                         result_text = format!("Error unwatching: {}", e);
                                     }
                                 }
                             } else {
+                                is_error = true;
                                 result_text = "Error: watch service not available.".to_string();
                             }
                         }
@@ -966,6 +1048,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 result_text = serde_json::to_string_pretty(&report)
                                     .unwrap_or_else(|_| format!("{:?}", report));
                             } else {
+                                is_error = true;
                                 result_text = "Error: watch service not available.".to_string();
                             }
                         }
@@ -1010,8 +1093,29 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                             result_text = reply.to_string();
                         }
                         _ => {
+                            is_error = true;
                             result_text = format!("Unknown tool: {}", name);
                         }
+                    }
+
+                    if !is_error
+                        && error_response.is_none()
+                        && !matches!(
+                            name,
+                            "neurostrata_list_namespaces"
+                                | "neurostrata_add_memory"
+                                | "neurostrata_get_memory"
+                                | "neurostrata_get_snapshot"
+                                | "neurostrata_search_memory"
+                                | "neurostrata_rebuild_lexical_index"
+                                | "neurostrata_rebuild_communities"
+                                | "neurostrata_find_duplicate_candidates"
+                                | "neurostrata_supersede_memory"
+                                | "neurostrata_task_complete"
+                                | "neurostrata_session_report"
+                        )
+                    {
+                        is_error = tool_reply_indicates_error(&result_text);
                     }
 
                     // Spec §6 R6: record ONE post-dispatch receipt for every
@@ -1250,9 +1354,12 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     ])
                 }
             };
-            let result = serde_json::json!({
+            let mut result = serde_json::json!({
                 "content": content
             });
+            if is_error {
+                result["isError"] = serde_json::json!(true);
+            }
             serde_json::to_value(JsonRpcResponse::success(id.clone(), result)).unwrap_or_else(|e| {
                 serde_json::json!({
                     "jsonrpc": "2.0",
@@ -1275,6 +1382,41 @@ async fn _with_watch_inner(call: McpCall) -> Value {
         ))
         .unwrap_or_else(|_| serde_json::json!({})),
     }
+}
+
+/// Shared fallback MCP error classifier for tool handlers that still return
+/// `String` rather than `Result<String, String>`. Matches structured JSON
+/// error envelopes (`"ok": false`, `"status": "failed"|"error"`, or a
+/// non-null top-level `"error"` when `"ok"` is not `true`) and plain-text
+/// error prefixes emitted by task/memory/mesh handlers.
+fn tool_reply_indicates_error(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            if map.get("ok").and_then(Value::as_bool) == Some(false) {
+                return true;
+            }
+            if matches!(
+                map.get("status").and_then(Value::as_str),
+                Some("failed") | Some("error")
+            ) {
+                return true;
+            }
+            if map.get("ok").and_then(Value::as_bool) != Some(true)
+                && map.get("error").is_some_and(|e| !e.is_null())
+            {
+                return true;
+            }
+            return false;
+        }
+    }
+    trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("ERROR [")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("Error ")
+        || trimmed.starts_with("BLOCKED (")
+        || trimmed.starts_with("Failed to ")
+        || trimmed.starts_with("error:")
 }
 
 /// Pointer-read operations whose caller-facing output exposes data-pointer
@@ -1982,6 +2124,7 @@ async fn handle_context_plan(
     if let Err(reason) = req.policy.enforce() {
         return serde_json::json!({"ok": false, "error": reason}).to_string();
     }
+    let plan_started = std::time::Instant::now();
     let plan = service.plan_with_items(&req, governing, items, budget, max_items);
     let mut plan = plan;
     plan.truncation |= governing_cut;
@@ -1992,6 +2135,10 @@ async fn handle_context_plan(
     // `Degradation::Supported`: the plan served only part of the request.
     if had_backend_error {
         plan.degradation = crate::context::model::Degradation::Partial;
+    } else {
+        crate::retention::gate::record_plan_latency_ms(
+            plan_started.elapsed().as_secs_f64() * 1000.0,
+        );
     }
     if format == "text" {
         render_plan_text(&plan)
@@ -6820,6 +6967,46 @@ pub(crate) async fn embed_dedup_and_upsert(
 // (bead neurostrata-3fi.6.4). The store now marks itself dirty and the daemon's
 // background task does the flushing, which is also what runs at shutdown.
 
+fn gliner_bundle_verified(
+    bundle_dir: &std::path::Path,
+    expected_sha: Option<&str>,
+    allow_unverified: Option<&str>,
+) -> bool {
+    match expected_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(expected_sha) => match crate::gliner::verify_bundle_sha256(bundle_dir, expected_sha) {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::warn!(
+                    bundle_dir = %bundle_dir.display(),
+                    "GLiNER bundle fails its provisioned SHA-256; skipping load"
+                );
+                false
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    bundle_dir = %bundle_dir.display(),
+                    "GLiNER bundle SHA-256 verification failed; skipping load"
+                );
+                false
+            }
+        },
+        None => {
+            let allowed = allow_unverified
+                .map(str::trim)
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if !allowed {
+                tracing::warn!(
+                    bundle_dir = %bundle_dir.display(),
+                    "NEUROSTRATA_GLINER_SHA256 is unset; refusing unverified GLiNER bundle load (set NEUROSTRATA_GLINER_ALLOW_UNVERIFIED=1 to opt in)"
+                );
+            }
+            allowed
+        }
+    }
+}
+
+#[cfg(test)]
 async fn handle_add_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
@@ -6827,28 +7014,38 @@ async fn handle_add_memory(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<ThalamicBus>,
 ) -> String {
+    handle_add_memory_result(arguments, emb, store, deduplication_checker, bus)
+        .await
+        .unwrap_or_else(|e| e)
+}
+
+async fn handle_add_memory_result(
+    arguments: Value,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    bus: Arc<ThalamicBus>,
+) -> Result<String, String> {
     let content = match arguments.get("content").and_then(|c| c.as_str()) {
         Some(c) => c,
-        None => return "Missing 'content' parameter.".to_string(),
+        None => return Err("Missing 'content' parameter.".to_string()),
     };
 
     let namespace = match arguments.get("namespace").and_then(|n| n.as_str()) {
         Some(n) => n,
-        None => return "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace. NEVER default to 'global' unless instructed.".to_string(),
+        None => return Err("ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace. NEVER default to 'global' unless instructed.".to_string()),
     };
     // Format validation must precede any store access: resolve_namespace lists
     // the catalog, so a rejected namespace would otherwise reach the store.
     if let Err(e) = crate::domain::validate_namespace(namespace) {
-        return e.to_string();
+        return Err(e.to_string());
     }
     if let Some(id) = arguments.get("id").and_then(|v| v.as_str()) {
         if let Err(e) = crate::domain::validate_id(id) {
-            return e.to_string();
+            return Err(e.to_string());
         }
     }
-    if let Err(e) = check_namespace_arg(namespace) {
-        return e;
-    }
+    check_namespace_arg(namespace)?;
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
     // The reply names stored rows only when this principal may read them.
@@ -6871,13 +7068,16 @@ async fn handle_add_memory(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if !create_new_namespace {
-                    return format!(
+                    return Err(format!(
                         "ERROR: No .NeuroStrata directory found at {}. This indicates the project does not have a designated context/namespace yet. Do NOT guess the namespace. Ask the user if they want to initialize this directory as a new context, and if so, call this tool again with create_new_namespace=true.",
                         project_root
-                    );
+                    ));
                 } else {
                     if let Err(e) = tokio::fs::create_dir_all(&ns_dir).await {
-                        return format!("ERROR: Failed to create .NeuroStrata directory: {}", e);
+                        return Err(format!(
+                            "ERROR: Failed to create .NeuroStrata directory: {}",
+                            e
+                        ));
                     }
                 }
             }
@@ -6899,7 +7099,7 @@ async fn handle_add_memory(
     if user_id == "auto-ingestor" {
         // Directory ingestion deletes every row owned by this user_id before it
         // rebuilds, so a memory stored under it would vanish on the next ingest.
-        return "ERROR: 'auto-ingestor' is reserved for directory ingestion, and memories stored under it are deleted by the next ingest. Please use a different user_id.".to_string();
+        return Err("ERROR: 'auto-ingestor' is reserved for directory ingestion, and memories stored under it are deleted by the next ingest. Please use a different user_id.".to_string());
     }
     let agent_name = arguments
         .get("agent_name")
@@ -6915,12 +7115,12 @@ async fn handle_add_memory(
     // Validate metadata shape: must be a JSON object. Legacy scalar/string
     // metadata silently produced success with no lineage stamps on supersede.
     if !metadata.is_object() {
-        return "ERROR: 'metadata' must be a JSON object (key-value map), not a string, array, or null. Legacy scalar metadata is no longer accepted; wrap it in an object.".to_string();
+        return Err("ERROR: 'metadata' must be a JSON object (key-value map), not a string, array, or null. Legacy scalar metadata is no longer accepted; wrap it in an object.".to_string());
     }
 
     // Secret scan: content + metadata (recursive) before any processing.
     if let Some(rejection) = crate::secrets::scan_entry_point(content, &metadata, "add_memory") {
-        return rejection.to_string();
+        return Err(rejection.to_string());
     }
 
     // Caller-supplied exact_edge_targets/vault_source/_ns_trusted_vault_import
@@ -7012,14 +7212,14 @@ async fn handle_add_memory(
             .iter()
             .any(|w| w.is_strict_failure(false))
     {
-        return format!(
+        return Err(format!(
             "ERROR [MULTIMODAL]: strict attachment validation failed: {}",
             multimodal_warnings
                 .iter()
                 .map(|w| w.to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
+        ));
     }
 
     // Honour an unambiguous Governs line in the prose (guinea-pig Option 2):
@@ -7079,30 +7279,13 @@ async fn handle_add_memory(
         let bundle_dir = std::env::var("NEUROSTRATA_GLINER_BUNDLE_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("artifacts/gliner-bundle"));
-        let verified = match std::env::var("NEUROSTRATA_GLINER_SHA256") {
-            Ok(expected_sha) => {
-                match crate::gliner::verify_bundle_sha256(&bundle_dir, &expected_sha) {
-                    Ok(true) => true,
-                    Ok(false) => {
-                        tracing::warn!(
-                            bundle_dir = %bundle_dir.display(),
-                            "GLiNER bundle fails its provisioned SHA-256; skipping load"
-                        );
-                        false
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            bundle_dir = %bundle_dir.display(),
-                            "GLiNER bundle SHA-256 verification failed; skipping load"
-                        );
-                        false
-                    }
-                }
-            }
-            // No expected hash provisioned: nothing to verify against.
-            Err(_) => true,
-        };
+        let expected_sha = std::env::var("NEUROSTRATA_GLINER_SHA256").ok();
+        let allow_unverified = std::env::var("NEUROSTRATA_GLINER_ALLOW_UNVERIFIED").ok();
+        let verified = gliner_bundle_verified(
+            &bundle_dir,
+            expected_sha.as_deref(),
+            allow_unverified.as_deref(),
+        );
         let cands = if verified {
             match crate::gliner::GlinerEngine::load(&bundle_dir) {
                 Ok(engine) => engine.extract(content, &["ENTITY"]),
@@ -7126,10 +7309,10 @@ async fn handle_add_memory(
 
     if let Ok(existing_namespaces) = store.list_namespaces().await {
         if !existing_namespaces.contains(&namespace.to_string()) && !create_new_namespace {
-            return format!(
+            return Err(format!(
                 "Error: Namespace '{}' does not exist. SYSTEM ALERT: Your agent overconfidence and inaccuracy score has been flagged and degraded by the telemetry monitor. You MUST use `neurostrata_list_namespaces` to check existing project names before guessing. Existing namespaces are: {:?}. If you are absolutely certain this is a brand new project, you must explicitly pass `create_new_namespace: true` to bypass this lock.",
                 namespace, existing_namespaces
-            );
+            ));
         }
 
         // The acceptance decision precedes any registry write. A rejection
@@ -7143,7 +7326,7 @@ async fn handle_add_memory(
                     registry_cache = check.cache;
                     check_warning = check.warning;
                 }
-                Err(rejection) => return rejection,
+                Err(rejection) => return Err(rejection),
             }
         }
 
@@ -7164,7 +7347,7 @@ async fn handle_add_memory(
             .unwrap_or(false)
         {
             if let Err(violations) = crate::rdf::shacl::enforce(&payload) {
-                return format!("ERROR [SHACL]: {:?}", violations);
+                return Err(format!("ERROR [SHACL]: {:?}", violations));
             }
         }
         let include_rdf_projection = arguments
@@ -7176,6 +7359,7 @@ async fn handle_add_memory(
         // only knows after the call. Clone now, project in the Ok arm.
         let payload_for_projection = include_rdf_projection.then(|| payload.clone());
 
+        let upsert_started = std::time::Instant::now();
         match embed_dedup_and_upsert(
             &store,
             &emb,
@@ -7187,6 +7371,11 @@ async fn handle_add_memory(
         .await
         {
             Ok(report) => {
+                if report.upsert.is_some() {
+                    crate::retention::gate::record_upsert_latency_ms(
+                        upsert_started.elapsed().as_secs_f64() * 1000.0,
+                    );
+                }
                 use crate::judgment::policy::DedupDecision;
                 let upsert = report.upsert.clone();
                 let linked_id = report.linked_existing_id.clone();
@@ -7268,9 +7457,9 @@ async fn handle_add_memory(
                                 } else {
                                     "Found an exact copy of existing memory"
                                 };
-                                return format!(
+                                return Err(format!(
                                     "{reuse_claim}{named}, but its durable sync record failed: {err}. Nothing new was stored; retry after the outbox is healthy."
-                                );
+                                ));
                             }
                         }
                     }
@@ -7336,16 +7525,16 @@ async fn handle_add_memory(
                                     report.missing_task_ids.join(", ")
                                 ));
                             }
-                            msg
+                            Ok(msg)
                         }
-                        DedupDecision::BlockedExact => format!(
+                        DedupDecision::BlockedExact => Err(format!(
                             "Potential duplicate detected: Memory is similar to an existing memory. {exact_match}"
-                        ),
-                        DedupDecision::BlockedModel => format!(
+                        )),
+                        DedupDecision::BlockedModel => Err(format!(
                             "Blocked by promoted model.{}",
                             model_match
-                        ),
-                        _ => "Memory was not written.".to_string(),
+                        )),
+                        _ => Err("Memory was not written.".to_string()),
                     };
                 };
                 crate::task::refresh_session_file_after_memory_mutation(
@@ -7368,10 +7557,10 @@ async fn handle_add_memory(
                     )
                     .await
                 {
-                    return format!(
+                    return Err(format!(
                         "Stored memory {} in namespace {}, but its durable event record failed: {}. The write is not confirmed; the mesh may not see this memory until a later mutation or reconciliation.",
                         upsert.id, namespace, err
-                    );
+                    ));
                 }
                 let mut msg = format!("Successfully added memory for namespace: {}", namespace);
                 msg.push_str(&format!("\nMemory ID: {}", upsert.id));
@@ -7489,12 +7678,12 @@ async fn handle_add_memory(
                         ),
                     ));
                 }
-                msg
+                Ok(msg)
             }
-            Err(e) => e,
+            Err(e) => Err(e),
         }
     } else {
-        "Failed to verify existing namespaces.".to_string()
+        Err("Failed to verify existing namespaces.".to_string())
     }
 }
 
@@ -8748,11 +8937,17 @@ async fn get_snapshot_reading_with_delivery(
         None => (None, None),
     };
     let now_ts = chrono::Utc::now().timestamp();
-    let mut doctor_state: serde_json::Value = reg_payload_opt
+    let doctor_state_raw: serde_json::Value = reg_payload_opt
         .as_ref()
         .and_then(|p| p.metadata.get("doctor_state"))
         .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
+        .unwrap_or(serde_json::Value::Null);
+    let doctor_state_malformed = !doctor_state_raw.is_null() && !doctor_state_raw.is_object();
+    let doctor_state: serde_json::Value = if doctor_state_raw.is_object() {
+        doctor_state_raw.clone()
+    } else {
+        serde_json::json!({})
+    };
     let session_counter = doctor_state
         .get("session_counter")
         .and_then(|v| v.as_i64())
@@ -8889,7 +9084,7 @@ async fn get_snapshot_reading_with_delivery(
         let rows: Option<&[SearchResult]> = doctor_rows_vec.as_deref();
         let targets = match (rows, doctor_active_generations.as_ref()) {
             (Some(rows), Some(active_generations)) => {
-                crate::diagnostic::classify::classify_namespace_targets(
+                crate::diagnostic::classify::classify_normalizable_namespace_targets(
                     namespace,
                     rows,
                     active_generations,
@@ -9046,17 +9241,45 @@ async fn get_snapshot_reading_with_delivery(
         }
     }
 
-    // Update doctor_state.
-    doctor_state["session_counter"] = serde_json::json!(session_counter);
-    if doctor_ran {
-        apply_doctor_version(&mut doctor_state, current_version, hygiene_ok);
-        doctor_state["last_run_ts"] = serde_json::json!(now_ts);
-        doctor_state["configured_wires"] = serde_json::json!(crate::task::wiring::known_wire_ids());
-        doctor_state["configured_fires_on"] =
-            serde_json::json!(crate::task::wiring::VALID_FIRES_ON);
-    }
-    if !doctor_read_failed && reg_vec_opt.is_some() && reg_payload_opt.is_some() {
-        crate::registry::write_doctor_state(&store, namespace, doctor_state).await;
+    if doctor_state_malformed {
+        let notice = "DOCTOR REPORT:\n  doctor_state is not an object; preserving it untouched.";
+        doctor_report = Some(match doctor_report {
+            Some(existing) => {
+                format!("{existing}\n  doctor_state is not an object; preserving it untouched.")
+            }
+            None => notice.to_string(),
+        });
+    } else if !doctor_read_failed && reg_vec_opt.is_some() && reg_payload_opt.is_some() {
+        // Merge only the fields this snapshot updated so an interleaved
+        // task_setup write keeps its recorded wires/triggers (#1066).
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "session_counter".to_string(),
+            serde_json::json!(session_counter),
+        );
+        if doctor_ran {
+            let mut version_patch = serde_json::json!({});
+            apply_doctor_version(&mut version_patch, current_version, hygiene_ok);
+            if let Some(v) = version_patch.get("last_run_version") {
+                fields.insert("last_run_version".to_string(), v.clone());
+            }
+            fields.insert("last_run_ts".to_string(), serde_json::json!(now_ts));
+            fields.insert(
+                "configured_wires".to_string(),
+                serde_json::json!(crate::task::wiring::known_wire_ids()),
+            );
+            fields.insert(
+                "configured_fires_on".to_string(),
+                serde_json::json!(crate::task::wiring::VALID_FIRES_ON),
+            );
+        }
+        if let Err(e) = crate::registry::merge_doctor_state_fields(&store, namespace, fields).await
+        {
+            tracing::warn!(
+                "snapshot doctor_state merge skipped for '{namespace}': {}",
+                e.error
+            );
+        }
     }
 
     // Communities (N) section (§5.6): partition community_summary out of all_memories,
@@ -13103,12 +13326,9 @@ pub(crate) async fn handle_export_wasm_snapshot(
         }
     }
     serde_json::json!({
-        "ok": true,
-        "namespace": namespace,
-        "doc_count": 0,
-        "edge_count": 0,
-        "docs": [],
-        "edges": [],
+        "ok": false,
+        "unsupported": true,
+        "error": "export_wasm_snapshot requires LadybugStore backend",
     })
     .to_string()
 }
@@ -13365,27 +13585,43 @@ async fn handle_domain_registry(
 /// were destructive rewrites, and `/edit` additionally kept the old embedding.
 /// This is the writing half. It adds rather than overwrites, so it is reachable
 /// over MCP where edit, delete and move are not.
+#[cfg(test)]
 async fn handle_supersede_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
     bus: Arc<ThalamicBus>,
 ) -> String {
+    match handle_supersede_memory_result(arguments, emb, store, bus).await {
+        Ok(text) | Err(text) => text,
+    }
+}
+
+async fn handle_supersede_memory_result(
+    arguments: Value,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+    bus: Arc<ThalamicBus>,
+) -> Result<String, String> {
     let id = match arguments.get("id").and_then(|v| v.as_str()) {
         Some(i) => i,
         None => {
-            return "Missing 'id' parameter: supersede needs the memory it replaces.".to_string();
+            return Err(
+                "Missing 'id' parameter: supersede needs the memory it replaces.".to_string(),
+            );
         }
     };
     let content = match arguments.get("content").and_then(|c| c.as_str()) {
         Some(c) => c,
         None => {
-            return "Missing 'content' parameter: supersede needs the corrected text.".to_string();
+            return Err(
+                "Missing 'content' parameter: supersede needs the corrected text.".to_string(),
+            );
         }
     };
     let namespace = match arguments.get("namespace").and_then(|n| n.as_str()) {
         Some(n) => n,
-        None => return "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace.".to_string(),
+        None => return Err("ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace.".to_string()),
     };
 
     // WHY the memory is wrong. Whitespace is not a reason: it would satisfy a
@@ -13412,7 +13648,7 @@ async fn handle_supersede_memory(
     if let Some(rejection) =
         crate::secrets::scan_entry_point(content, &serde_json::json!({}), "supersede_memory")
     {
-        return rejection.to_string();
+        return Err(rejection.to_string());
     }
     // The reason and the source land in stored metadata; a secret in either is
     // as permanent as one in the content. An object-valued source is scanned
@@ -13430,18 +13666,16 @@ async fn handle_supersede_memory(
         if let Some(rejection) =
             crate::secrets::scan_entry_point(&extra, &serde_json::json!({}), "supersede_memory")
         {
-            return rejection.to_string();
+            return Err(rejection.to_string());
         }
     }
 
-    if let Err(e) = check_namespace_arg(namespace) {
-        return e;
-    }
+    check_namespace_arg(namespace)?;
     // The id names the row this call will read, replace and retire, so it is
     // checked before resolve_namespace consults the catalog. Reads tolerate the
     // bare file paths earlier releases persisted; new writes stay strict.
     if let Err(e) = crate::domain::validate_id_for_read(id) {
-        return e.to_string();
+        return Err(e.to_string());
     }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
@@ -13449,7 +13683,7 @@ async fn handle_supersede_memory(
     // foreign-prefixed id stored its replacement here and only then failed the
     // retirement lookup, leaving an orphaned successor in the wrong stratum.
     if let Err(e) = crate::domain::validate_id_for_namespace(id, namespace) {
-        return e.to_string();
+        return Err(e.to_string());
     }
     let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
 
@@ -13461,7 +13695,7 @@ async fn handle_supersede_memory(
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     {
-        return "ERROR [GLOBAL]: Refusing to supersede a memory in the machine-wide 'global' namespace. Rules there apply to every project on this machine. Pass allow_global=true only if you are certain, or supersede the project-local rule instead.".to_string();
+        return Err("ERROR [GLOBAL]: Refusing to supersede a memory in the machine-wide 'global' namespace. Rules there apply to every project on this machine. Pass allow_global=true only if you are certain, or supersede the project-local rule instead.".to_string());
     }
 
     let mut task_locks = match crate::task::lock_task_supersede(
@@ -13470,14 +13704,19 @@ async fn handle_supersede_memory(
     .await
     {
         Ok(locks) => locks,
-        Err(e) => return e,
+        Err(e) => return Err(e),
     };
 
     let (old_id, old_vector, mut old_payload) =
         match lookup_effective_row(store.as_ref(), namespace, id).await {
             Ok(Some((effective, vector, payload))) => (effective, vector, payload),
-            Ok(None) => return format!("No memory with id {} in namespace {}.", id, namespace),
-            Err(e) => return format!("Failed to read memory {}: {}", id, e),
+            Ok(None) => {
+                return Err(format!(
+                    "No memory with id {} in namespace {}.",
+                    id, namespace
+                ))
+            }
+            Err(e) => return Err(format!("Failed to read memory {}: {}", id, e)),
         };
     // A row that carries an access list is writable only by a principal the
     // list admits. The refusal is the exact sentence a missing row gets, and
@@ -13485,10 +13724,13 @@ async fn handle_supersede_memory(
     if crate::rebac::has_access_list(&old_payload.metadata)
         && !crate::rebac::can_write_memory(&principal, &old_payload.user_id, &old_payload.metadata)
     {
-        return format!("No memory with id {} in namespace {}.", id, namespace);
+        return Err(format!(
+            "No memory with id {} in namespace {}.",
+            id, namespace
+        ));
     }
     if let Some(changed) = crate::task::refuse_other_row(task_locks.as_ref(), &old_id, id) {
-        return changed;
+        return Err(changed);
     }
     let id = old_id.as_str();
 
@@ -13496,10 +13738,10 @@ async fn handle_supersede_memory(
     // metadata silently produced success with no stamps, leaving the original
     // active and invisible to the replacement chain.
     if !old_payload.metadata.is_object() {
-        return format!(
+        return Err(format!(
             "Memory {} has legacy-shaped metadata (not a JSON object) and cannot be superseded automatically. Edit it via CLI or re-add it with object metadata first.",
             id
-        );
+        ));
     }
 
     // A task's parent is task structure, not editable text: copying a caller's
@@ -13510,10 +13752,10 @@ async fn handle_supersede_memory(
             .get("contained_by")
             .is_some_and(|value| !value.is_null())
     {
-        return format!(
+        return Err(format!(
             "ERROR: neurostrata_supersede_memory cannot change a task's parent: call neurostrata_task_update on {} with parent_id instead.",
             id
-        );
+        ));
     }
 
     // Refuse a row that is already retired: an expiry at or before now, or a
@@ -13543,20 +13785,20 @@ async fn handle_supersede_memory(
             )
             .await
         {
-            return format!(
+            return Err(format!(
                 "Memory {} was already superseded, but the retry's durable sync record failed: {}. The row is unchanged; retry after the outbox is healthy.",
                 id, err
-            );
+            ));
         }
-        return format!(
+        return Err(format!(
             "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
             id
-        );
+        ));
     }
     // Every other reason the task locks were not taken is refused above, so a
     // live task without them became one between the two reads.
     if old_payload.memory_type == "task" && task_locks.is_none() {
-        return crate::task::changed_while_read(id);
+        return Err(crate::task::changed_while_read(id));
     }
 
     // Capture any future expiry to transfer to the replacement, keeping the
@@ -13750,10 +13992,10 @@ async fn handle_supersede_memory(
         // The whole point of superseding rather than editing: the new text gets
         // its own embedding, so search stops matching the words we replaced.
         Err(e) => {
-            return format!(
+            return Err(format!(
                 "Failed to embed the new content, nothing was changed: {}",
                 e
-            );
+            ));
         }
     };
 
@@ -13780,10 +14022,10 @@ async fn handle_supersede_memory(
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
         Err(e) => {
-            return format!(
+            return Err(format!(
                 "Failed to store the replacement, nothing was changed: {}",
                 e
-            );
+            ));
         }
     };
 
@@ -13800,33 +14042,33 @@ async fn handle_supersede_memory(
                 // a third repair write cannot tell which side is stale -- so
                 // the successor written here is left in place, orphaned and
                 // named, for the caller to retire deliberately.
-                return format!(
+                return Err(format!(
                     "Memory {} was modified concurrently by another supersede (orphaned successor: {}). Retry if needed.",
                     id, new_id
-                );
+                ));
             }
             // Also verify the metadata object shape hasn't changed under us.
             if !re_read.metadata.is_object() {
-                return format!(
+                return Err(format!(
                     "Memory {} was modified concurrently and its metadata is no longer an object. Retry.",
                     id
-                );
+                ));
             }
             // Use the freshly-read metadata for the retirement stamp so we don't
             // overwrite a concurrent change to other fields.
             old_payload.metadata = re_read.metadata;
         }
         Ok(None) => {
-            return format!(
+            return Err(format!(
                 "Memory {} was deleted concurrently. The replacement {} was stored but the original could not be retired.",
                 id, new_id
-            );
+            ));
         }
         Err(e) => {
-            return format!(
+            return Err(format!(
                 "Failed to re-read memory {} for concurrency guard: {}. The replacement {} was stored but retirement could not be verified.",
                 id, e, new_id
-            );
+            ));
         }
     }
 
@@ -13844,19 +14086,19 @@ async fn handle_supersede_memory(
     // reject it, and the row is deleted before it is re-inserted -- so an empty
     // vector here destroys the history this whole call exists to preserve.
     if old_vector.len() != emb.dimensions() {
-        return format!(
+        return Err(format!(
             "Stored the replacement as {}, but refused to rewrite {}: its embedding read back as {} floats, expected {}. Both are active.",
             new_id,
             id,
             old_vector.len(),
             emb.dimensions()
-        );
+        ));
     }
     if let Err(e) = store.upsert(namespace, id, old_vector, old_payload).await {
-        return format!(
+        return Err(format!(
             "Stored the replacement as {}, but failed to retire {}: {}. Both are active; retire the old one from the GUI or CLI.",
             new_id, id, e
-        );
+        ));
     }
     // The retirement is written: later writes to the old row are refused as
     // replaced, so the rest of the reply needs neither lock.
@@ -13879,10 +14121,10 @@ async fn handle_supersede_memory(
         )
         .await
     {
-        return format!(
+        return Err(format!(
             "Superseded {} with {} in namespace {}, but the retirement's durable event record failed: {}. Both rows are stored; the mesh may not see the retirement until a later mutation or reconciliation.",
             id, new_id, namespace, err
-        );
+        ));
     }
 
     // Looked up after both writes, so the store's own live-row filter already
@@ -13981,7 +14223,7 @@ async fn handle_supersede_memory(
         lookup_error,
         SUPERSEDE_SIMILAR_INSTRUCTION,
     ));
-    report
+    Ok(report)
 }
 
 /// Nearness in meaning does not make two rows the same claim, and an opposite
@@ -14177,7 +14419,10 @@ fn similar_memories_lines(
     out
 }
 
-async fn handle_rebuild_lexical_index(arguments: Value, store: Arc<dyn VectorStore>) -> String {
+async fn handle_rebuild_lexical_index_result(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+) -> Result<String, String> {
     let engine = arguments
         .get("engine")
         .and_then(|v| v.as_str())
@@ -14191,52 +14436,54 @@ async fn handle_rebuild_lexical_index(arguments: Value, store: Arc<dyn VectorSto
             .downcast_ref::<crate::store::LadybugStore>()
         {
             return match ls.rebuild_tantivy_lexical(namespace.as_deref()).await {
-                Ok((documents, version)) => format!(
+                Ok((documents, version)) => Ok(format!(
                     "Rebuilt the Tantivy lexical index ({}): {} document(s) indexed{}.",
                     version,
                     documents,
                     namespace
                         .map(|ns| format!(" in namespace '{}'", ns))
                         .unwrap_or_default()
-                ),
-                Err(error) => format!("Failed to rebuild the Tantivy lexical index: {error}"),
+                )),
+                Err(error) => Err(format!(
+                    "Failed to rebuild the Tantivy lexical index: {error}"
+                )),
             };
         }
         return match store.rebuild_lexical_index(namespace.as_deref()).await {
-            Ok(documents) => format!(
+            Ok(documents) => Ok(format!(
                 "Rebuilt the in-house lexical index ({}): {} document(s) indexed{}.",
                 crate::lexical::INDEX_VERSION,
                 documents,
                 namespace
                     .map(|ns| format!(" in namespace '{}'", ns))
                     .unwrap_or_default()
-            ),
-            Err(error) => format!("Failed to rebuild the lexical index: {error}"),
+            )),
+            Err(error) => Err(format!("Failed to rebuild the lexical index: {error}")),
         };
     }
     if engine != "inhouse" {
-        return format!(
+        return Err(format!(
             "ERROR [ENGINE]: unknown lexical engine '{}'. Use 'inhouse' or 'tantivy'.",
             engine
-        );
+        ));
     }
     match store.rebuild_lexical_index(namespace.as_deref()).await {
-        Ok(documents) => format!(
+        Ok(documents) => Ok(format!(
             "Rebuilt the in-house lexical index: {} document(s) indexed{}.",
             documents,
             namespace
                 .map(|ns| format!(" in namespace '{}'", ns))
                 .unwrap_or_default()
-        ),
-        Err(error) => format!("Failed to rebuild the lexical index: {error}"),
+        )),
+        Err(error) => Err(format!("Failed to rebuild the lexical index: {error}")),
     }
 }
 
-async fn handle_rebuild_communities(
+async fn handle_rebuild_communities_result(
     arguments: Value,
     embedder: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
-) -> String {
+) -> Result<String, String> {
     use crate::community::{
         detect_communities_with_resolution_async, filter_structural_with_access_counts,
         COMMUNITY_STRUCTURAL_TYPES,
@@ -14245,11 +14492,9 @@ async fn handle_rebuild_communities(
 
     let namespace = match arguments.get("namespace").and_then(|n| n.as_str()) {
         Some(n) => n,
-        None => return "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace.".to_string(),
+        None => return Err("ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace.".to_string()),
     };
-    if let Err(e) = check_namespace_arg(namespace) {
-        return e;
-    }
+    check_namespace_arg(namespace)?;
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -14267,13 +14512,13 @@ async fn handle_rebuild_communities(
     // summaries. They are also excluded from the graph below.
     let existing_communities = match store.list(namespace, None, Some("community_summary")).await {
         Ok(rows) => rows,
-        Err(e) => return format!("Failed to list existing communities: {e}"),
+        Err(e) => return Err(format!("Failed to list existing communities: {e}")),
     };
 
     // List all memories in the namespace to build the graph.
     let all_memories = match store.list(namespace, None, None).await {
         Ok(rows) => rows,
-        Err(e) => return format!("Failed to list memories: {e}"),
+        Err(e) => return Err(format!("Failed to list memories: {e}")),
     };
 
     let now = chrono::Utc::now().timestamp();
@@ -14332,14 +14577,14 @@ async fn handle_rebuild_communities(
     }
 
     if node_ids.is_empty() {
-        return serde_json::json!({
+        return Ok(serde_json::json!({
             "communities_created": 0,
             "nodes_assigned": 0,
             "unassigned_nodes": 0,
             "modularity": 0.0,
             "communities": []
         })
-        .to_string();
+        .to_string());
     }
 
     // Run community detection (deterministic Leiden), with the quality value
@@ -14348,7 +14593,7 @@ async fn handle_rebuild_communities(
     // discarded.
     let detection = match detect_communities_with_resolution_async(edges, resolution).await {
         Ok(result) => result,
-        Err(e) => return format!("Community detection failed: {e}"),
+        Err(e) => return Err(format!("Community detection failed: {e}")),
     };
     let modularity = detection.quality;
 
@@ -14356,7 +14601,10 @@ async fn handle_rebuild_communities(
     // detect, before persist, or a partial failure leaves both generations.
     for row in &existing_communities {
         if let Err(e) = store.delete(namespace, &row.id).await {
-            return format!("Failed to delete community summary {}: {e}", row.id);
+            return Err(format!(
+                "Failed to delete community summary {}: {e}",
+                row.id
+            ));
         }
     }
 
@@ -14459,7 +14707,10 @@ async fn handle_rebuild_communities(
             .upsert(namespace, &summary_id, zero_vec, payload)
             .await
         {
-            return format!("Failed to upsert community summary {}: {e}", summary_id);
+            return Err(format!(
+                "Failed to upsert community summary {}: {e}",
+                summary_id
+            ));
         }
 
         community_results.push(serde_json::json!({
@@ -14486,25 +14737,33 @@ async fn handle_rebuild_communities(
 
     // Modularity comes from the Leiden run above (detect_communities_with_quality).
 
-    serde_json::json!({
+    Ok(serde_json::json!({
         "communities_created": communities_created,
         "nodes_assigned": nodes_assigned,
         "unassigned_nodes": unassigned_nodes,
         "modularity": modularity,
         "communities": community_results
     })
-    .to_string()
+    .to_string())
 }
 
+#[cfg(test)]
 async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn VectorStore>) -> String {
+    match handle_find_duplicate_candidates_result(arguments, store).await {
+        Ok(text) | Err(text) => text,
+    }
+}
+
+async fn handle_find_duplicate_candidates_result(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+) -> Result<String, String> {
     // Extract parameters with defaults and clamping
     let namespace = match arguments.get("namespace").and_then(|v| v.as_str()) {
         Some(n) => n,
-        None => return "ERROR [NAMESPACE]: 'namespace' is missing.".to_string(),
+        None => return Err("ERROR [NAMESPACE]: 'namespace' is missing.".to_string()),
     };
-    if let Err(e) = check_namespace_arg(namespace) {
-        return e;
-    }
+    check_namespace_arg(namespace)?;
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -14540,7 +14799,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
     excluded.extend(DUPLICATE_CANDIDATE_EXTRA_EXCLUDED_TYPES);
     let rows = match store.list_excluding_types(namespace, &excluded, &[]).await {
         Ok(rows) => rows,
-        Err(e) => return format!("Failed to list memories: {e}"),
+        Err(e) => return Err(format!("Failed to list memories: {e}")),
     };
     let now = chrono::Utc::now().timestamp();
     let mut eligible: Vec<SearchResult> = rows
@@ -14554,7 +14813,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
             "threshold": threshold,
             "candidates": []
         });
-        return empty_json.to_string();
+        return Ok(empty_json.to_string());
     }
 
     // Sorted by id, so each same-type pair is visited once as (smaller id, larger id)
@@ -14635,7 +14894,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         "threshold": threshold,
         "candidates": candidates
     });
-    result.to_string()
+    Ok(result.to_string())
 }
 
 /// Types find_duplicate_candidates leaves out beyond the shared duplicate-check
@@ -14934,34 +15193,43 @@ async fn revalidate_generic_lexical_snapshot_page(
     Ok(kept)
 }
 
+#[cfg(test)]
 async fn handle_search_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
+    handle_search_memory_result(arguments, emb, store)
+        .await
+        .unwrap_or_else(|e| e)
+}
+
+async fn handle_search_memory_result(
+    arguments: Value,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+) -> Result<String, String> {
     let query = match arguments.get("query").and_then(|q| q.as_str()) {
         Some(q) => q,
         None => {
-            return finalize_search_report(
+            return Err(finalize_search_report(
                 "Missing 'query' parameter.".to_string(),
                 &arguments,
                 &[],
-            );
+            ));
         }
     };
     let namespace = match arguments.get("namespace").and_then(|n| n.as_str()) {
         Some(n) => n,
         None => {
-            return finalize_search_report(
+            return Err(finalize_search_report(
                 "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace to search in.".to_string(),
                 &arguments,
                 &[],
-            )
+            ));
         }
     };
-    if let Err(e) = check_namespace_arg(namespace) {
-        return e;
-    }
+    check_namespace_arg(namespace)?;
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -14993,14 +15261,14 @@ async fn handle_search_memory(
         && search_mode != "lexical"
         && search_mode != "lexical-inhouse"
     {
-        return finalize_search_report(
+        return Err(finalize_search_report(
             format!(
                 "ERROR [MODE]: unknown search mode '{}'. Use 'hybrid' (default), 'vector', 'lexical', or 'lexical-inhouse'.",
                 search_mode
             ),
             &arguments,
             &[],
-        );
+        ));
     }
     // Resolve the effective principal from the request-scoped authenticated
     // identity and any explicit client request. Delegation rules apply
@@ -15101,13 +15369,13 @@ async fn handle_search_memory(
         let registry_root = match crate::registry::cached_project_root(&store, namespace).await {
             Ok(root) => root,
             Err(e) => {
-                return crate::search::append_search_contract_line(
+                return Err(crate::search::append_search_contract_line(
                     format!(
                         "ERROR [PATH_PREFIX]: failed to read namespace registry root for '{namespace}': {e}"
                     ),
                     &arguments,
                     vec![],
-                );
+                ));
             }
         };
         let prefix_forms = match crate::paths::prefix_lookup_forms(
@@ -15117,11 +15385,11 @@ async fn handle_search_memory(
         ) {
             Ok(forms) => forms,
             Err(e) => {
-                return crate::search::append_search_contract_line(
+                return Err(crate::search::append_search_contract_line(
                     format!("ERROR [PATH_PREFIX]: {e}"),
                     &arguments,
                     vec![],
-                );
+                ));
             }
         };
         search_filters.path_prefix_forms = prefix_forms;
@@ -15181,11 +15449,11 @@ async fn handle_search_memory(
                 // the caller. This also serves generic (non-Ladybug) stores.
                 let Some((rows, applied, exhausted)) = lexical_load_snapshot(token, signature)
                 else {
-                    return finalize_search_report(
+                    return Err(finalize_search_report(
                         "ERROR [SNAPSHOT]: continuation token expired or belongs to a different search; restart without 'snapshot'.".to_string(),
                         &arguments,
                         &[],
-                    );
+                    ));
                 };
                 (rows, applied, exhausted, Some(token.to_string()), None)
             } else {
@@ -15258,11 +15526,11 @@ async fn handle_search_memory(
                 let outcome = match outcome_res {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        return crate::search::append_search_contract_line(
+                        return Err(crate::search::append_search_contract_line(
                             format!("Failed to search the lexical index: {error}"),
                             &arguments,
                             vec![],
-                        );
+                        ));
                     }
                 };
                 tracing::debug!(
@@ -15363,11 +15631,11 @@ async fn handle_search_memory(
             results = match revalidated {
                 Ok(rows) => rows,
                 Err(error) => {
-                    return finalize_search_report(
+                    return Err(finalize_search_report(
                         format!("Failed to revalidate the lexical snapshot page: {error}"),
                         &arguments,
                         &[],
-                    );
+                    ));
                 }
             };
             results.retain(|row| {
@@ -15399,7 +15667,7 @@ async fn handle_search_memory(
         };
 
         if results.is_empty() {
-            return finalize_search_report(
+            return Ok(finalize_search_report(
                 append_lexical_page_line(
                     "No relevant memories found.".to_string(),
                     lexical_incomplete,
@@ -15408,7 +15676,7 @@ async fn handle_search_memory(
                 ),
                 &arguments,
                 &results,
-            );
+            ));
         }
 
         for res in &results {
@@ -15461,11 +15729,11 @@ async fn handle_search_memory(
             ));
         }
         if !domain_requested {
-            return finalize_search_report(
+            return Ok(finalize_search_report(
                 append_lexical_page_line(report, lexical_incomplete, page_offset, token.as_deref()),
                 &arguments,
                 &results,
-            );
+            ));
         }
         let mode_line = if slugs.is_empty() {
             "domain filter: skipped — the domain did not normalize; the results are unfiltered (lexical)"
@@ -15474,7 +15742,7 @@ async fn handle_search_memory(
         } else {
             "domain filter: skipped — no row matched the domain; the results are unfiltered (lexical)"
         };
-        return format!(
+        return Ok(format!(
             "{}\n\n{}",
             mode_line,
             finalize_search_report(
@@ -15482,26 +15750,26 @@ async fn handle_search_memory(
                 &arguments,
                 &results
             )
-        );
+        ));
     }
 
     if let Err(e) = store.init(namespace).await {
         tracing::warn!("search_memory init failed for '{namespace}': {e}");
-        return finalize_search_report(
+        return Err(finalize_search_report(
             format!("Failed to initialize namespace table.: {e}"),
             &arguments,
             &[],
-        );
+        ));
     }
     let vec = match emb.embed(&query).await {
         Ok(vec) => vec,
         Err(e) => {
             tracing::warn!("search_memory embedding failed for '{namespace}': {e}");
-            return finalize_search_report(
+            return Err(finalize_search_report(
                 format!("Failed to generate embedding for search.: {e}"),
                 &arguments,
                 &[],
-            );
+            ));
         }
     };
     let is_ladybug_store = crate::traits::VectorStore::as_any(store.as_ref())
@@ -15691,7 +15959,11 @@ async fn handle_search_memory(
             )
         };
         if results.is_empty() {
-            finalize_search_report(scan_line(empty), &arguments, &results)
+            Ok(finalize_search_report(
+                scan_line(empty),
+                &arguments,
+                &results,
+            ))
         } else {
             // Increment access_count ONLY for direct hits (EvidenceKind::DirectMatch)
             for res in &results {
@@ -15745,7 +16017,7 @@ async fn handle_search_memory(
                 ));
             }
             if !domain_requested {
-                finalize_search_report(report, &arguments, &results)
+                Ok(finalize_search_report(report, &arguments, &results))
             } else {
                 // A filter that was skipped is a substitution the caller
                 // has to be told about: a wrong domain must never blind
@@ -15763,15 +16035,19 @@ async fn handle_search_memory(
                         }
                     }
                 };
-                format!(
+                Ok(format!(
                     "{}\n\n{}",
                     mode_line,
                     finalize_search_report(report, &arguments, &results)
-                )
+                ))
             }
         }
     } else {
-        finalize_search_report("Failed to search database.".to_string(), &arguments, &[])
+        Err(finalize_search_report(
+            "Failed to search database.".to_string(),
+            &arguments,
+            &[],
+        ))
     }
 }
 
@@ -16835,6 +17111,7 @@ async fn handle_guard_list_rules(
     }
 }
 
+#[cfg(test)]
 async fn handle_get_memory(arguments: Value, store: Arc<dyn VectorStore>) -> String {
     crate::handlers::memory::handle_get_memory(arguments, store).await
 }
@@ -17870,6 +18147,443 @@ mod tests {
                 before,
                 "status is read-only"
             );
+        }
+
+        #[tokio::test]
+        async fn tools_call_sets_is_error_on_store_failure_and_omits_on_success() {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            mock.set_excluding_types_fails(true);
+            mock.set_get_fails(true);
+            let store: Arc<dyn VectorStore> = mock;
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let (bus, _) = recording_bus();
+
+            let dup_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_find_duplicate_candidates",
+                serde_json::json!({ "namespace": "ns" }),
+            )
+            .await;
+            assert_eq!(
+                dup_resp["result"]["isError"], true,
+                "failing find_duplicate_candidates must set isError: {dup_resp}"
+            );
+            assert!(
+                text_of(&dup_resp).contains("Failed to list memories"),
+                "error text must remain in content: {dup_resp}"
+            );
+
+            let get_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_get_memory",
+                serde_json::json!({ "namespace": "ns", "id": "m1" }),
+            )
+            .await;
+            assert_eq!(
+                get_resp["result"]["isError"], true,
+                "failing get_memory must set isError: {get_resp}"
+            );
+            assert!(
+                text_of(&get_resp).contains("Failed to read memory"),
+                "error text must remain in content: {get_resp}"
+            );
+
+            let ok_resp = call(
+                store,
+                ingests,
+                bus,
+                None,
+                "neurostrata_list_namespaces",
+                serde_json::json!({}),
+            )
+            .await;
+            assert!(
+                ok_resp["result"].get("isError").is_none(),
+                "successful call must omit isError: {ok_resp}"
+            );
+        }
+
+        #[tokio::test]
+        async fn tools_call_add_memory_missing_namespace_sets_is_error() {
+            let (store, _) = store_with_one_rule("ns").await;
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let (bus, _) = recording_bus();
+
+            let resp = call(
+                store,
+                ingests,
+                bus,
+                None,
+                "neurostrata_add_memory",
+                serde_json::json!({
+                    "namespace": "nonexistent",
+                    "content": "hello",
+                    "create_new_namespace": false
+                }),
+            )
+            .await;
+            assert_eq!(
+                resp["result"]["isError"],
+                serde_json::json!(true),
+                "missing namespace rejection must set isError: {resp}"
+            );
+            assert!(
+                text_of(&resp).contains("does not exist"),
+                "rejection text must remain in content: {resp}"
+            );
+        }
+
+        #[tokio::test]
+        async fn tools_call_search_memory_backend_failures_set_is_error() {
+            struct FailEmbedder;
+            #[async_trait::async_trait]
+            impl Embedder for FailEmbedder {
+                async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+                    anyhow::bail!("embedder down")
+                }
+                fn dimensions(&self) -> usize {
+                    StubEmbedder.dimensions()
+                }
+            }
+
+            struct InitFailStore {
+                inner: Arc<MockStore>,
+            }
+            impl crate::traits::AsAny for InitFailStore {
+                fn as_any(&self) -> &dyn std::any::Any {
+                    self
+                }
+            }
+            #[async_trait::async_trait]
+            impl VectorStore for InitFailStore {
+                async fn init(&self, _ns: &str) -> anyhow::Result<()> {
+                    anyhow::bail!("init down")
+                }
+                async fn active_generation_snapshot(
+                    &self,
+                    ns: &str,
+                ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                    self.inner.active_generation_snapshot(ns).await
+                }
+                async fn upsert(
+                    &self,
+                    ns: &str,
+                    id: &str,
+                    v: Vec<f32>,
+                    p: MemoryPayload,
+                ) -> anyhow::Result<crate::traits::UpsertReport> {
+                    self.inner.upsert(ns, id, v, p).await
+                }
+                async fn search(
+                    &self,
+                    ns: &str,
+                    v: Vec<f32>,
+                    l: usize,
+                    it: bool,
+                    ia: bool,
+                ) -> anyhow::Result<Vec<SearchResult>> {
+                    self.inner.search(ns, v, l, it, ia).await
+                }
+                async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+                    self.inner.delete(ns, id).await
+                }
+                async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
+                    self.inner.clear_ingested(ns).await
+                }
+                async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
+                    self.inner.relink_edges(ns, sk).await
+                }
+                async fn list(
+                    &self,
+                    ns: &str,
+                    u: Option<&str>,
+                    mt: Option<&str>,
+                ) -> anyhow::Result<Vec<SearchResult>> {
+                    self.inner.list(ns, u, mt).await
+                }
+                async fn get(
+                    &self,
+                    ns: &str,
+                    id: &str,
+                ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+                    self.inner.get(ns, id).await
+                }
+                async fn relocate(
+                    &self,
+                    id: &str,
+                    from: &str,
+                    to: &str,
+                ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+                    self.inner.relocate(id, from, to).await
+                }
+                async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+                    self.inner.list_namespaces().await
+                }
+                async fn export_graph(
+                    &self,
+                    ir: bool,
+                    ia: bool,
+                    pc: &std::collections::HashMap<String, std::path::PathBuf>,
+                    ao: Option<&crate::source_context::ScopedAnchorOverride>,
+                ) -> anyhow::Result<serde_json::Value> {
+                    self.inner.export_graph(ir, ia, pc, ao).await
+                }
+                async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+                    self.inner.increment_access_count(ns, id).await
+                }
+                async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+                    self.inner.export_database(dir).await
+                }
+                async fn checkpoint(&self) -> anyhow::Result<()> {
+                    self.inner.checkpoint().await
+                }
+            }
+
+            let concrete = Arc::new(MockStore::new());
+            let store: Arc<dyn VectorStore> = concrete.clone();
+            store.init("probe").await.expect("init namespace");
+            let base_args = serde_json::json!({
+                "namespace": "probe",
+                "query": "stable",
+                "mode": "lexical"
+            });
+            let mut rows = Vec::new();
+            for index in 0..12 {
+                let id = format!("search-err-{index}");
+                let row_payload = payload(&format!("stable row {index}"));
+                store
+                    .upsert("probe", &id, vec![0.1; 4], row_payload.clone())
+                    .await
+                    .expect("seed row");
+                rows.push(SearchResult {
+                    id,
+                    score: 1.0,
+                    payload: row_payload,
+                    evidence: None,
+                });
+            }
+            let token = lexical_store_snapshot(rows, lexical_signature(&base_args), false, true);
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let (bus, _) = recording_bus();
+
+            let emb_resp = _with_watch(McpCall {
+                request: JsonRpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(serde_json::json!(1)),
+                    method: "tools/call".to_string(),
+                    params: Some(serde_json::json!({
+                        "name": "neurostrata_search_memory",
+                        "arguments": {
+                            "namespace": "probe",
+                            "query": "stable",
+                            "mode": "hybrid"
+                        }
+                    })),
+                },
+                emb: Arc::new(FailEmbedder),
+                store: store.clone(),
+                ingests: ingests.clone(),
+                deduplication_checker: None,
+                bus: bus.clone(),
+                watch: None,
+                delivered: crate::context::delivered::DeliveredLedger::default(),
+            })
+            .await;
+            assert_eq!(
+                emb_resp["result"]["isError"],
+                serde_json::json!(true),
+                "embedder failure must set isError: {emb_resp}"
+            );
+            assert!(
+                text_of(&emb_resp).contains("Failed to generate embedding for search"),
+                "embedder error text must remain in content: {emb_resp}"
+            );
+
+            let init_store: Arc<dyn VectorStore> = Arc::new(InitFailStore {
+                inner: concrete.clone(),
+            });
+            let init_resp = call(
+                init_store,
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_search_memory",
+                serde_json::json!({
+                    "namespace": "probe",
+                    "query": "stable",
+                    "mode": "hybrid"
+                }),
+            )
+            .await;
+            assert_eq!(
+                init_resp["result"]["isError"],
+                serde_json::json!(true),
+                "store init failure must set isError: {init_resp}"
+            );
+            assert!(
+                text_of(&init_resp).contains("Failed to initialize namespace table"),
+                "init error text must remain in content: {init_resp}"
+            );
+
+            concrete.set_get_many_fails_for(Some(&["probe"]));
+            let mut cont_args = base_args.clone();
+            cont_args["offset"] = serde_json::json!(5);
+            cont_args["snapshot"] = serde_json::json!(token);
+            let reval_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_search_memory",
+                cont_args,
+            )
+            .await;
+            assert_eq!(
+                reval_resp["result"]["isError"],
+                serde_json::json!(true),
+                "lexical snapshot revalidation failure must set isError: {reval_resp}"
+            );
+            assert!(
+                text_of(&reval_resp).contains("Failed to revalidate the lexical snapshot page"),
+                "revalidation error text must remain in content: {reval_resp}"
+            );
+
+            concrete.set_get_many_fails_for(None);
+            let ok_resp = call(
+                store,
+                ingests,
+                bus,
+                None,
+                "neurostrata_search_memory",
+                base_args,
+            )
+            .await;
+            assert!(
+                ok_resp["result"].get("isError").is_none(),
+                "successful search must omit isError: {ok_resp}"
+            );
+        }
+
+        #[tokio::test]
+        async fn tools_call_remaining_handlers_set_is_error_on_failure_and_omit_on_success() {
+            let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let bus = Arc::new(ThalamicBus::new(16));
+
+            let tax_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_taxonomy",
+                serde_json::json!({}),
+            )
+            .await;
+            assert_eq!(
+                tax_resp["result"]["isError"], true,
+                "taxonomy error must set isError: {tax_resp}"
+            );
+
+            let wasm_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_export_wasm_snapshot",
+                serde_json::json!({"namespace": "ns"}),
+            )
+            .await;
+            assert_eq!(
+                wasm_resp["result"]["isError"], true,
+                "unsupported export_wasm_snapshot must set isError: {wasm_resp}"
+            );
+            assert!(
+                text_of(&wasm_resp).contains("\"unsupported\":true"),
+                "unsupported flag must be returned: {wasm_resp}"
+            );
+
+            let distill_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_distill",
+                serde_json::json!({"namespace": "ns", "session_dir": "does-not-exist-xyz"}),
+            )
+            .await;
+            assert_eq!(
+                distill_resp["result"]["isError"], true,
+                "distill missing explicit session_dir must set isError: {distill_resp}"
+            );
+
+            let task_resp = call(
+                store.clone(),
+                ingests.clone(),
+                bus.clone(),
+                None,
+                "neurostrata_task_get",
+                serde_json::json!({"namespace": "ns"}),
+            )
+            .await;
+            assert_eq!(
+                task_resp["result"]["isError"], true,
+                "task_get missing id must set isError: {task_resp}"
+            );
+
+            let ok_resp = call(
+                store,
+                ingests,
+                bus,
+                None,
+                "neurostrata_storage_status",
+                serde_json::json!({}),
+            )
+            .await;
+            assert!(
+                ok_resp["result"].get("isError").is_none(),
+                "successful storage_status must omit isError: {ok_resp}"
+            );
+        }
+
+        #[test]
+        fn gliner_bundle_verified_fails_closed_without_hash_unless_allowed() {
+            let tmp = tempfile::tempdir().unwrap();
+            assert!(!super::super::gliner_bundle_verified(
+                tmp.path(),
+                None,
+                None
+            ));
+            assert!(!super::super::gliner_bundle_verified(
+                tmp.path(),
+                Some("  "),
+                None
+            ));
+            assert!(!super::super::gliner_bundle_verified(
+                tmp.path(),
+                None,
+                Some("false")
+            ));
+            assert!(super::super::gliner_bundle_verified(
+                tmp.path(),
+                None,
+                Some("1")
+            ));
+            assert!(super::super::gliner_bundle_verified(
+                tmp.path(),
+                None,
+                Some("TRUE")
+            ));
+            assert!(!super::super::gliner_bundle_verified(
+                tmp.path(),
+                Some("0000"),
+                Some("1")
+            ));
         }
 
         #[tokio::test]
@@ -36236,6 +36950,10 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
     let namespace = crate::server::resolve_namespace(&store, &namespace_raw).await;
 
     // J22 path containment.
+    let explicit_session_dir = arguments
+        .get("session_dir")
+        .and_then(|v| v.as_str())
+        .is_some();
     let session_dir = arguments
         .get("session_dir")
         .and_then(|v| v.as_str())
@@ -36287,8 +37005,11 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
             .filter(|p| p.is_file())
             .collect(),
         Err(e) => {
-            tracing::warn!("handle_distill read_dir failed for {}: {e}", path.display());
-            Vec::new()
+            if !explicit_session_dir && e.kind() == std::io::ErrorKind::NotFound {
+                Vec::new()
+            } else {
+                return format!("ERROR: failed to read session_dir '{}': {}", session_dir, e);
+            }
         }
     };
     files.sort();
@@ -36297,8 +37018,11 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
         let content = match std::fs::read_to_string(&file) {
             Ok(c) => c,
             Err(e) => {
-                tracing::warn!("handle_distill failed to read {}: {e}", file.display());
-                continue;
+                return format!(
+                    "ERROR: failed to read session log '{}': {}",
+                    file.display(),
+                    e
+                );
             }
         };
         for (line_no, line) in content.lines().enumerate() {

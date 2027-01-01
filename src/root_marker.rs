@@ -1405,6 +1405,19 @@ pub async fn ensure_marker_with(
             "the namespace does not fit .NeuroStrata/config.json (1-64 letters, digits, '_', '.' and '-', starting with a letter or digit)",
         );
     }
+    // Check marker ownership before consulting the registry so a failed
+    // registry read cannot let setup proceed in a foreign-owned folder.
+    let found_marker = match find_root_marker(&dir) {
+        Err(_) => {
+            return SetupMarker::Refused(
+                "the .NeuroStrata/config.json that applies here is unreadable; run `neurostrata-mcp root show`",
+            )
+        }
+        Ok(Some(found)) if !found.config.namespace.eq_ignore_ascii_case(&namespace) => {
+            return SetupMarker::OtherNamespace(found.config.namespace)
+        }
+        Ok(found) => found,
+    };
     let cached = match usable_cached_root(registry, &namespace).await {
         Ok(cached) => cached,
         Err(e) => {
@@ -1433,29 +1446,18 @@ pub async fn ensure_marker_with(
             Ok(None) if written => SetupMarker::Written(root),
             Ok(None) => SetupMarker::Reused(root),
         };
-    match find_root_marker(&dir) {
-        Err(_) => {
-            return SetupMarker::Refused(
-                "the .NeuroStrata/config.json that applies here is unreadable; run `neurostrata-mcp root show`",
-            )
-        }
-        Ok(Some(found)) if !found.config.namespace.eq_ignore_ascii_case(&namespace) => {
-            return SetupMarker::OtherNamespace(found.config.namespace)
-        }
-        Ok(Some(found)) => {
-            return match setup_loss_check(registry, &namespace, cached.as_deref(), &found.root).await {
-                Ok(ids) if !ids.is_empty() => SetupMarker::RootChangeBlocked(ids),
-                Ok(_) => {
-                    let kept = settle_cache(registry, &namespace, cached.as_deref(), &found.root).await;
-                    finished(found.root, false, kept)
-                }
-                Err(e) => {
-                    tracing::warn!("the memories of '{namespace}' could not be listed: {e}");
-                    SetupMarker::Refused("the memories could not be listed for the root-change check")
-                }
-            };
-        }
-        Ok(None) => {}
+    if let Some(found) = found_marker {
+        return match setup_loss_check(registry, &namespace, cached.as_deref(), &found.root).await {
+            Ok(ids) if !ids.is_empty() => SetupMarker::RootChangeBlocked(ids),
+            Ok(_) => {
+                let kept = settle_cache(registry, &namespace, cached.as_deref(), &found.root).await;
+                finished(found.root, false, kept)
+            }
+            Err(e) => {
+                tracing::warn!("the memories of '{namespace}' could not be listed: {e}");
+                SetupMarker::Refused("the memories could not be listed for the root-change check")
+            }
+        };
     }
     let target = match crate::paths::main_checkout_root(&dir.to_string_lossy()) {
         Some(top) => {
@@ -4102,6 +4104,34 @@ mod tests {
                 .iter()
                 .any(|p| p == &base.join("repo").join(".nEuRoStRaTa")),
             "{found:?}"
+        );
+    }
+
+    struct FailingRegistry;
+
+    #[async_trait::async_trait]
+    impl RootRegistry for FailingRegistry {
+        async fn cached_root(&self, _namespace: &str) -> Result<Option<String>, String> {
+            Err("registry down".to_string())
+        }
+        async fn rows(&self, _namespace: &str) -> Result<Vec<crate::traits::SearchResult>, String> {
+            Err("registry down".to_string())
+        }
+        async fn set_root(&self, _namespace: &str, _root: &Path) -> Result<(), String> {
+            Err("registry down".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn foreign_marker_is_reported_even_when_registry_read_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        layout(&base, r#"["proj git-dir", "proj marker:other-ns"]"#);
+        let res = ensure_marker_with(&FailingRegistry, &base.join("proj"), Some("my-ns")).await;
+        assert_eq!(
+            res,
+            SetupMarker::OtherNamespace("other-ns".to_string()),
+            "foreign marker must be checked before reading the registry"
         );
     }
 }

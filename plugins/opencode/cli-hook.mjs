@@ -332,7 +332,23 @@ async function main() {
     if (name === 'Stop' && typeof event.transcript === 'string') {
       await onTurnEnd({ role: 'assistant', content: event.transcript })
     }
-    await writeStdout(JSON.stringify({ continue: true }))
+    const missingHandlerMsg =
+      'NeuroStrata plugin bundle has no hook handler; reinstall with neurostrata-mcp hooks install'
+    if (name === 'PreToolUse') {
+      await writeStdout(
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: missingHandlerMsg
+          }
+        })
+      )
+      return
+    }
+    await writeStdout(
+      JSON.stringify({ continue: true, systemMessage: missingHandlerMsg })
+    )
     return
   }
   let out

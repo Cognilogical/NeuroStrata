@@ -689,6 +689,65 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
                 self.assertEqual(result.get("message"), "Guard says no")
                 self.assertIn("Guard says no", buf.getvalue())
 
+    @patch("shutil.which", return_value="/usr/bin/node")
+    @patch("subprocess.Popen")
+    def test_guard_hook_defaults_to_strict_mode_and_blocks_on_guard_deny(self, mock_popen, mock_which):
+        class PlainCtx:
+            pass
+        ctx = PlainCtx()
+        registered = {}
+        ctx.register_hook = lambda name, cb: registered.__setitem__(name, cb)
+        with patch.object(bridge_client, "_probe_version", return_value=(22, 13, "22.13.0")):
+            mock_proc = MagicMock()
+            mock_proc.communicate.return_value = (
+                '{"ok": true, "result": {"decision": "block", "message": "No active task claimed"}}',
+                "",
+            )
+            mock_popen.return_value = mock_proc
+            with patch("pathlib.Path.exists", return_value=True):
+                nous_hermes_shim.register(ctx)
+                hook = registered["pre_tool_call"]
+                result = hook(payload={"tool": "write"})
+                self.assertEqual(result.get("action"), "block")
+                self.assertTrue(result.get("block"))
+                self.assertIn("No active task claimed", result.get("reason", ""))
+
+    @patch("shutil.which", return_value="/usr/bin/node")
+    @patch("subprocess.Popen")
+    def test_guard_hook_defaults_to_strict_mode_and_blocks_on_bridge_error(self, mock_popen, mock_which):
+        class PlainCtx:
+            pass
+        ctx = PlainCtx()
+        registered = {}
+        ctx.register_hook = lambda name, cb: registered.__setitem__(name, cb)
+        with patch.object(bridge_client, "_probe_version", return_value=(22, 13, "22.13.0")):
+            mock_proc = MagicMock()
+            mock_proc.communicate.return_value = (
+                '{"ok": false, "error": {"code": "BRIDGE_TIMEOUT", "message": "timed out"}}',
+                "",
+            )
+            mock_popen.return_value = mock_proc
+            with patch("pathlib.Path.exists", return_value=True):
+                nous_hermes_shim.register(ctx)
+                hook = registered["pre_tool_call"]
+                result = hook(payload={"tool": "write"})
+                self.assertEqual(result.get("action"), "block")
+                self.assertIn("BRIDGE_TIMEOUT", result.get("reason", ""))
+
+    def test_register_hook_failure_logs_to_stderr(self):
+        bad_ctx = MagicMock()
+
+        def failing_register(name, callback):
+            if name == "pre_tool_call":
+                raise RuntimeError("hook registration boom")
+
+        bad_ctx.register_hook = failing_register
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            nous_hermes_shim.register(bad_ctx)
+        self.assertIn("pre_tool_call", buf.getvalue())
+        self.assertIn("hook registration boom", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

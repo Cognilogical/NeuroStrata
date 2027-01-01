@@ -46,3 +46,5 @@ Follow-up: legacy taxonomy migration planner shares one thesis/concept mapping s
 Taxonomy writes build their action security context with no caller session (`session_id: None`). They never change a task's status, so the task holder check that actions run does not apply to them.
 
 Migration conflict/failure details are recorded through central report helpers that flatten control characters and Unicode line/paragraph separators (U+2028/U+2029) to spaces at push time, so raw ids or error chains cannot inject line structure (no raw hand-rolled counter/detail writes, F0449/F0451).
+
+`ThesisSpec` and `TaxonomyRequest` now support an optional `open_questions` list (`#[serde(default)]`, defaulting to `[]` for legacy rows without the field). `set_thesis` trims, filters empty entries, and persists `open_questions` on both `thesis_spec` and `metadata.thesis.open_questions`, and `briefing` round-trips the stored list.

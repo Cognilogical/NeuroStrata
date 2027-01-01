@@ -3451,6 +3451,16 @@ function mcpErrorKind(err: unknown): McpErrorKind | undefined {
   return (err as { kind?: McpErrorKind } | null | undefined)?.kind
 }
 
+/** The JSON body of a reply the daemon marked as an error; empty without one. */
+function failedReplyBody(err: unknown): Record<string, unknown> {
+  const { replyText } = asRecord(err)
+  try {
+    return typeof replyText === 'string' ? asRecord(JSON.parse(replyText)) : {}
+  } catch {
+    return {}
+  }
+}
+
 /** How long a session's start may wait for a daemon that its host is starting:
  *  2 to 2.5 s where measured. A project whose daemon never starts pays this at
  *  every session start. */
@@ -3746,7 +3756,10 @@ export class NeuroStrataMCPClient {
     }
     if ((response.result as McpToolResult).isError) {
       this.pendingDaemonAdvisory = extractDaemonMemoryAdvisory(text)
-      throw mcpError('tool_failed', new Error(`${name} failed: ${text}`))
+      throw Object.assign(
+        mcpError('tool_failed', new Error(`${name} failed: ${text}`)),
+        { replyText: text }
+      )
     }
     this.pendingDaemonAdvisory = null
     return text
@@ -9421,6 +9434,8 @@ export async function fetchGoldenRules(opts: {
       reply.partial = true
   } catch (err) {
     const kind = mcpErrorKind(err) ?? 'malformed'
+    // It still says whether the give-backs were applied.
+    if (kind === 'tool_failed') body = failedReplyBody(err)
     reply = {
       status: 'failed',
       reason: kind === 'tool_failed' ? 'read_failed' : kind

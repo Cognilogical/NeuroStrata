@@ -620,7 +620,10 @@ pub(crate) async fn handle_session_event_at(
     } else {
         OCCURRED_AT_SKEW_SECS
     };
-    let timed_at = ev.occurred_at.filter(|t| *t <= now && now - *t <= max_age);
+    let timed_at = ev.occurred_at.filter(|t| {
+        now.checked_sub(*t)
+            .is_some_and(|age| age >= 0 && age <= max_age)
+    });
     let now = timed_at.unwrap_or(now);
     let reason_raw = ev.reason.as_deref().unwrap_or(kind.as_str());
     let reason: String = reason_raw

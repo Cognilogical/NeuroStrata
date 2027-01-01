@@ -30,6 +30,7 @@ Work is NOT complete until `neurostrata_task_complete` succeeded, the task gate 
   - Escape hatch for a wedged/unavailable database (an ops problem, not agent misconduct): `NEUROSTRATA_SKIP_GATE=1 git push`.
 - **Zero-Stash Completion (MANDATORY):** Stashes are temporary recovery tools, never final storage. Before task/session completion and push, run `git stash list` and audit every entry, including agent-created, autostash, and pre-existing entries. Restore relevant work or verify it is merged, superseded, or obsolete before dropping it; never drop unaudited content, and obtain owner authorization for destructive cleanup. Completion is blocked until `git stash list` is empty.
 - **Never Strand Work:** Never stop before pushing. Never say "ready to push when you are" (the agent must do it).
+- **Pull Request Review (Sourcery):** Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, carry on without it.
 
 ## 3. NeuroStrata Memory & The 3 Resilient Soft Locks
 

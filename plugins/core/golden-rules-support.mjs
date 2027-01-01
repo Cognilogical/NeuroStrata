@@ -1,4 +1,7 @@
-import { refusedGet } from '../../tests/fixtures/golden-rules-daemon.mjs'
+import {
+  refusedGet,
+  toolCallResult
+} from '../../tests/fixtures/golden-rules-daemon.mjs'
 import {
   sessionReportCall,
   sessionReportReply
@@ -105,11 +108,10 @@ export async function withDaemon(
           ...(reply.rpcError
             ? { error: reply.rpcError }
             : {
-                result: {
-                  content: [
-                    { type: 'text', text: reply.raw ?? JSON.stringify(reply) }
-                  ]
-                }
+                result:
+                  reply.raw === undefined
+                    ? toolCallResult(reply)
+                    : { content: [{ type: 'text', text: reply.raw }] }
               })
         })
       )
