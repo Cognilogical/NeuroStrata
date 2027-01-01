@@ -1,3 +1,4 @@
+import { hookRunnerRulesTests } from '../../tests/fixtures/golden-rules-daemon.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -876,65 +877,7 @@ test('working-set GC PostToolUse adds context and leaves the result whole', () =
   }
 })
 
-test('Golden Rules go out once per session start, not on every tool call', () => {
-  const root = canonicalTempDir('ns-claude-gr-once-')
-  try {
-    writeClaudeWorkingSetParent(root, 'claim before editing')
-    const start = runClaudeReply(
-      {
-        hook_event_name: 'SessionStart',
-        session_id: 'ses-claude-gc',
-        source: 'startup',
-        cwd: root
-      },
-      root
-    )
-    assert.match(
-      start.hookSpecificOutput.additionalContext,
-      /claim before editing/
-    )
-    const touch = (id, file) =>
-      runClaudeReply(
-        {
-          hook_event_name: 'PostToolUse',
-          session_id: 'ses-claude-gc',
-          tool_name: 'Read',
-          tool_use_id: id,
-          tool_input: { file_path: file },
-          tool_response: 'ok',
-          cwd: root
-        },
-        root
-      )
-    const a = touch('t1', 'src/a.ts')
-    const b = touch('t2', 'src/b.ts')
-    for (const r of [a, b]) {
-      const ctx = r.hookSpecificOutput.additionalContext ?? ''
-      assert.ok(!ctx.includes('claim before editing'))
-    }
-    const compact = runClaudeReply(
-      {
-        hook_event_name: 'SessionStart',
-        session_id: 'ses-claude-gc',
-        source: 'compact',
-        cwd: root
-      },
-      root
-    )
-    assert.match(
-      compact.hookSpecificOutput.additionalContext,
-      /claim before editing/
-    )
-    writeClaudeWorkingSetParent(root, 'changed claude rule')
-    const c = touch('t3', 'src/c.ts')
-    assert.match(c.hookSpecificOutput.additionalContext, /changed claude rule/)
-  } finally {
-    resetModuleState()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('a subagent PostToolUse gets a changed rule but the main agent still does too', () => {
+test('a subagent PostToolUse gets a changed frame but the main agent still does too', () => {
   const root = canonicalTempDir('ns-claude-gr-sub-')
   try {
     writeClaudeWorkingSetParent(root, 'claim before editing')
@@ -961,29 +904,22 @@ test('a subagent PostToolUse gets a changed rule but the main agent still does t
         },
         root
       )
-    writeClaudeWorkingSetParent(root, 'subagent-visible rule')
     const sub = touch('s1', 'src/s.ts', {
       agent_id: 'agent-1',
       agent_type: 'general-purpose'
     })
-    assert.match(
-      sub.hookSpecificOutput.additionalContext,
-      /subagent-visible rule/
-    )
+    assert.match(sub.hookSpecificOutput.additionalContext, /src\/s\.ts/)
     // A host that names the parent call but no agent id is still a subagent:
-    // if it were classified as main, the assertion below would lose the rule.
+    // if it were classified as main, the assertion below would lose the frame.
     const subByParent = touch('s2', 'src/s2.ts', {
       parent_tool_use_id: 'call-9'
     })
     assert.match(
       subByParent.hookSpecificOutput.additionalContext,
-      /subagent-visible rule/
+      /src\/s2\.ts/
     )
-    const main = touch('m1', 'src/m.ts')
-    assert.match(
-      main.hookSpecificOutput.additionalContext,
-      /subagent-visible rule/
-    )
+    const main = touch('m1', 'src/s2.ts')
+    assert.match(main.hookSpecificOutput.additionalContext, /src\/s2\.ts/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -1013,12 +949,12 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
 
     // Claude Code turns Stop additionalContext into a new model turn, so a
     // changed frame must wait for the next tool call instead of waking the
-    // agent with no user message. Only the rule changes: the working set
+    // agent with no user message. Only the note changes: the working set
     // written by SessionStart stays, as in a real session.
     const sessionFile = join(root, '.NeuroStrata', 'active_session.json')
     const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
     const injectedAtStart = session.working_set.last_injected_fingerprint
-    session.golden_rules = ['changed claude rule']
+    session.handoff_note = 'changed claude note'
     writeFileSync(sessionFile, JSON.stringify(session))
     const stop = runClaudeReply(
       { hook_event_name: 'Stop', session_id: 'ses-claude-gc', cwd: root },
@@ -1049,16 +985,16 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
     )
     assert.match(
       next.hookSpecificOutput.additionalContext ?? '',
-      /changed claude rule/
+      /changed claude note/
     )
 
     // Even when Stop carries a turn/event id that advances the turn boundary
-    // while a rule changed, both fingerprints stay unchanged and the next tool
+    // while the note changed, both fingerprints stay unchanged and the next tool
     // call still delivers the changed frame (#668 acceptance criteria).
     const session2 = JSON.parse(readFileSync(sessionFile, 'utf8'))
     const injectedBeforeTurnStop =
       session2.working_set.last_injected_fingerprint
-    session2.golden_rules = ['second changed claude rule']
+    session2.handoff_note = 'second changed claude note'
     writeFileSync(sessionFile, JSON.stringify(session2))
     const stopWithTurn = runClaudeReply(
       {
@@ -1096,7 +1032,7 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
     )
     assert.match(
       nextAfterTurnStop.hookSpecificOutput.additionalContext ?? '',
-      /second changed claude rule/
+      /second changed claude note/
     )
 
     const subagent = runClaudeReply(
@@ -1859,3 +1795,191 @@ test('a PreToolUse through the runner, in the Claude Code spelling, skips the ta
   })
   assertLeanPreToolUse(assert, run, 'ses-claude-lean')
 })
+
+const withHooks = hookRunnerRulesTests({
+  label: 'claude',
+  launch: true,
+  waitsForStart: true,
+  oneDeadline: true,
+  runner: () => RUNNER,
+  event: (hook_event_name) => ({
+    hook_event_name,
+    session_id: 'ses-rules',
+    ...(hook_event_name === 'SessionStart' ? { source: 'startup' } : {}),
+    ...(hook_event_name === 'UserPromptSubmit' ? { prompt: 'go on' } : {}),
+    ...(hook_event_name.endsWith('ToolUse')
+      ? {
+          tool_name: 'Bash',
+          tool_input: { command: 'npm test' },
+          tool_response: 'ok'
+        }
+      : {})
+  })
+})
+
+// The last release whose hooks took the rules from the session file and marked
+// there what they had sent.
+const OLD_RELEASE = '4309338d508792e666a9e2f93b6ce7fda8648e35'
+const oldPart = (rel) =>
+  spawnSync('git', ['show', `${OLD_RELEASE}:plugins/claude/${rel}`], {
+    cwd: dirname(RUNNER),
+    maxBuffer: 1 << 26
+  })
+const hasOldRelease = oldPart('cli-hook.mjs').status === 0
+
+for (const newFirst of [false, true])
+  test(
+    `claude: an old and a new bundle taking turns lose no rule, the ${newFirst ? 'new' : 'old'} one first`,
+    { skip: !hasOldRelease && 'this clone does not hold the old release' },
+    () =>
+      withHooks(async ({ state, hook, sessionFile, root }) => {
+        const dir = join(root, '.NeuroStrata', 'plugins', 'claude')
+        mkdirSync(join(dir, 'dist'), { recursive: true })
+        for (const rel of ['cli-hook.mjs', 'dist/index.js'])
+          writeFileSync(join(dir, rel), oldPart(rel).stdout)
+        const oldRunner = join(dir, 'cli-hook.mjs')
+        // The daemon keeps the file's list for windows that run an old bundle.
+        const setRules = (rules) => {
+          state.rules = rules
+          let session = { namespace: 'hook-rules' }
+          try {
+            session = JSON.parse(readFileSync(sessionFile, 'utf8'))
+          } catch {}
+          session.golden_rules = rules.map(
+            ({ id, text }) => `[rule] ${id}: ${text}`
+          )
+          writeFileSync(sessionFile, JSON.stringify(session))
+        }
+        const shownBy = async (isNew, name, extra) =>
+          (await hook(name, extra, isNew ? {} : { use: oldRunner }))
+            .hookSpecificOutput?.additionalContext ?? ''
+        const first = [
+          { id: 'rule-1', text: 'claim a task first' },
+          { id: 'rule-2', text: 'never force-push' }
+        ]
+        const changed = [
+          { id: 'rule-1', text: 'claim a task, then edit' },
+          first[1],
+          { id: 'rule-3', text: 'run the tests' }
+        ]
+        for (const source of ['startup', 'compact']) {
+          for (const rules of [first, changed]) {
+            setRules(rules)
+            const shown = { old: '', new: '' }
+            // Only the first pass opens the context.
+            const start = rules === first
+            for (let turn = 0; turn < 4; turn++) {
+              const isNew = (turn % 2 === 0) === newFirst
+              shown[isNew ? 'new' : 'old'] += await shownBy(
+                isNew,
+                start && turn === 0 ? 'SessionStart' : 'PostToolUse',
+                start && turn === 0 ? { source } : {}
+              )
+            }
+            const owed = start ? rules : [rules[0], rules[2]]
+            for (const { text } of owed)
+              assert.ok(
+                shown.new.includes(`| ${text}\n`),
+                `${source}: ${text}\n${JSON.stringify(shown, null, 1)}`
+              )
+            if (start && !newFirst)
+              for (const { text } of owed)
+                assert.ok(shown.old.includes(text), shown.old)
+          }
+        }
+        assert.deepEqual(
+          state.givenBack.filter((id) => id !== '*'),
+          []
+        )
+      })
+  )
+
+test("claude: another session's failing report leaves the rules of the others tracked", () =>
+  withHooks(async ({ state, hook }) => {
+    state.rules = ['r1', 'r2'].map((id) => ({ id, text: id.repeat(3000) }))
+    const shows = async (name, extra) => {
+      const reply = await hook(name, extra)
+      const text = reply.hookSpecificOutput?.additionalContext ?? ''
+      return state.rules
+        .filter((rule) => text.includes(rule.text))
+        .map(({ id }) => id)
+        .join()
+    }
+    state.failing = new Set(['ses-a'])
+    await shows('SessionStart', { source: 'compact', session_id: 'ses-a' })
+    // Running before the failure, and starting during it.
+    for (const start of [false, true]) {
+      const own = { session_id: `ses-${start}` }
+      const first = start
+        ? await shows('SessionStart', { source: 'startup', ...own })
+        : await shows('PostToolUse', own)
+      assert.equal(first, 'r1')
+      assert.equal(await shows('PostToolUse', own), 'r2')
+      assert.equal(await shows('PostToolUse', own), '')
+    }
+    assert.ok(
+      state.reports.some((r) => r.session_id === 'ses-true'),
+      'the new session is reported'
+    )
+    const failing = { session_id: 'ses-a' }
+    assert.equal(await shows('PostToolUse', failing), 'r1')
+    assert.equal(await shows('PostToolUse', failing), 'r1')
+    state.failing = null
+    assert.equal(await shows('PostToolUse', failing), 'r1')
+    assert.equal(await shows('PostToolUse', failing), 'r2')
+  }))
+
+test("claude: another session's hanging report leaves the rules of the others tracked", () =>
+  withHooks(async ({ state, hook }) => {
+    state.rules = ['r1', 'r2'].map((id) => ({ id, text: id.repeat(3000) }))
+    const shows = async (session_id, name = 'PostToolUse', extra = {}) => {
+      const reply = await hook(name, { session_id, ...extra })
+      const text = reply.hookSpecificOutput?.additionalContext ?? ''
+      return state.rules
+        .filter((rule) => text.includes(rule.text))
+        .map(({ id }) => id)
+        .join()
+    }
+    state.stallReports = true
+    await shows('ses-a', 'SessionStart', { source: 'compact' })
+    assert.equal(await shows('ses-b'), 'r1')
+    assert.equal(await shows('ses-b'), 'r2')
+    assert.equal(await shows('ses-b'), '')
+    // Its own reset hangs, then waits behind the other session's.
+    assert.equal(await shows('ses-a'), 'r1')
+    assert.equal(await shows('ses-a'), 'r1')
+    await shows('ses-b', 'SessionStart', { source: 'compact' })
+    assert.equal(await shows('ses-b'), 'r1')
+    assert.equal(await shows('ses-b'), 'r1')
+    state.stallReports = false
+    assert.equal(await shows('ses-b'), 'r1')
+    assert.equal(await shows('ses-b'), 'r2')
+  }))
+
+for (const [count, ms] of [
+  [9, 100],
+  [3, 400]
+])
+  test(`claude: ${count} sessions whose reports fail after ${ms} ms cost another session one of them per hook`, () =>
+    withHooks(async ({ state, hook, sessionFile }) => {
+      state.rules = ['r1', 'r2'].map((id) => ({ id, text: id.repeat(3000) }))
+      const failing = Array.from({ length: count }, (_, i) => `ses-${i}`)
+      state.failing = new Set(failing)
+      for (const session_id of failing) await hook('PreCompact', { session_id })
+      const { pending_events } = JSON.parse(readFileSync(sessionFile, 'utf8'))
+      assert.equal(pending_events.length, count)
+      state.failsAfterMs = ms
+      const own = { session_id: 'ses-own' }
+      for (const [name, id] of [
+        ['SessionStart', 'r1'],
+        ['PostToolUse', 'r2']
+      ]) {
+        state.reports.length = 0
+        const reply = await hook(name, own)
+        const shown = reply.hookSpecificOutput?.additionalContext ?? ''
+        const text = state.rules.find((rule) => rule.id === id).text
+        assert.ok(shown.includes(text), `${name}: ${shown.slice(0, 200)}`)
+        const others = state.reports.filter((r) => r.session_id !== 'ses-own')
+        assert.equal(others.length, 1, name)
+      }
+    }))

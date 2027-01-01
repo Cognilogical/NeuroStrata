@@ -75,6 +75,8 @@ function workingSetScope(projectDir, sessionId) {
 export default function neurostrataPiExtension(pi, options = {}) {
   let initializedDir = null
   const extraConfig = asRecord(options)
+  // Text of a session start, which Pi takes from no reply of that event.
+  const startTexts = new Map()
 
   async function ensureInit(projectDir) {
     if (initializedDir === projectDir) return
@@ -98,6 +100,9 @@ export default function neurostrataPiExtension(pi, options = {}) {
     const projectDir = projectDirOf(event, ctx)
     await ensureInit(projectDir)
     const sessionId = sessionIdOf(event, ctx)
+    await mod.waitForStartingDaemon?.(HARNESS, 'SessionStart', {
+      source: event?.reason
+    })
     const lifecycleText =
       typeof mod.lifecycleHookStep === 'function'
         ? await mod
@@ -125,40 +130,51 @@ export default function neurostrataPiExtension(pi, options = {}) {
           })) ?? ''
       }
     }
-    const combined = [frameText, lifecycleText].filter(Boolean).join('\n\n')
-    if (combined) {
-      return { additionalContext: combined, systemPromptAppend: combined }
-    }
-    return undefined
+    startTexts.set(
+      sessionId,
+      [frameText, lifecycleText].filter(Boolean).join('\n\n')
+    )
   })
 
+  // Pi reads `message`, which stays in the conversation, and `systemPrompt`,
+  // which it builds anew for each prompt: that one gets every rule each time.
   pi.on('before_agent_start', async (event, ctx) => {
     const projectDir = projectDirOf(event, ctx)
     await ensureInit(projectDir)
-    if (!hasWorkingSet) return undefined
+    const scope = hasWorkingSet
+      ? workingSetScope(projectDir, sessionIdOf(event, ctx))
+      : null
+    const frame = (async () => {
+      if (!scope) return ''
+      const cycle = await mod.runWorkingSetPromptCycle({
+        scope,
+        promptText: asString(event?.prompt) ?? ''
+      })
+      const text = await mod.workingSetInjection(scope, cycle, {
+        subagent: isSubagentEvent(asRecord(event))
+      })
+      // A frame with nothing but its header says nothing to the model.
+      return mod.workingSetFrameHasContent?.(text) === false ? '' : text
+    })()
+    const rules = await mod.currentRulesBlock?.(
+      mod.adapterStatus().namespace,
+      projectDir,
+      undefined,
+      frame.catch(() => {})
+    )
+    // Of a start that the daemon answered only now.
     const sessionId = sessionIdOf(event, ctx)
-    const scope = workingSetScope(projectDir, sessionId)
-    if (!scope) return undefined
-    const promptText =
-      asString(event?.prompt) ?? asString(event?.userPrompt) ?? ''
-    const cycle = await mod.runWorkingSetPromptCycle({
-      scope,
-      promptText
-    })
-    const text = await mod.workingSetInjection(scope, cycle, {
-      subagent: isSubagentEvent(asRecord(event))
-    })
-    if (text) {
-      if (
-        event &&
-        typeof event === 'object' &&
-        typeof event.systemPrompt === 'string'
-      ) {
-        event.systemPrompt = `${event.systemPrompt}\n\n${text}`
-      }
-      return { additionalContext: text, systemPromptAppend: text }
-    }
-    return undefined
+    const late = await mod.lateStartHandoffs?.(sessionId)
+    const content = [startTexts.get(sessionId), late, await frame]
+      .filter(Boolean)
+      .join('\n\n')
+    startTexts.delete(sessionId)
+    const reply = {}
+    if (content)
+      reply.message = { customType: 'neurostrata', content, display: false }
+    if (rules)
+      reply.systemPrompt = `${asString(event?.systemPrompt) ?? ''}\n\n${rules}`
+    return content || rules ? reply : undefined
   })
 
   pi.on('tool_call', async (event, ctx) => {
@@ -200,6 +216,8 @@ export default function neurostrataPiExtension(pi, options = {}) {
       typeof event.input === 'object' &&
       event.input !== null
     ) {
+      for (const key of Object.keys(event.input))
+        if (!(key in hook.updatedInput)) delete event.input[key]
       Object.assign(event.input, hook.updatedInput)
     }
     return undefined
@@ -223,7 +241,7 @@ export default function neurostrataPiExtension(pi, options = {}) {
         : typeof event?.output === 'string'
           ? event.output.slice(0, 16384)
           : null
-    const cycle = await mod.runWorkingSetToolCycle({
+    await mod.runWorkingSetToolCycle({
       scope,
       toolName,
       toolInput: asRecord(event?.input ?? event?.args),
@@ -233,10 +251,8 @@ export default function neurostrataPiExtension(pi, options = {}) {
       advanceTurn: false,
       subagent: isSubagentEvent(asRecord(event))
     })
-    const text = await mod.workingSetInjection(scope, cycle, {
-      subagent: isSubagentEvent(asRecord(event))
-    })
-    return text ? { additionalContext: text } : undefined
+    // What changed comes with the next prompt's message.
+    return undefined
   })
 
   pi.on('agent_end', async (event, ctx) => {
@@ -273,6 +289,7 @@ export default function neurostrataPiExtension(pi, options = {}) {
     const projectDir = projectDirOf(event, ctx)
     await ensureInit(projectDir)
     const sessionId = sessionIdOf(event, ctx)
+    startTexts.delete(sessionId)
     if (typeof mod.lifecycleHookStep === 'function') {
       await mod
         .lifecycleHookStep(

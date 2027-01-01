@@ -348,7 +348,7 @@ export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
  *  - Bug 4: handleHookEvent / handleClaudeHookEvent (PreToolUse guard + subagent + recall)
  *  - Bug 5: prefetchMemoriesForFile + formatFileTouchRecallBlock + recordLocalSessionQuery + execute.after recall delivery
  *  - Enhancement 1: resolveActiveTaskFromDaemon (daemon-backed active task/session state)
- *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / enrichAndInjectSubagentPrompt
+ *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / guardSubagentPromptInjection
  *  - Enhancement 5: shared core architecture across all harness plugins
  */
 export declare const DEFAULT_ENDPOINT = "http://127.0.0.1:34343/mcp";
@@ -685,6 +685,8 @@ export interface SessionEventResult {
     ok: boolean;
     status: number;
     handoffs?: SessionHandoff[];
+    /** The daemon answered with an error about this report alone. */
+    answered?: boolean;
 }
 /**
  * The handoffs a starting session should read first, one line each; empty
@@ -702,13 +704,38 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
 export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, tokenless?: boolean): boolean;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
-    private readonly token;
+    private token;
+    private readonly formerBindings;
     private readonly timeoutMs;
     private requestId;
-    /** Project folder with pending lifecycle reports to flush before next call. */
-    private pendingRoot;
-    /** Lifecycle reports that empty context, sent but not answered yet. */
-    private reportsInFlight;
+    /** The last call to end ran into its time limit. In memory only: the next
+     *  hook is a new process and asks again. */
+    hangs: boolean;
+    /** The same for the last lifecycle report. */
+    private reportHung;
+    /** An untracked rules call was answered beside a call that was slow. */
+    answeredBeside: boolean;
+    /** Project folder whose queue of lifecycle reports this client sends. That
+     *  file alone tells which reports the daemon may not have yet. */
+    private queueRoot;
+    /** The queue may hold a report that no flush is sending. */
+    private flushDue;
+    /** Sessions and agents this process works for: those whose reports it queued
+     *  and those that its calls named, until it reports their end. */
+    private readonly hosted;
+    /** Reports sent but not answered yet, by id. */
+    private readonly sending;
+    /** Reports not to send again before `retryOtherReports`, by id: those that
+     *  got no answer in time, and other sessions' reports that failed at all. */
+    private readonly failedReports;
+    /** Queued reports that wait here for their turn, by id, with the answer if a
+     *  flush of this client sent one meanwhile. Another process can trim one
+     *  from the file, so its reset counts from here too. */
+    private readonly waiting;
+    /** Sessions with a report that the queue file did not take. */
+    private readonly unsaved;
+    /** The last flush before a call; it can outlast that call's time limit. */
+    private lastFlush;
     /** Daemon context epoch last seen per bounded session key.
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
@@ -724,15 +751,51 @@ export declare class NeuroStrataMCPClient {
         token: string | null;
         timeoutMs: number;
     });
+    /** Names this daemon address and token without giving the token away. */
+    authBinding(): string;
+    /** Uses `token` from the next request on. Reports this client queued under
+     *  the old one stay its own: left behind, a compaction would never reach
+     *  the daemon and rules would count as still held. */
+    replaceToken(token: string): void;
+    private ownsReport;
+    /** Waits while nothing listens at the endpoint, for at most
+     *  `DAEMON_START_WAIT_MS`. True when it had to wait and something listens
+     *  now. A wait that nobody awaits (`background`) does not keep an ending
+     *  process alive. */
+    waitForStart(background?: boolean): Promise<boolean>;
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
-    /** Flush queued reports for watched folder; false if any remain. */
-    flushWatchedSessionEvents(): Promise<boolean>;
-    callTool(name: string, args: unknown): Promise<string>;
+    /** Notes whom this process works for. A start that waited for one of them can
+     *  go out now. */
+    private host;
+    /** Flush queued reports for watched folder, those of the sessions or agents
+     *  in `callers` first; false if any remain. Does not wait for a flush that
+     *  runs already. */
+    flushWatchedSessionEvents(...callers: (string | null | undefined)[]): Promise<boolean>;
+    /** Sends what waits in the queue for this session, and nothing else. Does
+     *  not wait for it when the last report got no answer in time: every model
+     *  call would wait that long again. */
+    flushOwnSessionEvents(sessionId: string): Promise<void>;
+    /** Waits at most `timeoutMs` for a flush that still has a start of this
+     *  session to send: its answer can name a handoff note. */
+    startAnswered(sessionId: string, timeoutMs: number): Promise<void>;
+    /** This client's reports in the queue file; null when it can't be read. */
+    private queuedReports;
+    /** `timeoutMs` bounds the whole call, queued reports included; without it
+     *  the request alone has the client's own timeout. `skipReports` leaves
+     *  queued reports to the next call, for one whose answer they can't change.
+     *  Aborting `controller` with a reason ends a request nobody needs; `hangs`
+     *  stays as it is then. */
+    callTool(name: string, args: unknown, timeoutMs?: number, skipReports?: boolean, controller?: AbortController): Promise<string>;
     /** Send one lifecycle report as MCP tool call; never throws. */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
-    /** True when a context-emptying report is queued/in flight, so epoch is unsure. */
-    recallEpochUnsure(): Promise<boolean>;
+    /** Sends the report `id`, or waits with whoever is sending it already. */
+    private sendOnce;
+    /** True when the queue holds a report other than an end for this session or
+     *  agent (for any, without a session), so the daemon may not have its reset
+     *  yet, or when that is not known: the queue can't be read, or a report
+     *  could not be put there. Sends the queue first, for at most `timeoutMs`. */
+    recallEpochUnsure(sessionId?: string | null, agentId?: string | null, timeoutMs?: number): Promise<boolean>;
     /** The daemon's context epoch this process last saw for a session, if
      *  any. Unknown after a restart: the touch then sends no known_epoch and
      *  its reply gives the value (F0373). */
@@ -744,24 +807,41 @@ export declare class NeuroStrataMCPClient {
      *  through callTool, which flushes pending reports first. One abort
      *  covers the headers and the body. */
     private postSessionEventOnce;
-    /** Send report after queued ones; persist before post, drop only on non-retriable answer. */
+    /** Sends a report after those queued before it. */
     sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
+    /** Puts a report into the queue file at once and returns what sends it. It
+     *  leaves the file when the daemon answered it or it is too old, so a runner
+     *  killed in between loses nothing (issue #767 / neurostrata-a6q2). */
+    queueSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): () => Promise<SessionEventResult>;
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
      * from the file once the daemon answers it. Returns false when a report
      * is still retriable (see sessionEventRetriable); that report and the
-     * later ones stay. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
-     * a flush of several reports can take longer. A report is not resent
+     * later ones stay. The reports of `callers` go before all others, with those
+     * of the sessions they replace or are replaced by. The call first
+     * clears `failedReports`, so all are tried again. Each
+     * request has its own SESSION_EVENT_TIMEOUT_MS, so a flush of several
+     * reports can take longer. A report is not resent
      * once the daemon answered it 2xx, except for a reply `error` or an older
      * daemon, because the daemon may have applied it; but two runners can
      * still send the same report, and a replay is not always a no-op (a
      * repeated start, compact or clear starts the recall epoch over again).
-     *
-     * `excludeId` skips one entry that the caller is already sending, so the
-     * same report is not posted twice in one call while still letting earlier
-     * pending reports go first.
      */
-    flushSessionEvents(projectRoot: string, excludeId?: string): Promise<boolean>;
+    flushSessionEvents(projectRoot: string, ...callers: (string | null | undefined)[]): Promise<boolean>;
+    /** Lets the next flush try failed reports again. A process that serves one
+     *  hook needs it only for a call that the agent makes to NeuroStrata. */
+    retryOtherReports(): void;
+    /**
+     * As `flushSessionEvents`; tells what stopped it: a report of `callers`,
+     * another one that the daemon answered with an error, or no usable answer.
+     * A flush stops at a report in `failedReports` instead of sending it again:
+     * each call of a hook would pay for the same failure. A report of `callers`
+     * is sent again if its failure was quick. Once a report got no answer, no
+     * other session's is tried: a trimmed queue may no longer hold the failed one.
+     * `newId` is an entry that the caller is about to send: only earlier ones go
+     * out, those of `callers` in any case. `gone`: it is no longer queued.
+     */
+    private sendQueuedReports;
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;
@@ -887,24 +967,20 @@ export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
 /** The `ids:` manifest of a Golden Rules Not Shown line is one joined list, not
  *  one summary. It starts at the same 512-byte size as
  *  WORKING_SET_SUMMARY_MAX_BYTES but is a separate budget: changing the cap on
- *  a rule's text must not silently resize the id manifest (or the reverse). */
+ *  a working-set line must not silently resize the id manifest (or the
+ *  reverse). */
 export declare const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512;
-/** A Golden Rule node keeps its whole text (rule 7760cf16): this bound only
- *  guards the state file; a rule over it is refused, never cut. */
-export declare const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES: number;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
 export declare const WORKING_SET_FRAME_CLOSE = "[NeuroStrata End Active Context]";
-/** What the frame limit leaves once 1,024 bytes are kept for the task header
- *  and the handoff line. Header values are bounded after escaping, so an
- *  escape-heavy header cannot spend the handoff's share of that reserve. */
-export declare const WORKING_SET_TIER0_MAX_BYTES = 3072;
 export declare const WORKING_SET_MAX_EDGES = 128;
 export declare const WORKING_SET_STRIDE_MESSAGES = 8;
 export declare const WORKING_SET_HOT_TAIL_MESSAGES = 12;
 export declare const WORKING_SET_TIER0_OPEN = "[NeuroStrata Golden Rules \u2014 IMMORTAL PREFIX]";
 export declare const WORKING_SET_TIER0_CLOSE = "[NeuroStrata End Immortal Prefix]";
 export declare const WORKING_SET_STRIDE_MARKER = "[NeuroStrata Quantized History Stride ";
-export type WorkingSetNodeKind = 'task_header' | 'golden_rule' | 'file' | 'symbol' | 'memory' | 'ast_summary' | 'conceptual_bridge' | 'recall_text';
+export type WorkingSetNodeKind = 'task_header'
+/** @deprecated Never used. */
+ | 'golden_rule' | 'file' | 'symbol' | 'memory' | 'ast_summary' | 'conceptual_bridge' | 'recall_text';
 export type WorkingSetTier = 'Immortal' | 'PinnedRoot' | 'YoungGen' | 'EvictedStub';
 export type WorkingSetGcAction = 'retain_full' | 'promote_to_young_gen' | 'demote_to_stub' | 'retain_stub';
 export type WorkingSetCacheTier = 'Tier0SystemPrefix' | 'Tier1QuantizedHistory' | 'Tier2TailDelta' | 'EvictedHeapStub';
@@ -993,14 +1069,17 @@ export interface ToolOutputDigest {
 }
 export interface WorkingSetState {
     version: 1;
+    /** @deprecated Never set. */
+    golden_injected_fingerprint?: string;
+    /** @deprecated Never set. */
+    golden_injected_mac?: string;
     project_id: string;
     namespace: string;
     session_id: string;
     epoch: number;
     turn_seq: number;
-    /** Retired rotation counter, kept so older session files still load. The
-     *  deferred Golden Rule window now follows the delivered rules mark
-     *  (`golden_injected_fingerprint`); nothing reads or advances this. */
+    /** Retired counter, kept so older session files still load; nothing reads
+     *  or advances it. */
     rule_window_seq: number;
     active_turn_id: string | null;
     recent_event_ids: string[];
@@ -1009,15 +1088,8 @@ export interface WorkingSetState {
     used_frame_bytes: number;
     frame_fingerprint: string;
     last_injected_fingerprint: string;
-    /** sha of the Golden Rule lines last sent to the agent (empty fingerprint
-     *  when never sent); lets later frames omit an unchanged rules block. */
-    golden_injected_fingerprint: string;
-    /** Keyed integrity of `golden_injected_fingerprint` (HMAC under the
-     *  project's injection key, bound to the session id). A mark without a
-     *  matching MAC is treated as never sent (F0587). Empty when unset. */
-    golden_injected_mac: string;
-    /** sha of the exact text the injection gate last delivered, after any
-     *  omitted-rules re-render. Audit mark only: send decisions read
+    /** sha of the exact text the injection gate last delivered. Audit mark
+     *  only: send decisions read
      *  `last_injected_fingerprint` (F0524/F0591). Empty when never delivered. */
     last_delivered_fingerprint: string;
     roots: WorkingSetNode[];
@@ -1028,11 +1100,12 @@ export interface WorkingSetState {
     tool_output_digests: ToolOutputDigest[];
 }
 export interface ActiveSessionState {
+    /** The daemon's copy, shown only while it gives no answer. */
+    golden_rules?: string[];
     namespace?: string;
     session_id?: string;
     task_id?: string;
     status?: string;
-    golden_rules?: string[];
     conceptual_bridges?: unknown[];
     subagent_prompt_injection?: string;
     claude_session_dirs?: Record<string, string>;
@@ -1040,15 +1113,10 @@ export interface ActiveSessionState {
     [key: string]: unknown;
 }
 export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promise<WorkingSetNode | WorkingSetStub | null>;
-/** Test seam: how many working-set hashes have been taken so far, so a test
- *  measures the cursor search in hashes rather than in wall-clock time. */
-export declare function wsShaCallsForTesting(): number;
 /** Internal seams for the working-set tests in `test.mjs`. */
 export declare const __workingSetTest: {
     projectId(projectRoot: string): string | null;
     truncateEscapedToken(text: string, maxBytes: number): string;
-    goldenMarkMac(projectRoot: string, sessionId: string, golden: string): string;
-    injectionKeyPath(projectRoot: string): string;
 };
 /** Mirrors the first-match Rust/Lean working-set decision table exactly. */
 export declare function evaluateWorkingSetEviction(input: {
@@ -1115,63 +1183,26 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
  */
 export declare function recordReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<void>;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here.
- *
- *  `rulesSent` is the Golden Rule mark the caller has verified as delivered
- *  (its MAC checked, see `wsTrustedRulesMark`); it picks the next window of
- *  rules that do not fit. Leave it out, or pass '' at a session start, and
- *  the window starts at the list head.
- */
-export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
+ *  The Golden Rules are a block of their own, never part of it. */
+export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, 
+/** @deprecated Without effect: a frame holds no rules. */
+_options?: {
     omitGoldenRules?: boolean;
     rulesSent?: string;
 }): {
     text: string;
     usedBytes: number;
     fingerprint: string;
+    /** @deprecated Always empty. */
     goldenFingerprint: string;
-    /** Which Golden Rule rendering arm produced the frame: a test-visible
-     *  marker so a branch is asserted, never inferred from its output. */
+    /** @deprecated Always `none`. */
     goldenBranch: 'none' | 'full' | 'partial';
 };
-/** One Golden Rule as a frame sees it. `id` is the frame id; `key` is the
- *  memory id the rule's text names (the session file writes a rule as
- *  `[<type>] <memory id>: <text>`), which a Not Shown line lists and which
- *  the session file's left-out ids name. */
-type WsGoldenRuleRef = {
-    id: string;
-    summary: string;
-    key?: string;
-};
-/** One window of Golden Rules: the text a frame carries for them and the
- *  mark the injection gate records once it is delivered. */
-export interface WsRuleWindow {
-    body: string;
-    fingerprint: string;
-    branch: 'none' | 'full' | 'partial';
-    /** Index of the window's first rule. */
-    start: number;
-    /** How many rules it shows whole, from `start` on, wrapping. */
-    shown: number;
-}
-export declare function wsDecideRuleWindow(input: {
-    rules: WsGoldenRuleRef[];
-    unresolved: string[];
-    unnamed: number;
-    sent: string;
-    room: number;
-}): WsRuleWindow;
-/** Test seam: the window of rules a frame with `room` bytes for them gets. */
-export declare function renderRuleWindowForTesting(state: WorkingSetState, activeSession: Record<string, unknown>, room: number, sent?: string): WsRuleWindow;
-/** Tier 0: immortal Golden Rules only; whole, in list order, no byte cap (byte-identical prefix for prompt cache). */
-export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
-    text: string;
-    usedBytes: number;
-    fingerprint: string;
-    goldenFingerprint: string;
-    rulesLeftOut: boolean;
-};
-/** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
-export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, options?: {
+/** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0.
+ *  The Golden Rules are a block of their own, outside this budget. */
+export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, 
+/** `omitImmortalRules` is deprecated and without effect. */
+options?: {
     omitImmortalRules?: boolean;
     maxBytes?: number;
 }): {
@@ -1179,7 +1210,9 @@ export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activ
     usedBytes: number;
     fingerprint: string;
 };
-/** Deterministic compaction checkpoint; replaces a lossy host LLM summary. */
+/** Deterministic compaction checkpoint; replaces a lossy host LLM summary. It
+ *  carries no Golden Rules: a copy here would outlive a correction, and the
+ *  next model call brings the current list. */
 export declare function renderWorkingSetCompactionSummary(state: WorkingSetState, activeSession?: ActiveSessionState | null): string;
 /** Tier 1: fold pre-frontier history into stride-stable deterministic stubs. */
 export declare function projectWorkingSetMessages(messages: unknown[], state: WorkingSetState, options?: {
@@ -1190,12 +1223,25 @@ export declare function projectWorkingSetMessages(messages: unknown[], state: Wo
     quantizedFrontier: number;
     foldedCount: number;
 };
-/** Append the immutable-prefix system part, or replace the one added before. */
-export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Text: string, marker?: string): boolean;
+/** Append a system part of the plugin's own, or replace the one added before.
+ *  `marker` starts its text; without it the text is a Golden Rules block. */
+export declare function upsertWorkingSetSystemPrefix(system: unknown[], text: string, marker?: string): boolean;
 /** Put the one volatile delta last, without touching the host's messages. */
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
 /** Upsert one mutable frame using context[], content, then additionalContext. */
 export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boolean;
+/** Puts the Golden Rules block into a sink: a system list, or an object with
+ *  one, or with context[], content or additionalContext. Replaces only a
+ *  complete block between our own rules markers; an empty block removes it. */
+export declare function upsertRulesBlock(sink: unknown, block: string): boolean;
+/** Whether a rendered frame without rules says anything besides its header:
+ *  an active task there, or any line of its own. */
+export declare function workingSetFrameHasContent(frame: string): boolean;
+/** Brings the frame in a sink up to date: a changed frame goes in, an earlier
+ *  one of ours is replaced, or removed when there is nothing to show, so that
+ *  no finished task stays. An unchanged frame is not added to a sink without
+ *  one. */
+export declare function deliverWorkingSetFrame(sink: unknown, frame: string, changed: boolean): boolean;
 /**
  * active_session.json is one file per project folder, and its top-level task
  * fields name the latest claim there, whichever session made it. The daemon
@@ -1211,14 +1257,18 @@ export declare function wsSyncBridges(state: WorkingSetState, parent: Record<str
 export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string, preserveFingerprints?: boolean): Promise<{
     frame: string;
     fingerprint: string;
+    /** @deprecated Never set: a frame holds no rules. */
     goldenFingerprint?: string;
     changed: boolean;
     duplicateEvent?: boolean;
 }>;
 /** Render current state without advancing turns or marking touches. */
-export declare function runWorkingSetContextCycle(scopeInput: WorkingSetScope, eventId?: string): Promise<{
+export declare function runWorkingSetContextCycle(scopeInput: WorkingSetScope, eventId?: string, 
+/** False when the frame may not be shown: `workingSetInjection` marks it. */
+markShown?: boolean): Promise<{
     frame: string;
     fingerprint: string;
+    /** @deprecated Never set: a frame holds no rules. */
     goldenFingerprint?: string;
     changed: boolean;
     hadOwnState: boolean;
@@ -1232,6 +1282,7 @@ export declare function runWorkingSetPromptCycle(input: {
 }): Promise<{
     frame: string;
     fingerprint: string;
+    /** @deprecated Never set: a frame holds no rules. */
     goldenFingerprint?: string;
     changed: boolean;
     activatedIds: string[];
@@ -1253,6 +1304,7 @@ export declare function runWorkingSetToolCycle(input: {
 }): Promise<{
     frame: string;
     fingerprint: string;
+    /** @deprecated Never set: a frame holds no rules. */
     goldenFingerprint?: string;
     changed: boolean;
     /** @deprecated Results are never replaced; always null. */
@@ -1265,57 +1317,41 @@ export declare function runWorkingSetToolCycle(input: {
 interface WorkingSetInjectionCycle {
     changed: boolean;
     frame?: string;
-    fingerprint?: string;
-    goldenFingerprint?: string;
 }
 /**
- * Decide what a hook appends for the working-set frame. Golden Rule text is
- * sent whole at session start and again only when the rule lines themselves
- * change; every other changed frame omits the rules section.
- *
- * A subagent shares its parent's session id, so it must never take the only
- * copy of a changed rule: with `subagent` it gets the full frame on a changed
- * cycle or at its own session start, records nothing, and gets '' otherwise.
- * Rules not yet marked sent go out on the main agent's next call, changed
- * cycle or not.
- *
- * It never throws: a Stop hook that fails blocks the turn end, so any error
- * falls back to the cycle's own frame, rules included.
+ * What a hook appends for the working-set frame: the frame without the Golden
+ * Rules (`addHookRules` adds those) at a session start and on a changed cycle.
+ * A subagent shares its parent's session id, so with `subagent` nothing is
+ * recorded as sent. It never throws: a Stop hook that fails blocks the turn
+ * end, so any error falls back to the cycle's own frame.
  */
 export declare function workingSetInjection(scope: WorkingSetScope, cycle: WorkingSetInjectionCycle, options?: {
     sessionStart?: boolean;
     subagent?: boolean;
+    /** A frame without room is not recorded (`fittingFrame`). Its cycle must
+     *  have recorded none either: `markShown` false, or `subagent` true. */
+    fits?: HookFits;
 }): Promise<string>;
-/**
- * Record that an adapter delivered a turn-boundary frame (Hermes, OpenClaw
- * `onTurnEnd`): its Golden Rule mark is what moves the window of rules that
- * do not fit, so without it every turn would show the same window.
- *
- * With `wrapAtRest` (hosts that report no compaction or clear, so a rule may
- * leave the context unseen), the last window's mark is recorded as one that
- * names no window, so the next frame starts again at the list head instead
- * of resting on the last window for the rest of the session.
- */
-export declare function recordWorkingSetFrameDelivered(scope: WorkingSetScope, goldenFingerprint: string | undefined, options?: {
-    wrapAtRest?: boolean;
-}): Promise<void>;
+/** Whether a hook has room for a text: now, or `alone` in it. */
+type HookFits = (text: string, alone?: boolean) => boolean;
 /**
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState, delivered?: string): Promise<void>;
+export declare function persistFrameMarks(scope: WorkingSetScope, last: string | null, delivered?: string): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 /**
  * Whether a hook event comes from a subagent. A subagent shares its parent's
- * session id, so a missed signal lets it take the only copy of a changed rule
- * and the main agent never sees it. Every field the hosts are known to send is
- * consulted; a false positive only costs the main agent one resend, while a
- * false negative loses a rule.
+ * session id, so a missed signal lets it use up what the main agent is owed: a
+ * changed frame, or a rule. Every field the hosts are known to send is
+ * consulted.
  */
 export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
 export interface CodeModeInspection {
+    /** @deprecated Never set. */
+    memoryMutated?: boolean;
     id?: string;
     completedId?: string;
     completedIds: string[];
@@ -1324,7 +1360,6 @@ export interface CodeModeInspection {
     taskClaimed?: boolean;
     taskUpdated?: boolean;
     taskCompleted?: boolean;
-    memoryMutated?: boolean;
     queriedFiles: string[];
 }
 /**
@@ -1390,6 +1425,140 @@ export declare const __giveBackTest: {
     resetEvicted: () => void;
     recoveryWindowMs: number;
 };
+/** This bundle takes its Golden Rules from the daemon. The daemon looks for
+ *  this export before it stops writing rules to the session file. */
+export declare const RULES_FROM_DAEMON = true;
+interface GoldenRule {
+    id: string;
+    text: string;
+}
+export type GoldenRulesReply = {
+    status: 'ok';
+    rules: GoldenRule[];
+    /** Ids of owed rules that did not fit. */
+    notShown: string[];
+    /** Their number, when `notShown` does not name all. */
+    leftOut?: number;
+    /** Settles or gives back every rule of this reply; absent when the
+     *  daemon recorded nothing. */
+    request?: string;
+    /** The whole list was asked for, and this may not be all of it. */
+    partial?: true;
+} | {
+    status: 'failed';
+    reason: 'no_answer' | 'refused' | 'read_failed' | 'malformed' | 'unsupported';
+};
+/**
+ * Asks the daemon for Golden Rules. `tracked`: those this context does not
+ * hold yet, pending until the caller settles or gives back `request`. `whole`:
+ * every rule each time, for a host that rebuilds its prompt.
+ * `contextEmptied` makes the daemon forget what this context held; when this
+ * call cannot make it forget, the session's next call does.
+ * `maxBytes` is kept within what the daemon takes. No room still sends the
+ * smallest limit, because leaving it out would lift the limit.
+ * `deadlineMs` bounds everything done here, the give-back after a failure
+ * included; a give-back with no time left waits for the session's next call.
+ */
+export declare function fetchGoldenRules(opts: {
+    namespace: string;
+    sessionId?: string | null;
+    agentId?: string | null;
+    mode: 'tracked' | 'whole';
+    /** `tracked`, with every rule in the reply, also those the context holds. */
+    wholeList?: boolean;
+    maxBytes?: number;
+    /** Ids the reply leaves out: they stay owed and are in `notShown`. */
+    skip?: string[];
+    contextEmptied?: boolean;
+    deadlineMs?: number;
+    /** Ends the request when aborted with a reason. */
+    controller?: AbortController;
+}): Promise<GoldenRulesReply>;
+/** The Golden Rules block of `reply`: each rule whole on one line, then the
+ *  left-out line, or the line that says the read failed. Empty when no rule is
+ *  owed. Null when the block's `size` is over `room`, for a failed reply too: on
+ *  null, check `reply.status` to tell a failed read from rules that do not
+ *  fit. `stale` puts the may-be-out-of-date line above the rules. */
+export declare function renderGoldenRules(reply: GoldenRulesReply, room: number, stale?: boolean, size?: (text: string) => number): string | null;
+/** How much text one reply to `event` normally carries to the model, as
+ *  `hookTextSize` counts it; 0 when the host shows the model none. Infinity at
+ *  Copilot CLI's session start. Without a `hookHardLimit` (OpenCode's hook
+ *  runner, Cursor and Antigravity among others) one longer rule may go over
+ *  it. */
+export declare function hookRoom(harness: string, event: string): number;
+/**
+ * The Golden Rules block a hook adds to its reply; empty when this context
+ * holds every rule. It asks inside `deadlineMs`: with the free room; with a
+ * third of it when escaping made the block too long; without a limit when
+ * no owed rule fits the free room; for the first of several rules alone; for
+ * those behind one that fits no hook. The last three may take `hardRoom`, for
+ * which the caller drops other text. A whole rule goes before the line that
+ * names the rest. A rule over `hardRoom` goes whole with `noHardLimit`;
+ * otherwise it stays owed, the hook asks again without it, and a hook that
+ * shows no rule names it, given room for one id, and counts the owed ones.
+ * Without any limit (`room` Infinity, Copilot CLI's session start) a
+ * context that owes every rule takes the whole list at once: the hooks after it
+ * have a limit that a long rule never fits.
+ * `size` measures text in the unit of the rooms.
+ * Without that room a session `start` says they come later, and any other hook
+ * says nothing. What is shown is settled
+ * once the reply is written; everything else, and all of it with
+ * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
+ * when no ask took it: no room, no time left or an exception. Once a call of
+ * this hook has run into its time limit, nothing here is asked or given back,
+ * unless a call beside it was answered (`besideSlowCall`).
+ */
+export declare function rulesForHook(opts: {
+    namespace: string;
+    sessionId?: string;
+    agentId?: string;
+    room: number;
+    hardRoom?: number;
+    size?: (text: string) => number;
+    noHardLimit?: boolean;
+    contextEmptied?: boolean;
+    deadlineMs?: number;
+    undelivered?: boolean;
+    start?: boolean;
+    /** The launch brief in the same reply: a rule it holds whole is not added
+     *  again, only recorded. */
+    brief?: string;
+    /** Shows the daemon's saved rules when it answers no ask. */
+    saved?: boolean;
+    /** Runs when the read worked and there is nothing to add. */
+    onNone?: () => void;
+    /** The text is the daemon's answer, not a failure or only names. */
+    onAnswer?: () => void;
+}): Promise<string>;
+/**
+ * Puts the owed Golden Rules above the text of a finished hook reply, and below
+ * it a handoff note that only this hook's own calls brought: a start report
+ * that failed is sent again with the next call, after the frame was built.
+ */
+export declare function addHookRules<T extends object>(harness: string, name: string, event: Record<string, unknown>, reply: T, startedAt?: number, written?: (text: string) => string): Promise<T>;
+/** The handoff note that a start sent from the queue brought, for a hook that
+ *  shows it; given once. */
+export declare function lateStartHandoffs(sessionId: string | undefined): Promise<string>;
+/** `addHookRules` for a host with a reply format of its own: takes the text the
+ *  hook would show and returns it with the rules. Only for hooks whose text
+ *  the host shows; `name` is Claude Code's name for the event. Within the
+ *  host's limit the rules go first, then `note`, the handoffs (named by task
+ *  when they don't fit), then what `frame` returns for the room left.
+ *  `written`: what the hook writes for a text, where the limit counts that. */
+export declare function withHookRules(harness: string, name: string, event: Record<string, unknown>, text: string, startedAt?: number, more?: {
+    note?: string;
+    frame?: (fits: HookFits) => Promise<string>;
+    written?: (text: string) => string;
+}): Promise<string>;
+/** The Golden Rules block for a host that rebuilds its prompt on every model
+ *  call: the newest whole list held once this call's own read, `onAnswer` and
+ *  `work` (which must not reject) have ended. Calls count in the order they
+ *  started, so a late reply never replaces a newer one. Empty when the project
+ *  has no rules. */
+export declare function currentRulesBlock(namespace: string, projectRoot: string, onAnswer?: () => Promise<unknown>, work?: Promise<unknown>): Promise<string>;
+/** `currentRulesBlock`, asked now, once `work` has ended, well or not: the
+ *  rules go above what `work` puts into the host's text. */
+export declare function rulesBlockAfter(namespace: string, projectRoot: string, work: Promise<unknown>, onAnswer?: () => Promise<unknown>): Promise<string>;
 /** Key of one remembered memory: namespace, id and content revision. */
 declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;
 /** Records the memories a before-handler lookup delivered for `path`. An
@@ -1517,20 +1686,19 @@ export declare function markdownCodeSpanValue(value: unknown): string;
 export declare function buildSubagentContextHeader(namespace: string, taskId: string | null, extraContext?: string, options?: SubagentHeaderOptions): string;
 export declare function injectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId: string | null, extraContext?: string, options?: SubagentHeaderOptions): boolean;
 export declare function extractRepoFilePaths(promptText: string): string[];
-export declare const cachedTaskInjection: Map<string, string | null>;
-export declare const cachedSubagentPromptByTask: Map<string, string | null>;
 /**
  * How the requested prompt block fared. `not_requested` is the lean listing
  * (`include_prompt_injection: false`); every other value answers a caller that
  * asked for the block. Subagent launch treats anything but `available` as a
- * denial: the Golden Rules are not optional context.
+ * denial: the Golden Rules are not optional context. `rules_unread`: the
+ * daemon could not read the rules, so a brief without them proves nothing.
  */
-export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | 'malformed' | 'unavailable';
+export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | 'malformed' | 'unavailable' | 'rules_unread';
 /**
  * Resolve the active task from the daemon (fail-soft for task identity).
- * Caches activeTaskId, activeSessionId and cachedTaskInjection. The
- * promptInjectionState tells a caller that asked for the block whether it is
- * safe to launch a subagent.
+ * Caches activeTaskId and activeSessionId, never a block: each launch gets the
+ * one its own listing carries. The promptInjectionState tells a caller that
+ * asked for the block whether it is safe to launch a subagent.
  */
 export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean, sessionId?: string | null, worktree?: string | null, fallbackToActiveTask?: boolean): Promise<{
     taskId: string | null;
@@ -1539,15 +1707,11 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
     promptInjectionState: PromptInjectionState;
 }>;
 /**
- * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
- * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
- * target prompt. Idempotent.
- */
-export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
-/**
  * Strict counterpart of the fail-soft resolution: a caller about to launch a
  * subagent gets either the daemon-built Golden Rules block or a reason to
- * deny. It never falls back to the generic header.
+ * deny. It never falls back to the generic header. After a failed rules read
+ * the denial carries the brief too, headed by the could-not-be-loaded line, for
+ * a hook that cannot refuse the launch.
  */
 export type SubagentPromptInjectionResult = {
     ok: true;
@@ -1556,6 +1720,7 @@ export type SubagentPromptInjectionResult = {
 } | {
     ok: false;
     reason: string;
+    injection?: string;
 };
 export declare function resolveSubagentPromptInjection(namespace: string, preferredTaskId?: string | null, sessionId?: string | null): Promise<SubagentPromptInjectionResult>;
 /**
@@ -1627,10 +1792,11 @@ export declare function resetSessionEpoch(sessionId: string | null | undefined):
 export declare function resetAllSessionEpochs(): void;
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root. An event with `system` and `messages` lists (OpenCode)
- * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
- * call, because the host rebuilds both lists for each model call. Any other
- * event gets the frame only when it changed.
+ * from the project root. Every event gets the daemon's Golden Rules as a block
+ * of their own, whatever state the session file is in. An event with `system`
+ * and `messages` lists (OpenCode) also gets the `[NeuroStrata Active Context]`
+ * frame on every call, because the host rebuilds both lists for each model
+ * call. Any other event gets the frame only when it changed.
  */
 export declare function sessionContextHandler(event: any, config: ResolvedConfig): Promise<void>;
 /** `session.hook("prompt")` handler: activate anchors before the model call. */
@@ -1710,6 +1876,15 @@ export declare function findReplacedSession(event: Record<string, unknown>, env:
     map: string;
 } | undefined;
 /**
+ * Reports a compaction that no hook is told of: Antigravity only adds a line of
+ * the type CHECKPOINT to the file at `transcriptPath`. Reads what was added
+ * since the last hook, whose end the session file keeps. True when a new one
+ * was found. A transcript that can't be read means none; never throws. While the
+ * session file can't be read or written, an old checkpoint counts as new each
+ * time: the daemon still records the rules then, so ignoring it could lose them.
+ */
+export declare function reportNewCheckpoint(event: Record<string, unknown>): Promise<boolean>;
+/**
  * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
  * handoff note on the session's tasks, and on `end` to end its claims. A
  * Claude `/clear` end first records itself under its Claude process, so the
@@ -1729,6 +1904,24 @@ export declare function openCodeSessionReport(event: unknown, folder: string, no
  * stream that ends or fails stops the reports, never the plugin.
  */
 export declare function watchOpenCodeSessions(stream: unknown, folder: string, sessionDir?: string): Promise<void>;
+/** Whether this is Claude Code's hook in Cursor, which runs our own hook beside
+ *  it, in no known order, and calls the conversation by the same id. Ours then
+ *  brings the rules, the handoff note and the frame. Cursor gives every hook a
+ *  `cursor_version` (its hooks page); Claude Code sends no such field. */
+export declare function ourCursorHookRuns(event: Record<string, unknown>): boolean;
+/** Whether Copilot CLI sent this input to Claude Code's hook. Claude Code never
+ *  calls a start `new` and sends no timestamp. */
+export declare function isClaudeHookInCopilot(event: Record<string, unknown>): boolean;
+/**
+ * The first step of a session start in every hook runner that can wait: hosts
+ * start their MCP server, and with it the daemon, beside this hook and hold
+ * the first model call for it. Runs before the start report, so that its
+ * answer, the handoffs, is still shown. After a clear or compaction the MCP
+ * server runs already and starts no daemon. Copilot CLI runs Claude Code's
+ * hooks too, after its own: when our Copilot hook waited, that is enough.
+ * With saved rules to show it does not wait; a later hook brings the rest.
+ */
+export declare function waitForStartingDaemon(harness: string, name: string, event: Record<string, unknown>): Promise<void>;
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and
  * PreCompact report the handoff; SessionStart reports the start and returns
@@ -1737,6 +1930,44 @@ export declare function watchOpenCodeSessions(stream: unknown, folder: string, s
  * show.
  */
 export declare function lifecycleHookStep(name: string, event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<string>;
+/** @deprecated Nothing in the plugin uses this limit. */
+export declare const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES: number;
+/** @deprecated Nothing in the plugin uses this limit. */
+export declare const WORKING_SET_TIER0_MAX_BYTES = 3072;
+/** @deprecated The plugin no longer searches for a rule window. */
+export declare const wsShaCallsForTesting: () => number;
+/** @deprecated The plugin no longer chooses rules. */
+export interface WsRuleWindow {
+    body: string;
+    fingerprint: string;
+    branch: 'none' | 'full' | 'partial';
+    start: number;
+    shown: number;
+}
+/** @deprecated Always empty: `golden_rules` calls choose the rules. */
+export declare function wsDecideRuleWindow(_input?: unknown): WsRuleWindow;
+/** @deprecated Always empty, as `wsDecideRuleWindow`. */
+export declare function renderRuleWindowForTesting(..._args: unknown[]): WsRuleWindow;
+/** @deprecated Use `currentRulesBlock`. Says that the rules could not be
+ *  loaded, because the session state no longer holds them. */
+export declare function renderWorkingSetTier0Prefix(..._args: unknown[]): {
+    text: string;
+    usedBytes: number;
+    fingerprint: string;
+    goldenFingerprint: string;
+    rulesLeftOut: boolean;
+};
+/** @deprecated The daemon records what was sent. */
+export declare function recordWorkingSetFrameDelivered(..._args: unknown[]): Promise<void>;
+/** @deprecated `golden` and `fallback` are not used. */
+export declare function persistInjectionMarks(scope: WorkingSetScope, _golden: string, last: string | null, _fallback?: unknown, delivered?: string): Promise<void>;
+/** @deprecated Always empty: every launch asks the daemon. */
+export declare const cachedTaskInjection: Map<string, string | null>;
+/** @deprecated The same empty map as `cachedTaskInjection`. */
+export declare const cachedSubagentPromptByTask: Map<string, string | null>;
+/** @deprecated Use `guardSubagentPromptInjection`, which also says why a
+ *  launch must be refused. */
+export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
 export declare function createHarnessPlugin(pluginId?: string, harnessName?: string): {
     id: string;
     name: string;

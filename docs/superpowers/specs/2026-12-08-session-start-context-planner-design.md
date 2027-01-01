@@ -117,6 +117,8 @@ intentional: it replaces, it does not duplicate.
 
 ### 3.3 Rules that did not fit arrive later
 
+Superseded by [Golden Rules delivery](../../extend/harness-plugins.md#golden-rules-delivery): frames hold no rules, and the daemon keeps the record.
+
 One function, `wsDecideRuleWindow` (`plugins/core/index.ts`), decides every
 frame's rules from the session file's `golden_rules` list (`wsRuleSet`). When
 the whole list does not fit, the frame shows a window of whole rules: it

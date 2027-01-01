@@ -44,9 +44,9 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-// Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule. Classification lives in core so all
-// adapters read the same host signals.
+// Subagent hooks share the parent's session id; core keeps them from
+// using up a changed frame that the parent is owed. Classification lives in
+// core so all adapters read the same host signals.
 function isSubagent(event) {
   return isSubagentEvent(event)
 }
@@ -357,6 +357,9 @@ async function main() {
   }
   const name = eventName(event)
   let out
+  const waitedFrom = performance.now()
+  await mod.waitForStartingDaemon?.(HARNESS, name, event)
+  const waited = performance.now() - waitedFrom
   // Codex names no earlier session on `/clear`; its own process, the same
   // across `/clear` and different per session, is the key that pairs them.
   const lifecycleEnv =
@@ -378,7 +381,7 @@ async function main() {
     const scope = workingSetScope(projectDir, event)
     if (scope) {
       // Discarded Stop frame: preserve fingerprints so the next tool call
-      // still carries a pending rule (F0515).
+      // still carries a changed frame (F0515).
       await mod.runWorkingSetTurnBoundary(
         scope,
         stopEventId(event),
@@ -400,6 +403,9 @@ async function main() {
 ${lifecycleText}`
       : lifecycleText
   }
+  // Codex's budget starts with node, so it covers the imports too, but not the
+  // wait for the daemon.
+  await mod.addHookRules?.(HARNESS, name, event, out, waited)
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }

@@ -54,8 +54,8 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-// Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule.
+// Subagent hooks share the parent's session id; core keeps them from
+// using up a changed frame that the parent is owed.
 function isSubagent(event) {
   return isSubagentEvent(event)
 }
@@ -324,6 +324,7 @@ async function main() {
   if (['PreToolUse', 'Stop', 'SubagentStop'].includes(name)) {
     if (typeof handler === 'function') {
       const out = await handler(event)
+      await mod.addHookRules?.(HARNESS, name, event, out)
       await writeStdout(JSON.stringify(out))
       await mod.hookReplyWritten?.()
       return
@@ -351,6 +352,14 @@ async function main() {
     return
   }
   let out
+  const startedAt = performance.now()
+  // A start's report resets the rules record even when this hook's own call
+  // is lost. The plugin reports ends and compactions, so this runner must not;
+  // the empty environment keeps the start from taking over another session.
+  const lifecycleText =
+    name === 'SessionStart'
+      ? ((await mod.lifecycleHookStep?.(name, event, {}).catch(() => '')) ?? '')
+      : ''
   if (name === 'SessionStart') {
     out = await contextReply(
       workingSetScope(projectDir, event),
@@ -383,6 +392,13 @@ async function main() {
   } else {
     out = noOpReply(name)
   }
+  if (lifecycleText) {
+    const target = out.hookSpecificOutput
+    target.additionalContext = target.additionalContext
+      ? `${target.additionalContext}\n${lifecycleText}`
+      : lifecycleText
+  }
+  await mod.addHookRules?.(HARNESS, name, event, out, startedAt)
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }

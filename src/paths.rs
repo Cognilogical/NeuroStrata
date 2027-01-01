@@ -516,12 +516,10 @@ fn main_checkout_of_common(common: &Path) -> Option<PathBuf> {
 /// The first (main) worktree git reports for the common git directory, or
 /// `None` when git is unavailable or this is not a usable repository.
 fn git_main_worktree(common: &Path) -> Option<PathBuf> {
-    let out = std::process::Command::new("git")
-        .arg("--git-dir")
-        .arg(common)
-        .args(["worktree", "list", "--porcelain"])
-        .output()
-        .ok()?;
+    let git_dir = common.to_str()?;
+    let args = ["--git-dir", git_dir, "worktree", "list", "--porcelain"];
+    // Bounded: a session-file write waits for this answer.
+    let out = crate::synaptic_mesh::storage::run(common, &args).ok()?;
     if !out.status.success() {
         return None;
     }

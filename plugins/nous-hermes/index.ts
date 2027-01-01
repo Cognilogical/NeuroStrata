@@ -17,6 +17,8 @@ import {
   runWorkingSetContextCycle,
   runWorkingSetToolCycle,
   usableNamespace,
+  waitForStartingDaemon,
+  withHookRules,
   workingSetInjection
 } from '@neurostrata/plugin-core'
 
@@ -100,6 +102,50 @@ function hermesWorkingSetScope(
   } catch {
     return null
   }
+}
+
+/** The text of `pre_llm_call`, the only one Hermes gives the model: it stays in
+ *  the user message. The first turn also brings the handoff note of the session
+ *  start, held by the shim, and then the rules count as a start's. */
+async function hermesPromptText(
+  payload: Record<string, unknown>,
+  ids: { session_id?: string; agent_id?: string },
+  scope: ReturnType<typeof hermesWorkingSetScope>
+): Promise<string> {
+  const held = payload.start_context
+  const first =
+    held !== undefined || hermesAsRecord(payload.event).is_first_turn === true
+  // The daemon marked a resumed session as ended, and records what it is shown
+  // only after a start. `resume` keeps what the conversation holds.
+  const note =
+    payload.resumed === true
+      ? await lifecycleHookStep('SessionStart', {
+          hook_event_name: 'SessionStart',
+          session_id: ids.session_id,
+          source: 'resume'
+        })
+      : hermesAsString(held)
+  const cycle =
+    scope && (await runWorkingSetContextCycle(scope, undefined, false))
+  return withHookRules(
+    'hermes',
+    first ? 'SessionStart' : 'UserPromptSubmit',
+    { ...ids, source: 'startup' },
+    '',
+    // The shim ends this hook after 3 s: half of a start's own time.
+    performance.now() - 1500,
+    {
+      note,
+      frame: async (fits) =>
+        scope && cycle
+          ? workingSetInjection(scope, cycle, {
+              sessionStart: first,
+              subagent: isSubagentEvent(payload),
+              fits
+            })
+          : ''
+    }
+  )
 }
 
 function hermesTextResult(value: unknown): {
@@ -191,7 +237,6 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
       })
       const hookOut = hermesAsRecord(reply.hookSpecificOutput)
       const context = hermesAsString(hookOut.additionalContext)
-      await hookReplyWritten()
       return {
         ok: true,
         result: {
@@ -268,7 +313,6 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
         }
       }
 
-      await hookReplyWritten()
       return {
         ok: true,
         result: {
@@ -286,14 +330,19 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
     // pre_llm_call or other before_tool hooks: deliver working-set context if available.
     const scope = hermesWorkingSetScope(projectRoot, sessionId)
     let context: string | undefined
-    if (scope) {
+    if (input.hook === 'pre_llm_call')
+      context = await hermesPromptText(
+        payload,
+        { session_id: sessionId, agent_id: agentId },
+        scope
+      )
+    else if (scope) {
       const cycle = await runWorkingSetContextCycle(scope)
       context =
         (await workingSetInjection(scope, cycle, {
           subagent: isSubagentEvent(payload)
         })) ?? undefined
     }
-    await hookReplyWritten()
     return {
       ok: true,
       result: {
@@ -307,7 +356,6 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
   // after_tool: update working set and deliver newly surfaced rules/nudges.
   if (input.op === 'after_tool') {
     const scope = hermesWorkingSetScope(projectRoot, sessionId)
-    let context: string | undefined
     if (
       scope &&
       (input.hook === 'post_tool_call' ||
@@ -318,7 +366,7 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
         payload.tool_input ?? payload.toolInput ?? payload.input
       )
       const tr = hermesTextResult(payload.tool_response)
-      const cycle = await runWorkingSetToolCycle({
+      await runWorkingSetToolCycle({
         scope,
         eventId: hermesAsString(payload.event_id ?? payload.eventId),
         toolName: canonicalToolName(rawToolName),
@@ -327,27 +375,26 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
         outputIsText: tr.outputIsText,
         isError: payload.is_error === true || payload.isError === true,
         advanceTurn: false,
-        subagent: isSubagentEvent(payload)
+        // Not recorded as shown: the next prompt does that.
+        subagent: true
       })
-      context =
-        (await workingSetInjection(scope, cycle, {
-          subagent: isSubagentEvent(payload)
-        })) ?? undefined
+      // Hermes ignores this reply: a changed frame comes with the next prompt.
     }
-    await hookReplyWritten()
     return {
       ok: true,
       result: {
         decision: 'allow',
-        ...(context ? { context } : {}),
         details: { hook: input.hook }
       }
     }
   }
 
-  // Session lifecycle: delegate to canonical lifecycleHookStep + session-start working set.
+  // Session lifecycle: delegate to canonical lifecycleHookStep.
   if (input.op === 'session_start') {
     const rawEvent = hermesAsRecord(payload.event)
+    // The shim holds this note for the first `pre_llm_call`, which adds the
+    // rules and the frame.
+    await waitForStartingDaemon('hermes', 'SessionStart', rawEvent)
     const lifecycleText = await lifecycleHookStep(
       'SessionStart',
       {
@@ -358,23 +405,11 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
       },
       process.env
     ).catch(() => '')
-    let frameText = ''
-    const scope = hermesWorkingSetScope(projectRoot, sessionId)
-    if (scope) {
-      const cycle = await runWorkingSetContextCycle(scope)
-      frameText =
-        (await workingSetInjection(scope, cycle, {
-          sessionStart: true,
-          subagent: isSubagentEvent(payload)
-        })) ?? ''
-    }
-    const combined = [frameText, lifecycleText].filter(Boolean).join('\n\n')
-    await hookReplyWritten()
     return {
       ok: true,
       result: {
         decision: 'allow',
-        ...(combined ? { context: combined } : {}),
+        ...(lifecycleText ? { context: lifecycleText } : {}),
         details: { sessionId: sessionId ?? null }
       }
     }
@@ -382,11 +417,12 @@ export async function runBridge(input: BridgeInput): Promise<BridgeOutput> {
 
   if (input.op === 'session_end') {
     const rawEvent = hermesAsRecord(payload.event)
+    const name = input.hook === 'post_compaction' ? 'PreCompact' : 'SessionEnd'
     await lifecycleHookStep(
-      'SessionEnd',
+      name,
       {
         ...rawEvent,
-        hook_event_name: 'SessionEnd',
+        hook_event_name: name,
         session_id: sessionId,
         cwd: projectRoot
       },
@@ -447,8 +483,14 @@ if (isBridgeMain()) {
     process.exit(1)
   }
   runBridge(parsed)
-    .then((output) => {
-      process.stdout.write(JSON.stringify(output))
+    .then(async (output) => {
+      await new Promise<void>((done, fail) =>
+        process.stdout.write(JSON.stringify(output), (err) =>
+          err ? fail(err) : done()
+        )
+      )
+      // Only now does the daemon count the rules as shown.
+      await hookReplyWritten()
       process.exit(0)
     })
     .catch((error) => {

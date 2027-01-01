@@ -43,19 +43,33 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-// Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule. Classification lives in core so all
-// adapters read the same host signals.
+// Subagent hooks share the parent's session id; core keeps them from
+// using up a changed frame that the parent is owed. Classification lives in
+// core so all adapters read the same host signals.
 function isSubagent(event) {
   return mod.isSubagentEvent(event)
 }
 
-function eventName(event) {
-  return (
-    asString(event?.hook_event_name) ??
-    asString(event?.eventName) ??
-    'PreToolUse'
+// Copilot CLI runs these hooks too and does not name its subagent events
+// (captured from 1.0.129).
+function nameCopilotSubagentEvent(event) {
+  if (
+    eventNameGiven(event) ||
+    !asString(event?.agent_type) ||
+    event.tool_name ||
+    !mod.isClaudeHookInCopilot?.(event)
   )
+    return
+  event.hook_event_name =
+    event.stop_reason || event.stopReason ? 'SubagentStop' : 'SubagentStart'
+}
+
+function eventNameGiven(event) {
+  return asString(event?.hook_event_name) ?? asString(event?.eventName)
+}
+
+function eventName(event) {
+  return eventNameGiven(event) ?? 'PreToolUse'
 }
 
 function workingSetScope(projectDir, event) {
@@ -211,14 +225,20 @@ function stopReply(reply) {
   return out
 }
 
+// In Cursor our Cursor hook shows the frame: this text may not arrive.
+async function injection(scope, cycle, options) {
+  if (mod.ourCursorHookRuns?.(currentEvent)) return ''
+  return mod.workingSetInjection(scope, cycle, options)
+}
+
 async function contextReply(scope, name, nativeId) {
   const output = { hookSpecificOutput: { hookEventName: name } }
-  if (!scope) return output
+  if (!scope || mod.ourCursorHookRuns?.(currentEvent)) return output
   const cycle = await mod.runWorkingSetContextCycle(
     scope,
     canonicalEventId(name, nativeId)
   )
-  const text = await mod.workingSetInjection(scope, cycle, {
+  const text = await injection(scope, cycle, {
     sessionStart: name === 'SessionStart',
     subagent: isSubagent(currentEvent)
   })
@@ -249,9 +269,10 @@ async function postToolUseReply(projectDir, event) {
       event.tool_response?.is_error === true ||
       event.tool_response?.isError === true,
     advanceTurn: false,
-    subagent: isSubagent(event)
+    // Nothing is recorded as sent where our Cursor hook sends it.
+    subagent: isSubagent(event) || !!mod.ourCursorHookRuns?.(event)
   })
-  const text = await mod.workingSetInjection(scope, cycle, {
+  const text = await injection(scope, cycle, {
     subagent: isSubagent(event)
   })
   if (text) {
@@ -310,6 +331,7 @@ async function main() {
     await writeStdout('{}')
     return
   }
+  nameCopilotSubagentEvent(event)
   currentEvent = event
   // The namespace comes from the harness config the installer wrote; the
   // plugin reads NEUROSTRATA_NAMESPACE itself, after the project marker and
@@ -345,6 +367,8 @@ async function main() {
     return
   }
   let out
+  await mod.waitForStartingDaemon?.(HARNESS, name, event)
+  const startedAt = performance.now()
   const lifecycleText =
     typeof mod.lifecycleHookStep === 'function'
       ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
@@ -371,7 +395,7 @@ async function main() {
           event.event_id ?? event.eventId ?? event.id
         )
       })
-      const text = await mod.workingSetInjection(scope, cycle, {
+      const text = await injection(scope, cycle, {
         subagent: isSubagent(event)
       })
       if (text) {
@@ -410,6 +434,10 @@ async function main() {
 ${lifecycleText}`
       : lifecycleText
   }
+  await mod.addHookRules?.(HARNESS, name, event, out, startedAt)
+  // Copilot CLI reads this event's text only from the top level.
+  if (name === 'SubagentStart' && mod.isClaudeHookInCopilot?.(event))
+    out = { additionalContext: out.hookSpecificOutput?.additionalContext }
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }

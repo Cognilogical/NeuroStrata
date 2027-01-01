@@ -954,6 +954,12 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                     id.is_some(),
                                 )
                                 .await
+                            } else if arguments.get("skip").is_some() {
+                                serde_json::json!({
+                                    "ok": false,
+                                    "error": "skip is only for trigger golden_rules",
+                                })
+                                .to_string()
                             } else if is_file_touch {
                                 file_touch_plan(&arguments, &store, &delivered).await
                             } else {
@@ -2382,6 +2388,8 @@ pub(crate) async fn file_touch_plan(
     // Keys the decision above suppressed: kept out of the reply only while the
     // ledger still holds them (see the render/record step below).
     let mut suppressed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The keys of each Golden Rule among them, by id.
+    let mut rule_keys = std::collections::HashMap::new();
     for path in paths {
         let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
         let mut rows = Vec::new();
@@ -2443,6 +2451,16 @@ pub(crate) async fn file_touch_plan(
                         }
                         suppressed_keys.insert(key.clone());
                     }
+                    if crate::task::is_pinned_memory(&hit.metadata)
+                        || namespace == "global"
+                            && (matches!(hit.memory_type.as_str(), "rule" | "guard_rule")
+                                || crate::task::is_rule_prefixed_content(&hit.content))
+                    {
+                        let keys = crate::task::golden_rule_keys(&serde_json::json!({
+                            "id": hit.id, "metadata": hit.metadata, "snippet": row["content"],
+                        }));
+                        rule_keys.insert(hit.id.clone(), keys);
+                    }
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
                 }
@@ -2478,6 +2496,14 @@ pub(crate) async fn file_touch_plan(
         if let Some(hook) = crate::task::take_task_delivery_before_record_hook() {
             hook();
         }
+        // An older version of a rule sent whole here no longer counts. With a
+        // current text on record, pending or not, its sender dropped them, and
+        // its metadata and trigger keys, which a touch cannot build, must stay.
+        let _turn = delivered.reply_turn();
+        rule_keys.retain(|_, [_, _, texts @ ..]| {
+            sent.contains(&texts[0]) && !texts.iter().any(|k| delivered.is_recorded(scope, k))
+        });
+        delivered.drop_older_versions(scope, epoch, &rule_keys);
         if delivered
             .record_with_generation(
                 scope,
@@ -3427,7 +3453,7 @@ pub fn mcp_tools_list_result() -> Value {
                         "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                         "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
                         "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
-                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task, which may widen over several rounds: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every in_progress task the other filters keep returns its brief." }
+                        "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task, which may widen over several rounds: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every in_progress task the other filters keep returns its brief. The reply then also has golden_rules_read_failed: true means some Golden Rules could not be read, so the briefs may lack rules; call again." }
                     },
                     "required": ["namespace"]
                 }
@@ -4102,16 +4128,19 @@ pub fn mcp_tools_list_result() -> Value {
                         "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
                         "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
                         "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
-                        "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Its handler reads only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless (the receipt and the mesh recorder read their usual arguments). \"golden_rules\": the Golden Rules (the global rules and the project's pinned rules) this context does not hold yet, each whole, as JSON data: golden_rules (id, memory_type, text, delivery_key) in rank order; not_shown, the id of each owed rule left out because it did not fit (read it whole with neurostrata_get_memory and its id: an id that names its namespace (<namespace>::...) with that namespace, since any other namespace refuses it; any other id first with namespace \"global\", then with the request's namespace if global has no such row: when both hold the id, the reply chose the global row); give_backs_applied; and trigger. Rules are those the authenticated principal may read, through neurostrata_task_claim's access check (unlike a claim, a principal argument is not read). A tracked call shares the delivery record of neurostrata_task_claim and neurostrata_task_create both ways: a rule one of them sent this context is not sent again here, and the other way round in their golden_rules (their subagent_prompt_injection still quotes every Golden Rule whole). A rule sent here is also left out of a later file_touch and a later snapshot's body, but a rule file_touch or a snapshot sent is still owed here (they record no metadata key). namespace is required (no default to global). Only trigger, namespace, session_id, agent_id, request_id, pending, settled, forget_request, stateless, give_back_only and max_bytes are read; a value of the wrong kind refuses the call with nothing applied. A JSON-RPC notification (no id) reads, applies and records nothing." },
-                        "session_id": { "type": "string", "description": "file_touch and golden_rules: the caller's session; without it the call is stateless. file_touch: the daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now; the reply names the epoch in context_epoch. golden_rules: rules this session's context already holds are left out and not listed; a session whose start or compaction the daemon was not told about is untracked (every call gets the same first batch and nothing is recorded); a blank one is untracked too." },
-                        "agent_id": { "type": "string", "description": "file_touch and golden_rules: a subagent's id. file_touch: a subagent has its own context, so its own delivered set. golden_rules: a subagent's call is untracked (it gets the rules, nothing is recorded); a blank or non-string one is refused." },
+                        "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Its handler reads only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless (the receipt and the mesh recorder read their usual arguments). \"golden_rules\": the Golden Rules (the global rules and the project's pinned rules) this context does not hold yet, each whole, as JSON data: golden_rules (id, memory_type, text, delivery_key) in rank order; not_shown, the id of each owed rule left out because it did not fit or was in skip (read it whole with neurostrata_get_memory and its id: an id that names its namespace (<namespace>::...) with that namespace, since any other namespace refuses it; any other id first with namespace \"global\", then with the request's namespace if global has no such row: when both hold the id, the reply chose the global row); give_backs_applied; and trigger. Rules are those the authenticated principal may read, through neurostrata_task_claim's access check (unlike a claim, a principal argument is not read). A rule a tracked call sent is left out of the golden_rules of a later neurostrata_task_claim or neurostrata_task_create (their subagent_prompt_injection still quotes every Golden Rule whole), of a later file_touch and of a later snapshot's body, but a rule one of those four sent is still owed here. namespace is required (no default to global). Only trigger, namespace, session_id, agent_id, request_id, pending, settled, forget_request, stateless, give_back_only, max_bytes, skip, whole_list and reports_resets are read; a value of the wrong kind refuses the call with nothing applied. A JSON-RPC notification (no id) reads, applies and records nothing." },
+                        "session_id": { "type": "string", "description": "file_touch and golden_rules: the caller's session; without it the call is stateless. file_touch: the daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now; the reply names the epoch in context_epoch. golden_rules: rules this session's context already holds are left out and not listed; a session whose start or compaction the daemon was not told about is untracked (every call gets the same first batch and nothing is recorded) unless reports_resets is true; a blank one is always untracked." },
+                        "agent_id": { "type": "string", "description": "file_touch and golden_rules: a subagent's id. file_touch: a subagent has its own context, so its own delivered set. golden_rules: a subagent's call is untracked (it gets the rules, nothing is recorded) unless reports_resets is true, which gives it its own record; a blank or non-string one is refused." },
                         "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
                         "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless. golden_rules: the same, and pending is checked before stateless, so pending without request_id is refused even when stateless." },
                         "stateless": { "type": "boolean", "description": "file_touch and golden_rules: nothing is left out or recorded as delivered. file_touch: session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
                         "settled": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) of pending calls whose reply reached the agent; what they sent now counts as delivered." },
                         "request_id": { "type": "string", "description": "file_touch and golden_rules: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments. golden_rules: required when pending is true, stateless or not; this id and every settled and forget_request entry is trimmed of spaces and tabs and must then be non-blank printable ASCII without spaces (0x21-0x7E) of at most 128 bytes, with at most 64 entries per array; request_id may not be \"*\" (file_touch too: \"*\" is the wildcard give-back)." },
-                        "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session and refuses the record of a call still in flight, a recovery path when a caller lost a request_id." },
-                        "give_back_only": { "type": "boolean", "default": false, "description": "golden_rules only: apply settled and forget_request, then return an empty reply without reading or recording any rule." }
+                        "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch and golden_rules: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session (for a tracked subagent: only its own) and refuses the record of a call still in flight, a recovery path when a caller lost a request_id." },
+                        "give_back_only": { "type": "boolean", "default": false, "description": "golden_rules only: apply settled and forget_request, then return an empty reply without reading or recording any rule." },
+                        "skip": { "type": "array", "items": { "type": "string" }, "maxItems": 1024, "description": "golden_rules only (any other plan refuses it): ids, as a reply spelled them, of rules the caller can't show in this hook. They are neither sent nor recorded; those still owed (with whole_list: all of them) stay in not_shown. Refused with whole_list and stateless: true together." },
+                        "whole_list": { "type": "boolean", "default": false, "description": "golden_rules only: every rule in one reply, held or not, except those in skip. Refuses max_bytes; with stateless: true nothing is recorded." },
+                        "reports_resets": { "type": "boolean", "default": false, "description": "golden_rules only: true promises that the caller reports this context's clears and compactions, so a subagent's call and one for a session the daemon does not know are tracked too. When it is sent, the reply says whether the call was tracked." }
                     },
                     "required": ["namespace"]
                 }
@@ -8840,45 +8869,14 @@ async fn get_snapshot_reading_with_delivery(
         }
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
-        // Session file is shared: store public-only Golden Rules, never the
-        // caller's restricted view. A failed read keeps the file's rules
-        // rather than replacing them with an empty list; the rest of the
-        // file is refreshed as usual.
-        match crate::task::try_collect_golden_rules_public_with_local(
+        crate::task::refresh_active_session_file(
             &store,
+            std::path::Path::new(root_str),
             namespace,
-            Some(&all_memories),
+            None,
+            active_task.as_deref(),
         )
-        .await
-        {
-            Ok(public_golden_rules) => {
-                crate::task::refresh_active_session_file(
-                    &store,
-                    std::path::Path::new(root_str),
-                    namespace,
-                    &public_golden_rules,
-                    None,
-                    active_task.as_deref(),
-                )
-                .await;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    operation = "get_snapshot",
-                    error = %err,
-                    "could not read public Golden Rules; the session file keeps its rules"
-                );
-                crate::task::refresh_active_session_file_or_keep_rules(
-                    &store,
-                    std::path::Path::new(root_str),
-                    namespace,
-                    None,
-                    None,
-                    active_task.as_deref(),
-                )
-                .await;
-            }
-        }
+        .await;
     }
     // F10: detect conflicts AFTER active-row filtering (valid_to, archived,
     // mesh-conflicting, registry) so expired rows never participate.
@@ -9544,6 +9542,13 @@ async fn get_snapshot_reading_with_delivery(
     // rows the new context never got.
     if !stale_epoch {
         if let Some(lease) = &reply_lease {
+            // The Golden Rules section shows each rule whole, so an older
+            // version of one no longer counts.
+            let current = golden_rules.iter().map(|r| {
+                let entry = crate::task::golden_rule_entry(r, false);
+                (r.id.clone(), crate::task::golden_rule_keys(&entry))
+            });
+            delivered.drop_older_versions(&lease.scope, lease.epoch, &current.collect());
             let recorded = delivered.record_with_generation(
                 &lease.scope,
                 Some(lease.epoch),
@@ -31837,6 +31842,7 @@ mod tests {
             text.contains("older plugin") && text.contains("in_progress"),
             "the exception for an older plugin's call: {text}"
         );
+        assert!(text.contains("golden_rules_read_failed"), "{text}");
     }
 
     /// tools/list declares remove_labels on task_update and labels on
@@ -34748,16 +34754,8 @@ mod tests {
             );
         }
         assert_eq!(after["namespace"], serde_json::json!("probe"), "{after}");
-        let golden = after["golden_rules"]
-            .as_array()
-            .expect("golden_rules array");
-        assert!(
-            golden.iter().any(|g| g
-                .as_str()
-                .unwrap_or("")
-                .contains("Always run the tests before pushing.")),
-            "the golden rules stay: {after}"
-        );
+        let saved = ["[rule] pinned-session-rule: Always run the tests before pushing."];
+        assert_eq!(after["golden_rules"], serde_json::json!(saved), "{after}");
         let _ = std::fs::remove_dir_all(&proj_root);
     }
 
@@ -34963,8 +34961,7 @@ mod tests {
         assert_eq!(after["session_id"], serde_json::json!("ses_b"), "{after}");
 
         // A snapshot that saw no task in progress before the claim landed.
-        crate::task::refresh_active_session_file(&store, &proj_root, "probe", &[], None, None)
-            .await;
+        crate::task::refresh_active_session_file(&store, &proj_root, "probe", None, None).await;
         let after = read_session();
         assert_eq!(
             after["task_id"],
@@ -35026,7 +35023,7 @@ mod tests {
         );
 
         std::fs::write(&session_file, stale.to_string()).unwrap();
-        crate::task::refresh_active_session_file(&store, &old_root, "probe", &[], None, None).await;
+        crate::task::refresh_active_session_file(&store, &old_root, "probe", None, None).await;
         assert!(
             read_session().get("task_id").is_none(),
             "snapshot: {}",
@@ -35427,6 +35424,7 @@ mod tests {
     }
 
     mod golden_rule_strap_tests;
+    mod old_plugin_tests;
 
     #[tokio::test]
     async fn snapshot_doctor_does_not_report_a_stored_plain_target() {
@@ -39056,14 +39054,12 @@ mod context_plan_tests {
         );
         let session_json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
-        let golden_arr = session_json["golden_rules"]
-            .as_array()
-            .expect("active_session.json must carry golden_rules array");
-        assert!(
-            golden_arr
-                .iter()
-                .any(|g| g.as_str().unwrap_or("").contains("AGAINST using Python")),
-            "active_session.json golden_rules must include global NO PYTHON rule: {golden_arr:?}"
+        assert_eq!(session_json["namespace"], "probe", "{session_json}");
+        let saved = &session_json["golden_rules"];
+        assert_eq!(saved.as_array().map(Vec::len), Some(2), "{session_json}");
+        assert_eq!(
+            saved[0],
+            "[rule] pinned-local-rule: Always use podman instead of docker."
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -41535,6 +41531,33 @@ mod context_plan_tests {
         }
     }
 
+    /// Only golden_rules can skip rules: any other plan refuses the argument.
+    #[tokio::test]
+    async fn context_plan_skip_is_for_golden_rules_only() {
+        let (_tmp, store) = golden_fixture("ns").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        for trigger in [json!("file_touch"), json!(null)] {
+            let args = json!({
+                "namespace": "ns", "trigger": trigger, "files": ["src/a.rs"], "skip": ["gr:project"]
+            });
+            let params = json!({"name": "neurostrata_context_plan", "arguments": args});
+            let id = Some(json!(1));
+            let response = golden_request(&store, &ledger, "alice", id, "tools/call", params).await;
+            let text = response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("text: {response}"));
+            let reply: Value = serde_json::from_str(text).expect("json");
+            assert_eq!(reply["ok"], json!(false), "{reply}");
+            assert!(
+                reply["error"].as_str().is_some_and(|e| e.contains("skip")),
+                "{reply}"
+            );
+        }
+        let args = json!({"namespace": "ns", "skip": ["gr:project"]});
+        let reply = golden_reply(&golden_call(&store, &ledger, "alice", args).await);
+        assert_eq!(golden_ids(&reply), ["gr:global"], "{reply}");
+    }
+
     /// tools/list names the trigger, how the session fields act there, and
     /// its new property; `required` is unchanged.
     #[tokio::test]
@@ -41614,10 +41637,11 @@ mod context_plan_tests {
                 && !trigger.contains("without access restrictions"),
             "{trigger}"
         );
-        // Only the directions that hold: file touch and snapshot record no
-        // metadata key, so their rules stay owed here.
+        // Only the direction that holds: what claim, create, file touch and
+        // snapshot sent stays owed here.
         assert!(
-            trigger.contains("still owed here") && !trigger.contains("and file_touch,"),
+            trigger.contains("one of those four sent is still owed here")
+                && !trigger.contains("both ways"),
             "{trigger}"
         );
         assert!(trigger.contains("namespace \"global\""), "{trigger}");
@@ -41640,12 +41664,33 @@ mod context_plan_tests {
         }
         assert_eq!(props["give_back_only"]["type"], json!("boolean"), "{props}");
         assert_eq!(props["give_back_only"]["default"], json!(false), "{props}");
+        assert_eq!(props["whole_list"]["type"], json!("boolean"), "{props}");
+        assert_eq!(props["whole_list"]["default"], json!(false), "{props}");
+        for needle in ["golden_rules", "stateless", "max_bytes"] {
+            assert!(text("whole_list").contains(needle), "{props}");
+        }
+        assert!(trigger.contains("whole_list"), "{trigger}");
+        assert_eq!(props["reports_resets"]["type"], json!("boolean"), "{props}");
+        assert_eq!(props["reports_resets"]["default"], json!(false), "{props}");
+        for needle in ["golden_rules", "tracked", "clears and compactions"] {
+            assert!(text("reports_resets").contains(needle), "{props}");
+        }
+        assert!(trigger.contains("reports_resets"), "{trigger}");
+        // Both cases: untracked without the argument, its own record with it.
+        for field in ["session_id", "agent_id"] {
+            assert!(text(field).contains("reports_resets"), "{}", text(field));
+        }
         assert!(text("give_back_only").contains("golden_rules"), "{props}");
         let max_bytes = text("max_bytes");
         assert!(
             max_bytes.contains("golden_rules") && max_bytes.contains("6500"),
             "{max_bytes}"
         );
+        assert_eq!(props["skip"]["type"], json!("array"), "{props}");
+        for needle in ["golden_rules only", "not_shown", "whole_list"] {
+            assert!(text("skip").contains(needle), "{props}");
+        }
+        assert!(trigger.contains("skip"), "{trigger}");
         assert_eq!(schema["required"], json!(["namespace"]), "{schema}");
     }
 
@@ -42535,11 +42580,11 @@ mod snapshot_narrow_read_tests {
         assert_ne!(state["last_run_ts"], json!(last_run_ts), "the doctor ran");
     }
 
-    /// A snapshot whose public Golden Rules read fails keeps the shared
-    /// session file's rules instead of overwriting them with an empty list,
-    /// and still refreshes the rest: a task no longer in progress is dropped.
+    /// A snapshot whose Golden Rules read fails says so in its reply, and
+    /// still refreshes the shared session file: a task no longer in progress
+    /// goes, and the rule lines stay as they were.
     #[tokio::test]
-    async fn a_failed_public_golden_rules_read_keeps_the_session_file() {
+    async fn a_failed_golden_rules_read_still_refreshes_the_session_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("repo");
         std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
@@ -42571,14 +42616,25 @@ mod snapshot_narrow_read_tests {
         );
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
-        assert_eq!(
-            after["golden_rules"], before["golden_rules"],
-            "a failed read must not clear the rules: {after}"
-        );
+        assert_eq!(after["golden_rules"], before["golden_rules"], "{after}");
         assert!(
             after.get("task_id").is_none(),
             "the rest of the file is refreshed: {after}"
         );
+
+        // The same beside a plugin that still reads its rules from the file.
+        crate::task::harness_plugins::put_unrefreshable_plugin(&root);
+        std::fs::write(&session_file, serde_json::to_string(&before).unwrap()).unwrap();
+        handle_get_snapshot(
+            json!({ "namespace": NS, "project_root": root.to_string_lossy() }),
+            store.clone(),
+        )
+        .await
+        .expect("the snapshot answers although the global read failed");
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
+        assert_eq!(after["golden_rules"], before["golden_rules"], "{after}");
+        assert!(after.get("task_id").is_none(), "{after}");
     }
 
     /// When the generation bracket never settles, only the target section is

@@ -5,6 +5,7 @@ import {
   NeuroStrataMCPClient,
   addSessionWorktree,
   currentSessionEpoch,
+  deliverWorkingSetFrame,
   detectTaskIntentsLocal,
   discoverProjectNamespace,
   guardSubagentPromptInjection,
@@ -18,10 +19,10 @@ import {
   resolveConfig,
   resolveHookProjectDir,
   resolveProjectRoot,
-  recordWorkingSetFrameDelivered,
+  rulesBlockAfter,
   runWorkingSetTurnBoundary,
   stampHarnessSessionId,
-  upsertWorkingSetFrame,
+  upsertRulesBlock,
   usableNamespace,
   type GuardValidateResult,
   type WorkingSetScope,
@@ -453,7 +454,10 @@ function createOpenClawShim() {
     if (hookEventName !== 'PreToolUse') {
       if (hookEventName === 'Stop' && typeof event.transcript === 'string') {
         try {
-          await onTurnEnd({ role: 'assistant', content: event.transcript })
+          await observeTurnEnd({
+            role: 'assistant',
+            content: event.transcript
+          })
         } catch {
           // Turn-end handling is fail-soft for the runner.
         }
@@ -686,6 +690,26 @@ function createOpenClawShim() {
   }
 
   async function onTurnEnd(turn: ConversationTurn): Promise<void> {
+    const observed = observeTurnEnd(turn)
+    // Every turn, whatever the session file or the task frame did: a rule can
+    // change while the frame does not. The ask starts here, so another setup
+    // during the wait can't change whose rules this turn gets.
+    const block = await rulesBlockAfter(
+      config.namespace,
+      sessionProjectDir ?? process.cwd(),
+      observed
+    )
+    try {
+      upsertRulesBlock(turn, block)
+    } catch {
+      // A turn the host froze stays as it is.
+    }
+    await observed
+  }
+
+  /** A turn end without the rules: a Stop event's turn goes back to nobody,
+   *  so it does not ask the daemon for them. */
+  async function observeTurnEnd(turn: ConversationTurn): Promise<void> {
     trackFromTurn(turn)
     const text = turn.content
     const scope = workingSetScope(
@@ -700,22 +724,8 @@ function createOpenClawShim() {
           eventId('onTurnEnd', turn.turnId),
           turn.turnId
         )
-        // Deliver only when the boundary says the frame went out: a turn
-        // that changed nothing must not rewrite the sink (F0595).
-        if (result.changed && result.frame) {
-          upsertWorkingSetFrame(turn, result.frame)
-          // The delivered rules mark moves the window of rules that do not
-          // fit, so each later turn shows the next ones whole.
-          await recordWorkingSetFrameDelivered(
-            scope,
-            result.goldenFingerprint,
-            {
-              // This host reports no compaction or clear: after the last
-              // window the rules start over, so none stays out of view.
-              wrapAtRest: true
-            }
-          )
-        }
+        // A turn that changed nothing must not get the frame again (F0595).
+        deliverWorkingSetFrame(turn, result.frame, result.changed)
       } catch {
         // Turn-boundary GC is fail-soft.
       }

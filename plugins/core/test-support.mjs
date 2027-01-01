@@ -2,11 +2,7 @@ import http from 'node:http'
 import { createHash } from 'node:crypto'
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { join, isAbsolute, relative, sep } from 'node:path'
-import {
-  resetClientForTesting,
-  cachedTaskInjection,
-  pendingRecallBlocks
-} from './dist/index.js'
+import { resetClientForTesting, pendingRecallBlocks } from './dist/index.js'
 
 // ──────────────────────────────────────────────────────────────────────
 // Mock local HTTP JSON-RPC daemon (healthy round-trip + fail paths)
@@ -38,7 +34,8 @@ function createMockDaemonServer({
   taskListMode = 'ok',
   taskListHandler = null,
   conceptualBridges = null,
-  goldenRulesPrompt = null
+  goldenRulesPrompt = null,
+  rulesReadFailed = undefined
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -168,6 +165,8 @@ function createMockDaemonServer({
                       ...(goldenRulesPrompt
                         ? { golden_rules_prompt: goldenRulesPrompt }
                         : {}),
+                      // Left out when undefined, as an older daemon does.
+                      golden_rules_read_failed: rulesReadFailed,
                       tasks:
                         taskListMode === 'missing-injection'
                           ? [
@@ -323,7 +322,6 @@ function mockLedgerReply(ledger, args, bodyFor) {
 
 function resetModuleState() {
   resetClientForTesting()
-  cachedTaskInjection.clear()
   pendingRecallBlocks.length = 0
 }
 
@@ -372,8 +370,7 @@ const wsNode = (id, kind, overrides = {}) => {
   }
   return value
 }
-// Task headers too big to leave room even for the line naming the Golden
-// Rules: the frame still leads with a whole rule and names the rest.
+// Task headers that overflow a frame on their own.
 const wsBigTaskHeaders = () =>
   Array.from({ length: 3 }, (_, i) =>
     wsNode(`task:hdr-${i}-${'h'.repeat(900)}`, 'task_header', {
@@ -395,8 +392,6 @@ const wsState = (scope, overrides = {}) => ({
   used_frame_bytes: 0,
   frame_fingerprint: '0'.repeat(64),
   last_injected_fingerprint: '0'.repeat(64),
-  golden_injected_fingerprint: '0'.repeat(64),
-  golden_injected_mac: '',
   last_delivered_fingerprint: '',
   roots: [],
   young_gen: [],

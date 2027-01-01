@@ -1,6 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import http from 'node:http'
+import {
+  RULES_CLOSE,
+  RULES_FAILED_BLOCK,
+  RULES_OPEN,
+  hookRunnerRulesTests,
+  startRulesDaemon,
+  wholeListHostTests
+} from '../../tests/fixtures/golden-rules-daemon.mjs'
 import {
   mkdtempSync,
   readFileSync,
@@ -637,6 +647,7 @@ test('OpenCode V2 execute.after mutates event.result.content and registers sessi
   const sessionHooks = new Map()
   const toolHooks = new Map()
   const ctx = {
+    config: { endpoint: 'http://127.0.0.1:1/mcp' },
     location: {
       directory: tmpDir,
       project: { root: tmpDir, canonical: tmpDir }
@@ -679,7 +690,8 @@ test('OpenCode V2 execute.after mutates event.result.content and registers sessi
 
   const ctxEvent2 = { sessionID: 'ses_v226', messages: [] }
   await sessionHooks.get('context')(ctxEvent2)
-  assert.equal(ctxEvent2.additionalContext, undefined)
+  // The unchanged frame is not repeated; the rules block is on every call.
+  assert.equal(ctxEvent2.additionalContext, RULES_FAILED_BLOCK)
 
   await sessionHooks.get('compaction')({ sessionID: 'ses_v226' })
   const ctxEvent3 = { sessionID: 'ses_v226', messages: [] }
@@ -776,7 +788,8 @@ async function registerWorkingSetHooks(root) {
 
 function writeOpenCodeWorkingSetParent(
   root,
-  goldenRule = 'always claim first'
+  goldenRule = 'always claim first',
+  taskId = 'task-gc'
 ) {
   writeMarker(root, 'gc-opencode')
   writeFileSync(
@@ -784,7 +797,7 @@ function writeOpenCodeWorkingSetParent(
     JSON.stringify({
       namespace: 'gc-opencode',
       session_id: 'ses-gc',
-      task_id: 'task-gc',
+      task_id: taskId,
       status: 'in_progress',
       golden_rules: [goldenRule]
     })
@@ -867,16 +880,17 @@ test('working-set GC upserts mutable context without duplicate additionalContext
     const stale = `${WORKING_SET_FRAME_OPEN} stale\n${WORKING_SET_FRAME_CLOSE}\n`
     const event = { sessionID: 'ses-gc', context: ['host', stale] }
     await context(event)
-    assert.equal(event.context.length, 2)
-    assert.equal(event.context[0], 'host')
-    assert.match(event.context[1], /task:task-gc/)
+    assert.equal(event.context.length, 3)
+    assert.equal(event.context[0], RULES_FAILED_BLOCK)
+    assert.equal(event.context[1], 'host')
+    assert.match(event.context[2], /task:task-gc/)
     assert.equal(event.additionalContext, undefined)
-    const first = event.context[1]
+    const first = event.context[2]
 
-    writeOpenCodeWorkingSetParent(root, 'changed golden rule')
+    writeOpenCodeWorkingSetParent(root, undefined, 'task-changed')
     await context(event)
-    assert.equal(event.context.length, 2)
-    assert.notEqual(event.context[1], first)
+    assert.equal(event.context.length, 3)
+    assert.notEqual(event.context[2], first)
     assert.equal(
       event.context.filter((value) =>
         String(value).includes(WORKING_SET_FRAME_OPEN)
@@ -885,14 +899,14 @@ test('working-set GC upserts mutable context without duplicate additionalContext
     )
     assert.equal(event.additionalContext, undefined)
 
-    writeOpenCodeWorkingSetParent(root, 'changed again')
+    writeOpenCodeWorkingSetParent(root, undefined, 'task-again')
     const appendOnly = { sessionID: 'ses-gc', additionalContext: first }
     await context(appendOnly)
     assert.equal(
       appendOnly.additionalContext.split(WORKING_SET_FRAME_OPEN).length - 1,
       1
     )
-    assert.match(appendOnly.additionalContext, /changed again/)
+    assert.match(appendOnly.additionalContext, /task:task-again/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -984,6 +998,10 @@ test('hook runner injects the working-set context at SessionStart', async () => 
         golden_rules: ['cli golden rule']
       })
     )
+    writeFileSync(
+      join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
+      JSON.stringify({ endpoint: 'http://127.0.0.1:1/mcp' })
+    )
     const env = { ...process.env }
     delete env.NEUROSTRATA_NAMESPACE
     delete env.NEUROSTRATA_HOOK_EVENT
@@ -1001,48 +1019,7 @@ test('hook runner injects the working-set context at SessionStart', async () => 
     assert.equal(run.status, 0, run.stderr)
     const reply = JSON.parse(run.stdout)
     assert.equal(reply.hookSpecificOutput.hookEventName, 'SessionStart')
-    assert.match(reply.hookSpecificOutput.additionalContext, /cli golden rule/)
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('hook runner sends Golden Rules once per session start, not on every tool call', async () => {
-  const { spawnSync } = await import('node:child_process')
-  const { fileURLToPath } = await import('node:url')
-  const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
-  const root = canonicalTempDir('ns-oc-gr-once-')
-  try {
-    writeOpenCodeWorkingSetParent(root, 'claim before editing')
-    const env = { ...process.env }
-    delete env.NEUROSTRATA_NAMESPACE
-    delete env.NEUROSTRATA_HOOK_EVENT
-    const run = (event) => {
-      const r = spawnSync(process.execPath, [runner], {
-        input: JSON.stringify({ session_id: 'ses-gc', cwd: root, ...event }),
-        cwd: root,
-        env,
-        encoding: 'utf8',
-        timeout: 30000
-      })
-      assert.equal(r.status, 0, r.stderr)
-      return JSON.parse(r.stdout).hookSpecificOutput?.additionalContext ?? ''
-    }
-    const start = () => run({ hook_event_name: 'SessionStart' })
-    const touch = (id, file) =>
-      run({
-        hook_event_name: 'PostToolUse',
-        tool_name: 'Read',
-        tool_use_id: id,
-        tool_input: { file_path: file },
-        tool_response: 'ok'
-      })
-    assert.match(start(), /claim before editing/)
-    assert.ok(!touch('t1', 'src/a.ts').includes('claim before editing'))
-    assert.ok(!touch('t2', 'src/b.ts').includes('claim before editing'))
-    assert.match(start(), /claim before editing/)
-    writeOpenCodeWorkingSetParent(root, 'changed opencode rule')
-    assert.match(touch('t3', 'src/c.ts'), /changed opencode rule/)
+    assert.match(reply.hookSpecificOutput.additionalContext, /task:task-oc-cli/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1089,113 +1066,6 @@ test('a subagent PostToolUse does not consume the parent working-set frame', asy
       tool_response: 'ok'
     })
     assert.match(parent, /src\/sub\.ts/)
-  } finally {
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('hook runner rotates the deferred Golden Rules window on PostToolUse', async () => {
-  const { spawnSync } = await import('node:child_process')
-  const { fileURLToPath } = await import('node:url')
-  const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
-  const root = canonicalTempDir('ns-oc-cli-tool-')
-  try {
-    writeMarker(root, 'gc-opencode')
-    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
-    const projectId = __workingSetTest.projectId(root)
-    const mkRule = (i) => {
-      const id = `rule:deferred-${i}-${'x'.repeat(900)}`
-      const summary = 's'.repeat(512)
-      const expand = 'neurostrata_get_snapshot'
-      const node = {
-        id,
-        kind: 'golden_rule',
-        label: `r${i}`,
-        summary,
-        governing_ids: [],
-        byte_cost: 0,
-        last_touched_turn: 0,
-        expand_tool: expand
-      }
-      node.byte_cost = Buffer.byteLength(
-        `[Root] ${id} | ${summary} | expand:${expand}\n`
-      )
-      return node
-    }
-    writeFileSync(
-      join(root, '.NeuroStrata', 'active_session.json'),
-      JSON.stringify({
-        namespace: 'gc-opencode',
-        session_id: 'ses-oc-cli',
-        task_id: 'task-oc-cli',
-        status: 'in_progress',
-        working_set: {
-          version: 1,
-          project_id: projectId,
-          namespace: 'gc-opencode',
-          session_id: 'ses-oc-cli',
-          epoch: 0,
-          turn_seq: 0,
-          rule_window_seq: 0,
-          active_turn_id: null,
-          recent_event_ids: [],
-          max_frame_bytes: 4096,
-          max_idle_turns: 3,
-          used_frame_bytes: 0,
-          frame_fingerprint: '0'.repeat(64),
-          last_injected_fingerprint: '0'.repeat(64),
-          roots: Array.from({ length: 5 }, (_, i) => mkRule(i)),
-          young_gen: [],
-          evicted_stubs: [],
-          edges: [],
-          tool_output_stubs: [],
-          tool_output_digests: []
-        }
-      })
-    )
-    const env = { ...process.env }
-    delete env.NEUROSTRATA_NAMESPACE
-    delete env.NEUROSTRATA_HOOK_EVENT
-    const run = (toolUseId) => {
-      const call = spawnSync(process.execPath, [runner], {
-        input: JSON.stringify({
-          hook_event_name: 'PostToolUse',
-          session_id: 'ses-oc-cli',
-          cwd: root,
-          tool_name: 'Bash',
-          tool_input: { command: 'true' },
-          tool_response: 'ok\n',
-          tool_use_id: toolUseId
-        }),
-        cwd: root,
-        env,
-        encoding: 'utf8',
-        timeout: 30000
-      })
-      assert.equal(call.status, 0, call.stderr)
-      return JSON.parse(call.stdout).hookSpecificOutput.additionalContext
-    }
-    const shown = (frame) =>
-      (frame ?? '').split('\n').filter((line) => line.startsWith('  - rule:'))
-    const seen = new Set()
-    const frames = []
-    for (let i = 1; i <= 6; i++) {
-      const frame = run(`call-${i}`)
-      frames.push(frame)
-      for (const line of shown(frame)) {
-        // Every rule sent is whole, never cut.
-        assert.match(line, /^  - rule:deferred-\d-x{900} \| s{512}$/)
-        seen.add(line.match(/deferred-(\d)/)[1])
-      }
-    }
-    assert.doesNotMatch(frames[0], /\[NeuroStrata Golden Rule Manifest\]/)
-    assert.match(frames[0], /\[NeuroStrata Golden Rules Not Shown\]/)
-    assert.notEqual(shown(frames[0])[0], shown(frames[1])[0])
-    assert.equal(seen.size, 5, `rules sent: ${[...seen]}`)
-    const saved = JSON.parse(
-      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
-    )
-    assert.equal(saved.working_set.turn_seq, 0)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1259,9 +1129,174 @@ test('OpenCode V2 context projects tier 0 into system and tier 2 into message ta
     const compaction = { sessionID: 'ses-v2-tier' }
     await sessionHooks.get('compaction')(compaction)
     assert.equal(typeof compaction.result.summary, 'string')
-    assert.match(compaction.result.summary, /always claim first/)
+    assert.ok(!compaction.result.summary.includes('always claim first'))
     assert.match(compaction.result.summary, /task-v2-tier/)
   } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+wholeListHostTests(
+  test,
+  async ({ root, url, namespace, sessionId }) => {
+    resetClientForTesting()
+    const sessionHooks = new Map()
+    await plugin.initialize({
+      location: { directory: root, project: { root, canonical: root } },
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: {
+        namespace,
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 5000,
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+    })
+    return async () => {
+      const event = {
+        sessionID: sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [{ role: 'user', content: 'host text' }]
+      }
+      await sessionHooks.get('context')(event)
+      assert.equal(event.system[0].text, 'host system')
+      return [
+        ...event.system.map((part) => part.text),
+        ...event.messages.map((message) => message.content)
+      ].join('\n')
+    }
+  },
+  { waitsForStart: true }
+)
+
+test('the wait beside the calls does not keep a process that ends alive', async () => {
+  const root = canonicalTempDir('ns-opencode-exit-')
+  const daemon = await startRulesDaemon([])
+  try {
+    writeMarker(root, 'exit-early')
+    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    writeFileSync(
+      join(root, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({
+        namespace: 'exit-early',
+        golden_rules: ['[rule] r1: the saved rule']
+      })
+    )
+    await daemon.stop()
+    const oneCall = `
+      const [bundle, root, endpoint] = process.argv.slice(1)
+      const { default: plugin } = await import(bundle)
+      const hooks = new Map()
+      await plugin.initialize({
+        location: { directory: root, project: { root, canonical: root } },
+        session: { hook: (name, fn) => hooks.set(name, fn) },
+        tool: { hook() {} },
+        config: { namespace: 'exit-early', endpoint, bearerToken: 'tok' }
+      })
+      const messages = [{ role: 'user', content: 'x' }]
+      const event = { sessionID: 'S', system: [], messages }
+      await hooks.get('context')(event)
+      process.stdout.write(JSON.stringify(event) + 'CALL ENDED')`
+    const child = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        oneCall,
+        new URL('./dist/index.js', import.meta.url).href,
+        root,
+        daemon.url
+      ],
+      { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] }
+    )
+    let out = ''
+    let endedAt = 0
+    child.stdout.on('data', (chunk) => {
+      out += chunk
+      if (out.includes('CALL ENDED')) endedAt ||= performance.now()
+    })
+    const [code] = await once(child, 'close')
+    assert.equal(code, 0)
+    assert.ok(out.includes('the saved rule'), out)
+    const took = performance.now() - endedAt
+    assert.ok(took < 2000, `the process ended ${took} ms after its call`)
+  } finally {
+    daemon.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a first call that waits reads a token file made meanwhile, for the handoff note too', async () => {
+  const root = canonicalTempDir('ns-opencode-token-')
+  const daemon = await startRulesDaemon([{ id: 'r1', text: 'Ask first.' }])
+  try {
+    writeMarker(root, 'late-token')
+    daemon.state.token = 'tok'
+    daemon.state.reportReply = {
+      ok: true,
+      handoffs: [{ task_id: 't-1', note: 'stopped at the parser' }]
+    }
+    resetClientForTesting()
+    const sessionHooks = new Map()
+    const tokenFile = join(root, 'daemon.token')
+    await daemon.stop()
+    await plugin.initialize({
+      location: { directory: root, project: { root, canonical: root } },
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: { namespace: 'late-token', endpoint: daemon.url, tokenFile }
+    })
+    setTimeout(() => writeFileSync(tokenFile, 'tok'), 700)
+    daemon.startIn(1000)
+    const event = {
+      sessionID: 'ses-token',
+      system: [],
+      messages: [{ role: 'user', content: 'host text' }]
+    }
+    await sessionHooks.get('context')(event)
+    const seen = JSON.stringify([event.system, event.messages])
+    assert.ok(seen.includes('Ask first.'), seen)
+    assert.equal(seen.split('stopped at the parser').length, 2, seen)
+  } finally {
+    daemon.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("an OpenCode child session gets the daemon's rules", async () => {
+  const root = canonicalTempDir('ns-opencode-child-rules-')
+  const daemon = await startRulesDaemon([{ id: 'r1', text: 'Ask first.' }])
+  try {
+    writeMarker(root, 'child-rules')
+    resetClientForTesting()
+    const sessionHooks = new Map()
+    await plugin.initialize({
+      location: { directory: root, project: { root, canonical: root } },
+      session: {
+        hook: (name, fn) => sessionHooks.set(name, fn),
+        get: async ({ sessionID }) =>
+          sessionID === 'ses-child'
+            ? { id: sessionID, parentID: 'ses-parent' }
+            : { id: sessionID }
+      },
+      tool: { hook() {} },
+      config: {
+        namespace: 'child-rules',
+        endpoint: daemon.url,
+        bearerToken: 'tok',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+    })
+    const event = { sessionID: 'ses-child', system: [], messages: [] }
+    await sessionHooks.get('context')(event)
+    assert.deepEqual(
+      event.system.map((part) => part.text),
+      [`${RULES_OPEN}\n  - r1 | Ask first.\n${RULES_CLOSE}\n`]
+    )
+  } finally {
+    daemon.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
@@ -1317,7 +1352,7 @@ test('OpenCode host lookup maps a child that started before the stream', async (
     assert.equal(saved.child_working_sets['ses-child'].session_id, 'ses-child')
     assert.ok(asked.includes('ses-child'), asked.join(','))
     assert.ok(asked.includes('ses-parent'), asked.join(','))
-    assert.match(event.system[0].text, /always claim first/)
+    assert.equal(event.system[0].text, RULES_FAILED_BLOCK)
     assert.match(event.messages[1].content, /task-parent/)
   } finally {
     resetModuleState()
@@ -1709,6 +1744,64 @@ test('opencode waits for the compaction report before the first post-compaction 
   } finally {
     server.closeAllConnections()
     server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode: a start queued while the daemon was away is reported once when another session starts', async () => {
+  const daemon = await startRulesDaemon([{ id: 'rule-1', text: 'a rule' }])
+  daemon.state.reportTakesMs = 400
+  daemon.state.reportReply = {
+    ok: true,
+    handoffs: [{ task_id: 't-1', note: 'stopped at the parser' }]
+  }
+  const root = canonicalTempDir('ns-opencode-once-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const events = [{}, {}].map(() => {
+    let push
+    return { next: new Promise((done) => (push = done)), push }
+  })
+  const stream = (async function* () {
+    for (const { next } of events) yield await next
+  })()
+  const create = (n, sessionID) =>
+    events[n].push({
+      type: 'session.created',
+      location: { directory: root },
+      data: { sessionID, location: { directory: root } }
+    })
+  try {
+    await daemon.stop()
+    const sessionHooks = new Map()
+    await plugin.setup({
+      directory: root,
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: { endpoint: daemon.url, namespace: 'OnceNs', bearerToken: 't' },
+      event: { subscribe: () => stream }
+    })
+    const event = { sessionID: 'ses_once', messages: [], system: [] }
+    const call = sessionHooks.get('context')(event)
+    create(0, 'ses_once')
+    await new Promise((done) => setTimeout(done, 300))
+    daemon.startIn(0)
+    // The queued start is on its way, its answer still to come.
+    const until = performance.now() + 5000
+    while (daemon.state.reports.length === 0 && performance.now() < until)
+      await new Promise((done) => setTimeout(done, 10))
+    assert.ok(daemon.state.reports.length > 0, 'the queued start never came')
+    create(1, 'ses_next')
+    await call
+    await new Promise((done) => setTimeout(done, 1000))
+    assert.deepEqual(
+      daemon.state.reports.map((report) => report.session_id),
+      ['ses_once', 'ses_next']
+    )
+    assert.ok(JSON.stringify(event.system).includes('stopped at the parser'))
+  } finally {
+    daemon.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
@@ -2929,6 +3022,84 @@ test('opencode reports compaction and deletion of a session it did not see start
   }
 })
 
+test('opencode asks for file memory untracked while a compaction report waits behind another session', async () => {
+  const reports = []
+  const touches = []
+  let release
+  const slow = new Promise((done) => (release = done))
+  let begin
+  const touched = new Promise((done) => (begin = done))
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => (raw += chunk))
+    req.on('end', async () => {
+      const report = sessionReportCall(raw)
+      const rpc = JSON.parse(raw)
+      if (report) reports.push(report.report.session_id)
+      if (report?.report.session_id === 'ses_slow') await slow
+      if (rpc.params?.name === 'neurostrata_context_plan')
+        touches.push(rpc.params.arguments)
+      const content = [{ type: 'text', text: '{"files":[]}' }]
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify(
+          report
+            ? sessionReportReply(report.id, { ok: true })
+            : { jsonrpc: '2.0', id: rpc.id, result: { content } }
+        )
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-waiting-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const compacted = (sessionID) => ({
+      type: 'session.compaction.ended',
+      data: { sessionID, location: { directory: root } }
+    })
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: async function* () {
+          await touched
+          yield compacted('ses_slow')
+          yield compacted('ses_r')
+        }
+      }
+    })
+    const tracked = async () => {
+      await prefetchMemoriesForFile('LifecycleNs', 'src/a.rs', {
+        sessionId: 'ses_r'
+      })
+      return touches.at(-1).stateless !== true
+    }
+    // A client's first call flushes the queue; later ones only when it is due.
+    assert.equal(await tracked(), true)
+    begin()
+    await settle(reports, 1)
+    assert.equal(await tracked(), false)
+    assert.deepEqual(reports, ['ses_slow'])
+    release()
+    await settle(reports, 2)
+    await new Promise((done) => setTimeout(done, 100))
+    assert.equal(await tracked(), true)
+    assert.deepEqual(reports, ['ses_slow', 'ses_r'], 'each is sent once')
+  } finally {
+    release()
+    server.closeAllConnections?.()
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // OpenCode's `project.canonical` is the main checkout, while events name the
 // folder the session runs in: a linked worktree, or a folder in the checkout.
 for (const [where, sub] of [
@@ -3518,6 +3689,77 @@ test('a PreToolUse through the runner, in the OpenCode spelling, skips the task 
     })
   })
   assertLeanPreToolUse(assert, run, 'ses-oc-lean')
+})
+
+const openCodeHooks = hookRunnerRulesTests({
+  label: 'opencode',
+  runner: () => fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
+  event: (hook_event_name) => ({
+    hook_event_name,
+    session_id: 'ses-rules',
+    ...(hook_event_name === 'SessionStart' ? { source: 'startup' } : {}),
+    ...(hook_event_name === 'UserPromptSubmit' ? { prompt: 'go on' } : {}),
+    ...(hook_event_name.endsWith('ToolUse')
+      ? {
+          tool_name: 'Bash',
+          tool_input: { command: 'npm test' },
+          tool_response: 'ok'
+        }
+      : {})
+  })
+})
+
+test('the OpenCode CLI runner reports starts only, and none replaces a session', async () => {
+  await openCodeHooks(async ({ state, hook }) => {
+    // The plugin itself reports ends and compactions of the same session.
+    const hookEnv = { CLAUDE_PID: '4242', NEUROSTRATA_HARNESS_PID: '4242' }
+    await hook('SessionStart', { session_id: 'ses-old' }, { hookEnv })
+    await hook('SessionEnd', { reason: 'clear' }, { hookEnv })
+    await hook('PreCompact', {}, { hookEnv })
+    await hook('SessionStart', { source: 'clear' }, { hookEnv })
+    assert.deepEqual(
+      state.reports.map((report) => [report.kind, report.replaces]),
+      [
+        ['start', undefined],
+        ['start', undefined]
+      ]
+    )
+  })
+})
+
+// The runner the installer writes for the harnesses without one of their own.
+hookRunnerRulesTests({
+  label: 'embedded runner',
+  runner: (root) => {
+    const source = readFileSync(
+      new URL('../../src/task/harness_plugins.rs', import.meta.url),
+      'utf8'
+    ).replace(/\r\n/g, '\n')
+    const start = source.indexOf(
+      'r#"',
+      source.indexOf('CLI_HOOK_RUNNER_MJS: &str = r#"')
+    )
+    const dir = join(root, '.NeuroStrata', 'plugins', 'opencode')
+    mkdirSync(join(dir, 'dist'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), '{"type":"module"}')
+    writeFileSync(
+      join(dir, 'cli-hook.mjs'),
+      source.slice(start + 3, source.indexOf('"#;', start))
+    )
+    writeFileSync(
+      join(dir, 'dist', 'index.js'),
+      readFileSync(new URL('./dist/index.js', import.meta.url))
+    )
+    return join(dir, 'cli-hook.mjs')
+  },
+  event: (hook_event_name) => ({
+    hook_event_name,
+    session_id: 'ses-rules',
+    ...(hook_event_name === 'SessionStart' ? { source: 'startup' } : {}),
+    ...(hook_event_name.endsWith('ToolUse')
+      ? { tool_name: 'Bash', tool_input: { command: 'npm test' } }
+      : {})
+  })
 })
 
 test('cli-hook denies PreToolUse and warns on Stop when bundle exports no callable handler', async () => {

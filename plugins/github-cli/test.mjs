@@ -1,3 +1,4 @@
+import { hookRunnerRulesTests } from '../../tests/fixtures/golden-rules-daemon.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -647,46 +648,6 @@ test('working-set GC postToolUse parses JSON-string toolArgs (#830)', () => {
   }
 })
 
-test('Golden Rules go out once per session start, not on every tool call', () => {
-  const root = canonicalTempDir('ns-github-gr-once-')
-  try {
-    writeGithubWorkingSetParent(root)
-    const ctx = (reply) => reply.additionalContext ?? ''
-    const start = () =>
-      runGithubReply({ sessionId: 'ses-github-gc' }, 'sessionStart', root).reply
-    const touch = (id, file) =>
-      runGithubReply(
-        {
-          sessionId: 'ses-github-gc',
-          toolCallId: id,
-          toolName: 'read',
-          toolArgs: { path: file },
-          toolResult: { resultType: 'success', textResultForLlm: 'ok' }
-        },
-        'postToolUse',
-        root
-      ).reply
-    assert.match(ctx(start()), /claim before editing/)
-    assert.ok(!ctx(touch('t1', 'src/a.ts')).includes('claim before editing'))
-    assert.ok(!ctx(touch('t2', 'src/b.ts')).includes('claim before editing'))
-    assert.match(ctx(start()), /claim before editing/)
-    writeFileSync(
-      join(root, '.NeuroStrata', 'active_session.json'),
-      JSON.stringify({
-        namespace: 'gc-github',
-        session_id: 'ses-github-gc',
-        task_id: 'task-github-gc',
-        status: 'in_progress',
-        golden_rules: ['changed github rule']
-      })
-    )
-    assert.match(ctx(touch('t3', 'src/c.ts')), /changed github rule/)
-  } finally {
-    resetModuleState()
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
 test('working-set GC sessionStart preToolUse and agentStop preserve native shapes', () => {
   const root = canonicalTempDir('ns-github-ws-native-')
   try {
@@ -744,7 +705,7 @@ test('working-set GC sessionStart preToolUse and agentStop preserve native shape
   }
 })
 
-test('a subagent PostToolUse gets a changed rule and never marks the frame sent (F0588)', () => {
+test('a subagent PostToolUse gets a changed frame and never marks it sent (F0588)', () => {
   const root = canonicalTempDir('ns-github-gr-sub-')
   try {
     writeGithubWorkingSetParent(root)
@@ -755,10 +716,7 @@ test('a subagent PostToolUse gets a changed rule and never marks the frame sent 
       'sessionStart',
       root
     ).reply
-    assert.match(start.additionalContext, /claim before editing/)
-    const parent = JSON.parse(readFileSync(path, 'utf8'))
-    parent.golden_rules = ['subagent-visible rule']
-    writeFileSync(path, JSON.stringify(parent))
+    assert.match(start.additionalContext, /task:task-github-gc/)
     const before = read()
     const touch = (id, extra = {}) =>
       runGithubReply(
@@ -773,21 +731,17 @@ test('a subagent PostToolUse gets a changed rule and never marks the frame sent 
         'postToolUse',
         root
       ).reply
-    // Copilot names the parent call, not an agent id: still a subagent.
+    // An event that names only the parent call is still a subagent's.
     const sub = touch('s1', { parentToolUseId: 'call-9' })
-    assert.match(sub.additionalContext, /subagent-visible rule/)
+    assert.match(sub.additionalContext, /src\/s1\.ts/)
     const after = read()
-    assert.equal(
-      after.golden_injected_fingerprint,
-      before.golden_injected_fingerprint
-    )
     assert.equal(
       after.last_injected_fingerprint,
       before.last_injected_fingerprint
     )
-    // The main agent still owes the rule the subagent took.
+    // The main agent still owes the frame the subagent took.
     const main = touch('m1')
-    assert.match(main.additionalContext, /subagent-visible rule/)
+    assert.match(main.additionalContext, /src\/s1\.ts/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -1085,3 +1039,70 @@ test('session start, compact and end through the runner each post one neurostrat
     assert.equal(reports[0].args.kind, kind, hook)
   }
 })
+
+const copilotHooks = hookRunnerRulesTests({
+  label: 'github-cli',
+  launch: true,
+  waitsForStart: true,
+  resumeKeepsText: false,
+  runner: () => GITHUB_RUNNER,
+  env: (name) => ({
+    NEUROSTRATA_HOOK_EVENT: name[0].toLowerCase() + name.slice(1)
+  }),
+  event: (name) => ({
+    sessionId: 'ses-rules',
+    ...(name === 'SessionStart'
+      ? { source: 'startup' }
+      : {
+          toolName: 'bash',
+          toolArgs: '{"command":"npm test"}',
+          toolResult: { resultType: 'success', textResultForLlm: 'ok' }
+        })
+  }),
+  text: (reply) => reply.additionalContext ?? '',
+  prompt: false,
+  preTool: false
+})
+
+// Copilot CLI reports a compaction with preCompact alone, and its sessions
+// normally hold no claim. An older daemon starts nothing over for that report.
+for (const oldCompact of [false, true])
+  test(`github-cli: after a compaction without a claim the rule ${oldCompact ? 'stays away with an older daemon' : 'is shown again'}`, () =>
+    copilotHooks(async ({ state, hook }) => {
+      state.oldCompact = oldCompact
+      const shows = async () =>
+        (await hook('PostToolUse')).additionalContext?.includes(
+          'claim a task first'
+        ) ?? false
+      assert.equal(await shows(), true)
+      assert.equal(await shows(), false)
+      await hook('PreCompact')
+      assert.equal(state.reports.at(-1).kind, 'compact')
+      assert.equal(await shows(), !oldCompact)
+    }))
+
+// The fields of Copilot CLI 1.0.129: a subagent's tools and its compaction
+// name the subagent's own session, and no other hook runs after it.
+test('github-cli: a compaction inside a subagent brings its rules again', () =>
+  copilotHooks(async ({ state, hook }) => {
+    const agentId = 'fe3f1d27-9121-425c-b977-691358a1ed24'
+    const subagent = {
+      sessionId: agentId,
+      agentId,
+      agentType: 'explore',
+      parentAgentId: 'ses-rules'
+    }
+    const shows = async () =>
+      (await hook('PostToolUse', subagent)).additionalContext?.includes(
+        'claim a task first'
+      ) ?? false
+    assert.equal(await shows(), true)
+    assert.equal(await shows(), false)
+    await hook('PreCompact', {
+      ...subagent,
+      trigger: 'auto',
+      customInstructions: ''
+    })
+    assert.equal(await shows(), true)
+    assert.equal(await shows(), false)
+  }))

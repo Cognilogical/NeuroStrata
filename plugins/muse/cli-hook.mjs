@@ -80,6 +80,18 @@ async function main() {
   }
 
   failedEventName = eventName(event)
+  // On a resume the new start text replaces the old one, so all of it is due.
+  if (failedEventName === 'SessionStart' && event.source === 'resume')
+    event.source = 'startup'
+  if (failedEventName === 'SubagentStart') {
+    // Muse's own helper, which only decides on reminders after each prompt.
+    if (event.subagent_id === 'goal-reminder') {
+      await writeStdout('{}')
+      return
+    }
+  }
+  // `subagent_id` can name a kind of agent, `child_session_id` one agent.
+  if (event.subagent_id) event.agent_id ??= event.child_session_id
   currentEvent = event
   const projectDir = resolveHookProjectDir(HARNESS, event)
   const namespace = usableNamespace(process.env.NEUROSTRATA_NAMESPACE)
@@ -100,43 +112,58 @@ async function main() {
   const name = failedEventName
   let out = {}
 
+  await mod.waitForStartingDaemon?.(HARNESS, name, event)
+  const startedAt = performance.now()
   const lifecycleText =
     typeof mod.lifecycleHookStep === 'function'
       ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
       : ''
 
+  // Muse Code's limit counts all that is written.
+  const withText = (text) => ({
+    hookSpecificOutput: {
+      hookEventName: name,
+      ...(text ? { additionalContext: text } : {})
+    }
+  })
+  const written = (text) =>
+    JSON.stringify({
+      hookSpecificOutput: { hookEventName: name, additionalContext: text }
+    })
+  // Muse Code is not known to show the model a PreToolUse text.
   if (name === 'PreToolUse') {
     out = await handler(event)
   } else if (name === 'SessionStart') {
-    const output = { hookSpecificOutput: { hookEventName: name } }
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
-    if (scope) {
-      const cycle = await mod.runWorkingSetContextCycle(
+    const cycle =
+      scope &&
+      (await mod.runWorkingSetContextCycle(
         scope,
-        canonicalEventId(name, event.event_id ?? event.id)
-      )
-      const text = await mod.workingSetInjection(scope, cycle, {
-        sessionStart: true,
-        subagent: isSubagentEvent(currentEvent)
-      })
-      if (text) output.hookSpecificOutput.additionalContext = text
-    }
-    if (lifecycleText) {
-      output.hookSpecificOutput.additionalContext = output.hookSpecificOutput
-        .additionalContext
-        ? `${output.hookSpecificOutput.additionalContext}\n${lifecycleText}`
-        : lifecycleText
-    }
-    out = output
+        canonicalEventId(name, event.event_id ?? event.id),
+        false
+      ))
+    const frame = async (fits) =>
+      cycle
+        ? mod.workingSetInjection(scope, cycle, {
+            sessionStart: true,
+            subagent: isSubagentEvent(currentEvent),
+            fits
+          })
+        : ''
+    const more = { note: lifecycleText, frame, written }
+    const text =
+      (await mod.withHookRules?.(HARNESS, name, event, '', startedAt, more)) ??
+      [await frame(), lifecycleText].filter(Boolean).join('\n')
+    out = withText(text)
   } else if (name === 'PostToolUse') {
-    const output = { hookSpecificOutput: { hookEventName: name } }
+    let cycle
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
     if (scope) {
       const rawText =
         typeof event.tool_response === 'string'
           ? event.tool_response.slice(0, 16384)
           : null
-      const cycle = await mod.runWorkingSetToolCycle({
+      cycle = await mod.runWorkingSetToolCycle({
         scope,
         turnId: asString(event.turn_id ?? event.turnId),
         eventId: canonicalEventId(
@@ -149,14 +176,22 @@ async function main() {
         outputIsText: rawText !== null,
         isError: event.is_error === true || Boolean(event.error),
         advanceTurn: false,
-        subagent: isSubagentEvent(event)
+        // `frame` records it, if there is room.
+        subagent: true
       })
-      const text = await mod.workingSetInjection(scope, cycle, {
-        subagent: isSubagentEvent(event)
-      })
-      if (text) output.hookSpecificOutput.additionalContext = text
     }
-    out = output
+    const frame = async (fits) =>
+      cycle
+        ? mod.workingSetInjection(scope, cycle, {
+            subagent: isSubagentEvent(event),
+            fits
+          })
+        : ''
+    const more = { frame, written }
+    out = withText(
+      (await mod.withHookRules?.(HARNESS, name, event, '', startedAt, more)) ??
+        (await frame())
+    )
   } else if (name === 'Stop') {
     await handler({
       ...event,
@@ -175,7 +210,13 @@ async function main() {
     }
     out = {}
   } else if (name === 'SubagentStart') {
-    out = await handler(event)
+    const brief =
+      (await handler(event))?.hookSpecificOutput?.additionalContext ?? ''
+    out = withText(
+      (await mod.withHookRules?.(HARNESS, name, event, brief, startedAt, {
+        written
+      })) ?? brief
+    )
   } else {
     out = {}
   }

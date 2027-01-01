@@ -1,4 +1,7 @@
 import io
+import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -103,6 +106,34 @@ class TestNodeGuard(unittest.TestCase):
                         )
                     self.assertEqual(mock_proc.communicate.call_args.kwargs["timeout"], 5.0)
 
+    def test_call_bridge_leaves_a_session_start_time_to_wait_for_the_daemon(self):
+        with patch.object(bridge_client, "ensure_node", return_value={"ok": True, "result": {"node_path": "node"}}):
+            with patch("subprocess.Popen") as mock_popen, patch("pathlib.Path.exists", return_value=True):
+                communicate = mock_popen.return_value.communicate
+                communicate.return_value = ('{"ok": true, "result": {}}', "")
+                payload = {"v": 1, "op": "session_start", "hook": "session_start", "payload": {}}
+                bridge_client.call_bridge(payload, "/tmp/project")
+                self.assertEqual(communicate.call_args.kwargs["timeout"], 8.0)
+
+    def test_call_bridge_uses_a_whole_reply_of_a_bridge_that_ran_out_of_time(self):
+        # The daemon already counts its rules as shown.
+        reply = {"ok": True, "result": {"context": "the rules"}}
+        for stdout, code in ((json.dumps(reply), None), ('{"ok": tr', "INVALID_JSON"), ("", "BRIDGE_TIMEOUT")):
+            with patch.object(bridge_client, "ensure_node", return_value={"ok": True, "result": {"node_path": "node"}}):
+                with patch("subprocess.Popen") as mock_popen, patch("pathlib.Path.exists", return_value=True):
+                    process = mock_popen.return_value
+                    process.communicate.side_effect = [
+                        subprocess.TimeoutExpired("node", 3.0),
+                        (stdout, ""),
+                    ]
+                    payload = {"v": 1, "op": "before_tool", "hook": "pre_llm_call", "payload": {}}
+                    result = bridge_client.call_bridge(payload, "/tmp/project")
+                    process.kill.assert_called_once()
+            if code is None:
+                self.assertEqual(result, reply)
+            else:
+                self.assertEqual(result["error"]["code"], code)
+
     def test_call_bridge_non_guard_timeout_for_on_tool_start_event_name(self):
         with patch("shutil.which", return_value="/usr/bin/node"):
             with patch.object(bridge_client, "_probe_version", return_value=(22, 13, "22.13.0")):
@@ -181,7 +212,8 @@ class TestShimHookRegistration(unittest.TestCase):
             "pre_llm_call",
             "post_llm_call",
             "on_session_start",
-            "on_session_end",
+            "on_session_finalize",
+            "post_compaction",
             "subagent_start",
             "subagent_stop",
         }
@@ -216,10 +248,170 @@ class TestShimHookRegistration(unittest.TestCase):
             "pre_llm_call",
             "post_llm_call",
             "on_session_start",
-            "on_session_end",
+            "on_session_finalize",
+            "post_compaction",
             "subagent_start",
             "subagent_stop",
         })
+
+
+class TestShimStartText(unittest.TestCase):
+    """Hermes ignores on_session_start's reply, so its text goes elsewhere."""
+
+    def test_first_prompt_gets_the_session_start_text_once(self):
+        hooks = {}
+        ctx = MagicMock()
+        ctx.register_hook = lambda name, callback: hooks.__setitem__(name, callback)
+        nous_hermes_shim.register(ctx, config={})
+        sent = []
+
+        def bridge(payload, *_, **__):
+            sent.append(payload)
+            return {"ok": True, "result": {"context": payload["hook"] + " text"}}
+
+        with patch.object(nous_hermes_shim, "call_bridge", side_effect=bridge):
+            hooks["on_session_start"](session_id="s1")
+            hooks["pre_llm_call"](session_id="s2")
+            hooks["pre_llm_call"](session_id="s1")
+            hooks["pre_llm_call"](session_id="s1")
+        starts = [item["payload"].get("start_context") for item in sent]
+        self.assertEqual(starts, [None, None, "session_start text", None])
+
+
+class TestShimResume(unittest.TestCase):
+    """Hermes calls no on_session_start when a session goes on."""
+
+    def test_first_prompt_without_a_start_is_marked_as_resumed_once(self):
+        hooks = {}
+        ctx = MagicMock()
+        ctx.register_hook = lambda name, callback: hooks.__setitem__(name, callback)
+        nous_hermes_shim.register(ctx, config={})
+        marks = []
+        replies = [{"ok": False}] + [{"ok": True, "result": {}}] * 9
+
+        def bridge(payload, *_, **__):
+            marks.append(payload["payload"].get("resumed"))
+            return replies.pop(0)
+
+        with patch.object(nous_hermes_shim, "call_bridge", side_effect=bridge):
+            for _ in range(3):
+                hooks["pre_llm_call"](session_id="old")
+            hooks["on_session_start"](session_id="new")
+            hooks["pre_llm_call"](session_id="new")
+            hooks["on_session_finalize"](session_id="old")
+            hooks["pre_llm_call"](session_id="old")
+            hooks["pre_llm_call"]()
+        # The first call failed, so the second is marked too.
+        self.assertEqual(marks, [True, True, None, None, None, None, True, None])
+
+
+class TestShimProject(unittest.TestCase):
+    """Hermes 1.1.2 runs all sessions in one program with a folder of its own."""
+
+    def setUp(self):
+        self.hooks = {}
+        self.sent = []
+        self.ctx = MagicMock()
+        self.ctx.register_hook = lambda name, cb: self.hooks.__setitem__(name, cb)
+        nous_hermes_shim.register(self.ctx, config={})
+
+    @staticmethod
+    def cwd_of(folder):
+        return lambda: folder
+
+    def run_hook(self, name, session, folder, **event):
+        def bridge(payload, project_root, **_):
+            self.sent.append((payload, project_root))
+            return {"ok": True, "result": {"context": f"note of {session}"}}
+
+        self.ctx.session_cwd = self.cwd_of(folder)
+        with patch.object(nous_hermes_shim, "call_bridge", side_effect=bridge):
+            self.hooks[name](session_id=session, **event)
+        payload, root = self.sent[-1]
+        self.assertEqual(payload["projectRoot"], root)
+        return Path(root), payload["payload"]
+
+    def test_two_sessions_in_two_projects_keep_apart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            home = str(base / "home")
+            for name in ("one", "two", "home"):
+                (base / name / ".NeuroStrata").mkdir(parents=True)
+                config = json.dumps({"namespace": f"ns-{name}"})
+                (base / name / ".NeuroStrata" / "config.json").write_text(config)
+            for hook in ("on_session_start", "pre_llm_call"):
+                for name in ("one", "two"):
+                    root, payload = self.run_hook(hook, name, str(base / name))
+                    self.assertEqual(root, base / name)
+                    self.assertEqual(payload["namespace"], f"ns-{name}")
+                    if hook == "pre_llm_call":
+                        self.assertEqual(payload["start_context"], f"note of {name}")
+            for hook in ("pre_tool_call", "post_compaction", "on_session_finalize"):
+                for name in ("one", "two"):
+                    root, payload = self.run_hook(hook, name, home)
+                    self.assertEqual(root, base / name, hook)
+                    self.assertEqual(payload["namespace"], f"ns-{name}")
+
+    def test_a_start_text_stays_in_its_project(self):
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
+            self.run_hook("on_session_start", "s", one)
+            _, payload = self.run_hook("pre_llm_call", "s", two)
+            self.assertNotIn("start_context", payload)
+            # The other project's daemon session starts, and brings its own note.
+            self.assertTrue(payload["resumed"])
+            _, payload = self.run_hook("pre_llm_call", "s", two)
+            self.assertNotIn("resumed", payload)
+
+    def test_without_session_cwd_the_remembered_folder_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp).resolve()
+
+            def fails():
+                raise RuntimeError("no session")
+
+            for broken in (fails, lambda: None, lambda: "", None):
+                self.assertEqual(self.run_hook("pre_llm_call", "s", tmp)[0], project)
+                with patch.object(self, "cwd_of", lambda _: broken):
+                    root, _ = self.run_hook("pre_llm_call", "s", None)
+                    self.assertEqual(root, project)
+                    root, _ = self.run_hook("pre_llm_call", "new", None)
+                    self.assertEqual(root, Path(os.getcwd()).resolve())
+
+    def test_only_the_newest_sessions_are_remembered(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            nous_hermes_shim, "_MAX_SESSIONS", 3, create=True
+        ):
+            self.run_hook("on_session_start", "busy", tmp)
+            for k in range(5):
+                self.run_hook("on_session_start", f"s{k}", tmp)
+                # Each prompt makes a session the newest.
+                _, payload = self.run_hook("pre_llm_call", "busy", tmp)
+                self.assertNotIn("resumed", payload)
+            root, _ = self.run_hook("pre_tool_call", "s4", None)
+            self.assertEqual(root, Path(tmp).resolve())
+            root, _ = self.run_hook("pre_tool_call", "s0", None)
+            self.assertEqual(root, Path(os.getcwd()).resolve())
+            # A dropped one counts as resumed, and its folder is asked again.
+            root, payload = self.run_hook("pre_llm_call", "s0", tmp)
+            self.assertEqual((root, payload["resumed"]), (Path(tmp).resolve(), True))
+
+    def test_an_event_names_the_folder_first_and_the_program_last(self):
+        root, _ = self.run_hook("pre_llm_call", "s", "/other", cwd=os.getcwd())
+        self.assertEqual(root, Path(os.getcwd()).resolve())
+        root, _ = self.run_hook("pre_llm_call", "s", os.path.dirname(os.getcwd()))
+        self.assertEqual(root, Path(os.getcwd()).resolve().parent)
+        root, _ = self.run_hook("pre_llm_call", "t", None)
+        self.assertEqual(root, Path(os.getcwd()).resolve())
+
+    def test_no_namespace_comes_from_another_projects_copy_of_the_plugin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / "one" / ".hermes" / "plugins" / "neurostrata"
+            plugin.mkdir(parents=True)
+            (plugin / "neurostrata.json").write_text('{"namespace": "other"}')
+            with patch.object(nous_hermes_shim, "__file__", str(plugin / "x.py")):
+                self.assertIsNone(nous_hermes_shim._namespace(str(Path(tmp) / "two")))
+                inside = str(Path(tmp) / "one" / "src")
+                self.assertEqual(nous_hermes_shim._namespace(inside), "other")
 
 
 class TestShimNodeMissingBehavior(unittest.TestCase):
@@ -400,6 +592,23 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
 
     def tearDown(self):
         bridge_client._reset_node_cache()
+
+    def test_a_denial_that_only_warns_is_passed_on_and_printed(self):
+        nous_hermes_shim.register(self.fake_ctx, config={"strictMode": False})
+        denied = {"decision": "allow", "warning": "No active task", "message": "No active task"}
+        cases = [
+            ({}, {"action": "allow"}),
+            ({"modifiedArgs": {"a": 1}}, {"action": "modify", "args": {"a": 1}}),
+        ]
+        for more, expected in cases:
+            reply = {"ok": True, "result": {**denied, **more}}
+            err = io.StringIO()
+            with patch.object(nous_hermes_shim, "call_bridge", return_value=reply):
+                with redirect_stderr(err):
+                    out = self.registered_hooks["pre_tool_call"](tool_name="write_file")
+            shown = {"warning": "No active task", "message": "No active task"}
+            self.assertEqual(out, {**expected, **shown})
+            self.assertEqual(err.getvalue(), "[neurostrata] No active task\n")
 
     def test_namespace_falls_back_to_neurostrata_config(self):
         with tempfile.TemporaryDirectory() as td:

@@ -141,7 +141,7 @@ async fn an_end_ends_a_claim_for_another_worktree_for_the_clear_handover() {
     send(&f, "local-user", start, now + 1).await;
     assert_eq!(claim_of(&f.store, &id).await.holder.session_id, "ses-b");
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert!(file["sessions"].get("ses-a").is_none(), "{file}");
     // The handover signs the new session in the folder too, so its own
@@ -197,8 +197,7 @@ async fn a_refresh_never_signs_a_planted_taskless_entry() {
         let mut file = session_file(f.repo.path());
         file["sessions"]["ses-a"] = planted.clone();
         std::fs::write(&path, file.to_string()).unwrap();
-        super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None)
-            .await;
+        super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
         let file = session_file(f.repo.path());
         assert!(
             file.get("sessions").and_then(|m| m.get("ses-a")).is_none(),
@@ -233,7 +232,7 @@ async fn a_refresh_renews_an_expired_proof_while_the_claim_is_held() {
     file["sessions"]["ses-a"] = json!({ "attestation": old, "updated_at": 1, "proof": true });
     std::fs::write(&path, file.to_string()).unwrap();
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     let renewed = file["sessions"]["ses-a"]["attestation"].clone();
     assert!(renewed.is_string() && renewed != json!(old), "{file}");
@@ -254,7 +253,7 @@ async fn a_resumed_session_keeps_its_proof_until_it_revives() {
     let ended = send(&f, "local-user", event("end", "ses-a", &f.root()), now).await;
     assert_eq!(ended["skipped"], Value::Null, "{ended}");
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert!(
         file["sessions"]["ses-a"]["attestation"].is_string(),
@@ -318,7 +317,7 @@ async fn a_proof_written_during_a_refresh_keeps_its_signature() {
     }));
     let _clear = ClearHook;
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     drop(_clear);
     assert!(fired.load(Ordering::SeqCst), "the write landed mid-refresh");
     let file = session_file(f.repo.path());
@@ -432,7 +431,7 @@ async fn a_proof_signed_during_a_snapshot_survives_it() {
     }));
     let _clear = ClearHook;
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     drop(_clear);
     assert!(
         fired.load(Ordering::SeqCst),
@@ -511,7 +510,7 @@ async fn a_proof_signed_again_during_a_snapshot_survives_it() {
     signed["sessions"]["ses-a"]["attestation"] = json!(fresh);
     let hook = write_after_scan(path.clone(), signed.to_string());
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     assert!(hook.fired(), "the proof was signed again mid-snapshot");
     drop(hook);
     let file = session_file(f.repo.path());
@@ -533,7 +532,7 @@ async fn an_unsigned_replacement_of_a_scanned_proof_is_dropped() {
     planted["sessions"]["ses-a"] = json!({});
     let hook = write_after_scan(path.clone(), planted.to_string());
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     assert!(hook.fired(), "the entry was replaced mid-snapshot");
     drop(hook);
     let file = session_file(f.repo.path());
@@ -575,7 +574,7 @@ async fn an_entry_planted_during_a_refresh_is_dropped() {
     }));
     let _clear = ClearHook;
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     drop(_clear);
     assert!(fired.load(Ordering::SeqCst), "the entry landed mid-refresh");
     let file = session_file(f.repo.path());
@@ -840,7 +839,7 @@ async fn a_refresh_scan_keeps_a_proof_it_cannot_verify() {
     assert!(before.is_string());
     let root = std::path::PathBuf::from(f.root());
     super::super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(true));
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     super::super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(false));
     let file = session_file(f.repo.path());
     assert_eq!(file["sessions"]["ses-a"]["attestation"], before, "{file}");
@@ -866,7 +865,7 @@ async fn a_proof_stamped_ahead_of_the_clock_is_kept() {
     file["sessions"]["ses-a"] = json!({ "attestation": att, "updated_at": 1, "proof": true });
     std::fs::write(&path, file.to_string()).unwrap();
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert_eq!(
         file["sessions"]["ses-a"]["attestation"],
@@ -878,7 +877,7 @@ async fn a_proof_stamped_ahead_of_the_clock_is_kept() {
     let forged = format!("{ahead}.{}", "0".repeat(64));
     file["sessions"]["ses-a"] = json!({ "attestation": forged, "updated_at": 1, "proof": true });
     std::fs::write(&path, file.to_string()).unwrap();
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert!(
         file.get("sessions").and_then(|m| m.get("ses-a")).is_none(),
@@ -973,7 +972,7 @@ async fn a_refresh_keeps_the_proof_when_its_local_task_is_gone() {
         .await
         .unwrap();
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     let entry = &file["sessions"]["ses-a"];
     assert!(entry.get("task_id").is_none(), "{file}");
@@ -1111,7 +1110,7 @@ async fn the_folder_a_claim_came_from_shows_none_of_its_task() {
     assert_eq!(session_file(Path::new(&wt))["task_id"], json!(id));
     // A refresh of the folder (a snapshot there) keeps it as it is.
     let root = std::path::PathBuf::from(f.root());
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert!(shows_none(&file), "{file}");
     assert!(
@@ -1126,7 +1125,7 @@ async fn the_folder_a_claim_came_from_shows_none_of_its_task() {
     )
     .await;
     assert!(!released.starts_with("ERROR"), "{released}");
-    super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
     let file = session_file(f.repo.path());
     assert!(file["sessions"].get("ses-a").is_none(), "{file}");
 }
@@ -1201,7 +1200,7 @@ async fn releasing_a_task_drops_its_worktree_entry_while_another_claim_is_held()
     .await;
     assert!(!released.starts_with("ERROR"), "{released}");
     let w1_root = std::path::PathBuf::from(&w1);
-    super::super::super::refresh_active_session_file(&f.store, &w1_root, NS, &[], None, None).await;
+    super::super::super::refresh_active_session_file(&f.store, &w1_root, NS, None, None).await;
     let file = session_file(Path::new(&w1));
     assert!(file["sessions"].get("ses-a").is_none(), "{file}");
     let here = session_file(f.repo.path());
@@ -1419,6 +1418,7 @@ async fn mallory_repeat_into_other_worktree(fail_rules: bool) -> (Value, bool) {
     let other = other_worktree(&f);
     let id = alice_claims_in(&f, "ses-a", &wt).await;
     let flaky: Arc<dyn VectorStore> = Arc::new(FlakyStore {
+        fail_lookup: Default::default(),
         inner: f.store.clone(),
         fail_writes: AtomicBool::new(false),
         fail_list: AtomicBool::new(false),
@@ -1658,6 +1658,40 @@ async fn a_memory_write_never_signs_a_planted_entry_naming_a_held_task() {
     assert_anonymous_end_refused(&f, "ses-a", f.repo.path()).await;
 }
 
+/// A change to a global rule refreshes the file of the project the call came
+/// from; that refresh signs no planted entry or top level either.
+#[cfg(test)]
+#[tokio::test]
+async fn a_global_rule_change_never_signs_a_planted_entry_in_the_callers_project() {
+    let f = fixture().await;
+    let wt = side_worktree(&f);
+    let id = alice_claims_in(&f, "ses-a", &wt).await;
+    let marker = crate::root_marker::RootConfig::new(NS);
+    crate::root_marker::write_new_marker(f.repo.path(), &marker).unwrap();
+    seed_golden_rules(&f, 1).await;
+    plant_unsigned_entry(f.repo.path(), "ses-a", &id);
+    edit_session_file(f.repo.path(), |file| {
+        file["task_id"] = json!(id);
+        file["session_id"] = json!("ses-a");
+        file["golden_rules"] = json!([]);
+    });
+    let args = json!({ "project_root": f.root() });
+    super::super::super::refresh_session_file_after_memory_mutation(&f.store, "global", &args)
+        .await;
+    let file = session_file(f.repo.path());
+    assert_eq!(
+        file["golden_rules"].as_array().map(Vec::len),
+        Some(1),
+        "the refresh wrote the file: {file}"
+    );
+    assert!(
+        file.get("task_id").is_none() && file.get("session_attestation").is_none(),
+        "{file}"
+    );
+    assert_dropped(f.repo.path(), "ses-a");
+    assert_anonymous_end_refused(&f, "ses-a", f.repo.path()).await;
+}
+
 /// neurostrata-s0gf, top level: a planted `task_id`/`session_id` pair naming
 /// a held task is not adopted as the folder's task, and its holder is not
 /// signed there.
@@ -1802,8 +1836,7 @@ async fn a_held_task_entry_that_cannot_be_checked_is_kept_as_it_is() {
         });
         let root = std::path::PathBuf::from(f.root());
         super::super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(unreadable_key));
-        super::super::super::refresh_active_session_file(&f.store, &root, NS, &[], None, None)
-            .await;
+        super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
         super::super::super::VERIFY_KEY_UNREADABLE.with(|c| c.set(false));
         let file = session_file(f.repo.path());
         assert_eq!(
@@ -1892,15 +1925,15 @@ async fn seed_golden_rules(f: &Fixture, count: usize) {
 }
 
 /// A kept top level's handoff note stays byte for byte while it is no
-/// longer than the daemon writes one, and is charged as written. A longer
-/// one (a hand-edited file) is cut like a new note, so the Golden Rules,
-/// which arrive only whole, keep their room within the shared budget.
+/// longer than the daemon writes one. A longer one (a hand-edited file) is
+/// cut like a new note. The Golden Rules have a budget of their own, so they
+/// are the same beside every note.
 #[cfg(test)]
 #[tokio::test]
 async fn a_kept_handoff_note_never_takes_the_golden_rules_room() {
-    let max = super::super::super::SESSION_START_SECTION_MAX_BYTES;
-    let cap = super::super::super::SESSION_START_HANDOFF_MAX_BYTES;
-    for len in [900usize, 4_090, 20_000] {
+    let cap = super::super::super::SESSION_START_SECTION_MAX_BYTES;
+    let mut beside = Vec::new();
+    for len in [900usize, 4_096, 20_000] {
         let f = fixture().await;
         seed_golden_rules(&f, 8).await;
         let wt = side_worktree(&f);
@@ -1929,21 +1962,15 @@ async fn a_kept_handoff_note_never_takes_the_golden_rules_room() {
                 note.len()
             );
         }
-        let lines: Vec<&str> = file["golden_rules"]
-            .as_array()
-            .expect("golden_rules")
+        let lines = file["golden_rules"].as_array().expect("golden_rules");
+        let whole = lines
             .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        let whole = lines.iter().filter(|l| l.starts_with("[rule]")).count();
-        let rules_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
-        assert!(whole > 0, "{len}: whole rules keep their room: {file}");
-        assert!(
-            note.len() + 1 + rules_bytes <= max,
-            "{len}: sections exceed the budget: {} bytes",
-            note.len() + 1 + rules_bytes
-        );
+            .filter(|l| l.as_str().is_some_and(|l| l.starts_with("[rule]")))
+            .count();
+        assert_eq!(whole, 8, "{len}: every rule keeps its room: {file}");
+        beside.push(file["golden_rules"].clone());
     }
+    assert!(beside.iter().all(|lines| *lines == beside[0]), "{beside:?}");
 }
 
 /// Two claims in the checkout's folder, the newer one then completed or
@@ -2007,24 +2034,21 @@ async fn a_finished_top_level_task_leaves_no_stamp_over_the_older_claim() {
     }
 }
 
-/// A failed rule collection beside an oversized kept note: the note is cut
-/// like a new note, so the file's whole rule lines and their source list
-/// stay within the shared budget.
+/// A failed rule read beside an oversized kept note: the note is cut like a
+/// new note, and the file's rule lines stay as they are.
 #[cfg(test)]
 #[tokio::test]
 async fn a_failed_rule_read_beside_an_oversized_kept_note_keeps_whole_rules() {
-    let max = super::super::super::SESSION_START_SECTION_MAX_BYTES;
-    for len in [4_090usize, 20_000] {
+    let cap = super::super::super::SESSION_START_SECTION_MAX_BYTES;
+    for len in [4_096usize, 20_000] {
         let f = fixture().await;
         seed_golden_rules(&f, 8).await;
         let wt = side_worktree(&f);
         let held = alice_claims_in(&f, "ses-a", &wt).await;
         let root = std::path::PathBuf::from(f.root());
-        let golden = super::super::super::try_collect_golden_rules_public(&f.store, NS)
-            .await
-            .expect("rules");
-        super::super::super::refresh_active_session_file(&f.store, &root, NS, &golden, None, None)
-            .await;
+        super::super::super::refresh_active_session_file(&f.store, &root, NS, None, None).await;
+        let before = session_file(f.repo.path())["golden_rules"].clone();
+        assert_eq!(before.as_array().map(Vec::len), Some(8), "{before}");
         let here = super::super::super::session_attestation_canonical_root(f.repo.path());
         let now = chrono::Utc::now().timestamp();
         let ahead =
@@ -2036,30 +2060,24 @@ async fn a_failed_rule_read_beside_an_oversized_kept_note_keeps_whole_rules() {
             file["session_attestation"] = json!(ahead);
             file["handoff_note"] = json!(handoff);
         });
-        super::super::super::refresh_active_session_file_or_keep_rules(
-            &f.store, &root, NS, None, None, None,
-        )
-        .await;
+        let flaky: Arc<dyn VectorStore> = Arc::new(FlakyStore {
+            fail_lookup: Default::default(),
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+            stale_list: std::sync::Mutex::new(None),
+            fail_list_global: AtomicBool::new(true),
+        });
+        super::super::super::refresh_active_session_file(&flaky, &root, NS, None, None).await;
         let file = session_file(f.repo.path());
         let note = file["handoff_note"].as_str().expect("handoff_note");
-        let lines: Vec<&str> = file["golden_rules"]
-            .as_array()
-            .expect("golden_rules")
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        let whole = lines.iter().filter(|l| l.starts_with("[rule]")).count();
-        let rules_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
-        assert!(whole > 0, "{len}: whole rules stay: {file}");
-        assert!(
-            file[super::super::super::rule_reread::GOLDEN_RULE_SOURCES_KEY].is_array(),
-            "{len}: the source list stays: {file}"
+        assert_eq!(
+            note.len(),
+            len.min(cap),
+            "{len}: cut only when over the cap"
         );
-        assert!(
-            note.len() + 1 + rules_bytes <= max,
-            "{len}: sections exceed the budget: {} bytes",
-            note.len() + 1 + rules_bytes
-        );
+        assert_eq!(file["golden_rules"], before, "{len}: the rules stay");
     }
 }
 

@@ -73,7 +73,7 @@ pub struct PastClaim {
 const EARLIER_CLAIMS_MAX: usize = 16;
 
 /// How many end-report event ids a claim keeps for untimed replay checks.
-const END_EVENT_IDS_MAX: usize = 16;
+pub(crate) const END_EVENT_IDS_MAX: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim {
@@ -2888,8 +2888,14 @@ mod tests {
         (
             "src/context/delivered.rs",
             "agent_id:",
-            3,
-            "SessionScope field, constructor parameter and init",
+            4,
+            "SessionScope field, constructor parameter and init; has_ended names a subagent's session scope",
+        ),
+        (
+            "src/context/delivered.rs",
+            "scope.agent_id",
+            1,
+            "a subagent's scope has also ended when its session's scope has",
         ),
         (
             "src/context/delivered.rs",

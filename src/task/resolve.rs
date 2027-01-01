@@ -339,27 +339,8 @@ async fn sign_revived_session(
     let Some(root) = root.filter(|r| r.is_dir()) else {
         return;
     };
-    let golden = match super::try_collect_golden_rules_public(store, namespace).await {
-        Ok(golden) => Some(golden),
-        Err(err) => {
-            tracing::warn!(
-                operation = "claim_revive",
-                task_id = %task_id,
-                error = %err,
-                "could not read Golden Rules; the session file keeps its rules"
-            );
-            None
-        }
-    };
-    super::refresh_active_session_file_or_keep_rules(
-        store,
-        &root,
-        namespace,
-        golden.as_deref(),
-        Some((task_id, payload)),
-        None,
-    )
-    .await;
+    super::refresh_active_session_file(store, &root, namespace, Some((task_id, payload)), None)
+        .await;
 }
 
 #[cfg(test)]

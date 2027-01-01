@@ -145,6 +145,10 @@ pub struct ReplyContext {
     pub generation: u64,
     pub request: Option<String>,
     pub pending: bool,
+    /// The session had ended when this reply was opened: leave nothing out
+    /// and record nothing, even if a resume lands before the reply is done.
+    /// Only [`DeliveredLedger::open_reporting`] opens such a reply.
+    pub ended: bool,
 }
 
 /// Plans which items to show once per context epoch.
@@ -297,6 +301,13 @@ struct ScopeState {
     /// An end stopped suppression until the next lifecycle report. The
     /// delivered set stays, so a resume takes the session up where it was.
     ended: bool,
+    /// An end was reported while the ledger did not hold this session, as
+    /// after a daemon restart. Apart from `ended`, because file touch still
+    /// tracks such a session: only [`DeliveredLedger::open_reporting`] reads it.
+    ended_unknown: bool,
+    /// The event ids of the last ends that [`DeliveredLedger::end_session_once`]
+    /// applied, newest first. Kept across epochs, so a resume keeps them.
+    past_ends: Vec<String>,
 }
 
 impl ScopeState {
@@ -528,11 +539,59 @@ impl Inner {
         self.touch(scope).epoch
     }
 
+    /// See [`DeliveredLedger::open_touch`].
+    fn open_touch(
+        &mut self,
+        scope: &SessionScope,
+        given_back: &[&str],
+        settled: &[&str],
+        open: bool,
+    ) -> Option<(u64, u64)> {
+        for request in settled {
+            self.settle(scope, request);
+        }
+        let epoch = open.then(|| self.begin(scope, EpochStart::Resume));
+        for request in given_back {
+            if *request == "*" {
+                self.forget_all(scope);
+            } else {
+                self.forget_request(scope, request);
+            }
+        }
+        epoch.map(|epoch| {
+            let generation = self.scopes.get(scope).map_or(0, |s| s.forget_generation);
+            (epoch, generation)
+        })
+    }
+
+    /// Whether an end closed this context: its own, or for a subagent its
+    /// parent session's, since a subagent first seen after the end has no
+    /// scope that the end could reach.
+    fn has_ended(&self, scope: &SessionScope) -> bool {
+        let ended = |s: &SessionScope| {
+            self.scopes
+                .get(s)
+                .is_some_and(|state| state.ended || state.ended_unknown)
+        };
+        ended(scope)
+            || scope.agent_id.is_some()
+                && ended(&SessionScope {
+                    agent_id: None,
+                    ..scope.clone()
+                })
+    }
+
     /// Closes the current epoch without emptying the context. The advanced
     /// epoch makes a reply leased before End stale; the delivered set and
     /// request bookkeeping remain available to a later Resume.
     fn end(&mut self, scope: &SessionScope) {
-        if !self.scopes.contains_key(scope) {
+        // Still only a mark from an earlier end: a repeated end is one too.
+        let unknown = self
+            .scopes
+            .get(scope)
+            .is_none_or(|s| s.ended_unknown && s.epoch == 0 && s.requests.is_empty());
+        if unknown {
+            self.touch(scope).ended_unknown = true;
             return;
         }
         let epoch = self.next_epoch();
@@ -566,6 +625,68 @@ impl Inner {
             .cloned()
             .collect()
     }
+}
+
+/// The checked arguments of a call that names a session.
+struct ReplyCall {
+    session: String,
+    agent: Option<String>,
+    request: Option<String>,
+    pending: bool,
+}
+
+impl ReplyCall {
+    /// `None` with `stateless: true` or without a session id.
+    fn parse(args: &serde_json::Value) -> Result<Option<Self>, String> {
+        use crate::task::{arg_str, caller_session_id};
+        let pending = args.get("pending").and_then(serde_json::Value::as_bool) == Some(true);
+        let request = arg_str(args, "request_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if pending && request.is_none() {
+            return Err(
+                "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
+                    .to_string(),
+            );
+        }
+        if let Some(agent) = args.get("agent_id") {
+            if !agent.is_null() && !agent.is_string() {
+                return Err(
+                    "agent_id must be a string: a subagent's id names its own context".to_string(),
+                );
+            }
+        }
+        if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Ok(None);
+        }
+        Ok(
+            caller_session_id(arg_str(args, "session_id")).map(|session| Self {
+                session,
+                agent: caller_session_id(arg_str(args, "agent_id")),
+                request,
+                pending,
+            }),
+        )
+    }
+}
+
+/// The request ids in `settled` or `forget_request`: a bare string or an
+/// array. A string settled silently doing nothing would leave a pending
+/// request held until it expires.
+fn control_ids(args: &serde_json::Value, key: &str) -> Vec<String> {
+    let ids: Vec<&str> = match args.get(key) {
+        Some(serde_json::Value::String(r)) => vec![r],
+        Some(serde_json::Value::Array(rs)) => {
+            rs.iter().filter_map(serde_json::Value::as_str).collect()
+        }
+        _ => Vec::new(),
+    };
+    ids.into_iter()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// How many session scopes the daemon's ledger keeps; the least recently
@@ -673,22 +794,7 @@ impl DeliveredLedger {
         settled: &[&str],
         open: bool,
     ) -> Option<(u64, u64)> {
-        let mut inner = self.lock();
-        for request in settled {
-            inner.settle(scope, request);
-        }
-        let epoch = open.then(|| inner.begin(scope, EpochStart::Resume));
-        for request in given_back {
-            if *request == "*" {
-                inner.forget_all(scope);
-            } else {
-                inner.forget_request(scope, request);
-            }
-        }
-        epoch.map(|epoch| {
-            let generation = inner.scopes.get(scope).map_or(0, |s| s.forget_generation);
-            (epoch, generation)
-        })
+        self.lock().open_touch(scope, given_back, settled, open)
     }
 
     /// [`Self::begin_epoch`] for `scope` and every other scope of its
@@ -714,6 +820,7 @@ impl DeliveredLedger {
         for s in inner.session_scopes(scope, emptied) {
             if let Some(state) = inner.scopes.get_mut(&s) {
                 state.ended = false;
+                state.ended_unknown = false;
             }
         }
         for s in inner.session_scopes(scope, emptied) {
@@ -722,6 +829,7 @@ impl DeliveredLedger {
         let epoch = inner.begin(scope, start);
         let state = inner.touch(scope);
         state.ended = false;
+        state.ended_unknown = false;
         state.reported = true;
         epoch
     }
@@ -734,13 +842,33 @@ impl DeliveredLedger {
     /// reply leased before End records nothing. It reaches the same scopes
     /// as an emptied context: a named end reaches the base principal's
     /// existing scopes, and a base end every named principal's, subagents
-    /// included.
-    pub fn end_session(&self, scope: &SessionScope) {
+    /// included. A session the ledger does not hold gets only a mark, which
+    /// [`Self::open_reporting`] reads and no other caller sees.
+    ///
+    /// `event_id` names the report. One that was already applied here does
+    /// nothing: a copy that arrives after a resume must not end the resumed
+    /// session.
+    pub fn end_session_once(&self, scope: &SessionScope, event_id: Option<&str>) {
         let mut inner = self.lock();
+        let past = inner.scopes.get(scope).map(|s| s.past_ends.as_slice());
+        if event_id.is_some_and(|id| past.unwrap_or_default().iter().any(|past| past == id)) {
+            return;
+        }
         for s in inner.session_scopes(scope, true) {
             inner.end(&s);
         }
         inner.end(scope);
+        if let (Some(id), Some(state)) = (event_id, inner.scopes.get_mut(scope)) {
+            state.past_ends.insert(0, id.to_owned());
+            state
+                .past_ends
+                .truncate(crate::task::claim::END_EVENT_IDS_MAX);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn end_session(&self, scope: &SessionScope) {
+        self.end_session_once(scope, None);
     }
 
     /// The scope a tool reply is planned in, and its epoch, from the call's
@@ -771,75 +899,73 @@ impl DeliveredLedger {
         self.open(args, namespace, true)
     }
 
+    /// [`Self::open_reply_wildcard`] for a caller that promises to report its
+    /// context's clears and compactions, so no lifecycle report has to come
+    /// first: a subagent gets its own scope, and a session unknown after a
+    /// daemon restart its first epoch. `None` only with `stateless: true` or
+    /// without a session id. An ended session is opened too, for its give-backs
+    /// and settlements, with [`ReplyContext::ended`] set under the same lock.
+    pub fn open_reporting(
+        &self,
+        args: &serde_json::Value,
+        namespace: &str,
+    ) -> Result<Option<ReplyContext>, String> {
+        let Some(call) = ReplyCall::parse(args)? else {
+            return Ok(None);
+        };
+        let scope = SessionScope::new(namespace, &call.session, call.agent.as_deref());
+        let given_back = control_ids(args, "forget_request");
+        let settled = control_ids(args, "settled");
+        let given_back: Vec<&str> = given_back.iter().map(String::as_str).collect();
+        let settled: Vec<&str> = settled.iter().map(String::as_str).collect();
+        let mut inner = self.lock();
+        // Read first: opening a new scope can evict the parent's.
+        let ended = inner.has_ended(&scope);
+        Ok(inner
+            .open_touch(&scope, &given_back, &settled, true)
+            .map(|(epoch, generation)| ReplyContext {
+                scope,
+                epoch,
+                generation,
+                request: call.request,
+                pending: call.pending,
+                ended,
+            }))
+    }
+
     fn open(
         &self,
         args: &serde_json::Value,
         namespace: &str,
         wildcard: bool,
     ) -> Result<Option<ReplyContext>, String> {
-        use crate::task::{arg_str, caller_session_id};
-        let pending = args.get("pending").and_then(serde_json::Value::as_bool) == Some(true);
-        let request = arg_str(args, "request_id")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if pending && request.is_none() {
-            return Err(
-                "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
-                    .to_string(),
-            );
-        }
-        if let Some(agent) = args.get("agent_id") {
-            if !agent.is_null() && !agent.is_string() {
-                return Err(
-                    "agent_id must be a string: a subagent's id names its own context".to_string(),
-                );
-            }
-        }
-        if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
-            return Ok(None);
-        }
-        let Some(session) = caller_session_id(arg_str(args, "session_id")) else {
+        let Some(call) = ReplyCall::parse(args)? else {
             return Ok(None);
         };
-        if caller_session_id(arg_str(args, "agent_id")).is_some() {
+        if call.agent.is_some() {
             return Ok(None);
         }
-        let scope = SessionScope::new(namespace, &session, None);
+        let scope = SessionScope::new(namespace, &call.session, None);
         // One lock for the check, the epoch, the give-backs, the
         // settlements and the generation: a clear between the check and the
         // epoch would hand this reply the new context's epoch (#758), and a
         // compaction or another call's wildcard between the epoch and the
         // give-backs or the generation would let them reach the new context
         // or let this reply adopt that wildcard.
-        let strings = |key: &str| -> Vec<String> {
-            match args.get(key) {
-                Some(serde_json::Value::String(r)) => vec![r.trim().to_string()],
-                Some(serde_json::Value::Array(rs)) => rs
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(|r| r.trim().to_string())
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
         let (epoch, generation) = {
             let mut inner = self.lock();
             if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
                 return Ok(None);
             }
             let epoch = inner.begin(&scope, EpochStart::Resume);
-            for r in strings("forget_request").iter().filter(|r| !r.is_empty()) {
+            for r in control_ids(args, "forget_request") {
                 if wildcard && r == "*" {
                     inner.forget_all(&scope);
                 } else {
-                    inner.forget_request(&scope, r);
+                    inner.forget_request(&scope, &r);
                 }
             }
-            // Same forms as forget_request: a bare string or an array. A
-            // string settled silently doing nothing would leave a pending
-            // request held until it expires.
-            for r in strings("settled") {
+            for r in control_ids(args, "settled") {
                 inner.settle(&scope, &r);
             }
             let generation = inner.scopes.get(&scope).map_or(0, |s| s.forget_generation);
@@ -849,8 +975,10 @@ impl DeliveredLedger {
             scope,
             epoch,
             generation,
-            request,
-            pending,
+            request: call.request,
+            pending: call.pending,
+            // An end clears `reported`, which this path asks for.
+            ended: false,
         }))
     }
 
@@ -881,6 +1009,13 @@ impl DeliveredLedger {
             .is_some_and(|s| s.is_delivered(key))
     }
 
+    /// Whether `key` is on record in any state, a pending request included.
+    pub fn is_recorded(&self, scope: &SessionScope, key: &str) -> bool {
+        let inner = self.lock();
+        let state = inner.scopes.get(scope);
+        state.is_some_and(|s| s.delivered.contains_key(key))
+    }
+
     /// Whether an active session already holds `key`, so a file touch should
     /// leave it out. An ended session keeps its set for a resume but
     /// suppresses nothing until a lifecycle report revives it.
@@ -889,6 +1024,33 @@ impl DeliveredLedger {
             .scopes
             .get(scope)
             .is_some_and(|s| !s.ended && s.is_delivered(key))
+    }
+
+    /// Forgets superseded deliveries: for each id in `current`, removes every
+    /// delivered key of that id that is not one of its current text and
+    /// metadata keys, so a rule changed back to an earlier version is sent
+    /// again. That also removes keys other tools made from the current
+    /// version in another form, such as a text shown without its banner; a
+    /// removed key can only cause a second copy. Requests keep their own key
+    /// lists: a late give-back, settlement or expiry skips a removed key.
+    /// Does nothing once the scope left `epoch`, the one `current` was read
+    /// in: the new context may hold a newer text.
+    pub fn drop_older_versions<K: AsRef<[String]>>(
+        &self,
+        scope: &SessionScope,
+        epoch: u64,
+        current: &HashMap<String, K>,
+    ) {
+        let mut inner = self.lock();
+        let state = inner.scopes.get_mut(scope);
+        if let Some(state) = state.filter(|s| s.epoch == epoch) {
+            // An id may itself hold a '#'; the hash after the last one never does.
+            state.delivered.retain(|key, _| {
+                key.rsplit_once('#')
+                    .and_then(|(id, _)| current.get(id))
+                    .is_none_or(|keep| keep.as_ref().contains(key))
+            });
+        }
     }
 
     #[cfg(test)]
@@ -2320,6 +2482,44 @@ mod tests {
         }
     }
 
+    /// The same on [`DeliveredLedger::open_reporting`], for a session and for
+    /// a subagent.
+    #[test]
+    fn a_reporting_wildcard_keeps_a_named_give_back_in_either_order() {
+        for agent in [None, Some("a1")] {
+            for lists in [
+                vec![vec!["r1", "*"]],
+                vec![vec!["*", "r1"]],
+                vec![vec!["r1"], vec!["*"]],
+            ] {
+                let (l, s) = (DeliveredLedger::new(8), scope("s1", agent));
+                let mut opened = None;
+                for list in &lists {
+                    let args = serde_json::json!({
+                        "session_id": "s1",
+                        "agent_id": agent,
+                        "forget_request": list,
+                    });
+                    opened = l.open_reporting(&args, "ns").expect("valid");
+                }
+                let rc = opened.expect("tracked");
+                assert_eq!(
+                    l.record_with_generation(
+                        &s,
+                        Some(rc.epoch),
+                        Some(rc.generation),
+                        Some("r1"),
+                        false,
+                        &keys("m#a")
+                    ),
+                    RecordOutcome::GivenUp,
+                    "{agent:?}, {lists:?}"
+                );
+                assert!(!l.is_delivered(&s, "m#a"));
+            }
+        }
+    }
+
     /// A wildcard recovery that lands while a request is still being planned
     /// invalidates that request: its late `record` must not re-add keys the
     /// recovery just released.
@@ -2347,5 +2547,154 @@ mod tests {
             l.suppresses_delivery(&s, "m#b"),
             "a request begun after the wildcard records normally"
         );
+    }
+
+    /// Not only a copy of the last end is known: one of an earlier end that
+    /// arrives after two resumes leaves the session open too.
+    #[test]
+    fn a_copy_of_an_earlier_end_leaves_a_resumed_session_open() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        l.begin_session_epoch(&s, EpochStart::Startup);
+        let ended = |l: &DeliveredLedger| l.lock().has_ended(&s);
+        for end in ["end-1", "end-2"] {
+            l.end_session_once(&s, Some(end));
+            assert!(ended(&l), "{end}");
+            l.begin_session_epoch(&s, EpochStart::Resume);
+        }
+        for copy in ["end-1", "end-2"] {
+            l.end_session_once(&s, Some(copy));
+            assert!(!ended(&l), "{copy}");
+        }
+        l.end_session_once(&s, None);
+        assert!(ended(&l), "an end without an id");
+    }
+
+    #[test]
+    fn drop_older_versions_drops_only_that_ids_keys() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", Some("a1")));
+        let k = |id: &str, text: &str| delivery_key(id, text);
+        // "m1" is a prefix of "m10", and of an id that itself holds a '#'.
+        let nested = k("m1", "x");
+        let others = [k("m10", "old"), k(&nested, "old"), k("m2", "old")];
+        let old = [k("m1", "old"), k("m1", "old metadata")];
+        let new = [k("m1", "new"), k("m1", "new metadata")];
+        for held in [&others[..], &old[..], &new[..]] {
+            l.mark_delivered(&s, held);
+        }
+        let current = HashMap::from([("m1".to_string(), new.clone())]);
+        // A reader from before a reset must not touch the new context's keys.
+        let epoch = l.epoch(&s);
+        l.drop_older_versions(&s, epoch + 1, &current);
+        assert!(old.iter().all(|k| l.is_delivered(&s, k)));
+        l.drop_older_versions(&s, epoch, &current);
+        assert!(old.iter().all(|k| !l.is_delivered(&s, k)));
+        assert!(new.iter().chain(&others).all(|k| l.is_delivered(&s, k)));
+        // A scope the ledger does not hold is not created.
+        let unknown = scope("s2", None);
+        l.drop_older_versions(&unknown, 0, &current);
+        assert_eq!(l.epoch(&unknown), 0);
+    }
+
+    #[test]
+    fn late_controls_for_a_dropped_version_are_harmless() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let (a, b) = (delivery_key("m1", "A"), delivery_key("m1", "B"));
+        for late_give_back in [true, false] {
+            let epoch = l.begin_epoch(&s, EpochStart::Clear);
+            let record = |request: &str, pending: bool, key: &String| {
+                assert!(l
+                    .record(
+                        &s,
+                        Some(epoch),
+                        Some(request),
+                        pending,
+                        std::slice::from_ref(key)
+                    )
+                    .is_recorded());
+            };
+            record("r1", true, &a);
+            record("r2", false, &b);
+            let current =
+                HashMap::from([("m1".to_string(), [b.clone(), delivery_key("m1", "B meta")])]);
+            l.drop_older_versions(&s, epoch, &current);
+            if late_give_back {
+                l.forget_request(&s, "r1");
+            } else {
+                l.settle(&s, "r1");
+            }
+            assert!(!l.is_delivered(&s, &a), "a late control revives nothing");
+            assert!(l.is_delivered(&s, &b), "nor takes back the newer version");
+        }
+    }
+
+    #[test]
+    fn open_reporting_opens_an_unreported_agent_scope() {
+        let l = DeliveredLedger::new(8);
+        let open = |args: serde_json::Value| l.open_reporting(&args, "ns");
+        let rc = open(serde_json::json!({"session_id": "s1", "agent_id": "a1"}))
+            .unwrap()
+            .expect("tracked");
+        assert_eq!(rc.scope, scope("s1", Some("a1")));
+        assert_eq!(rc.epoch, l.epoch(&rc.scope));
+        assert_ne!(rc.epoch, 0);
+        for args in [
+            serde_json::json!({"session_id": "s1", "stateless": true}),
+            serde_json::json!({"session_id": " "}),
+            serde_json::json!({"agent_id": "a1"}),
+        ] {
+            assert!(open(args).unwrap().is_none());
+        }
+        assert!(open(serde_json::json!({"session_id": "s1", "pending": true})).is_err());
+        assert!(open(serde_json::json!({"session_id": "s1", "agent_id": 7})).is_err());
+        // Opening it is no lifecycle report: other tools' replies stay untracked.
+        assert!(open(serde_json::json!({"session_id": "s1"}))
+            .unwrap()
+            .is_some());
+        assert!(l
+            .open_reply(&serde_json::json!({"session_id": "s1"}), "ns")
+            .unwrap()
+            .is_none());
+    }
+
+    /// Settlements come before the open that expires pending requests, so
+    /// one that arrives past the settle window still counts.
+    #[test]
+    fn reports_resets_settles_a_late_record() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", Some("a1")));
+        let open = |extra: serde_json::Value| {
+            let mut args = serde_json::json!({"session_id": "s1", "agent_id": "a1"});
+            args["settled"] = extra;
+            l.open_reporting(&args, "ns").unwrap().expect("a scope")
+        };
+        let rc = open(serde_json::json!([]));
+        assert!(l
+            .record(&s, Some(rc.epoch), Some("r1"), true, &keys("m1#a"))
+            .is_recorded());
+        age_request(&l, &s, "r1", SETTLE_AFTER + Duration::from_secs(1));
+        open(serde_json::json!(["r1"]));
+        assert!(l.is_delivered(&s, "m1#a"));
+    }
+
+    /// File touch opens a session the ledger did not know when it ended, and
+    /// the other tools leave it untracked, whether or not an end was reported.
+    #[test]
+    fn an_end_for_an_unknown_session_changes_no_other_caller() {
+        for ends in 0..3 {
+            let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+            for _ in 0..ends {
+                l.end_session(&s);
+            }
+            assert_eq!(l.epoch(&s), 0, "{ends} ends");
+            let (epoch, generation) = l.open_touch(&s, &[], &[], true).expect("open");
+            assert_eq!((epoch, generation), (1, 0), "{ends} ends");
+            assert!(l
+                .record(&s, Some(epoch), Some("r1"), false, &keys("m1#a"))
+                .is_recorded());
+            assert!(l.suppresses_delivery(&s, "m1#a"), "{ends} ends");
+            assert!(l
+                .open_reply(&serde_json::json!({"session_id": "s1"}), "ns")
+                .unwrap()
+                .is_none());
+        }
     }
 }

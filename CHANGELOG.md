@@ -4,6 +4,22 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Golden Rules straight from the daemon (`plugins/core/index.ts`, `src/context/golden_rules.rs`, `src/task/harness_plugins.rs`).** [capability:golden-rules-from-daemon] All plugins ask the daemon for the Golden Rules (`trigger: "golden_rules"` of `neurostrata_context_plan`) and no longer take them from the session file while it answers. They arrive without an active task too, and a corrected rule arrives in the running session. A rule in a claim's or create's reply is sent again by the next hook with room for it, because some agents cut long replies.
+
+  Claude Code, Codex and Copilot CLI get each rule whole, once per session or subagent, again after a start, `/clear` or compaction, and again when its text changes. A rule too long for a hook is named by its id. A launch brief too long for the host's hook leaves out memory rows and names the ids that fit. Copilot CLI gets them through a new `postToolUse` hook too, which the installer adds to Copilot's hook file. OpenCode and OpenClaw show the whole list on every call, Pi on every prompt. Antigravity, Cursor, Hermes, Kiro and Muse Code send a rule once and again when its text changes; Cursor sends the rules, the handoff note and the working set twice at the start, because it can drop the first text. Antigravity tells no hook about a compaction, so the plugin reads its transcript for one; the first model call after the compaction goes without the rules, the following one has them again. In Antigravity and Hermes the working set after a tool call now reaches the model too, with the next model call or prompt. Cursor also runs Claude Code's hooks; when our Cursor hook is wired, our Claude Code hook leaves these texts to it.
+
+  When the daemon does not answer, a session or subagent start shows the rules last saved in the session file, and OpenCode, OpenClaw and Pi the last list they have. The agent is told that they may be out of date. With saved rules a session start does not wait for a daemon that is still starting; the first hook after it is up whose text the agent sees brings the current rules and the handoff note (in Pi and Hermes, the next prompt). Without any it waits up to 5 seconds (not in Cursor), and then says that the rules could not be loaded. A prompt sent before the daemon answers says that the current rules can't be loaded yet and that any already shown still apply. A session start whose own report hangs, or a subagent start whose task lookup does, still brings the rules when the daemon answers the rules call. A hook sends a queued report that gets no answer once. The queued start of a session that runs elsewhere waits for that session, which can show the handoff note, unless it replaces another session or a later report of its session is queued. A compaction report that could not be sent, or a start with the reason `startup`, `clear` or `compact`, is kept for up to 24 hours, so that the rules and file memory are owed again.
+
+### Deprecated
+
+- **Exports of `@neurostrata/plugin-core` that chose or recorded rules from the session file (`plugins/core/index.ts`).** [capability:golden-rules-from-daemon] Eleven names stay for one release and no longer choose or record rules: `WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES`, `WORKING_SET_TIER0_MAX_BYTES`, `WsRuleWindow`, `cachedSubagentPromptByTask`, `cachedTaskInjection`, `enrichAndInjectSubagentPrompt`, `recordWorkingSetFrameDelivered`, `renderRuleWindowForTesting`, `renderWorkingSetTier0Prefix`, `wsDecideRuleWindow` and `wsShaCallsForTesting`. `persistInjectionMarks` keeps its five arguments and ignores `golden` and `fallback`; `persistFrameMarks(scope, last, delivered?)` replaces it.
+
+  Kept without effect as well: the third argument of `renderWorkingSetFrame` and its fields `goldenFingerprint` (empty) and `goldenBranch` (`none`), the option `omitImmortalRules` of `renderWorkingSetDeltaFrame`, the field `goldenFingerprint` of the `runWorkingSet*` cycles, and the Golden Rules members of `WorkingSetState`, `ActiveSessionState`, `WorkingSetNodeKind` and `CodeModeInspection`. In `WorkingSetState` they are optional now. `PromptInjectionState` gains `rules_unread`.
+
 ## [1.20.0] - 2026-12-31
 
 ## Upgrade Notes

@@ -3,9 +3,11 @@
 //! and `neurostrata_get_snapshot`).
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Namespace resolution reads untracked config files from the checkout, which
 /// a contributor can replace with a symlink to a special file or a huge file.
@@ -298,6 +300,7 @@ async function main() {
       // dirs diverge from the standalone hook.
       const out =
         name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
+      await mod.addHookRules?.(HARNESS, name, event, out);
       await writeStdout(JSON.stringify(out));
       await mod.hookReplyWritten?.();
       return;
@@ -340,6 +343,7 @@ async function main() {
   // follow `/clear`, handoffs are written); a failed report never changes
   // the reply.
   let lifecycleText = "";
+  const startedAt = performance.now();
   // Codex names no earlier session on `/clear`; its own process pairs them
   // (P2-14). Only the codex install carries that env.
   const lifecycleEnv =
@@ -354,7 +358,9 @@ async function main() {
   if (name === "SessionStart" && typeof lifecycleText === "string" && lifecycleText) {
     reply.hookSpecificOutput.additionalContext = lifecycleText;
   }
+  await mod.addHookRules?.(HARNESS, name, event, reply, startedAt);
   await writeStdout(JSON.stringify(reply));
+  await mod.hookReplyWritten?.();
 }
 main().catch(async (err) => {
   const reason = String(err);
@@ -423,7 +429,7 @@ const TASK_MATCHING_CLAUDE_PRE_TOOL_USE_MATCHERS: [&str; 2] = [
 /// 1500ms session-event timeout with room for slow CI (neurostrata-a6q2 / #767).
 const CLAUDE_SESSION_END_TIMEOUT_SECS: u64 = 10;
 
-const KNOWN_HARNESSES: &[&str] = &[
+pub(crate) const KNOWN_HARNESSES: &[&str] = &[
     "opencode",
     "openclaw",
     "claude",
@@ -438,7 +444,7 @@ const KNOWN_HARNESSES: &[&str] = &[
     "fx",
 ];
 
-fn bundle_for(harness: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn bundle_for(harness: &str) -> Option<(&'static str, &'static str)> {
     match harness {
         "opencode" => Some((OPENCODE_INDEX_JS, OPENCODE_PKG_JSON)),
         "openclaw" => Some((OPENCLAW_INDEX_JS, OPENCLAW_PKG_JSON)),
@@ -1719,7 +1725,7 @@ const COPILOT_HOOKS_REL: &str = ".github/hooks/neurostrata.json";
 /// reply carries no text on an allowed call. subagentStart is the launch's
 /// Golden Rules route: its reply is a top-level `additionalContext`. It has
 /// no agent id, and the general-purpose agent may not fire it.
-/// preToolUse and postToolUse are wired only for a bundle that handles them
+/// preToolUse is wired only for a bundle that handles it
 /// ([`copilot_hook_events`]).
 const COPILOT_HOOK_EVENTS: [&str; 6] = [
     "sessionStart",
@@ -1731,17 +1737,15 @@ const COPILOT_HOOK_EVENTS: [&str; 6] = [
 ];
 
 /// The Copilot events wired for the plugin bundle the installer ships:
-/// preToolUse only when the bundle exports `copilotPreToolUseReply`, and
-/// postToolUse only when it exports `handlePostToolUseEvent`. A bundle
-/// without the first answers preToolUse in a shape Copilot ignores; without
-/// the second the runner answers `{}`. Either way the hook would only start
-/// node on every tool call.
+/// preToolUse only when the bundle exports `copilotPreToolUseReply`. A bundle
+/// without it answers in a shape Copilot ignores, so the hook would only
+/// start node on every tool call. postToolUse is always wired: a session gets
+/// a corrected Golden Rule there.
 fn copilot_hook_events(bundle: &str) -> impl Iterator<Item = &'static str> + '_ {
     COPILOT_HOOK_EVENTS
         .into_iter()
         .filter(move |event| match *event {
             "preToolUse" => bundle_exports(bundle, "copilotPreToolUseReply"),
-            "postToolUse" => bundle_exports(bundle, "handlePostToolUseEvent"),
             _ => true,
         })
 }
@@ -1765,9 +1769,284 @@ fn bundle_exports(bundle: &str, name: &str) -> bool {
     })
 }
 
+/// Where a project's own copy of the Hermes plugin is. A copy in the Hermes
+/// profile serves every project and is rewritten by each snapshot or setup.
+const HERMES_PROJECT_PLUGIN: &str = ".hermes/plugins/neurostrata";
+
+/// Whether every plugin in `root` takes its Golden Rules from the daemon, so
+/// none reads them from the session file: its bundle exports
+/// `RULES_FROM_DAEMON`, and its hook runner, when it has one, asks the bundle
+/// for them (an older runner beside a new bundle would show none). `None`:
+/// no harness bundle here. A file that cannot be read counts as an old one.
+pub(crate) fn installed_plugins_ask_daemon(root: &Path) -> Option<bool> {
+    let entries = match std::fs::read_dir(root.join(".NeuroStrata/plugins")) {
+        Ok(entries) => Some(entries),
+        // A Hermes plugin may still be there.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Some(false),
+    };
+    // The harness bundles carry their own copy of the core, so an old core
+    // folder alone reads nothing.
+    let (mut found, mut core_ok) = (None, true);
+    for entry in entries.into_iter().flatten() {
+        let Ok(entry) = entry else { return Some(false) };
+        // Hermes loads its plugin from `.hermes`, checked below. A bundle an
+        // older release left here is not loaded and is no longer refreshed.
+        if entry.file_name() == "hermes" {
+            continue;
+        }
+        let dir = entry.path();
+        let bundle = file_passes(&dir.join("dist/index.js"), |text| {
+            bundle_exports(text, "RULES_FROM_DAEMON")
+        });
+        let Some(bundle_ok) = bundle else { continue };
+        let runner = file_passes(&dir.join("cli-hook.mjs"), |text| {
+            text.contains("addHookRules?.(") || text.contains("withHookRules?.(")
+        });
+        // Pi loads its extension instead of the runner.
+        let extension = file_passes(&dir.join("pi-extension.mjs"), |text| {
+            text.contains("currentRulesBlock?.(")
+        });
+        let ok = bundle_ok && runner != Some(false) && extension != Some(false);
+        if entry.file_name() == "core" {
+            core_ok = ok;
+        } else {
+            found = Some(ok && found != Some(false));
+        }
+    }
+    let bridge = file_passes(
+        &root.join(HERMES_PROJECT_PLUGIN).join("dist/bridge.mjs"),
+        |text| bundle_exports(text, "RULES_FROM_DAEMON"),
+    );
+    if let Some(ok) = bridge {
+        found = Some(ok && found != Some(false));
+    }
+    found.map(|ok| ok && core_ok)
+}
+
+/// Whether the text of the file at `path` passes `test`; `None` when there is
+/// no file. The answer is remembered until the file's size or modification
+/// time changes: the bundles are large and every session-file write asks.
+/// One path is always asked with the same `test`.
+fn file_passes(path: &Path, test: impl Fn(&str) -> bool) -> Option<bool> {
+    type Answer = (u64, std::time::SystemTime, bool);
+    static ANSWERS: Mutex<BTreeMap<PathBuf, Answer>> = Mutex::new(BTreeMap::new());
+    let answers = || ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => {
+            answers().remove(path);
+            let missing = matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            );
+            return if missing { None } else { Some(false) };
+        }
+    };
+    // Not a regular file: a pipe would block the read.
+    if !meta.is_file() {
+        return Some(false);
+    }
+    let modified = meta.modified().ok();
+    if let Some((len, at, answer)) = answers().get(path) {
+        if *len == meta.len() && Some(*at) == modified {
+            return Some(*answer);
+        }
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Some(false);
+    };
+    let answer = test(&text);
+    if let Some(at) = modified {
+        answers().insert(path.to_path_buf(), (meta.len(), at, answer));
+    }
+    Some(answer)
+}
+
+/// How long a failed plugin refresh, and the main checkout found for a
+/// folder, are remembered.
+const PLUGIN_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+type LastTried = Mutex<BTreeMap<PathBuf, std::time::Instant>>;
+
+/// When a refresh of the old plugins in a folder was last tried. The entry
+/// goes once the folder's plugins are current.
+static UNREFRESHED_PLUGINS: LastTried = Mutex::new(BTreeMap::new());
+
+/// When an old plugin in a folder's main checkout was last reported. Apart
+/// from the above, so it never delays the folder's own refresh.
+static OLD_MAIN_CHECKOUTS: LastTried = Mutex::new(BTreeMap::new());
+
+/// Whether `root` was not tried within [`PLUGIN_RETRY_AFTER`]; it now is.
+fn try_again(tried: &LastTried, root: &Path, now: std::time::Instant) -> bool {
+    let mut tried = tried.lock().unwrap_or_else(|e| e.into_inner());
+    if tried
+        .get(root)
+        .is_some_and(|at| now.saturating_duration_since(*at) < PLUGIN_RETRY_AFTER)
+    {
+        return false;
+    }
+    tried.insert(root.to_path_buf(), now);
+    true
+}
+
+fn forget(tried: &LastTried, root: &Path) {
+    tried.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
+}
+
+/// An old plugin in `root` whose refresh already failed: a folder stands in
+/// its bundle's place.
+#[cfg(test)]
+pub(crate) fn put_unrefreshable_plugin(root: &Path) {
+    std::fs::create_dir_all(root.join(".NeuroStrata/plugins/claude/dist/index.js")).unwrap();
+    UNREFRESHED_PLUGINS
+        .lock()
+        .unwrap()
+        .insert(root.into(), std::time::Instant::now());
+}
+
+/// The main checkout of `root`, whose plugins a linked worktree may run.
+/// Finding it for a worktree starts git, so the answer is remembered for a
+/// while, and writes that ask at the same time share one lookup.
+fn main_checkout_for(root: &Path, now: std::time::Instant) -> Option<PathBuf> {
+    type Found = (std::time::Instant, Arc<OnceLock<Option<PathBuf>>>);
+    static MAIN_CHECKOUTS: Mutex<BTreeMap<PathBuf, Found>> = Mutex::new(BTreeMap::new());
+    let found = {
+        let mut known = MAIN_CHECKOUTS.lock().unwrap_or_else(|e| e.into_inner());
+        match known.get(root) {
+            Some((at, found)) if now.saturating_duration_since(*at) < PLUGIN_RETRY_AFTER => {
+                found.clone()
+            }
+            _ => {
+                let found = Arc::new(OnceLock::new());
+                known.insert(root.to_path_buf(), (now, found.clone()));
+                found
+            }
+        }
+    };
+    found
+        .get_or_init(|| crate::paths::main_checkout_root(&root.to_string_lossy()))
+        .clone()
+}
+
+/// Refresh the plugin files in `root` when a plugin there still reads Golden
+/// Rules from the session file. `Ok(true)`: none that serves `root` does.
+/// `Ok(false)`: one still does, and that was reported in the last
+/// [`PLUGIN_RETRY_AFTER`] or its refresh is still running for another write.
+/// `Err`: one still does, and why. The main checkout's plugins may serve
+/// `root` too, whatever it has of its own; they are only looked at.
+pub(crate) fn refresh_old_plugins(root: &Path, now: std::time::Instant) -> Result<bool, String> {
+    if installed_plugins_ask_daemon(root) == Some(false) {
+        if !try_again(&UNREFRESHED_PLUGINS, root, now) {
+            return Ok(false);
+        }
+        let warnings = refresh_installed_plugin_files(root);
+        if installed_plugins_ask_daemon(root) == Some(false) {
+            return Err(format!("warnings: {}", json!(warnings)));
+        }
+        // No later write refreshes a current plugin, so this is their only log.
+        if !warnings.is_empty() {
+            tracing::warn!(
+                root = %root.display(),
+                warnings = %json!(warnings),
+                "refreshed the old harness plugins, with warnings"
+            );
+        }
+    }
+    forget(&UNREFRESHED_PLUGINS, root);
+    if let Some(main) = main_checkout_for(root, now) {
+        if installed_plugins_ask_daemon(&main) == Some(false) {
+            if !try_again(&OLD_MAIN_CHECKOUTS, root, now) {
+                return Ok(false);
+            }
+            return Err(format!(
+                "the main checkout {} has an old plugin",
+                main.display()
+            ));
+        }
+    }
+    forget(&OLD_MAIN_CHECKOUTS, root);
+    Ok(true)
+}
+
+/// Adds a harness's hooks to its hooks file: the project, the runner and the
+/// warnings. `None` when nothing was wired.
+type WireHooks = fn(&Path, &str, &mut Vec<String>) -> Option<String>;
+
+/// Writes the current files of every harness plugin that has a bundle in
+/// `root`, and of the shared core, whether or not the harness is in use.
+/// Outside the plugins folder it rewrites a Hermes plugin the project has
+/// ([`HERMES_PROJECT_PLUGIN`]), repairs an existing hooks file of Copilot,
+/// Cursor, Kiro (whose file is ours and is written whole) or Antigravity and
+/// lists that file in the checkout's `.git/info/exclude`; it makes no harness
+/// config and changes no other.
+pub(crate) fn refresh_installed_plugin_files(root: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if root == Path::new("/tmp") {
+        return warnings;
+    }
+    let core_ok = write_core_files(root, &mut warnings);
+    for harness in KNOWN_HARNESSES {
+        let bundle = root
+            .join(".NeuroStrata/plugins")
+            .join(harness)
+            .join("dist/index.js");
+        if std::fs::symlink_metadata(bundle).is_ok() {
+            let files = write_harness_files(root, harness, &mut warnings);
+            // An older installation lacks the hook for a corrected rule
+            // (Copilot), for a compaction (Cursor, Kiro) or for calls through
+            // `call_mcp_tool` (Antigravity). Its own hooks file is repaired
+            // only once the files that handle the event are in place.
+            let (name, rel, wire): (_, _, WireHooks) = match *harness {
+                "github-cli" => ("Copilot", COPILOT_HOOKS_REL, |root, runner, warnings| {
+                    wire_copilot_hooks(root, runner, GITHUB_CLI_INDEX_JS, warnings)
+                }),
+                "cursor" => ("Cursor", CURSOR_HOOKS_REL, wire_cursor_hooks),
+                "kiro" => ("Kiro", KIRO_HOOKS_REL, wire_kiro_hooks),
+                "antigravity" => ("Antigravity", ANTIGRAVITY_HOOKS_REL, wire_antigravity_hooks),
+                _ => continue,
+            };
+            if let Some(files) = files.filter(|f| {
+                core_ok && f.all_written && std::fs::symlink_metadata(root.join(rel)).is_ok()
+            }) {
+                let runner = plain_abs_path(&files.runner);
+                if wire(root, &runner, &mut warnings).is_none() {
+                    let path = root.join(rel);
+                    warnings.push(format!(
+                        "no {name} hook was wired; check {}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    let hermes = root.join(HERMES_PROJECT_PLUGIN);
+    if std::fs::symlink_metadata(hermes.join("dist/bridge.mjs")).is_ok() {
+        install_nous_hermes_plugin_files(&hermes, root, &mut warnings);
+    }
+    warnings
+}
+
 /// The environment variable that tells the runner which Copilot event it
 /// handles: Copilot's hook input does not name the event.
 const COPILOT_HOOK_EVENT_ENV: &str = "NEUROSTRATA_HOOK_EVENT";
+
+/// [`wire_copilot_hooks`] for this build's bundle, with a warning that names
+/// the hooks file when nothing was wired: a failed write gives none itself.
+fn wire_copilot_hooks_or_warn(
+    project_root: &Path,
+    abs_runner: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let wired = wire_copilot_hooks(project_root, abs_runner, GITHUB_CLI_INDEX_JS, warnings);
+    if wired.is_none() {
+        warnings.push(format!(
+            "no Copilot hook was wired; check {}",
+            project_root.join(COPILOT_HOOKS_REL).display()
+        ));
+    }
+    wired
+}
 
 /// Add the NeuroStrata hooks ([`copilot_hook_events`] for `bundle`, the
 /// plugin bundle the runner loads) to [`COPILOT_HOOKS_REL`]: per event one
@@ -2989,6 +3268,163 @@ pub fn boot_install_project_context(context: &Path) -> Value {
     boot_install_plugins(project)
 }
 
+/// Whether a plugin file may be written at `path`: nothing there, or a
+/// regular file reached without a symlink.
+fn may_replace_plugin_file(project_root: &Path, path: &Path, warnings: &mut Vec<String>) -> bool {
+    // No folder on the way to a plugin file, nor the file, may be a symlink
+    // when checked, so a checkout cannot point setup at files outside it by a
+    // link in place before the check.
+    if let Err(e) = refuse_symlink_components(project_root, path) {
+        warnings.push(format!(
+            "skip symlinked plugin path {}: {e}",
+            path.display()
+        ));
+        return false;
+    }
+    // A FIFO or other special file would block the read: refuse it.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.is_file() {
+            warnings.push(format!(
+                "skip plugin path {}: not a regular file",
+                path.display()
+            ));
+            return false;
+        }
+    }
+    true
+}
+
+/// Writes one plugin file when its content differs. False when the path was
+/// refused as a symlink or could not be written, so the harness is not wired
+/// to a file that is not ours.
+fn write_plugin_file(
+    project_root: &Path,
+    path: &Path,
+    content: &str,
+    label: &str,
+    write_file: fn(&Path, &str) -> std::io::Result<()>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    if !may_replace_plugin_file(project_root, path, warnings) {
+        return false;
+    }
+    let needs_write = std::fs::read_to_string(path)
+        .map(|existing| existing != content)
+        .unwrap_or(true);
+    // Temp file plus rename: a symlink planted at the file itself after
+    // the check is replaced, not written through. A parent folder
+    // swapped after the check is not caught.
+    if needs_write {
+        if let Err(e) = write_file(path, content) {
+            warnings.push(format!("{label} {}: {e}", path.display()));
+            return false;
+        }
+    }
+    true
+}
+
+/// Writes the shared plugin-core once, so every harness adapter's relative
+/// `../../core/dist/index.js` import resolves on disk under
+/// `.NeuroStrata/plugins/core/dist/index.js`. False when a file failed.
+fn write_core_files(project_root: &Path, warnings: &mut Vec<String>) -> bool {
+    let core_dir = project_root.join(".NeuroStrata/plugins/core");
+    let core_dist = core_dir.join("dist");
+    if let Err(e) = refuse_symlink_components(project_root, &core_dist)
+        .and_then(|()| std::fs::create_dir_all(&core_dist))
+    {
+        warnings.push(format!(
+            "create core plugin dir {}: {e}",
+            core_dist.display()
+        ));
+        return false;
+    }
+    let mut written = true;
+    for (path, content) in [
+        (core_dist.join("index.js"), CORE_INDEX_JS),
+        (core_dist.join("shell_exempt.js"), CORE_SHELL_EXEMPT_JS),
+        (core_dir.join("package.json"), CORE_PKG_JSON),
+    ] {
+        let label = "write core plugin file";
+        written &= write_plugin_file(
+            project_root,
+            &path,
+            content,
+            label,
+            write_plugin_code,
+            warnings,
+        );
+    }
+    written
+}
+
+/// The files [`write_harness_files`] wrote for one harness.
+struct HarnessFiles {
+    bundle: PathBuf,
+    runner: PathBuf,
+    all_written: bool,
+}
+
+/// Writes one harness's plugin files. `None` when there is no such bundle or
+/// its folder could not be made.
+fn write_harness_files(
+    project_root: &Path,
+    harness: &str,
+    warnings: &mut Vec<String>,
+) -> Option<HarnessFiles> {
+    let (index_js, pkg_json) = bundle_for(harness)?;
+    let plugin_dir = project_root.join(".NeuroStrata/plugins").join(harness);
+    let dist_dir = plugin_dir.join("dist");
+    if let Err(e) = refuse_symlink_components(project_root, &dist_dir)
+        .and_then(|()| std::fs::create_dir_all(&dist_dir))
+    {
+        warnings.push(format!("create plugin dir {}: {e}", dist_dir.display()));
+        return None;
+    }
+    let bundle = dist_dir.join("index.js");
+    let runner_path = plugin_dir.join("cli-hook.mjs");
+    // A new runner may not load an old bundle, so it is not written when the
+    // bundle's path is refused. A bundle write that fails after this check
+    // still leaves the new runner beside the old bundle.
+    let replaceable = may_replace_plugin_file(project_root, &bundle, warnings);
+    let mut write = |path: &Path, content: &str, label: &str| {
+        // Only a runner written now gets its mode. An unchanged one may be
+        // hard-linked to another file, so it is never chmodded (#1066).
+        let write_file = if path == runner_path {
+            write_runner_code
+        } else {
+            write_plugin_code
+        };
+        write_plugin_file(project_root, path, content, label, write_file, warnings)
+    };
+    // The runner first, and no bundle without it: a new bundle shows the
+    // Golden Rules only through a runner that asks it for them.
+    let runner_ok = replaceable
+        && write(
+            &runner_path,
+            cli_hook_runner_for(harness),
+            "write harness runner",
+        );
+    // Pi loads this file instead of the runner.
+    let extension_ok = harness != "pi"
+        || (runner_ok
+            && write(
+                &plugin_dir.join("pi-extension.mjs"),
+                PI_EXTENSION_MJS,
+                "write pi extension",
+            ));
+    let bundle_ok = runner_ok && extension_ok && write(&bundle, index_js, "write harness bundle");
+    let package_ok = write(
+        &plugin_dir.join("package.json"),
+        pkg_json,
+        "write harness package",
+    );
+    Some(HarnessFiles {
+        bundle,
+        runner: runner_path,
+        all_written: runner_ok && bundle_ok && package_ok,
+    })
+}
+
 /// Auto-install the compiled zero-dependency plugin bundles for all detected
 /// harnesses into `<project_root>/.NeuroStrata/plugins/<harness>/` and wire
 /// harness-specific config files when the harness directory or active harness
@@ -3008,163 +3444,28 @@ pub fn auto_install_detected_plugins(
             "warnings": [],
         });
     }
-    let base_dir = project_root.join(".NeuroStrata/plugins");
     let mut installed = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // No folder on the way to a plugin file, nor the file, may be a symlink
-    // when checked, so a checkout cannot point setup at files outside it by a
-    // link in place before the check.
-    // Returns false when the path was refused as a symlink or could not be
-    // written, so the harness is not wired to a file that is not ours.
-    let note_write = |path: &Path, content: &str, label: &str, warnings: &mut Vec<String>| {
-        if let Err(e) = refuse_symlink_components(project_root, path) {
-            warnings.push(format!(
-                "skip symlinked plugin path {}: {e}",
-                path.display()
-            ));
-            return false;
-        }
-        // A FIFO or other special file would block the read: refuse it.
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            if !meta.is_file() {
-                warnings.push(format!(
-                    "skip plugin path {}: not a regular file",
-                    path.display()
-                ));
-                return false;
-            }
-        }
-        let needs_write = std::fs::read_to_string(path)
-            .map(|existing| existing != content)
-            .unwrap_or(true);
-        // Temp file plus rename: a symlink planted at the file itself after
-        // the check is replaced, not written through. A parent folder
-        // swapped after the check is not caught.
-        if needs_write {
-            if let Err(e) = write_plugin_code(path, content) {
-                warnings.push(format!("{label} {}: {e}", path.display()));
-                return false;
-            }
-        }
-        true
-    };
-
-    // Bundle the shared plugin-core once so every harness adapter's relative
-    // `../../core/dist/index.js` import resolves on disk under
-    // `.NeuroStrata/plugins/core/dist/index.js`.
-    let mut core_ok = true;
-    if !detected.is_empty() {
-        let core_dir = base_dir.join("core");
-        let core_dist = core_dir.join("dist");
-        match refuse_symlink_components(project_root, &core_dist)
-            .and_then(|()| std::fs::create_dir_all(&core_dist))
-        {
-            Ok(()) => {
-                for (path, content) in [
-                    (core_dist.join("index.js"), CORE_INDEX_JS),
-                    (core_dist.join("shell_exempt.js"), CORE_SHELL_EXEMPT_JS),
-                    (core_dir.join("package.json"), CORE_PKG_JSON),
-                ] {
-                    core_ok &= note_write(&path, content, "write core plugin file", &mut warnings);
-                }
-            }
-            Err(e) => {
-                core_ok = false;
-                warnings.push(format!(
-                    "create core plugin dir {}: {e}",
-                    core_dist.display()
-                ));
-            }
-        }
-    }
+    let core_ok = detected.is_empty() || write_core_files(project_root, &mut warnings);
 
     for &harness in &detected {
-        let Some((index_js, pkg_json)) = bundle_for(harness) else {
+        let Some(files) = write_harness_files(project_root, harness, &mut warnings) else {
             continue;
         };
-        let plugin_dir = base_dir.join(harness);
-        let dist_dir = plugin_dir.join("dist");
-        if let Err(e) = refuse_symlink_components(project_root, &dist_dir)
-            .and_then(|()| std::fs::create_dir_all(&dist_dir))
-        {
-            warnings.push(format!("create plugin dir {}: {e}", dist_dir.display()));
-            continue;
-        }
-        let dist_index = dist_dir.join("index.js");
-        let pkg_path = plugin_dir.join("package.json");
-        let runner_path = plugin_dir.join("cli-hook.mjs");
-
-        let bundle_ok = note_write(&dist_index, index_js, "write harness bundle", &mut warnings);
-        let package_ok = note_write(&pkg_path, pkg_json, "write harness package", &mut warnings);
-        let runner_ok = {
-            if let Err(e) = refuse_symlink_components(project_root, &runner_path) {
-                warnings.push(format!(
-                    "skip symlinked plugin path {}: {e}",
-                    runner_path.display()
-                ));
-                false
-            } else {
-                match ensure_regular_or_absent(&runner_path) {
-                    Ok(exists) => {
-                        let needs_write = if exists {
-                            std::fs::read_to_string(&runner_path)
-                                .map(|existing| existing != cli_hook_runner_for(harness))
-                                .unwrap_or(true)
-                        } else {
-                            true
-                        };
-                        if needs_write {
-                            // Apply 0755 on the newly staged handle only, never
-                            // by chmodding an unchanged runner path that may be
-                            // hard-linked to another file (#1066).
-                            if let Err(e) =
-                                write_runner_code(&runner_path, cli_hook_runner_for(harness))
-                            {
-                                warnings.push(format!(
-                                    "write harness runner {}: {e}",
-                                    runner_path.display()
-                                ));
-                                false
-                            } else {
-                                true
-                            }
-                        } else {
-                            true
-                        }
-                    }
-                    Err(e) => {
-                        warnings.push(format!("skip plugin path {}: {e}", runner_path.display()));
-                        false
-                    }
-                }
-            }
-        };
-        let extra_ok = if harness == "pi" {
-            let ext_path = plugin_dir.join("pi-extension.mjs");
-            note_write(
-                &ext_path,
-                PI_EXTENSION_MJS,
-                "write pi extension",
-                &mut warnings,
-            )
-        } else {
-            true
-        };
-
         // A plugin file refused as a symlink is not ours, and one that could
         // not be written may be stale: wiring it into the harness config would
         // run whatever it holds.
-        if !(core_ok && bundle_ok && package_ok && runner_ok && extra_ok) {
+        if !(core_ok && files.all_written) {
             warnings.push(format!(
                 "skip wiring {harness}: a plugin file in the project is a symlink or could not be written"
             ));
-            warn_existing_wiring(project_root, harness, &runner_path, &mut warnings);
+            warn_existing_wiring(project_root, harness, &files.runner, &mut warnings);
             continue;
         }
 
-        let abs_dist = plain_abs_path(&dist_index);
-        let abs_runner = plain_abs_path(&runner_path);
+        let abs_dist = plain_abs_path(&files.bundle);
+        let abs_runner = plain_abs_path(&files.runner);
 
         let wired_config = wire_harness_config(
             project_root,
@@ -4095,8 +4396,8 @@ fn install_nous_hermes_plugin(
 }
 
 const ANTIGRAVITY_HOOKS_REL: &str = ".agents/hooks.json";
-const ANTIGRAVITY_PRE_TOOL_MATCHER: &str = "read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|invoke_subagent|mcp_t3-code_delegate_task|mcp_neurostrata_.*";
-const ANTIGRAVITY_POST_TOOL_MATCHER: &str = "read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|mcp_neurostrata_.*";
+const ANTIGRAVITY_PRE_TOOL_MATCHER: &str = "read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|invoke_subagent|mcp_t3-code_delegate_task|call_mcp_tool|mcp_neurostrata_.*";
+const ANTIGRAVITY_POST_TOOL_MATCHER: &str = "read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|call_mcp_tool|mcp_neurostrata_.*";
 
 fn wire_antigravity_hooks(
     project_root: &Path,
@@ -4166,11 +4467,14 @@ fn wire_antigravity_hooks(
 }
 
 const CURSOR_HOOKS_REL: &str = ".cursor/hooks.json";
-const CURSOR_HOOK_EVENTS: [&str; 6] = [
+/// `preCompact` makes the rules owed again: Cursor runs no `sessionStart` after
+/// a compaction.
+const CURSOR_HOOK_EVENTS: [&str; 7] = [
     "sessionStart",
     "preToolUse",
     "postToolUse",
     "beforeSubmitPrompt",
+    "preCompact",
     "stop",
     "sessionEnd",
 ];
@@ -4308,6 +4612,16 @@ fn wire_kiro_hooks(
                 "action": {
                     "type": "command",
                     "command": format!("{cmd} --event PostToolUse")
+                },
+                "timeout": 10,
+                "enabled": true
+            },
+            {
+                "name": "neurostrata-post-compact",
+                "trigger": "PostCompact",
+                "action": {
+                    "type": "command",
+                    "command": format!("{cmd} --event PostCompact")
                 },
                 "timeout": 10,
                 "enabled": true
@@ -4915,15 +5229,7 @@ fn wire_harness_config(
                 // Copilot CLI never reads the extension file: it runs hooks
                 // from `.github/hooks/*.json`. Report only a hook that was
                 // actually wired, as for Codex.
-                let hooks_wired =
-                    wire_copilot_hooks(project_root, abs_runner, GITHUB_CLI_INDEX_JS, warnings);
-                if hooks_wired.is_none() {
-                    warnings.push(format!(
-                        "no Copilot hook was wired; check {}",
-                        project_root.join(COPILOT_HOOKS_REL).display()
-                    ));
-                }
-                return hooks_wired;
+                return wire_copilot_hooks_or_warn(project_root, abs_runner, warnings);
             }
             None
         }
@@ -9536,13 +9842,10 @@ export default {};
                 "env": { "NEUROSTRATA_HOOK_EVENT": "sessionEnd" }
             }])
         );
-        // postToolUse gets our entry only when the shipped bundle handles it.
-        let post_tool_use = if bundle_exports(GITHUB_CLI_INDEX_JS, "handlePostToolUseEvent") {
+        assert_eq!(
+            doc["hooks"]["postToolUse"],
             json!([user_entry.clone(), ours("postToolUse")])
-        } else {
-            json!([user_entry.clone()])
-        };
-        assert_eq!(doc["hooks"]["postToolUse"], post_tool_use);
+        );
         assert_eq!(doc["other"], json!(true));
 
         for left_alone in ["not json", r#"{"version": 2, "hooks": {}}"#] {
@@ -9568,25 +9871,51 @@ export default {};
         }
     }
 
-    /// postToolUse is wired only for a bundle that exports
-    /// `handlePostToolUseEvent`; otherwise the runner would answer `{}` after
+    /// A session gets a corrected Golden Rule on postToolUse, so it is wired
+    /// for the bundle the installer ships.
+    #[test]
+    fn copilot_wires_post_tool_use_for_the_shipped_bundle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".github")).unwrap();
+        let _ = auto_install_detected_plugins(
+            tmp.path(),
+            ConfigNamespace::Set("TestProj"),
+            Some("github-cli"),
+        );
+        let doc = read_copilot_hooks(tmp.path());
+        let mut events: Vec<&String> = doc["hooks"].as_object().unwrap().keys().collect();
+        events.sort_unstable();
+        assert_eq!(
+            events,
+            [
+                "postToolUse",
+                "preCompact",
+                "sessionEnd",
+                "sessionStart",
+                "subagentStart"
+            ]
+        );
+    }
+
+    /// preToolUse is wired only for a bundle that exports
+    /// `copilotPreToolUseReply`; otherwise the runner would answer `{}` after
     /// starting node on every tool call. For a bundle without it, the
     /// runner's commands leave an entry the installer wrote earlier (dropped
     /// when no command is left, then the emptied list); a user's own entries
     /// and commands stay.
     #[test]
-    fn copilot_post_tool_use_hook_follows_the_bundle() {
+    fn copilot_pre_tool_use_entries_follow_the_bundle() {
         let handles =
-            "export async function handlePostToolUseEvent(event, dialect = 'copilot') {\n}\n";
-        let lacks = "// handlePostToolUseEvent is only mentioned here\n\
-                     export async function handlePostToolUseEventLater() {}\n\
+            "export async function copilotPreToolUseReply(event, dialect = 'copilot') {\n}\n";
+        let lacks = "// copilotPreToolUseReply is only mentioned here\n\
+                     export async function copilotPreToolUseReplyLater() {}\n\
                      export async function handleHookEvent(event) {}\n";
-        assert!(bundle_exports(handles, "handlePostToolUseEvent"));
+        assert!(bundle_exports(handles, "copilotPreToolUseReply"));
         assert!(bundle_exports(
-            "export const handlePostToolUseEvent = async () => ({});",
-            "handlePostToolUseEvent"
+            "export const copilotPreToolUseReply = async () => ({});",
+            "copilotPreToolUseReply"
         ));
-        assert!(!bundle_exports(lacks, "handlePostToolUseEvent"));
+        assert!(!bundle_exports(lacks, "copilotPreToolUseReply"));
 
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(tmp.path().join(".github")).unwrap();
@@ -9604,7 +9933,7 @@ export default {};
             "type": "command",
             "bash": bash,
             "powershell": format!("node {}", powershell_literal(&runner)),
-            "env": { "NEUROSTRATA_HOOK_EVENT": "postToolUse" }
+            "env": { "NEUROSTRATA_HOOK_EVENT": "preToolUse" }
         });
         let wire = |bundle: &str| {
             let mut warnings = Vec::new();
@@ -9614,11 +9943,11 @@ export default {};
         };
 
         let mut doc = wire(handles);
-        assert_eq!(doc["hooks"]["postToolUse"], json!([ours.clone()]));
-        assert!(wire(lacks)["hooks"].get("postToolUse").is_none());
+        assert_eq!(doc["hooks"]["preToolUse"], json!([ours.clone()]));
+        assert!(wire(lacks)["hooks"].get("preToolUse").is_none());
 
         let user_entry = json!({ "type": "command", "bash": "echo hi", "powershell": "echo hi" });
-        doc["hooks"]["postToolUse"] = json!([
+        doc["hooks"]["preToolUse"] = json!([
             user_entry.clone(),
             ours.clone(),
             { "type": "command", "bash": bash, "powershell": "echo custom" }
@@ -9632,10 +9961,10 @@ export default {};
             user_entry,
             { "type": "command", "powershell": "echo custom" }
         ]);
-        assert_eq!(wire(lacks)["hooks"]["postToolUse"], users);
+        assert_eq!(wire(lacks)["hooks"]["preToolUse"], users);
         let mut with_ours = users.as_array().unwrap().clone();
         with_ours.push(ours);
-        assert_eq!(wire(handles)["hooks"]["postToolUse"], json!(with_ours));
+        assert_eq!(wire(handles)["hooks"]["preToolUse"], json!(with_ours));
     }
 
     /// preToolUse is wired only for a bundle that exports
@@ -10476,17 +10805,29 @@ export default {};
             let doc: Value = serde_json::from_str(&first).unwrap();
             assert_eq!(doc["version"], json!(1));
             assert_eq!(doc["other"], json!(true));
-            // The shipped bundle gates preToolUse/postToolUse on its own
-            // exports; sessionStart/sessionEnd/preCompact are always wired.
+            // The shipped bundle gates preToolUse on its own export; the
+            // other events are always wired.
             assert_eq!(
                 event_keys(&doc),
-                ["preCompact", "sessionEnd", "sessionStart", "subagentStart"]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect()
+                [
+                    "postToolUse",
+                    "preCompact",
+                    "sessionEnd",
+                    "sessionStart",
+                    "subagentStart"
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
             );
             assert_eq!(doc["hooks"]["sessionStart"][0], foreign);
-            for event in ["preCompact", "sessionEnd", "sessionStart", "subagentStart"] {
+            for event in [
+                "postToolUse",
+                "preCompact",
+                "sessionEnd",
+                "sessionStart",
+                "subagentStart",
+            ] {
                 let entries = doc["hooks"][event].as_array().unwrap();
                 let owned = entries
                     .iter()
@@ -10869,7 +11210,11 @@ export default {};
         assert_eq!(hooks_doc["my-lint"], user_hook, "user hooks preserved");
         assert!(hooks_doc["neurostrata"]["SessionStart"].is_array());
         assert!(hooks_doc["neurostrata"]["PreToolUse"].is_array());
-        assert!(hooks_doc["neurostrata"]["PostToolUse"].is_array());
+        for event in ["PreToolUse", "PostToolUse"] {
+            // Antigravity calls a large server's tools through this one tool.
+            let matcher = &hooks_doc["neurostrata"][event][0]["matcher"];
+            assert!(matcher.as_str().unwrap().contains("|call_mcp_tool|"));
+        }
         assert!(hooks_doc["neurostrata"]["PreInvocation"].is_array());
         assert!(hooks_doc["neurostrata"]["Stop"].is_array());
 
@@ -10955,14 +11300,20 @@ export default {};
                 serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
             assert_eq!(doc["version"], "v1");
             let hooks = doc["hooks"].as_array().unwrap();
-            assert_eq!(hooks.len(), 4);
+            assert_eq!(hooks.len(), 5);
             let triggers: Vec<&str> = hooks
                 .iter()
                 .map(|hook| hook["trigger"].as_str().unwrap())
                 .collect();
             assert_eq!(
                 triggers,
-                vec!["SessionStart", "PreToolUse", "PostToolUse", "Stop"]
+                vec![
+                    "SessionStart",
+                    "PreToolUse",
+                    "PostToolUse",
+                    "PostCompact",
+                    "Stop"
+                ]
             );
             for hook in hooks {
                 let trigger = hook["trigger"].as_str().unwrap();

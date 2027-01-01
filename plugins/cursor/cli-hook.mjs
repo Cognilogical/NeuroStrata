@@ -158,6 +158,8 @@ async function main() {
     projectDir
   })
   mod.deferHookReplyConfirmation?.()
+  // No waitForStartingDaemon: Cursor's own hook limit can be 5 s.
+  const startedAt = performance.now()
 
   const handler =
     plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
@@ -214,6 +216,7 @@ async function main() {
     lower === 'afterfileedit' ||
     lower === 'aftermcpexecution'
   ) {
+    let text = ''
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
     if (scope) {
       const { toolName, toolInput } = normalizeCursorToolCall(
@@ -237,13 +240,25 @@ async function main() {
           event.tool_output?.success === false ||
           Boolean(event.error),
         advanceTurn: false,
-        subagent: isSubagentEvent(event)
+        // Cursor shows the text of postToolUse only; the others would use up
+        // what the next postToolUse still has to show.
+        subagent: lower !== 'posttooluse' || isSubagentEvent(event)
       })
-      const text = await mod.workingSetInjection(scope, cycle, {
-        subagent: isSubagentEvent(event)
-      })
-      if (text) out = { additional_context: text }
+      if (lower === 'posttooluse')
+        text =
+          (await mod.workingSetInjection(scope, cycle, {
+            subagent: isSubagentEvent(event)
+          })) ?? ''
     }
+    if (lower === 'posttooluse')
+      text =
+        (await mod.withHookRules?.(
+          HARNESS,
+          'PostToolUse',
+          { ...event, session_id: sessionId },
+          text
+        )) ?? text
+    if (text) out = { additional_context: text }
   } else if (lower === 'sessionstart') {
     const lifecycleText =
       typeof mod.lifecycleHookStep === 'function'
@@ -265,21 +280,35 @@ async function main() {
     if (scope) {
       const cycle = await mod.runWorkingSetContextCycle(
         scope,
-        canonicalEventId('sessionStart', event.event_id ?? event.id)
+        canonicalEventId('sessionStart', event.event_id ?? event.id),
+        false
       )
+      // `subagent`: not recorded as sent.
       frameText =
         (await mod.workingSetInjection(scope, cycle, {
           sessionStart: true,
-          subagent: isSubagentEvent(event)
+          subagent: true
         })) ?? ''
     }
-    const combined = [frameText, lifecycleText].filter(Boolean).join('\n\n')
+    const text = [frameText, lifecycleText].filter(Boolean).join('\n\n')
+    // Cursor can drop this text (a known bug of its own), so nothing in it is
+    // recorded as shown, the rules go out without a session, and the first
+    // postToolUse sends it all again.
+    const combined =
+      (await mod.withHookRules?.(
+        HARNESS,
+        'SessionStart',
+        { source: 'startup' },
+        text,
+        startedAt
+      )) ?? text
     if (combined) out = { additional_context: combined }
   } else if (lower === 'beforesubmitprompt') {
     const scope = hasWorkingSet ? workingSetScope(projectDir, event) : null
     if (scope) {
       const promptText = asString(event.prompt) ?? ''
-      const cycle = await mod.runWorkingSetPromptCycle({
+      // Cursor shows no text of this hook; the next postToolUse brings it.
+      await mod.runWorkingSetPromptCycle({
         scope,
         promptText,
         turnId: asString(event.turn_id ?? event.turnId),
@@ -288,10 +317,6 @@ async function main() {
           event.event_id ?? event.id
         )
       })
-      const text = await mod.workingSetInjection(scope, cycle, {
-        subagent: isSubagentEvent(event)
-      })
-      if (text) out = { additional_context: text }
     }
   } else if (lower === 'sessionend' || lower === 'precompact') {
     const canonical = lower === 'precompact' ? 'PreCompact' : 'SessionEnd'

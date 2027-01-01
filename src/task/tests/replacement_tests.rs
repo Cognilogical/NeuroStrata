@@ -99,7 +99,7 @@ async fn a_session_file_refresh_drops_a_task_replaced_by_marker_alone() {
     row.metadata["superseded_by"] = json!("task-new");
     store.upsert("MyProj", &old, vector, row).await.unwrap();
 
-    refresh_active_session_file(&store, root.path(), "MyProj", &[], None, Some("task-new")).await;
+    refresh_active_session_file(&store, root.path(), "MyProj", None, Some("task-new")).await;
     let file = stored_session(root.path());
     assert_eq!(file["task_id"], json!("task-new"), "{file}");
 }

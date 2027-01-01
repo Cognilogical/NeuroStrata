@@ -67,11 +67,24 @@ pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
 /// the plugin send the report again.
 pub const SESSION_FILE_UNREADABLE: &str = "active_session.json could not be read";
 
+/// Why a report was skipped when the store could not say which project its
+/// namespace belongs to: nothing is applied, and the reply's `error` makes the
+/// plugin send the report again.
+pub const REGISTRY_UNREADABLE: &str = "namespace registry could not be read";
+
 /// Why an `end` or `compact` was skipped when the store failed while checking
 /// that its session may change the claims: nothing is applied, not even the
 /// recall-epoch reset, and the reply's `error` makes the plugin send the
 /// report again.
 pub const SESSION_UNCHECKED: &str = "session could not be checked";
+
+/// Why an `end` or `compact` may not write to the session's claims: it holds
+/// none that the daemon can tie to the report.
+const SESSION_NOT_EVIDENCED: &str = "session not evidenced in reporting folder";
+
+/// Why an `end` or `compact` may not write to the claims the session holds:
+/// the caller is not shown to be that session.
+const CALLER_NOT_AUTHORIZED: &str = "caller is not authorized for this session event";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEventKind {
@@ -216,7 +229,19 @@ pub(crate) async fn report_namespace_checked(
     if ev.kind.is_none() {
         return Err("missing or unknown kind");
     }
-    let namespace = crate::server::resolve_namespace(store, raw_ns).await;
+    // Strict: a guessed spelling could miss the namespace's registry row, and
+    // the folder would then be refused for good.
+    let namespace = match crate::server::try_resolve_namespace(store, raw_ns).await {
+        Ok(namespace) => namespace,
+        // A registry row under this exact name proves it without the list.
+        Err(e) => match super::registry_project_root(store, raw_ns).await {
+            Ok(Some(_)) => raw_ns.to_string(),
+            _ => {
+                tracing::warn!(namespace = %raw_ns, error = %e, "session event skipped: the namespace list could not be read");
+                return Err(REGISTRY_UNREADABLE);
+            }
+        },
+    };
     // The same proof the session file asks for, so every worktree of the
     // namespace's checkout is accepted and a foreign folder is refused
     // before any task is read or written.
@@ -226,7 +251,13 @@ pub(crate) async fn report_namespace_checked(
         Err(e) => {
             let msg = crate::registry::registry_error_message(&namespace, &e);
             tracing::warn!(namespace = %namespace, error = %msg, "session event refused: registry root ambiguous/unreadable");
-            return Err("registry root ambiguous/unreadable");
+            // Ambiguous rows stay until someone repairs them; any other
+            // failure may pass.
+            return Err(if crate::registry::is_ambiguous_registry_error(&e) {
+                "registry root ambiguous/unreadable"
+            } else {
+                REGISTRY_UNREADABLE
+            });
         }
     };
     let homes = super::session_home_dirs();
@@ -272,7 +303,9 @@ pub fn begin_recall_epoch(
             .as_deref()
             .and_then(EpochStart::parse)
             .unwrap_or(EpochStart::Resume),
-        Some(SessionEventKind::End) => return ledger.end_session(&scope),
+        Some(SessionEventKind::End) => {
+            return ledger.end_session_once(&scope, ev.event_id.as_deref())
+        }
         None => return,
     };
     // The report names no agent: its subagents' scopes start over too.
@@ -317,11 +350,19 @@ pub(crate) async fn handle_report(
         };
     }
     let reply = handle_session_event(event.clone(), store.clone(), principal).await;
-    // The reset runs only for a report the daemon did not refuse: a skipped
-    // report applies nothing, not even an epoch reset (F0374). Resolve to
-    // the stored namespace id so it reaches the scope a file touch recorded
-    // (#666 V20).
-    if reply.get("skipped").is_none_or(Value::is_null) {
+    // A skipped report resets nothing (F0374), except a compaction refused
+    // only for its claim part: its folder check has passed, as `recall_only`
+    // asks, and the context was emptied whether or not it held a claim.
+    // Resolve to the stored namespace id so the reset reaches the scope a
+    // file touch recorded (#666 V20).
+    let resets = match reply.get("skipped").and_then(Value::as_str) {
+        None => true,
+        Some(SESSION_NOT_EVIDENCED | CALLER_NOT_AUTHORIZED) => {
+            event.kind == Some(SessionEventKind::Compact)
+        }
+        Some(_) => false,
+    };
+    if resets {
         if let Some(namespace) = event
             .namespace
             .as_deref()
@@ -344,8 +385,8 @@ fn reply(did: Vec<Value>, skipped: Option<&str>) -> Value {
     });
     // A passing read failure: the `error` makes the plugin keep the report
     // and send it again.
-    if skipped == Some(SESSION_FILE_UNREADABLE) {
-        out["error"] = json!(SESSION_FILE_UNREADABLE);
+    if let Some(reason @ (SESSION_FILE_UNREADABLE | REGISTRY_UNREADABLE)) = skipped {
+        out["error"] = json!(reason);
     }
     out
 }
@@ -607,7 +648,7 @@ pub(crate) async fn handle_session_event_at(
             .await
         {
             Ok(true) => {}
-            Ok(false) => return reply(vec![], Some("session not evidenced in reporting folder")),
+            Ok(false) => return reply(vec![], Some(SESSION_NOT_EVIDENCED)),
             Err(e) => {
                 // Skipped, so handle_report leaves the recall epoch alone: a
                 // report whose check failed has not passed it.
@@ -639,10 +680,7 @@ pub(crate) async fn handle_session_event_at(
             && p != session
             && !matches!(evidence, SessionFileEvidence::Evidenced)
         {
-            return reply(
-                vec![],
-                Some("caller is not authorized for this session event"),
-            );
+            return reply(vec![], Some(CALLER_NOT_AUTHORIZED));
         }
     }
     match kind {
@@ -774,22 +812,11 @@ async fn replace_session(
     // the new session's own compaction and end from here must pass too. Any
     // moved claim still `new`'s under the file lock will do: one may finish
     // between the handover and this write. It comes first: the proof reads
-    // its own rules and registry root, so a failed read below cannot skip it.
+    // its own registry root, so a failed read below cannot skip it.
     if !moved_elsewhere.is_empty() {
         let ids: Vec<&str> = moved_elsewhere.iter().map(String::as_str).collect();
         super::write_session_proof(store, root, namespace, &ids, new).await;
     }
-    let golden = match super::try_collect_golden_rules_public(store, namespace).await {
-        Ok(g) => Some(g),
-        Err(err) => {
-            tracing::warn!(
-                operation = "handover_sweep",
-                error = %err,
-                "could not read Golden Rules; the session files keep their rules"
-            );
-            None
-        }
-    };
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
     // whose session file is the start folder's. A folder with no session
@@ -825,15 +852,7 @@ async fn replace_session(
             );
             continue;
         }
-        super::refresh_active_session_file_or_keep_rules(
-            store,
-            &other,
-            namespace,
-            golden.as_deref(),
-            None,
-            None,
-        )
-        .await;
+        super::refresh_active_session_file(store, &other, namespace, None, None).await;
     }
     if moved.is_empty() {
         return;
@@ -851,11 +870,10 @@ async fn replace_session(
     let (first, last): (Vec<_>, Vec<_>) =
         moved.iter().partition(|r| Some(&r.id) != primary.as_ref());
     for row in first.into_iter().chain(last) {
-        super::refresh_active_session_file_or_keep_rules(
+        super::refresh_active_session_file(
             store,
             root,
             namespace,
-            golden.as_deref(),
             Some((&row.id, &row.payload)),
             None,
         )
@@ -2440,6 +2458,19 @@ pub(crate) mod tests {
         pub(crate) stale_list: std::sync::Mutex<Option<Vec<crate::traits::SearchResult>>>,
         /// Fail only the `global` listing, where the Golden Rules are read.
         pub(crate) fail_list_global: AtomicBool,
+        /// `"catalog"` fails the namespace list, `"registry"` the read of a
+        /// namespace's registry row.
+        pub(crate) fail_lookup: std::sync::Mutex<Option<&'static str>>,
+    }
+
+    impl FlakyStore {
+        fn lookup(&self, what: &str) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                *self.fail_lookup.lock().unwrap() != Some(what),
+                "injected {what} failure"
+            );
+            Ok(())
+        }
     }
 
     impl FlakyStore {
@@ -2452,6 +2483,7 @@ pub(crate) mod tests {
                 fail_write_id: std::sync::Mutex::new(None),
                 stale_list: std::sync::Mutex::new(None),
                 fail_list_global: AtomicBool::new(false),
+                fail_lookup: std::sync::Mutex::new(None),
             }
         }
     }
@@ -2602,6 +2634,9 @@ pub(crate) mod tests {
             namespace: &str,
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, crate::traits::MemoryPayload)>> {
+            if id == crate::registry::registry_row_id(namespace) {
+                self.lookup("registry")?;
+            }
             self.inner.get(namespace, id).await
         }
 
@@ -2615,6 +2650,7 @@ pub(crate) mod tests {
         }
 
         async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.lookup("catalog")?;
             self.inner.list_namespaces().await
         }
 

@@ -43,9 +43,9 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-// Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule. Classification lives in core so all
-// adapters read the same host signals.
+// Subagent hooks share the parent's session id; core keeps them from
+// using up a changed frame that the parent is owed. Classification lives in
+// core so all adapters read the same host signals.
 function isSubagent(event) {
   return isSubagentEvent(event)
 }
@@ -399,6 +399,8 @@ async function main() {
   }
   const name = eventName(event)
   let out
+  await mod.waitForStartingDaemon?.(HARNESS, name, event)
+  const startedAt = performance.now()
   const lifecycleText =
     typeof mod.lifecycleHookStep === 'function'
       ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
@@ -414,7 +416,7 @@ async function main() {
     const scope = workingSetScope(projectDir, event)
     if (scope) {
       // Discarded Stop frame: preserve fingerprints so the next tool call
-      // still carries a pending rule (F0515).
+      // still carries a changed frame (F0515).
       await mod.runWorkingSetTurnBoundary(
         scope,
         stopEventId(event),
@@ -427,8 +429,8 @@ async function main() {
     out = stopReply(await handler(event))
   } else if (name === 'subagentStart' || name === 'SubagentStart') {
     // The launch's Golden Rules, in Copilot's shape: a top-level
-    // additionalContext. The event has no agent id, and the general-purpose
-    // agent may not fire it.
+    // additionalContext. The event's session is the parent's, and the
+    // general-purpose agent may not fire it.
     const reply = await handler({
       ...event,
       hook_event_name: 'SubagentStart',
@@ -447,6 +449,7 @@ async function main() {
 ${lifecycleText}`
       : lifecycleText
   }
+  await mod.addHookRules?.(HARNESS, name, event, out, startedAt)
   await writeStdout(JSON.stringify(out))
   await mod.hookReplyWritten?.()
 }

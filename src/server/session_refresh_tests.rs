@@ -1,6 +1,7 @@
 //! Regression tests for the P2 finding: when a memory mutation succeeds but
 //! `bus.emit_checked` fails, the handler must still refresh
-//! `.NeuroStrata/active_session.json` with the store's golden rules.
+//! `.NeuroStrata/active_session.json`. The refresh replaces the rules an older
+//! daemon left there with the project's current public ones.
 
 use super::*;
 use crate::events::ThalamicBus;
@@ -99,18 +100,37 @@ fn make_failing_bus() -> Arc<ThalamicBus> {
     bus
 }
 
-/// Read the session file's text, panicking with a useful message if missing.
-fn session_file_text(root: &std::path::Path) -> String {
-    std::fs::read_to_string(root.join(".NeuroStrata").join("active_session.json"))
-        .expect("session file missing after mutation")
+fn session_path(root: &std::path::Path) -> std::path::PathBuf {
+    root.join(".NeuroStrata").join("active_session.json")
 }
 
-/// add_memory path: store mutation succeeds, emit_checked fails, golden
-/// rules are still refreshed into the session file.
+/// A session file as an older daemon left it, with a rule in it.
+fn put_old_session_file(root: &std::path::Path) {
+    std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+    let file = serde_json::json!({
+        "namespace": "probe", "golden_rules": ["OLD RULE LINE"], "a_later_field": 7
+    });
+    std::fs::write(session_path(root), file.to_string()).unwrap();
+}
+
+/// The file was written anew and its rules hold `present` and not `absent`.
+fn assert_refreshed(root: &std::path::Path, present: &str, absent: &str) {
+    let text = std::fs::read_to_string(session_path(root)).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(file["updated_at"].is_string(), "not refreshed: {text}");
+    let rules = file["golden_rules"].to_string();
+    assert!(rules.contains(present), "{text}");
+    assert!(!rules.contains(absent), "{text}");
+    assert!(!text.contains("OLD RULE LINE"), "{text}");
+    assert_eq!(file["a_later_field"], 7, "{text}");
+}
+
+/// add_memory path: store mutation succeeds, emit_checked fails, and
+/// the session file is still refreshed.
 #[tokio::test]
 async fn add_memory_durable_event_failure_still_refreshes_session_file() {
     let root = git_checkout();
-    std::fs::create_dir_all(root.path().join(".NeuroStrata")).unwrap();
+    put_old_session_file(root.path());
     let root_path = root.path().to_path_buf();
 
     let (store, _store_dir) = make_store("probe").await;
@@ -138,24 +158,20 @@ async fn add_memory_durable_event_failure_still_refreshes_session_file() {
         reply.contains("durable event record failed"),
         "expected the durable-event failure message, got: {reply}"
     );
-    let text = session_file_text(&root_path);
-    assert!(
-        text.contains("ALWAYS: test golden"),
-        "the pinned rule must be refreshed into the session file, got: {text}"
-    );
+    // The added memory is not pinned, so it is no Golden Rule.
+    assert_refreshed(&root_path, "ALWAYS: test golden", "a fresh unique rule");
 }
 
-/// supersede_memory path: both rows are stored, emit_checked fails, golden
-/// rules are still refreshed into the session file.
+/// supersede_memory path: both rows are stored, emit_checked fails, and
+/// the session file is still refreshed.
 #[tokio::test]
 async fn supersede_memory_durable_event_failure_still_refreshes_session_file() {
     let root = git_checkout();
-    std::fs::create_dir_all(root.path().join(".NeuroStrata")).unwrap();
+    put_old_session_file(root.path());
 
     let (store, _store_dir) = make_store("probe").await;
-    // The victim row is superseded; the golden rule stays pinned.
-    let victim_id = seed_row(&store, "probe", "a victim rule", serde_json::json!({})).await;
-    let _golden_id = seed_pinned_rule(&store, "probe", "ALWAYS: supersede test").await;
+    seed_pinned_rule(&store, "probe", "ALWAYS: test golden").await;
+    let victim_id = seed_pinned_rule(&store, "probe", "a victim rule").await;
     let bus = make_failing_bus();
 
     let reply = with_authenticated_principal_for_test(
@@ -178,23 +194,19 @@ async fn supersede_memory_durable_event_failure_still_refreshes_session_file() {
         reply.contains("durable event record failed"),
         "expected the durable-event failure message, got: {reply}"
     );
-    let text = session_file_text(root.path());
-    assert!(
-        text.contains("ALWAYS: supersede test"),
-        "the pinned rule must be refreshed into the session file, got: {text}"
-    );
+    assert_refreshed(root.path(), "ALWAYS: test golden", "a victim rule");
 }
 
-/// archive_memory path: the tombstone is stored, emit_checked fails, golden
-/// rules are still refreshed into the session file.
+/// archive_memory path: the tombstone is stored, emit_checked fails, and
+/// the session file is still refreshed.
 #[tokio::test]
 async fn archive_memory_durable_event_failure_still_refreshes_session_file() {
     let root = git_checkout();
-    std::fs::create_dir_all(root.path().join(".NeuroStrata")).unwrap();
+    put_old_session_file(root.path());
 
     let (store, _store_dir) = make_store("probe").await;
+    seed_pinned_rule(&store, "probe", "ALWAYS: test golden").await;
     let victim_id = seed_pinned_rule(&store, "probe", "a victim rule").await;
-    let _golden_id = seed_pinned_rule(&store, "probe", "ALWAYS: archived test").await;
     let bus = make_failing_bus();
 
     let outcome = archive_memory(
@@ -217,13 +229,5 @@ async fn archive_memory_durable_event_failure_still_refreshes_session_file() {
         }
         other => panic!("expected Failed outcome, got {other:?}"),
     }
-    let text = session_file_text(root.path());
-    assert!(
-        text.contains("ALWAYS: archived test"),
-        "the surviving pinned rule must be refreshed into the session file, got: {text}"
-    );
-    assert!(
-        !text.contains("a victim rule"),
-        "the archived row must not stay a golden rule, got: {text}"
-    );
+    assert_refreshed(root.path(), "ALWAYS: test golden", "a victim rule");
 }

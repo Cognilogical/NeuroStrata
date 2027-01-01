@@ -1,171 +1,39 @@
-import { describe, it, beforeEach, afterEach, mock } from 'node:test'
-import assert from 'node:assert/strict'
-import http from 'node:http'
-import { createHash, randomUUID } from 'node:crypto'
+import { describe, it, beforeEach, afterEach } from 'node:test'
+import { randomUUID } from 'node:crypto'
+import { readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { canonicalTempDir } from '../../tests/fixtures/root-marker-layout.mjs'
 import {
-  readFileSync,
-  mkdirSync,
-  writeFileSync,
-  rmSync,
-  mkdtempSync,
-  existsSync,
-  copyFileSync,
-  symlinkSync,
-  lstatSync,
-  renameSync,
-  statSync,
-  utimesSync,
-  readdirSync,
-  realpathSync
-} from 'node:fs'
-import { tmpdir, homedir } from 'node:os'
-import { join, isAbsolute, relative, resolve, dirname, sep } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import {
-  execFileSync as execFileSyncTop,
-  spawn,
-  spawnSync
-} from 'node:child_process'
-
-import {
-  buildLayout,
-  canonicalTempDir,
-  fixtureMismatches,
-  insideGit,
-  under,
-  writeMarker
-} from '../../tests/fixtures/root-marker-layout.mjs'
-import {
-  sessionReportCall,
-  sessionReportReply
-} from '../../tests/fixtures/hook-runner-daemon.mjs'
-import {
-  resolveConfig,
-  findRootMarker,
-  readHarnessConfig,
-  resolveHookProjectDir,
-  resolveProjectRoot,
-  findProjectRoot,
-  discoverProjectNamespace,
-  inspectCodeModeExecution,
-  prefetchMemoriesForFile,
-  confirmPrefetchDelivery,
-  restorePrefetchDelivery,
-  formatFileTouchRecallBlock,
-  getTrackingState,
   resetClientForTesting,
   handleHookEvent,
-  hookReplyWritten,
-  deferHookReplyConfirmation,
-  handleClaudeHookEvent,
-  buildSubagentContextHeader,
-  injectSubagentPrompt,
-  extractRepoFilePaths,
-  enrichAndInjectSubagentPrompt,
-  resolveActiveTaskFromDaemon,
-  createHarnessPlugin,
   initialize,
-  TOOL_CLASSIFICATION,
-  isFileTouchTool,
-  isMutatingTool,
-  isSubagentTool,
-  isSubagentEvent,
-  isCodeExecTool,
-  adapterStatus,
-  pendingRecallBlocks,
-  pendingRecallByCall,
-  prefetchMemoriesForFiles,
-  formatFileTouchRecallBlocks,
-  pendingPrefetchCountForTesting,
-  pendingPrefetchCountForSessionForTesting,
-  pendingPrefetchRefusalCountForTesting,
-  pendingPrefetchLimitsForTesting,
-  seedOversizePendingPrefetchForTesting,
-  extractFilePaths,
-  cachedTaskInjection,
-  cachedSubagentPromptByTask,
-  PREFETCH_MAX_CHARS,
-  sessionContextHandler,
-  persistInjectionMarks,
-  recordSessionParent,
-  sessionOwnParent,
-  readActiveTaskId,
-  sessionCompactionHandler,
-  extractToolName,
-  currentSessionEpoch,
-  incrementSessionEpoch,
-  resetSessionEpoch,
-  extractTurnCandidates,
-  postTurnCandidates,
-  extractConceptualBridges,
-  persistConceptualBridges,
-  mutateSessionFileLocked,
-  __sessionFileLockTest,
   __giveBackTest,
   __fileTouchDedupTest,
-  DAEMON_MEMORY_ADVICE_MARKER,
-  resetAdvisoryStateForTesting,
-  extractDaemonMemoryAdvisory,
-  daemonTokenPath,
-  addSessionWorktree,
-  isSessionScopedTool,
-  stampHarnessSessionId,
-  WORKING_SET_MAX_FRAME_BYTES,
-  WORKING_SET_MAX_IDLE_TURNS,
-  WORKING_SET_STUB_MAX_BYTES,
-  WORKING_SET_MAX_ROOTS,
-  WORKING_SET_MAX_YOUNG_GEN,
-  WORKING_SET_MAX_STUBS,
-  WORKING_SET_MAX_TOOL_STUBS,
-  WORKING_SET_MAX_TOOL_DIGESTS,
-  WORKING_SET_MAX_EVENT_IDS,
-  WORKING_SET_MAX_INJECTION_KEYS,
-  WORKING_SET_MAX_ACTIVE_SESSION_BYTES,
-  TOOL_GC_STUB_MAX_BYTES,
-  STARTUP_CAPABILITY_TIMEOUT_MS,
-  WORKING_SET_SUMMARY_MAX_BYTES,
-  WORKING_SET_TIER0_MAX_BYTES,
   WORKING_SET_TIER0_OPEN,
   WORKING_SET_TIER0_CLOSE,
-  renderRuleWindowForTesting,
-  GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES,
-  WORKING_SET_FRAME_OPEN,
-  WORKING_SET_FRAME_CLOSE,
-  WORKING_SET_STRIDE_MARKER,
-  loadWorkingSet,
-  persistWorkingSet,
-  advanceWorkingSetTurn,
-  sweepWorkingSet,
-  evaluateWorkingSetEviction,
-  recordReadOutput,
-  renderWorkingSetFrame,
-  renderWorkingSetTier0Prefix,
-  renderWorkingSetDeltaFrame,
-  renderWorkingSetCompactionSummary,
-  upsertWorkingSetFrame,
-  projectWorkingSetMessages,
-  runWorkingSetToolCycle,
-  runWorkingSetContextCycle,
-  runWorkingSetTurnBoundary,
-  workingSetInjection,
-  markWorkingSetTouches,
-  wsSyncBridges,
-  wsRecallMemoryIds,
-  canonicalToolName
+  GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES
 } from './dist/index.js'
 import {
   createMockDaemonServer,
   resetModuleState,
-  wsHash,
-  wsCanonicalRoot,
   wsScope,
   wsNode,
-  wsBigTaskHeaders,
   wsState,
   wsParent
 } from './test-support.mjs'
-
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+import {
+  NS,
+  LINE,
+  RULE,
+  okReply,
+  failed,
+  giveBacks,
+  queueOf,
+  ids,
+  withDaemon,
+  tracked
+} from './golden-rules-support.mjs'
+import assert from 'node:assert/strict'
 
 beforeEach(() => resetModuleState())
 afterEach(() => resetModuleState())
@@ -447,9 +315,6 @@ describe('PR #985: multi-complete Code Mode eviction', () => {
           `${kind}: second edit caches task-A`
         )
 
-        cachedTaskInjection.set('task-A', 'block-A')
-        cachedTaskInjection.set('task-B', 'block-B')
-
         // One Code Mode block completes BOTH tasks.
         const code =
           'neurostrata_task_complete({ id: "task-A", session_id: "ses-owner" });\nneurostrata_task_complete({ id: "task-B", session_id: "ses-owner" })'
@@ -469,16 +334,6 @@ describe('PR #985: multi-complete Code Mode eviction', () => {
             cwd: worktree1
           })
         }
-        assert.equal(
-          cachedTaskInjection.has('task-A'),
-          false,
-          `${kind}: first completed task injection evicted`
-        )
-        assert.equal(
-          cachedTaskInjection.has('task-B'),
-          false,
-          `${kind}: second completed task injection evicted`
-        )
         returnTask.splice(0, returnTask.length)
 
         // Both completed ids must be evicted: editing re-resolves from an
@@ -590,540 +445,729 @@ describe('PR #985: multi-complete Code Mode eviction', () => {
   }
 })
 
-// ──────────────────────────────────────────────────────────────────────
-// Golden Rule delivery invariants (one decision: wsDecideRuleWindow)
-// ──────────────────────────────────────────────────────────────────────
-
-describe('Golden Rule delivery invariants', () => {
-  const TAG = '[NeuroStrata Golden Rules Not Shown]'
-  const sha = (text) => createHash('sha256').update(text).digest('hex')
-  // The frame escapes these so a rule cannot forge a frame line.
-  const esc = (text) =>
-    text.replace(
-      /[%[\]\r\n]/gu,
-      (c) => `%${Buffer.from(c).toString('hex').toUpperCase()}`
-    )
-  // A session-file rule line, as the daemon writes it.
-  const ruleLine = (id, text) => `[rule] ${id}: ${text}`
-  const uuid = (i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`
-  const sessionRules = (sizes, extra = {}) => {
-    const lines = sizes.map((size, i) =>
-      ruleLine(uuid(i), `rule ${i} `.padEnd(size, 'w') + ` end-${i}.`)
-    )
-    return {
-      lines,
-      parent: { namespace: 'NeuroStrata', golden_rules: lines, ...extra }
-    }
+describe('a working set saved by an older plugin', () => {
+  const zeros = '0'.repeat(64)
+  const oldMarks = {
+    golden_injected_fingerprint: 'a'.repeat(64),
+    golden_injected_mac: 'b'.repeat(64)
   }
-  const ruleLines = (text) =>
-    text.split('\n').filter((line) => line.startsWith('  - '))
-  const notShown = (text) =>
-    text.split('\n').find((line) => line.startsWith(TAG)) ?? null
-  // Every delivery records the mark of the window it carried; the next call
-  // renders from that mark. Stops when the mark no longer changes (rest).
-  const deliver = (core, state, parent, maxCalls = 400) => {
-    const frames = []
-    let sent = ''
-    for (let call = 0; call < maxCalls; call++) {
-      const frame = core.renderWorkingSetFrame(state, parent, {
-        rulesSent: sent
-      })
-      if (frame.goldenFingerprint === sent) break
-      frames.push(frame)
-      sent = frame.goldenFingerprint
-    }
-    return frames
-  }
-  const big = () =>
-    Array.from({ length: 3 }, (_, i) =>
-      wsNode(`task:hdr-${i}-${'h'.repeat(900)}`, 'task_header', {
-        summary: 'h'.repeat(512)
-      })
-    )
-  const ROWS = [
-    { name: 'every rule fits', sizes: [200, 200, 200] },
-    { name: 'eight rules overflow', sizes: Array(8).fill(700) },
-    {
-      name: 'two rules fit alone, not beside the Not Shown line',
-      sizes: [3820, 3820]
-    },
-    { name: 'a rule larger than the frame', sizes: [5000, 300, 300] },
-    {
-      name: 'a large rule ahead of two that fit together',
-      sizes: [5000, 2200, 2200]
-    },
-    { name: 'one hundred twenty small rules', sizes: Array(120).fill(160) },
-    {
-      name: 'twenty rules of 200 characters (#934)',
-      sizes: Array(20).fill(200)
-    },
-    {
-      name: 'sixty rules of 100 characters (#934)',
-      sizes: Array(60).fill(100)
-    },
-    { name: 'one rule over 512 bytes (#934)', sizes: [600] },
-    {
-      name: 'task headers leave no room',
-      sizes: Array(5).fill(512),
-      roots: big
-    }
-  ]
-
-  for (const row of ROWS) {
-    it(`whole, named, progress, rest, distinct: ${row.name}`, async () => {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(REPO_ROOT)
-      const { lines, parent } = sessionRules(row.sizes)
-      const state = wsState(scope, { roots: row.roots ? row.roots() : [] })
-      const projection = new Map(
-        lines.map((line, i) => [`  - rule:${sha(line)} | ${esc(line)}`, i])
-      )
-      const frames = deliver(core, state, parent)
-      const seen = new Set()
-      frames.forEach((frame, call) => {
-        const shown = ruleLines(frame.text)
-          .filter((line) => !line.startsWith('  - task:'))
-          .map((line) => {
-            // Whole: every rule line is the full projection of one rule.
-            assert.ok(
-              projection.has(line),
-              `cut or unknown: ${line.slice(0, 80)}`
-            )
-            return projection.get(line)
-          })
-        // Progress: every window leads with a whole rule.
-        assert.ok(shown.length > 0, `window ${call} shows no rule`)
-        shown.forEach((i) => seen.add(i))
-        // Named: every rule this window does not show is in its Not Shown
-        // line, by id while ids fit, and counted.
-        const left = lines.map((_, i) => i).filter((i) => !shown.includes(i))
-        const named = notShown(frame.text)
-        if (left.length === 0) assert.equal(named, null, frame.text)
-        else {
-          assert.ok(named, `window ${call} leaves rules unnamed`)
-          assert.ok(named.includes(`count=${left.length} |`), named)
-          const ids = named.slice(
-            named.indexOf('ids:') + 4,
-            named.indexOf(' | expand:')
-          )
-          const listed = ids.split(',').filter((id) => id !== '...')
-          for (const id of listed) assert.ok(left.map(uuid).includes(id), id)
-          assert.ok(listed.length === left.length || ids.endsWith('...'), named)
-        }
-        // Distinct: consecutive windows differ, so a gate keyed on the frame
-        // text alone still sends each one.
-        if (call > 0) assert.notEqual(frame.text, frames[call - 1].text)
-      })
-      // Progress: every rule has been sent whole, within one delivery per rule.
-      assert.equal(seen.size, lines.length, `${seen.size}/${lines.length}`)
-      assert.ok(frames.length <= lines.length, `${frames.length} deliveries`)
-      // Rest: once every rule went out, the mark stops changing.
-      const last = frames.at(-1).goldenFingerprint
-      assert.equal(
-        core.renderWorkingSetFrame(state, parent, { rulesSent: last })
-          .goldenFingerprint,
-        last
-      )
-    })
-  }
-
-  it('a window charges the Not Shown line it carries, not the longest one possible', async () => {
-    const { renderRuleWindowForTesting } = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    // Two rule lines and a line naming the third fit 3,600 bytes; a reserve
-    // for the longest possible line (512 bytes of ids) would not.
-    const { parent } = sessionRules([1500, 1500, 1500])
-    const window = renderRuleWindowForTesting(wsState(scope), parent, 3600)
-    assert.equal(window.branch, 'partial')
-    assert.equal(window.shown, 2)
-    assert.ok(Buffer.byteLength(window.body) <= 3600, window.body)
-    assert.ok(notShown(window.body).includes('count=1 |'), window.body)
+  const edge = (from, to, kind = 'GOVERNS') => ({
+    from,
+    to,
+    kind,
+    weight_bps: 5000,
+    last_touched_turn: 0
   })
+  const oldRoots = () => {
+    const task = wsNode('task:keep', 'task_header')
+    const file = wsNode('file:src/keep.ts', 'file', { path: 'src/keep.ts' })
+    // A rule node as the older plugins stored it, and one a build fetched.
+    const rules = [
+      wsNode('rule:old', 'golden_rule', {
+        summary: 'Old rule text. '.repeat(100)
+      }),
+      wsNode('rule:left', 'golden_rule', {
+        memory_type: 'left_out_golden_rule'
+      })
+    ]
+    // Stored order: larger byte cost first, then id.
+    const immortal = [task, ...rules].sort(
+      (a, b) => b.byte_cost - a.byte_cost || (a.id < b.id ? -1 : 1)
+    )
+    return [...immortal, file]
+  }
+  const oldState = (scope, extra = {}) =>
+    wsState(scope, {
+      ...oldMarks,
+      turn_seq: 4,
+      // A frame led by a whole rule could pass the frame budget.
+      used_frame_bytes: 9000,
+      last_injected_fingerprint: 'c'.repeat(64),
+      last_delivered_fingerprint: 'd'.repeat(64),
+      recent_event_ids: ['event-1'],
+      roots: oldRoots(),
+      young_gen: [wsNode('mem:keep', 'memory')],
+      edges: [
+        edge('mem:keep', 'file:src/keep.ts'),
+        edge('mem:keep', 'rule:old'),
+        edge('rule:left', 'file:src/keep.ts'),
+        edge('rule:old', 'file:src/keep.ts')
+      ],
+      ...extra
+    })
+  const withFolder = async (run) => {
+    const root = canonicalTempDir('ns-old-rule-state-')
+    try {
+      const core = await import('./dist/index.js')
+      await run({ core, root, scope: wsScope(root) })
+    } finally {
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+  const saved = (path) => JSON.parse(readFileSync(path, 'utf8'))
+  const assertNoRules = (state) => {
+    const text = JSON.stringify(state)
+    assert.ok(!text.includes('golden_injected'), text)
+    assert.ok(!text.includes('golden_rule'), text)
+    assert.ok(!text.includes('rule:'), text)
+  }
+  const assertRest = (state) => {
+    assert.deepEqual(
+      state.roots.map((node) => node.id),
+      ['task:keep', 'file:src/keep.ts']
+    )
+    assert.deepEqual(
+      state.young_gen.map((node) => node.id),
+      ['mem:keep']
+    )
+    assert.deepEqual(state.edges, [edge('mem:keep', 'file:src/keep.ts')])
+    assert.equal(state.turn_seq, 4)
+    assert.equal(state.last_injected_fingerprint, 'c'.repeat(64))
+    assert.deepEqual(state.recent_event_ids, ['event-1'])
+  }
 
-  it('change: an edit to any rule, shown or not, restarts the windows at the list head', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines, parent } = sessionRules(Array(12).fill(700))
-    const state = wsState(scope)
-    const frames = deliver(core, state, parent)
-    assert.ok(frames.length > 2)
-    for (const at of [0, lines.length - 1]) {
-      const edited = {
-        ...parent,
-        golden_rules: lines.map((l, i) => (i === at ? `${l} Edited.` : l))
+  it('a saved state with golden_injected_* and stored rule nodes loads, drops them and their edges, and keeps the rest', () =>
+    withFolder(async ({ core, root, scope }) => {
+      const other = { ...oldState(scope), session_id: 'another-session' }
+      const path = wsParent(root, oldState(scope), {
+        child_working_sets: { 'another-session': other }
+      })
+      const state = await core.loadWorkingSet(scope)
+      assertRest(state)
+      assertNoRules(state)
+      // The next write takes them out of the file, and only them.
+      await core.persistWorkingSet(scope, state)
+      const file = saved(path)
+      assertRest(file.working_set)
+      assertNoRules(file.working_set)
+      assert.equal(file.working_set.last_delivered_fingerprint, 'd'.repeat(64))
+      assert.deepEqual(file.owner_field, { preserved: true })
+      assert.deepEqual(file.child_working_sets['another-session'], other)
+    }))
+
+  it('an invalid old mark does not discard the state', () =>
+    withFolder(async ({ core, root, scope }) => {
+      for (const mark of [
+        { golden_injected_fingerprint: 'not a hash' },
+        { golden_injected_fingerprint: 7, golden_injected_mac: null },
+        { golden_injected_mac: { nested: true } }
+      ]) {
+        wsParent(root, oldState(scope, mark))
+        const state = await core.loadWorkingSet(scope)
+        assertRest(state)
+        assertNoRules(state)
       }
-      for (const frame of frames) {
-        const next = core.renderWorkingSetFrame(state, edited, {
-          rulesSent: frame.goldenFingerprint
+      // Neither does a rule node the current checks would refuse.
+      const roots = oldRoots().map((node) =>
+        node.kind === 'golden_rule' ? { ...node, byte_cost: 1 } : node
+      )
+      wsParent(root, oldState(scope, { roots }))
+      assertRest(await core.loadWorkingSet(scope))
+    }))
+
+  it('a state with an unknown key or a newer version is handled as today', () =>
+    withFolder(async ({ core, root, scope }) => {
+      for (const extra of [{ unknown_key: 1 }, { version: 2 }]) {
+        wsParent(root, oldState(scope, extra))
+        const state = await core.loadWorkingSet(scope)
+        assert.deepEqual(state.roots, [])
+        assert.deepEqual(state.young_gen, [])
+        assert.equal(state.turn_seq, 0)
+        assert.equal(state.last_injected_fingerprint, zeros)
+      }
+      // Another project's record is not this session's to rewrite.
+      const foreign = { ...oldState(scope), namespace: 'another-project' }
+      const path = wsParent(root, foreign)
+      await core.persistWorkingSet(scope, wsState(scope))
+      assert.deepEqual(saved(path).working_set, foreign)
+    }))
+
+  it('an old writer putting the fields back does not break the next load', () =>
+    withFolder(async ({ core, root, scope }) => {
+      const path = wsParent(root, oldState(scope))
+      await core.persistWorkingSet(scope, await core.loadWorkingSet(scope))
+      const file = saved(path)
+      Object.assign(file.working_set, oldMarks, {
+        roots: oldRoots(),
+        edges: oldState(scope).edges
+      })
+      writeFileSync(path, JSON.stringify(file))
+      const state = await core.loadWorkingSet(scope)
+      assertRest(state)
+      assertNoRules(state)
+      const cycle = await core.runWorkingSetTurnBoundary(
+        scope,
+        'event-2',
+        'turn-2'
+      )
+      assert.ok(cycle.frame.includes('file:src/keep.ts'), cycle.frame)
+      assert.ok(!cycle.frame.includes('Old rule text'), cycle.frame)
+      const next = saved(path).working_set
+      assertNoRules(next)
+      assert.equal(next.turn_seq, 5)
+    }))
+})
+
+describe('Golden Rules asked from the daemon', () => {
+  it('tracked mode sends reports_resets, pending, a fresh request_id and agent_id', async () => {
+    await withDaemon(
+      () => okReply(),
+      async ({ core, calls }) => {
+        assert.equal(core.RULES_FROM_DAEMON, true)
+        const ask = { ...tracked, agentId: 'a1' }
+        const first = await core.fetchGoldenRules({ ...ask, maxBytes: 900 })
+        const second = await core.fetchGoldenRules(ask)
+        const { request_id, ...sent } = calls[0]
+        assert.deepEqual(sent, {
+          namespace: NS,
+          trigger: 'golden_rules',
+          session_id: 's1',
+          agent_id: 'a1',
+          reports_resets: true,
+          pending: true,
+          max_bytes: 900
         })
-        assert.notEqual(next.goldenFingerprint, frame.goldenFingerprint)
-        assert.ok(
-          next.text.includes(esc(edited.golden_rules[0])),
-          'restarts at the head'
-        )
+        assert.ok(request_id)
+        assert.notEqual(calls[1].request_id, request_id)
+        assert.equal('max_bytes' in calls[1], false)
+        assert.deepEqual(first, {
+          status: 'ok',
+          rules: [RULE],
+          notShown: [],
+          request: request_id
+        })
+        assert.equal(second.request, calls[1].request_id)
       }
-    }
+    )
   })
 
-  it('cursor: without a trusted mark the window starts at the list head', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines, parent } = sessionRules(Array(8).fill(700))
-    const second = deliver(core, wsState(scope), parent)[1]
-    // A mark planted in state is not a delivered mark the caller verified.
-    const planted = wsState(scope, {
-      golden_injected_fingerprint: second.goldenFingerprint
+  it('whole mode sends stateless and whole_list, never max_bytes or a request id', async () => {
+    const { tracked: _none, ...reply } = okReply({
+      whole_list: true,
+      give_backs_applied: false
     })
-    const frame = core.renderWorkingSetFrame(planted, parent)
-    assert.ok(frame.text.includes(esc(lines[0])), frame.text.slice(0, 300))
+    await withDaemon(
+      () => reply,
+      async ({ core, calls }) => {
+        const got = await core.fetchGoldenRules({
+          ...tracked,
+          mode: 'whole',
+          maxBytes: 900,
+          contextEmptied: true
+        })
+        assert.deepEqual(calls, [
+          {
+            namespace: NS,
+            trigger: 'golden_rules',
+            stateless: true,
+            whole_list: true
+          }
+        ])
+        assert.deepEqual(got, { status: 'ok', rules: [RULE], notShown: [] })
+      }
+    )
   })
 
-  it('cursor: a planted mark without a valid MAC never moves the window at the gate', async () => {
-    const root = canonicalTempDir('ns-gr-inv-cursor-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { lines, parent } = sessionRules(Array(8).fill(700))
-      const windows = deliver(core, wsState(scope), parent)
-      // The planted mark names the second-to-last window; only its MAC is bad.
-      wsParent(
-        root,
-        wsState(scope, {
-          golden_injected_fingerprint: windows.at(-2).goldenFingerprint,
-          golden_injected_mac: 'f'.repeat(64)
-        }),
-        { golden_rules: parent.golden_rules }
-      )
-      const text = await core.workingSetInjection(scope, { changed: true })
-      assert.ok(
-        text.includes(esc(lines[0])),
-        'the head window, not the last one'
-      )
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
+  it('an older daemon that echoes no new field is still ok', async () => {
+    const { tracked: _none, ...old } = okReply({ not_shown: [{ id: 'r2' }] })
+    await withDaemon(
+      () => old,
+      async ({ core, calls }) => {
+        const whole = await core.fetchGoldenRules({ ...tracked, mode: 'whole' })
+        assert.deepEqual(whole, {
+          status: 'ok',
+          rules: [RULE],
+          notShown: ['r2'],
+          partial: true
+        })
+        const got = await core.fetchGoldenRules(tracked)
+        assert.equal(got.request, calls[1].request_id)
+      }
+    )
   })
 
-  it('session start: after a compaction or resume every rule arrives whole again', async () => {
-    const root = canonicalTempDir('ns-gr-inv-start-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { lines, parent } = sessionRules(Array(8).fill(700))
-      wsParent(root, wsState(scope), { golden_rules: parent.golden_rules })
-      const run = async (sessionStart) => {
-        const seen = new Set()
-        for (let call = 0; call < 20; call++) {
-          const text = await core.workingSetInjection(
-            scope,
-            { changed: false },
-            call === 0 && sessionStart ? { sessionStart: true } : undefined
-          )
-          lines.forEach((line, i) => {
-            if (text.includes(`| ${esc(line)}\n`)) seen.add(i)
-          })
+  it('a reply that recorded nothing has no request', async () => {
+    const { tracked: _none, ...untracked } = okReply({
+      give_backs_applied: false
+    })
+    const replies = [
+      okReply({ tracked: false }),
+      okReply({ golden_rules: [] }),
+      untracked
+    ]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core }) => {
+        while (replies.length > 0) {
+          const got = await core.fetchGoldenRules(tracked)
+          assert.equal(got.status, 'ok')
+          assert.equal('request' in got, false)
         }
-        return seen
       }
-      assert.equal((await run(true)).size, lines.length)
-      // Rested: an ordinary call has nothing new to send.
-      assert.equal((await run(false)).size, 0)
-      // Compaction: the session-start hook restarts at the list head.
-      assert.equal((await run(true)).size, lines.length)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
+    )
   })
 
-  it("notices: the session file's not-shown lines are never rendered as rules", async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines } = sessionRules([300, 300])
-    const parent = {
-      namespace: 'NeuroStrata',
-      golden_rules: [
-        ...lines,
-        `(+3 more Golden Rules: ids ${uuid(7)}, ${uuid(8)}, ...; call neurostrata_get_snapshot)`
-      ]
-    }
-    for (const text of [
-      core.renderWorkingSetFrame(wsState(scope), parent).text,
-      core.renderWorkingSetTier0Prefix(wsState(scope), parent).text,
-      core.renderWorkingSetCompactionSummary(wsState(scope), parent)
-    ]) {
-      assert.ok(!/\| \(\+3 more/u.test(text), text)
-      assert.ok(!/\[Rules\] rule:\S+ \(/u.test(text), text)
-      // The left-out rules are named, with the one the file could not name.
-      assert.ok(text.includes(`count=3 | ids:${uuid(7)},${uuid(8)},...`), text)
-    }
-  })
-
-  it('left out: rules the session file only names stay named pointers and nothing is fetched', async () => {
-    const root = canonicalTempDir('ns-gr-inv-pointer-')
-    const calls = []
-    const server = http.createServer((req, res) => {
-      let body = ''
-      req.on('data', (chunk) => (body += chunk))
-      req.on('end', () => {
-        const payload = JSON.parse(body)
-        if (payload.params?.name) calls.push(payload.params.name)
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: payload.id ?? 0,
-            result: { content: [{ type: 'text', text: 'unused' }] }
-          })
-        )
-      })
-    })
-    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  it('an unsent compaction report makes the call stateless', async () => {
+    const root = canonicalTempDir('ns-rules-unsure-')
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
     try {
-      const core = await import('./dist/index.js')
-      core.resetClientForTesting()
-      await core.initialize({
-        config: {
-          namespace: 'NeuroStrata',
-          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
-          bearerToken: null,
-          strictMode: false,
-          requestTimeoutMs: 2000
+      await withDaemon(
+        () => okReply({ tracked: false, give_backs_applied: false }),
+        async ({ core, calls }) => {
+          await core.writeSessionHandoff({
+            hook_event_name: 'PreCompact',
+            session_id: 's1'
+          })
+          calls.length = 0
+          const got = await core.fetchGoldenRules({
+            ...tracked,
+            contextEmptied: true
+          })
+          assert.equal(calls.length, 1)
+          assert.equal(calls[0].stateless, true)
+          for (const field of ['request_id', 'pending', 'forget_request'])
+            assert.equal(field in calls[0], false, field)
+          assert.deepEqual(got, { status: 'ok', rules: [RULE], notShown: [] })
+          // The daemon was not told to forget: the next tracked call does.
+          assert.deepEqual(queueOf({ session_id: 's1' }), ['*'])
         },
-        tool: { hook: async () => {} },
-        hooks: {}
-      })
-      const scope = wsScope(root)
-      const { lines } = sessionRules(Array(4).fill(800))
-      const golden_rules = [
-        ...lines,
-        `(+2 more Golden Rules: ids ${uuid(5)}, ${uuid(6)}; call neurostrata_get_snapshot)`
-      ]
-      wsParent(root, wsState(scope), { golden_rules })
-      const state = await core.loadWorkingSet(scope)
-      const parent = { namespace: 'NeuroStrata', golden_rules }
-      // The plugin keeps no copy of a rule the daemon did not send (rule
-      // a11806d4): no read, no stored rule.
-      assert.deepEqual(calls, [])
-      assert.equal(
-        state.roots.filter((n) => n.kind === 'golden_rule').length,
-        0
+        { projectDir: root }
       )
-      // Named as pointers on the prefix and on every window.
-      const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
-      assert.ok(
-        tier0.text.includes(`count=2 | ids:${uuid(5)},${uuid(6)} |`),
-        tier0.text
-      )
-      for (const frame of deliver(core, state, parent))
-        assert.ok(
-          frame.text.includes(uuid(5)) && frame.text.includes(uuid(6)),
-          frame.text
-        )
-    } finally {
-      server.close()
-      resetModuleState()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('legacy: an older ids line is read as left-out ids, never as a rule', async () => {
-    const root = canonicalTempDir('ns-gr-inv-legacy-ids-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { lines } = sessionRules([200])
-      const golden_rules = [
-        ...lines,
-        `(Golden Rules not shown: ${uuid(3)}, ${uuid(4)})`,
-        '(+2 more Golden Rules: call neurostrata_get_snapshot)'
-      ]
-      wsParent(root, wsState(scope), { golden_rules })
-      const state = await core.loadWorkingSet(scope)
-      const parent = { namespace: 'NeuroStrata', golden_rules }
-      const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
-      assert.ok(
-        tier0.text.includes(`count=2 | ids:${uuid(3)},${uuid(4)} |`),
-        tier0.text
-      )
-      assert.ok(!tier0.text.includes('Golden Rules not shown'), tier0.text)
-      for (const frame of deliver(core, state, parent))
-        assert.ok(!frame.text.includes('Golden Rules not shown'), frame.text)
-    } finally {
-      resetModuleState()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('legacy: a rule copy an unreleased build fetched is dropped on load', async () => {
-    const root = canonicalTempDir('ns-gr-inv-legacy-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const kept = wsNode('golden:kept', 'golden_rule', {
-        summary: 'kept rule text'
-      })
-      const legacy = wsNode('golden:left-out', 'golden_rule', {
-        label: uuid(9),
-        memory_type: 'left_out_golden_rule',
-        summary: 'removed rule text'
-      })
-      // Stored roots keep the working set's order: larger byte cost first,
-      // then id.
-      const roots = [kept, legacy].sort(
-        (a, b) => b.byte_cost - a.byte_cost || (a.id < b.id ? -1 : 1)
-      )
-      wsParent(root, wsState(scope, { roots }), { golden_rules: [] })
-      const back = await core.loadWorkingSet(scope)
-      assert.deepEqual(
-        back.roots.map((node) => node.id),
-        ['golden:kept']
-      )
-      for (const golden_rules of [[], [ruleLine(uuid(2), 'new rule text')]]) {
-        const frame = core.renderWorkingSetFrame(back, {
-          namespace: 'NeuroStrata',
-          golden_rules
-        })
-        assert.ok(!frame.text.includes('removed rule text'), frame.text)
-      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 
-  it('persist: a frame led by a rule over the budget still saves the state', async () => {
-    const root = canonicalTempDir('ns-gr-inv-persist-')
+  it('a compaction report queued under a replaced token is still delivered before rules are tracked', async () => {
+    const root = canonicalTempDir('ns-gr-rebind-')
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const tokenFile = join(root, 'token')
     try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { parent } = sessionRules([5000, 300])
-      wsParent(root, wsState(scope), { golden_rules: parent.golden_rules })
-      const state = wsState(scope, { turn_seq: 3 })
-      const frame = core.renderWorkingSetFrame(state, parent)
-      assert.ok(frame.usedBytes > 4096, String(frame.usedBytes))
-      await core.persistWorkingSet(scope, {
-        ...state,
-        turn_seq: 4,
-        used_frame_bytes: frame.usedBytes
-      })
-      const back = await core.loadWorkingSet(scope)
-      assert.equal(back.turn_seq, 4)
-      assert.equal(back.used_frame_bytes, frame.usedBytes)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('lean: a frame that omits delivered rules gives their bytes to the working lines', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    for (const sizes of [Array(8).fill(700), [5000]]) {
-      const { parent } = sessionRules(sizes)
-      const state = wsState(scope, {
-        roots: [wsNode('file:src/lean.rs', 'file', { summary: 'lean root' })]
-      })
-      const full = core.renderWorkingSetFrame(state, parent)
-      const lean = core.renderWorkingSetFrame(state, parent, {
-        omitGoldenRules: true,
-        rulesSent: ''
-      })
-      assert.ok(!lean.text.includes('rule 0 '), lean.text)
-      assert.ok(lean.text.includes('file:src/lean.rs'), lean.text)
-      assert.equal(lean.goldenFingerprint, full.goldenFingerprint)
-      // The lean render keeps the full frame's identity (#670), also when
-      // the omitted rules' room lets it carry lines the full frame cannot.
-      assert.equal(lean.fingerprint, full.fingerprint)
-      assert.equal(lean.usedBytes, Buffer.byteLength(lean.text))
-    }
-  })
-
-  it('cursor: finding the delivered window costs one hash per window, not per pair', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { parent } = sessionRules(Array(600).fill(160))
-    const state = wsState(scope)
-    const rest = deliver(core, state, parent, 1000).at(-1).goldenFingerprint
-    const hashes = (sent) => {
-      const before = core.wsShaCallsForTesting()
-      core.renderWorkingSetFrame(state, parent, { rulesSent: sent })
-      return core.wsShaCallsForTesting() - before
-    }
-    // The rest window is the last one the search reaches: at most two marks
-    // per position (next= and rest=), never one per pair of positions.
-    const extra = hashes(rest) - hashes('')
-    assert.ok(extra <= 2 * 600 + 2, `${extra} extra hashes for 600 rules`)
-    assert.equal(
-      core.renderWorkingSetFrame(state, parent, { rulesSent: rest })
-        .goldenFingerprint,
-      rest
-    )
-  })
-
-  it('OpenCode: the prefix carries every rule whole and stays byte-identical', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines, parent } = sessionRules(Array(12).fill(700))
-    const first = core.renderWorkingSetTier0Prefix(wsState(scope), parent)
-    for (const line of lines) assert.ok(first.text.includes(`| ${esc(line)}\n`))
-    assert.ok(!first.text.includes(TAG))
-    assert.equal(first.rulesLeftOut, false)
-    const later = core.renderWorkingSetTier0Prefix(
-      wsState(scope, { turn_seq: 9 }),
-      { ...parent, task_id: 'other', handoff_note: 'changed' }
-    )
-    assert.equal(later.text, first.text)
-    // The delta still keeps the task header and handoff share.
-    const delta = core.renderWorkingSetDeltaFrame(
-      wsState(scope),
-      { ...parent, task_id: 'task-x', handoff_note: 'h'.repeat(600) },
-      { omitImmortalRules: true }
-    )
-    assert.ok(delta.text.includes('Active Task: task-x'), delta.text)
-    assert.ok(delta.text.includes('h'.repeat(WORKING_SET_SUMMARY_MAX_BYTES)))
-  })
-
-  it('OpenCode handler: every model call carries every rule whole in the cached prefix', async () => {
-    const root = canonicalTempDir('ns-gr-inv-opencode-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { lines } = sessionRules(Array(12).fill(700))
-      wsParent(root, wsState(scope), { golden_rules: lines })
-      const config = {
-        projectRoot: root,
-        namespace: 'NeuroStrata',
-        intentDetection: { enabled: false, injectReminder: false }
-      }
-      const call = async () => {
-        const ev = {
-          sessionID: scope.sessionId,
-          system: [{ type: 'text', text: 'host system' }],
-          messages: [
-            { role: 'user', content: [{ type: 'text', text: 'hello' }] }
-          ]
+      const reports = []
+      await withDaemon(
+        (args, token) =>
+          token !== 'new'
+            ? { http: 401 }
+            : args.stateless
+              ? okReply({ give_backs_applied: false, tracked: false })
+              : okReply(),
+        async ({ core, calls, server, state }) => {
+          state.onReport = (token) => reports.push(token)
+          writeFileSync(tokenFile, 'old')
+          await core.initialize({
+            config: {
+              namespace: NS,
+              endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+              tokenFile,
+              strictMode: false
+            },
+            projectDir: root,
+            tool: { hook: async () => {} },
+            hooks: {}
+          })
+          await core.writeSessionHandoff({
+            hook_event_name: 'PreCompact',
+            session_id: 's1'
+          })
+          writeFileSync(tokenFile, 'new')
+          assert.match(
+            await core.currentRulesBlock(NS, root),
+            /Claim a task first/
+          )
+          reports.length = 0
+          calls.length = 0
+          // Reports still get a 503, so the epoch stays unsure.
+          await core.prefetchMemoriesForFile(NS, join(root, 'a.ts'), {
+            sessionId: 's1'
+          })
+          assert.ok(reports.includes('new'), JSON.stringify(reports))
+          assert.equal(calls.at(-1).stateless, true)
         }
-        await core.sessionContextHandler(ev, config)
-        return ev.system.map((part) => part.text).join('\n')
-      }
-      const first = await call()
-      for (const line of lines) assert.ok(first.includes(`| ${esc(line)}\n`))
-      assert.ok(!first.includes(TAG), first)
-      assert.equal(await call(), first)
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
-      resetModuleState()
     }
   })
 
-  it('delta: a rules-bearing delta that overflows keeps every rule whole', async () => {
+  it('contextEmptied sends the wildcard', async () => {
+    await withDaemon(
+      () => okReply(),
+      async ({ core, calls }) => {
+        const session = { session_id: 's1' }
+        giveBacks.appendBounded(
+          giveBacks.failed(),
+          giveBacks.giveBackKey(NS, session),
+          ids(65)
+        )
+        await core.fetchGoldenRules({ ...tracked, contextEmptied: true })
+        assert.deepEqual([calls[0].forget_request].flat(), ['*'])
+        // It covers every queued give-back, also those past one call's 64.
+        assert.deepEqual(queueOf(session), [])
+      }
+    )
+  })
+
+  it('contextEmptied on an ok reply with give_backs_applied: false keeps the wildcard for the next call', async () => {
+    const untaken = okReply({ tracked: false, give_backs_applied: false })
+    const replies = [untaken, untaken, okReply()]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core, calls }) => {
+        const ask = { ...tracked, agentId: 'a1' }
+        const session = { session_id: 's1', agent_id: 'a1' }
+        await core.fetchGoldenRules({ ...ask, contextEmptied: true })
+        assert.deepEqual(queueOf(session), ['*'])
+        await core.fetchGoldenRules({ ...ask, contextEmptied: true })
+        assert.deepEqual(queueOf(session), ['*'])
+        await core.fetchGoldenRules(ask)
+        assert.deepEqual(calls[2].forget_request, ['*'])
+        assert.deepEqual(queueOf(session), [])
+      }
+    )
+  })
+
+  it('contextEmptied with no client keeps the wildcard for the next call', async () => {
     const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines, parent } = sessionRules(Array(5).fill(1000))
-    for (const maxBytes of [undefined, 600]) {
-      const delta = core.renderWorkingSetDeltaFrame(wsState(scope), parent, {
-        ...(maxBytes ? { maxBytes } : {})
-      })
-      for (const line of lines)
-        assert.ok(delta.text.includes(`| ${esc(line)}\n`))
+    core.resetClientForTesting()
+    giveBacks.failed().clear()
+    const ask = { ...tracked, contextEmptied: true }
+    try {
+      await core.fetchGoldenRules({ ...ask, mode: 'whole' })
+      await core.fetchGoldenRules({ ...ask, sessionId: null })
+      assert.equal(giveBacks.failed().size, 0)
+      for (let i = 0; i < 2; i++)
+        assert.deepEqual(await core.fetchGoldenRules(ask), failed('no_answer'))
+      assert.deepEqual(queueOf({ session_id: 's1' }), ['*'])
+    } finally {
+      giveBacks.failed().clear()
     }
   })
+
+  it('contextEmptied on a failed reply gives back the wildcard and the request', async () => {
+    await withDaemon(
+      () => ({ raw: 'oops' }),
+      async ({ core, calls }) => {
+        await core.fetchGoldenRules({ ...tracked, contextEmptied: true })
+        assert.equal(calls.length, 2)
+        assert.deepEqual(calls[1].forget_request, ['*', calls[0].request_id])
+      }
+    )
+  })
+
+  it('max_bytes is kept within 1 to 6,500', async () => {
+    await withDaemon(
+      () => okReply(),
+      async ({ core, calls }) => {
+        for (const maxBytes of [6501, Infinity, 6500, 10.5, 1, 0, -5, NaN])
+          await core.fetchGoldenRules({ ...tracked, maxBytes })
+        await core.fetchGoldenRules(tracked)
+        assert.deepEqual(
+          calls.map((args) => args.max_bytes),
+          [6500, 6500, 6500, 10, 1, 1, 1, 1, undefined]
+        )
+        assert.equal('max_bytes' in calls.at(-1), false)
+      }
+    )
+  })
+
+  it('two overlapping calls for one session lose no queued id', async () => {
+    let release
+    const held = new Promise((done) => (release = done))
+    const replies = [held, { http: 503 }]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core, calls }) => {
+        const session = { session_id: 's1' }
+        giveBacks.appendBounded(
+          giveBacks.failed(),
+          giveBacks.giveBackKey(NS, session),
+          ['lost']
+        )
+        const first = core.fetchGoldenRules(tracked)
+        while (calls.length === 0) await new Promise((r) => setTimeout(r, 5))
+        await core.fetchGoldenRules(tracked)
+        const second = calls[1].request_id
+        assert.deepEqual(queueOf(session), ['lost', second])
+        release(okReply())
+        assert.equal((await first).request, calls[0].request_id)
+        // The first call's reply settles only what that call carried.
+        assert.deepEqual(queueOf(session), [second])
+      },
+      { giveBack: () => ({ http: 503 }) }
+    )
+  })
+
+  it('a stalled queued report leaves time for an untracked ask inside deadlineMs', async () => {
+    const root = canonicalTempDir('ns-rules-stall-')
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    try {
+      await withDaemon(
+        () => okReply(),
+        async ({ core, calls, state }) => {
+          await core.writeSessionHandoff({
+            hook_event_name: 'PreCompact',
+            session_id: 's1'
+          })
+          calls.length = 0
+          state.stallReports = true
+          const started = Date.now()
+          const got = await core.fetchGoldenRules({
+            ...tracked,
+            contextEmptied: true,
+            deadlineMs: 400
+          })
+          // One stalled report alone would take 1.5 s.
+          assert.ok(Date.now() - started < 1000, 'the deadline holds')
+          assert.equal(got.status, 'ok')
+          assert.equal(got.request, undefined)
+          assert.equal(calls.length, 1)
+          // The daemon may not have the reset yet, so it records nothing.
+          assert.equal(calls[0].stateless, true)
+          assert.equal(calls[0].session_id, undefined)
+          assert.equal(calls[0].request_id, undefined)
+          assert.deepEqual(queueOf({ session_id: 's1' }), ['*'])
+        },
+        { projectDir: root }
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  const without = (field) => {
+    const { [field]: _dropped, ...rest } = okReply()
+    return rest
+  }
+  for (const [name, reply, reason = 'malformed'] of [
+    ['missing trigger', without('trigger'), 'unsupported'],
+    ['golden_rules not a list', okReply({ golden_rules: {} })],
+    ['a rule without id', okReply({ golden_rules: [{ text: 'x' }] })],
+    ['text a number', okReply({ golden_rules: [{ id: 'r', text: 7 }] })],
+    ['not_shown missing', without('not_shown')],
+    ['a left-out rule without id', okReply({ not_shown: [{}] })],
+    ['ok missing', without('ok')],
+    ['text that is not JSON', { raw: 'oops' }]
+  ])
+    it(`each malformed reply is a failure and gives the request back: ${name}`, async () => {
+      await withDaemon(
+        () => reply,
+        async ({ core, calls }) => {
+          const got = await core.fetchGoldenRules(tracked)
+          assert.deepEqual(got, failed(reason))
+          assert.equal(calls.length, 2)
+          assert.equal(calls[1].trigger, 'file_touch')
+          assert.equal(calls[1].session_id, 's1')
+          assert.deepEqual(calls[1].forget_request, [calls[0].request_id])
+        }
+      )
+    })
+
+  it('ok:false is read_failed', async () => {
+    const replies = [
+      { ok: false, trigger: 'golden_rules', give_backs_applied: true },
+      // A daemon before 1.20 does not mark the reply as an error.
+      { raw: '{"ok":false,"trigger":"golden_rules"}' },
+      { rpcError: { code: -32000, message: 'busy' } }
+    ]
+    await withDaemon(
+      () => replies.shift(),
+      async ({ core }) => {
+        for (let i = 0; i < 3; i++)
+          assert.deepEqual(
+            await core.fetchGoldenRules(tracked),
+            failed('read_failed')
+          )
+      }
+    )
+  })
+
+  it('401 and 403 are refused', async () => {
+    const statuses = [401, 403, 503]
+    await withDaemon(
+      () => ({ http: statuses.shift() }),
+      async ({ core }) => {
+        for (const reason of ['refused', 'refused', 'no_answer'])
+          assert.deepEqual(await core.fetchGoldenRules(tracked), failed(reason))
+      }
+    )
+  })
+
+  it('a timeout and a closed port are no_answer', async () => {
+    await withDaemon(
+      () => null,
+      async ({ core, calls, server }) => {
+        const started = Date.now()
+        const got = await core.fetchGoldenRules({ ...tracked, deadlineMs: 150 })
+        assert.deepEqual(got, failed('no_answer'))
+        // The deadline covers the give-back too: with no time left it waits
+        // in the queue.
+        assert.ok(Date.now() - started < 1500, 'the deadline holds')
+        assert.deepEqual(queueOf({ session_id: 's1' }), [calls[0].request_id])
+
+        server.closeAllConnections()
+        await new Promise((done) => server.close(done))
+        assert.deepEqual(
+          await core.fetchGoldenRules(tracked),
+          failed('no_answer')
+        )
+        assert.equal(queueOf({ session_id: 's1' }).length, 2)
+      }
+    )
+  })
+
+  it('no client is no_answer', async () => {
+    const core = await import('./dist/index.js')
+    core.resetClientForTesting()
+    assert.deepEqual(await core.fetchGoldenRules(tracked), failed('no_answer'))
+  })
+
+  it('no trigger echo is unsupported', async () => {
+    await withDaemon(
+      () => ({ schema_version: 'v1', items: [], files: [] }),
+      async ({ core }) =>
+        assert.deepEqual(
+          await core.fetchGoldenRules(tracked),
+          failed('unsupported')
+        )
+    )
+  })
+
+  it('65 queued give-backs send 64, then 1', async () => {
+    await withDaemon(
+      () => okReply(),
+      async ({ core, calls }) => {
+        const session = { session_id: 's1' }
+        const all = ids(65)
+        giveBacks.appendBounded(
+          giveBacks.failed(),
+          giveBacks.giveBackKey(NS, session),
+          all
+        )
+        for (let i = 0; i < 3; i++) await core.fetchGoldenRules(tracked)
+        assert.deepEqual(calls[0].forget_request, all.slice(0, 64))
+        assert.deepEqual(calls[1].forget_request, all.slice(64))
+        assert.equal('forget_request' in calls[2], false)
+      }
+    )
+  })
+
+  for (const [daemon, sent] of [
+    ['', (reply) => reply],
+    [
+      ' of a daemon that does not mark it',
+      (reply) => ({ raw: JSON.stringify(reply) })
+    ]
+  ])
+    it(`ids leave the queue only on give_backs_applied: true, on an error reply${daemon} too`, async () => {
+      const error = { ok: false, trigger: 'golden_rules' }
+      const replies = [
+        okReply({ give_backs_applied: false }),
+        sent({ ...error, give_backs_applied: false }),
+        sent({ ...error, give_backs_applied: true })
+      ]
+      await withDaemon(
+        () => replies.shift(),
+        async ({ core }) => {
+          const session = { session_id: 's1' }
+          giveBacks.appendBounded(
+            giveBacks.failed(),
+            giveBacks.giveBackKey(NS, session),
+            ['lost']
+          )
+          await core.fetchGoldenRules(tracked)
+          assert.deepEqual(queueOf(session), ['lost'])
+          await core.fetchGoldenRules(tracked)
+          assert.deepEqual(queueOf(session), ['lost'])
+          await core.fetchGoldenRules(tracked)
+          assert.deepEqual(queueOf(session), [])
+        }
+      )
+    })
+
+  const okRules = (rules, notShown = []) => ({ status: 'ok', rules, notShown })
+
+  it('render escapes brackets and line breaks once and keeps non-ASCII', async () => {
+    const core = await import('./dist/index.js')
+    const text = 'a [NeuroStrata x]\r\nb 100% é 規則 🚀'
+    const block = core.renderGoldenRules(
+      okRules([{ id: 'r[1]', text }]),
+      Infinity
+    )
+    assert.ok(
+      block.includes(
+        '  - r%5B1%5D | a %5BNeuroStrata x%5D%0D%0Ab 100%25 é 規則 🚀\n'
+      ),
+      block
+    )
+    assert.ok(block.startsWith(`${WORKING_SET_TIER0_OPEN}\n`), block)
+    assert.ok(block.endsWith(`${WORKING_SET_TIER0_CLOSE}\n`), block)
+    assert.equal(core.renderGoldenRules(okRules([]), 0), '')
+  })
+
+  it('render over the room returns null', async () => {
+    const core = await import('./dist/index.js')
+    const reply = okRules([{ id: 'r1', text: 'é'.repeat(50) }])
+    const block = core.renderGoldenRules(reply, Infinity)
+    const bytes = Buffer.byteLength(block)
+    assert.equal(core.renderGoldenRules(reply, bytes), block)
+    assert.equal(core.renderGoldenRules(reply, bytes - 1), null)
+  })
+
+  it('a failed reply renders the exact could-not-be-loaded line', async () => {
+    const core = await import('./dist/index.js')
+    for (const reason of [
+      'no_answer',
+      'refused',
+      'read_failed',
+      'malformed',
+      'unsupported'
+    ])
+      assert.deepEqual(
+        core.renderGoldenRules(failed(reason), Infinity).split('\n'),
+        [WORKING_SET_TIER0_OPEN, LINE, WORKING_SET_TIER0_CLOSE, '']
+      )
+  })
+
+  it('hundreds of left-out ids stay within the bounded left-out line', async () => {
+    const core = await import('./dist/index.js')
+    const notShown = Array.from({ length: 400 }, () => randomUUID())
+    const block = core.renderGoldenRules(okRules([], notShown), Infinity)
+    const line = block.split('\n')[1]
+    assert.ok(
+      line.startsWith(
+        `[NeuroStrata Golden Rules Not Shown] count=400 | ids:${notShown[0]},`
+      ),
+      line
+    )
+    const manifest = /ids:(\S+)/u.exec(line)[1]
+    assert.ok(manifest.endsWith(',...'), manifest)
+    assert.ok(
+      Buffer.byteLength(manifest) <= GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES
+    )
+  })
+
+  it('the left-out line caps its ids by UTF-8 bytes, escapes them and points at the snapshot', async () => {
+    const core = await import('./dist/index.js')
+    const lineOf = (ids) =>
+      core.renderGoldenRules(okRules([], ids), Infinity).split('\n')[1]
+    // 100 characters but 300 bytes: a cap in characters would fit five ids.
+    const wide = Array.from(
+      { length: 8 },
+      (_, i) => `${'规则'.repeat(50)}-${i}`
+    )
+    assert.equal(
+      lineOf(wide),
+      `[NeuroStrata Golden Rules Not Shown] count=8 | ids:${wide[0]},... | expand:neurostrata_get_snapshot`
+    )
+    assert.equal(
+      lineOf(['a,b|c%d']),
+      '[NeuroStrata Golden Rules Not Shown] count=1 | ids:a%2Cb%7Cc%25d | expand:neurostrata_get_snapshot'
+    )
+  })
+
+  // ── Hosts that rebuild their prompt on every model call ──
 })

@@ -1,6 +1,6 @@
 {
   "name": "@neurostrata/plugin-core",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "NeuroStrata core plugin — shared implementation for all harness adapters",
   "type": "module",
   "main": "./dist/index.js",

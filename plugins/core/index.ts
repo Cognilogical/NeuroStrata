@@ -12,7 +12,7 @@
  *  - Bug 4: handleHookEvent / handleClaudeHookEvent (PreToolUse guard + subagent + recall)
  *  - Bug 5: prefetchMemoriesForFile + formatFileTouchRecallBlock + recordLocalSessionQuery + execute.after recall delivery
  *  - Enhancement 1: resolveActiveTaskFromDaemon (daemon-backed active task/session state)
- *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / enrichAndInjectSubagentPrompt
+ *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / guardSubagentPromptInjection
  *  - Enhancement 5: shared core architecture across all harness plugins
  */
 
@@ -28,7 +28,6 @@ import {
   fsyncSync,
   linkSync,
   lstatSync,
-  chmodSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -39,13 +38,7 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import {
-  createHash,
-  createHmac,
-  randomBytes,
-  randomUUID,
-  timingSafeEqual
-} from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import {
@@ -2665,6 +2658,8 @@ export const SESSION_EVENT_PENDING_MAX = 10
 export const SESSION_EVENT_PENDING_TTL_MS = 290 * 1000
 /** Start TTL: start is trusted longer and opens a recall epoch, so keep 10m. */
 export const SESSION_EVENT_START_PENDING_TTL_MS = 10 * 60 * 1000
+/** A reset's TTL: the daemon drops an idle session's record after a day. */
+const SESSION_EVENT_RESET_TTL_MS = 24 * 60 * 60 * 1000
 /** Future skew allowed before a queued stamp is treated as not live. */
 export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000
 
@@ -2697,6 +2692,8 @@ export interface SessionEventResult {
   ok: boolean
   status: number
   handoffs?: SessionHandoff[]
+  /** The daemon answered with an error about this report alone. */
+  answered?: boolean
 }
 
 function escapeHandoffText(value: string): string {
@@ -2735,10 +2732,33 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]'
  *  by session id: OpenCode has no start frame, and a start sent again from
  *  the pending queue is answered after its frame went out. */
 const startHandoffsToShow = new Map<string, string>()
+/** Sessions whose hook has looked for its note: one that comes now is for the
+ *  next hook, a process of its own. */
+const startHandoffsTaken = new Set<string>()
+/** Hosts with hooks of ours whose text the model never sees. There a hook takes
+ *  a note only once it is known to show it (`noteWanted`). */
+const HOSTS_WITH_SILENT_HOOKS = new Set([
+  'Antigravity',
+  'Cursor',
+  'Kiro',
+  'Muse Code',
+  'Nous Hermes',
+  'Pi'
+])
+let noteWanted = false
+/** Event ids of starts that this process sent and left in the queue for a hook
+ *  that shows their note. */
+const startsKept = new Set<string>()
+/** Whether a note that comes now has to wait for another hook. */
+const noteWaits = (sessionId: string): boolean =>
+  startHandoffsTaken.has(sessionId) ||
+  (perEventProcess() &&
+    !noteWanted &&
+    HOSTS_WITH_SILENT_HOOKS.has(activeHarnessName ?? ''))
 
 /** In-flight start reports per session so the first context hook can wait for
  *  the start handoffs instead of polling. */
-const pendingStartReports = new Map<string, Promise<void>>()
+const pendingStartReports = new Map<string, Promise<unknown>>()
 
 /** Sessions for which a start report was sent or is being sent, so the
  *  watcher and the context fallback never send it twice. */
@@ -2756,7 +2776,10 @@ function claimStartReport(sessionId: string | undefined): boolean {
   return true
 }
 
-function trackPendingStartReport(sessionId: string, work: Promise<void>): void {
+function trackPendingStartReport(
+  sessionId: string,
+  work: Promise<unknown>
+): void {
   const safe = work.catch(() => {})
   pendingStartReports.set(sessionId, safe)
   void safe.finally(() => {
@@ -2772,21 +2795,14 @@ async function awaitPendingStartReport(
   if (!sessionId) return
   const pending = pendingStartReports.get(sessionId)
   if (!pending) return
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    await Promise.race([
-      pending.catch(() => {}),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs)
-      })
-    ])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
+  await finishedWithin(
+    pending.catch(() => {}),
+    timeoutMs
+  )
 }
 
 /** Sends an OpenCode report once earlier ones are answered. Never rejects. */
-function queueOpenCodeReport(send: () => Promise<void>): Promise<unknown> {
+function queueOpenCodeReport(send: () => Promise<unknown>): Promise<unknown> {
   openCodeReports = openCodeReports.then(send).catch((err) => {
     console.error('neurostrata: session event report failed:', err)
   })
@@ -2915,21 +2931,13 @@ async function awaitCompactionReport(sessionId: string): Promise<void> {
   const held = compactionReports.get(sessionId)
   if (!held || held.settled) return
   held.wait ??= (async () => {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let timedOut = false
-    await Promise.race([
+    const finished = await finishedWithin(
       held.report.catch(() => undefined),
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, 2 * SESSION_EVENT_TIMEOUT_MS)
-        // mark timeout after resolve scheduling not needed; use race result
-      }).then(() => {
-        timedOut = true
-      })
-    ])
-    clearTimeout(timer)
+      2 * SESSION_EVENT_TIMEOUT_MS
+    )
     // If we timed out waiting for an event that never arrived, drop the hold so
     // later compactions are not stalled or mis-associated.
-    if (timedOut) {
+    if (!finished) {
       const cur = compactionReports.get(sessionId)
       if (cur === held && !cur.settled) {
         settleExpectedCompaction(sessionId)
@@ -2962,21 +2970,27 @@ function hasPendingCompactionReport(sessionId: string | undefined): boolean {
 /** Keeps the handoffs a delivered start or compaction named until its
  *  session is shown them. A compact clears any older handoff first (the
  *  pre-compaction note never outlives compaction); a successful reply may
- *  store fresh handoffs, a rejected/failed reply leaves none. */
+ *  store fresh handoffs, a rejected/failed reply leaves none. False when
+ *  they came too late for this hook: the start then stays queued. */
 function rememberStartHandoffs(
   body: SessionEventBody,
   result: SessionEventResult
-): void {
+): boolean {
   if (body.kind === 'compact') {
     startHandoffsToShow.delete(body.session_id)
-    if (!result.ok) return
+    if (!result.ok) return true
     const text = renderHandoffs(result.handoffs)
     if (text) startHandoffsToShow.set(body.session_id, text)
-    return
+    return true
   }
-  if (body.kind !== 'start' || !result.ok) return
+  if (body.kind !== 'start' || !result.ok) return true
   const text = renderHandoffs(result.handoffs)
+  if (text && noteWaits(body.session_id)) {
+    if (body.event_id) startsKept.add(body.event_id)
+    return false
+  }
   if (text) startHandoffsToShow.set(body.session_id, text)
+  return true
 }
 
 /** The handoffs a session has not been shown yet, given once. */
@@ -3093,18 +3107,49 @@ function eventTimeMs(raw: unknown): number {
   return Date.parse(s.replace(' ', 'T'))
 }
 
-/** Too old to send: age from older of queued-at and occurred_at, per kind TTL. */
-function pendingEventExpired(
-  e: { at: number; body: SessionEventBody },
+/** The sessions whose other reports must keep their order with this one. */
+const reportSessions = (body: SessionEventBody): string[] =>
+  [body.session_id, body.replaces].filter((id) => id !== undefined)
+
+/** Whether the report says that the session's context was emptied. */
+function reportsReset({ kind, reason }: SessionEventBody): boolean {
+  return (
+    kind === 'compact' ||
+    (kind === 'start' &&
+      /^(startup|clear|compact)$/i.test((reason ?? '').trim()))
+  )
+}
+
+/** The body to send at `now`, its age taken from the older of queued-at and
+ *  occurred_at. Past the daemon's trust window a reset goes out as that alone,
+ *  because without it the session's record would keep hiding rules. Null when
+ *  the report is too old for that too. */
+function bodyAtAge(
+  { at, body }: { at: number; body: SessionEventBody },
   now: number
-): boolean {
-  const happened = eventTimeMs(e.body.occurred_at)
-  const start = Number.isFinite(happened) ? Math.min(e.at, happened) : e.at
+): SessionEventBody | null {
+  const happened = eventTimeMs(body.occurred_at)
+  const age = now - (Number.isFinite(happened) ? Math.min(at, happened) : at)
   const ttl =
-    e.body.kind === 'start'
+    body.kind === 'start'
       ? SESSION_EVENT_START_PENDING_TTL_MS
       : SESSION_EVENT_PENDING_TTL_MS
-  return now - start > ttl
+  if (age <= ttl) return body
+  if (!reportsReset(body) || age > SESSION_EVENT_RESET_TTL_MS) return null
+  const { excerpt: _notRead, ...reset } = body
+  return { ...reset, recall_only: true }
+}
+
+/** Whether an entry is a report that the daemon takes: it skips one without
+ *  these fields. */
+function isQueuedReport(e: unknown): e is PendingSessionEvent {
+  const { at, body } = asRecord(e)
+  const { namespace, session_id, folder, kind } = asRecord(body)
+  return (
+    typeof at === 'number' &&
+    [namespace, session_id, folder].every((v) => asString(v)) &&
+    /^(start|end|compact)$/.test(asString(kind) ?? '')
+  )
 }
 
 /** Live pending reports, oldest first; respects ownership/cap/pair/future-skew rules. */
@@ -3118,14 +3163,7 @@ function livePendingEvents(
 ): PendingSessionEvent[] {
   if (!Array.isArray(raw)) return []
   const valid = raw
-    .filter(
-      (e): e is PendingSessionEvent =>
-        typeof e === 'object' &&
-        e !== null &&
-        typeof (e as PendingSessionEvent).at === 'number' &&
-        typeof (e as PendingSessionEvent).body === 'object' &&
-        (e as PendingSessionEvent).body !== null
-    )
+    .filter(isQueuedReport)
     .map((e, i) =>
       typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` }
     )
@@ -3134,17 +3172,26 @@ function livePendingEvents(
       (e) =>
         !(e.id === excludeId && owned(e)) &&
         e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
-        !pendingEventExpired(e, now)
+        bodyAtAge(e, now) !== null
     )
     .sort((a, b) => a.at - b.at)
   while (live.filter(owned).length > cap) {
     // Never drop newest/protected entry; evict only owned expendable entries/pairs.
     const protectedAt = (e: PendingSessionEvent, k: number): boolean =>
       k === live.length - 1 || e.id === protectedId
-    const i = live.findIndex(
-      (e, k) =>
-        !protectedAt(e, k) && owned(e) && expendablePendingEvent(e, live)
-    )
+    const canGo = (e: PendingSessionEvent, k: number): boolean =>
+      !protectedAt(e, k) && owned(e) && expendablePendingEvent(e, live)
+    // A session's last reset goes last: losing it would hide rules.
+    const lastReset = (e: PendingSessionEvent, k: number): boolean =>
+      reportsReset(e.body) &&
+      !live.some(
+        (o, n) =>
+          n > k &&
+          reportsReset(o.body) &&
+          o.body.session_id === e.body.session_id
+      )
+    const other = live.findIndex((e, k) => canGo(e, k) && !lastReset(e, k))
+    const i = other >= 0 ? other : live.findIndex(canGo)
     if (i >= 0) {
       live.splice(i, 1)
       continue
@@ -3247,14 +3294,15 @@ export function queuePendingSessionEvent(
   )
 }
 
+/** The queued reports; null when the file could not be read. */
 function readPendingSessionEvents(
   projectRoot: string,
   now: number,
   cap: number = SESSION_EVENT_PENDING_MAX,
   owned?: (e: PendingSessionEvent) => boolean
-): PendingSessionEvent[] {
+): PendingSessionEvent[] | null {
   let pending: PendingSessionEvent[] = []
-  mutateSessionFileLocked(
+  const read = mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
@@ -3268,7 +3316,7 @@ function readPendingSessionEvents(
       return undefined
     }
   )
-  return pending
+  return read || !existsSync(sessionStatePath(projectRoot)) ? pending : null
 }
 
 function dropPendingSessionEvent(
@@ -3282,17 +3330,54 @@ function dropPendingSessionEvent(
     sessionStatePath(projectRoot),
     (current) => {
       if (current === null || !('pending_events' in current)) return undefined
-      const rest = livePendingEvents(
-        current.pending_events,
+      const queued = current.pending_events
+      const rest: unknown[] = livePendingEvents(
+        queued,
         now,
         Number.POSITIVE_INFINITY,
         id,
         owned
       )
+      // A damaged entry can be a reset, so it has to stay visible.
+      if (Array.isArray(queued))
+        rest.push(...queued.filter((e) => !isQueuedReport(e)))
       if (rest.length > 0) return { ...current, pending_events: rest }
       const { pending_events: _done, ...state } = current
       return state
     }
+  )
+}
+
+/** Brings the queue back to its limit, never at the cost of `keepId`. */
+function trimPendingSessionEvents(
+  projectRoot: string,
+  keepId: string,
+  owned: (e: PendingSessionEvent) => boolean
+): void {
+  mutateSessionFileLocked(
+    projectRoot,
+    sessionStatePath(projectRoot),
+    (current) => {
+      const queued = current?.pending_events
+      const kept = livePendingEvents(
+        queued,
+        Date.now(),
+        SESSION_EVENT_PENDING_MAX,
+        undefined,
+        owned,
+        keepId
+      )
+      if (!Array.isArray(queued) || kept.length === queued.length)
+        return undefined
+      return { ...current, pending_events: kept }
+    }
+  )
+}
+
+function warnExpiredReport(body: SessionEventBody): void {
+  console.warn(
+    '[NeuroStrata] Dropped expired session report (past daemon trust window)',
+    { kind: body.kind, session_id: body.session_id, event_id: body.event_id }
   )
 }
 
@@ -3342,7 +3427,7 @@ function decodeSessionReportReply(
   if (fields.skipped === 'folder not authorized')
     return { ok: false, status: 403 }
   if (fields.error !== undefined && fields.error !== null)
-    return { ok: false, status: 503 }
+    return { ok: false, status: 503, answered: true }
   if (fields.ok !== true) return { ok: false, status: 200 }
   if (!Array.isArray(fields.handoffs)) return { ok: true, status: 200 }
   const handoffs = fields.handoffs.filter(
@@ -3352,15 +3437,120 @@ function decodeSessionReportReply(
   return { ok: true, status: 200, handoffs }
 }
 
+/** Why an MCP call failed. `tool_failed`: the daemon answered that the call
+ *  itself failed. A status other than 401 and 403 is no usable answer. */
+type McpErrorKind = 'no_answer' | 'refused' | 'tool_failed' | 'malformed'
+
+/** Marks `err` with its kind. The error itself stays as it is, so callers that
+ *  read its message, name or cause see no difference. */
+function mcpError(kind: McpErrorKind, err: Error): Error {
+  return Object.assign(err, { kind })
+}
+
+function mcpErrorKind(err: unknown): McpErrorKind | undefined {
+  return (err as { kind?: McpErrorKind } | null | undefined)?.kind
+}
+
+/** The JSON body of a reply the daemon marked as an error; empty without one. */
+function failedReplyBody(err: unknown): Record<string, unknown> {
+  const { replyText } = asRecord(err)
+  try {
+    return typeof replyText === 'string' ? asRecord(JSON.parse(replyText)) : {}
+  } catch {
+    return {}
+  }
+}
+
+/** How long a session's start may wait for a daemon that its host is starting:
+ *  2 to 2.5 s where measured. A project whose daemon never starts pays this at
+ *  every session start. */
+const DAEMON_START_WAIT_MS = 5000
+const DAEMON_START_POLL_MS = 100
+
+/** False when the connection to `endpoint` is refused: nothing listens there.
+ *  Any answer counts, and so does none in half a second or in `leftMs`. */
+async function takesConnections(
+  endpoint: string,
+  leftMs: number
+): Promise<boolean> {
+  try {
+    const signal = AbortSignal.timeout(
+      Math.max(1, Math.min(DAEMON_START_POLL_MS * 5, Math.floor(leftMs)))
+    )
+    await (await fetch(endpoint, { signal })).body?.cancel()
+    return true
+  } catch (err) {
+    // Node gives the code on the error's cause, Bun on the error itself.
+    const { code, cause } = asRecord(err)
+    return ![code, asRecord(cause).code].some(
+      (c) => c === 'ECONNREFUSED' || c === 'ConnectionRefused'
+    )
+  }
+}
+
+/** Waits for `work` at most `timeoutMs` (no limit when undefined); false when
+ *  the time ran out first. `work` goes on in the background then. */
+async function finishedWithin(
+  work: Promise<unknown>,
+  timeoutMs: number | undefined
+): Promise<boolean> {
+  if (timeoutMs === undefined) {
+    await work
+    return true
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      work.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs)
+      })
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export class NeuroStrataMCPClient {
   private readonly endpoint: string
-  private readonly token: string | null
+  private token: string | null
+  private readonly formerBindings = new Set<string>()
   private readonly timeoutMs: number
   private requestId = 0
-  /** Project folder with pending lifecycle reports to flush before next call. */
-  private pendingRoot: string | null = null
-  /** Lifecycle reports that empty context, sent but not answered yet. */
-  private reportsInFlight = 0
+  /** The last call to end ran into its time limit. In memory only: the next
+   *  hook is a new process and asks again. */
+  hangs = false
+  /** The same for the last lifecycle report. */
+  private reportHung = false
+  /** An untracked rules call was answered beside a call that was slow. */
+  answeredBeside = false
+  /** Project folder whose queue of lifecycle reports this client sends. That
+   *  file alone tells which reports the daemon may not have yet. */
+  private queueRoot: string | null = null
+  /** The queue may hold a report that no flush is sending. */
+  private flushDue = false
+  /** Sessions and agents this process works for: those whose reports it queued
+   *  and those that its calls named, until it reports their end. */
+  private readonly hosted = new Set<string>()
+  /** Reports sent but not answered yet, by id. */
+  private readonly sending = new Map<string, Promise<SessionEventResult>>()
+  /** Reports not to send again before `retryOtherReports`, by id: those that
+   *  got no answer in time, and other sessions' reports that failed at all. */
+  private readonly failedReports = new Map<
+    string,
+    { result: SessionEventResult; hung: boolean }
+  >()
+  /** Queued reports that wait here for their turn, by id, with the answer if a
+   *  flush of this client sent one meanwhile. Another process can trim one
+   *  from the file, so its reset counts from here too. */
+  private readonly waiting = new Map<
+    string,
+    { body: SessionEventBody; answer?: SessionEventResult }
+  >()
+  /** Sessions with a report that the queue file did not take. */
+  private readonly unsaved = new Set<string>()
+  /** The last flush before a call; it can outlast that call's time limit. */
+  private lastFlush: Promise<unknown> = Promise.resolve()
   /** Daemon context epoch last seen per bounded session key.
    *  a clear or compaction in another process advances it, so a touch
    *  sends the stale known_epoch and the daemon re-sends what the caller
@@ -3382,6 +3572,46 @@ export class NeuroStrataMCPClient {
     this.timeoutMs = options.timeoutMs
   }
 
+  /** Names this daemon address and token without giving the token away. */
+  authBinding(): string {
+    return sessionEventAuthBinding(this.endpoint, this.token)
+  }
+
+  /** Uses `token` from the next request on. Reports this client queued under
+   *  the old one stay its own: left behind, a compaction would never reach
+   *  the daemon and rules would count as still held. */
+  replaceToken(token: string): void {
+    this.formerBindings.add(this.authBinding())
+    this.token = token
+  }
+
+  private ownsReport(e: PendingSessionEvent): boolean {
+    return (
+      sessionEventOwned(e, this.authBinding(), !this.token) ||
+      (e.auth !== undefined && this.formerBindings.has(e.auth))
+    )
+  }
+
+  /** Waits while nothing listens at the endpoint, for at most
+   *  `DAEMON_START_WAIT_MS`. True when it had to wait and something listens
+   *  now. A wait that nobody awaits (`background`) does not keep an ending
+   *  process alive. */
+  async waitForStart(background = false): Promise<boolean> {
+    const until = performance.now() + DAEMON_START_WAIT_MS
+    for (let waited = false; ; waited = true) {
+      if (await takesConnections(this.endpoint, until - performance.now())) {
+        // What failed before found nothing listening.
+        if (waited) this.retryOtherReports()
+        return waited
+      }
+      if (performance.now() + DAEMON_START_POLL_MS > until) return false
+      await new Promise((resolve) => {
+        const poll = setTimeout(resolve, DAEMON_START_POLL_MS)
+        if (background) poll.unref()
+      })
+    }
+  }
+
   /** Drain the advisory captured by the last errored callTool, if any. */
   flushPendingAdvisory(): string | null {
     const advisory = this.pendingDaemonAdvisory
@@ -3389,16 +3619,115 @@ export class NeuroStrataMCPClient {
     return advisory
   }
 
-  /** Flush queued reports for watched folder; false if any remain. */
-  async flushWatchedSessionEvents(): Promise<boolean> {
-    if (this.pendingRoot === null) return true
-    return this.flushSessionEvents(this.pendingRoot)
+  /** Notes whom this process works for. A start that waited for one of them can
+   *  go out now. */
+  private host(ids: (string | null | undefined)[]): void {
+    for (const id of ids)
+      if (id && !this.hosted.has(id)) {
+        this.hosted.add(id)
+        this.flushDue = true
+      }
   }
 
-  async callTool(name: string, args: unknown): Promise<string> {
-    await this.flushWatchedSessionEvents()
+  /** Flush queued reports for watched folder, those of the sessions or agents
+   *  in `callers` first; false if any remain. Does not wait for a flush that
+   *  runs already. */
+  async flushWatchedSessionEvents(
+    ...callers: (string | null | undefined)[]
+  ): Promise<boolean> {
+    this.host(callers)
+    if (this.queueRoot === null || !this.flushDue) return true
+    if (hookReplyIsOut) return false
+    const flush = this.sendQueuedReports(this.queueRoot, callers)
+    this.lastFlush = flush
+    return (await flush) === 'sent'
+  }
+
+  /** Sends what waits in the queue for this session, and nothing else. Does
+   *  not wait for it when the last report got no answer in time: every model
+   *  call would wait that long again. */
+  async flushOwnSessionEvents(sessionId: string): Promise<void> {
+    this.host([sessionId])
+    if (this.queueRoot === null || !this.flushDue) return
+    const own = [sessionId]
+    const flush = this.sendQueuedReports(this.queueRoot, own, undefined, true)
+    if (this.reportHung) flush.catch(() => {})
+    else await finishedWithin(flush, SESSION_EVENT_TIMEOUT_MS)
+  }
+
+  /** Waits at most `timeoutMs` for a flush that still has a start of this
+   *  session to send: its answer can name a handoff note. */
+  async startAnswered(sessionId: string, timeoutMs: number): Promise<void> {
+    const queued = this.sending.size > 0 && this.queuedReports()
+    if (
+      queued &&
+      queued.some((b) => b.kind === 'start' && b.session_id === sessionId)
+    )
+      await finishedWithin(this.lastFlush, timeoutMs)
+  }
+
+  /** This client's reports in the queue file; null when it can't be read. */
+  private queuedReports(): SessionEventBody[] | null {
+    if (this.queueRoot === null) return []
+    const owned = (e: PendingSessionEvent): boolean => this.ownsReport(e)
+    // A damaged entry can be a reset: not known is not none.
+    const raw = readSavedState(this.queueRoot)?.pending_events
+    if (raw !== undefined && !(Array.isArray(raw) && raw.every(isQueuedReport)))
+      return null
+    const queued = readPendingSessionEvents(
+      this.queueRoot,
+      Date.now(),
+      Number.POSITIVE_INFINITY,
+      owned
+    )
+    return queued && queued.filter(owned).map((e) => e.body)
+  }
+
+  /** `timeoutMs` bounds the whole call, queued reports included; without it
+   *  the request alone has the client's own timeout. `skipReports` leaves
+   *  queued reports to the next call, for one whose answer they can't change.
+   *  Aborting `controller` with a reason ends a request nobody needs; `hangs`
+   *  stays as it is then. */
+  async callTool(
+    name: string,
+    args: unknown,
+    timeoutMs?: number,
+    skipReports = false,
+    controller?: AbortController
+  ): Promise<string> {
+    // The agent has its reply; what is lost now only costs a second copy.
+    if (hookReplyIsOut)
+      timeoutMs = Math.min(
+        timeoutMs ?? HOOK_AFTER_REPLY_WAIT_MS,
+        HOOK_AFTER_REPLY_WAIT_MS
+      )
+    const started = performance.now()
+    // With no time left a queued report is not sent either: nothing would
+    // wait for it, but it would keep a hook process alive.
+    if (!skipReports && !(timeoutMs !== undefined && timeoutMs <= 0)) {
+      const { session_id: session, agent_id: agent } = asRecord(args)
+      await finishedWithin(
+        this.flushWatchedSessionEvents(asString(session), asString(agent)),
+        timeoutMs
+      )
+    }
+    const left =
+      timeoutMs === undefined
+        ? undefined
+        : timeoutMs - (performance.now() - started)
+    if (left !== undefined && left <= 0) {
+      this.hangs = true
+      throw mcpError(
+        'no_answer',
+        new Error(`request timed out after ${timeoutMs}ms`)
+      )
+    }
     const id = ++this.requestId
-    const response = await this.post(buildToolCallRequest(id, name, args))
+    const response = await this.post(
+      buildToolCallRequest(id, name, args),
+      left,
+      controller
+    )
     // Compute tool text once; scan only error channel for advisory marker.
     const text =
       response.result === undefined || response.result === null
@@ -3414,17 +3743,23 @@ export class NeuroStrataMCPClient {
       this.pendingDaemonAdvisory = extractDaemonMemoryAdvisory(
         typeof response.error.message === 'string' ? response.error.message : ''
       )
-      throw new Error(
-        `[${response.error.code ?? '?'}] ${response.error.message ?? 'tool call failed'}`
+      throw mcpError(
+        'tool_failed',
+        new Error(
+          `[${response.error.code ?? '?'}] ${response.error.message ?? 'tool call failed'}`
+        )
       )
     }
     if (response.result === undefined || response.result === null) {
       this.pendingDaemonAdvisory = null
-      throw new Error(`${name} returned no result`)
+      throw mcpError('malformed', new Error(`${name} returned no result`))
     }
     if ((response.result as McpToolResult).isError) {
       this.pendingDaemonAdvisory = extractDaemonMemoryAdvisory(text)
-      throw new Error(`${name} failed: ${text}`)
+      throw Object.assign(
+        mcpError('tool_failed', new Error(`${name} failed: ${text}`)),
+        { replyText: text }
+      )
     }
     this.pendingDaemonAdvisory = null
     return text
@@ -3432,18 +3767,49 @@ export class NeuroStrataMCPClient {
 
   /** Send one lifecycle report as MCP tool call; never throws. */
   async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
-    this.reportsInFlight++
-    try {
-      return await this.postSessionEventOnce(body)
-    } finally {
-      this.reportsInFlight--
-    }
+    return this.postSessionEventOnce(body)
   }
 
-  /** True when a context-emptying report is queued/in flight, so epoch is unsure. */
-  async recallEpochUnsure(): Promise<boolean> {
-    await this.flushWatchedSessionEvents()
-    return this.pendingRoot !== null || this.reportsInFlight > 0
+  /** Sends the report `id`, or waits with whoever is sending it already. */
+  private sendOnce(
+    id: string,
+    body: SessionEventBody
+  ): Promise<SessionEventResult> {
+    let sending = this.sending.get(id)
+    if (!sending) {
+      sending = this.postSessionEvent(body).finally(() => {
+        this.sending.delete(id)
+        this.reportHung = this.hangs
+      })
+      this.sending.set(id, sending)
+    }
+    return sending
+  }
+
+  /** True when the queue holds a report other than an end for this session or
+   *  agent (for any, without a session), so the daemon may not have its reset
+   *  yet, or when that is not known: the queue can't be read, or a report
+   *  could not be put there. Sends the queue first, for at most `timeoutMs`. */
+  async recallEpochUnsure(
+    sessionId?: string | null,
+    agentId?: string | null,
+    timeoutMs?: number
+  ): Promise<boolean> {
+    const flushed = this.flushWatchedSessionEvents(sessionId, agentId)
+    // What it did not send in time is still in the queue, also another
+    // session's report, which says nothing about this one.
+    await finishedWithin(flushed, timeoutMs)
+    const names = (id: string): boolean =>
+      !sessionId || id === sessionId || id === agentId
+    if ([...this.unsaved].some(names)) return true
+    const resets = (b: SessionEventBody): boolean =>
+      b.kind !== 'end' && names(b.session_id)
+    for (const { body, answer } of this.waiting.values())
+      if (!answer && resets(body)) return true
+    const unsure = this.queuedReports()?.some(resets) ?? true
+    // Another process can have left it there.
+    if (unsure && this.sending.size === 0) this.flushDue = true
+    return unsure
   }
 
   /** The daemon's context epoch this process last saw for a session, if
@@ -3487,15 +3853,20 @@ export class NeuroStrataMCPClient {
           ),
           signal: controller.signal
         })
+        this.hangs = false
       } catch {
+        this.hangs = controller.signal.aborted
         return { ok: false, status: 0 }
       }
       if (!response.ok) return { ok: false, status: response.status }
       let envelope: unknown
       try {
         envelope = await response.json()
-      } catch {
-        return { ok: false, status: 200 }
+      } catch (err) {
+        if (err instanceof SyntaxError) return { ok: false, status: 200 }
+        // Half an answer does not say that the daemon took the report.
+        this.hangs = controller.signal.aborted
+        return { ok: false, status: 0 }
       }
       return decodeSessionReportReply(envelope, id)
     } finally {
@@ -3503,195 +3874,277 @@ export class NeuroStrataMCPClient {
     }
   }
 
-  /** Send report after queued ones; persist before post, drop only on non-retriable answer. */
+  /** Sends a report after those queued before it. */
   async sendSessionEvent(
     rawBody: SessionEventBody,
     projectRoot: string,
     transcriptPath?: string
   ): Promise<SessionEventResult> {
+    return this.queueSessionEvent(rawBody, projectRoot, transcriptPath)()
+  }
+
+  /** Puts a report into the queue file at once and returns what sends it. It
+   *  leaves the file when the daemon answered it or it is too old, so a runner
+   *  killed in between loses nothing (issue #767 / neurostrata-a6q2). */
+  queueSessionEvent(
+    rawBody: SessionEventBody,
+    projectRoot: string,
+    transcriptPath?: string
+  ): () => Promise<SessionEventResult> {
     // Carry event time + stable identity for replay-vs-real-end detection.
     const body = {
       ...rawBody,
       occurred_at: rawBody.occurred_at || new Date().toISOString(),
       event_id: rawBody.event_id || randomUUID()
     }
+    const { event_id: id, session_id: session } = body
+    // Another process can resume an ended session.
+    if (body.kind === 'end') this.hosted.delete(session)
+    else this.host([session])
     const now = Date.now()
     const auth = sessionEventAuthBinding(this.endpoint, this.token)
-    // At cap, flush older reports first; if still full of foreign-bound reports, keep over cap.
-    let entry: PendingSessionEvent | null = null
-    const pendingAtCap =
-      readPendingSessionEvents(projectRoot, now).length >=
-      SESSION_EVENT_PENDING_MAX
-    if (pendingAtCap) {
-      if (!(await this.flushSessionEvents(projectRoot))) {
-        const queued = enqueuePendingSessionEvent(
-          projectRoot,
-          body,
-          now,
-          transcriptPath,
-          auth,
-          SESSION_EVENT_PENDING_MAX,
-          !this.token
-        )
-        if (queued) this.pendingRoot = projectRoot
-        return { ok: false, status: 0 }
+    const save = (cap: number) =>
+      enqueuePendingSessionEvent(
+        projectRoot,
+        body,
+        now,
+        transcriptPath,
+        auth,
+        cap,
+        !this.token
+      ) !== null
+    const owned = (e: PendingSessionEvent): boolean => this.ownsReport(e)
+    // Over the limit if need be: a failed send trims the queue.
+    let saved = save(Number.POSITIVE_INFINITY)
+    // One fresh try for a new report: no other call may follow an end. A burst
+    // still pays for one failure.
+    if (this.waiting.size === 0) this.retryOtherReports()
+    this.waiting.set(id, { body })
+    this.queueRoot = projectRoot
+    const current = () => bodyAtAge({ at: now, body }, Date.now())
+    if (!saved && body.kind !== 'end' && current()) this.unsaved.add(session)
+    const keep = (result: SessionEventResult): SessionEventResult => {
+      // One that still waits here was not tried yet.
+      const tried = (e: PendingSessionEvent): boolean =>
+        owned(e) && !this.waiting.has(e.id)
+      const { POSITIVE_INFINITY: all } = Number
+      const queued = readPendingSessionEvents(projectRoot, now, all, owned)
+      // Another process can have trimmed it during the send.
+      if (saved && queued?.every((e) => e.id !== id || !owned(e))) {
+        saved = false
+        if (body.kind !== 'end') this.unsaved.add(session)
       }
+      if (!saved && (saved = save(all))) this.unsaved.delete(session)
+      if (saved) trimPendingSessionEvents(projectRoot, id, tried)
+      this.flushDue = true
+      // Compact clears stale pre-compaction handoffs even when it waits.
+      rememberStartHandoffs(body, result)
+      return result
     }
-    const stillAtCap =
-      pendingAtCap &&
-      readPendingSessionEvents(projectRoot, now).length >=
-        SESSION_EVENT_PENDING_MAX
-    // Persist before posting: a runner killed mid-request must not lose
-    // the report (issue #767 / neurostrata-a6q2).
-    entry = enqueuePendingSessionEvent(
-      projectRoot,
-      body,
-      now,
-      transcriptPath,
-      auth,
-      stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX,
-      !this.token
-    )
-    if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
-      if (entry) this.pendingRoot = projectRoot
-      return { ok: false, status: 0 }
+    const done = (result: SessionEventResult): SessionEventResult => {
+      if (saved) dropPendingSessionEvent(projectRoot, id, Date.now(), owned)
+      // An answered reset covers an older one that was never saved.
+      if (body.kind !== 'end') this.unsaved.delete(session)
+      return result
     }
-    // The flush above may have waited on slow answers: a report past the
-    // window is dropped, not sent for the daemon to stamp at receipt.
-    if (pendingEventExpired({ at: now, body }, Date.now())) {
-      console.warn(
-        '[NeuroStrata] Dropped expired session report (past daemon trust window)',
-        {
-          kind: body.kind,
-          session_id: body.session_id,
-          event_id: body.event_id
-        }
-      )
-      if (entry)
-        dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) =>
-          sessionEventOwned(e, auth, !this.token)
-        )
-      return { ok: false, status: 410 }
-    }
-    const result = await this.postSessionEvent(body)
-    // Compact clears stale pre-compaction handoffs even on retriable failure;
-    // a later successful flush stores fresh handoffs.
-    rememberStartHandoffs(body, result)
-    if (entry) {
-      if (result.ok || !sessionEventRetriable(result.status)) {
-        dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) =>
-          sessionEventOwned(e, auth, !this.token)
-        )
-      } else {
-        this.pendingRoot = projectRoot
-      }
-    } else if (!result.ok && sessionEventRetriable(result.status)) {
-      // Best effort: persist failed before the post, so try once more.
-      if (
-        queuePendingSessionEvent(
+    return async () => {
+      const flush = () =>
+        this.sendQueuedReports(
           projectRoot,
-          body,
-          Date.now(),
-          transcriptPath,
-          auth,
-          !this.token
+          reportSessions(body),
+          saved ? id : undefined
         )
-      )
-        this.pendingRoot = projectRoot
+      let left = await flush()
+      const answer = this.waiting.get(id)?.answer
+      this.waiting.delete(id)
+      if (left === 'gone') {
+        if (answer) return answer
+        // Another process sent or trimmed it. A second send does no harm: the
+        // daemon knows the event id, and only this answer brings the handoffs.
+        saved = save(Number.POSITIVE_INFINITY)
+        left = await flush()
+      }
+      if (left === 'own' || left === 'no_answer')
+        return keep({ ok: false, status: 0 })
+      // The flush above may have waited on slow answers: a report past the
+      // window is dropped, not sent for the daemon to stamp at receipt.
+      const aged = current()
+      if (!aged) {
+        warnExpiredReport(body)
+        return done({ ok: false, status: 410 })
+      }
+      const result = await this.sendOnce(id, aged)
+      if (!result.ok && sessionEventRetriable(result.status)) {
+        if (this.hangs) this.failedReports.set(id, { result, hung: true })
+        return keep(result)
+      }
+      return (rememberStartHandoffs(body, result) ? done : keep)(result)
     }
-    return result
   }
 
   /**
    * Sends the reports pending for `projectRoot`, oldest first, removing each
    * from the file once the daemon answers it. Returns false when a report
    * is still retriable (see sessionEventRetriable); that report and the
-   * later ones stay. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
-   * a flush of several reports can take longer. A report is not resent
+   * later ones stay. The reports of `callers` go before all others, with those
+   * of the sessions they replace or are replaced by. The call first
+   * clears `failedReports`, so all are tried again. Each
+   * request has its own SESSION_EVENT_TIMEOUT_MS, so a flush of several
+   * reports can take longer. A report is not resent
    * once the daemon answered it 2xx, except for a reply `error` or an older
    * daemon, because the daemon may have applied it; but two runners can
    * still send the same report, and a replay is not always a no-op (a
    * repeated start, compact or clear starts the recall epoch over again).
-   *
-   * `excludeId` skips one entry that the caller is already sending, so the
-   * same report is not posted twice in one call while still letting earlier
-   * pending reports go first.
    */
   async flushSessionEvents(
     projectRoot: string,
-    excludeId?: string
+    ...callers: (string | null | undefined)[]
   ): Promise<boolean> {
+    this.host(callers)
+    this.retryOtherReports()
+    return (await this.sendQueuedReports(projectRoot, callers)) === 'sent'
+  }
+
+  /** Lets the next flush try failed reports again. A process that serves one
+   *  hook needs it only for a call that the agent makes to NeuroStrata. */
+  retryOtherReports(): void {
+    this.failedReports.clear()
+  }
+
+  /**
+   * As `flushSessionEvents`; tells what stopped it: a report of `callers`,
+   * another one that the daemon answered with an error, or no usable answer.
+   * A flush stops at a report in `failedReports` instead of sending it again:
+   * each call of a hook would pay for the same failure. A report of `callers`
+   * is sent again if its failure was quick. Once a report got no answer, no
+   * other session's is tried: a trimmed queue may no longer hold the failed one.
+   * `newId` is an entry that the caller is about to send: only earlier ones go
+   * out, those of `callers` in any case. `gone`: it is no longer queued.
+   */
+  private async sendQueuedReports(
+    projectRoot: string,
+    callers: (string | null | undefined)[],
+    newId?: string,
+    ownOnly = false
+  ): Promise<'sent' | 'own' | 'others' | 'no_answer' | 'gone'> {
     const now = Date.now()
-    const binding = sessionEventAuthBinding(this.endpoint, this.token)
-    const owned = (e: PendingSessionEvent): boolean =>
-      sessionEventOwned(e, binding, !this.token)
+    const owned = (e: PendingSessionEvent): boolean => this.ownsReport(e)
     const pending = readPendingSessionEvents(
       projectRoot,
       now,
       Number.POSITIVE_INFINITY,
       owned
     )
-    this.pendingRoot = null
+    const end = newId ? pending?.findIndex((e) => e.id === newId) : undefined
+    if (end === -1) return 'gone'
+    const queued = (pending ?? []).slice(0, end).filter(owned)
+    const own = new Set<unknown>(callers)
+    const isOwn = (e: PendingSessionEvent): boolean =>
+      reportSessions(e.body).some((id) => own.has(id))
+    // A replaced session can itself have replaced one.
+    for (let size = -1; size !== own.size; ) {
+      size = own.size
+      for (const e of queued.filter(isOwn))
+        for (const id of reportSessions(e.body)) own.add(id)
+    }
+    // Only the process that a session runs in, or a hook of it, can show its
+    // handoff note, so a start that can still bring one waits for that. It does
+    // not when it moves claims, or when a later report must not overtake it.
+    const keepsNote = ({ at, body }: PendingSessionEvent, k: number): boolean =>
+      !this.hosted.has(body.session_id) &&
+      body.kind === 'start' &&
+      !body.replaces &&
+      !bodyAtAge({ at, body }, now)?.recall_only &&
+      !queued
+        .slice(k + 1)
+        .some((later) => reportSessions(later.body).includes(body.session_id))
+    const others = queued.filter((e, k) => !isOwn(e) && !keepsNote(e, k))
+    const mine = queued.filter(isOwn)
+    // An unread queue may still hold a reset. A start that waits needs no
+    // further flush: `host` asks for one when its session comes.
+    this.queueRoot = projectRoot
+    this.flushDue = pending === null || (ownOnly && others.length > 0)
     // Only reports queued under this client's authority go out with its
     // token (P2-11): a planted or missing-auth entry is never delivered by a
     // tokened client. Legacy no-auth entries are accepted only for no-token
     // clients (cannot bypass a real token binding).
-    for (const e of pending) {
-      if (excludeId && e.id === excludeId) continue
-      if (!sessionEventOwned(e, binding, !this.token)) continue
+    for (const e of ownOnly ? mine : [...mine, ...others]) {
+      if (startsKept.has(e.id) && noteWaits(e.body.session_id)) {
+        this.flushDue = true
+        return isOwn(e) ? 'own' : 'others'
+      }
+      const failed = this.failedReports.get(e.id)
+      if (failed && (!isOwn(e) || (failed.hung && !newId))) {
+        this.flushDue = true
+        if (isOwn(e)) return 'own'
+        return failed.result.answered ? 'others' : 'no_answer'
+      }
+      if (
+        !isOwn(e) &&
+        [...this.failedReports.values()].some((f) => !f.result.answered)
+      ) {
+        this.flushDue = true
+        return 'no_answer'
+      }
       // The body is built first (its excerpt is read from the transcript,
       // which can stall), then the age is checked right before the send:
       // slow answers or a slow read may have carried the report past the
       // daemon's trust window.
-      const body = pendingBody(e)
+      const whole = pendingBody(e)
       const at = Date.now()
-      if (pendingEventExpired(e, at)) {
-        console.warn(
-          '[NeuroStrata] Dropped expired session report (past daemon trust window)',
-          {
-            kind: e.body?.kind,
-            session_id: e.body?.session_id,
-            event_id: e.body?.event_id
-          }
-        )
+      const body = bodyAtAge({ at: e.at, body: whole }, at)
+      if (!body) {
+        warnExpiredReport(e.body)
         dropPendingSessionEvent(projectRoot, e.id, at, owned)
         continue
       }
-      const result = await this.postSessionEvent(body)
+      const result = await this.sendOnce(e.id, body)
       // A compact clears stale pre-compaction handoffs even when delivery is
       // deferred/retried; a later successful retry may store fresh handoffs.
       if (e.body.kind === 'compact') rememberStartHandoffs(e.body, result)
       if (!result.ok && sessionEventRetriable(result.status)) {
-        this.pendingRoot = projectRoot
-        return false
+        this.flushDue = true
+        if (this.hangs || !isOwn(e))
+          this.failedReports.set(e.id, { result, hung: this.hangs })
+        if (isOwn(e)) return 'own'
+        return result.answered ? 'others' : 'no_answer'
       }
+      if (e.body.kind !== 'compact' && !rememberStartHandoffs(e.body, result)) {
+        this.flushDue = true
+        return isOwn(e) ? 'own' : 'others'
+      }
+      const waits = this.waiting.get(e.id)
+      if (waits) waits.answer = result
       dropPendingSessionEvent(projectRoot, e.id, now, owned)
-      if (e.body.kind !== 'compact') rememberStartHandoffs(e.body, result)
     }
-    return true
+    return 'sent'
   }
 
   /** Bind the folder whose pending reports go out before the next call. */
   watchPendingSessionEvents(projectRoot: string): void {
-    this.pendingRoot = projectRoot
+    this.queueRoot = projectRoot
+    this.flushDue = true
   }
 
   async listToolNames(timeoutMs?: number): Promise<string[]> {
     const id = ++this.requestId
     const response = await this.post(buildToolsListRequest(id), timeoutMs)
     if (response.error)
-      throw new Error(
-        `[${response.error.code ?? '?'}] ${response.error.message ?? 'tools/list failed'}`
+      throw mcpError(
+        'tool_failed',
+        new Error(
+          `[${response.error.code ?? '?'}] ${response.error.message ?? 'tools/list failed'}`
+        )
       )
     return extractToolNames(response.result)
   }
 
   private async post(
     body: JsonRpcRequest,
-    timeoutMs = this.timeoutMs
+    timeoutMs = this.timeoutMs,
+    controller = new AbortController()
   ): Promise<JsonRpcResponse> {
     const effectiveTimeoutMs = wsEffectiveTimeoutMs(timeoutMs, this.timeoutMs)
-    const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs)
     try {
       const response = await fetch(this.endpoint, {
@@ -3700,12 +4153,28 @@ export class NeuroStrataMCPClient {
         body: JSON.stringify(body),
         signal: controller.signal
       })
+      this.hangs = false
       if (!response.ok)
-        throw new Error(`HTTP ${response.status} ${response.statusText}`)
+        throw mcpError(
+          response.status === 401 || response.status === 403
+            ? 'refused'
+            : 'no_answer',
+          new Error(`HTTP ${response.status} ${response.statusText}`)
+        )
       return (await response.json()) as JsonRpcResponse
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError')
-        throw new Error(`request timed out after ${effectiveTimeoutMs}ms`)
+      if (err instanceof Error && err.name === 'AbortError') {
+        this.hangs = true
+        throw mcpError(
+          'no_answer',
+          new Error(`request timed out after ${effectiveTimeoutMs}ms`)
+        )
+      }
+      if (err instanceof Error && mcpErrorKind(err) === undefined)
+        throw mcpError(
+          err instanceof SyntaxError ? 'malformed' : 'no_answer',
+          err
+        )
       throw err
     } finally {
       clearTimeout(timer)
@@ -4143,17 +4612,12 @@ export const WORKING_SET_SUMMARY_MAX_BYTES = 512
 /** The `ids:` manifest of a Golden Rules Not Shown line is one joined list, not
  *  one summary. It starts at the same 512-byte size as
  *  WORKING_SET_SUMMARY_MAX_BYTES but is a separate budget: changing the cap on
- *  a rule's text must not silently resize the id manifest (or the reverse). */
+ *  a working-set line must not silently resize the id manifest (or the
+ *  reverse). */
 export const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512
-/** A Golden Rule node keeps its whole text (rule 7760cf16): this bound only
- *  guards the state file; a rule over it is refused, never cut. */
-export const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES = 64 * 1024
 export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]'
 export const WORKING_SET_FRAME_CLOSE = '[NeuroStrata End Active Context]'
-/** What the frame limit leaves once 1,024 bytes are kept for the task header
- *  and the handoff line. Header values are bounded after escaping, so an
- *  escape-heavy header cannot spend the handoff's share of that reserve. */
-export const WORKING_SET_TIER0_MAX_BYTES = 3072
+const WORKING_SET_HEADING = '[NeuroStrata Working Set]\n'
 export const WORKING_SET_MAX_EDGES = 128
 export const WORKING_SET_STRIDE_MESSAGES = 8
 export const WORKING_SET_HOT_TAIL_MESSAGES = 12
@@ -4165,6 +4629,7 @@ export const WORKING_SET_STRIDE_MARKER =
 
 export type WorkingSetNodeKind =
   | 'task_header'
+  /** @deprecated Never used. */
   | 'golden_rule'
   | 'file'
   | 'symbol'
@@ -4286,14 +4751,17 @@ export interface ToolOutputDigest {
 }
 export interface WorkingSetState {
   version: 1
+  /** @deprecated Never set. */
+  golden_injected_fingerprint?: string
+  /** @deprecated Never set. */
+  golden_injected_mac?: string
   project_id: string
   namespace: string
   session_id: string
   epoch: number
   turn_seq: number
-  /** Retired rotation counter, kept so older session files still load. The
-   *  deferred Golden Rule window now follows the delivered rules mark
-   *  (`golden_injected_fingerprint`); nothing reads or advances this. */
+  /** Retired counter, kept so older session files still load; nothing reads
+   *  or advances it. */
   rule_window_seq: number
   active_turn_id: string | null
   recent_event_ids: string[]
@@ -4302,15 +4770,8 @@ export interface WorkingSetState {
   used_frame_bytes: number
   frame_fingerprint: string
   last_injected_fingerprint: string
-  /** sha of the Golden Rule lines last sent to the agent (empty fingerprint
-   *  when never sent); lets later frames omit an unchanged rules block. */
-  golden_injected_fingerprint: string
-  /** Keyed integrity of `golden_injected_fingerprint` (HMAC under the
-   *  project's injection key, bound to the session id). A mark without a
-   *  matching MAC is treated as never sent (F0587). Empty when unset. */
-  golden_injected_mac: string
-  /** sha of the exact text the injection gate last delivered, after any
-   *  omitted-rules re-render. Audit mark only: send decisions read
+  /** sha of the exact text the injection gate last delivered. Audit mark
+   *  only: send decisions read
    *  `last_injected_fingerprint` (F0524/F0591). Empty when never delivered. */
   last_delivered_fingerprint: string
   roots: WorkingSetNode[]
@@ -4321,11 +4782,12 @@ export interface WorkingSetState {
   tool_output_digests: ToolOutputDigest[]
 }
 export interface ActiveSessionState {
+  /** The daemon's copy, shown only while it gives no answer. */
+  golden_rules?: string[]
   namespace?: string
   session_id?: string
   task_id?: string
   status?: string
-  golden_rules?: string[]
   conceptual_bridges?: unknown[]
   subagent_prompt_injection?: string
   claude_session_dirs?: Record<string, string>
@@ -4342,7 +4804,6 @@ const HEX12 = /^[0-9a-f]{12}$/
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/u
 const NODE_KINDS = new Set<WorkingSetNodeKind>([
   'task_header',
-  'golden_rule',
   'file',
   'symbol',
   'memory',
@@ -4356,10 +4817,7 @@ const EXPAND_TOOLS = new Set([
   'neurostrata_related',
   'neurostrata_get_snapshot'
 ])
-const IMMORTAL_KINDS = new Set<WorkingSetNodeKind>([
-  'task_header',
-  'golden_rule'
-])
+const IMMORTAL_KINDS = new Set<WorkingSetNodeKind>(['task_header'])
 const PINNED_KINDS = new Set<WorkingSetNodeKind>(['file', 'symbol'])
 const YOUNG_KINDS = new Set<WorkingSetNodeKind>([
   'memory',
@@ -4381,8 +4839,6 @@ const STATE_KEYS = [
   'used_frame_bytes',
   'frame_fingerprint',
   'last_injected_fingerprint',
-  'golden_injected_fingerprint',
-  'golden_injected_mac',
   'last_delivered_fingerprint',
   'roots',
   'young_gen',
@@ -4518,15 +4974,8 @@ function wsTruncateUtf8(text: string, maxBytes: number): string {
   }
   return out
 }
-let wsShaCalls = 0
 function wsSha(text: string): string {
-  wsShaCalls++
   return createHash('sha256').update(text, 'utf8').digest('hex')
-}
-/** Test seam: how many working-set hashes have been taken so far, so a test
- *  measures the cursor search in hashes rather than in wall-clock time. */
-export function wsShaCallsForTesting(): number {
-  return wsShaCalls
 }
 function wsCanonicalProjectRoot(projectRoot: string): string | null {
   try {
@@ -4554,16 +5003,6 @@ export const __workingSetTest = {
   },
   truncateEscapedToken(text: string, maxBytes: number): string {
     return wsTruncateEscapedToken(text, maxBytes)
-  },
-  goldenMarkMac(
-    projectRoot: string,
-    sessionId: string,
-    golden: string
-  ): string {
-    return wsGoldenMarkMac(projectRoot, sessionId, golden)
-  },
-  injectionKeyPath(projectRoot: string): string {
-    return wsInjectionKeyPath(projectRoot)
   }
 }
 function wsScope(value: WorkingSetScope): WorkingSetScope | null {
@@ -4592,89 +5031,6 @@ function wsScope(value: WorkingSetScope): WorkingSetScope | null {
 function wsEmptyFingerprint(): string {
   return '0'.repeat(64)
 }
-/** The mark of a frame carrying no Golden Rules at all: an empty rule set. */
-function wsNoRulesFingerprint(): string {
-  return wsSha('')
-}
-
-const wsInjectionSecrets = new Map<string, string | null>()
-
-function wsInjectionKeyPath(projectRoot: string): string {
-  return join(projectRoot, '.NeuroStrata', 'injection.key')
-}
-
-/** The project's Golden Rule mark key: 32 random bytes, file mode 0600.
- *
- *  A persisted mark is trusted only with the MAC this key produces for the
- *  session (F0587), so a hand-written HEX64 mark cannot suppress the rules.
- *  This is keyed integrity, not authentication of the user: a process that
- *  runs as the same user and can read the project folder can read the key
- *  too. It binds a mark to one project and session (a copied mark fails) and
- *  it makes silent suppression impossible: a mark without provenance is
- *  named in a warning and the rules are sent again.
- */
-function wsInjectionSecret(projectRoot: string): string | null {
-  // `~/.NeuroStrata` belongs to SynapticMesh: never write a key there.
-  if (isHomeWithoutGit(projectRoot)) return null
-  const cached = wsInjectionSecrets.get(projectRoot)
-  if (cached !== undefined) return cached
-  const path = wsInjectionKeyPath(projectRoot)
-  const read = (): string | null => {
-    try {
-      const value = readFileSync(path, 'utf8').trim()
-      return HEX64.test(value) ? value : null
-    } catch {
-      return null
-    }
-  }
-  let secret = read()
-  if (secret === null) {
-    try {
-      mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-      const created = randomBytes(32).toString('hex')
-      writeFileSync(path, `${created}\n`, { mode: 0o600, flag: 'wx' })
-      secret = created
-    } catch {
-      // Another hook won the create race, or the folder is read-only.
-      secret = read()
-    }
-  }
-  if (secret !== null) {
-    try {
-      if ((statSync(path).mode & 0o777) !== 0o600) chmodSync(path, 0o600)
-    } catch {
-      // A mode we cannot tighten is reported by the missing provenance,
-      // never silently accepted.
-    }
-  }
-  wsInjectionSecrets.set(projectRoot, secret)
-  return secret
-}
-
-function wsGoldenMarkMac(
-  projectRoot: string,
-  sessionId: string,
-  golden: string
-): string {
-  const secret = wsInjectionSecret(projectRoot)
-  if (secret === null) return ''
-  return createHmac('sha256', Buffer.from(secret, 'hex'))
-    .update(`${sessionId}\n${golden}`)
-    .digest('hex')
-}
-
-/** Whether a persisted Golden mark carries a MAC this project and session
- *  produced. Both legs are HEX64, so a malformed mark never throws. */
-function wsGoldenMarkHasProvenance(
-  scope: WorkingSetScope,
-  mark: string,
-  mac: string
-): boolean {
-  if (!HEX64.test(mark) || !HEX64.test(mac)) return false
-  const expected = wsGoldenMarkMac(scope.projectRoot, scope.sessionId, mark)
-  if (!HEX64.test(expected)) return false
-  return timingSafeEqual(Buffer.from(mac, 'hex'), Buffer.from(expected, 'hex'))
-}
 /** Never let a stale snapshot's never-delivered sentinel erase a mark another
  *  writer already delivered: the file's mark is the newer one (F0523/F0586).
  *  A non-empty incoming mark always wins -- it names the current frame. */
@@ -4688,41 +5044,10 @@ function wsKeepDeliveredMark(
 }
 function wsMergeDeliveredMarks(
   next: WorkingSetState,
-  held: WorkingSetState,
-  options?: { keepHeldGolden?: boolean }
+  held: WorkingSetState
 ): WorkingSetState {
-  // The Golden Rule mark has one writer, persistInjectionMarks, on delivery.
-  // An ordinary state write carries the mark it loaded, which may be older
-  // than the one another hook delivered since: keep the file's mark and MAC,
-  // or the rule window rewinds.
-  if (options?.keepHeldGolden)
-    next = {
-      ...next,
-      golden_injected_fingerprint: held.golden_injected_fingerprint,
-      golden_injected_mac: held.golden_injected_mac
-    }
-  const golden = wsKeepDeliveredMark(
-    next.golden_injected_fingerprint,
-    held.golden_injected_fingerprint
-  )
-  // A stale snapshot can carry the same golden mark with no MAC (for example
-  // state written before the MAC existed); the held MAC for that exact mark
-  // is still the provenance, so keep it instead of erasing it.
-  const keepHeldMac =
-    next.golden_injected_mac === '' &&
-    golden === next.golden_injected_fingerprint &&
-    held.golden_injected_fingerprint === golden &&
-    HEX64.test(held.golden_injected_mac)
   return {
     ...next,
-    golden_injected_fingerprint: golden,
-    // The MAC names one mark: a kept mark keeps the MAC that came with it.
-    golden_injected_mac:
-      golden !== next.golden_injected_fingerprint
-        ? held.golden_injected_mac
-        : keepHeldMac
-          ? held.golden_injected_mac
-          : next.golden_injected_mac,
     last_injected_fingerprint: wsKeepDeliveredMark(
       next.last_injected_fingerprint,
       held.last_injected_fingerprint
@@ -4752,8 +5077,6 @@ function wsBlankState(scope: WorkingSetScope): WorkingSetState {
     used_frame_bytes: 0,
     frame_fingerprint: wsEmptyFingerprint(),
     last_injected_fingerprint: wsEmptyFingerprint(),
-    golden_injected_fingerprint: wsEmptyFingerprint(),
-    golden_injected_mac: '',
     last_delivered_fingerprint: '',
     roots: [],
     young_gen: [],
@@ -4903,13 +5226,7 @@ function wsValidateNode(
     return null
   if (
     !wsText(rec.label, 128, true) ||
-    !wsText(
-      rec.summary,
-      rec.kind === 'golden_rule'
-        ? WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES
-        : WORKING_SET_SUMMARY_MAX_BYTES,
-      true
-    )
+    !wsText(rec.summary, WORKING_SET_SUMMARY_MAX_BYTES, true)
   )
     return null
   const governing_ids = wsVisibleIds(rec.governing_ids)
@@ -5094,14 +5411,40 @@ function wsSameOrder<T>(
     if (compare(values[i], sorted[i]) !== 0) return false
   return true
 }
-/** `memory_type` of the Golden Rule copies an unreleased fork build fetched
- *  and stored; `wsValidateState` drops them. */
-const WS_LEGACY_LEFT_OUT_RULE = 'left_out_golden_rule'
+/** A copy of a saved record without what older plugins kept about Golden
+ *  Rules: delivery marks, rule nodes and the edges of those nodes. An older
+ *  plugin running beside this one can write them again, so every read drops
+ *  them, whatever they hold. */
+function wsWithoutStoredRules(
+  saved: Record<string, unknown>
+): Record<string, unknown> {
+  const rec = { ...saved }
+  delete rec.golden_injected_fingerprint
+  delete rec.golden_injected_mac
+  const ruleIds = new Set<unknown>()
+  for (const list of ['roots', 'evicted_stubs']) {
+    const nodes = rec[list]
+    if (!Array.isArray(nodes)) continue
+    rec[list] = nodes.filter((value) => {
+      const node = wsRecord(value)
+      if (node?.kind !== 'golden_rule') return true
+      ruleIds.add(node.id)
+      return false
+    })
+  }
+  if (ruleIds.size > 0 && Array.isArray(rec.edges))
+    rec.edges = rec.edges.filter((value) => {
+      const edge = wsRecord(value)
+      return !ruleIds.has(edge?.from) && !ruleIds.has(edge?.to)
+    })
+  return rec
+}
 function wsValidateState(
   value: unknown,
   scope: WorkingSetScope
 ): WorkingSetState | null {
-  const rec = wsRecord(value)
+  const saved = wsRecord(value)
+  const rec = saved && wsWithoutStoredRules(saved)
   if (
     !rec ||
     !wsExactKeys(
@@ -5110,17 +5453,9 @@ function wsValidateState(
         (key) =>
           key !== 'edges' &&
           key !== 'rule_window_seq' &&
-          key !== 'golden_injected_fingerprint' &&
-          key !== 'golden_injected_mac' &&
           key !== 'last_delivered_fingerprint'
       ),
-      [
-        'edges',
-        'rule_window_seq',
-        'golden_injected_fingerprint',
-        'golden_injected_mac',
-        'last_delivered_fingerprint'
-      ]
+      ['edges', 'rule_window_seq', 'last_delivered_fingerprint']
     )
   )
     return null
@@ -5135,9 +5470,7 @@ function wsValidateState(
   if (
     !wsU32(rec.turn_seq) ||
     (Object.hasOwn(rec, 'rule_window_seq') && !wsU32(rec.rule_window_seq)) ||
-    // The frame budget bounds the lines that are not rules; a whole Golden
-    // Rule may carry a frame past it (rule 7760cf16), and that frame's byte
-    // count must not make the state unsaveable.
+    // Not held to the frame budget: an older plugin's frame could pass it.
     !wsU32(rec.used_frame_bytes)
   )
     return null
@@ -5150,11 +5483,6 @@ function wsValidateState(
   if (
     !HEX64.test(rec.frame_fingerprint as string) ||
     !HEX64.test(rec.last_injected_fingerprint as string) ||
-    (Object.hasOwn(rec, 'golden_injected_fingerprint') &&
-      !HEX64.test(rec.golden_injected_fingerprint as string)) ||
-    (Object.hasOwn(rec, 'golden_injected_mac') &&
-      rec.golden_injected_mac !== '' &&
-      !HEX64.test(rec.golden_injected_mac as string)) ||
     (Object.hasOwn(rec, 'last_delivered_fingerprint') &&
       rec.last_delivered_fingerprint !== '' &&
       !HEX64.test(rec.last_delivered_fingerprint as string))
@@ -5197,26 +5525,10 @@ function wsValidateState(
     digests.some((digest) => digest === null)
   )
     return null
-  // A Golden Rule copy fetched by an unreleased build (memory_type
-  // `left_out_golden_rule`) is never a rule source: the plugin keeps no copy
-  // of a rule the daemon did not send (rule a11806d4), so loading drops it.
-  const legacyIds = new Set(
-    (roots as WorkingSetNode[])
-      .filter(
-        (node) =>
-          node.kind === 'golden_rule' &&
-          node.memory_type === WS_LEGACY_LEFT_OUT_RULE
-      )
-      .map((node) => node.id)
-  )
-  const rootNodes = (roots as WorkingSetNode[]).filter(
-    (node) => !legacyIds.has(node.id)
-  )
+  const rootNodes = roots as WorkingSetNode[]
   const youngNodes = young as WorkingSetNode[]
   const stubNodes = stubs as WorkingSetStub[]
-  const edgeNodes = (edges as WorkingSetEdge[]).filter(
-    (edge) => !legacyIds.has(edge.from) && !legacyIds.has(edge.to)
-  )
+  const edgeNodes = edges as WorkingSetEdge[]
   const toolStubNodes = toolStubs as ToolOutputStub[]
   const digestNodes = digests as ToolOutputDigest[]
   const allIds = [...rootNodes, ...youngNodes, ...stubNodes].map(
@@ -5308,10 +5620,6 @@ function wsValidateState(
     used_frame_bytes: rec.used_frame_bytes,
     frame_fingerprint: rec.frame_fingerprint as string,
     last_injected_fingerprint: rec.last_injected_fingerprint as string,
-    golden_injected_fingerprint:
-      (rec.golden_injected_fingerprint as string | undefined) ??
-      wsEmptyFingerprint(),
-    golden_injected_mac: (rec.golden_injected_mac as string | undefined) ?? '',
     last_delivered_fingerprint:
       (rec.last_delivered_fingerprint as string | undefined) ?? '',
     roots: rootNodes,
@@ -5357,8 +5665,6 @@ function wsAdoptPersistedWorkingSet(
   adopted.recent_event_ids = []
   adopted.frame_fingerprint = wsEmptyFingerprint()
   adopted.last_injected_fingerprint = wsEmptyFingerprint()
-  adopted.golden_injected_fingerprint = wsEmptyFingerprint()
-  adopted.golden_injected_mac = ''
   adopted.last_delivered_fingerprint = ''
   return adopted
 }
@@ -5514,13 +5820,25 @@ function wsRefusesStaleScope(
  *  messages only when it is continuing its own frame, never when it just took
  *  the shared slot over. */
 function wsHasOwnPersistedState(scope: WorkingSetScope): boolean {
+  return wsSlotOwner(scope) === scope.sessionId
+}
+
+/** The session whose working set is in this session's slot, if any. */
+function wsSlotOwner(scope: WorkingSetScope): string | undefined {
   const loaded = wsReadParent(scope)
-  if (loaded.status !== 'valid' || !loaded.parent) return false
+  if (loaded.status !== 'valid' || !loaded.parent) return undefined
   const raw = wsUsesOwnWorkingSetSlot(scope.sessionId)
     ? wsChildWorkingSetRaw(loaded.parent, scope.sessionId)
     : loaded.parent.working_set
-  const owner = wsRecord(raw)
-  return owner !== null && owner.session_id === scope.sessionId
+  return asString(wsRecord(raw)?.session_id)
+}
+
+/** Whether saving would only put an empty working set over another session's:
+ *  `frame` is this one's. */
+function wsLeavesSlotAlone(scope: WorkingSetScope, frame: string): boolean {
+  if (workingSetFrameHasContent(frame)) return false
+  const owner = wsSlotOwner(scope)
+  return owner !== undefined && owner !== scope.sessionId
 }
 function wsReadBounded(path: string): string | null {
   let fd: number | null = null
@@ -5759,7 +6077,7 @@ export async function persistWorkingSet(
         )
         if (held === null) return undefined
         wsSetChildWorkingSet(parent, scope.sessionId, {
-          ...wsMergeDeliveredMarks(state, held, { keepHeldGolden: true }),
+          ...wsMergeDeliveredMarks(state, held),
           tool_output_stubs: held.tool_output_stubs,
           tool_output_digests: held.tool_output_digests
         })
@@ -5773,7 +6091,7 @@ export async function persistWorkingSet(
       const held = wsWritableWorkingSet(sessionPath, scope, parent.working_set)
       if (held === null) return undefined
       parent.working_set = {
-        ...wsMergeDeliveredMarks(state, held, { keepHeldGolden: true }),
+        ...wsMergeDeliveredMarks(state, held),
         tool_output_stubs: held.tool_output_stubs,
         tool_output_digests: held.tool_output_digests
       }
@@ -6258,7 +6576,7 @@ function wsTouchNode(
       ? 'roots'
       : 'young_gen'
   const expand_tool =
-    touch.kind === 'task_header' || touch.kind === 'golden_rule'
+    touch.kind === 'task_header'
       ? 'neurostrata_get_snapshot'
       : touch.kind === 'file' || touch.kind === 'symbol'
         ? 'neurostrata_memories_for_file'
@@ -6330,8 +6648,6 @@ export async function advanceWorkingSetTurn(
     state.recent_event_ids = []
     state.frame_fingerprint = wsEmptyFingerprint()
     state.last_injected_fingerprint = wsEmptyFingerprint()
-    state.golden_injected_fingerprint = wsEmptyFingerprint()
-    state.golden_injected_mac = ''
     state.last_delivered_fingerprint = ''
     workingSetInjectionFingerprints.delete(workingSetInjectionKey(scope))
     for (const node of [...state.roots, ...state.young_gen])
@@ -6738,7 +7054,10 @@ function wsFitNodeLine(
   )
   return { line: wsRenderNodeLine(shortened, collection), node: shortened }
 }
-function wsGoldenProjection(node: WorkingSetNode, summary: string): string {
+function wsGoldenProjection(
+  node: Pick<WorkingSetNode, 'id'>,
+  summary: string
+): string {
   return `  - ${wsEscapeFrameToken(node.id)} | ${wsEscapeFrameToken(summary)}\n`
 }
 
@@ -6764,30 +7083,25 @@ function wsHandoffLine(activeSession: Record<string, unknown>, maxBytes = WORKIN
 }
 
 /** Render one bounded, marker-safe frame; state nodes are never demoted here.
- *
- *  `rulesSent` is the Golden Rule mark the caller has verified as delivered
- *  (its MAC checked, see `wsTrustedRulesMark`); it picks the next window of
- *  rules that do not fit. Leave it out, or pass '' at a session start, and
- *  the window starts at the list head.
- */
+ *  The Golden Rules are a block of their own, never part of it. */
 export function renderWorkingSetFrame(
   state: WorkingSetState,
   activeSession: Record<string, unknown>,
-  options?: { omitGoldenRules?: boolean; rulesSent?: string }
+  /** @deprecated Without effect: a frame holds no rules. */
+  _options?: { omitGoldenRules?: boolean; rulesSent?: string }
 ): {
   text: string
   usedBytes: number
   fingerprint: string
+  /** @deprecated Always empty. */
   goldenFingerprint: string
-  /** Which Golden Rule rendering arm produced the frame: a test-visible
-   *  marker so a branch is asserted, never inferred from its output. */
+  /** @deprecated Always `none`. */
   goldenBranch: 'none' | 'full' | 'partial'
 } {
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
   const handoff = wsHandoffLine(activeSession)
-  const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
-  const workingHeading = '[NeuroStrata Working Set]\n'
+  const workingHeading = WORKING_SET_HEADING
   const roots = [...state.roots].sort((a, b) =>
     wsNodeCompare(a, b, wsNodeTier(a, 'roots'), wsNodeTier(b, 'roots'))
   )
@@ -6801,14 +7115,7 @@ export function renderWorkingSetFrame(
     (sum, line) => sum + Buffer.byteLength(line),
     0
   )
-  const baseBytes = Buffer.byteLength(
-    header + handoff + goldenHeading + workingHeading + close
-  )
-  const window = wsDecideRuleWindow({
-    ...wsRuleSet(state, activeSession),
-    sent: options?.rulesSent ?? '',
-    room: WORKING_SET_MAX_FRAME_BYTES - baseBytes - taskHeaderBytes
-  })
+  const baseBytes = Buffer.byteLength(header + handoff + workingHeading + close)
   const workingLines: string[] = [...taskHeaders]
   const candidates: Array<{
     line: string
@@ -6834,13 +7141,7 @@ export function renderWorkingSetFrame(
       .sort(wsToolCompare)
       .map((stub) => ({ line: `[ToolStub] ${stub.pointer}\n` }))
   ]
-  // A window of rules may take the whole frame, or more (a rule is never
-  // cut to fit): the working lines get only what is left. A frame that
-  // omits the rules charges only what it sends.
-  let used =
-    (options?.omitGoldenRules
-      ? baseBytes - Buffer.byteLength(goldenHeading)
-      : baseBytes + Buffer.byteLength(window.body)) + taskHeaderBytes
+  let used = baseBytes + taskHeaderBytes
   for (const candidate of candidates) {
     // baseBytes already carries the frame close: charging it again per
     // candidate would defer a line that exactly fits the budget.
@@ -6861,110 +7162,19 @@ export function renderWorkingSetFrame(
       used += Buffer.byteLength(candidate.line)
     }
   }
-  // A heading over an empty rule section would name rules that are not there
-  // (F0599): the heading exists only when a rule line does.
-  const golden = window.body === '' ? '' : goldenHeading + window.body
-  let assemble = (rules: string): string =>
-    header + handoff + rules + workingHeading + workingLines.join('') + close
-  // Oversize fallback, for the parts that are not rules only: when the task
-  // headers alone overflow the frame they are dropped for this frame. The
-  // rules are never dropped or cut to make room (rule 7760cf16).
-  if (
-    Buffer.byteLength(header + handoff + workingHeading + close) +
-      taskHeaderBytes >
-    WORKING_SET_MAX_FRAME_BYTES
-  )
-    assemble = (rules: string): string =>
-      `${WORKING_SET_FRAME_OPEN}\n${handoff}${rules}${workingHeading}${close}`
-  const text = options?.omitGoldenRules ? assemble('') : assemble(golden)
+  // When the task headers alone overflow the frame they are dropped for this
+  // frame.
+  const text =
+    baseBytes + taskHeaderBytes > WORKING_SET_MAX_FRAME_BYTES
+      ? `${WORKING_SET_FRAME_OPEN}\n${handoff}${workingHeading}${close}`
+      : header + handoff + workingHeading + workingLines.join('') + close
   return {
     text,
     usedBytes: Buffer.byteLength(text),
-    // A lean render keeps the full frame's fingerprint (#670): the frame's
-    // identity does not change because its delivered rules are left out.
-    // The lean frame's working lines may use the rules' room, so the full
-    // frame is rendered on its own rather than rebuilt from those lines.
-    // The injection gate records wsSha of the lean text it actually sends.
-    fingerprint: options?.omitGoldenRules
-      ? renderWorkingSetFrame(state, activeSession, {
-          rulesSent: options.rulesSent
-        }).fingerprint
-      : wsSha(text),
-    goldenFingerprint: window.fingerprint,
-    goldenBranch: window.branch
+    fingerprint: wsSha(text),
+    goldenFingerprint: '',
+    goldenBranch: 'none'
   }
-}
-
-/** One Golden Rule as a frame sees it. `id` is the frame id; `key` is the
- *  memory id the rule's text names (the session file writes a rule as
- *  `[<type>] <memory id>: <text>`), which a Not Shown line lists and which
- *  the session file's left-out ids name. */
-type WsGoldenRuleRef = { id: string; summary: string; key?: string }
-
-// The daemon's notice for rules the session file left out:
-// `(+N more Golden Rules: ids a, b[, ...]; call neurostrata_get_snapshot)`,
-// or without `ids ...; ` when no id fits. A notice the daemon had to cut to
-// its budget still starts with the count.
-const WS_SESSION_MORE_NOTICE =
-  /^\(\+(\d{1,9}) more Golden Rules: (?:ids (.*?); )?call neurostrata_get_snapshot\)$/u
-const WS_SESSION_MORE_PREFIX = /^\(\+(\d{1,9}) more Golden Rules:/u
-// An older daemon's ids line, written beside the `(+N more ...)` pointer:
-// `(Golden Rules not shown: a, b[, ...])`. A file written by it may still be
-// on disk, so its ids are read as left-out ids, never as a rule.
-const WS_SESSION_LEGACY_IDS = /^\(Golden Rules not shown: (.*)\)$/u
-const WS_RULE_LINE_KEY = /^\[[a-z_]+\] (\S+?): /u
-
-function wsRuleLineKey(summary: string): string | undefined {
-  return WS_RULE_LINE_KEY.exec(summary)?.[1]
-}
-
-/** What the session file's `golden_rules` list says: whole rules packed, ids left out, and unnamed count. Notice line is never a rule. */
-// prettier-ignore
-function wsSessionRules(activeSession: Record<string, unknown>): {
-  present: boolean; packed: WsGoldenRuleRef[]; leftOutIds: string[]; unnamed: number
-} {
-  const packed: WsGoldenRuleRef[] = []
-  const leftOutIds: string[] = []
-  let present = false, more = 0, capped = false
-  const pushIds = (rawIds: string) => {
-    for (const raw of rawIds.split(', ')) {
-      const id = raw.trim()
-      if (id === '...') capped = true
-      else if (id !== '' && !leftOutIds.includes(id)) leftOutIds.push(id)
-    }
-  }
-  if (!Array.isArray(activeSession.golden_rules)) return { present, packed, leftOutIds, unnamed: 0 }
-  for (const value of activeSession.golden_rules) {
-    if (typeof value !== 'string' || value.trim() === '') continue
-    present = true
-    const text = wsNormalizedText(value).trim()
-    const notice = WS_SESSION_MORE_NOTICE.exec(text)
-    if (notice) { more += Number(notice[1]); pushIds(notice[2] ?? ''); continue }
-    const legacy = WS_SESSION_LEGACY_IDS.exec(text)
-    if (legacy) { pushIds(legacy[1] ?? ''); continue }
-    const cut = WS_SESSION_MORE_PREFIX.exec(text)
-    if (cut) { more += Number(cut[1]); capped = true; continue }
-    const key = wsRuleLineKey(text)
-    packed.push({ id: `rule:${wsSha(text)}`, summary: text, ...(key ? { key } : {}) })
-  }
-  return { present, packed, leftOutIds, unnamed: Math.max(more - leftOutIds.length, capped ? 1 : 0) }
-}
-
-/** One list of Golden Rules every frame renders. Session file is source: whole rules in order; left-out rules become unresolved pointers (no daemon-unsent copy). */
-// prettier-ignore
-function wsRuleSet(state: WorkingSetState, activeSession: Record<string, unknown>): { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number } {
-  const stored: WsGoldenRuleRef[] = state.roots.filter((node) => node.kind === 'golden_rule').map((node) => {
-    const key = wsRuleLineKey(node.summary); return { id: node.id, summary: node.summary, ...(key ? { key } : {}) }
-  })
-  const session = wsSessionRules(activeSession)
-  if (!session.present) return { rules: stored, unresolved: [], unnamed: 0 }
-  const rules = [...session.packed]
-  const seen = new Set(rules.map((rule) => rule.key ?? rule.id))
-  const texts = new Set(rules.map((rule) => rule.summary))
-  const unresolved: string[] = []
-  for (const id of session.leftOutIds) { if (seen.has(id)) continue; seen.add(id); unresolved.push(id) }
-  for (const rule of stored) if (!seen.has(rule.key ?? rule.id) && !texts.has(rule.summary)) { seen.add(rule.key ?? rule.id); rules.push(rule) }
-  return { rules, unresolved, unnamed: session.unnamed }
 }
 
 /** One id in a Not Shown manifest: comma and pipe are manifest delimiters, escaped with frame tokens. */
@@ -6975,172 +7185,48 @@ function wsEscapeManifestId(value: string): string {
 const WS_RULES_NOT_SHOWN_TAG = '[NeuroStrata Golden Rules Not Shown]'
 /** Left-out Golden Rule pointer: snapshot returns every rule whole (id alone doesn't identify namespace). */
 const WS_RULES_EXPAND_TOOL = 'neurostrata_get_snapshot'
-/** Names Golden Rules a frame does not show whole. count may exceed rules given; ids bounded by GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES. */
-// prettier-ignore
-function wsRulesNotShownLine(rules: Iterable<WsGoldenRuleRef>, count: number): string {
-  const ids: string[] = []
-  let capped = false, i = 0
-  for (const rule of rules) {
-    if (i >= count || capped) break
-    const token = wsEscapeManifestId((rule.key ?? wsRuleLineKey(rule.summary)) ?? rule.id)
-    const suffix = i < count - 1 ? ',...' : '' // reserve marker so capped manifest stays in cap
-    if (Buffer.byteLength([...ids, token].join(',') + suffix) > GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES) { capped = true; break }
-    ids.push(token); i++
-  }
-  if (i < count) capped = true
-  if (capped) ids.push('...')
-  return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${ids.join(',')} | expand:${WS_RULES_EXPAND_TOOL}\n`
-}
-
-/** One window of Golden Rules: the text a frame carries for them and the
- *  mark the injection gate records once it is delivered. */
-export interface WsRuleWindow {
-  body: string
-  fingerprint: string
-  branch: 'none' | 'full' | 'partial'
-  /** Index of the window's first rule. */
-  start: number
-  /** How many rules it shows whole, from `start` on, wrapping. */
-  shown: number
-}
-
-/** Decide which Golden Rules a frame shows. Invariants: Whole (never cut), Named (not-shown line), Progress (lead whole rule; next window after delivered; rests at last; wrap when host has no compaction), Change (mark covers full text+missing ids), Cursor (verified sent or ''), Distinct (different lead rules => different text). */
-/** Rule lines of a window and digest every window mark hashes (whole rules => digest is hash of rule lines alone). */
-// prettier-ignore
-function wsRuleWindowLines(input: { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number }): { lines: string[]; digest: string } {
-  const lines = input.rules.map((rule) => wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary))
-  const digest = wsSha(lines.join('') + (input.unresolved.length + input.unnamed > 0
-    ? `[unresolved] ${input.unresolved.map(wsEscapeManifestId).join(',')} unnamed=${input.unnamed}\n` : ''))
-  return { lines, digest }
-}
-/** Whether mark is the last-window mark of these rules (where windows rest). */
-// prettier-ignore
-function wsRuleMarkRests(input: { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number }, mark: string): boolean {
-  const { digest } = wsRuleWindowLines(input)
-  for (let at = 0; at < input.rules.length; at++) if (wsSha(`[window] rest=${at}\n${digest}`) === mark) return true
-  return false
-}
-
-// prettier-ignore
-export function wsDecideRuleWindow(input: {
-  rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number; sent: string; room: number
-}): WsRuleWindow {
-  const { rules, unnamed } = input
-  const missing: WsGoldenRuleRef[] = input.unresolved.map((id) => ({ id, summary: '', key: id }))
-  const n = rules.length
-  if (n === 0 && missing.length === 0 && unnamed === 0)
-    return { body: '', fingerprint: wsNoRulesFingerprint(), branch: 'none', start: 0, shown: 0 }
-  const { lines, digest } = wsRuleWindowLines(input)
-  const notice = (rest: WsGoldenRuleRef[]): string => rest.length + unnamed > 0 ? wsRulesNotShownLine(rest, rest.length + unnamed) : ''
-  const full = lines.join('') + notice(missing)
-  if (n === 0 || Buffer.byteLength(full) <= input.room)
-    return { body: full, fingerprint: digest, branch: 'full', start: 0, shown: n }
-  const lineBytes = lines.map((line) => Buffer.byteLength(line))
-  const noticeBytesAt = (at: number, k: number): number =>
-    Buffer.byteLength(notice([...Array.from({ length: n - k }, (_, j) => rules[(at + k + j) % n]), ...missing]))
-  const shownAt = (at: number): number => {
-    let used = lineBytes[at], k = 1
-    for (; k < n; k++) {
-      const i = (at + k) % n
-      if (used + lineBytes[i] + noticeBytesAt(at, k + 1) > input.room) break
-      used += lineBytes[i]
-    }
-    return k
-  }
-  const markOf = (at: number, next: number): string =>
-    wsSha(next >= n ? `[window] rest=${at}\n${digest}` : `[window] next=${next}\n${digest}`)
-  let start = 0
-  if (HEX64.test(input.sent))
-    for (let at = 0; at < n; at++) {
-      if ((at > 0 && markOf(0, at) === input.sent) || markOf(at, n) === input.sent) { start = at; break }
-    }
-  const shown = shownAt(start)
-  const order = Array.from({ length: n }, (_, k) => (start + k) % n)
-  const rest = order.slice(shown).map((i) => rules[i])
-  return {
-    body: order.slice(0, shown).map((i) => lines[i]).join('') + notice([...rest, ...missing]),
-    fingerprint: markOf(start, Math.min(start + shown, n)),
-    branch: 'partial', start, shown
-  }
-}
-
-/** Test seam: the window of rules a frame with `room` bytes for them gets. */
-// prettier-ignore
-export function renderRuleWindowForTesting(state: WorkingSetState, activeSession: Record<string, unknown>, room: number, sent = ''): WsRuleWindow {
-  return wsDecideRuleWindow({ ...wsRuleSet(state, activeSession), sent, room })
-}
-
-/** The delivered Golden Rule mark, when its MAC proves this project and
- *  session wrote it; '' otherwise. Only a trusted mark may move the window
- *  of rules, or a planted mark could skip windows never delivered. */
-function wsTrustedRulesMark(
-  scope: WorkingSetScope,
-  state: WorkingSetState
+/** Names Golden Rules a block does not show whole. `count` may exceed the ids
+ *  given; the ids are bounded by GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES. */
+function wsRulesNotShownLine(
+  ids: string[],
+  count: number,
+  how = `expand:${WS_RULES_EXPAND_TOOL}`
 ): string {
-  return wsGoldenMarkHasProvenance(
-    scope,
-    state.golden_injected_fingerprint,
-    state.golden_injected_mac
-  )
-    ? state.golden_injected_fingerprint
-    : ''
-}
-
-/** Tier 0: immortal Golden Rules only; whole, in list order, no byte cap (byte-identical prefix for prompt cache). */
-// prettier-ignore
-export function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
-  text: string; usedBytes: number; fingerprint: string; goldenFingerprint: string; rulesLeftOut: boolean
-} {
-  const parent = wsRecord(activeSession) ?? {}
-  const ruleSet = wsRuleSet(state, parent)
-  const window = wsDecideRuleWindow({ ...ruleSet, sent: '', room: Number.POSITIVE_INFINITY })
-  const text = `${WORKING_SET_TIER0_OPEN}\n` + window.body + `${WORKING_SET_TIER0_CLOSE}\n`
-  return {
-    text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text),
-    goldenFingerprint: window.branch === 'none' ? wsSha('') : window.fingerprint,
-    rulesLeftOut: ruleSet.unresolved.length + ruleSet.unnamed > 0
+  const tokens: string[] = []
+  for (const id of ids.slice(0, count)) {
+    const token = wsEscapeManifestId(id)
+    // Room for the marker, so that a capped manifest stays inside the cap.
+    const suffix = tokens.length < count - 1 ? ',...' : ''
+    if (
+      Buffer.byteLength([...tokens, token].join(',') + suffix) >
+      GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES
+    )
+      break
+    tokens.push(token)
   }
+  if (tokens.length < count) tokens.push('...')
+  return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${tokens.join(',')} | ${how}\n`
 }
 
-/** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
+/** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0.
+ *  The Golden Rules are a block of their own, outside this budget. */
 export function renderWorkingSetDeltaFrame(
   state: WorkingSetState,
   activeSession?: ActiveSessionState | null,
+  /** `omitImmortalRules` is deprecated and without effect. */
   options?: { omitImmortalRules?: boolean; maxBytes?: number }
 ): { text: string; usedBytes: number; fingerprint: string } {
   const parent = wsRecord(activeSession) ?? {}
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
-  // The handoff goes here, not in tier 0: it has its own size limit, so it
-  // takes room from the roots and stubs below, never from the Golden Rules.
   const handoff = wsHandoffLine(parent)
-  // Tier 0 has no cap for rules (they are never cut or left out): only its
-  // documented 3,072-byte share is charged here, so a long rule list never
-  // starves the task header and handoff of their 1,024 bytes.
-  const tier0Bytes = Math.min(
-    renderWorkingSetTier0Prefix(state, activeSession).usedBytes,
-    WORKING_SET_TIER0_MAX_BYTES
-  )
-  const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes)
   const budget = Math.min(
-    wsU32(options?.maxBytes) ? (options!.maxBytes as number) : maxAllowed,
-    maxAllowed
+    wsU32(options?.maxBytes)
+      ? (options!.maxBytes as number)
+      : WORKING_SET_MAX_FRAME_BYTES,
+    WORKING_SET_MAX_FRAME_BYTES
   )
-  const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
-  const workingHeading = '[NeuroStrata Working Set]\n'
-  // Every rule whole, the ones without text named: a budget bounds the lines
-  // that are not rules, never the rules (rule 7760cf16).
-  const goldenBody = options?.omitImmortalRules
-    ? ''
-    : wsDecideRuleWindow({
-        ...wsRuleSet(state, parent),
-        sent: '',
-        room: Number.POSITIVE_INFINITY
-      }).body
-  const goldenText = goldenBody === '' ? '' : goldenHeading + goldenBody
-  const goldenBytes = Buffer.byteLength(goldenText)
-  const baseBytes =
-    Buffer.byteLength(header + handoff + workingHeading + close) + goldenBytes
+  const workingHeading = WORKING_SET_HEADING
   const candidates: string[] = [
     ...state.roots
       .filter((node) => !IMMORTAL_KINDS.has(node.kind))
@@ -7159,63 +7245,45 @@ export function renderWorkingSetDeltaFrame(
       .sort((a, b) => wsToolCompare(a, b))
       .map((stub) => `[ToolStub] ${stub.pointer}\n`)
   ]
-  // baseBytes already carries the frame close: charging it again per
+  // The base already carries the frame close: charging it again per
   // candidate would defer a line that exactly fits the budget.
-  let used = baseBytes
+  let used = Buffer.byteLength(header + handoff + workingHeading + close)
   const workingLines: string[] = []
   for (const line of candidates) {
-    if (used + Buffer.byteLength(line) > budget + goldenBytes) continue
+    if (used + Buffer.byteLength(line) > budget) continue
     workingLines.push(line)
     used += Buffer.byteLength(line)
   }
-  let text =
-    header +
-    handoff +
-    goldenText +
-    workingHeading +
-    workingLines.join('') +
-    close
-  if (Buffer.byteLength(text) - goldenBytes > budget) {
-    // Oversize fallback: the working lines are what get dropped, never a
-    // rule. The task header and the handoff keep their documented share:
+  let text = header + handoff + workingHeading + workingLines.join('') + close
+  if (Buffer.byteLength(text) > budget) {
+    // Oversize fallback: the working lines are what get dropped. The task
+    // header and the handoff keep their documented share:
     // keep as much of the handoff as the budget leaves instead of dropping
     // it whole.
     const fixed = header + workingHeading + close
     const handoffPrefix = '[NeuroStrata Handoff] '
-    // The handoff is one bounded line: even when an explicit maxBytes leaves
-    // more room than the frame normally does, it never grows past its own
-    // WORKING_SET_SUMMARY_MAX_BYTES contract.
-    const room = Math.min(
-      WORKING_SET_SUMMARY_MAX_BYTES,
+    const room =
       budget - Buffer.byteLength(fixed) - Buffer.byteLength(handoffPrefix) - 1
-    )
     const keptHandoff = room > 0 ? wsHandoffLine(parent, room) : ''
-    text = header + keptHandoff + goldenText + workingHeading + close
-    if (Buffer.byteLength(text) - goldenBytes > budget)
-      text =
-        goldenText === ''
-          ? wsTruncateUtf8(fixed, budget)
-          : header + goldenText + workingHeading + close
+    text = header + keptHandoff + workingHeading + close
+    if (Buffer.byteLength(text) > budget) text = wsTruncateUtf8(fixed, budget)
   }
   return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
 }
 
-/** Deterministic compaction checkpoint; replaces a lossy host LLM summary. */
+/** Deterministic compaction checkpoint; replaces a lossy host LLM summary. It
+ *  carries no Golden Rules: a copy here would outlive a correction, and the
+ *  next model call brings the current list. */
 // prettier-ignore
 export function renderWorkingSetCompactionSummary(state: WorkingSetState, activeSession?: ActiveSessionState | null): string {
   const parent = wsRecord(activeSession) ?? {}
-  const { rules, unresolved, unnamed } = wsRuleSet(state, parent)
-  // Rules stay whole (rule 7760cf16); only the rest is bounded. A rule known only by id is named.
-  const ruleLines = rules.map((rule) => `[Rules] ${rule.id} ${rule.summary}`)
-  if (unresolved.length + unnamed > 0)
-    ruleLines.push(`[Rules] ${wsRulesNotShownLine(unresolved.map((id) => ({ id, summary: '', key: id })), unresolved.length + unnamed).trimEnd()}`)
   const lines = [
     `[Task] ${asString(parent.task_id ?? parent.active_task_id) ?? '-'} ${asString(parent.status) ?? '-'}`,
     `[Roots] ${state.roots.filter((node) => !IMMORTAL_KINDS.has(node.kind)).map((node) => node.id).join(',')}`,
     `[Edges] ${state.edges.map((edge) => `${edge.from} -${edge.kind}-> ${edge.to}`).join(',')}`,
     `[Restore] stubs=${state.evicted_stubs.length + state.tool_output_stubs.length} heap=LadybugDB`
   ]
-  return ['[NeuroStrata Compaction Summary]', ...ruleLines, wsTruncateUtf8(lines.join('\n'), WORKING_SET_SUMMARY_MAX_BYTES), WORKING_SET_FRAME_CLOSE].join('\n')
+  return ['[NeuroStrata Compaction Summary]', wsTruncateUtf8(lines.join('\n'), WORKING_SET_SUMMARY_MAX_BYTES), WORKING_SET_FRAME_CLOSE].join('\n')
 }
 
 function wsPartText(value: unknown): string {
@@ -7335,58 +7403,48 @@ function wsIsOwnMessage(value: unknown): boolean {
   )
 }
 
-/** Append the immutable-prefix system part, or replace the one added before. */
+function wsOwnPart(text: string): object {
+  return { type: 'text', text, metadata: { [WS_OWN_PART_KEY]: true } }
+}
+
+/** Append a system part of the plugin's own, or replace the one added before.
+ *  `marker` starts its text; without it the text is a Golden Rules block. */
 export function upsertWorkingSetSystemPrefix(
   system: unknown[],
-  tier0Text: string,
+  text: string,
   marker: string = WORKING_SET_TIER0_OPEN
 ): boolean {
   if (!Array.isArray(system)) return false
-  const isOwnTagged = (value: unknown) =>
-    wsIsOwnPart(value) && wsPartText(value).startsWith(marker)
-  const isLegacyOwn = (value: unknown) => {
-    if (wsIsOwnPart(value)) return false
-    const t = wsPartText(value)
-    if (!t.startsWith(marker)) return false
-    // Sweep only exact legacy plugin-owned tier0 blocks (open+close, no host tail).
-    if (marker === WORKING_SET_TIER0_OPEN) {
-      const trimmed = t.trimEnd()
-      return (
-        trimmed.endsWith(WORKING_SET_TIER0_CLOSE) &&
-        t.indexOf(WORKING_SET_TIER0_CLOSE) ===
-          t.lastIndexOf(WORKING_SET_TIER0_CLOSE)
-      )
-    }
-    return false
-  }
-  const taggedIndex = system.findIndex(isOwnTagged)
-  const legacyIndexes: number[] = []
-  for (let i = 0; i < system.length; i++) {
-    if (i !== taggedIndex && isLegacyOwn(system[i])) legacyIndexes.push(i)
-  }
-  if (
-    taggedIndex !== -1 &&
-    wsPartText(system[taggedIndex]) === tier0Text &&
-    legacyIndexes.length === 0
+  if (marker === WORKING_SET_TIER0_OPEN) return upsertRulesPart(system, text)
+  const own = system.findIndex(
+    (value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker)
   )
-    return false
-  const part = {
-    type: 'text',
-    text: tier0Text,
-    metadata: { [WS_OWN_PART_KEY]: true }
+  if (own === -1) system.push(wsOwnPart(text))
+  else if (wsPartText(system[own]) === text) return false
+  else system[own] = wsOwnPart(text)
+  return true
+}
+
+/** The rules block in a host's system list. A part the plugin did not tag is
+ *  its own only when it is nothing but complete blocks (an older plugin added
+ *  it so); a block quoted inside host text is the host's. */
+function upsertRulesPart(system: unknown[], block: string): boolean {
+  let placed = false
+  let changed = false
+  for (let i = 0; i < system.length; i++) {
+    const old = wsPartText(system[i])
+    const rest = wsReplaceRulesBlock(old, '')
+    const tagged = wsIsOwnPart(system[i])
+    if (!rest.found || (!tagged && rest.text.trim() !== '')) continue
+    const text = placed ? rest.text : wsReplaceRulesBlock(old, block).text
+    placed = true
+    if (tagged && text === old) continue
+    changed = true
+    if (text.trim() === '') system.splice(i--, 1)
+    else system[i] = wsOwnPart(text)
   }
-  if (taggedIndex !== -1) {
-    system[taggedIndex] = part
-  } else if (legacyIndexes.length > 0) {
-    const firstLegacy = legacyIndexes.shift() as number
-    system[firstLegacy] = part
-  } else {
-    system.push(part)
-    return true
-  }
-  for (let j = legacyIndexes.length - 1; j >= 0; j--) {
-    system.splice(legacyIndexes[j] as number, 1)
-  }
+  if (placed || block === '') return changed
+  system.push(wsOwnPart(block))
   return true
 }
 
@@ -7412,150 +7470,169 @@ export function upsertWorkingSetMessageTailDelta(
   return true
 }
 
-function wsRegex(pattern: RegExp): RegExp {
-  return new RegExp(pattern.source, 'g')
-}
-function wsReplaceCompleteFrames(
+/** Puts `block` in place of the first complete block between `open` and
+ *  `close` and removes any further one. Only whole marker lines bound a block
+ *  (a frame's first line goes on after its marker), and it starts at the last
+ *  opening one before its end, so host text after a stray opening marker is
+ *  never taken with it. */
+function wsReplaceOwnBlocks(
   text: string,
-  replacement: string
+  open: string,
+  close: string,
+  block: string
 ): { text: string; found: boolean } {
-  const openTag = '[NeuroStrata Active Context]'
-  const closeTag = '[NeuroStrata End Active Context]'
-  const result: string[] = []
-  let i = 0
+  let out = ''
+  let copied = 0
   let found = false
-  while (i < text.length) {
-    const openIdx = text.indexOf(openTag, i)
-    if (openIdx === -1) {
-      result.push(text.slice(i))
-      break
-    }
-    const afterOpen = text.slice(openIdx + openTag.length)
-    const closeIdx = afterOpen.indexOf(closeTag)
-    if (closeIdx === -1) {
-      result.push(text.slice(i))
-      break
-    }
-    const frameEnd = openIdx + openTag.length + closeIdx + closeTag.length
-    const afterClose = text.slice(frameEnd)
-    const newlineMatch = afterClose.match(/^\r?\n/)
-    const newlineLen = newlineMatch ? newlineMatch[0].length : 0
-    result.push(text.slice(i, openIdx))
-    result.push(replacement)
-    found = true
-    i = frameEnd + newlineLen
-  }
-  return { text: result.join(''), found }
-}
-
-function wsStripFrames(text: string): { text: string; found: boolean } {
-  const replaced = wsReplaceCompleteFrames(text, '')
-  if (!replaced.found) return { text: replaced.text, found: false }
-  const legacyOpen = '[NeuroStrata '
-  let i = 0
-  const legacyLines: string[] = []
-  while (i < replaced.text.length) {
-    const openIdx = replaced.text.indexOf(legacyOpen, i)
-    if (openIdx === -1) {
-      legacyLines.push(replaced.text.slice(i))
-      break
-    }
-    const afterOpen = replaced.text.slice(openIdx + legacyOpen.length)
-    const closeBrIdx = afterOpen.indexOf(']')
-    if (closeBrIdx === -1) {
-      legacyLines.push(replaced.text.slice(i))
-      break
-    }
-    const header = replaced.text.slice(
-      openIdx,
-      openIdx + legacyOpen.length + closeBrIdx + 1
+  let from = 0
+  for (;;) {
+    const closeAt = text.indexOf(close, from)
+    if (closeAt === -1) break
+    const openIn = text.slice(from, closeAt).lastIndexOf(open)
+    const openAt = from + openIn
+    from = closeAt + close.length
+    const lineEnd = /^(?:\r?\n|$)/u.exec(text.slice(from, from + 2))
+    if (openIn === -1 || !lineEnd || text[closeAt - 1] !== '\n') continue
+    if (openAt > 0 && text[openAt - 1] !== '\n') continue
+    if (
+      open === WORKING_SET_TIER0_OPEN &&
+      !/^\r?\n/u.test(text.slice(openAt + open.length, closeAt))
     )
-    const afterCloseBr = replaced.text.slice(
-      openIdx + legacyOpen.length + closeBrIdx + 1
-    )
-    if (afterCloseBr.startsWith('\n') || afterCloseBr === '') {
-      legacyLines.push(header)
-      i = openIdx + legacyOpen.length + closeBrIdx + 1
-      if (replaced.text[i] === '\n') i++
       continue
-    }
-    const nextOpen = replaced.text.indexOf(legacyOpen, openIdx + 1)
-    const nextEnd = replaced.text.indexOf('\n', openIdx)
-    const endIdx =
-      nextOpen === -1
-        ? nextEnd === -1
-          ? replaced.text.length
-          : nextEnd
-        : Math.min(nextOpen, nextEnd)
-    legacyLines.push('')
-    i = endIdx
+    out += text.slice(copied, openAt)
+    // The block ends as the one before it did, so an unchanged one is
+    // recognized after a host trimmed it.
+    if (!found && block !== '') out += block.replace(/\n$/u, '') + lineEnd[0]
+    found = true
+    from += lineEnd[0].length
+    copied = from
   }
-  const found = replaced.found || legacyLines.some((l) => l !== '')
-  return { text: legacyLines.join('\n'), found }
+  return { text: out + text.slice(copied), found }
+}
+function wsReplaceRulesBlock(
+  text: string,
+  block: string
+): { text: string; found: boolean } {
+  return wsReplaceOwnBlocks(
+    text,
+    WORKING_SET_TIER0_OPEN,
+    WORKING_SET_TIER0_CLOSE,
+    block
+  )
 }
 
-/** Upsert one mutable frame using context[], content, then additionalContext. */
-export function upsertWorkingSetFrame(sink: unknown, frame: string): boolean {
+/** Upserts one block using context[], content, then additionalContext; an
+ *  empty block removes the one that is there. */
+function wsUpsertOwnBlock(
+  sink: unknown,
+  open: string,
+  close: string,
+  block: string
+): boolean {
   const rec = wsRecord(sink)
   if (!rec) return false
   if (Array.isArray(rec.context)) {
+    const before: unknown[] = rec.context
     const kept: unknown[] = []
-    let replaced = false
-    let changed = false
-    for (const value of rec.context) {
+    let placed = false
+    for (const value of before) {
       if (typeof value !== 'string') {
         kept.push(value)
         continue
       }
-      if (value === frame) {
-        if (replaced) {
-          changed = true
-          continue
-        }
-        replaced = true
-        kept.push(frame)
-        continue
-      }
-      const stripped = wsStripFrames(value)
-      if (!stripped.found) {
-        kept.push(value)
-        continue
-      }
-      changed = true
-      if (!replaced) {
-        kept.push(
-          stripped.text
-            ? `${stripped.text}${stripped.text.endsWith('\n') ? '' : '\n'}${frame}`
-            : frame
-        )
-        replaced = true
-      }
+      const next = wsReplaceOwnBlocks(value, open, close, placed ? '' : block)
+      if (next.found) placed = true
+      if (!next.found || next.text !== '') kept.push(next.text)
     }
-    if (!replaced) {
-      kept.unshift(frame)
-      changed = true
-    }
-    if (changed) rec.context = kept
-    return changed
+    if (!placed && block !== '') kept.unshift(block)
+    if (
+      kept.length === before.length &&
+      kept.every((value, i) => value === before[i])
+    )
+      return false
+    rec.context = kept
+    return true
   }
   for (const key of ['content', 'additionalContext']) {
-    if (typeof rec[key] !== 'string') continue
-    const old = rec[key] as string
-    if (old === frame) return false
-    const complete = wsReplaceCompleteFrames(old, frame)
-    if (complete.found) {
-      rec[key] = complete.text
-    } else {
-      const openIdx = old.indexOf(WORKING_SET_FRAME_OPEN)
-      if (openIdx !== -1) {
-        rec[key] = old.slice(0, openIdx) + frame
-      } else {
-        rec[key] = `${frame}${old}`
-      }
-    }
+    const old = rec[key]
+    if (typeof old !== 'string') continue
+    const replaced = wsReplaceOwnBlocks(old, open, close, block)
+    const next = replaced.found ? replaced.text : `${block}${old}`
+    if (next === old) return false
+    rec[key] = next
     return true
   }
   return false
+}
+
+/** Upsert one mutable frame using context[], content, then additionalContext. */
+export function upsertWorkingSetFrame(sink: unknown, frame: string): boolean {
+  return wsUpsertOwnBlock(
+    sink,
+    WORKING_SET_FRAME_OPEN,
+    WORKING_SET_FRAME_CLOSE,
+    frame
+  )
+}
+
+/** Puts the Golden Rules block into a sink: a system list, or an object with
+ *  one, or with context[], content or additionalContext. Replaces only a
+ *  complete block between our own rules markers; an empty block removes it. */
+export function upsertRulesBlock(sink: unknown, block: string): boolean {
+  const system = Array.isArray(sink) ? sink : wsRecord(sink)?.system
+  if (Array.isArray(system)) return upsertRulesPart(system, block)
+  return wsUpsertOwnBlock(
+    sink,
+    WORKING_SET_TIER0_OPEN,
+    WORKING_SET_TIER0_CLOSE,
+    block
+  )
+}
+
+/** Whether a rendered frame without rules says anything besides its header:
+ *  an active task there, or any line of its own. */
+export function workingSetFrameHasContent(frame: string): boolean {
+  const [header, ...lines] = frame.trimEnd().split('\n')
+  // The header escapes brackets in its values, so none can pass for this.
+  if (
+    header.includes('| Active Task: ') &&
+    !header.includes('| Active Task: - [')
+  )
+    return true
+  return lines.some(
+    (line) =>
+      line !== WORKING_SET_HEADING.trimEnd() && line !== WORKING_SET_FRAME_CLOSE
+  )
+}
+
+/** Brings the frame in a sink up to date: a changed frame goes in, an earlier
+ *  one of ours is replaced, or removed when there is nothing to show, so that
+ *  no finished task stays. An unchanged frame is not added to a sink without
+ *  one. */
+export function deliverWorkingSetFrame(
+  sink: unknown,
+  frame: string,
+  changed: boolean
+): boolean {
+  if (!workingSetFrameHasContent(frame)) return upsertWorkingSetFrame(sink, '')
+  if (!changed) {
+    const rec = wsRecord(sink)
+    const texts = Array.isArray(rec?.context)
+      ? rec.context
+      : [rec?.content, rec?.additionalContext]
+    const holdsFrame = texts.some(
+      (text) =>
+        typeof text === 'string' &&
+        wsReplaceOwnBlocks(
+          text,
+          WORKING_SET_FRAME_OPEN,
+          WORKING_SET_FRAME_CLOSE,
+          ''
+        ).found
+    )
+    if (!holdsFrame) return false
+  }
+  return upsertWorkingSetFrame(sink, frame)
 }
 
 function wsActiveParent(scope: WorkingSetScope): Record<string, unknown> {
@@ -7716,23 +7793,12 @@ async function wsExpansion(
     if (!id || !kind || !NODE_KINDS.has(kind) || kind === 'recall_text')
       return null
     const summary = asString(value.summary) ?? asString(value.content) ?? id
-    // A rule too big for the state file is refused, never cut, and the
-    // refusal is said out loud: no frame names a rule that never entered it.
-    if (
-      kind === 'golden_rule' &&
-      Buffer.byteLength(summary) > WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES
-    ) {
-      console.error(
-        `[NeuroStrata] warning: Golden Rule ${wsEscapeFrameToken(id).slice(0, 200)} is over ${WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES} bytes and was left out of the working set; neurostrata_get_snapshot shows it whole.`
-      )
-      return null
-    }
     const collection =
       IMMORTAL_KINDS.has(kind) || PINNED_KINDS.has(kind) ? 'roots' : 'young_gen'
     const expand_tool =
       kind === 'file' || kind === 'symbol'
         ? 'neurostrata_memories_for_file'
-        : kind === 'task_header' || kind === 'golden_rule'
+        : kind === 'task_header'
           ? 'neurostrata_get_snapshot'
           : kind === 'ast_summary' || kind === 'conceptual_bridge'
             ? 'neurostrata_related'
@@ -7741,10 +7807,7 @@ async function wsExpansion(
       id,
       kind,
       label: wsTruncateUtf8(asString(value.label) ?? id, 128),
-      summary:
-        kind === 'golden_rule'
-          ? summary
-          : wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
+      summary: wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
       governing_ids:
         wsGoverningIds(
           Array.isArray(value.governing_ids)
@@ -7768,21 +7831,17 @@ async function wsExpansion(
 }
 function wsFinalize(
   state: WorkingSetState,
-  scope: WorkingSetScope,
   parent: Record<string, unknown>
 ): {
   state: WorkingSetState
   frame: string
   fingerprint: string
-  goldenFingerprint: string
   usedBytes: number
 } {
   wsSeedActive(state, parent)
   wsSyncBridges(state, parent)
   const swept = sweepWorkingSet(state)
-  const rendered = renderWorkingSetFrame(swept, parent, {
-    rulesSent: wsTrustedRulesMark(scope, swept)
-  })
+  const rendered = renderWorkingSetFrame(swept, parent)
   swept.used_frame_bytes = rendered.usedBytes
   swept.frame_fingerprint = rendered.fingerprint
   return { state: swept, frame: rendered.text, ...rendered }
@@ -7797,6 +7856,7 @@ export async function runWorkingSetTurnBoundary(
 ): Promise<{
   frame: string
   fingerprint: string
+  /** @deprecated Never set: a frame holds no rules. */
   goldenFingerprint?: string
   changed: boolean
   duplicateEvent?: boolean
@@ -7814,13 +7874,10 @@ export async function runWorkingSetTurnBoundary(
     ? undefined
     : eventId
   if (!wsRememberEvent(state, boundaryEventId)) {
-    const rendered = renderWorkingSetFrame(state, parent, {
-      rulesSent: wsTrustedRulesMark(scope, state)
-    })
+    const rendered = renderWorkingSetFrame(state, parent)
     return {
       frame: rendered.text,
       fingerprint: rendered.fingerprint,
-      goldenFingerprint: rendered.goldenFingerprint,
       changed: false,
       duplicateEvent: true
     }
@@ -7831,13 +7888,10 @@ export async function runWorkingSetTurnBoundary(
     if (boundaryEventId) {
       await persistWorkingSet(scope, state)
     }
-    const rendered = renderWorkingSetFrame(state, parent, {
-      rulesSent: wsTrustedRulesMark(scope, state)
-    })
+    const rendered = renderWorkingSetFrame(state, parent)
     return {
       frame: rendered.text,
       fingerprint: rendered.fingerprint,
-      goldenFingerprint: rendered.goldenFingerprint,
       changed: false
     }
   }
@@ -7850,7 +7904,7 @@ export async function runWorkingSetTurnBoundary(
     wsExpansion
   )
   advanced.active_turn_id = newTurn ? turnId! : advanced.active_turn_id
-  const final = wsFinalize(advanced, scope, parent)
+  const final = wsFinalize(advanced, parent)
   const changedBeforePreserve =
     final.fingerprint !== before.frame_fingerprint ||
     final.state.turn_seq !== before.turn_seq
@@ -7859,8 +7913,7 @@ export async function runWorkingSetTurnBoundary(
       before.last_injected_fingerprint !== wsEmptyFingerprint() &&
       renderWorkingSetFrame(
         { ...final.state, turn_seq: before.turn_seq },
-        parent,
-        { rulesSent: wsTrustedRulesMark(scope, final.state) }
+        parent
       ).fingerprint === before.last_injected_fingerprint
     ) {
       final.state.last_injected_fingerprint = final.fingerprint
@@ -7875,7 +7928,9 @@ export async function runWorkingSetTurnBoundary(
     final.state.last_injected_fingerprint = before.last_injected_fingerprint
     final.state.used_frame_bytes = before.used_frame_bytes
   }
-  await persistWorkingSet(scope, final.state)
+  // A hook's Stop shows nothing, so with nothing to save it writes nothing.
+  if (!preserveFingerprints || !wsLeavesSlotAlone(scope, final.frame))
+    await persistWorkingSet(scope, final.state)
   if (preserveFingerprints)
     return {
       // Nothing was delivered: return the persisted identity, not the
@@ -7883,13 +7938,11 @@ export async function runWorkingSetTurnBoundary(
       // does not record.
       frame: '',
       fingerprint: final.state.frame_fingerprint,
-      goldenFingerprint: final.state.golden_injected_fingerprint,
       changed: false
     }
   return {
     frame: final.frame,
     fingerprint: final.fingerprint,
-    goldenFingerprint: final.goldenFingerprint,
     changed: changedBeforePreserve
   }
 }
@@ -7900,7 +7953,6 @@ async function runWorkingSetContextCycleInternal(
 ): Promise<{
   frame: string
   fingerprint: string
-  goldenFingerprint?: string
   changed: boolean
   hadOwnState: boolean
 }> {
@@ -7917,7 +7969,7 @@ async function runWorkingSetContextCycleInternal(
   const hadOwnState = wsHasOwnPersistedState(scope)
   const state = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
-  const final = wsFinalize(state, scope, parent)
+  const final = wsFinalize(state, parent)
   const remembered = workingSetInjectionFingerprints.get(
     workingSetInjectionKey(scope)
   )
@@ -7929,7 +7981,15 @@ async function runWorkingSetContextCycleInternal(
     return {
       frame: final.frame,
       fingerprint: final.fingerprint,
-      goldenFingerprint: final.goldenFingerprint,
+      changed: false,
+      hadOwnState
+    }
+  // A call with nothing to show does not take the shared slot: another
+  // session's working set may be in it.
+  if (!hadOwnState && !workingSetFrameHasContent(final.frame))
+    return {
+      frame: final.frame,
+      fingerprint: final.fingerprint,
       changed: false,
       hadOwnState
     }
@@ -7938,7 +7998,6 @@ async function runWorkingSetContextCycleInternal(
   return {
     frame: final.frame,
     fingerprint: final.fingerprint,
-    goldenFingerprint: final.goldenFingerprint,
     changed: true,
     hadOwnState
   }
@@ -7947,15 +8006,18 @@ async function runWorkingSetContextCycleInternal(
 /** Render current state without advancing turns or marking touches. */
 export async function runWorkingSetContextCycle(
   scopeInput: WorkingSetScope,
-  eventId?: string
+  eventId?: string,
+  /** False when the frame may not be shown: `workingSetInjection` marks it. */
+  markShown = true
 ): Promise<{
   frame: string
   fingerprint: string
+  /** @deprecated Never set: a frame holds no rules. */
   goldenFingerprint?: string
   changed: boolean
   hadOwnState: boolean
 }> {
-  return runWorkingSetContextCycleInternal(scopeInput, true)
+  return runWorkingSetContextCycleInternal(scopeInput, markShown)
 }
 
 /** Linear, bounded extraction of explicit prompt anchors (no model parsing). */
@@ -8041,6 +8103,7 @@ export async function runWorkingSetPromptCycle(input: {
 }): Promise<{
   frame: string
   fingerprint: string
+  /** @deprecated Never set: a frame holds no rules. */
   goldenFingerprint?: string
   changed: boolean
   activatedIds: string[]
@@ -8075,15 +8138,15 @@ export async function runWorkingSetPromptCycle(input: {
   )
   if (newTurn) state.active_turn_id = input.turnId!
   const parent = wsActiveParent(scope)
-  const final = wsFinalize(state, scope, parent)
+  const final = wsFinalize(state, parent)
   const changed =
     final.fingerprint !== before.frame_fingerprint ||
     final.state.turn_seq !== before.turn_seq
-  await persistWorkingSet(scope, final.state)
+  if (!wsLeavesSlotAlone(scope, final.frame))
+    await persistWorkingSet(scope, final.state)
   return {
     frame: final.frame,
     fingerprint: final.fingerprint,
-    goldenFingerprint: final.goldenFingerprint,
     changed,
     activatedIds: activation.activatedIds
   }
@@ -8157,8 +8220,9 @@ export async function markWorkingSetTouches(
       state.roots.push(node)
     else state.young_gen.push(node)
   }
-  const final = wsFinalize(state, scope, parent)
-  await persistWorkingSet(scope, final.state)
+  const final = wsFinalize(state, parent)
+  if (!wsLeavesSlotAlone(scope, final.frame))
+    await persistWorkingSet(scope, final.state)
 }
 
 /** Shared tool cycle: observe touches, record the read, and return one frame. */
@@ -8176,6 +8240,7 @@ export async function runWorkingSetToolCycle(input: {
 }): Promise<{
   frame: string
   fingerprint: string
+  /** @deprecated Never set: a frame holds no rules. */
   goldenFingerprint?: string
   changed: boolean
   /** @deprecated Results are never replaced; always null. */
@@ -8204,17 +8269,17 @@ export async function runWorkingSetToolCycle(input: {
     // finalize and persist here, and report "changed" from the same
     // not-injected rule the live path uses (F0521).
     const parent = wsActiveParent(scope)
-    const final = wsFinalize(current, scope, parent)
+    const final = wsFinalize(current, parent)
     const changed = final.fingerprint !== beforeInjected
     if (changed && !input.advanceTurn && !input.subagent) {
       final.state.last_injected_fingerprint = final.fingerprint
       rememberWorkingSetInjection(scope, final.fingerprint)
     }
-    await persistWorkingSet(scope, final.state)
+    if (!wsLeavesSlotAlone(scope, final.frame))
+      await persistWorkingSet(scope, final.state)
     return {
       frame: final.frame,
       fingerprint: final.fingerprint,
-      goldenFingerprint: final.goldenFingerprint,
       changed,
       replacementText: null,
       dehydrated: false
@@ -8258,7 +8323,7 @@ export async function runWorkingSetToolCycle(input: {
   }
   const state = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
-  const final = wsFinalize(state, scope, parent)
+  const final = wsFinalize(state, parent)
   // The send decision is "this frame was never injected", nothing else: a
   // stale frame_fingerprint leg must not resend an already-injected frame
   // (F0471), and an unsent frame must go out even when the frame itself is
@@ -8268,16 +8333,16 @@ export async function runWorkingSetToolCycle(input: {
   // docs/extend/harness-plugins.md#composite-delivery-invariant.
   const changed = final.fingerprint !== beforeInjected
   // A subagent shares its parent's session file: recording the mark here
-  // would tell the main agent that its still-owed rule was already sent.
+  // would tell the main agent that its still-owed frame was already sent.
   if (changed && !input.advanceTurn && !input.subagent) {
     final.state.last_injected_fingerprint = final.fingerprint
     rememberWorkingSetInjection(scope, final.fingerprint)
   }
-  await persistWorkingSet(scope, final.state)
+  if (!wsLeavesSlotAlone(scope, final.frame))
+    await persistWorkingSet(scope, final.state)
   return {
     frame: final.frame,
     fingerprint: final.fingerprint,
-    goldenFingerprint: final.goldenFingerprint,
     changed,
     replacementText: null,
     dehydrated: false
@@ -8289,40 +8354,55 @@ export async function runWorkingSetToolCycle(input: {
 interface WorkingSetInjectionCycle {
   changed: boolean
   frame?: string
-  fingerprint?: string
-  goldenFingerprint?: string
 }
 /**
- * Decide what a hook appends for the working-set frame. Golden Rule text is
- * sent whole at session start and again only when the rule lines themselves
- * change; every other changed frame omits the rules section.
- *
- * A subagent shares its parent's session id, so it must never take the only
- * copy of a changed rule: with `subagent` it gets the full frame on a changed
- * cycle or at its own session start, records nothing, and gets '' otherwise.
- * Rules not yet marked sent go out on the main agent's next call, changed
- * cycle or not.
- *
- * It never throws: a Stop hook that fails blocks the turn end, so any error
- * falls back to the cycle's own frame, rules included.
+ * What a hook appends for the working-set frame: the frame without the Golden
+ * Rules (`addHookRules` adds those) at a session start and on a changed cycle.
+ * A subagent shares its parent's session id, so with `subagent` nothing is
+ * recorded as sent. It never throws: a Stop hook that fails blocks the turn
+ * end, so any error falls back to the cycle's own frame.
  */
 export async function workingSetInjection(
   scope: WorkingSetScope,
   cycle: WorkingSetInjectionCycle,
-  options?: { sessionStart?: boolean; subagent?: boolean }
+  options?: {
+    sessionStart?: boolean
+    subagent?: boolean
+    /** A frame without room is not recorded (`fittingFrame`). Its cycle must
+     *  have recorded none either: `markShown` false, or `subagent` true. */
+    fits?: HookFits
+  }
 ): Promise<string> {
+  const sessionStart = !!options?.sessionStart
+  if (!cycle.changed && !sessionStart) return ''
   try {
-    return await workingSetInjectionInner(scope, cycle, options)
+    const active = wsScope(scope)
+    if (!active) return ''
+    const state = await loadWorkingSet(active)
+    const { text: whole, fingerprint } = renderWorkingSetFrame(
+      state,
+      wsActiveParent(active)
+    )
+    const { text, owed } = options?.fits
+      ? fittingFrame(whole, options.fits, sessionStart)
+      : { text: whole, owed: false }
+    if (owed) {
+      // What an earlier context was shown does not count after a start.
+      if (sessionStart && !options?.subagent)
+        await persistFrameMarks(active, wsSha(text))
+      return text
+    }
+    if (!options?.subagent && !wsLeavesSlotAlone(active, text))
+      await persistFrameMarks(
+        active,
+        sessionStart || options?.fits ? fingerprint : null,
+        fingerprint
+      )
+    return text
   } catch (error) {
-    // Never lose an owed rule to a failed state read: when the cycle names a
-    // non-empty Golden Rule mark, send its frame even if `changed` is false
-    // (a duplicate beats a lost rule). Both silent outcomes are logged, one
-    // flattened bounded line each (F0593).
-    const hasRules =
-      typeof cycle.goldenFingerprint === 'string' &&
-      cycle.goldenFingerprint !== wsNoRulesFingerprint()
-    const send = cycle.changed || !!options?.sessionStart || hasRules
-    const text = send && typeof cycle.frame === 'string' ? cycle.frame : ''
+    let text = typeof cycle.frame === 'string' ? cycle.frame : ''
+    if (options?.fits)
+      text = fittingFrame(text, options.fits, sessionStart).text
     const detail = String(
       (error as { message?: unknown })?.message ?? error ?? 'unknown error'
     )
@@ -8335,149 +8415,62 @@ export async function workingSetInjection(
   }
 }
 
-async function workingSetInjectionInner(
-  scope: WorkingSetScope,
-  cycle: WorkingSetInjectionCycle,
-  options?: { sessionStart?: boolean; subagent?: boolean }
-): Promise<string> {
-  const active = wsScope(scope)
-  if (!active) return ''
-  const subagent = !!options?.subagent
-  const sessionStart = !!options?.sessionStart
-  if (subagent && !sessionStart && !cycle.changed) return ''
-  const state = await loadWorkingSet(active)
-  const parent = wsActiveParent(active)
-  // A session start (startup, resume, /clear, compaction) restarts the rule
-  // windows at the list head: the frames that carried the earlier windows
-  // may be gone from the context, so every rule is sent whole again.
-  const rulesSent = sessionStart ? '' : wsTrustedRulesMark(active, state)
-  const full = renderWorkingSetFrame(state, parent, { rulesSent })
-  // Send the cycle's own frame only when its fingerprint is the hash of that
-  // very text: a caller-supplied HEX64 that does not name the frame is
-  // rejected and the fresh render is used instead (F0526/F0590). At a
-  // session start the cycle's frame is used only when it carries the rule
-  // window at the list head; a later window is rendered afresh.
-  const useCycle =
-    typeof cycle.frame === 'string' &&
-    cycle.frame !== '' &&
-    typeof cycle.fingerprint === 'string' &&
-    HEX64.test(cycle.fingerprint) &&
-    cycle.fingerprint === wsSha(cycle.frame) &&
-    typeof cycle.goldenFingerprint === 'string' &&
-    HEX64.test(cycle.goldenFingerprint) &&
-    (!sessionStart || cycle.goldenFingerprint === full.goldenFingerprint)
-  const fullText = useCycle ? cycle.frame! : full.text
-  const fullFingerprint = useCycle ? cycle.fingerprint! : full.fingerprint
-  const golden = useCycle ? cycle.goldenFingerprint! : full.goldenFingerprint
-  // A persisted mark suppresses the rules only when it carries the MAC the
-  // project key produces for this session. A bare HEX64 a local writer planted
-  // is not trusted, and the refusal is said out loud (F0587).
-  const rulesAlreadySent =
-    golden === state.golden_injected_fingerprint &&
-    wsGoldenMarkHasProvenance(
-      active,
-      state.golden_injected_fingerprint,
-      state.golden_injected_mac
-    )
-  if (!sessionStart && golden === state.golden_injected_fingerprint) {
-    if (!rulesAlreadySent)
-      warnSessionFile(
-        `golden-mark-provenance:${active.projectRoot}:${active.sessionId}`,
-        'the Golden Rule mark in the session file has no valid provenance; it is not trusted and the rules will be sent again.'
-      )
-    else if (!cycle.changed)
-      // A subagent's cycle can take the frame change that carried a new rule;
-      // the main agent still owes that rule, so an unchanged cycle sends it.
-      // A trusted mark means the rules are already in the conversation: an
-      // unchanged cycle has nothing to add.
-      return ''
+/** Whether a hook has room for a text: now, or `alone` in it. */
+type HookFits = (text: string, alone?: boolean) => boolean
+
+/** `frame` without the last lines that `fits` has no room for; empty when none
+ *  of its working lines fits. */
+function cutFrame(frame: string, fits: (text: string) => boolean): string {
+  if (fits(frame)) return frame
+  const lines = frame.trimEnd().split('\n')
+  const close = lines.pop()
+  const heading = lines.indexOf(WORKING_SET_HEADING.trimEnd())
+  while (heading >= 0 && lines.length > heading + 2) {
+    lines.pop()
+    const text = `${lines.join('\n')}\n${close}\n`
+    if (fits(text)) return text
   }
-  if (!sessionStart && golden === wsNoRulesFingerprint() && !cycle.changed)
-    return ''
-  if (subagent) return fullText
-  if (!sessionStart && rulesAlreadySent) {
-    const omitted = renderWorkingSetFrame(state, parent, {
-      omitGoldenRules: true,
-      rulesSent
-    })
-    // The lean text is what is delivered, so record a mark for that exact
-    // text: the rules mark describes only the rules it omits (F0524/F0591).
-    await persistInjectionMarks(
-      active,
-      golden,
-      null,
-      state,
-      wsSha(omitted.text)
-    )
-    return omitted.text
-  }
-  await persistInjectionMarks(
-    active,
-    golden,
-    sessionStart ? fullFingerprint : null,
-    state
-  )
-  return fullText
+  return ''
 }
 
-/**
- * Record that an adapter delivered a turn-boundary frame (Hermes, OpenClaw
- * `onTurnEnd`): its Golden Rule mark is what moves the window of rules that
- * do not fit, so without it every turn would show the same window.
- *
- * With `wrapAtRest` (hosts that report no compaction or clear, so a rule may
- * leave the context unseen), the last window's mark is recorded as one that
- * names no window, so the next frame starts again at the list head instead
- * of resting on the last window for the rest of the session.
- */
-export async function recordWorkingSetFrameDelivered(
-  scope: WorkingSetScope,
-  goldenFingerprint: string | undefined,
-  options?: { wrapAtRest?: boolean }
-): Promise<void> {
-  const active = wsScope(scope)
-  if (
-    active === null ||
-    typeof goldenFingerprint !== 'string' ||
-    !HEX64.test(goldenFingerprint)
-  )
-    return
-  let mark = goldenFingerprint
-  if (options?.wrapAtRest) {
-    const state = await loadWorkingSet(active)
-    if (wsRuleMarkRests(wsRuleSet(state, wsActiveParent(active)), mark))
-      mark = wsSha(`[window] wrap\n${mark}`)
-  }
-  await persistInjectionMarks(active, mark, null, wsBlankState(active))
+/** What a hook shows of `frame`: at most what fits a whole hook. When there is
+ *  no room for that now, it waits for a hook that has (`owed`), and a session
+ *  start or compaction shows the lines that fit meanwhile. */
+function fittingFrame(
+  frame: string,
+  fits: HookFits,
+  sessionStart: boolean
+): { text: string; owed: boolean } {
+  const most = cutFrame(frame, (text) => fits(text, true))
+  if (fits(most)) return { text: most, owed: false }
+  return { text: sessionStart ? cutFrame(frame, fits) : '', owed: true }
 }
 
 /**
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export async function persistInjectionMarks(
+export async function persistFrameMarks(
   scope: WorkingSetScope,
-  golden: string,
   last: string | null,
-  fallback: WorkingSetState,
   delivered?: string
 ): Promise<void> {
   const active = wsScope(scope)
   if (active === null) return
   if (isHomeWithoutGit(active.projectRoot)) {
     // `~/.NeuroStrata` belongs to SynapticMesh: nothing is written there, so
-    // the mark is lost and the rules will be resent. Say so instead of
+    // the mark is lost and the frame may be sent again. Say so instead of
     // letting the frame go out as if it had been recorded (#670 P2-1).
     warnSessionFile(
       `persistInjectionMarks:home:${active.projectRoot}`,
-      `${active.projectRoot} is the home folder without a project marker; Golden Rule injection marks were not persisted and the rules may be sent again.`
+      `${active.projectRoot} is the home folder without a project marker; working-set injection marks were not persisted and the frame may be sent again.`
     )
     return
   }
   // Synchronous: the write is done before this returns. A false result
   // (lock not acquired, state dir refused, or an invalid state) leaves a
   // sent frame unmarked, so it is named instead of silently retried: the
-  // failure mode is a duplicate resend, never a lost rule (#706 F2).
+  // failure mode is a duplicate resend, never a lost frame (#706 F2).
   let ran = false
   let validated = false
   let refused = false
@@ -8522,13 +8515,6 @@ export async function persistInjectionMarks(
         wsMergeDeliveredMarks(
           {
             ...base,
-            golden_injected_fingerprint: golden,
-            // Bind the mark to this project and session: the MAC names both.
-            golden_injected_mac: wsGoldenMarkMac(
-              active.projectRoot,
-              active.sessionId,
-              golden
-            ),
             ...(last === null ? {} : { last_injected_fingerprint: last }),
             ...(delivered === undefined
               ? {}
@@ -8549,17 +8535,17 @@ export async function persistInjectionMarks(
   if (!ran)
     warnSessionFile(
       `persistInjectionMarks:unavailable:${active.projectRoot}`,
-      'Golden Rule injection marks could not be persisted because the session state could not be locked/read; the rules may be sent again.'
+      'Working-set injection marks could not be persisted because the session state could not be locked/read; the frame may be sent again.'
     )
   else if (!validated && !refused)
     warnSessionFile(
       `persistInjectionMarks:invalid:${active.projectRoot}`,
-      'Golden Rule injection marks were rejected by working-set validation; the rules may be sent again.'
+      'Working-set injection marks were rejected by working-set validation; the frame may be sent again.'
     )
   else if (!persisted)
     warnSessionFile(
       `persistInjectionMarks:${active.projectRoot}`,
-      'Golden Rule injection marks were not persisted; the rules may be sent again.'
+      'Working-set injection marks were not persisted; the frame may be sent again.'
     )
 }
 
@@ -8596,18 +8582,34 @@ export function isSubagentTool(name: string): boolean {
 
 /**
  * Whether a hook event comes from a subagent. A subagent shares its parent's
- * session id, so a missed signal lets it take the only copy of a changed rule
- * and the main agent never sees it. Every field the hosts are known to send is
- * consulted; a false positive only costs the main agent one resend, while a
- * false negative loses a rule.
+ * session id, so a missed signal lets it use up what the main agent is owed: a
+ * changed frame, or a rule. Every field the hosts are known to send is
+ * consulted.
  */
 export function isSubagentEvent(event: any): boolean {
   if (!event || typeof event !== 'object') return false
   if (asString(event.agent_id) ?? asString(event.agentId)) return true
+  // Muse Code.
+  if (asString(event.subagent_id) ?? asString(event.subagentId)) return true
   if (event.subagent === true || event.is_subagent === true) return true
   if (asString(event.parent_tool_use_id) ?? asString(event.parentToolUseId))
     return true
   return !!(asString(event.subagent_type) ?? asString(event.subagentType))
+}
+
+/** The id a subagent's record goes under: its own, or else that of the call
+ *  that launched it. */
+function hookAgentId(event: Record<string, unknown>): string | undefined {
+  return [
+    event.agent_id,
+    event.agentId,
+    event.subagent_id,
+    event.subagentId,
+    event.parent_tool_use_id,
+    event.parentToolUseId
+  ]
+    .map(asString)
+    .find(Boolean)
 }
 
 export function isCodeExecTool(name: string): boolean {
@@ -8615,6 +8617,8 @@ export function isCodeExecTool(name: string): boolean {
 }
 
 export interface CodeModeInspection {
+  /** @deprecated Never set. */
+  memoryMutated?: boolean
   id?: string
   completedId?: string
   completedIds: string[]
@@ -8623,7 +8627,6 @@ export interface CodeModeInspection {
   taskClaimed?: boolean
   taskUpdated?: boolean
   taskCompleted?: boolean
-  memoryMutated?: boolean
   queriedFiles: string[]
 }
 
@@ -8730,13 +8733,6 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
       tool === 'neurostrata_locate'
     ) {
       if (pathMatch) result.queriedFiles.push(pathMatch[1])
-    } else if (
-      tool === 'neurostrata_archive_memory' ||
-      tool === 'neurostrata_add_memory' ||
-      tool === 'neurostrata_supersede_memory' ||
-      tool === 'neurostrata_update_memory'
-    ) {
-      result.memoryMutated = true
     }
   }
   return result
@@ -9111,29 +9107,39 @@ function dropSent(
   else map.delete(key)
 }
 
+/** Keeps `requests` to be given back with the session's next call. */
+function queueGiveBacks(key: string, requests: string[]): void {
+  appendBounded(failedGiveBacks, key, requests, {
+    collapseOnOverflow: FORGET_ALL_MARKER,
+    onKeyEvict: noteGiveBackEvicted
+  })
+}
+
 /** Gives `requests` back; on failure they are kept for the next call. */
 async function giveBackRequests(
   namespace: string,
   session: TouchSession,
-  requests: string[]
+  requests: string[],
+  timeoutMs?: number
 ): Promise<void> {
   if (!mcpClient || requests.length === 0 || !session.session_id) return
   const evictedAt = evictedGiveBackKeys.get(giveBackKey(namespace, session))
   try {
-    await mcpClient.callTool('neurostrata_context_plan', {
-      namespace,
-      trigger: 'file_touch',
-      files: [],
-      ...session,
-      forget_request: requests
-    })
+    await mcpClient.callTool(
+      'neurostrata_context_plan',
+      {
+        namespace,
+        trigger: 'file_touch',
+        files: [],
+        ...session,
+        forget_request: requests
+      },
+      timeoutMs
+    )
     if (requests.includes(FORGET_ALL_MARKER))
       forgetGiveBackEvicted(giveBackKey(namespace, session), evictedAt)
   } catch {
-    appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests, {
-      collapseOnOverflow: FORGET_ALL_MARKER,
-      onKeyEvict: noteGiveBackEvicted
-    })
+    queueGiveBacks(giveBackKey(namespace, session), requests)
   }
 }
 
@@ -9155,6 +9161,1267 @@ async function settleRequests(
   } catch {
     appendBounded(settledPending, giveBackKey(namespace, session), requests)
   }
+}
+
+function touchSession(sessionId: string, agentId?: string | null) {
+  return { session_id: sessionId, ...(agentId ? { agent_id: agentId } : {}) }
+}
+
+/** What one context_plan call carries besides what it asks for. */
+interface PlanCall {
+  /** The tracked context; empty when the call must be stateless. */
+  session: TouchSession
+  /** The session's key in the give-back, settle and epoch maps. */
+  key: string
+  /** Names the call so its reply can be settled or given back. */
+  requestId: string
+  forget: string[]
+  /** `forget_request` and `settled`, each only when there is something. */
+  controls: { forget_request?: string[]; settled?: string[] }
+  /** The daemon took `controls`: they leave the queues. */
+  taken(): void
+}
+
+/** Decides whether a call can be tracked and collects what it carries for its
+ *  session: queued give-backs, or one wildcard that covers them, and queued
+ *  settlements. `maxIds` caps each list; the rest waits for the next call. */
+async function preparePlanCall(
+  client: NeuroStrataMCPClient,
+  namespace: string,
+  opts: {
+    sessionId?: string | null
+    agentId?: string | null
+    stateless?: boolean
+    forgetAll?: boolean
+    maxIds?: number
+    timeoutMs?: number
+  }
+): Promise<PlanCall> {
+  // While the daemon may not have the context reset yet, or without a
+  // session no lifecycle report can reset, the call is stateless:
+  // everything is sent, nothing is recorded. A call that is stateless anyway
+  // does not wait to find out.
+  const stateless =
+    opts.stateless ||
+    (await client
+      .recallEpochUnsure?.(opts.sessionId, opts.agentId, opts.timeoutMs)
+      .catch(() => true))
+  const sessionId = stateless ? undefined : opts.sessionId || undefined
+  const session: TouchSession = sessionId
+    ? touchSession(sessionId, opts.agentId)
+    : {}
+  const key = giveBackKey(namespace, session)
+  // Another touch may add to the queue while this call is in flight; every
+  // change replaces the list, so the reference tells whether one did.
+  const queuedBefore = sessionId ? failedGiveBacks.get(key) : undefined
+  const forgetAll = Boolean(
+    sessionId && (opts.forgetAll || giveBackOverflowRecovery(key))
+  )
+  const evictedAt = evictedGiveBackKeys.get(key)
+  const forget = forgetAll
+    ? [FORGET_ALL_MARKER]
+    : (queuedBefore ?? []).slice(0, opts.maxIds)
+  const settled = sessionId
+    ? (settledPending.get(key) ?? []).slice(0, opts.maxIds)
+    : []
+  return {
+    session,
+    key,
+    requestId: randomUUID(),
+    forget,
+    controls: {
+      ...(forget.length > 0 ? { forget_request: forget } : {}),
+      ...(settled.length > 0 ? { settled } : {})
+    },
+    taken() {
+      if (forget.length > 0) {
+        // Drop only what this call sent. A give-back that failed meanwhile and
+        // was folded into a queued wildcard keeps that wildcard for next time.
+        const queuedNow = failedGiveBacks.get(key)
+        const sent = forgetAll ? [...(queuedBefore ?? []), ...forget] : forget
+        dropSent(
+          failedGiveBacks,
+          key,
+          queuedNow !== queuedBefore && queuedNow?.includes(FORGET_ALL_MARKER)
+            ? sent.filter((r) => r !== FORGET_ALL_MARKER)
+            : sent
+        )
+        if (forget.includes(FORGET_ALL_MARKER))
+          forgetGiveBackEvicted(key, evictedAt)
+      }
+      if (settled.length > 0) dropSent(settledPending, key, settled)
+    }
+  }
+}
+
+/** This bundle takes its Golden Rules from the daemon. The daemon looks for
+ *  this export before it stops writing rules to the session file. */
+export const RULES_FROM_DAEMON = true
+
+/** The daemon refuses a golden_rules call with more ids than this in
+ *  `forget_request` or in `settled`. */
+const GOLDEN_RULES_MAX_CONTROL_IDS = 64
+const GOLDEN_RULES_FAILED = 'Golden Rules could not be loaded'
+const GOLDEN_RULES_FAILED_LINE = `${GOLDEN_RULES_FAILED}; they will be sent when NeuroStrata answers.`
+const GOLDEN_RULES_STALE_LINE =
+  'NeuroStrata is not answering; these rules may be out of date.'
+/** The largest `max_bytes` the daemon takes; the smallest is 1. */
+const GOLDEN_RULES_MAX_BYTES = 6500
+
+interface GoldenRule {
+  id: string
+  text: string
+}
+
+export type GoldenRulesReply =
+  | {
+      status: 'ok'
+      rules: GoldenRule[]
+      /** Ids of owed rules that did not fit. */
+      notShown: string[]
+      /** Their number, when `notShown` does not name all. */
+      leftOut?: number
+      /** Settles or gives back every rule of this reply; absent when the
+       *  daemon recorded nothing. */
+      request?: string
+      /** The whole list was asked for, and this may not be all of it. */
+      partial?: true
+    }
+  | {
+      status: 'failed'
+      reason:
+        | 'no_answer'
+        | 'refused'
+        | 'read_failed'
+        | 'malformed'
+        | 'unsupported'
+    }
+
+/** Reads a golden_rules reply, without `request`. One bad entry fails the
+ *  whole reply: a skipped rule would look like a rule that does not exist. */
+function parseGoldenRules(body: Record<string, unknown>): GoldenRulesReply {
+  if (body.trigger !== 'golden_rules')
+    return { status: 'failed', reason: 'unsupported' }
+  if (body.ok === false) return { status: 'failed', reason: 'read_failed' }
+  const malformed = { status: 'failed', reason: 'malformed' } as const
+  if (
+    body.ok !== true ||
+    !Array.isArray(body.golden_rules) ||
+    !Array.isArray(body.not_shown)
+  )
+    return malformed
+  const rules: { id: string; text: string }[] = []
+  for (const entry of body.golden_rules) {
+    const { id, text } = asRecord(entry)
+    if (typeof id !== 'string' || !id || typeof text !== 'string')
+      return malformed
+    rules.push({ id, text })
+  }
+  const notShown: string[] = []
+  for (const entry of body.not_shown) {
+    const { id } = asRecord(entry)
+    if (typeof id !== 'string' || !id) return malformed
+    notShown.push(id)
+  }
+  return { status: 'ok', rules, notShown }
+}
+
+/**
+ * Asks the daemon for Golden Rules. `tracked`: those this context does not
+ * hold yet, pending until the caller settles or gives back `request`. `whole`:
+ * every rule each time, for a host that rebuilds its prompt.
+ * `contextEmptied` makes the daemon forget what this context held; when this
+ * call cannot make it forget, the session's next call does.
+ * `maxBytes` is kept within what the daemon takes. No room still sends the
+ * smallest limit, because leaving it out would lift the limit.
+ * `deadlineMs` bounds everything done here, the give-back after a failure
+ * included; a give-back with no time left waits for the session's next call.
+ */
+export async function fetchGoldenRules(opts: {
+  namespace: string
+  sessionId?: string | null
+  agentId?: string | null
+  mode: 'tracked' | 'whole'
+  /** `tracked`, with every rule in the reply, also those the context holds. */
+  wholeList?: boolean
+  maxBytes?: number
+  /** Ids the reply leaves out: they stay owed and are in `notShown`. */
+  skip?: string[]
+  contextEmptied?: boolean
+  deadlineMs?: number
+  /** Ends the request when aborted with a reason. */
+  controller?: AbortController
+}): Promise<GoldenRulesReply> {
+  const client = mcpClient
+  const { namespace, sessionId, deadlineMs } = opts
+  const whole = opts.mode === 'whole'
+  const list = whole || opts.wholeList
+  const keepWildcard = () => {
+    if (!whole && sessionId && opts.contextEmptied)
+      queueGiveBacks(
+        giveBackKey(namespace, touchSession(sessionId, opts.agentId)),
+        [FORGET_ALL_MARKER]
+      )
+  }
+  if (!client) {
+    keepWildcard()
+    return { status: 'failed', reason: 'no_answer' }
+  }
+  const started = performance.now()
+  const left = () =>
+    deadlineMs === undefined
+      ? undefined
+      : Math.max(0, deadlineMs - (performance.now() - started))
+  const plan = await preparePlanCall(client, namespace, {
+    sessionId,
+    agentId: opts.agentId,
+    stateless: whole,
+    forgetAll: opts.contextEmptied,
+    maxIds: GOLDEN_RULES_MAX_CONTROL_IDS,
+    // A queued report that hangs leaves time for an untracked ask.
+    timeoutMs: deadlineMs === undefined ? undefined : deadlineMs / 2
+  })
+  const tracked = plan.session.session_id !== undefined
+  // A stateless call cannot carry the wildcard: the next tracked one does.
+  if (!tracked) keepWildcard()
+  let reply: GoldenRulesReply
+  let body: Record<string, unknown> = {}
+  try {
+    body = asRecord(
+      JSON.parse(
+        await client.callTool(
+          'neurostrata_context_plan',
+          {
+            namespace,
+            trigger: 'golden_rules',
+            ...plan.session,
+            ...(tracked
+              ? { request_id: plan.requestId, pending: true, ...plan.controls }
+              : { stateless: true }),
+            ...(whole ? {} : { reports_resets: true }),
+            ...(list ? { whole_list: true } : {}),
+            // The daemon refuses this combination.
+            ...(opts.skip?.length && (tracked || !list)
+              ? { skip: [...opts.skip] }
+              : {}),
+            ...(!list && opts.maxBytes !== undefined
+              ? {
+                  // NaN is no room either.
+                  max_bytes: Math.max(
+                    1,
+                    Math.min(
+                      GOLDEN_RULES_MAX_BYTES,
+                      Math.floor(opts.maxBytes) || 1
+                    )
+                  )
+                }
+              : {})
+          },
+          left(),
+          // Nothing is recorded for it, so no reset has to come first.
+          !tracked,
+          opts.controller
+        )
+      )
+    )
+    reply = parseGoldenRules(body)
+    // A daemon that does not know `whole_list` answers with a first batch.
+    if (
+      whole &&
+      reply.status === 'ok' &&
+      (body.whole_list !== true || reply.notShown.length > 0)
+    )
+      reply.partial = true
+  } catch (err) {
+    const kind = mcpErrorKind(err) ?? 'malformed'
+    // It still says whether the give-backs were applied.
+    if (kind === 'tool_failed') body = failedReplyBody(err)
+    reply = {
+      status: 'failed',
+      reason: kind === 'tool_failed' ? 'read_failed' : kind
+    }
+  }
+  if (!tracked) return reply
+  // An error reply can have applied them too, and an untracked one has not.
+  const applied =
+    body.trigger === 'golden_rules' && body.give_backs_applied === true
+  if (applied) plan.taken()
+  if (reply.status === 'failed') {
+    // The daemon may still finish the call and record rules never shown.
+    const owed = [...(applied ? [] : plan.forget), plan.requestId]
+    // One that hangs is not waited for again: the session's next call carries
+    // it. When this process ends first, the queued start report has the reset
+    // and the daemon drops the unsettled request after 60 seconds.
+    if (client.hangs) queueGiveBacks(plan.key, owed)
+    else await giveBackRequests(namespace, plan.session, owed, left())
+    return reply
+  }
+  // An older daemon does not track every session and then forgets nothing.
+  if (!applied) keepWildcard()
+  // An older daemon sends no `tracked`; its give-backs tell the same.
+  const recorded =
+    reply.rules.length > 0 &&
+    (typeof body.tracked === 'boolean'
+      ? body.tracked
+      : body.give_backs_applied !== false)
+  return recorded ? { ...reply, request: plan.requestId } : reply
+}
+
+/** The Golden Rules block of `reply`: each rule whole on one line, then the
+ *  left-out line, or the line that says the read failed. Empty when no rule is
+ *  owed. Null when the block's `size` is over `room`, for a failed reply too: on
+ *  null, check `reply.status` to tell a failed read from rules that do not
+ *  fit. `stale` puts the may-be-out-of-date line above the rules. */
+export function renderGoldenRules(
+  reply: GoldenRulesReply,
+  room: number,
+  stale = false,
+  size: (text: string) => number = Buffer.byteLength
+): string | null {
+  let lines: string
+  if (reply.status === 'failed') lines = `${GOLDEN_RULES_FAILED_LINE}\n`
+  else {
+    const { rules, notShown, leftOut = notShown.length } = reply
+    lines = rules.map((rule) => wsGoldenProjection(rule, rule.text)).join('')
+    if (leftOut > 0) lines += wsRulesNotShownLine(notShown, leftOut)
+  }
+  if (lines === '') return ''
+  if (stale) lines = `${GOLDEN_RULES_STALE_LINE}\n${lines}`
+  const block = goldenRulesBlock(lines)
+  return size(block) > room ? null : block
+}
+
+/** The rules that the daemon last wrote into this project's session file, for a
+ *  start that it gives no answer: marked as possibly out of date, in the file's
+ *  order, those over `room` by id. Null without any. The reply's request is
+ *  absent, so nothing counts as shown. */
+function savedRulesBlock(
+  projectRoot: string,
+  namespace: string | null | undefined,
+  room = Infinity,
+  size?: (text: string) => number
+): string | null {
+  const file = readSavedState(projectRoot)
+  if (!Array.isArray(file?.golden_rules) || file.namespace !== namespace)
+    return null
+  const rules: GoldenRule[] = []
+  const more: string[] = []
+  let moreCount = 0
+  for (const line of file.golden_rules) {
+    // Up to the first ": " after an id that has spaces.
+    const [, id, text] =
+      /^\[[^]*?\] (\S+|[^]+?): ([^]+)$/.exec(String(line)) ?? []
+    if (id && text) rules.push({ id, text })
+    // The daemon's line for the rules it left out: it names some or, in 1.20.0,
+    // none.
+    const [, left, ids] =
+      /^\(\+(\d+) more Golden Rules: (?:ids (.+?)(?:, \.\.\.)?; )?call /.exec(
+        String(line)
+      ) ?? []
+    moreCount += Number(left ?? 0)
+    if (ids) more.push(...ids.split(', '))
+  }
+  const block = (shown: GoldenRule[]) => {
+    const rest = rules.filter((rule) => !shown.includes(rule))
+    const notShown = [...rest.map(({ id }) => id), ...more]
+    const leftOut = rest.length + moreCount
+    const reply = { status: 'ok' as const, rules: shown, notShown, leftOut }
+    const text = renderGoldenRules(reply, room, true, size)
+    // As with the daemon's list: a whole rule goes before the line that names the rest.
+    return text === null && shown.length > 0
+      ? renderGoldenRules(
+          { ...reply, notShown: [], leftOut: 0 },
+          room,
+          true,
+          size
+        )
+      : text
+  }
+  let shown: GoldenRule[] = []
+  for (const rule of rules)
+    if (block([...shown, rule]) !== null) shown = [...shown, rule]
+  return block(shown) || null
+}
+
+function readSavedState(projectRoot: string): Record<string, unknown> | null {
+  try {
+    return asRecord(
+      JSON.parse(readFileSync(sessionStatePath(projectRoot), 'utf8'))
+    )
+  } catch {
+    return null
+  }
+}
+
+function goldenRulesBlock(lines: string): string {
+  return `${WORKING_SET_TIER0_OPEN}\n${lines}${WORKING_SET_TIER0_CLOSE}\n`
+}
+
+/** Copilot CLI joins the texts of all `postToolUse` hooks of a tool call and
+ *  cuts the end without a word: 10,240 characters, measured on 1.0.129. Ours
+ *  goes first. The text of Claude Code's `PreToolUse` arrives separately. */
+const COPILOT_TOOL_HOOK_LIMIT = 10_240
+
+/** Where a host is known to cut a longer hook text: Claude Code takes 10,000
+ *  characters, Codex about 2,500 tokens (3 bytes each here). Hermes 0.19.0
+ *  cuts over 10,000 characters to 1,000 (its code, and a run with 12,000).
+ *  Muse Code 1.5.5 drops the text without a message when the hook writes more
+ *  than 16,384 bytes (runs of its three hooks with text). Kiro saves the output to a file when the hook
+ *  writes more than 3,000 characters, and gives the agent its first part (its
+ *  docs, no run). */
+function hookHardLimit(harness: string, event: string): number | undefined {
+  if (harness === 'claude') return 10_000
+  if (harness === 'codex') return 7500
+  if (harness === 'hermes') return 10_000
+  if (harness === 'muse') return 16_384
+  if (harness === 'kiro') return 3000
+  if (harness === 'github-cli' && /^posttooluse$/i.test(event))
+    return COPILOT_TOOL_HOOK_LIMIT
+  return undefined
+}
+
+/** The size of `text` in the unit of `harness`'s limit: bytes for Codex and
+ *  Muse Code, characters (UTF-16 units) for the others. */
+const hookTextSize = (harness: string, text: string): number =>
+  harness === 'codex' || harness === 'muse'
+    ? Buffer.byteLength(text)
+    : text.length
+
+/** How much text one reply to `event` normally carries to the model, as
+ *  `hookTextSize` counts it; 0 when the host shows the model none. Infinity at
+ *  Copilot CLI's session start. Without a `hookHardLimit` (OpenCode's hook
+ *  runner, Cursor and Antigravity among others) one longer rule may go over
+ *  it. */
+export function hookRoom(harness: string, event: string): number {
+  // Copilot's own preToolUse reply carries a decision only.
+  if (
+    !HOOKS_WITH_TEXT.test(event) ||
+    (harness === 'github-cli' && event === 'preToolUse')
+  )
+    return 0
+  return (
+    hookHardLimit(harness, event) ??
+    // 200,000 characters arrived whole there on 1.0.129.
+    (harness === 'github-cli' && /^sessionstart$/i.test(event)
+      ? Infinity
+      : PREFETCH_MAX_CHARS)
+  )
+}
+/** The room of a hook and how much of it a text takes. With `written`, what the
+ *  hook writes for a text, both count that: JSON around it and its escapes. */
+function hookMeasure(
+  harness: string,
+  name: string,
+  written?: (text: string) => string
+): { limit: number; size: (text: string) => number } {
+  const limit = hookRoom(harness, name)
+  if (!written || limit === 0)
+    return { limit, size: (text) => hookTextSize(harness, text) }
+  const around = hookTextSize(harness, written(''))
+  return {
+    limit: limit - around,
+    size: (text) => hookTextSize(harness, written(text)) - around
+  }
+}
+
+/** Whose limits hold for `event`: Copilot CLI's for a session start of Claude
+ *  Code's hook there, or a rule our Copilot hook showed would stay owed. */
+const limitsOf = (
+  harness: string,
+  name: string,
+  event: Record<string, unknown>
+): string =>
+  /^sessionstart$/i.test(name) && isClaudeHookInCopilot(event)
+    ? 'github-cli'
+    : harness
+const HOOKS_WITH_TEXT =
+  /^(sessionstart|userpromptsubmit|pretooluse|posttooluse|subagentstart)$/i
+
+/** How long a settle or give-back after the reply may take: a lost one only
+ *  costs a second copy. */
+const HOOK_AFTER_REPLY_WAIT_MS = 500
+
+/**
+ * The Golden Rules block a hook adds to its reply; empty when this context
+ * holds every rule. It asks inside `deadlineMs`: with the free room; with a
+ * third of it when escaping made the block too long; without a limit when
+ * no owed rule fits the free room; for the first of several rules alone; for
+ * those behind one that fits no hook. The last three may take `hardRoom`, for
+ * which the caller drops other text. A whole rule goes before the line that
+ * names the rest. A rule over `hardRoom` goes whole with `noHardLimit`;
+ * otherwise it stays owed, the hook asks again without it, and a hook that
+ * shows no rule names it, given room for one id, and counts the owed ones.
+ * Without any limit (`room` Infinity, Copilot CLI's session start) a
+ * context that owes every rule takes the whole list at once: the hooks after it
+ * have a limit that a long rule never fits.
+ * `size` measures text in the unit of the rooms.
+ * Without that room a session `start` says they come later, and any other hook
+ * says nothing. What is shown is settled
+ * once the reply is written; everything else, and all of it with
+ * `undelivered`, is given back then. So is the wildcard of `contextEmptied`
+ * when no ask took it: no room, no time left or an exception. Once a call of
+ * this hook has run into its time limit, nothing here is asked or given back,
+ * unless a call beside it was answered (`besideSlowCall`).
+ */
+export async function rulesForHook(opts: {
+  namespace: string
+  sessionId?: string
+  agentId?: string
+  room: number
+  hardRoom?: number
+  size?: (text: string) => number
+  noHardLimit?: boolean
+  contextEmptied?: boolean
+  deadlineMs?: number
+  undelivered?: boolean
+  start?: boolean
+  /** The launch brief in the same reply: a rule it holds whole is not added
+   *  again, only recorded. */
+  brief?: string
+  /** Shows the daemon's saved rules when it answers no ask. */
+  saved?: boolean
+  /** Runs when the read worked and there is nothing to add. */
+  onNone?: () => void
+  /** The text is the daemon's answer, not a failure or only names. */
+  onAnswer?: () => void
+}): Promise<string> {
+  const { namespace, sessionId, agentId, deadlineMs, room, noHardLimit } = opts
+  const hardRoom = Math.max(room, opts.hardRoom ?? 0)
+  const size = opts.size ?? Buffer.byteLength
+  const inBrief = rulesInBrief(opts.brief ?? '')
+  let { saved } = opts
+  /** Rules the brief holds as they are now, by id. */
+  const unchanged = new Set<string>()
+  /** The line that names the rest gives way to a whole rule. */
+  const render = (reply: GoldenRulesReply, max: number) => {
+    if (reply.status === 'failed')
+      return (
+        (saved && reply.reason === 'no_answer'
+          ? savedRulesBlock(
+              effectiveProjectRoot(config),
+              namespace,
+              opts.start && noHardLimit ? Infinity : max,
+              size
+            )
+          : null) ?? renderGoldenRules(reply, max, false, size)
+      )
+    const rules = reply.rules.filter((rule) => !inBrief(rule))
+    const notShown = reply.notShown.filter((id) => !unchanged.has(id))
+    const text = renderGoldenRules(
+      { ...reply, rules, notShown },
+      max,
+      false,
+      size
+    )
+    return text === null && rules.length > 0
+      ? renderGoldenRules({ ...reply, rules, notShown: [] }, max, false, size)
+      : text
+  }
+  const later =
+    opts.start && hardRoom >= HOOK_RULES_LATER_LINE.length
+      ? HOOK_RULES_LATER_LINE
+      : ''
+  const free = Math.min(room, GOLDEN_RULES_MAX_BYTES)
+  const started = performance.now()
+  const session: TouchSession = sessionId
+    ? touchSession(sessionId, agentId)
+    : {}
+  const key = giveBackKey(namespace, session)
+  // The next ask carries it; after the last one the reply's confirmation does.
+  const giveBack = (reply: GoldenRulesReply) => {
+    if (reply.status === 'ok' && reply.request)
+      queueGiveBacks(key, [reply.request])
+  }
+  let contextEmptied = opts.contextEmptied
+  const asked = (reply: GoldenRulesReply): GoldenRulesReply => {
+    contextEmptied = false
+    if (reply.status === 'ok' || reply.reason !== 'no_answer') saved = false
+    return reply
+  }
+  /** Settled once the reply is written: its text is what `reply` returned. */
+  const settleLater = async (reply: GoldenRulesReply) => {
+    if (opts.undelivered) return giveBack(reply)
+    if (reply.status !== 'ok' || !reply.request) return
+    const requests = [reply.request]
+    await confirmAfterWrite({}, () =>
+      settleRequests(namespace, session, requests)
+    )
+  }
+  const timeLeft = () =>
+    deadlineMs === undefined
+      ? undefined
+      : Math.max(0, deadlineMs - (performance.now() - started))
+  /** Rules that this hook can't carry or doesn't need. */
+  const skip = new Set<string>()
+  const ask = async (maxBytes?: number): Promise<GoldenRulesReply> => {
+    const left = timeLeft()
+    if ((left !== undefined && left <= 0) || mcpClient?.hangs)
+      return { status: 'failed', reason: 'no_answer' }
+    const reply = await fetchGoldenRules({
+      namespace,
+      sessionId,
+      agentId,
+      mode: 'tracked',
+      maxBytes,
+      skip: [...skip],
+      contextEmptied,
+      deadlineMs: left
+    })
+    return asked(reply)
+  }
+  const renderLast = (reply: GoldenRulesReply) => {
+    const one = reply.status === 'ok' && reply.rules.length === 1
+    return render(reply, one && noHardLimit ? Infinity : hardRoom)
+  }
+  /** Every rule in one reply, recorded in the context that the call began in. */
+  const askAll = async (
+    mode: 'tracked' | 'whole',
+    without?: Set<string>
+  ): Promise<GoldenRulesReply> => {
+    if (mcpClient?.hangs) return { status: 'failed', reason: 'no_answer' }
+    const reply = await fetchGoldenRules({
+      namespace,
+      sessionId,
+      agentId,
+      mode,
+      wholeList: true,
+      skip: without && [...without],
+      contextEmptied,
+      deadlineMs: timeLeft()
+    })
+    return asked(reply)
+  }
+  const chooseAll = async (): Promise<string> => {
+    let reply = await askAll('tracked')
+    // A daemon that can't record the whole list still sends it.
+    if (reply.status === 'failed' && reply.reason === 'read_failed')
+      reply = await askAll('whole')
+    if (reply.status === 'failed') return render(reply, hardRoom) ?? later
+    if (reply.rules.length === 0) opts.onNone?.()
+    await settleLater(reply)
+    return render(reply, Infinity) ?? ''
+  }
+  /** Records what the brief holds. True when that is every rule. */
+  const briefHoldsAll = async (): Promise<boolean> => {
+    const all = await askAll('tracked')
+    if (all.status === 'failed') return false
+    const others = new Set<string>()
+    for (const rule of all.rules)
+      (inBrief(rule) ? unchanged : others).add(rule.id)
+    for (const id of unchanged) skip.add(id)
+    if (others.size === 0) {
+      await settleLater(all)
+      return all.notShown.length === 0
+    }
+    giveBack(all)
+    // Untracked, the second ask could not be recorded either.
+    if (unchanged.size === 0 || !all.request) return false
+    const held = await askAll('tracked', others)
+    if (held.status === 'ok' && held.rules.every(inBrief))
+      await settleLater(held)
+    else giveBack(held)
+    return false
+  }
+  const choose = async (): Promise<string> => {
+    if (BRIEF_RULE_LINE.test(opts.brief ?? '') && (await briefHoldsAll())) {
+      opts.onNone?.()
+      return ''
+    }
+    if (!(room >= 1)) return ''
+    let reply = await ask(free)
+    // What is left out here may fit no later hook.
+    if (
+      room === Infinity &&
+      reply.status === 'ok' &&
+      reply.notShown.length > 0
+    ) {
+      giveBack(reply)
+      return chooseAll()
+    }
+    let text = render(reply, room)
+    if (text === null && reply.status === 'ok' && reply.rules.length > 0) {
+      giveBack(reply)
+      reply = await ask(Math.max(1, Math.floor(free / 3)))
+      text = render(reply, room)
+    }
+    if (
+      reply.status === 'ok' &&
+      (text === null || reply.rules.length === 0) &&
+      reply.rules.length + reply.notShown.length > 0
+    ) {
+      giveBack(reply)
+      reply = await ask()
+      text = renderLast(reply)
+      let ids: string[] = []
+      // The first that fits alone; without any, what is behind those here.
+      // Each round skips at least one more rule, or it is the last.
+      while (text === null && reply.status === 'ok' && reply.rules.length > 0) {
+        if (ids.length === 0)
+          ids = [
+            ...reply.rules.filter((rule) => !inBrief(rule)).map(({ id }) => id),
+            ...reply.notShown.filter((id) => !unchanged.has(id))
+          ]
+        giveBack(reply)
+        const most = noHardLimit ? Infinity : hardRoom
+        const next = reply.rules.find(
+          (rule) =>
+            !inBrief(rule) &&
+            render({ status: 'ok', rules: [rule], notShown: [] }, most) !== null
+        )
+        const before = skip.size
+        for (const rule of reply.rules) if (rule !== next) skip.add(rule.id)
+        // An older daemon does not know `skip` and sends the same rules again.
+        if (skip.size === before || ids.every((id) => skip.has(id))) break
+        const cost =
+          next && Buffer.byteLength(next.id) + Buffer.byteLength(next.text) + 8
+        reply = await ask(
+          cost && cost <= GOLDEN_RULES_MAX_BYTES ? cost : undefined
+        )
+        text =
+          reply.status === 'failed' || reply.rules.length === 0
+            ? null
+            : renderLast(reply)
+      }
+      if (text === null && ids.length > 0) {
+        for (const named of [ids, ids.slice(0, 1)]) {
+          text = goldenRulesBlock(
+            wsRulesNotShownLine(
+              named,
+              ids.length,
+              'not shown in this hook; read it with neurostrata_get_memory'
+            )
+          )
+          if (size(text) <= hardRoom) return text
+        }
+        return later
+      }
+    }
+    if (reply.status === 'failed') return render(reply, hardRoom) ?? later
+    if (text === '') opts.onNone?.()
+    if (text !== null) opts.onAnswer?.()
+    await settleLater(reply)
+    return text ?? ''
+  }
+  const failed: GoldenRulesReply = { status: 'failed', reason: 'malformed' }
+  const all = room === Infinity && (contextEmptied || !sessionId)
+  const text = !(room >= 1 || opts.brief)
+    ? ''
+    : await (all ? chooseAll() : choose()).catch(
+        () => render(failed, hardRoom) ?? later
+      )
+  if (contextEmptied) queueGiveBacks(key, [FORGET_ALL_MARKER])
+  await confirmAfterWrite({}, async () => {
+    const owed = failedGiveBacks.get(key)
+    if (!owed || mcpClient?.hangs) return
+    failedGiveBacks.delete(key)
+    await giveBackRequests(namespace, session, owed)
+  })
+  return text
+}
+
+const BRIEF_RULE_LINE = /^ {2}- \[/m
+/** Whether a launch brief holds a rule whole, as it is now: the daemon writes
+ *  each on one line, with line breaks as spaces, and the brief's end arrives
+ *  trimmed. */
+function rulesInBrief(brief: string): (rule: GoldenRule) => boolean {
+  const lines = brief
+    .split(/\r?\n/)
+    .filter((line) => BRIEF_RULE_LINE.test(line))
+  return ({ id, text }) =>
+    lines.some((line) =>
+      line
+        .trimEnd()
+        .endsWith(`] \`${id}\`: ${text.replace(/\n/g, ' ')}`.trimEnd())
+    )
+}
+
+const HOOK_RULES_LATER_LINE = 'Golden Rules will be sent on the next hook.\n'
+const RULES_FAILED_BLOCK = goldenRulesBlock(`${GOLDEN_RULES_FAILED_LINE}\n`)
+/** For a prompt: whether the start showed rules is not known here. */
+const PROMPT_RULES_FAILED_BLOCK = goldenRulesBlock(
+  "NeuroStrata can't load the current Golden Rules yet; any already shown still apply, and the current ones come when it answers.\n"
+)
+/** Heads the brief of a launch whose rules read failed. That brief can still
+ *  hold the rules of a part that was read. */
+const LAUNCH_RULES_FAILED_BLOCK = goldenRulesBlock(
+  `Some or all ${GOLDEN_RULES_FAILED_LINE}\n`
+)
+
+/** How long the rules may hold up a hook. In a Codex session start the report
+ *  before them shares it. */
+const HOOK_RULES_WAIT_MS = 1500
+
+/**
+ * Puts the owed Golden Rules above the text of a finished hook reply, and below
+ * it a handoff note that only this hook's own calls brought: a start report
+ * that failed is sent again with the next call, after the frame was built.
+ */
+export async function addHookRules<T extends object>(
+  harness: string,
+  name: string,
+  event: Record<string, unknown>,
+  reply: T,
+  startedAt = performance.now(),
+  written?: (text: string) => string
+): Promise<T> {
+  if (ourCursorHookRuns(event)) return reply
+  harness = limitsOf(harness, name, event)
+  const until = performance.now() + HOOK_RULES_WAIT_MS
+  const session = lifecycleSession(event)
+  if (session) startHandoffsTaken.delete(session)
+  const { limit, size } = hookMeasure(harness, name, written)
+  noteWanted = limit > 0 && !!session && !isSubagentEvent(event)
+  const launch = (reply as Record<string, any>).hookSpecificOutput ?? reply
+  const launchText = asString(launch.additionalContext) ?? ''
+  const fits = (each: string) =>
+    hookHardLimit(harness, name) === undefined || size(each) <= limit
+  const asks = !!session && !!hookAgentId(event)
+  const brief =
+    /^subagentstart$/i.test(name) && !fits(launchText)
+      ? shortBrief(launchText, fits, asks)
+      : null
+  if (brief) launch.additionalContext = brief.text
+  const answered = await addOwedRules(
+    harness,
+    name,
+    event,
+    reply,
+    startedAt,
+    written
+  )
+  if (brief)
+    launch.additionalContext = brief.fill(
+      launch.additionalContext ?? '',
+      answered
+    )
+  if (limit > 0 && session)
+    await mcpClient
+      ?.startAnswered?.(session, Math.max(0, until - performance.now()))
+      .catch(() => {})
+  const note = limit > 0 ? takeStartHandoffs(session) : undefined
+  if (limit > 0 && session) startHandoffsTaken.add(session)
+  if (!note) return reply
+  const out = reply as Record<string, any>
+  const target = out.hookSpecificOutput ?? out
+  const shown = asString(target.additionalContext) ?? ''
+  const left =
+    limit - size(shown) - size(asString(target.permissionDecisionReason) ?? '')
+  const text = [note, namedHandoffs(note)]
+    .map((each) => (shown ? `\n${each}` : each))
+    .find((each) => size(each) <= left)
+  // The host may show only the reason of a denied call.
+  if (text && target.permissionDecision === 'deny')
+    target.permissionDecisionReason = `${asString(target.permissionDecisionReason) ?? ''}\n${text.trimStart()}`
+  else if (text) target.additionalContext = shown + text
+  return reply
+}
+
+/** The line that names the tasks of a handoff note without room. */
+function namedHandoffs(note: string): string {
+  const tasks = [...note.matchAll(/^- (\S+?)(?=:| \()/gm)].map(([, id]) => id)
+  return `${SESSION_HANDOFFS_OPEN} too long for this hook; read them with neurostrata_task_get: ${tasks.join(', ')}`
+}
+
+const BRIEF_ROW_ID = /\] `([^`]+)`/
+const BRIEF_TASK_ID = /Task ID: `([^`]+)`/
+/** So many ids need room before a brief keeps its other lines. */
+const BRIEF_MIN_NAMES = 20
+const BRIEF_ALL_RULES = '; neurostrata_get_snapshot shows every Golden Rule'
+/** The line for the left-out rows of a launch brief. */
+type LeftOutLine = (rows: string[]) => string
+const noLine: LeftOutLine = () => ''
+/** The number of rows and the ids of `named`, with `hint` when that is not all. */
+const namedRows =
+  (named: Set<string>, hint: string): LeftOutLine =>
+  (rows) => {
+    if (rows.length === 0) return ''
+    const ids = rows
+      .filter((row) => named.has(row))
+      .map((row) => BRIEF_ROW_ID.exec(row)?.[1])
+      .filter(Boolean)
+    const more = rows.length - ids.length
+    const read = ids.length
+      ? `; read them with neurostrata_get_memory: ${ids.join(', ')}${more ? `, ${more} more` : ''}`
+      : ''
+    return `  - (${rows.length} left out for length${read}${more ? hint : ''})`
+  }
+
+const BRIEF_RULES_HEADING = '### Golden Rules'
+/** The Golden Rules of a launch brief: marked rows in the brief of a task, the
+ *  rows under a heading of their own in one without a task. */
+function goldenRows(brief: string): Set<string> {
+  let section = false
+  return new Set(
+    brief.split('\n').filter((line) => {
+      if (line.startsWith('### '))
+        section = line.startsWith(BRIEF_RULES_HEADING)
+      return (
+        line.startsWith('  - [GOLDEN ') ||
+        (section && BRIEF_RULE_LINE.test(line))
+      )
+    })
+  )
+}
+
+/** A launch brief too long for its hook: `text` without its rows, only naming
+ *  them, and `fill`, which puts back each row that fits, in order. With
+ *  `answered` the Golden Rules came from a recorded call, and what it left out
+ *  stays owed to the next hook, so only memory rows go back. Otherwise the
+ *  brief is this launch's only source of rules, and a launch that did not ask
+ *  has no later hook for them: its own go back first, before the line for the
+ *  left-out ones, skipping one that does not fit. */
+function shortBrief(
+  brief: string,
+  fits: (text: string) => boolean,
+  asks: boolean
+) {
+  // `addOwedRules` takes this header off once the rules are there.
+  const failure = LAUNCH_RULES_FAILED_BLOCK.trimEnd()
+  const header = brief.includes(failure) ? LAUNCH_RULES_FAILED_BLOCK : ''
+  let lines = (header ? brief.replace(failure, '').trimStart() : brief).split(
+    '\n'
+  )
+  const isRow = (line: string) => BRIEF_RULE_LINE.test(line)
+  const rules = goldenRows(brief)
+  const golden = lines.filter((line) => rules.has(line))
+  const memories = lines.filter((line) => isRow(line) && !rules.has(line))
+  let at = lines.findIndex(isRow)
+  const none = new Set<string>()
+  const bare = (rows: string[], kept: Set<string>, line: LeftOutLine) => {
+    const others = (part: string[]) =>
+      part.filter(
+        (line) =>
+          !isRow(line) &&
+          (rows.length > 0 || !line.startsWith(BRIEF_RULES_HEADING))
+      )
+    const left = rows.filter((row) => !kept.has(row))
+    return [
+      ...others(lines.slice(0, at)),
+      ...rows.filter((row) => kept.has(row)),
+      ...[line(left)].filter(Boolean),
+      ...others(lines.slice(at))
+    ].join('\n')
+  }
+  /** The line that says most of what there is room for. */
+  const lineFor = (above: string, rows: string[], kept: Set<string>) => {
+    const fit = (named: Set<string>, hint: string) =>
+      fits(above + bare(rows, kept, namedRows(named, hint)))
+    const every = new Set(rows)
+    if (fit(every, '')) return namedRows(every, '')
+    const hints = [BRIEF_ALL_RULES, '']
+    for (const hint of hints) {
+      const named = new Set<string>()
+      for (const row of rows)
+        if (!kept.has(row) && !fit(named.add(row), hint)) named.delete(row)
+      if (named.size > 0) return namedRows(named, hint)
+    }
+    const hint = hints.find((each) => fit(none, each))
+    return hint === undefined ? noLine : namedRows(none, hint)
+  }
+  const all = [...golden, ...memories]
+  const some = new Set(all.slice(0, BRIEF_MIN_NAMES))
+  const least = namedRows(some, BRIEF_ALL_RULES)
+  if (at < 0 || !fits(header + bare(all, none, least))) {
+    const task = BRIEF_TASK_ID.exec(brief)?.[1] ?? 'the active task'
+    lines = [
+      `NeuroStrata: the task context is too long for this hook. Read it with neurostrata_task_get (${task}) first.`,
+      ''
+    ]
+    at = 1
+  }
+  const first = asks ? memories : all
+  const text = bare(first, none, lineFor(header, first, none))
+  const fill = (shown: string, answered: boolean): string => {
+    const rows = answered ? memories : all
+    // Its own rules replace what a call without an answer put above: the saved
+    // copy, a failure line or names.
+    const above =
+      answered || golden.length === 0
+        ? shown.slice(0, shown.length - text.length)
+        : header
+    const kept = new Set<string>()
+    const putBack = (group: string[], line: LeftOutLine) => {
+      for (const row of group)
+        if (!fits(above + bare(rows, kept.add(row), line))) kept.delete(row)
+    }
+    if (!answered) putBack(golden, noLine)
+    const line = lineFor(above, rows, kept)
+    putBack(memories, line)
+    return above + bare(rows, kept, line)
+  }
+  return { text: header + text, fill }
+}
+
+/** The handoff note that a start sent from the queue brought, for a hook that
+ *  shows it; given once. */
+export async function lateStartHandoffs(
+  sessionId: string | undefined
+): Promise<string> {
+  if (!sessionId || !mcpClient) return ''
+  if (!mcpClient.hangs)
+    await besideSlowCall(mcpClient.flushOwnSessionEvents(sessionId)).catch(
+      () => {}
+    )
+  return takeStartHandoffs(sessionId) ?? ''
+}
+
+/** `addHookRules` for a host with a reply format of its own: takes the text the
+ *  hook would show and returns it with the rules. Only for hooks whose text
+ *  the host shows; `name` is Claude Code's name for the event. Within the
+ *  host's limit the rules go first, then `note`, the handoffs (named by task
+ *  when they don't fit), then what `frame` returns for the room left.
+ *  `written`: what the hook writes for a text, where the limit counts that. */
+export async function withHookRules(
+  harness: string,
+  name: string,
+  event: Record<string, unknown>,
+  text: string,
+  startedAt?: number,
+  more: {
+    note?: string
+    frame?: (fits: HookFits) => Promise<string>
+    written?: (text: string) => string
+  } = {}
+): Promise<string> {
+  const { limit, size } = hookMeasure(harness, name, more.written)
+  const cuts = hookHardLimit(harness, name) !== undefined
+  const fits = (each: string) => !cuts || size(each) <= limit
+  const session = lifecycleSession(event)
+  noteWanted = limit > 0 && !!session && !isSubagentEvent(event)
+  const late = noteWanted ? await lateStartHandoffs(session) : ''
+  const note = [more.note, late].filter(Boolean).join('\n')
+  // The rules leave room for the names of the tasks at least.
+  const names = note && namedHandoffs(note)
+  const held = names.length < note.length ? names : note
+  const joined = [text, held].filter(Boolean).join('\n\n')
+  const reply: { additionalContext?: string } = joined
+    ? { additionalContext: joined }
+    : {}
+  await addHookRules(harness, name, event, reply, startedAt, more.written)
+  let shown = reply.additionalContext ?? ''
+  if (held !== note) {
+    const at = shown.lastIndexOf(held)
+    const whole = shown.slice(0, at) + note + shown.slice(at + held.length)
+    if (at >= 0 && fits(whole)) shown = whole
+  }
+  const above = shown ? `${shown}\n\n` : ''
+  const frame = await more.frame?.((each, alone) =>
+    fits(alone ? each : above + each)
+  )
+  return frame ? above + frame : shown
+}
+
+/**
+ * Asks once the reply is finished, so that the room left is known. File memory
+ * gives way to a rule that fits only without it. `startedAt`
+ * (`performance.now()`) is when a session start began: its report and its rules
+ * share one deadline. Changes `reply`; true when the daemon's answer is in it.
+ */
+async function addOwedRules(
+  harness: string,
+  name: string,
+  event: Record<string, unknown>,
+  reply: object,
+  startedAt: number,
+  written?: (text: string) => string
+): Promise<boolean> {
+  const { limit, size } = hookMeasure(harness, name, written)
+  const kind = name.toLowerCase()
+  const named = asString(event.session_id ?? event.sessionId ?? event.sessionID)
+  // A placeholder is no session: two of them would share one record.
+  const sessionId = named === 'unknown' ? undefined : named
+  const agentId = hookAgentId(event)
+  // Without a session nothing records what was sent, so only a start asks. A
+  // subagent that nothing names would use up its parent's rules; the brief it
+  // was launched with has them. Copilot CLI may cut what Claude Code's tool
+  // hook adds, so there our own hook brings the rules.
+  if (
+    limit === 0 ||
+    (!sessionId && kind !== 'sessionstart') ||
+    (!agentId && (kind === 'subagentstart' || isSubagentEvent(event))) ||
+    (kind === 'posttooluse' && ourCopilotHookRan('postToolUse', event))
+  )
+    return false
+  const out = reply as Record<string, any>
+  const target = out.hookSpecificOutput ?? out
+  const shown = asString(target.additionalContext) ?? ''
+  // Out of the way of the rules a launch asks for; it stays when that fails.
+  const ownFailure = LAUNCH_RULES_FAILED_BLOCK.trimEnd()
+  const context =
+    kind === 'subagentstart' && shown.includes(ownFailure)
+      ? shown.replace(ownFailure, '').trimStart()
+      : shown
+  const memory = replyConfirmations.find(
+    (entry) => entry.memory && context.startsWith(entry.memory.text)
+  )
+  const room =
+    limit -
+    size(context) -
+    size(asString(target.permissionDecisionReason) ?? '')
+  const hardRoom = room + (memory?.memory ? size(memory.memory.text) : 0)
+  const start = kind === 'sessionstart'
+  const noHardLimit = hookHardLimit(harness, name) === undefined
+  // Too little for any rules block.
+  const noRoom = hardRoom < size(goldenRulesBlock(''))
+  const caller = sessionId ? callerSession(sessionId, agentId) : undefined
+  const budget =
+    start && harness !== 'codex' ? 2 * HOOK_RULES_WAIT_MS : HOOK_RULES_WAIT_MS
+  let none = false
+  let answered = false
+  const text = await rulesForHook({
+    namespace: config.namespace,
+    sessionId: caller?.sessionId,
+    agentId: caller?.agentId,
+    room: noRoom ? 0 : Math.max(1, room),
+    hardRoom,
+    size,
+    noHardLimit,
+    contextEmptied: start && startsEmpty(event),
+    // A report that hangs can use up the budget although the daemon answers.
+    deadlineMs: Math.max(
+      mcpClient?.answeredBeside ? HOOK_AFTER_REPLY_WAIT_MS : 0,
+      budget - (start ? performance.now() - startedAt : 0)
+    ),
+    undelivered: target.permissionDecision === 'deny',
+    start,
+    // The rules of a launch brief are newer than the saved copy.
+    saved: start || (kind === 'subagentstart' && goldenRows(shown).size === 0),
+    // A brief that the host cuts holds no rule for sure.
+    brief: kind === 'subagentstart' && room >= 0 ? context : undefined,
+    onNone: () => (none = true),
+    onAnswer: () => (answered = true)
+  })
+  if (noRoom && start && (noHardLimit || room >= HOOK_RULES_LATER_LINE.length))
+    target.additionalContext = HOOK_RULES_LATER_LINE + context
+  if (none && context !== shown) {
+    if (context) target.additionalContext = context
+    else delete target.additionalContext
+  }
+  // A failed read says nothing new to a launch whose brief says it already,
+  // or in a tool hook: those run many times in an outage, with the rules
+  // still in the conversation.
+  if (
+    text === '' ||
+    (text === RULES_FAILED_BLOCK &&
+      (context !== shown || kind === 'pretooluse' || kind === 'posttooluse'))
+  )
+    return answered
+  // A block without a rule line only names rules, so the brief's line stays if
+  // there is room for both.
+  const noRule = !text.includes('\n  - ')
+  let rest = noRule && size(text + shown) <= limit ? shown : context
+  if (memory?.memory && size(text) > room) {
+    // It gives way to a rule, not to the name of one: a later hook names it.
+    if (noRule && text !== RULES_FAILED_BLOCK) return answered
+    rest = context.slice(memory.memory.text.length).trimStart()
+    if (out.systemMessage === memory.memory.text) delete out.systemMessage
+    memory.confirm = memory.memory.giveBack
+  }
+  const later =
+    text === RULES_FAILED_BLOCK &&
+    kind === 'userpromptsubmit' &&
+    size(PROMPT_RULES_FAILED_BLOCK + rest) <= limit
+  target.additionalContext = (later ? PROMPT_RULES_FAILED_BLOCK : text) + rest
+  return answered
+}
+
+/** How long a model call waits for its rules. A daemon that takes the
+ *  connection and never answers costs every call this much. */
+const GOLDEN_RULES_PROMPT_WAIT_MS = 1500
+
+/** The last whole list per daemon address, token, namespace and project, for
+ *  hosts that run as one process; null once the token was refused. In memory
+ *  only: it can hold restricted rules this process was already shown. */
+const heldRules = new Map<
+  string,
+  { seq: number; rules: GoldenRulesReply | null }
+>()
+let rulesCallSeq = 0
+
+/** The Golden Rules block for a host that rebuilds its prompt on every model
+ *  call: the newest whole list held once this call's own read, `onAnswer` and
+ *  `work` (which must not reject) have ended. Calls count in the order they
+ *  started, so a late reply never replaces a newer one. Empty when the project
+ *  has no rules. */
+export async function currentRulesBlock(
+  namespace: string,
+  projectRoot: string,
+  onAnswer?: () => Promise<unknown>,
+  work?: Promise<unknown>
+): Promise<string> {
+  const seq = ++rulesCallSeq
+  const client = mcpClient
+  // Hosts that rebuild their prompt ask here once per model call.
+  client?.retryOtherReports?.()
+  const { bearerToken, tokenFile, requestTimeoutMs } = config
+  const until =
+    performance.now() + Math.min(GOLDEN_RULES_PROMPT_WAIT_MS, requestTimeoutMs)
+  const ask = () =>
+    fetchGoldenRules({
+      namespace,
+      mode: 'whole',
+      deadlineMs: Math.max(0, until - performance.now())
+    })
+  const heldKey = () =>
+    createHash('sha256')
+      .update(
+        JSON.stringify([client?.authBinding(), namespace, projectRoot]),
+        'utf8'
+      )
+      .digest('hex')
+  let key = heldKey()
+  let reply = await ask()
+  if (
+    reply.status === 'failed' &&
+    reply.reason === 'refused' &&
+    client &&
+    client === mcpClient &&
+    bearerToken === null
+  ) {
+    // The daemon may have a new token since setup; one try with it.
+    const token = loadDaemonToken(tokenFile)
+    if (token) client.replaceToken(token)
+    const newKey = heldKey()
+    if (newKey !== key) {
+      heldRules.delete(key)
+      key = newKey
+      reply = await ask()
+    }
+  }
+  const refused = reply.status === 'failed' && reply.reason === 'refused'
+  let held = heldRules.get(key)
+  const heldWhole = held?.rules?.status === 'ok' && !held.rules.partial
+  const read = reply.status === 'ok' && !(reply.partial && heldWhole)
+  if ((read || refused) && (!held || held.seq < seq)) {
+    held = { seq, rules: refused ? null : reply }
+    heldRules.set(key, held)
+  }
+  await Promise.all([reply.status === 'ok' && onAnswer?.(), work])
+  // Another call can have replaced or dropped the list, or changed the token:
+  // this call's list stays until there is an answer with the new one.
+  held = heldRules.get(heldKey()) ?? heldRules.get(key) ?? held
+  const failure =
+    renderGoldenRules({ status: 'failed', reason: 'no_answer' }, Infinity) ?? ''
+  if (!held && reply.status === 'failed' && reply.reason === 'no_answer')
+    return savedRulesBlock(projectRoot, namespace) ?? failure
+  if (!held?.rules) return failure
+  const stale = !read && held.seq < seq
+  // An empty list from before a failed read is no answer to that read.
+  return (
+    renderGoldenRules(held.rules, Infinity, stale) || (stale ? failure : '')
+  )
+}
+
+/** `currentRulesBlock`, asked now, once `work` has ended, well or not: the
+ *  rules go above what `work` puts into the host's text. */
+export async function rulesBlockAfter(
+  namespace: string,
+  projectRoot: string,
+  work: Promise<unknown>,
+  onAnswer?: () => Promise<unknown>
+): Promise<string> {
+  const ended = work.catch(() => {})
+  return currentRulesBlock(namespace, projectRoot, onAnswer, ended)
 }
 
 /** One before-handler lookup record, keyed by memory id and revision. */
@@ -9583,18 +10850,13 @@ export async function prefetchMemoriesForFiles(
 ): Promise<FileRecall[]> {
   const files = [...new Set(filePaths.map((f) => f.trim()))].filter(Boolean)
   if (files.length === 0 || !mcpClient) return []
-  // While the daemon may not have the context reset yet, or without a
-  // session no lifecycle report can reset, the call is stateless:
-  // everything is sent, nothing is recorded.
-  const unsure = await mcpClient.recallEpochUnsure?.().catch(() => true)
-  const sessionId =
-    unsure || opts?.stateless ? undefined : opts?.sessionId || undefined
-  const session: TouchSession = sessionId
-    ? {
-        session_id: sessionId,
-        ...(opts?.agentId ? { agent_id: opts.agentId } : {})
-      }
-    : {}
+  const plan = await preparePlanCall(mcpClient, namespace, {
+    sessionId: opts?.sessionId,
+    agentId: opts?.agentId,
+    stateless: opts?.stateless
+  })
+  const { session, requestId } = plan
+  const sessionId = session.session_id
   // The epoch this process last saw from the daemon, sent so a clear or
   // compaction from another process cannot hide memories (F0373). An
   // unknown epoch is left out, not sent as 0: a process with no epoch has
@@ -9603,9 +10865,8 @@ export async function prefetchMemoriesForFiles(
   // and Codex start a new process for every hook, so a 0 here would make
   // every touch look stale and send a file's memories again on each touch.
   // The reply gives the value for the next touch in this process.
-  const epochKey = giveBackKey(namespace, session)
   const knownEpoch = sessionId
-    ? mcpClient.knownContextEpoch(epochKey)
+    ? mcpClient.knownContextEpoch(plan.key)
     : undefined
   // The caller's worktree, so the daemon reads that checkout's generation
   // and records the lookup in that checkout's session ledger.
@@ -9623,18 +10884,6 @@ export async function prefetchMemoriesForFiles(
     ...session,
     ...statelessSession
   }
-  const requestId = randomUUID()
-  const retryKey = giveBackKey(namespace, session)
-  // Another touch may add to the queue while this call is in flight; every
-  // change replaces the list, so the reference tells whether one did.
-  const queuedBefore = sessionId ? failedGiveBacks.get(retryKey) : undefined
-  const queuedRetry = [...(queuedBefore ?? [])]
-  const overflowRecovery = Boolean(
-    sessionId && giveBackOverflowRecovery(retryKey)
-  )
-  const evictedAt = evictedGiveBackKeys.get(retryKey)
-  const retry = overflowRecovery ? [FORGET_ALL_MARKER] : queuedRetry
-  const settled = sessionId ? (settledPending.get(retryKey) ?? []) : []
   const pending = Boolean(sessionId && opts?.pending)
   let body: Record<string, unknown>
   try {
@@ -9646,31 +10895,15 @@ export async function prefetchMemoriesForFiles(
           request_id: requestId,
           ...(knownEpoch !== undefined ? { known_epoch: knownEpoch } : {}),
           ...(pending ? { pending: true } : {}),
-          ...(retry.length > 0 ? { forget_request: retry } : {}),
-          ...(settled.length > 0 ? { settled } : {})
+          ...plan.controls
         })
       )
     )
-    if (retry.length > 0) {
-      // Drop only what this call sent. A give-back that failed meanwhile and
-      // was folded into a queued wildcard keeps that wildcard for next time.
-      const queuedNow = failedGiveBacks.get(retryKey)
-      const sent = [...queuedRetry, ...retry]
-      dropSent(
-        failedGiveBacks,
-        retryKey,
-        queuedNow !== queuedBefore && queuedNow?.includes(FORGET_ALL_MARKER)
-          ? sent.filter((r) => r !== FORGET_ALL_MARKER)
-          : sent
-      )
-      if (retry.includes(FORGET_ALL_MARKER))
-        forgetGiveBackEvicted(retryKey, evictedAt)
-    }
-    if (settled.length > 0) dropSent(settledPending, retryKey, settled)
+    plan.taken()
     // Adopt the daemon's epoch: the next touch compares against it, not
     // against this process's memory of an older one (F0373).
     if (sessionId && mcpClient)
-      mcpClient.noteContextEpoch(epochKey, body.context_epoch)
+      mcpClient.noteContextEpoch(plan.key, body.context_epoch)
     // A daemon older than file_touch answers as the old planner: each file
     // is looked up as a plain memories_for_file call, as before.
     if (!Array.isArray(body.files)) {
@@ -9702,8 +10935,11 @@ export async function prefetchMemoriesForFiles(
     // A stateless call recorded nothing to give back.
     if (!sessionId || !mcpClient) return []
     // Give back directly (daemon owns pending state). On failure it is
-    // queued and resent with this session's next file touch.
-    await giveBackRequests(namespace, session, [...retry, requestId])
+    // queued and resent with this session's next file touch, and so it is at
+    // once when the call got no answer: a second one would wait as long.
+    const owed = [...plan.forget, requestId]
+    if (mcpClient.hangs) queueGiveBacks(plan.key, owed)
+    else await giveBackRequests(namespace, session, owed)
     return []
   }
   const out: FileRecall[] = []
@@ -9848,7 +11084,17 @@ function takePending(namespace: string, recalls: RecallRef[]) {
  *  confirms it and the next touch sends the memory again. A long-lived host
  *  never defers, so one call cannot confirm another's reply. */
 let deferReplyConfirmations = false
-const replyConfirmations: Array<() => Promise<void>> = []
+interface ReplyConfirmation {
+  confirm: () => Promise<void>
+  /** The file memory in the reply, and what to do when it is left out. */
+  memory?: { text: string; giveBack: () => Promise<void> }
+}
+const replyConfirmations: ReplyConfirmation[] = []
+
+/** Set while the calls made after the reply run. They leave a queued start
+ *  report to the next hook, which can still show the handoff note its answer
+ *  names. */
+let hookReplyIsOut = false
 
 /** Called by a per-hook runner before it handles its one event; `false`
  *  turns it back off (tests). */
@@ -9859,9 +11105,10 @@ export function deferHookReplyConfirmation(on: boolean = true): void {
 
 async function confirmAfterWrite<T extends object>(
   reply: T,
-  confirm: () => Promise<void>
+  confirm: () => Promise<void>,
+  memory?: ReplyConfirmation['memory']
 ): Promise<T> {
-  if (deferReplyConfirmations) replyConfirmations.push(confirm)
+  if (deferReplyConfirmations) replyConfirmations.push({ confirm, memory })
   else await confirm()
   return reply
 }
@@ -9870,7 +11117,12 @@ async function confirmAfterWrite<T extends object>(
  *  is accepted for callers that pass the reply; it is not needed. */
 export async function hookReplyWritten(_reply?: unknown): Promise<void> {
   const pending = replyConfirmations.splice(0)
-  for (const confirm of pending) await confirm()
+  hookReplyIsOut = true
+  try {
+    await Promise.all(pending.map(({ confirm }) => confirm()))
+  } finally {
+    hookReplyIsOut = false
+  }
 }
 
 /**
@@ -10170,10 +11422,6 @@ export function extractRepoFilePaths(promptText: string): string[] {
   return out
 }
 
-// Cached daemon subagent prompt injections keyed by active task id.
-export const cachedTaskInjection: Map<string, string | null> = new Map()
-export const cachedSubagentPromptByTask = cachedTaskInjection
-
 function opaqueSessionToken(sessionId: string): string {
   return `sid:${createHash('sha256').update(`neurostrata:session:v1:${sessionId}`).digest('hex').slice(0, 16)}`
 }
@@ -10197,7 +11445,8 @@ function sessionMatches(
  * How the requested prompt block fared. `not_requested` is the lean listing
  * (`include_prompt_injection: false`); every other value answers a caller that
  * asked for the block. Subagent launch treats anything but `available` as a
- * denial: the Golden Rules are not optional context.
+ * denial: the Golden Rules are not optional context. `rules_unread`: the
+ * daemon could not read the rules, so a brief without them proves nothing.
  */
 export type PromptInjectionState =
   | 'not_requested'
@@ -10205,12 +11454,13 @@ export type PromptInjectionState =
   | 'missing'
   | 'malformed'
   | 'unavailable'
+  | 'rules_unread'
 
 /**
  * Resolve the active task from the daemon (fail-soft for task identity).
- * Caches activeTaskId, activeSessionId and cachedTaskInjection. The
- * promptInjectionState tells a caller that asked for the block whether it is
- * safe to launch a subagent.
+ * Caches activeTaskId and activeSessionId, never a block: each launch gets the
+ * one its own listing carries. The promptInjectionState tells a caller that
+ * asked for the block whether it is safe to launch a subagent.
  */
 export async function resolveActiveTaskFromDaemon(
   namespace: string,
@@ -10218,7 +11468,7 @@ export async function resolveActiveTaskFromDaemon(
   // false: the caller needs the active task id only. The daemon builds each
   // row's prompt block with a search per in-progress task, which outlasts the
   // request limit when many tasks are in progress; the pre-edit guard does not
-  // read the block. Nothing is cached then, so a later subagent call asks again.
+  // read the block.
   // Required, not defaulted: every caller states whether it wants the block,
   // so the type checker, not a textual count, enumerates them.
   withPromptInjection: boolean,
@@ -10298,9 +11548,6 @@ async function resolveActiveTaskFromDaemonInner(
       promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested',
       listStatus: 'unavailable'
     }
-  }
-  const cacheInjection = (id: string, block: string | null) => {
-    if (requiresBlock) cachedTaskInjection.set(id, block)
   }
   const projectRoot = worktree
     ? mutationWorktreeRoot(worktree)
@@ -10404,7 +11651,13 @@ async function resolveActiveTaskFromDaemonInner(
     // The caller-visible Golden Rules, whole and without a task id or goal.
     // The daemon returns them beside the task rows so a session with no task
     // of its own still starts its subagent with the rules.
-    const goldenRules = asString(body.golden_rules_prompt) ?? null
+    // An older daemon does not send the field; its launches go on as before.
+    const rulesUnread = requiresBlock && body.golden_rules_read_failed === true
+    const briefOf = (block: unknown): string | null => {
+      const brief = asString(block) ?? null
+      return rulesUnread ? LAUNCH_RULES_FAILED_BLOCK + (brief ?? '') : brief
+    }
+    const goldenRules = briefOf(body.golden_rules_prompt)
     const queryScopeIsRealId = !!(
       requiresBlock &&
       queryScope &&
@@ -10434,9 +11687,6 @@ async function resolveActiveTaskFromDaemonInner(
       }
       if (rec.corrupt_downgraded === true) {
         continue
-      }
-      if (recId) {
-        cacheInjection(recId, asString(rec.subagent_prompt_injection) ?? null)
       }
       const claim = asRecord(rec.claim)
       const recSession =
@@ -10503,7 +11753,7 @@ async function resolveActiveTaskFromDaemonInner(
       const claim = asRecord(target.claim)
       const targetSession =
         asString(target.session_id) ?? asString(claim.session_id) ?? null
-      const promptInjection = asString(target.subagent_prompt_injection) ?? null
+      const promptInjection = briefOf(target.subagent_prompt_injection)
       if (taskId) {
         activeTaskId = taskId
         // Never store an opaque token as the active session id; keep the real
@@ -10517,7 +11767,6 @@ async function resolveActiveTaskFromDaemonInner(
         }
         // When server redacts session_id (null) but provides a matching
         // session_token, keep existing activeSessionId unchanged.
-        cacheInjection(taskId, promptInjection)
       }
       return {
         taskId: taskId ?? null,
@@ -10525,11 +11774,13 @@ async function resolveActiveTaskFromDaemonInner(
         promptInjection,
         // A whitespace-only block is not available: the launch guard
         // requires a non-empty trimmed block, so the state must agree.
-        promptInjectionState: requiresBlock
-          ? promptInjection?.trim()
-            ? 'available'
-            : 'missing'
-          : 'not_requested',
+        promptInjectionState: rulesUnread
+          ? 'rules_unread'
+          : requiresBlock
+            ? promptInjection?.trim()
+              ? 'available'
+              : 'missing'
+            : 'not_requested',
         listStatus: 'ok'
       }
     }
@@ -10558,9 +11809,6 @@ async function resolveActiveTaskFromDaemonInner(
         )
       }
     }
-    if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
-      cacheInjection(preferredTaskId, null)
-    }
     // No task belongs to this session. The daemon's Golden Rules are still
     // mandatory context: return them with no task id so the launch is allowed.
     if (requiresBlock && goldenRules && goldenRules.trim()) {
@@ -10569,7 +11817,7 @@ async function resolveActiveTaskFromDaemonInner(
         taskId: null,
         sessionId: session,
         promptInjection: goldenRules,
-        promptInjectionState: 'available',
+        promptInjectionState: rulesUnread ? 'rules_unread' : 'available',
         listStatus: 'ok'
       }
     }
@@ -10594,16 +11842,14 @@ async function resolveActiveTaskFromDaemonInner(
 
 /**
  * The daemon's Golden Rules block plus the governing memories of repo file
- * paths named in the prompt. Shared by the fail-soft enrichment and the
- * fail-closed launch guard so both carry the same context.
+ * paths named in the prompt, for the launch guard.
  */
 async function collectSubagentExtraContext(
   prompt: string,
   namespace: string,
-  injection: string | null
+  injection: string
 ): Promise<string> {
-  const extraLines: string[] = []
-  if (injection) extraLines.push(injection)
+  const extraLines: string[] = [injection]
   const files = extractRepoFilePaths(prompt).slice(0, 5)
   const seenInPrompt = new Set<string>()
   for (const fp of files) {
@@ -10622,61 +11868,15 @@ async function collectSubagentExtraContext(
 }
 
 /**
- * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
- * inject the daemon's subagent_prompt_injection plus any recalled snippets into the
- * target prompt. Idempotent.
- */
-export async function enrichAndInjectSubagentPrompt(
-  target: Record<string, unknown>,
-  namespace: string,
-  taskId?: string | null
-): Promise<boolean> {
-  if (
-    typeof target.prompt !== 'string' ||
-    target.prompt.includes(SUBAGENT_CONTEXT_MARKER)
-  ) {
-    return false
-  }
-  let effectiveTaskId: string | null = taskId ?? null
-  let injection: string | null = null
-  if (!effectiveTaskId) {
-    const resolved = await resolveActiveTaskFromDaemon(namespace, null, true)
-    effectiveTaskId = resolved.taskId
-    injection = resolved.promptInjection
-  } else if (!cachedTaskInjection.has(effectiveTaskId)) {
-    const resolved = await resolveActiveTaskFromDaemon(
-      namespace,
-      effectiveTaskId,
-      true
-    )
-    injection =
-      cachedTaskInjection.get(effectiveTaskId) ??
-      resolved.promptInjection ??
-      null
-  } else {
-    injection = cachedTaskInjection.get(effectiveTaskId) ?? null
-  }
-  const headerOptions: SubagentHeaderOptions = {
-    agentId: resolveSubagentAgentId(target),
-    codeMode: detectCodeMode(pluginCtx, config)
-  }
-  return injectSubagentPrompt(
-    target,
-    namespace,
-    effectiveTaskId,
-    await collectSubagentExtraContext(target.prompt, namespace, injection),
-    headerOptions
-  )
-}
-
-/**
  * Strict counterpart of the fail-soft resolution: a caller about to launch a
  * subagent gets either the daemon-built Golden Rules block or a reason to
- * deny. It never falls back to the generic header.
+ * deny. It never falls back to the generic header. After a failed rules read
+ * the denial carries the brief too, headed by the could-not-be-loaded line, for
+ * a hook that cannot refuse the launch.
  */
 export type SubagentPromptInjectionResult =
   | { ok: true; taskId: string | null; injection: string }
-  | { ok: false; reason: string }
+  | { ok: false; reason: string; injection?: string }
 
 export async function resolveSubagentPromptInjection(
   namespace: string,
@@ -10689,6 +11889,13 @@ export async function resolveSubagentPromptInjection(
     true,
     sessionId
   )
+  if (resolved.promptInjectionState === 'rules_unread') {
+    return {
+      ok: false,
+      reason: `${GOLDEN_RULES_FAILED}; try the launch again`,
+      injection: resolved.promptInjection ?? undefined
+    }
+  }
   if (resolved.promptInjection && resolved.promptInjection.trim()) {
     return {
       ok: true,
@@ -10874,7 +12081,6 @@ function trackNativeTaskToolCall(
     resetMutationsSinceNote(resetSessionId, resetTaskId, resetWorktree)
   }
   if (MEMORY_MUTATION_TOOLS.has(toolName)) {
-    cachedTaskInjection.clear()
     // The memories a pending touch would re-deliver may be gone: start over
     // for the mutating session only. Another session's pending touches belong
     // to its own context and must survive this reset (F0465). Pending touches
@@ -10890,18 +12096,9 @@ function trackNativeTaskToolCall(
   }
   if (toolName === 'neurostrata_task_complete') {
     const completedTaskId = taskId ?? activeTaskId
-    if (completedTaskId) cachedTaskInjection.delete(completedTaskId)
     forgetScopedActiveTask(resetSessionId, resetWorktree, completedTaskId)
     activeTaskId = null
   } else if (taskId) {
-    if (
-      toolName === 'neurostrata_task_claim' ||
-      toolName === 'neurostrata_task_update' ||
-      payloadArgs.title !== undefined
-    ) {
-      cachedTaskInjection.delete(taskId)
-      if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
-    }
     cacheScopedActiveTask(resetSessionId, resetWorktree, taskId)
     activeTaskId = taskId
   }
@@ -11060,7 +12257,6 @@ export function resetState(): void {
   mutationsSinceNote = 0
   mutationsByScope.clear()
   scopedActiveTasks.clear()
-  cachedTaskInjection.clear()
   clearPendingPrefetch()
   pendingPrefetchRefusals = 0
   beforeHandledTouches.clear()
@@ -11078,7 +12274,11 @@ export function resetState(): void {
 
 export function resetClientForTesting(): void {
   mcpClient = undefined
+  heldRules.clear()
   startHandoffsToShow.clear()
+  startHandoffsTaken.clear()
+  startsKept.clear()
+  noteWanted = false
   pendingStartReports.clear()
   startReportsStarted.clear()
   openCodeReports = Promise.resolve()
@@ -11421,17 +12621,87 @@ export function resetAllSessionEpochs(): void {
   workingSetInjectionFingerprints.clear()
 }
 
+/** One wait per project: OpenCode starts the daemon, through its MCP server,
+ *  once per project, beside the first model call. A daemon that stops later is
+ *  not waited for. */
+const startWaits = new Map<string, Promise<void> | null>()
+
+/** `waitForStart`, then the token again: on its first start ever the daemon
+ *  makes the token file during the wait. */
+async function waitForDaemon(
+  client: NeuroStrataMCPClient,
+  background = false
+): Promise<boolean> {
+  // Another project can be set up during the wait.
+  const own = config
+  const waited = await client.waitForStart(background)
+  rereadToken(client, own)
+  return waited
+}
+
+function rereadToken(
+  client: NeuroStrataMCPClient,
+  { bearerToken, tokenFile } = config
+): void {
+  const token = bearerToken ?? loadDaemonToken(tokenFile)
+  if (token) client.replaceToken(token)
+}
+
+/** Whether a start can show a whole rule without the daemon, and so needs no
+ *  wait. A block that only names rules has no rule line. */
+const hasSavedRules = (): boolean =>
+  !!savedRulesBlock(effectiveProjectRoot(config), config.namespace)?.includes(
+    '\n  - '
+  )
+
+/** Sends the queued reports in the order of the others, or two calls could
+ *  send the same one. A start reported before the daemon was up is among them;
+ *  its answer names the handoffs. */
+const sendQueuedStarts = (client: NeuroStrataMCPClient): Promise<unknown> =>
+  finishedWithin(
+    queueOpenCodeReport(async () => {
+      await client.flushWatchedSessionEvents()
+    }),
+    SESSION_EVENT_TIMEOUT_MS
+  )
+
+/** The wait to share, or nothing once it is over. With saved rules to show it
+ *  goes on beside the calls; one that finds it running sends the queued start
+ *  itself, so the first call with the daemon has the handoffs. */
+function waitForProjectDaemon(projectRoot: string): Promise<unknown> | null {
+  const client = mcpClient
+  if (!client) return null
+  let wait = startWaits.get(projectRoot)
+  const running = wait !== undefined
+  if (wait === undefined) {
+    wait = (async () => {
+      if (await waitForDaemon(client, hasSavedRules()))
+        await sendQueuedStarts(client)
+    })()
+      .catch(() => {})
+      .finally(() => startWaits.set(projectRoot, null))
+    startWaits.set(projectRoot, wait)
+  }
+  if (!wait || !hasSavedRules()) return wait
+  if (!running) return null
+  rereadToken(client)
+  return sendQueuedStarts(client)
+}
+
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root. An event with `system` and `messages` lists (OpenCode)
- * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
- * call, because the host rebuilds both lists for each model call. Any other
- * event gets the frame only when it changed.
+ * from the project root. Every event gets the daemon's Golden Rules as a block
+ * of their own, whatever state the session file is in. An event with `system`
+ * and `messages` lists (OpenCode) also gets the `[NeuroStrata Active Context]`
+ * frame on every call, because the host rebuilds both lists for each model
+ * call. Any other event gets the frame only when it changed.
  */
 export async function sessionContextHandler(
   event: any,
   config: ResolvedConfig
 ): Promise<void> {
+  const daemonStart = waitForProjectDaemon(effectiveProjectRoot(config))
+  if (daemonStart) await daemonStart
   const sessionId = asString(event?.sessionID ?? event?.session_id)
   if (sessionId) {
     const folder = effectiveProjectRoot(config)
@@ -11453,15 +12723,10 @@ export async function sessionContextHandler(
         kind: 'start'
       }
       claimStartReport(sessionId)
-      const work = queueOpenCodeReport(async () => {
-        try {
-          const result = await mcpClient!.sendSessionEvent(body, folder)
-          rememberStartHandoffs(body, result)
-        } catch {
-          // fail-soft: start handoff delivery never blocks context
-        }
-      }) as Promise<void>
-      trackPendingStartReport(sessionId, work)
+      trackPendingStartReport(
+        sessionId,
+        queueOpenCodeReport(mcpClient.queueSessionEvent(body, folder))
+      )
     }
     if (pendingStartReports.has(sessionId)) {
       await awaitPendingStartReport(sessionId)
@@ -11470,131 +12735,103 @@ export async function sessionContextHandler(
       await awaitCompactionReport(sessionId)
     }
   }
-  injectStartHandoffs(event, sessionId)
+  if (!event || typeof event !== 'object') return
+  // Each delivery is on its own: a host list that refuses one never blocks
+  // the host's hook or the others.
+  try {
+    injectStartHandoffs(event, sessionId)
+  } catch {}
+  const block = await rulesBlockAfter(
+    config.namespace,
+    effectiveProjectRoot(config),
+    deliverTaskFrame(event, config, sessionId),
+    // A daemon that came up late has not had this session's start yet.
+    async () => sessionId && mcpClient?.flushOwnSessionEvents?.(sessionId)
+  )
+  try {
+    injectStartHandoffs(event, sessionId)
+  } catch {}
+  try {
+    if (block !== '' && !Array.isArray(event.system)) ensureContextSink(event)
+    upsertRulesBlock(event, block)
+  } catch {}
+}
+
+/** Gives an event without a place for context an empty `additionalContext`. */
+function ensureContextSink(event: any): void {
+  if (
+    !Array.isArray(event.context) &&
+    typeof event.content !== 'string' &&
+    typeof event.additionalContext !== 'string'
+  )
+    event.additionalContext = ''
+}
+
+/** The context hook's task frame, without the Golden Rules. */
+async function deliverTaskFrame(
+  event: any,
+  config: ResolvedConfig,
+  sessionId: string | undefined
+): Promise<void> {
   const scope = workingSetHookScope(config, sessionId)
-  if (!scope || !event || typeof event !== 'object') return
+  if (!scope) return
   const loaded = wsReadParent(scope)
   if (loaded.status !== 'valid' || !loaded.parent) return
   const active = sessionOwnParent(loaded.parent, scope.sessionId)
-  const taskId = asString(active.task_id ?? active.active_task_id)
-  const goldenRules = Array.isArray(active.golden_rules)
-    ? active.golden_rules.filter(
-        (g): g is string => typeof g === 'string' && g.trim() !== ''
-      )
-    : []
-  const bridges = Array.isArray(active.conceptual_bridges)
-    ? active.conceptual_bridges
-    : []
-  if (!taskId && goldenRules.length === 0 && bridges.length === 0) return
 
-  try {
-    const cycle = await runWorkingSetContextCycle(scope)
-    let deliveredState: WorkingSetState | null = null
-    let deliveredGoldenFingerprint: string | null = null
-    let deliveredFrameFingerprint: string | null = null
-    if (Array.isArray(event.system) && Array.isArray(event.messages)) {
-      // OpenCode builds both lists anew for each model call, so the rules and
-      // the frame go into every call. An unchanged call folds no messages.
-      const state = await loadWorkingSet(scope)
-      // The cycle reloads the parent after loading state; a parent field that
-      // changed in between must not leave us rendering from the stale capture.
-      const reloaded = wsReadParent(scope)
-      const deliveredParent =
-        reloaded.status === 'valid' && reloaded.parent
-          ? sessionOwnParent(reloaded.parent, scope.sessionId)
-          : active
-      const tier0 = renderWorkingSetTier0Prefix(state, deliveredParent)
-      const delta = renderWorkingSetDeltaFrame(state, deliveredParent, {
-        omitImmortalRules: true
-      })
-      const tier0Changed = upsertWorkingSetSystemPrefix(
-        event.system,
-        tier0.text
-      )
-      // The plugin's own frame is not history, so it does not count there. A
-      // subagent saves no frame, so it cannot tell a change: it folds nothing.
-      // A call that just took the shared slot over from another session (or
-      // wrote the first record) has no own history to fold either: the frame
-      // it sends is all this session has.
-      if (
-        cycle.changed &&
-        cycle.hadOwnState &&
-        sessionOwnsRootSlot(scope.sessionId)
-      )
-        event.messages = projectWorkingSetMessages(
-          event.messages.filter((message: unknown) => !wsIsOwnMessage(message)),
-          state
-        ).messages
-      upsertWorkingSetMessageTailDelta(event.messages, delta.text)
-      // Persist the golden mark only when this call demonstrably delivered the
-      // tier-0 text that carries the golden rules. A no-op tier-0 insertion must
-      // not record delivery that did not happen (V2 never delivers the full
-      // frame; only tier0 carries golden rules). The mark covers every rule,
-      // so a tier-0 that only names some of them (over cap) does not set it. An
-      // unchanged frame was recorded by the call that sent it first.
-      if (cycle.changed && tier0Changed && !tier0.rulesLeftOut) {
-        deliveredState = state
-        // Bind to the exact delivered tier-0 text (not full-frame/reloaded).
-        deliveredGoldenFingerprint = tier0.goldenFingerprint
-        // The in-memory resend mark must name the frame the cycle comparator
-        // will re-derive from this same reloaded state, not the pre-reload
-        // cycle fingerprint.
-        deliveredFrameFingerprint = renderWorkingSetFrame(
-          state,
-          deliveredParent,
-          { rulesSent: wsTrustedRulesMark(scope, state) }
-        ).fingerprint
-      }
-    } else {
-      // A window of rules the frame could not hold is owed until its mark is
-      // recorded, even when the frame text did not change: the gate follows
-      // the rules mark, not only the frame fingerprint.
-      if (
-        !cycle.changed &&
-        !(
-          typeof cycle.goldenFingerprint === 'string' &&
-          HEX64.test(cycle.goldenFingerprint) &&
-          cycle.goldenFingerprint !== wsNoRulesFingerprint() &&
-          cycle.goldenFingerprint !==
-            wsTrustedRulesMark(scope, await loadWorkingSet(scope))
-        )
-      )
-        return
-      if (
-        !Array.isArray(event.context) &&
-        typeof event.content !== 'string' &&
-        typeof event.additionalContext !== 'string'
-      ) {
-        event.additionalContext = ''
-      }
-      if (!upsertWorkingSetFrame(event, cycle.frame)) return
-      // Bind the persisted mark to the frame actually delivered (cycle.frame).
-      deliveredState = await loadWorkingSet(scope)
-      deliveredGoldenFingerprint =
-        typeof cycle.goldenFingerprint === 'string'
-          ? cycle.goldenFingerprint
-          : null
-      deliveredFrameFingerprint =
-        typeof cycle.fingerprint === 'string' ? cycle.fingerprint : null
+  const cycle = await runWorkingSetContextCycleInternal(scope, true)
+  if (Array.isArray(event.system) && Array.isArray(event.messages)) {
+    // OpenCode builds both lists anew for each model call, so the frame goes
+    // into every call. An unchanged call folds no messages.
+    const state = await loadWorkingSet(scope)
+    // The cycle reloads the parent after loading state; a parent field that
+    // changed in between must not leave us rendering from the stale capture.
+    const reloaded = wsReadParent(scope)
+    const deliveredParent =
+      reloaded.status === 'valid' && reloaded.parent
+        ? sessionOwnParent(reloaded.parent, scope.sessionId)
+        : active
+    const delta = renderWorkingSetDeltaFrame(state, deliveredParent)
+    if (!workingSetFrameHasContent(delta.text)) {
+      // A host that stores its lists would go on showing a finished task.
+      const own = event.messages.findIndex(wsIsOwnMessage)
+      if (own !== -1) event.messages.splice(own, 1)
+      return
     }
-    // Record in-memory delivery marks only when this call demonstrably
-    // delivered (a no-op V2 insertion must not claim delivery).
-    if (deliveredState && typeof deliveredFrameFingerprint === 'string') {
-      sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch
-      rememberWorkingSetInjection(scope, deliveredFrameFingerprint)
-    }
-    // The frame was delivered: record which rules it carried, or the next
-    // call sends the Golden Rules all over again (#670 P2-6).
-    if (deliveredState && typeof deliveredGoldenFingerprint === 'string')
-      await persistInjectionMarks(
-        scope,
-        deliveredGoldenFingerprint,
-        null,
-        deliveredState
-      )
-  } catch {
-    // Working-set injection is advisory; never block the host context hook.
+    // The plugin's own frame is not history, so it does not count there. A
+    // subagent saves no frame, so it cannot tell a change: it folds nothing.
+    // A call that just took the shared slot over from another session (or
+    // wrote the first record) has no own history to fold either: the frame
+    // it sends is all this session has.
+    if (
+      cycle.changed &&
+      cycle.hadOwnState &&
+      sessionOwnsRootSlot(scope.sessionId)
+    )
+      event.messages = projectWorkingSetMessages(
+        event.messages.filter((message: unknown) => !wsIsOwnMessage(message)),
+        state
+      ).messages
+    upsertWorkingSetMessageTailDelta(event.messages, delta.text)
+    if (!cycle.changed) return
+    // The in-memory resend mark must name the frame the cycle comparator
+    // will re-derive from this same reloaded state, not the pre-reload
+    // cycle fingerprint.
+    rememberWorkingSetInjection(
+      scope,
+      renderWorkingSetFrame(state, deliveredParent).fingerprint
+    )
+  } else {
+    if (cycle.changed && workingSetFrameHasContent(cycle.frame))
+      ensureContextSink(event)
+    if (
+      !deliverWorkingSetFrame(event, cycle.frame, cycle.changed) ||
+      !cycle.changed
+    )
+      return
+    rememberWorkingSetInjection(scope, cycle.fingerprint)
   }
+  sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch
 }
 
 /** `session.hook("prompt")` handler: activate anchors before the model call. */
@@ -11653,12 +12890,9 @@ export async function sessionCompactionHandler(
       kind: 'compact',
       ...(sessionParents.has(sessionId) ? { recall_only: true } : {})
     }
-    const report = queueOpenCodeReport(async () => {
-      const result = await mcpClient!
-        .sendSessionEvent(body, folder)
-        .catch(() => undefined)
-      if (result) rememberStartHandoffs(body, result)
-    })
+    const report = queueOpenCodeReport(
+      mcpClient.queueSessionEvent(body, folder)
+    )
     trackCompactionReport(sessionId, report)
     await awaitCompactionReport(sessionId)
   }
@@ -12404,10 +13638,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       input?.input?.code ?? input?.args?.code ?? input?.code ?? ''
     )
     const inspection = inspectCodeModeExecution(code)
-    if (inspection.id) {
-      cachedTaskInjection.delete(inspection.id)
-      activeTaskId = inspection.id
-    }
+    if (inspection.id) activeTaskId = inspection.id
     if (inspection.sessionId) activeSessionId = inspection.sessionId
     if (inspection.taskClaimed && !inspection.id) {
       // Variable id: the real task id is only known to the daemon. Drop the
@@ -12466,14 +13697,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
           effectiveProjectRoot(config)
       )
     }
-    if (inspection.taskCompleted) {
-      for (const taskId of completedTaskIds) cachedTaskInjection.delete(taskId)
-      if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
-      activeTaskId = null
-    }
-    if (inspection.memoryMutated) {
-      cachedTaskInjection.clear()
-    }
+    if (inspection.taskCompleted) activeTaskId = null
   }
 
   // Track native task mutation tools (claim/update/complete) and memory mutations.
@@ -12483,11 +13707,6 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     asRecord(input),
     effectiveProjectRoot(config)
   )
-
-  // Memory mutation tools (archive/add/update) invalidate all cached prompts and file recall.
-  if (MEMORY_MUTATION_TOOLS.has(toolName)) {
-    cachedTaskInjection.clear()
-  }
 
   // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
   if (isSubagentTool(toolName)) {
@@ -12718,7 +13937,6 @@ export async function initialize(ctx: any): Promise<void> {
   // A lifecycle report an earlier hook could not deliver goes out before
   // this process's first NeuroStrata call.
   mcpClient.watchPendingSessionEvents(projectRoot)
-  cachedTaskInjection.clear()
 
   setStatus({
     state: 'uninitialized',
@@ -12855,6 +14073,45 @@ async function negotiateCapabilities(): Promise<void> {
   }
 }
 
+/** Waits for a launch's task lookup or for a session report. When that is slow,
+ *  an untracked rules call beside it finds out whether the daemon hangs or only
+ *  this call does, so the rules can still be asked for after it timed out. A
+ *  daemon that answers nothing costs no more time than the call alone. */
+async function besideSlowCall<T>(
+  call: Promise<T>,
+  slowAfterMs = 1000
+): Promise<T> {
+  const client = mcpClient
+  const { namespace, requestTimeoutMs } = config
+  const controller = new AbortController()
+  let answered = false
+  const timer = setTimeout(
+    () => {
+      const deadlineMs = Math.min(HOOK_RULES_WAIT_MS, requestTimeoutMs / 2)
+      void fetchGoldenRules({
+        namespace,
+        mode: 'whole',
+        deadlineMs,
+        controller
+      }).then((reply) => {
+        answered = reply.status === 'ok' || reply.reason !== 'no_answer'
+      })
+    },
+    Math.min(slowAfterMs, requestTimeoutMs / 4)
+  )
+  try {
+    return await call
+  } finally {
+    clearTimeout(timer)
+    // Left open, it would keep the hook's process running.
+    controller.abort(new Error('the slow call has ended'))
+    if (client && answered) {
+      client.hangs = false
+      client.answeredBeside = true
+    }
+  }
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // Bug 4: handleHookEvent (and alias handleClaudeHookEvent)
 // ──────────────────────────────────────────────────────────────────────
@@ -12916,14 +14173,20 @@ export async function handleHookEvent(
       effectiveProjectRoot(config),
       eventSessionId ?? activeSessionId
     )
-    const resolved = await resolveSubagentPromptInjection(
-      config.namespace,
-      persistedTaskId ?? activeTaskId,
-      eventSessionId ?? activeSessionId
+    const resolved = await besideSlowCall(
+      resolveSubagentPromptInjection(
+        config.namespace,
+        persistedTaskId ?? activeTaskId,
+        eventSessionId ?? activeSessionId
+      )
     )
+    // A failed rules read still brings the brief, headed by the line that says
+    // so: this hook cannot refuse the launch.
     const agentContext = resolved.ok
       ? resolved.injection
-      : `NeuroStrata: task context unavailable for subagent (${resolved.reason ?? 'unknown reason'}). Refresh task context before relying on this subagent.`
+      : (resolved.injection ??
+        // What follows the first part is advice for a launch that is refused.
+        `NeuroStrata: task context unavailable for subagent (${resolved.reason.split('; ')[0]}). Refresh task context before relying on this subagent.`)
     return {
       hookSpecificOutput: {
         hookEventName: 'SubagentStart',
@@ -12939,8 +14202,15 @@ export async function handleHookEvent(
     // this call's reply shows the handoffs it named.
     let startHandoffs: string | undefined
     if (toolNameRaw.startsWith('neurostrata_')) {
-      await mcpClient.flushSessionEvents(effectiveProjectRoot(config))
-      startHandoffs = takeStartHandoffs(eventSessionId)
+      await besideSlowCall(
+        mcpClient.flushSessionEvents(
+          effectiveProjectRoot(config),
+          eventSessionId
+        )
+      )
+      // A long-lived host without this text shows the note with its next prompt.
+      if (!HOSTS_WITH_SILENT_HOOKS.has(activeHarnessName ?? ''))
+        startHandoffs = takeStartHandoffs(eventSessionId)
     }
     // task_claim / get_snapshot get the session's project folder as
     // `worktree`; the allow below carries the changed input.
@@ -12965,10 +14235,7 @@ export async function handleHookEvent(
         toolInput.code ?? asRecord(toolInput.input)?.code ?? ''
       )
       const inspection = inspectCodeModeExecution(code)
-      if (inspection.id) {
-        cachedTaskInjection.delete(inspection.id)
-        activeTaskId = inspection.id
-      }
+      if (inspection.id) activeTaskId = inspection.id
       if (inspection.sessionId) activeSessionId = inspection.sessionId
       if (inspection.taskClaimed && !inspection.id) {
         // Variable id: let the next check re-resolve from activeSessionId.
@@ -13026,15 +14293,7 @@ export async function handleHookEvent(
             effectiveProjectRoot(config)
         )
       }
-      if (inspection.taskCompleted) {
-        for (const taskId of completedTaskIds)
-          cachedTaskInjection.delete(taskId)
-        if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
-        activeTaskId = null
-      }
-      if (inspection.memoryMutated) {
-        cachedTaskInjection.clear()
-      }
+      if (inspection.taskCompleted) activeTaskId = null
     }
 
     // Subagent tools: inject the Golden Rules or deny the launch. A daemon
@@ -13263,7 +14522,13 @@ export async function handleHookEvent(
           ...(agentContext ? { additionalContext: agentContext } : {})
         }
       },
-      () => confirmPrefetchDelivery(config.namespace, recalls)
+      () => confirmPrefetchDelivery(config.namespace, recalls),
+      recallBlock
+        ? {
+            text: recallBlock,
+            giveBack: () => restorePrefetchDelivery(config.namespace, recalls)
+          }
+        : undefined
     )
   }
 
@@ -13416,6 +14681,9 @@ function lifecycleBody(
   }
   const reason = asString(event.reason ?? event.trigger ?? event.source)
   if (reason) body.reason = reason
+  // `resume` would keep the daemon's record of what the session holds.
+  if (kind === 'start' && reason === 'resume' && startsEmpty(event))
+    body.reason = 'startup'
   return body
 }
 
@@ -13506,17 +14774,82 @@ function readLifecycleState(root: string): Record<string, unknown> | null {
   return state
 }
 
+/** Conversations whose transcript end is kept. A dropped one is read from its
+ *  beginning again, which can only send the rules once more. */
+const TRANSCRIPT_ENDS_MAX = 50
+/** How much of a transcript one hook reads at most. */
+const CHECKPOINT_READ_MAX_BYTES = 8 * 1024 * 1024
+
+/**
+ * Reports a compaction that no hook is told of: Antigravity only adds a line of
+ * the type CHECKPOINT to the file at `transcriptPath`. Reads what was added
+ * since the last hook, whose end the session file keeps. True when a new one
+ * was found. A transcript that can't be read means none; never throws. While the
+ * session file can't be read or written, an old checkpoint counts as new each
+ * time: the daemon still records the rules then, so ignoring it could lose them.
+ */
+export async function reportNewCheckpoint(
+  event: Record<string, unknown>
+): Promise<boolean> {
+  let found = false
+  try {
+    const session = lifecycleSession(event)
+    const path = asString(event.transcriptPath)
+    if (!session || !path || !statSync(path).isFile()) return false
+    const root = effectiveProjectRoot(config)
+    const ends = asRecord(readLifecycleState(root)?.transcript_ends)
+    const seen = Number(asRecord(ends[session]).end ?? 0)
+    const fd = openSync(path, constants.O_RDONLY | SESSION_LOCK_NO_BLOCK)
+    let from: number
+    let added: Buffer
+    try {
+      const { size } = fstatSync(fd)
+      const start = seen <= size ? seen : 0
+      from = Math.max(start, size - CHECKPOINT_READ_MAX_BYTES)
+      // What is skipped can hold one: the rules once too often, not too rarely.
+      found = from > start
+      added = Buffer.alloc(size - from)
+      added = added.subarray(0, readSync(fd, added, 0, added.length, from))
+    } finally {
+      closeSync(fd)
+    }
+    // A line that is still being written is for the next hook.
+    const whole = added.lastIndexOf(10) + 1
+    for (const line of added.toString('utf8', 0, whole).split('\n'))
+      if (!found && line.includes('"CHECKPOINT"'))
+        try {
+          found = JSON.parse(line).type === 'CHECKPOINT'
+        } catch {}
+    if (found) await lifecycleHookStep('PreCompact', event)
+    if (from + whole !== seen)
+      writeLifecycleEntry(
+        root,
+        'transcript_ends',
+        session,
+        { end: from + whole, at: Date.now() },
+        TRANSCRIPT_ENDS_MAX
+      )
+  } catch {}
+  return found
+}
+
 function writeLifecycleEntry(
   root: string,
   map: string,
   key: string,
-  entry: EndingSession | null
+  entry: EndingSession | { end: number; at: number } | null,
+  newest?: number
 ): void {
   mutateSessionFileLocked(root, sessionStatePath(root), (current) => {
     const state = current ?? {}
     const entries = { ...asRecord(state[map]) }
     if (entry === null) delete entries[key]
     else entries[key] = entry
+    if (newest !== undefined) {
+      const at = (id: string) => Number(asRecord(entries[id]).at ?? 0)
+      const ids = Object.keys(entries).sort((a, b) => at(b) - at(a))
+      for (const id of ids.slice(newest)) delete entries[id]
+    }
     return { ...state, [map]: entries }
   })
 }
@@ -13730,14 +15063,9 @@ export async function watchOpenCodeSessions(
         continue
       }
       if (body.kind === 'start' && !claimStartReport(body.session_id)) continue
-      const report = queueOpenCodeReport(async () => {
-        const result = await client.sendSessionEvent(body, folder)
-        // Non-start reports must not clear start handoffs that have not
-        // yet been shown; once-only display is handled by take/inject.
-        rememberStartHandoffs(body, result)
-      })
+      const report = queueOpenCodeReport(client.queueSessionEvent(body, folder))
       if (body.kind === 'start')
-        trackPendingStartReport(body.session_id, report as Promise<void>)
+        trackPendingStartReport(body.session_id, report)
       if (body.kind === 'compact')
         trackCompactionReport(body.session_id, report)
     }
@@ -13748,6 +15076,133 @@ export async function watchOpenCodeSessions(
     clearAllCompactionReports()
   }
   await openCodeReports
+}
+
+/** Whether Copilot CLI runs our own hook for `event` in this project. */
+function hasCopilotHook(event: string, projectRoot: string): boolean {
+  try {
+    const { hooks } = JSON.parse(
+      readFileSync(
+        join(projectRoot, '.github', 'hooks', 'neurostrata.json'),
+        'utf8'
+      )
+    )
+    return (
+      existsSync(
+        join(
+          projectRoot,
+          '.NeuroStrata',
+          'plugins',
+          'github-cli',
+          'cli-hook.mjs'
+        )
+      ) &&
+      hooks[event].some((entry: Record<string, unknown>) =>
+        [entry.bash, entry.powershell].some((command) =>
+          /[\\/]github-cli[\\/]cli-hook\.mjs/.test(String(command))
+        )
+      )
+    )
+  } catch {
+    return false
+  }
+}
+
+/** Whether Cursor runs our own hook in this project, by the one whose text it
+ *  shows for sure. */
+function hasCursorHook(projectRoot: string): boolean {
+  try {
+    const { hooks } = JSON.parse(
+      readFileSync(join(projectRoot, '.cursor', 'hooks.json'), 'utf8')
+    )
+    return hooks.postToolUse.some((entry: Record<string, unknown>) => {
+      const command = String(entry.command)
+      // Both shells' way to write a quote inside single quotes.
+      const runner =
+        /(['"])(\S.*[\\/]cursor[\\/]cli-hook\.mjs)\1/
+          .exec(command)?.[2]
+          .replace(/'\\''|''/g, "'") ??
+        /\S+[\\/]cursor[\\/]cli-hook\.mjs/.exec(command)?.[0]
+      return !!runner && existsSync(resolve(projectRoot, runner))
+    })
+  } catch {
+    return false
+  }
+}
+
+/** Whether this is Claude Code's hook in Cursor, which runs our own hook beside
+ *  it, in no known order, and calls the conversation by the same id. Ours then
+ *  brings the rules, the handoff note and the frame. Cursor gives every hook a
+ *  `cursor_version` (its hooks page); Claude Code sends no such field. */
+export function ourCursorHookRuns(event: Record<string, unknown>): boolean {
+  return (
+    activeHarnessName === 'Claude Code' &&
+    typeof event.cursor_version === 'string' &&
+    hasCursorHook(effectiveProjectRoot(config))
+  )
+}
+
+/** Whether Copilot CLI sent this input to Claude Code's hook. Claude Code never
+ *  calls a start `new` and sends no timestamp. */
+export function isClaudeHookInCopilot(event: Record<string, unknown>): boolean {
+  return (
+    activeHarnessName === 'Claude Code' &&
+    (event.source === 'new' || event.timestamp !== undefined)
+  )
+}
+
+/** Whether this is Claude Code's hook in Copilot CLI, which ran our own hook
+ *  for the same event before it. */
+function ourCopilotHookRan(
+  name: string,
+  event: Record<string, unknown>
+): boolean {
+  return (
+    isClaudeHookInCopilot(event) &&
+    hasCopilotHook(name, effectiveProjectRoot(config))
+  )
+}
+
+/** Whether a session start begins without the text of earlier hooks. A resumed
+ *  session has it back, but not in Copilot CLI (whose own input says
+ *  `sessionId`): there the text of a start hook lasts as long as the process.
+ *  Our Copilot hook may have been killed, so on a resume Claude Code's hook
+ *  there resets too: the rules may come twice, but none is missing. */
+function startsEmpty(event: Record<string, unknown>): boolean {
+  if (isClaudeHookInCopilot(event) && event.source !== 'resume')
+    return !ourCopilotHookRan('sessionStart', event)
+  return (
+    event.source !== 'resume' ||
+    event.sessionId !== undefined ||
+    isClaudeHookInCopilot(event)
+  )
+}
+
+/**
+ * The first step of a session start in every hook runner that can wait: hosts
+ * start their MCP server, and with it the daemon, beside this hook and hold
+ * the first model call for it. Runs before the start report, so that its
+ * answer, the handoffs, is still shown. After a clear or compaction the MCP
+ * server runs already and starts no daemon. Copilot CLI runs Claude Code's
+ * hooks too, after its own: when our Copilot hook waited, that is enough.
+ * With saved rules to show it does not wait; a later hook brings the rest.
+ */
+export async function waitForStartingDaemon(
+  harness: string,
+  name: string,
+  event: Record<string, unknown>
+): Promise<void> {
+  const { source } = event
+  if (
+    name.toLowerCase() !== 'sessionstart' ||
+    source === 'clear' ||
+    source === 'compact' ||
+    (harness === 'claude' &&
+      (ourCopilotHookRan('sessionStart', event) || ourCursorHookRuns(event)))
+  )
+    return
+  if (mcpClient && !hasSavedRules())
+    await waitForDaemon(mcpClient).catch(() => {})
 }
 
 /**
@@ -13764,18 +15219,119 @@ export async function lifecycleHookStep(
 ): Promise<string> {
   try {
     const lower = name.toLowerCase()
-    if (lower === 'sessionend' || lower === 'precompact') {
+    const ends = lower === 'sessionend' || lower === 'precompact'
+    if (!ends && ourCursorHookRuns(event)) {
+      const session = lifecycleSession(event)
+      if (session) startHandoffsTaken.add(session)
+      if (lower === 'sessionstart') return ''
+    }
+    if (ends) {
+      // No later hook needs the note of a start that still waits, and the
+      // report behind it has to go out.
+      noteWanted = true
       await writeSessionHandoff({ ...event, hook_event_name: name }, env)
       return ''
     }
     if (lower === 'sessionstart') {
-      const started = await reportSessionStart(event, env)
-      return renderHandoffs(started?.handoffs)
+      // Cursor can drop the text of its start (a known bug): the note is shown
+      // there and stays queued for the first hook after a tool call.
+      noteWanted = activeHarnessName !== 'Cursor'
+      // Early, so that a slow daemon has time to answer before the report's
+      // time is up: some rules fit no later hook.
+      const started = await besideSlowCall(reportSessionStart(event, env), 250)
+      const text = renderHandoffs(started?.handoffs)
+      // Shown with this frame, so not again after the rules.
+      if (text) takeStartHandoffs(lifecycleSession(event))
+      return text
     }
   } catch {
     // A lifecycle report never changes the hook's reply.
   }
   return ''
+}
+
+// Kept for one release, so that an adapter built against 1.20.0 still loads.
+// The daemon chooses the rules and records them now.
+
+/** @deprecated Nothing in the plugin uses this limit. */
+export const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES = 64 * 1024
+
+/** @deprecated Nothing in the plugin uses this limit. */
+export const WORKING_SET_TIER0_MAX_BYTES = 3072
+
+/** @deprecated The plugin no longer searches for a rule window. */
+export const wsShaCallsForTesting = (): number => 0
+
+/** @deprecated The plugin no longer chooses rules. */
+export interface WsRuleWindow {
+  body: string
+  fingerprint: string
+  branch: 'none' | 'full' | 'partial'
+  start: number
+  shown: number
+}
+
+/** @deprecated Always empty: `golden_rules` calls choose the rules. */
+export function wsDecideRuleWindow(_input?: unknown): WsRuleWindow {
+  return {
+    body: '',
+    fingerprint: wsSha(''),
+    branch: 'none',
+    start: 0,
+    shown: 0
+  }
+}
+
+/** @deprecated Always empty, as `wsDecideRuleWindow`. */
+export function renderRuleWindowForTesting(..._args: unknown[]): WsRuleWindow {
+  return wsDecideRuleWindow()
+}
+
+/** @deprecated Use `currentRulesBlock`. Says that the rules could not be
+ *  loaded, because the session state no longer holds them. */
+export function renderWorkingSetTier0Prefix(..._args: unknown[]) {
+  return {
+    text: RULES_FAILED_BLOCK,
+    usedBytes: Buffer.byteLength(RULES_FAILED_BLOCK),
+    fingerprint: wsSha(RULES_FAILED_BLOCK),
+    goldenFingerprint: wsSha(''),
+    rulesLeftOut: true
+  }
+}
+
+/** @deprecated The daemon records what was sent. */
+export async function recordWorkingSetFrameDelivered(
+  ..._args: unknown[]
+): Promise<void> {}
+
+/** @deprecated `golden` and `fallback` are not used. */
+export async function persistInjectionMarks(
+  scope: WorkingSetScope,
+  _golden: string,
+  last: string | null,
+  _fallback?: unknown,
+  delivered?: string
+): Promise<void> {
+  await persistFrameMarks(scope, last, delivered)
+}
+
+/** @deprecated Always empty: every launch asks the daemon. */
+export const cachedTaskInjection = new Map<string, string | null>()
+
+/** @deprecated The same empty map as `cachedTaskInjection`. */
+export const cachedSubagentPromptByTask = cachedTaskInjection
+
+/** @deprecated Use `guardSubagentPromptInjection`, which also says why a
+ *  launch must be refused. */
+export async function enrichAndInjectSubagentPrompt(
+  target: Record<string, unknown>,
+  namespace: string,
+  taskId?: string | null
+): Promise<boolean> {
+  const { prompt } = target
+  if (typeof prompt !== 'string' || prompt.includes(SUBAGENT_CONTEXT_MARKER))
+    return false
+  return (await guardSubagentPromptInjection([target], namespace, taskId)).ok
 }
 
 export function createHarnessPlugin(
