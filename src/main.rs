@@ -1707,7 +1707,7 @@ enum TaxonomyCommands {
         /// Comma-separated contrasting concept slugs
         #[arg(long, value_delimiter = ',')]
         contrasts_with: Vec<String>,
-        /// Realization status (unimplemented|partial|production|superseded)
+        /// Realization status (unknown|unimplemented|partial|implemented|external_only)
         #[arg(long)]
         realization_status: Option<String>,
         /// Optional requested principal
@@ -4205,6 +4205,16 @@ fn train_lock_for(version: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
 /// Build the dedup dataset, train a candidate, evaluate it fail-closed, and
 /// promote it when the real eval report carries numeric metrics.
 async fn run_learn_train(version: &str) -> anyhow::Result<()> {
+    // Pause check: refuse if a pause file exists at the learning root.
+    let root = crate::learning::control::default_learning_dir();
+    let pause_path = root.join(".pause");
+    if pause_path.exists() {
+        return Err(anyhow::anyhow!(
+            "learn train paused: {} exists; remove it to resume",
+            pause_path.display()
+        ));
+    }
+
     // Normalize once at the boundary: the serving provider trims the manifest
     // identity and promotion persists this exact string for the gating
     // exact-match, so all three must see the same normalized version.
@@ -4216,7 +4226,6 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     }
     let version_lock = train_lock_for(&version);
     let _version_guard = version_lock.lock().await;
-    let root = crate::learning::control::default_learning_dir();
     let paths = crate::judgment::laya_onnx::LearningPaths::new(root.clone());
     let mgr = crate::judgment::laya_onnx::LearningRuntimeManager::new(paths.clone());
     let rt_state = mgr.ensure_ready().await;
@@ -4270,6 +4279,30 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     // candidate and the bundle that will be served must be the requested one.
     crate::learning::trainer::assert_candidate_identity(&version, &eval_report, &bundle.version)?;
 
+    // Refuse zero-data synthetic promotion: require real training rows,
+    // DatasetCalibrated tier, and a held-out evaluation partition.
+    let train_rows = dataset_report.train_rows;
+    let cand_bundle = paths.root_dir().join("candidates").join(&version);
+    let manifest_text =
+        std::fs::read_to_string(cand_bundle.join("manifest.json")).map_err(|e| {
+            anyhow::anyhow!("Cannot read bundle manifest for calibration_tier check: {e}")
+        })?;
+    let manifest_val: serde_json::Value = serde_json::from_str(&manifest_text)
+        .map_err(|e| anyhow::anyhow!("Bad bundle manifest JSON: {e}"))?;
+    let calibration_tier = manifest_val
+        .get("calibration_tier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ProxyInternal");
+    let held_out_eval_exists = eval_report.suites.iter().any(|s| s.name == "dataset_eval");
+    if train_rows == 0 || calibration_tier != "DatasetCalibrated" || !held_out_eval_exists {
+        return Err(anyhow::anyhow!(
+            "promotion refused: zero-data synthetic candidate (train_rows={}, calibration_tier={}, held_out_eval={})",
+            train_rows,
+            calibration_tier,
+            held_out_eval_exists
+        ));
+    }
+
     // Serialize the manifest read-modify-write with `learn control rollback`.
     let manifest_lock = crate::learning::trainer::active_manifest_lock(&paths.root_dir());
     let _manifest_guard = manifest_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -4307,26 +4340,20 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     )?;
 
     // Mirror promoted bundle to serving location so `learn train` (and serving) loads the correct bundle.
-    let _ = std::fs::create_dir_all(paths.root_dir().join("artifacts").join("laya-bundle"));
-    if manifest.active_version.is_some() {
-        // Copy active bundle files to serving location for live access.
-        let cand_bundle = paths.root_dir().join("candidates").join(&version);
-        let root_model = paths
-            .root_dir()
-            .join("artifacts")
-            .join("laya-bundle")
-            .join("model.onnx");
-        let root_manifest = paths
-            .root_dir()
-            .join("artifacts")
-            .join("laya-bundle")
-            .join("manifest.json");
-        if let Err(e) = std::fs::copy(cand_bundle.join("model.onnx"), &root_model) {
-            tracing::warn!(?e, "failed to copy promoted model to serving location");
-        }
-        if let Err(e) = std::fs::copy(cand_bundle.join("manifest.json"), &root_manifest) {
-            tracing::warn!(?e, "failed to copy promoted manifest to serving location");
-        }
+    // Copy all 4 bundle files (model.onnx, manifest.json, calibration.json, tokenizer.json) with error propagation.
+    let serve_dir = paths.root_dir().join("artifacts").join("laya-bundle");
+    std::fs::create_dir_all(&serve_dir)?;
+    let bundle_files = [
+        "model.onnx",
+        "manifest.json",
+        "calibration.json",
+        "tokenizer.json",
+    ];
+    for fname in bundle_files {
+        let src = cand_bundle.join(fname);
+        let dst = serve_dir.join(fname);
+        std::fs::copy(&src, &dst)
+            .map_err(|e| anyhow::anyhow!("failed to copy {} to serving location: {}", fname, e))?;
     }
 
     println!(

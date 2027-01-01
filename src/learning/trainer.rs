@@ -569,10 +569,34 @@ impl Trainer {
                     ([0.30, 0.20, 0.15, 0.20, 0.60, 0.0], false),
                 ]
             };
-            // Real deterministic logistic fit over the pairwise vector, then
-            // temperature on the model's own probabilities (not raw scores).
-            let model = fit_logistic_regression(&effective_examples, 200, 0.1, 1e-3);
-            let temp_pairs: Vec<(f32, bool)> = effective_examples
+
+            // Disjoint calibration split: when we have enough real examples,
+            // split into training (80%) and calibration (20%) sets to prevent
+            // temperature overfitting on the training data. For proxy data or
+            // small datasets, fall back to using all examples for both.
+            let (train_examples, cal_examples) =
+                if from_dataset && training_uses_real_features && effective_examples.len() >= 20 {
+                    let split = (effective_examples.len() * 4) / 5; // 80/20 split
+                    let mut shuffled = effective_examples.clone();
+                    // Deterministic shuffle using a fixed seed based on version
+                    use std::hash::{Hash, Hasher};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    version.hash(&mut hasher);
+                    let seed = hasher.finish();
+                    // Simple Fisher-Yates with deterministic seed
+                    for i in (1..shuffled.len()).rev() {
+                        let j = (seed as usize + i) % (i + 1);
+                        shuffled.swap(i, j);
+                    }
+                    (shuffled[..split].to_vec(), shuffled[split..].to_vec())
+                } else {
+                    (effective_examples.clone(), effective_examples.clone())
+                };
+
+            // Real deterministic logistic fit over the training split only.
+            let model = fit_logistic_regression(&train_examples, 200, 0.1, 1e-3);
+            // Temperature fitting on the DISJOINT calibration split.
+            let cal_pairs: Vec<(f32, bool)> = cal_examples
                 .iter()
                 .map(|(f, label)| {
                     let z = model.bias
@@ -584,7 +608,7 @@ impl Trainer {
                 })
                 .collect();
             let fitted_temp =
-                crate::learning::calibration::TemperatureFitter::new().fit(&temp_pairs)?;
+                crate::learning::calibration::TemperatureFitter::new().fit(&cal_pairs)?;
             // A temperature fit is part of the certificate: without a finite
             // positive fitted temperature no dataset tier is granted.
             let temperature_fitted = fitted_temp.is_finite() && fitted_temp > 0.0;

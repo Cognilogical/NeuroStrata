@@ -817,7 +817,7 @@ pub async fn on_task_completed(
     .await
 }
 
-// ── Hook: kinetic apply (after commit, un-reverted, linked task completed) ────
+// ── Hook: kinetic apply (after commit, un-reverted, with reachable kinetic outcomes) ────
 
 pub async fn on_action_applied(
     store: &LadybugStore,
@@ -837,13 +837,26 @@ pub async fn on_action_applied(
     if is_receipt_reverted(receipt) {
         return report; // positive only while un-reverted
     }
-    report.linked_completed_task = receipt
+
+    // Check for REACHABLE kinetic action outcomes:
+    // - TransitionTask effects (task status changes to open|in_progress|blocked)
+    // - Row deltas (memory upserts/supersedes from UpsertMemory/SupersedeMemory)
+    // - Twin deltas (digital twin state changes from SetTwinState)
+    // - Edge deltas (graph edges from LinkEdge)
+    // NOTE: TransitionTask can NEVER set status to "done" (Lock 2 owns done via
+    // neurostrata_task_complete), so the old after_status == "done" check was unreachable.
+    let has_kinetic_outcome = receipt
         .task_deltas
         .iter()
-        .any(|d| d.after_status == Status::Done.as_str());
-    if !report.linked_completed_task {
+        .any(|d| matches!(d.after_status.as_str(), "open" | "in_progress" | "blocked"))
+        || !receipt.row_deltas.is_empty()
+        || !receipt.twin_deltas.is_empty()
+        || !receipt.edge_deltas.is_empty();
+
+    if !has_kinetic_outcome {
         return report;
     }
+
     let rows = match store.list(namespace, None, None).await {
         Ok(r) => r,
         Err(e) => {

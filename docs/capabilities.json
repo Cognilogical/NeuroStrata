@@ -176,7 +176,7 @@
     },
     {
       "id": "harness-plugin-session-stamp",
-      "claim": "OpenClaw plugin hooks stamp the harness's own session id and agent id on NeuroStrata tool calls, overriding caller-supplied values, and return updatedInput when only the session id changed. (Hermes uses a Python shim + Node bridge; session stamping is not implemented in the v1 bridge.)",
+      "claim": "OpenClaw plugin hooks stamp the harness's own session id and agent id on NeuroStrata tool calls, overriding caller-supplied values, and return updatedInput when only the session id changed. Official Nous Hermes (hermesagent.com) plugin stamps session ids via Python shim + Node bridge, passing session_id through @neurostrata/plugin-core, returning modifiedArgs when inputs change, defaulting strictMode to true (fail-closed).",
       "entrypoints": [
         {
           "kind": "ts_fn",
