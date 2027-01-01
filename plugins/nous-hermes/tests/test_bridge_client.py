@@ -1,3 +1,4 @@
+import json
 import io
 import sys
 import tempfile
@@ -482,7 +483,7 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
 
     @patch("shutil.which", return_value="/usr/bin/node")
     @patch("subprocess.Popen")
-    def test_guard_hook_defaults_to_strict_mode_and_blocks_on_guard_deny(self, mock_popen, mock_which):
+    def test_guard_hook_defaults_to_advisory_mode(self, mock_popen, mock_which):
         class PlainCtx:
             pass
         ctx = PlainCtx()
@@ -491,21 +492,25 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
         with patch.object(bridge_client, "_probe_version", return_value=(22, 13, "22.13.0")):
             mock_proc = MagicMock()
             mock_proc.communicate.return_value = (
-                '{"ok": true, "result": {"decision": "block", "message": "No active task claimed"}}',
+                '{"ok": true, "result": {"decision": "allow", "warning": "No active task claimed", "message": "No active task claimed"}}',
                 "",
             )
             mock_popen.return_value = mock_proc
             with patch("pathlib.Path.exists", return_value=True):
                 nous_hermes_shim.register(ctx)
                 hook = registered["pre_tool_call"]
-                result = hook(payload={"tool": "write"})
-                self.assertEqual(result.get("action"), "block")
-                self.assertTrue(result.get("block"))
-                self.assertIn("No active task claimed", result.get("reason", ""))
+                buf = io.StringIO()
+                with patch("sys.stderr", buf):
+                    result = hook(payload={"tool": "write"})
+                self.assertEqual(result.get("action"), "allow")
+                self.assertIn("No active task claimed", result.get("warning", ""))
+                self.assertIn("No active task claimed", buf.getvalue())
+                sent = json.loads(mock_proc.communicate.call_args.kwargs.get("input") or mock_proc.communicate.call_args.args[0])
+                self.assertIs(sent["config"]["strictMode"], False)
 
     @patch("shutil.which", return_value="/usr/bin/node")
     @patch("subprocess.Popen")
-    def test_guard_hook_defaults_to_strict_mode_and_blocks_on_bridge_error(self, mock_popen, mock_which):
+    def test_guard_hook_default_does_not_block_on_bridge_error(self, mock_popen, mock_which):
         class PlainCtx:
             pass
         ctx = PlainCtx()
@@ -522,8 +527,33 @@ class TestShimNamespaceAndWarningForwarding(unittest.TestCase):
                 nous_hermes_shim.register(ctx)
                 hook = registered["pre_tool_call"]
                 result = hook(payload={"tool": "write"})
-                self.assertEqual(result.get("action"), "block")
-                self.assertIn("BRIDGE_TIMEOUT", result.get("reason", ""))
+                self.assertEqual(result.get("action"), "allow")
+                self.assertIn("BRIDGE_TIMEOUT", result.get("warning", ""))
+
+    def test_strict_mode_read_failure_is_off_and_said(self):
+        class Ctx:
+            def get_config(self, key, default=None):
+                raise RuntimeError("config store down")
+        buf = io.StringIO()
+        with patch("sys.stderr", buf):
+            strict = nous_hermes_shim._config_strict_mode(Ctx(), None)
+        self.assertIs(strict, False)
+        self.assertIn("could not read strictMode", buf.getvalue())
+        self.assertIn("config store down", buf.getvalue())
+        self.assertIn("strict mode is off", buf.getvalue())
+
+    def test_strict_mode_read_failure_keeps_an_explicit_context_value(self):
+        class Ctx:
+            config = {"strictMode": True}
+
+            def get_config(self, key, default=None):
+                raise RuntimeError("config store down")
+        buf = io.StringIO()
+        with patch("sys.stderr", buf):
+            strict = nous_hermes_shim._config_strict_mode(Ctx(), None)
+        self.assertIs(strict, True)
+        self.assertIn("could not read strictMode", buf.getvalue())
+        self.assertIn("strict mode is on", buf.getvalue())
 
     def test_register_hook_failure_logs_to_stderr(self):
         bad_ctx = MagicMock()
